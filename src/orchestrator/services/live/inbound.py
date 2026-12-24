@@ -200,8 +200,9 @@ def job_from_automation(
     if "workspace" in shape:
         # The tri-state survives: a missing key is the default, null is none.
         body["workspace"] = shape["workspace"]
-    if shape.get("network_tier") is not None:
-        body["network_tier"] = shape["network_tier"]
+    for field in ("network_tier", "voice", "voice_prompt"):
+        if shape.get(field) is not None:
+            body[field] = shape[field]
     return JobCreate(**body)
 
 
@@ -297,7 +298,14 @@ async def admit_session(
         session["id"], automation_id=automation_id
     )
     await db.record_live_automation_fire(
-        automation_id, job_id=str(job["id"]), status=None
+        automation_id,
+        job_id=str(job["id"]),
+        # A voice that broke leaves a job that failed as it was made.
+        status=(
+            f"failed: {str(job.get('error_message'))[:500]}"
+            if job.get("status") == "failed"
+            else None
+        ),
     )
     return AdmittedSession(job=job)
 

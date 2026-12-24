@@ -130,6 +130,38 @@ func TestAcceptExactIdempotentConcurrent(t *testing.T) {
 		}
 	}
 }
+
+// A handoff that says how soon the voice answers; one that does not sends no
+// such field (TestAcceptExactIdempotentConcurrent).
+func TestAcceptSpeechEagerness(t *testing.T) {
+	f := newFixture(t)
+	// The field by the name the orchestrator writes.
+	raw, _ := json.Marshal(testHandoff("s"))
+	h := map[string]any{}
+	if err := json.Unmarshal(raw, &h); err != nil {
+		t.Fatal(err)
+	}
+	object(h["accept"])["speech_eagerness"] = "low"
+	if status, b := f.request("POST", "/v1/sessions", f.d.cfg.controlToken, h); status != 200 {
+		t.Fatalf("%d %v", status, b)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	accepts := 0
+	for _, r := range f.records {
+		if !strings.HasSuffix(r.path, "/accept") {
+			continue
+		}
+		accepts++
+		if got := object(object(r.body)["session"])["speech_eagerness"]; got != "low" {
+			t.Fatal(got)
+		}
+	}
+	if accepts != 1 {
+		t.Fatal(accepts)
+	}
+}
+
 func TestAcceptFailureAndOwnership(t *testing.T) {
 	f := newFixture(t)
 	f.mu.Lock()

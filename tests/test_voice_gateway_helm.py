@@ -21,6 +21,7 @@ from orchestrator.services.connector_service_launch import label_value
 from shared.connectors.builtin import GPT_LIVE_SIP_SPEC
 from voice_gateway.asterisk.render import load_values, render
 from voice_gateway.config import load_config
+from voice_gateway.engines.cascade.settings import PipelineDefaults, pipeline_defaults
 
 ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "helm"
@@ -179,12 +180,16 @@ def test_on_renders_the_gateway_and_the_addon(voice_docs):
 
 
 def _files(tmp_path: Path, text: str, secrets: dict[str, str]) -> Path:
-    """The config with /run/srw-voice moved under tmp_path, its secrets there."""
-    run = tmp_path / "run"
+    """The config with /run/srw-voice moved under tmp_path, its secrets there,
+    and the image's models beside it."""
+    run, models = tmp_path / "run", tmp_path / "models"
+    models.mkdir(exist_ok=True)
+    (models / "silero_vad-v6.2.3.onnx").touch()
     for name, value in secrets.items():
         (run / name).parent.mkdir(parents=True, exist_ok=True)
         (run / name).write_text(value)
     path = tmp_path / "config.yaml"
+    text = text.replace("/opt/srw-voice/models", str(models))
     path.write_text(text.replace("/run/srw-voice", str(run)))
     return path
 
@@ -213,6 +218,25 @@ def test_the_gateway_reads_its_rendered_config(voice_docs, tmp_path):
     assert config.source["ari_url"] == f"http://{FULL}-asterisk-ari.srw.svc:8088"
     assert config.source["media_listen"] == "0.0.0.0:18441"
     assert config.test_control is False
+    model = config.pipeline_defaults.vad_model_file
+    assert model == str(tmp_path / "models/silero_vad-v6.2.3.onnx")
+
+
+def test_a_pushed_voice_gets_the_images_model_of_speech(voice_docs, tmp_path):
+    """The file is the one the image carries; the gateway refuses the config
+    when it is not there."""
+    given = _config(voice_docs)["pipeline_defaults"]
+    path = given["turn"]["vad_model_file"]
+    dockerfile = (ROOT / "docker/Dockerfile.voice-gateway").read_text()
+    assert f"    {path}\n" in dockerfile and list(given) == ["turn"]
+    model = tmp_path / "vad.onnx"
+    model.touch()
+    given = {"turn": {"vad_model_file": str(model)}, "playout_lead_ms": 260}
+    changed = _merge(VOICE, {"voiceGateway": {"pipelineDefaults": given}})
+    assert _config(_docs(tmp_path, changed))["pipeline_defaults"] == given
+    assert pipeline_defaults(given) == PipelineDefaults(str(model), 260)
+    none = _merge(VOICE, {"voiceGateway": {"pipelineDefaults": None}})
+    assert "pipeline_defaults" not in _config(_docs(tmp_path, none))
 
 
 def test_the_renderer_reads_the_addons_values(voice_docs, tmp_path):

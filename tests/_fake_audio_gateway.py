@@ -31,6 +31,8 @@ class FakeAudioGateway(FakeGptLive):
         self.mode = "socket"
         #: The profiles this gateway has; ``None``: whatever is asked for.
         self.voices: set[str] | None = None
+        #: The voices whose places are all taken.
+        self.full: set[str] = set()
         #: Every create request's body, in order.
         self.creates: list[dict[str, Any]] = []
         self.tickets: dict[str, str] = {}
@@ -69,6 +71,8 @@ class FakeAudioGateway(FakeGptLive):
         body = self.creates[-1]
         if self.voices is not None and body.get("model") not in self.voices:
             return self._error(400, "model_not_found", "unknown model profile")
+        if body.get("model") in self.full:
+            return self._error(409, "busy", "1 of 1 places at tts are taken")
         assert body["transport"] == {"type": "websocket"}
         sid = body.get("session_id") or f"live_{uuid.uuid4().hex}"
         if sid in self.connected:

@@ -18,6 +18,8 @@ type handoff struct {
 	Accept     struct {
 		Instructions string `json:"instructions"`
 		Voice        string `json:"voice"`
+		// How soon GPT-Live answers in a pause (empty: the engine's default).
+		SpeechEagerness string `json:"speech_eagerness"`
 	} `json:"accept"`
 	Greeting string `json:"greeting_instruction"`
 	// What the quiet-line watch sends (empty: no nudge).

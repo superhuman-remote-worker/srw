@@ -247,6 +247,9 @@ class PortSource:
 
 
 class Call:
+    #: What hears speech; None: the gateway's own model.
+    vad = EnergyVAD
+
     def __init__(self, fakes: Fakes, base: str, **overrides):
         raw = {
             "stt": {"base_url": base, "model": "stt-model"},
@@ -277,7 +280,7 @@ class Call:
         self.events: list[dict] = []
 
         def factory():
-            self.engine = CascadeEngine(self.settings, vad=EnergyVAD())
+            self.engine = CascadeEngine(self.settings, vad=self.vad and self.vad())
             return self.engine
 
         line = Line("test", "connector", b"key")

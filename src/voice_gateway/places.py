@@ -4,7 +4,8 @@ A model server keeps up with so many talks; one more and all of them hear
 gaps. A stage says how many its server takes (``max_talks``, empty: no
 limit), and a talk needs a free place at every server of its voice. Profiles
 that name the same server share its places. ``max_sessions`` limits the whole
-gateway beside that.
+gateway beside that. A voice that came with its talk (§4.11) brings its own
+servers and numbers, which hold while the talk is open.
 
 A place is counted and never booked: a session has its places until it is
 closed, so whatever ends a talk gives them back.
@@ -35,6 +36,23 @@ def server(base_url: str) -> str:
     return f"{url.scheme}://{url.hostname}:{port}{url.path.rstrip('/')}"
 
 
+#: The servers a voice needs, each with the talks it takes (None: no limit).
+Needs = dict[str, int | None]
+
+
+def _needs(servers: Iterable[tuple[str, int | None]]) -> Needs:
+    needs: Needs = {GATEWAY: None}
+    for base_url, limit in servers:
+        at = server(base_url)
+        needs[at] = _smaller(needs.get(at), limit)
+    return needs
+
+
+def _smaller(*limits: int | None) -> int | None:
+    """Two voices that disagree about a server: the smaller number holds."""
+    return min((limit for limit in limits if limit is not None), default=None)
+
+
 class Places:
     def __init__(
         self,
@@ -45,53 +63,58 @@ class Places:
         """``engines`` are the profiles' factories; one that uses model
         servers has ``servers``: pairs of an address and its ``max_talks``."""
         self.sessions = sessions
-        self.limits: dict[str, int] = {}
-        if max_sessions is not None:
-            self.limits[GATEWAY] = max_sessions
-        self.needs: dict[str, frozenset[str]] = {}
-        for name, engine in engines.items():
-            needs = {GATEWAY}
-            for base_url, limit in getattr(engine, "servers", ()):
-                needs.add(server(base_url))
-                if limit is not None:
-                    # Two profiles that disagree: the smaller number holds.
-                    known = self.limits.get(server(base_url), limit)
-                    self.limits[server(base_url)] = min(known, limit)
-            self.needs[name] = frozenset(needs)
+        self.needs: dict[str, Needs] = {
+            name: _needs(getattr(engine, "servers", ()))
+            for name, engine in engines.items()
+        }
+        #: What the operator set, whatever talks are open.
+        self.limits: Needs = {GATEWAY: max_sessions}
+        for needs in self.needs.values():
+            for at, limit in needs.items():
+                self.limits[at] = _smaller(self.limits.get(at), limit)
 
-    def take(self, session: Session, model: str | None) -> None:
+    def take(
+        self,
+        session: Session,
+        model: str | None,
+        servers: Iterable[tuple[str, int | None]] | None = None,
+    ) -> None:
         """Give ``session`` a place at every server of the profile ``model``,
         or refuse it. Before the accept the profile may be unknown: then one
-        that has room must exist, and the accept decides."""
-        if model is None and len(self.needs) == 1:
+        that has room must exist, and the accept decides. ``servers`` are those
+        of the talk's own voice and stand for a profile's; none yet: only a
+        place at the gateway."""
+        if servers is None and model is None and len(self.needs) == 1:
             (model,) = self.needs
-        if model is not None:
-            needs = self.needs[model]
+        if servers is not None or model is not None:
+            needs = self.needs[model] if servers is None else _needs(servers)
             full = self._full(session, needs)
         else:
-            needs = frozenset({GATEWAY})
+            needs = _needs(())
             full_at = [self._full(session, each) for each in self.needs.values()]
-            full = min(full_at, key=len) if full_at and all(full_at) else []
+            full = min(full_at, key=len) if full_at and all(full_at) else {}
         if full:
             logger.info(
                 "call %s refused as busy: %s",
                 session.id,
-                ", ".join(f"{self.limits[at]} talks at {at}" for at in full),
+                ", ".join(f"{limit} talks at {at}" for at, limit in full.items()),
             )
             raise ProtocolError(
                 409, "busy", "Every place for a talk is taken. Please try again later."
             )
         session.places = needs
 
-    def _full(self, session: Session, needs: Iterable[str]) -> list[str]:
+    def _full(self, session: Session, needs: Needs) -> dict[str, int]:
+        """The servers without a free place, with the number that holds."""
         others = [
             s
             for s in self.sessions.values()
             if s is not session and s.state != "closed"
         ]
-        return sorted(
-            at
-            for at in needs
-            if at in self.limits
-            and sum(at in other.places for other in others) >= self.limits[at]
-        )
+        full = {}
+        for at, own in sorted(needs.items()):
+            taken = [other.places[at] for other in others if at in other.places]
+            limit = _smaller(self.limits.get(at), own, *taken)
+            if limit is not None and len(taken) >= limit:
+                full[at] = limit
+        return full

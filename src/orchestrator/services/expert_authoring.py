@@ -47,7 +47,15 @@ from orchestrator.services.expert_catalog_contracts import (
     DefaultModels,
     PrefetchRosterRefs,
 )
+from orchestrator.services.live.voices import (
+    is_voice_expert,
+    refuse_missing_voice_models,
+    refuse_unusable_voice,
+    refuse_voice_as_expert,
+    voice_engines,
+)
 from shared.hidden_credentials import hide_transport_credentials
+from shared.runtime.live.live_block import is_live
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +172,20 @@ def _refuse_empty_todo_templates(config: Any, source: dict[str, Any]) -> None:
         config_name=source.get("harness_config_name"),
         asset_name=source.get("harness_asset_name"),
         layers=source.get("harness_config_layers") or [],
+    )
+
+
+async def _refuse_unusable_voice(
+    store: Any, config: Any, prompts: Any, *, name: str, source: dict[str, Any]
+) -> None:
+    """422 when the saved Expert is a voice, or its roster holds one, that
+    cannot be used: a field that belongs elsewhere, texts that cannot fit, a
+    model that is gone or off (the save's grants say whether it is open to the
+    author). ``source`` names the private layers the row keeps."""
+    layers = source.get("harness_config_layers") or []
+    refuse_unusable_voice(config, prompts, layers=layers)
+    await refuse_missing_voice_models(
+        store, voice_engines(config, name=name, layers=layers)
     )
 
 
@@ -315,6 +337,9 @@ class ExpertAuthoringService:
             refuse_hidden_values(body.config, field="config")
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
+            await _refuse_unusable_voice(
+                self.store, body.config, body.prompts, name=body.name, source={}
+            )
             await self.catalog.require_visible_roster_refs(body.config, user=user)
             await self.catalog.require_visible_skill_refs(body.config, user=user)
         await write_policy.enforce_save(body.config or {}, user=user)
@@ -379,6 +404,20 @@ class ExpertAuthoringService:
             _refuse_empty_todo_templates(body.config, existing)
             await self.catalog.require_visible_roster_refs(body.config, user=user)
             await self.catalog.require_visible_skill_refs(body.config, user=user)
+            await _refuse_unusable_voice(
+                self.store,
+                body.config,
+                body.prompts if body.prompts is not None else existing.get("prompts"),
+                name=existing["name"],
+                source=existing,
+            )
+            await self._refuse_change_of_kind(existing, body.config)
+        elif body.prompts:
+            refuse_unusable_voice(
+                existing.get("config"),
+                body.prompts,
+                layers=existing.get("harness_config_layers") or [],
+            )
         await write_policy.enforce_save(body.config or {}, user=user)
         fields = body.model_dump(exclude_unset=True)
         if "tags" in fields:
@@ -396,6 +435,30 @@ class ExpertAuthoringService:
                 actor_user_id=str(user["id"]),
             )
         return updated
+
+    async def _refuse_change_of_kind(
+        self, existing: dict[str, Any], config: dict[str, Any]
+    ) -> None:
+        """409 when an expert in use becomes a voice, or a voice an expert: what
+        names it could no longer run. The same list as for a deletion."""
+        was, becomes = is_voice_expert(existing), is_live(config)
+        if was == becomes:
+            return
+        blockers = await self.store.expert_delete_blockers(str(existing["id"]))
+        if blockers:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": (
+                        "Expert is in use and cannot become a voice; repoint or "
+                        "remove these first"
+                        if becomes
+                        else "Voice is in use and cannot become an ordinary expert; "
+                        "repoint or remove these first"
+                    ),
+                    "blockers": blockers,
+                },
+            )
 
     async def delete_expert(
         self, expert_id: str, *, user: dict[str, Any]
@@ -469,6 +532,13 @@ class ExpertAuthoringService:
             src["config"], src, expert_type=src.get("expert_type")
         )
         _refuse_empty_todo_templates(src["config"], src)
+        await _refuse_unusable_voice(
+            self.store,
+            src["config"],
+            src.get("prompts"),
+            name=src["name"],
+            source=src,
+        )
         # The copier must see the skills the copy names (expert_skills.md D3).
         await self.catalog.require_visible_skill_refs(src["config"], user=user)
         # Fifth of five expert-write routes. The other four call
@@ -537,6 +607,9 @@ class ExpertAuthoringService:
             refuse_hidden_values(body.config, field="config")
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
+            await _refuse_unusable_voice(
+                self.store, body.config, body.prompts, name=body.name, source={}
+            )
             await self.catalog.require_visible_roster_refs(body.config, user=user)
             await self.catalog.require_visible_skill_refs(body.config, user=user)
         await write_policy.enforce_save(body.config or {}, user=user)
@@ -622,6 +695,9 @@ class ExpertAuthoringService:
                 detail="Your administrator has disabled personal default experts",
             )
         try:
+            target = await self.store.get_expert_by_id(body.expert_id)
+            if target and str(target.get("owner_id")) == uid:
+                refuse_voice_as_expert(target)
             await self.store.set_user_expert_default(
                 user_id=uid, expert_type=expert_type, expert_id=body.expert_id
             )
@@ -695,6 +771,7 @@ class ExpertAuthoringService:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             source = db_expert_to_bundle_src(selection.expert)
 
+        refuse_voice_as_expert(source)
         source["config"] = self.catalog.validate_expert_fragment(
             source.get("config") or {}
         )
@@ -757,6 +834,7 @@ class ExpertAuthoringService:
         target = await self.store.get_expert_by_id(body.expert_id)
         if not target:
             raise HTTPException(status_code=404, detail="Expert not found")
+        refuse_voice_as_expert(target)
         if target.get("expert_type") != expert_type:
             raise HTTPException(
                 status_code=422, detail="Expert type does not match default slot"
@@ -821,6 +899,7 @@ class ExpertAuthoringService:
         )
         if not visible:
             raise HTTPException(status_code=404, detail="Expert not found")
+        refuse_voice_as_expert(visible)
         try:
             await self.store.set_project_default_expert(
                 project_id=project_id,

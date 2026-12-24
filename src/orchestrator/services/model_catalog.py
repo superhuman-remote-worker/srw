@@ -650,8 +650,29 @@ class ModelCatalogService:
         # capability its first model.
         await try_auto_pin_required_defaults(self.store)
         manifest, endpoints = await self._provenance_context()
-        return self._serialize_catalog_model(
+        updated = self._serialize_catalog_model(
             row, manifest=manifest, endpoints=endpoints
+        )
+        renamed = "model_id" in fields and existing["model_id"] != row["model_id"]
+        if fields.get("enabled") is False or renamed:
+            warning = await self._voices_left_without(existing or row)
+            if warning:
+                updated["warning"] = warning
+        return updated
+
+    async def _voices_left_without(self, row: Mapping[str, Any]) -> str | None:
+        """Which voices can no longer speak without this live voice model."""
+        if "live_voice" not in (row.get("capabilities") or []):
+            return None
+        from orchestrator.services.live.voice_uses import uses_of_voice_model
+
+        uses = await uses_of_voice_model(self.store, row["model_id"])
+        if not uses:
+            return None
+        named = ", ".join(f"{use['label']} ({use['type']})" for use in uses)
+        return (
+            f"These speak with {row['model_id']} and can no longer: {named}. Their "
+            "live jobs will fail until another model is chosen."
         )
 
     async def _refuse_restricting(self, model_id: str, capabilities: list[str]) -> None:
@@ -737,18 +758,20 @@ class ModelCatalogService:
             if pin == existing["model_id"]:
                 referencing_kinds.append(kind)
 
+        voices = await self._voices_left_without(existing)
         deleted = await self.store.delete_model(catalog_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Catalog row not found")
+        pins = (
+            f"Default-model pin(s) referenced this row: {referencing_kinds}. "
+            "Resolver falls back to first-enabled-alphabetical until repinned."
+            if referencing_kinds
+            else None
+        )
         return {
             "status": "deleted",
             "id": catalog_id,
-            "warning": (
-                f"Default-model pin(s) referenced this row: {referencing_kinds}. "
-                "Resolver falls back to first-enabled-alphabetical until repinned."
-                if referencing_kinds
-                else None
-            ),
+            "warning": " ".join(text for text in (pins, voices) if text) or None,
         }
 
     async def test_catalog_model(self, catalog_id: str) -> dict[str, Any]:
