@@ -44,6 +44,11 @@ from shared.runtime.core.tool_policy import (
     assert_tool_policy_canonical,
     normalize_tool_policy,
 )
+from shared.request_fields import (
+    read_request_fields,
+    request_fields_route_problem,
+    with_request_fields,
+)
 from shared.runtime.llm.reasoning_chat import ReasoningChatOpenAI
 from shared.tls_pinning import TlsPin, pin_applies
 from shared.tool_catalog.names import SKILL_TOOL_NAME
@@ -571,6 +576,7 @@ LLM_INHERITED_KEYS = (
     "max_request_image_bytes",
     "max_request_images",
     "served_model",
+    "request_fields",
     "tls_pinned_cert",
 )
 
@@ -2129,6 +2135,8 @@ class PhaseLLMOverride:
     extra_headers: Optional[Dict[str, str]] = None
     # The string this phase's catalog row sends upstream (LLMConfig.served_model).
     served_model: Optional[str] = None
+    # The request fields of this phase's catalog row (LLMConfig.request_fields).
+    request_fields: Optional[Dict[str, Any]] = None
     # The endpoint's pinned certificate (LLMConfig.tls_pinned_cert).
     tls_pinned_cert: Optional[str] = None
 
@@ -2197,6 +2205,13 @@ class LLMConfig:
     # None = send ``model`` (minus a routing prefix), and a dispatch writes
     # None to clear it on a session model switch. See ``wire_model_name``.
     served_model: Optional[str] = None
+    # The catalog row's own request fields (``params_json.request_fields``,
+    # shared.request_fields): ``{"service_tier": "ultrafast"}`` for OpenAI,
+    # ``{"speed": "fast"}`` for Anthropic. Injected at DISPATCH from that row,
+    # like ``served_model``, never set from YAML and never put in
+    # ``extra_body``. The factories send them last, so the row wins over the
+    # family, the expert and the job; a factory that can't send them refuses.
+    request_fields: Optional[Dict[str, Any]] = None
     # The endpoint's pinned certificate as ``TlsPin.wire`` (one-line base64
     # DER), injected at DISPATCH next to ``base_url`` from the endpoint row —
     # never set from YAML. Kept opaque here; the chat factories parse it and
@@ -2293,6 +2308,20 @@ class LLMConfig:
         else:
             served_model = self.served_model
 
+        # The request fields belong to the catalog row of the model: another
+        # model brings its own (dispatch wrote them) or none. On the same
+        # model an overlay's value was not written by dispatch and is ignored,
+        # and the parent's do not follow the model to another address.
+        if override.model is not None and override.model != self.model:
+            request_fields = override.request_fields
+        elif (
+            override.base_url is not None
+            and not same_endpoint(override.base_url, self.base_url)
+        ) or (override.provider is not None and override.provider != self.provider):
+            request_fields = None
+        else:
+            request_fields = self.request_fields
+
         # A pin belongs to its endpoint, like the key: it follows the base URL.
         if override.tls_pinned_cert is not None:
             tls_pinned_cert = override.tls_pinned_cert
@@ -2347,6 +2376,7 @@ class LLMConfig:
             if override.extra_headers is not None
             else self.extra_headers,
             served_model=served_model,
+            request_fields=request_fields,
             tls_pinned_cert=tls_pinned_cert,
             replay_reasoning_content=self.replay_reasoning_content,
             compaction=self.compaction,
@@ -2931,6 +2961,8 @@ class AuxiliaryConfig:
     # The aux row's upstream model string (LLMConfig.served_model), injected
     # at dispatch; threaded for the same reason as ``extra_headers``.
     served_model: Optional[str] = None
+    # The aux row's request fields (LLMConfig.request_fields), likewise.
+    request_fields: Optional[Dict[str, Any]] = None
     # The aux row's endpoint pin (LLMConfig.tls_pinned_cert), injected at dispatch.
     tls_pinned_cert: Optional[str] = None
     temperature: float = 0.0
@@ -3209,6 +3241,7 @@ def _parse_phase_override(data: Optional[Dict[str, Any]]) -> Optional[PhaseLLMOv
         extra_body=data.get("extra_body"),
         extra_headers=data.get("extra_headers"),
         served_model=data.get("served_model"),
+        request_fields=read_request_fields(data.get("request_fields")),
         tls_pinned_cert=data.get("tls_pinned_cert"),
     )
 
@@ -3250,6 +3283,7 @@ def _parse_llm_config(llm_data: Dict[str, Any]) -> LLMConfig:
         extra_body=llm_data.get("extra_body"),
         extra_headers=llm_data.get("extra_headers"),
         served_model=llm_data.get("served_model"),
+        request_fields=read_request_fields(llm_data.get("request_fields")),
         tls_pinned_cert=llm_data.get("tls_pinned_cert"),
         replay_reasoning_content=llm_data.get("replay_reasoning_content"),
         compaction=llm_data.get("compaction"),
@@ -3585,6 +3619,7 @@ def _parse_auxiliary_config(data: Dict[str, Any]) -> AuxiliaryConfig:
         provider=data.get("provider"),
         extra_headers=data.get("extra_headers"),
         served_model=data.get("served_model"),
+        request_fields=read_request_fields(data.get("request_fields")),
         tls_pinned_cert=data.get("tls_pinned_cert"),
         temperature=data.get("temperature", 0.0),
         max_iterations=data.get("max_iterations", 15),
@@ -4694,6 +4729,8 @@ def create_llm(
     else:
         provider = "openai"
 
+    _refuse_unsent_request_fields(config, provider)
+
     if provider == "anthropic" or _claude_native_via_proxy(config, provider):
         llm = _create_anthropic_llm(config, limits)
     elif provider == "google":
@@ -4739,6 +4776,7 @@ def build_auxiliary_llm_config(
         provider=aux.provider,
         extra_headers=aux.extra_headers,
         served_model=aux.served_model,
+        request_fields=aux.request_fields,
         tls_pinned_cert=aux.tls_pinned_cert,
         temperature=aux.temperature,
         reasoning_level=aux.reasoning_level,
@@ -4997,6 +5035,34 @@ def _refuse_tls_pin(config: LLMConfig, provider: str) -> None:
         )
 
 
+def _refuse_unsent_request_fields(config: LLMConfig, provider: str) -> None:
+    """Refuse a row's request fields on a route whose client drops them.
+
+    Saving such a catalog row is refused already. One that got there another
+    way must not run without its fields, at another price and without a word.
+    """
+    if not config.request_fields:
+        return
+    problem = request_fields_route_problem(
+        provider,
+        via_subscription_proxy=bool(
+            config.base_url and _is_codex_proxy_url(config.base_url)
+        ),
+    )
+    if problem is not None:
+        raise ValueError(
+            f"Model {config.model!r} has request fields "
+            f"({', '.join(sorted(config.request_fields))}). {problem}"
+        )
+
+
+def _request_fields_note(config: LLMConfig) -> str:
+    """The factory log's request fields, by name: empty without any."""
+    if not config.request_fields:
+        return ""
+    return f", request_fields={sorted(config.request_fields)}"
+
+
 def _tls_pin_note(pin: Optional[TlsPin]) -> str:
     """The factory log's pin field: empty without a pin."""
     return f", tls_pin={pin.sha256}" if pin is not None else ""
@@ -5186,6 +5252,9 @@ def _create_openai_llm(
     if claude_via_proxy and "reasoning_effort" in model_kwargs:
         extra_body.setdefault("include_reasoning", True)
 
+    # The catalog row's own fields last: its price hangs on them.
+    extra_body = with_request_fields(extra_body, config.request_fields)
+
     # Add timeout if specified
     if config.timeout is not None:
         llm_kwargs["timeout"] = _resolve_timeout(config, limits)
@@ -5288,7 +5357,7 @@ def _create_openai_llm(
         f"max_retries={config.max_retries}, max_context_tokens={max_context_tokens or 'default'}, "
         f"max_tokens={max_tokens}, reasoning={reasoning_mode}, keys={key_info}, "
         f"headers={sorted(config.extra_headers) if config.extra_headers else 'none'}"
-        f"{_tls_pin_note(tls_pin)}"
+        f"{_request_fields_note(config)}{_tls_pin_note(tls_pin)}"
     )
 
     return llm
@@ -5306,6 +5375,16 @@ _CLAUDE_MODEL_RE = re.compile(
 )
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 _CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27"
+# Fast mode (``speed: "fast"``) is a plain field on the models that have it,
+# except on Claude Opus 5, where it is a research preview behind this header
+# (platform.claude.com/docs/en/build-with-claude/fast-mode, 2026-12-24).
+_FAST_MODE_BETA = "fast-mode-2026-02-01"
+
+
+def _is_claude_opus_5(model: str) -> bool:
+    """Claude Opus 5 itself, dated ids included, not 5.5 or 5.6."""
+    match = _CLAUDE_MODEL_RE.match(model.lower())
+    return bool(match and match.group(1, 2) == ("opus", "5") and not match.group(3))
 
 
 def _claude_native_via_proxy(config: LLMConfig, provider: str) -> bool:
@@ -5436,6 +5515,10 @@ def _create_anthropic_llm(
         for beta in headers.pop(key).split(","):
             if beta.strip() and beta.strip() not in betas:
                 betas.append(beta.strip())
+    if (config.request_fields or {}).get("speed") == "fast" and _is_claude_opus_5(
+        wire_model_name(config)
+    ):
+        betas.append(_FAST_MODE_BETA)
     llm_kwargs["betas"] = betas
     if headers:
         llm_kwargs["default_headers"] = headers
@@ -5452,6 +5535,14 @@ def _create_anthropic_llm(
     if not via_proxy and family_of(config.model).startswith("claude"):
         llm_kwargs["model_kwargs"] = {"cache_control": {"type": "ephemeral"}}
         prompt_cache = "requested"
+
+    # The catalog row's own fields. As the SDK's `extra_body` they reach the
+    # request whatever the SDK's typed signature knows, and replace a field
+    # of the same name: the row wins, because its price hangs on them.
+    if config.request_fields:
+        llm_kwargs.setdefault("model_kwargs", {})["extra_body"] = with_request_fields(
+            None, config.request_fields
+        )
 
     if tls_pin is not None:
         # langchain-anthropic takes no http_client and shares one per base URL
@@ -5470,7 +5561,7 @@ def _create_anthropic_llm(
         f"max_tokens={llm_kwargs['max_tokens']}, reasoning={reasoning_mode}, "
         f"betas={betas}, headers={sorted(headers) if headers else 'none'}, "
         f"prompt_cache={prompt_cache}"
-        f"{_tls_pin_note(tls_pin)}"
+        f"{_request_fields_note(config)}{_tls_pin_note(tls_pin)}"
     )
 
     return llm
@@ -5801,6 +5892,9 @@ def _create_openrouter_llm(
         if config.prompt_cache_key:
             extra_body.setdefault("session_id", config.prompt_cache_key)
 
+    # The catalog row's own fields last: its price hangs on them.
+    extra_body = with_request_fields(extra_body, config.request_fields)
+
     # Build kwargs for ReasoningChatOpenAI
     llm_kwargs = {
         "model": model,
@@ -5899,7 +5993,7 @@ def _create_openrouter_llm(
         f"max_retries={config.max_retries}, max_context_tokens={max_context_tokens or 'default'}, "
         f"max_tokens={max_tokens}, reasoning={reasoning_mode}, keys={key_info}, "
         f"prompt_cache={'requested' if 'cache_control' in extra_body else 'provider'}"
-        f"{_tls_pin_note(tls_pin)}"
+        f"{_request_fields_note(config)}{_tls_pin_note(tls_pin)}"
     )
 
     return llm

@@ -535,6 +535,7 @@ def overlay_live_llm(child_llm: Any, live: Any) -> Any:
         "max_request_image_bytes",
         "max_request_images",
         "served_model",
+        "request_fields",
         "tls_pinned_cert",
     ):
         value = getattr(live, key, None)
