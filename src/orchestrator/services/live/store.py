@@ -28,6 +28,8 @@ from shared.runtime.live.webhook import IncomingCall, sip_uri_user
 #: The session lease a pod holds while it acts for a session (renewed every
 #: 10 s by the pod).
 LEASE_SECONDS = 30
+#: A live job in one of these may still join its talk.
+JOINING_JOB_STATUSES = ("created", "processing", "paused")
 #: Ids of the appends the pod makes itself: adoption must not repeat them.
 POD_EVENT_PREFIXES = ("srw_greeting_", "srw_fallback_", "srw_max_duration_")
 SESSION_FIELDS = (
@@ -369,6 +371,17 @@ class LiveSessionStore:
                 owner,
             )
         return until is not None, until
+
+    async def job_over(self, job_id: Any) -> bool:
+        """Whether a session's job will never join it: it is gone, or in no
+        status in which it waits for an agent or runs."""
+        if job_id is None:
+            return True
+        async with self.db.acquire() as conn:
+            status = await conn.fetchval(
+                "SELECT status FROM jobs WHERE id=$1", UUID(str(job_id))
+            )
+        return status not in JOINING_JOB_STATUSES
 
     async def adoptable(self, connector_id: Any, identity_id: Any) -> list[dict]:
         """The connector's active sessions no other pod holds: a restarted

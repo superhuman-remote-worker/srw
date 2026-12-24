@@ -280,10 +280,12 @@ class LiveExchange:
         owned, until = await self.sessions.lease(
             session_id, pod.identity_id, release=body.release
         )
-        return LiveOutcome(
-            200,
-            {"owned": owned, "lease_until": until.isoformat() if until else None},
-        )
+        answer = {"owned": owned, "lease_until": until.isoformat() if until else None}
+        if owned:
+            # The pod asks every 10 s: while the job is on its way the voice asks
+            # for patience, and one that is over answers nobody.
+            answer["job_over"] = await self.sessions.job_over(session.get("job_id"))
+        return LiveOutcome(200, answer)
 
     async def adopt(self, pod: LivePod) -> LiveOutcome:
         sessions = await self.sessions.adoptable(pod.connector_id, pod.identity_id)

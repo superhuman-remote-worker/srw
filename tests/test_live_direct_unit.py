@@ -160,8 +160,9 @@ class TestHandOff:
             **PAGE_HANDOFF,
             "accepted_at": accepted_at,
             "idle_instruction": sent["idle_instruction"],
+            "waiting_instruction": sent["waiting_instruction"],
         }
-        assert sent["idle_instruction"]
+        assert sent["idle_instruction"] and sent["waiting_instruction"]
         # The shape of the file's time, which the driver reads.
         shape = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?\+00:00"
         assert re.fullmatch(shape, accepted_at)

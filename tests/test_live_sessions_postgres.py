@@ -1528,6 +1528,40 @@ class TestLiveExchange:
         outcome = await line.exchange.lease(pod, sid, LeaseBody(release=True))
         assert outcome.body == {"owned": False, "lease_until": None}
 
+    @pytest.mark.asyncio
+    async def test_the_lease_says_whether_the_job_can_still_join(self, db, store, line):
+        """The pod renews it every 10 s: so it learns that the job a person
+        waits for has failed, and stops saying that it takes a moment."""
+        pod = await line.exchange.pod(line.token)
+        session = await _active(store, line.connector)
+        sid = str(session["id"])
+        job = await _job(db, line.owner, line.project)
+        async with db.acquire() as conn:
+            await store.bind_job(conn, sid, job)
+        said = {}
+        for status in (
+            "created processing paused reviewing pending_review completed failed "
+            "cancelled"
+        ).split():
+            async with db.acquire() as conn:
+                await conn.execute(
+                    "UPDATE jobs SET status = $2 WHERE id = $1", UUID(job), status
+                )
+            outcome = await line.exchange.lease(pod, sid, LeaseBody())
+            assert outcome.body["owned"] is True
+            said[status] = outcome.body["job_over"]
+        # It waits for an agent, starts, or was put back to wait for one. A job
+        # in review has ended its work without the talk.
+        assert [status for status in said if not said[status]] == [
+            "created",
+            "processing",
+            "paused",
+        ]
+        async with db.acquire() as conn:
+            await conn.execute("UPDATE live_sessions SET job_id = NULL")
+        outcome = await line.exchange.lease(pod, sid, LeaseBody())
+        assert outcome.body["owned"] is True and outcome.body["job_over"] is True
+
 
 # =============================================================================
 # The HTTP adapters (routers/live.py) on the real store
