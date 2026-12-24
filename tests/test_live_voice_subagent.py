@@ -722,6 +722,91 @@ class TestLiveSubagent:
         await runtime.close()
 
 
+def lookup_tool(answer: str):
+    """An ordinary tool of the job, such as one of an MCP server."""
+    from langchain_core.tools import StructuredTool
+
+    async def room_rate(room: str) -> str:
+        """The rate of a room."""
+        return f"{room}: {answer}"
+
+    return StructuredTool.from_function(coroutine=room_rate, name="room_rate")
+
+
+async def run_step(ctx, tools, *calls) -> Dict[str, str]:
+    """One step of the job: its calls through the worker's real tool node.
+    Returns each tool's answer by name."""
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langgraph.graph import END, START, StateGraph
+
+    from agent.core.state import UniversalAgentState
+    from agent.graph import create_audited_tool_node
+    from agent.tools.delegation import create_delegation_tools
+    from shared.runtime.core.loader import LimitsConfig
+
+    node = create_audited_tool_node(
+        [*create_delegation_tools(ctx, ["message_agent", "wait_agent"]), *tools],
+        SimpleNamespace(
+            agent_id="desk", limits=LimitsConfig(), llm=SimpleNamespace(model=None)
+        ),
+        tool_context=ctx,
+    )
+    graph = StateGraph(UniversalAgentState)
+    graph.add_node("tools", node)
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    step = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": name, "id": f"c{number}", "args": args}
+            for number, (name, args) in enumerate(calls)
+        ],
+    )
+    result = await graph.compile().ainvoke(
+        {
+            "messages": [step],
+            "job_id": "parent-job",
+            "iteration": 1,
+            "is_strategic_phase": False,
+            "phase_number": 0,
+            "metadata": {},
+        }
+    )
+    return {
+        message.name: str(message.content)
+        for message in result["messages"]
+        if isinstance(message, ToolMessage)
+    }
+
+
+class TestStepsOfALookup:
+    """What one step of the job may do while a person waits
+    (browser_live_talk §4.6)."""
+
+    @pytest.mark.asyncio
+    async def test_the_holding_line_and_the_lookup_are_one_step(self, tmp_path, pod):
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+
+        answers = await run_step(
+            ctx,
+            [lookup_tool("81 euros")],
+            ("message_agent", {"handle": handle, "message": "Say: One moment."}),
+            ("room_rate", {"room": "Room 7"}),
+        )
+
+        assert answers["room_rate"] == "Room 7: 81 euros"
+        assert json.loads(answers["message_agent"])["result"] == "steered"
+        (append,) = pod.session(sid).appends
+        assert append["text"] == "Say: One moment."
+        await runtime.close()
+
+
 class TestSessionStates:
     @pytest.mark.asyncio
     async def test_a_handoff_still_on_its_way_is_retried(self, tmp_path, pod):

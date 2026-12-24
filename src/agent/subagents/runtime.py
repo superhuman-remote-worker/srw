@@ -2550,6 +2550,12 @@ class SubagentRuntime:
             handle = self._live_successors[handle]
         return handle
 
+    def is_live_voice(self, handle: Any) -> bool:
+        """Whether ``handle`` names a live voice child of this parent. A
+        message to one starts no child and waits for nothing."""
+        run = self._background.get(self._live_handle(str(handle or "").strip()))
+        return run is not None and is_live_entry(run.entry)
+
     def has_completion_blockers(self) -> bool:
         """True while work or a locally undrained committed report remains."""
         return bool(self._background_backlog_locked())

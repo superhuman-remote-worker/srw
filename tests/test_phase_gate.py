@@ -664,6 +664,93 @@ class TestDelegationBatch:
             "it in the next turn — delegation runs in a turn of its own"
         )
 
+    @staticmethod
+    def _with_children(**live: bool) -> MagicMock:
+        """A parent whose runtime knows ``handle -> is it a live voice``."""
+        ctx = tool_context()
+        ctx.subagent_runtime.is_live_voice = lambda handle: live.get(handle, False)
+        return ctx
+
+    @staticmethod
+    def _echoing(tool_node) -> None:
+        """The ToolNode answers every call it is given with ``ran``."""
+
+        async def run(node_input):
+            calls = node_input["messages"][-1].tool_calls
+            return {"messages": [result_for(c["name"], c["id"], "ran") for c in calls]}
+
+        tool_node.ainvoke = run
+
+    @pytest.mark.asyncio
+    async def test_a_message_to_the_live_voice_runs_beside_a_lookup(self, tool_node):
+        """It starts no child and waits for nothing: the line that bridges the
+        wait and the lookup it announces fit into one step."""
+        self._echoing(tool_node)
+        ctx = self._with_children(voice=True)
+        audited = create_audited_tool_node(
+            [tool("message_agent"), tool("web_search")], FakeConfig(), tool_context=ctx
+        )
+        result = await audited(
+            state(
+                [
+                    tc("message_agent", "c1", {"handle": "voice", "message": "Wait"}),
+                    tc("web_search", "c2", {"query": "q"}),
+                ],
+                is_strategic=False,
+                phase_number=4,
+            )
+        )
+        assert [m.content for m in tool_messages(result)] == ["ran", "ran"]
+        # An ordinary batch, behind the ordinary watchdog.
+        ctx.subagent_runtime.begin_batch.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "companion",
+        [
+            # Not the live voice: this message may revive a finished child.
+            tc("message_agent", "c1", {"handle": "probe", "message": "Go on"}),
+            tc("wait_agent", "c1", {"handle": "voice"}),
+            tc("delegate_agent", "c1", {"prompt": "x", "subagent_type": "e"}),
+        ],
+        ids=["message-to-a-child", "wait", "delegate"],
+    )
+    async def test_what_starts_or_waits_for_a_child_keeps_its_own_turn(
+        self, tool_node, companion
+    ):
+        """Also when a message to the live voice is in the same batch."""
+        self._echoing(tool_node)
+        audited = create_audited_tool_node(
+            [
+                tool(name)
+                for name in (
+                    "message_agent",
+                    "wait_agent",
+                    "delegate_agent",
+                    "web_search",
+                )
+            ],
+            FakeConfig(),
+            tool_context=self._with_children(voice=True, probe=False),
+        )
+        result = await audited(
+            state(
+                [
+                    dict(companion),
+                    tc("message_agent", "c2", {"handle": "voice", "message": "Wait"}),
+                    tc("web_search", "c3", {"query": "q"}),
+                ],
+                is_strategic=False,
+                phase_number=4,
+            )
+        )
+        by_id = {m.tool_call_id: m.content for m in tool_messages(result)}
+        assert by_id["c1"] == by_id["c2"] == "ran"
+        assert by_id["c3"] == (
+            f"Not executed: `web_search` was batched with {companion['name']}; "
+            "re-issue it in the next turn — delegation runs in a turn of its own"
+        )
+
 
 class TestStrategicTools:
     """``phase_settings.strategic_tools`` opens named tactical tools in the
