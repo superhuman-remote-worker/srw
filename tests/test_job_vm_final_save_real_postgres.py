@@ -1606,15 +1606,14 @@ async def test_the_background_finishes_the_delete_of_an_unsaved_silent_vm(
             await _delete_by_person(db, controller, owner)
         return refused.value.detail["code"]
 
-    if owns_disk and machine == "unreachable":
-        assert await deleted_by_person() == "vm_stop_needs_help"
-        controller.vmi_present = False
     assert await deleted_by_person() == "vm_stop_unproven"
     for _ in range(2):
         await _ticks(db, owner, reconciler, 2)
         assert await background(limit=50) == 0
     assert await _all_admissions(db, owner) == [("job_terminal_vm_release", None)]
-    assert controller.disk_present
+    # A disk that the VM owns went with it. The Job's row waits for the proof.
+    assert controller.disk_present is not owns_disk
+    assert await deleted_by_person() == "vm_stop_unproven"
 
     await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
     assert await background(limit=50) == 1
@@ -1629,6 +1628,195 @@ async def test_the_background_finishes_the_delete_of_an_unsaved_silent_vm(
     # The Job itself goes with the person's next Delete.
     assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
     assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
+
+
+async def _silent_vm_given_up(db, monkeypatch, began, *, owns_disk=False):
+    """A charged VM that does not answer. The reaper has begun to keep its disk."""
+    owner, controller, reconciler, store = await _charged_job(
+        db, monkeypatch, status=None
+    )
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    # The real one: it asks the controller, as the end of every clean-up does.
+    del controller.attest_vm_cleanup_stop
+    await controller.query_status(str(owner))
+    controller.owns_disk = owns_disk
+    [manager] = reconciler.managers
+    manager._tcp_probe = AsyncMock(return_value=False)
+    source = "lifecycle_vm_delete"
+    if began == "after_its_end":
+        source = "job_terminal_vm_release"
+        await _set_status(db, owner, "failed")
+        await _ticks(db, owner, reconciler, 7)
+    else:
+        await _set_vm(db, owner, snapshot_attempts=5)
+        await reconciler.tick()
+    # The reaper leaves an ended Job alone when the disk would go with its VM.
+    none = began == "after_its_end" and owns_disk
+    assert await _all_admissions(db, owner) == ([] if none else [(source, None)])
+    await _set_status(db, owner, "failed")
+    return owner, controller, reconciler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owns_disk", [False, True])
+@pytest.mark.parametrize("began", ["while_it_waited", "after_its_end"])
+async def test_a_delete_finishes_a_silent_vm_that_the_reaper_had_begun(
+    charged_db, monkeypatch, began, owns_disk
+):
+    """With its charge, and with the row of the Job.
+
+    PostgreSQL would not let the Delete purge a disk that the first one kept.
+    """
+    db = charged_db
+    owner, controller, reconciler = await _silent_vm_given_up(
+        db, monkeypatch, began, owns_disk=owns_disk
+    )
+
+    for _ in range(2):
+        with pytest.raises(HTTPException) as refused:
+            await _delete_by_person(db, controller, owner)
+        assert refused.value.detail["code"] == "vm_stop_unproven"
+        assert await _all_admissions(db, owner) == [("job_terminal_vm_release", None)]
+        await _ticks(db, owner, reconciler, 2)
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+
+    assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
+    assert not controller.disk_present
+    assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
+    assert await db.fetchval("SELECT state FROM vm_resource_reservations") == "released"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("began", ["while_it_waited", "after_its_end"])
+async def test_a_delete_that_crosses_the_end_of_a_keep_takes_the_disk(
+    charged_db, monkeypatch, began
+):
+    """The click comes between the proof of the keep and its record of the disk."""
+    db = charged_db
+    owner, controller, reconciler = await _silent_vm_given_up(db, monkeypatch, began)
+    await _ticks(db, owner, reconciler, 2)
+    controls = _controls(db, controller)
+    await controls.reconcile_terminal_vm_cleanups(limit=50)
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    release, crossed = controller.release_vm_captured, []
+
+    async def clicked_meanwhile(*args, **kwargs):
+        controller.release_vm_captured = AsyncMock(side_effect=OSError)
+        try:
+            outcome = await release(*args, **kwargs)
+            assert outcome.disposition == "completed" and not kwargs["purge_disk"]
+            with pytest.raises(HTTPException):
+                await _delete_by_person(db, controller, owner)
+            crossed.append(await _all_admissions(db, owner))
+        finally:
+            controller.release_vm_captured = release
+        return outcome
+
+    controller.release_vm_captured = clicked_meanwhile
+    if began == "after_its_end":
+        await controls.reconcile_terminal_vm_cleanups(limit=50)
+    else:
+        await reconciler.managers[0].settle_open_deletes()
+    assert crossed == [[("job_terminal_vm_release", None)]]
+    assert controller.disk_present
+
+    assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
+    assert not controller.disk_present
+    assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
+    assert await db.fetchval("SELECT state FROM vm_resource_reservations") == "released"
+
+
+@pytest.mark.asyncio
+async def test_a_delete_goes_on_where_the_minute_pass_gave_up(db, monkeypatch):
+    """Its keep is bound to the marker of the Job's end, and the node is lost."""
+    owner, identity, controller = await _ended_job(db, "processing")
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", owner)
+    _manager, _reconciler, store = _start(db, controller)
+    store.works = False
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    await controller.query_status(str(owner))
+    await _set_status(db, owner, "completed")
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{_job_terminal_vm_cleanup}',"
+        "jsonb_build_object('version',1,'source','approve',"
+        "'provision_generation',$2::text)) WHERE id=$1",
+        owner,
+        identity["generation"],
+    )
+    controller.lost = {"node-a"}
+    background = _controls(db, controller).reconcile_terminal_vm_cleanups
+    for _ in range(5):
+        await _set_vm(db, owner, save_retry_at=0)
+        assert await background(limit=50) == 0
+    marker = (await _context(db, owner))["_job_terminal_vm_cleanup"]
+    assert marker["admission_id"] and controller.deletes == [{"purge_disk": False}]
+
+    async def said():
+        with pytest.raises(HTTPException) as refused:
+            await _delete_by_person(db, controller, owner)
+        return refused.value.detail
+
+    assert (await said())["code"] == "vm_stop_unproven"
+    bound = (await _context(db, owner))["_job_terminal_vm_cleanup"]
+    assert bound["admission_id"] != marker["admission_id"]
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    assert "kubectl delete node node-a" in (await said())["message"]
+    controller.removed = {"node-a"}
+    assert "about 6 minutes" in (await said())["message"]
+    assert controller.disk_present
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+
+    await said()  # The audit of the row itself needs a charged VM.
+    assert not controller.disk_present
+    assert ("job_terminal_vm_release", "completed") in await _all_admissions(db, owner)
+
+
+@pytest.mark.asyncio
+async def test_every_delete_of_a_job_on_the_shared_pool_says_how_it_stands(
+    charged_db, monkeypatch
+):
+    """The open clean-up of its VM holds back the prune of its checkpoints. The
+    Delete goes on all the same, and prunes last."""
+    db = charged_db
+    owner, controller, _reconciler, _store = await _charged_job(
+        db, monkeypatch, status=None
+    )
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", owner)
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    del controller.attest_vm_cleanup_stop
+    await controller.query_status(str(owner))
+    await _set_status(db, owner, "failed")
+    controller.lost = {"node-a"}
+
+    async def said():
+        with pytest.raises(HTTPException) as refused:
+            await _delete_by_person(db, controller, owner)
+        return refused.value.detail["message"]
+
+    assert "minutes to finish" in await said()
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    for _ in range(2):
+        assert "kubectl delete node node-a" in await said()
+    controller.lost = set()
+    assert "about 6 minutes" in await said()
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+
+    assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
+    assert not controller.disk_present
+    assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
+    assert await db.fetchval("SELECT state FROM vm_resource_reservations") == "released"
 
 
 @pytest.mark.asyncio
@@ -1868,6 +2056,7 @@ PURGES = {
     # It proves that a VM is absent, and deletes nothing.
     "vm_provisioner.VMProvisioner.prove_legacy_thread_vm_absent": OTHER,
     "vm_provisioner.VMProvisioner.release_vm_captured": CARRIES_OUT,
+    "vm_provisioner.VMProvisioner.release_vm_captured.guest_not_stopped": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.revalidate_vm_teardown_identity": CARRIES_OUT,
     "vm_thread_cleanup_refusal_recovery.recover_completed_thread_vm_refusal": DELETE,
     "vm_thread_retained_disk_purge._intent": DELETE,
@@ -1890,6 +2079,8 @@ PURGES = {
     # They take a clean-up back, and delete nothing.
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
     ".withdraw_unsent_job_terminal_purge": OTHER,
+    "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
+    ".take_back_job_vm_cleanup": OTHER,
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
     ".withdraw_unsent_job_vm_delete": OTHER,
     "vm_workspace_recovery_store"

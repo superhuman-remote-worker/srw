@@ -3510,7 +3510,7 @@ class VMController:
         ``exact_absence`` also says whether the machine is gone and whether the
         disk outlives the VM. A caller that needs the machine stopped sends the
         ``launcher_node`` back, to learn for how long that node has been in
-        contact since.
+        contact since, or that the cluster does not have it any more.
         """
         from kubernetes.client.exceptions import ApiException
 
@@ -3629,11 +3629,7 @@ class VMController:
                 **{k: v for k, v in machine.items() if v is not None},
                 **launcher,
                 **(
-                    {
-                        "launcher_node_ready_for_s": await self._node_ready_for_s(
-                            launcher_node
-                        )
-                    }
+                    await self._node_contact(launcher_node)
                     if launcher_node is not None
                     else {}
                 ),
@@ -3743,10 +3739,8 @@ class VMController:
         if exact_absence:
             result["vmi_absent"] = not vmi_observed
             result["launcher_absent"] = launcher_absent
-            if launcher_node is not None and not vmi_observed and launcher_absent:
-                result["launcher_node_ready_for_s"] = await self._node_ready_for_s(
-                    launcher_node
-                )
+            if launcher_node is not None:
+                result.update(await self._node_contact(launcher_node))
             rootdisk_known, rootdisk_pvc_uid = await self._rootdisk_pvc_probe(
                 rootdisk,
                 owner_id=rootdisk_owner,
@@ -3985,43 +3979,54 @@ class VMController:
             }
         return machine
 
-    async def _node_ready_for_s(self, launcher_node: Mapping[str, object]) -> int:
-        """Seconds that exactly this node has been Ready without a break.
+    async def _node_contact(self, launcher_node: Mapping[str, object]) -> dict:
+        """What the cluster says about exactly this node. Empty when unclear.
 
-        0 when it is not Ready, is another machine of the same name, is gone or
-        cannot be read. The start is written with the node's own clock, so a node
-        whose clock is late seems Ready for longer than it is.
+        ``launcher_node_ready_for_s``: seconds that it has been Ready without a
+        break, at least 1, and 0 only when it is not Ready. The start is written
+        with the node's own clock, so a node whose clock is late seems Ready for
+        longer than it is.
+        ``launcher_node_removed``: the cluster has no such node, or another one
+        of that name. Only its answer says so, never a failed read.
         """
         from kubernetes.client.exceptions import ApiException
 
         if self.core_api is None or not isinstance(launcher_node, Mapping):
-            return 0
+            return {}
         name = _safe_uid(launcher_node.get("name"))
         uid = _safe_uid(launcher_node.get("uid"))
         if name is None or uid is None:
-            return 0
+            return {}
         try:
             node = await asyncio.to_thread(self.core_api.read_node, name=name)
-            if _safe_uid(_metadata_value(node, "uid")) != uid:
-                return 0
+            found = _safe_uid(_metadata_value(node, "uid"))
+            if found is None:
+                return {}
+            if found != uid:
+                return {"launcher_node_removed": True}
             conditions = _object_value(_object_value(node, "status", {}), "conditions")
+            ready_for_s = 0
             for condition in conditions or []:
-                if _object_value(condition, "type") != "Ready":
+                if (
+                    _object_value(condition, "type") != "Ready"
+                    or _object_value(condition, "status") != "True"
+                ):
                     continue
-                if _object_value(condition, "status") != "True":
-                    return 0
                 since = _object_value(
                     condition, "last_transition_time"
                 ) or _object_value(condition, "lastTransitionTime")
                 if isinstance(since, str):
                     since = datetime.fromisoformat(since.replace("Z", "+00:00"))
-                return max(0, int((datetime.now(timezone.utc) - since).total_seconds()))
+                seconds = (datetime.now(timezone.utc) - since).total_seconds()
+                ready_for_s = max(1, int(seconds))
+            return {"launcher_node_ready_for_s": ready_for_s}
         except ApiException as exc:
-            if exc.status != 404:
-                log.warning("Node %s could not be read: %s", name, exc)
+            if exc.status == 404:
+                return {"launcher_node_removed": True}
+            log.warning("Node %s could not be read: %s", name, exc)
         except Exception as exc:
             log.warning("Node %s could not be read: %s", name, exc)
-        return 0
+        return {}
 
     async def _provisioning_status_evidence(
         self,

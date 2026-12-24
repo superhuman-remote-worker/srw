@@ -603,11 +603,23 @@ async def test_delete_answers_503_when_the_retry_fails_too():
 @pytest.mark.parametrize(
     ("outcome", "status", "code", "said"),
     [
-        ({"wait_s": 360}, 503, "vm_stop_unproven", "in about 6 minutes."),
-        ({"wait_s": 61}, 503, "vm_stop_unproven", "in about 2 minutes."),
-        ({"wait_s": 0}, 503, "vm_stop_unproven", "in about 1 minute."),
+        ({"wait_s": 360}, 503, "vm_stop_unproven", "in about 6 minutes to"),
+        ({"wait_s": 61}, 503, "vm_stop_unproven", "in about 2 minutes to"),
+        ({"wait_s": 0}, 503, "vm_stop_unproven", "in about 1 minute to"),
         ({"by_hand": "start"}, 409, "vm_stop_needs_help", "virtctl start agent-vm-"),
-        ({"by_hand": "stop"}, 409, "vm_stop_needs_help", "virtctl stop agent-vm-"),
+        (
+            {"by_hand": "node", "node": "node-a"},
+            409,
+            "vm_stop_needs_help",
+            "kubectl delete node node-a.",
+        ),
+        (
+            {"by_hand": "node_back", "node": "node-a"},
+            409,
+            "vm_stop_needs_help",
+            "again when the node is back.",
+        ),
+        ({"by_hand": "settle"}, 409, "vm_stop_needs_help", "An operator has to"),
         ({}, 503, None, "Workspace authority retirement is incomplete"),
     ],
 )

@@ -5490,7 +5490,8 @@ class TestLifecycleIdentityGeneration:
         # Its launcher is still there.
         ending = await status("node-a", **asked)
         assert ending["vmi_absent"] is True and ending["launcher_absent"] is False
-        assert "launcher_node_ready_for_s" not in ending
+        # Its node may have been lost meanwhile, so that is said here too.
+        assert ending["launcher_node_ready_for_s"] == pytest.approx(400, abs=2)
         assert ending["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
 
         # A list that cannot be read is not an absence.
@@ -5713,11 +5714,17 @@ class TestLifecycleIdentityGeneration:
             ({"since": 10}, 10),
             ({"since": 400, "ready": "False"}, 0),
             ({"since": 400, "ready": "Unknown"}, 0),
-            ({"since": 400, "uid": "node-uid-b"}, 0),
-            ({"since": None}, 0),
-            # The node's clock is ahead of the controller's.
-            ({"since": -30}, 0),
-            (404, 0),
+            # 0 says "not Ready". Its clock may be ahead of the controller's.
+            ({"since": 0}, 1),
+            ({"since": -30}, 1),
+            # Removed from the cluster: only the cluster's own answer says so.
+            ({"since": 400, "uid": "node-uid-b"}, "removed"),
+            (404, "removed"),
+            ({"since": 400, "uid": None}, None),
+            ({"since": None}, None),
+            (403, None),
+            (500, None),
+            (TimeoutError(), None),
         ],
         ids=[
             "ready",
@@ -5725,10 +5732,15 @@ class TestLifecycleIdentityGeneration:
             "just_back",
             "not_ready",
             "unknown",
-            "other_uid",
-            "no_time",
+            "now",
             "ahead",
+            "other_uid",
             "404",
+            "no_uid",
+            "no_time",
+            "403",
+            "500",
+            "timeout",
         ],
     )
     async def test_absent_status_says_how_long_that_node_is_ready(
@@ -5739,8 +5751,10 @@ class TestLifecycleIdentityGeneration:
             _FakeApiException(404)
         )
         controller.core_api.list_namespaced_pod.return_value = self._launchers()
-        if node == 404:
-            controller.core_api.read_node.side_effect = _FakeApiException(404)
+        if not isinstance(node, dict):
+            controller.core_api.read_node.side_effect = (
+                _FakeApiException(node) if isinstance(node, int) else node
+            )
         else:
             since = node["since"]
             if since is not None:
@@ -5761,12 +5775,18 @@ class TestLifecycleIdentityGeneration:
         )
 
         assert status["status"] == "not_found"
-        assert status["launcher_node_ready_for_s"] == pytest.approx(expected, abs=2)
-        assert type(status["launcher_node_ready_for_s"]) is int
+        assert status.get("launcher_node_removed", False) is (expected == "removed")
+        if isinstance(expected, int):
+            ready_for_s = status["launcher_node_ready_for_s"]
+            assert type(ready_for_s) is int
+            assert ready_for_s == pytest.approx(expected, abs=2)
+            assert (ready_for_s == 0) is (expected == 0)
+        else:
+            assert "launcher_node_ready_for_s" not in status
         unasked = await controller._do_status(
             job_id, PROVISION_GENERATION, exact_absence=True
         )
-        assert "launcher_node_ready_for_s" not in unasked
+        assert not {"launcher_node_ready_for_s", "launcher_node_removed"} & set(unasked)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("transport", ["http", "nats"])

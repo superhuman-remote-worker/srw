@@ -301,6 +301,10 @@ class JobCheckpointPruneNotReady(RuntimeError):
     """Final owner deletion still has durable checkpoint rows."""
 
 
+class _CheckpointPruneBlocked(RuntimeError):
+    """A clean-up or recovery of the owner's workspace holds the prune back."""
+
+
 logger = logging.getLogger(__name__)
 
 #: How long the owner's End waits for the thread row to mark itself
@@ -535,6 +539,15 @@ _CANCELLED_CREATION_GENERATION_SQL = (
     "~ '^[1-9][0-9]{0,17}$' "
     "THEN (i.lifecycle_fingerprint ->> 'cancelled_creation_generation')::bigint "
     "END"
+)
+
+# A person deletes this Job for good, and because of that the removal of its VM's
+# node counts as the VM's stop (VMProvisioner.release_vm_captured). The VM may
+# still write to its disk there, so the Job cannot go on with that disk.
+_VM_DELETE_COUNTS_REMOVED_NODE_SQL = (
+    "(COALESCE(context #> '{vm,stop_without_guest}', "
+    "context #> '{last_vm,stop_without_guest}', '{}'::jsonb) "
+    "?& ARRAY['deleted_by_person', 'removed_at'])"
 )
 
 
@@ -7884,9 +7897,10 @@ class PostgresDB:
         jobs lock order, retain the jobs row as a non-runnable cleanup anchor,
         then require all canonical checkpoint rows to be gone. The caller may
         tear down external resources and delete the jobs row only after this
-        method succeeds. A linked typed VM retention parent defers strict prune
-        until its workspace cleanup settles; the Delete service completes that
-        prune before removing the jobs row.
+        method succeeds. A linked typed VM retention parent, and an open clean-up
+        of the Job's VM that blocks it, defer strict prune until that workspace
+        cleanup settles; the Delete service completes that prune before removing
+        the jobs row.
 
         Returns ``False`` if the row no longer exists on the stateless lane.
         Strict checkpoint failures raise and deliberately leave a cancelled,
@@ -7922,7 +7936,16 @@ class PostgresDB:
                                updated_at = CURRENT_TIMESTAMP
                          WHERE id = $1
                            AND execution_lane = 'stateless'
-                        RETURNING id, context
+                        RETURNING id, context, EXISTS (
+                            SELECT 1 FROM vm_workspace_cleanup_admissions a
+                            WHERE a.owner_kind = 'job' AND a.owner_id = jobs.id
+                              AND a.completed_at IS NULL
+                              AND a.source IN (
+                                  'job_terminal_vm_release',
+                                  'lifecycle_vm_delete',
+                                  'public_vm_delete'
+                              )
+                        ) AS vm_cleanup_open
                         """,
                         job_uuid,
                     )
@@ -7968,7 +7991,13 @@ class PostgresDB:
             # Its typed retaining parent must settle before checkpoint admission.
             # Delete retries strict prune using the same persistent linked selector.
             return True
-        await self.delete_checkpoint_thread(job_id, strict=True)
+        try:
+            await self.delete_checkpoint_thread(job_id, strict=True)
+        except _CheckpointPruneBlocked:
+            if not row.get("vm_cleanup_open"):
+                raise
+            # The workspace step goes on with that clean-up, and says how long it
+            # takes or who must help. Delete prunes after that.
         return True
 
     async def pause_job(
@@ -10116,7 +10145,7 @@ class PostgresDB:
                 permit.reason or "workspace recovery unresolved",
             )
             if strict:
-                raise RuntimeError(
+                raise _CheckpointPruneBlocked(
                     "strict checkpoint prune blocked by workspace recovery authority"
                 )
             return _CheckpointPruneAuthority(allowed=False, coordinated=True)
@@ -15125,6 +15154,7 @@ class PostgresDB:
             f" AND ($2::text <> 'workspace_container' OR {container_recovery_resume_allowed_sql('context')})"
             f" AND ($2::text <> 'workspace_container' OR NOT {container_creation_in_flight_sql('context')})"
             f" AND NOT {worker_execution_held_sql('context')}"
+            f" AND ($2::text <> 'vm' OR NOT {_VM_DELETE_COUNTS_REMOVED_NODE_SQL})"
         )
         async with self.acquire() as conn:
             result = await conn.execute(query, uuid_val, key)
@@ -39389,10 +39419,12 @@ class PostgresDB:
             "public.vm_job_cancel_retention_discharged(a.cleanup_admission_id))"
         )
         # The clean-up of this end of the Job has not begun, or it was refused:
-        # the next end asks anew.
+        # the next end asks anew. A Job that goes on is not being deleted any more,
+        # so a stop from outside keeps the VM's disk again.
         cleanup_drop = (
             " - CASE WHEN context->'_job_terminal_vm_cleanup'->>'admission_id' IS NULL"
             " THEN '_job_terminal_vm_cleanup' ELSE '' END #- '{vm,deleted_by_person}'"
+            " #- '{vm,stop_without_guest,deleted_by_person}'"
         )
         context_base = "COALESCE(context, '{}'::jsonb)"
         hold_guard = ""
@@ -39438,6 +39470,7 @@ class PostgresDB:
                    {idle_exit}
                    updated_at = CURRENT_TIMESTAMP
              WHERE id = $1{lane_guard}{lifecycle_guard}{status_guard}{route_guard}{completion_guard}{control_guard}{trip_guard}{retirement_guard}{pinned_retention_guard}{hold_guard}
+               AND NOT {_VM_DELETE_COUNTS_REMOVED_NODE_SQL}
                AND NOT EXISTS (
                    SELECT 1 FROM vm_idle_operations idle
                    WHERE idle.owner_kind='job' AND idle.owner_id=jobs.id

@@ -101,7 +101,7 @@ async def _failed_unsaved_job(db):
     _manager, _reconciler, store = _start(db, controller)
     store.works = False
 
-    async def attest(_candidate):
+    async def attest(candidate):
         purged = not controller.disk_present
         return {
             "version": 1,
@@ -120,7 +120,7 @@ async def _failed_unsaved_job(db):
             "controller_authenticated": True,
             **(
                 {"controller_scope": await _controller_scope(db, request)}
-                if purged
+                if purged and "controller_scope" in candidate
                 else {}
             ),
         }
@@ -242,3 +242,28 @@ async def test_a_delete_ends_also_when_the_vm_does_not_answer(db, monkeypatch):
     assert await _deleted(db, controller, owner)
     assert not controller.disk_present
     assert await _is_gone(db, owner)
+
+
+@pytest.mark.asyncio
+async def test_a_delete_goes_on_while_the_kept_disk_is_still_being_deleted(
+    db, monkeypatch
+):
+    """The open purge of that disk holds back the prune of the checkpoints."""
+    owner, controller = await _failed_unsaved_job(db)
+    await _dies(db, monkeypatch, owner, controller, "recorded")
+    await _controls(db, controller).reconcile_terminal_vm_cleanups()
+    assert await _open_admissions(db, owner) == [] and controller.disk_present
+    attest = controller.attest_vm_cleanup_stop
+    controller.attest_vm_cleanup_stop = AsyncMock(return_value=None)
+
+    for _ in range(2):
+        with pytest.raises(HTTPException) as refused:
+            await _delete_by_person(db, controller, owner)
+        assert refused.value.status_code == 503, refused.value.detail
+        assert [source for source, _outcome in await _open_admissions(db, owner)] == [
+            "public_vm_delete"
+        ]
+    controller.attest_vm_cleanup_stop = attest
+
+    assert await _deleted(db, controller, owner)
+    assert not controller.disk_present and await _is_gone(db, owner)

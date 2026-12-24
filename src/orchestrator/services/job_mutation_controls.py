@@ -82,19 +82,30 @@ _RELEASING_WORKSPACE_DELETE_MESSAGE = (
 # The guest of the job's VM does not answer. The VM is stopped from outside,
 # which goes on in the background too, or somebody must do something first.
 _VM_STOP_UNPROVEN_MESSAGE = (
-    "The job's VM does not answer, so it is being stopped from outside. Its disk "
-    "is deleted once the stop is proven. Try deleting the job again in about {wait}."
+    "The job's VM does not answer, so it is being stopped from outside and its disk "
+    "is deleted. Delete the job again in about {wait} to finish."
 )
 _VM_STOP_NEEDS_HELP_MESSAGES = {
     "start": (
         "The job's VM is switched off, and it is not known on which node it ran, so "
-        "its stop cannot be proven and its disk is kept. An operator has to start "
-        "it once: virtctl start agent-vm-{job_id}. Then delete the job again."
+        "its stop cannot be proven. An operator has to start it once: virtctl start "
+        "agent-vm-{job_id}. As soon as the VM answers, it is stopped and its disk is "
+        "deleted. Then delete the job again."
     ),
-    "stop": (
-        "The job's VM does not answer. It is not stopped from outside, because its "
-        "disk would go before the stop is proven. An operator has to switch it off: "
-        "virtctl stop agent-vm-{job_id}. Then delete the job again."
+    "node": (
+        "The job's VM was stopped from outside, but its node {node} does not confirm "
+        "it, so the stop cannot be proven. Delete the job again when the node is back. "
+        "If it never comes back, an operator has to remove it from the cluster: "
+        "kubectl delete node {node}. The job can be deleted some minutes after that."
+    ),
+    "node_back": (
+        "The job's VM was stopped from outside, but its node {node} does not confirm "
+        "it, so the stop cannot be proven. Delete the job again when the node is back."
+    ),
+    "settle": (
+        "The job's VM is gone, but it is not known on which node it ran, so its stop "
+        "cannot be proven and the job cannot be deleted. An operator has to settle "
+        "this first."
     ),
 }
 
@@ -102,7 +113,9 @@ _VM_STOP_NEEDS_HELP_MESSAGES = {
 def _workspace_not_released(job_id: str, exc: Exception) -> HTTPException:
     """The answer of a Delete that could not release the job's workspace."""
     if isinstance(exc, VMTeardownUnproven) and exc.by_hand is not None:
-        message = _VM_STOP_NEEDS_HELP_MESSAGES[exc.by_hand].format(job_id=job_id)
+        message = _VM_STOP_NEEDS_HELP_MESSAGES[exc.by_hand].format(
+            job_id=job_id, node=exc.node
+        )
         return HTTPException(
             status_code=409, detail={"code": "vm_stop_needs_help", "message": message}
         )
@@ -240,6 +253,8 @@ class JobControlOperations:
     def __init__(self, dependencies: JobControlDependencies) -> None:
         self.dependencies = dependencies
         self._terminal_vm_cleanup_cursor: str | None = None
+        # Jobs whose VM is being stopped from outside: each is warned of once.
+        self._waiting_vm_cleanups: set[str] = set()
 
     @property
     def commands_enabled(self) -> bool:
@@ -399,11 +414,27 @@ class JobControlOperations:
                     )
                 ):
                     return 0
+                self._waiting_vm_cleanups.discard(job_id)
                 return 1
         except JobVMSaveDue as due:
             d.logger.info("VM of ended job %s is kept: %s", job_id, due)
-        except Exception:
-            d.logger.exception("Terminal Job VM cleanup remains pending for %s", job_id)
+        except Exception as exc:
+            if not isinstance(exc, VMTeardownUnproven) or (
+                exc.wait_s is None and exc.by_hand is None
+            ):
+                d.logger.exception(
+                    "Terminal Job VM cleanup remains pending for %s", job_id
+                )
+                return 0
+            # Planned: its VM is stopped from outside, and that takes a while.
+            waits = job_id in self._waiting_vm_cleanups
+            self._waiting_vm_cleanups.add(job_id)
+            d.logger.log(
+                logging.INFO if waits else logging.WARNING,
+                "The VM of job %s does not answer and its stop is not proven yet: "
+                "the clean-up goes on",
+                job_id,
+            )
         return 0
 
     async def authorize_delete(
@@ -506,14 +537,20 @@ class JobControlOperations:
                             detail="Pinned Ready retained stop or Delete authority is incomplete",
                         )
 
+            job_context = job.get("context") or {}
+            if isinstance(job_context, str):
+                job_context = json.loads(job_context)
+            has_vm = bool(job_context.get("vm"))
+
             async def retire_workspace_authority() -> None:
                 await d.archive_and_cleanup_workspace(job_id, by_person=True)
                 select_vm = getattr(
                     store, "quiesce_cancelled_stateless_vm_parent", None
                 )
-                if (
-                    stateless
-                    and select_vm is not None
+                if stateless and (
+                    # An open clean-up of its VM deferred the prune to here.
+                    has_vm
+                    or select_vm is not None
                     and await select_vm(job_id, retention_only=True) is True
                 ):
                     await store.delete_checkpoint_thread(job_id, strict=True)

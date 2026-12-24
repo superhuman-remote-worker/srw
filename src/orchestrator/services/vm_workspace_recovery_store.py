@@ -2089,6 +2089,90 @@ class VMWorkspaceRecoveryStore:
                 )
             )
 
+    async def take_back_job_vm_cleanup(self, job_id: str, identity: Any) -> bool:
+        """Take back what the reaper or the minute pass has open for this VM.
+
+        For a person who deletes the Job for good, and also when it has begun.
+        What was done so far is in the VM's own record and in the receipt of its
+        stop, and the person's clean-up goes on from there. PostgreSQL does not
+        let a Delete purge a disk that the reaper's own clean-up kept.
+
+        False when nothing is open, or when a child of the controller or a proof
+        refers to it. Also for a cancelled Job of the shared pool: PostgreSQL
+        admits no new clean-up there but the one that keeps the disk, so the open
+        one is finished first.
+        """
+        owner_id = UUID(str(job_id))
+        requests = []
+        for purge_disk in (False, True):
+            _owner, pvc_uid, request_id, intent = lifecycle_vm_cleanup_identity(
+                owner_kind="job",
+                owner_id=str(owner_id),
+                identity=identity,
+                source="delete",
+                purge_disk=purge_disk,
+            )
+            requests.append((request_id, cleanup_intent_digest(intent)))
+        # A Job that has ended is kept under the source of its own clean-up.
+        requests.append(
+            vm_cleanup_request_identity(
+                owner_kind="job",
+                owner_id=job_id,
+                identity=identity,
+                source="job_terminal_vm_release",
+                purge_disk=False,
+            )[2:4]
+        )
+        try:
+            async with self.db.acquire() as conn, conn.transaction():
+                # The lock order of admission: owner, disk, owner row, admission.
+                for lock_key in (
+                    f"workspace-recovery:job:{owner_id}",
+                    f"workspace-recovery-pvc:{pvc_uid}",
+                ):
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        lock_key,
+                    )
+                ended = await conn.fetchval(
+                    "SELECT status::text=ANY($2) AND NOT "
+                    "(status::text='cancelled' AND execution_lane='stateless') "
+                    "FROM jobs WHERE id=$1 FOR UPDATE",
+                    owner_id,
+                    sorted(_ENDED_JOB_STATUSES),
+                )
+                if ended is not True:
+                    return False
+                admission_id = await conn.fetchval(
+                    "SELECT a.id FROM vm_workspace_cleanup_admissions a "
+                    "JOIN unnest($2::uuid[],$3::text[]) AS r(request_id,digest) "
+                    "ON a.request_id=r.request_id AND a.intent_digest=r.digest "
+                    "WHERE a.owner_kind='job' AND a.owner_id=$1 "
+                    "AND a.parent_admission_id IS NULL AND a.completed_at IS NULL "
+                    "FOR UPDATE OF a",
+                    owner_id,
+                    [request_id for request_id, _digest in requests],
+                    [digest for _request_id, digest in requests],
+                )
+                if admission_id is None:
+                    return False
+                # The person's clean-up is bound to the marker anew.
+                await conn.execute(
+                    "UPDATE jobs SET context=context "
+                    "#- '{_job_terminal_vm_cleanup,admission_id}' WHERE id=$1 AND "
+                    "context->'_job_terminal_vm_cleanup'->>'admission_id'=$2",
+                    owner_id,
+                    str(admission_id),
+                )
+                await conn.execute(
+                    "DELETE FROM vm_workspace_cleanup_admissions WHERE id=$1",
+                    admission_id,
+                )
+                return True
+        except asyncpg.IntegrityConstraintViolationError:
+            # A child or a proof refers to it.
+            return False
+
     async def open_lifecycle_vm_delete(
         self, *, owner_kind: str, owner_id: UUID, identity: Any, purge_disk: bool
     ) -> CleanupPermit | None:

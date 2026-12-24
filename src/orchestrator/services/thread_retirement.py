@@ -3819,6 +3819,11 @@ async def _release_job_vm(
                     "terminal VM rootdisk belongs to idle review release"
                 )
             if retaining is None and vm_ctx.get("workspace_storage") is None:
+                if by_person:
+                    # What the reaper has begun for this VM goes on in this one.
+                    await recovery_store.take_back_job_vm_cleanup(
+                        entity_id, teardown_identity
+                    )
                 freed = await free_ended_job_vm(
                     postgres_db,
                     recovery_store,
