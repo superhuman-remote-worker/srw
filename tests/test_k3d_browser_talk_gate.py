@@ -346,6 +346,17 @@ def test_a_measurement_says_what_it_was_taken_on(state, tmp_path, capsys):
 
 
 @pytest.mark.asyncio
+async def test_a_talk_that_ends_in_the_middle_of_a_sentence_holds_nobody_up():
+    page = gate.Page(None, {"url": "", "ticket": ""})
+    asyncio.get_running_loop().call_later(0.1, page.closed.set)
+    await asyncio.wait_for(page.say(b"\1\0" * 320 * 20), 1)
+    page.closed.clear()
+    with pytest.raises(TimeoutError, match="took no more sound"):
+        page.until = lambda check, timeout: asyncio.sleep(0, False)
+        await page.say(b"\1\0" * 320)
+
+
+@pytest.mark.asyncio
 async def test_a_page_knows_when_the_person_has_finished():
     page = gate.Page(None, {"url": "", "ticket": ""})
 
