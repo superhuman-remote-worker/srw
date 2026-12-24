@@ -59,6 +59,11 @@ the call: one prepared sentence if the voice can still speak, then
 ``Session.fail``. The voice prepares both sentences once the greeting was
 played; when the voice is the broken part and they are missing, nothing is
 said. An empty transcription and an interruption are no failures.
+
+With a backup voice (``stand_in``, ``backup.py``) the first failure is the
+last: the engine notes what the caller still waits for, lets the sound that is
+already made be heard and the caller finish, and ``hand_over`` says what the
+other voice needs to go on.
 """
 
 from __future__ import annotations
@@ -71,6 +76,7 @@ import sys
 import time
 import traceback
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import aiohttp
@@ -112,6 +118,13 @@ from voice_gateway.engines.cascade.failures import (
     SAME_HANDOVER,
     StageFailure,
 )
+from voice_gateway.engines.cascade.handover import (
+    FILLER,
+    REPLY,
+    Handover,
+    carried,
+    finish,
+)
 from voice_gateway.engines.cascade.prompt import (
     ADDITION_OPEN,
     COVERED,
@@ -123,6 +136,7 @@ from voice_gateway.engines.cascade.prompt import (
     system_prompt,
 )
 from voice_gateway.engines.cascade.services import (
+    UTTERANCE,
     SpeechTTS,
     TranscriptionSTT,
     Utterance,
@@ -170,6 +184,10 @@ GOODBYE_GAP_SECS = 1.0
 PREFIX_SECS = 10.0
 #: A holding sentence said this recently covers a new request too.
 HELD_RECENTLY_SECS = 10.0
+#: How long a voice that hands over may be silent and still have something to
+#: say, and how long it may take to write down what was heard.
+GAP_SECS = 2.0
+WRITE_SECS = 1.0
 #: What the owner reads when the pipeline ends without a hangup. Its kind only:
 #: an exception's own text may hold a key.
 STOPPED_WORKING = "The voice stopped working (see the gateway's log)"
@@ -181,8 +199,10 @@ class _Delegation:
 
     answer: object  # the call's result callback
     tool_call_id: str
-    #: The filler the engine spoke for it (not yet in the LLM's context).
+    #: The filler the engine spoke for it (not yet in the LLM's context), and
+    #: whether it had sound.
     filler: str | None = None
+    spoken: Utterance | None = None
 
 
 _quiet = False
@@ -286,6 +306,21 @@ class CascadeEngine:
         self._greeted = asyncio.Event()
         self.output: CallOutput | None = None
         self.context: LLMContext | None = None
+        #: With a backup voice: told of the first failure (None: the pipeline
+        #: ended), after which this voice begins nothing new.
+        self.stand_in: Callable[[StageFailure | None], None] | None = None
+        self._leaving = False
+        #: Whether the reply that failed was heard in part.
+        self._broke_off = False
+        #: Calls of ``delegate`` that never went out.
+        self._refused_calls: set[str] = set()
+        #: Exact words on their way, and how many of their sentences began.
+        self._words: Utterance | None = None
+        self._words_begun = 0
+        self._assistant: HeardAssistant | None = None
+        self._written = asyncio.Event()
+        #: The talk another voice began.
+        self._taken: Handover | None = None
 
     # -- Engine port ------------------------------------------------------
 
@@ -328,6 +363,9 @@ class CascadeEngine:
                 self._phrases.update(said)
             await self._say_when_free(speak(Utterance(said, again=True)))
             return
+        await self._note(kind, content)
+
+    async def _note(self, kind: str, content: str) -> None:
         message = {"role": "developer", "content": note(kind, content)}
         silent = kind == "thinking"
         if not self._held and (silent or self._caller_speaking or self._turn_open):
@@ -413,8 +451,11 @@ class CascadeEngine:
                     await worker.queue_frame(early)
                 self._early.clear()
                 self._ready.set()
+                asked = self._owed  # that request reads the prefix itself
+                if self._taken is not None:  # somebody waits
+                    await self._look_at_the_line()
                 self._watch = asyncio.create_task(self._watch_line())
-                if self.settings.llm.prewarm:
+                if self.settings.llm.prewarm and not asked:
                     prefix = LLMContext(tools=self.context.tools)
                     self._prewarm.append(asyncio.create_task(self._llm.prewarm(prefix)))
                 self._prewarm.append(asyncio.create_task(self._prewarm_voice()))
@@ -428,7 +469,11 @@ class CascadeEngine:
             return
         # Nobody would answer the caller any more. Not awaited here: closing
         # the talk waits for this task.
-        if self._ending is None:
+        if self.stand_in is not None:
+            if not self._leaving:
+                self._leaving = True
+                self.stand_in(None)
+        elif self._ending is None:
             self._ending = asyncio.create_task(session.fail(STOPPED_WORKING))
         else:
             self._goodbye_over.set()
@@ -468,6 +513,7 @@ class CascadeEngine:
             on_failure=self._failed,
             on_answer=self._worked,
         )
+        tts.tell_breaks = self.stand_in is not None
         self.output = output = CallOutput(
             audio,
             params,
@@ -493,7 +539,8 @@ class CascadeEngine:
             on_speech=self._caller_speech,
         )
         self.context = context = LLMContext(
-            tools=ToolsSchema(standard_tools=[FunctionSchema(**delegate_schema())])
+            messages=self._taken.messages if self._taken is not None else None,
+            tools=ToolsSchema(standard_tools=[FunctionSchema(**delegate_schema())]),
         )
         user = LLMUserAggregator(
             context,
@@ -524,12 +571,13 @@ class CascadeEngine:
             self._touch()
             self.timings.turn_released()
 
-        assistant = HeardAssistant(
+        self._assistant = assistant = HeardAssistant(
             context,
             params=LLMAssistantAggregatorParams(),
             _realtime_service_mode=False,
             _paired_user_aggregator=user,
             heard_tail=output.take_heard_tail,
+            on_cut=self._cut_written,
         )
         self._llm = llm = VoiceLLM(
             settings.llm,
@@ -542,9 +590,8 @@ class CascadeEngine:
         llm.register_function(
             DELEGATE_TOOL, self._delegate, cancel_on_interruption=False
         )
-        return Pipeline(
-            [CallInput(audio, params), stt, caller, user, llm, tts, output, assistant]
-        )
+        source = CallInput(audio, params, lead_in=self._taken is not None)
+        return Pipeline([source, stt, caller, user, llm, tts, output, assistant])
 
     async def _prewarm_voice(self) -> None:
         """After the LLM's fixed prefix, and once the greeting has been played
@@ -572,6 +619,11 @@ class CascadeEngine:
         await self._tts.prewarm(phrases)
         await self._tts.prepare(failed)
 
+    def _cut_written(self) -> None:
+        self._written.set()
+        # What the caller cut off is neither said again nor gone on with.
+        self._words, self._broke_off = None, False
+
     def _audio_out(self) -> None:
         self._greeted.set()
         self.timings.audio_out()
@@ -589,6 +641,7 @@ class CascadeEngine:
             # No caller words since the last delegation: the back office
             # already has this request.
             self._refused += 1
+            self._refused_calls.add(params.tool_call_id)
             again = self._refused < MAX_REFUSED
             await params.result_callback(
                 "Not handed over again: the back office already has this request "
@@ -615,7 +668,7 @@ class CascadeEngine:
         elif self.settings.filler and not heard:
             self._call_holds += 1
             pending.filler = self.settings.filler
-            filler = Utterance([self.settings.filler], spare=True)
+            pending.spoken = filler = Utterance([self.settings.filler], spare=True)
             for frame in speak(filler, append_to_context=False):
                 await params.llm.push_frame(frame)
         logger.info("call %s delegated", self._session.id)
@@ -661,7 +714,7 @@ class CascadeEngine:
                 pending.tool_call_id, pending.filler
             ):
                 pending.filler = None
-        if self._ending is not None:
+        if self._ending is not None or self._leaving:
             return False
         messages = context.messages
         last = messages[-1] if messages else None
@@ -762,12 +815,20 @@ class CascadeEngine:
             if stage == "tts":
                 self._goodbye_over.set()
             return
+        if self._leaving:  # what else is lost while the backup waits
+            await self._note_loss(failure, utterance)
+            return
         logger.warning(
             "call %s: %s%s",
             self._session.id,
             failure,
             f" ({failure.cause})" if failure.cause else "",
         )
+        if self.stand_in is not None:
+            self._leaving = True
+            await self._note_loss(failure, utterance)
+            self.stand_in(failure)
+            return
         # Until the caller was told, it is still the same failed turn (two
         # stretches of one sentence that both could not be transcribed).
         if self._sorry != stage:
@@ -794,6 +855,132 @@ class CascadeEngine:
             self._held.appendleft(speak(unsaid))
         elif utterance is None or not utterance.spare:
             self._sorry = stage
+
+    # -- another voice goes on ----------------------------------------------
+
+    async def _note_loss(
+        self, failure: StageFailure, utterance: Utterance | None
+    ) -> None:
+        """What a failure took from the caller, for the voice that goes on."""
+        stage = failure.stage
+        if stage == "stt":
+            self._sorry = stage
+            await self._lost_turn.end()
+        elif utterance is not None and utterance.again:
+            unsaid = Utterance(utterance.sentences[utterance.said :], again=True)
+            self._held.appendleft(speak(unsaid))
+            self._words = None
+        elif stage == "tts":
+            if utterance is not None and not utterance.spare:
+                self._broke_off |= bool(utterance.said) or utterance.broken
+        elif failure.kind != SAME_HANDOVER and self._llm and self._llm.spoke:
+            self._broke_off = True
+
+    async def hand_over(self, stage: str | None) -> Handover:
+        """What another voice needs to go on with the talk, once nobody is in
+        the middle of something. ``stage`` is what failed; None: the pipeline
+        ended and nothing moves any more. This engine is only stopped after."""
+        if stage is None:
+            cut_reply = self.output is not None and self.output.speaking()
+            self._broke_off |= cut_reply and self._words is None
+            if self._turn_open or self._caller_speaking:
+                self._sorry = "stt"
+        else:
+            await self._at_rest(stage)
+        if self._ready.is_set():  # else they are among the early frames
+            self._keep_words()
+        broke_off = self._broke_off
+        if stage is not None:
+            self._written.clear()
+            await self._worker.queue_frame(
+                InterruptionWorkerFrame(), FrameDirection.UPSTREAM
+            )
+            try:
+                await asyncio.wait_for(self._written.wait(), WRITE_SECS)
+            except TimeoutError:
+                stage = None
+        if stage is None and self._assistant is not None:
+            self._assistant.write_heard(self.output.cut())
+        messages = list(self.context.messages) if self.context is not None else []
+        waiting = {
+            pending.tool_call_id: pending.filler
+            if pending.filler and pending.spoken and pending.spoken.said
+            else None
+            for pending in self._pending.values()
+        }
+        messages = carried(messages, waiting, self._refused_calls)
+        messages, due = finish(messages, broke_off)
+        held = [list(self._early)] if self._early else []
+        return Handover(
+            messages=messages,
+            open_requests=list(self._pending),
+            held=[*held, *self._held],
+            lost_words=self._sorry == "stt",
+            due=due,
+            opening=self._opening,
+            holds=self._holds,
+            call_holds=self._call_holds,
+            longer_said=self._longer_said,
+            status=self._status,
+        )
+
+    async def _at_rest(self, stage: str) -> None:
+        """Wait while the caller speaks, whose words are then written down, and
+        while sound that is already made is heard, or is still coming."""
+        silent, spoke = time.monotonic(), False
+        while not self._stopped and not self._task.done():
+            now = time.monotonic()
+            coming = self.output.speaking() or (stage != "tts" and self._llm.generating)
+            if self._caller_speaking or self._turn_open or self.output.audible():
+                silent, spoke = now, self.output.audible()
+            elif now - silent >= (GAP_SECS if coming else SETTLE_SECS * spoke):
+                return
+            await asyncio.sleep(0.01)
+
+    def _keep_words(self) -> None:
+        """Exact words that were cut are due again from the cut sentence on."""
+        if self._words is None:
+            return
+        heard = self._words_begun - (1 if self.output.audible() else 0)
+        unsaid = self._words.sentences[max(0, heard) :]
+        if unsaid:
+            self._held.appendleft(speak(Utterance(unsaid, again=True)))
+        self._words = None
+
+    def take_over(self, talk: Handover) -> None:
+        """Go on with a talk another voice began; before ``start``."""
+        self._taken = talk
+        self._opening = talk.opening
+        self._holds, self._call_holds = talk.holds, talk.call_holds
+        self._longer_said, self._status = talk.longer_said, talk.status
+        for delegation_id in talk.open_requests:
+            self._pending[delegation_id] = _Delegation(self._late_answer, "")
+        self._held.extend(talk.held)
+        if talk.lost_words:
+            self._sorry = "stt"
+        if talk.due == REPLY:  # the caller is asked again for lost words
+            last = talk.messages[-1]
+            self._owed = not (talk.lost_words and last.get("role") == "user")
+        elif talk.due == FILLER and self.settings.filler:
+            self._call_holds += 1
+            filler = Utterance([self.settings.filler], spare=True)
+            self._held.append(speak(filler))
+        # The line is free now, and a wait for the back office begins anew.
+        self._last_busy = time.monotonic() - SETTLE_SECS
+
+    async def running(self) -> None:
+        """Until the pipeline runs, or ended before it did."""
+        ready = asyncio.create_task(self._ready.wait())
+        try:
+            await asyncio.wait({ready, self._task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ready.cancel()
+
+    async def _late_answer(self, answer: str, *, properties=None) -> None:
+        """The answer to a request the voice before this one handed on. Its
+        call is not in this conversation, so it comes as news."""
+        if properties is None or properties.run_llm is not False:
+            await self._note("commentary", answer)
 
     def _worked(self, stage: str) -> None:
         """A stage gave a good answer."""
@@ -870,7 +1057,12 @@ class CascadeEngine:
             self._shown, self._last_thought = "speaking", float("-inf")
         elif self._caller_speaking or self._turn_open:
             self._shown, self._last_thought = "listening", float("-inf")
-        elif on_the_way or self._pending or (self._llm and self._llm.generating):
+        elif (
+            on_the_way
+            or self._pending
+            or self._leaving
+            or (self._llm and self._llm.generating)
+        ):
             self._shown, self._last_thought = "thinking", now
         elif now - self._last_thought >= THINKING_SECS:
             self._shown = "listening"
@@ -890,6 +1082,9 @@ class CascadeEngine:
 
     async def _release(self, frames: list[Frame]) -> None:
         self._touch()
+        words = frames[0].metadata.get(UTTERANCE) if frames else None
+        self._words = words if words is not None and words.again else None
+        self._words_begun = 0
         for frame in frames:
             await self._queue(frame)
 
@@ -910,7 +1105,7 @@ class CascadeEngine:
             )
 
     async def _look_at_the_line(self) -> None:
-        if self._ending is not None or not self._line_free():
+        if self._ending is not None or self._leaving or not self._line_free():
             return
         if self._sorry is not None:
             stage, self._sorry = self._sorry, None
@@ -982,6 +1177,12 @@ class CascadeEngine:
     def _say(self, speaker: str, text: str) -> None:
         if speaker == "assistant":
             self._last_said = (time.monotonic(), text)
+            if self._words is not None:
+                left = self._words.sentences[self._words_begun :]
+                if text in left:
+                    self._words_begun += left.index(text) + 1
+                else:  # the voice is past them
+                    self._words = None
         else:
             self._opening = False
             self._turn_words = True

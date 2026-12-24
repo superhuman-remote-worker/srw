@@ -10,6 +10,7 @@ Pipecat and its models come from the gateway's own requirements
 from __future__ import annotations
 
 import importlib.util
+from dataclasses import replace
 from pathlib import Path
 
 from shared.live_voice.engine import instructions_fit
@@ -23,7 +24,9 @@ from voice_gateway.engines.cascade.settings import (
 from voice_gateway.errors import ConfigError
 
 __all__ = [
+    "CascadeFactory",
     "CascadeSettings",
+    "WithBackup",
     "available",
     "cascade_kind",
     "parse_settings",
@@ -41,6 +44,7 @@ def preload() -> None:
     """Import the pipeline before the first call. That takes most of a
     second, in which every running call would hear nothing."""
     importlib.import_module("voice_gateway.engines.cascade.engine")
+    importlib.import_module("voice_gateway.engines.cascade.backup")
 
 
 class CascadeFactory:
@@ -56,8 +60,24 @@ class CascadeFactory:
         #: The one a test in text asks.
         self.talking = (settings.llm.base_url, settings.llm.max_talks)
 
+    @property
+    def name(self) -> str:
+        return self.settings.name
+
     def preload(self) -> None:
         preload()
+
+    def same_voice(self, accept: dict, other: CascadeFactory, other_accept: dict):
+        """Whether a talk would sound and fail the same with both: three equal
+        stages, and the same voice asked for (``accept``: the accept's body)."""
+
+        def stages(settings: CascadeSettings, body: dict) -> tuple:
+            tts = settings.tts
+            asked = ((body.get("session") or {}).get("audio") or {}).get("output")
+            voice = tts.voices.get((asked or {}).get("voice") or "", tts.voice)
+            return settings.stt, settings.llm, replace(tts, voice=voice, voices={})
+
+        return stages(self.settings, accept) == stages(other.settings, other_accept)
 
     def fits(self, instructions: str) -> bool:
         """Whether a talk with these instructions has room in the window."""
@@ -76,6 +96,38 @@ class CascadeFactory:
         from voice_gateway.engines.cascade.engine import CascadeEngine
 
         return CascadeEngine(self.settings)
+
+
+class WithBackup:
+    """A voice and the one that goes on when it fails: one engine per talk
+    that holds both."""
+
+    def __init__(
+        self,
+        first: CascadeFactory,
+        backup: CascadeFactory,
+        instructions: str,
+        voice: str | None = None,
+    ):
+        self.first, self.backup = first, backup
+        self.servers = first.servers
+        self.backup_servers = backup.servers
+        self.accept = {
+            "session": {
+                "instructions": instructions,
+                "audio": {"output": {"voice": voice or ""}},
+            }
+        }
+
+    def fits(self, instructions: str) -> bool:
+        """A voice whose window is too small for them has failed at the start:
+        then the backup begins, whose own were checked."""
+        return True
+
+    def __call__(self):
+        from voice_gateway.engines.cascade.backup import TwoVoices
+
+        return TwoVoices(self.first, self.backup, self.accept)
 
 
 def pushed_voice(push: dict, defaults: PipelineDefaults) -> CascadeFactory:

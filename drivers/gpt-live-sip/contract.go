@@ -144,6 +144,28 @@ func parseEvent(raw map[string]any) event {
 	}
 	return e
 }
+
+// withoutSettings leaves of a session's settings what says which talk it is.
+// The engine repeats all of them when a talk starts, the instructions included,
+// and the journal and the job's stream take every event they do not know as it is.
+func withoutSettings(raw map[string]any) map[string]any {
+	settings, ok := raw["session"].(map[string]any)
+	if !ok {
+		return raw
+	}
+	kept := map[string]any{}
+	for _, k := range []string{"id", "model", "expires_at"} {
+		if v, ok := settings[k]; ok {
+			kept[k] = v
+		}
+	}
+	out := map[string]any{}
+	for k, v := range raw {
+		out[k] = v
+	}
+	out["session"] = kept
+	return out
+}
 func journalEvent(e event, raw map[string]any) map[string]any {
 	kind := str(e["type"])
 	if kind == "usage" || kind == "append_ack" {

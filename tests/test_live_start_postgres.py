@@ -4,6 +4,7 @@ The whole application answers: routes, tokens, the automation's rights, the job'
 admission and its binding, on a migrated PostgreSQL. Only the two servers outside
 SRW are fakes: the voice gateway (``tests/_fake_audio_gateway.py``) and the
 connector's pod, which accepts the session at that gateway as the real one does.
+A line whose voice is GPT-Live has no gateway: ``test_live_direct_postgres``.
 """
 
 from __future__ import annotations
@@ -63,8 +64,13 @@ class _Pod:
         self.report = None
         #: Holds a handoff until it is set.
         self.gate: asyncio.Event | None = None
+        #: What the driver says it can carry; ``None``: one from before it said so.
+        self.transports: list[str] | None = ["sip", "websocket", "webrtc"]
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/readyz":
+            ways = {} if self.transports is None else {"transports": self.transports}
+            return httpx.Response(200, json={"ok": True, **ways})
         body = json.loads(request.content)
         if request.url.path.endswith("/reject"):
             self.rejects.append(body)
@@ -83,6 +89,9 @@ class _Pod:
             return httpx.Response(
                 502, json={"error": {"message": "the engine said no: 7F31"}}
             )
+        if body.get("transport") == "webrtc":
+            # A talk that runs already: the driver joins it and decides nothing.
+            return httpx.Response(200, json={"status": "active"})
         await self._decide(
             body["provider_session_id"],
             "accept",
@@ -579,21 +588,6 @@ class TestRefusedBeforeAJobExists:
         await self._nothing_made(desk)
 
     @pytest.mark.asyncio
-    async def test_a_gpt_live_line_asks_for_an_offer_before_anything_is_made(
-        self, desk, caplog
-    ):
-        automation = await desk.new_automation(await desk.line("gpt-live-1.1"))
-        # The entry of the gateway is not asked for: such a line has none.
-        desk.app.state.resources.settings.live_audio_socket_enabled = False
-        refused = await desk.start(automation)
-        assert (refused.status_code, _code(refused)) == (409, "offer_required")
-        with caplog.at_level(logging.DEBUG):
-            refused = await desk.start(automation, offer="v=0 candidate 203.0.113.77")
-        assert (refused.status_code, _code(refused)) == (501, "webrtc_unavailable")
-        assert "203.0.113.77" not in caplog.text + refused.text
-        await self._nothing_made(desk)
-
-    @pytest.mark.asyncio
     async def test_a_refused_admission_ends_the_ringing_session(self, desk):
         """The job's own admission refuses (here: phases off): the reason goes
         to the page and the session does not go on ringing."""
@@ -850,7 +844,7 @@ class TestWhatAPageReadsBeforeItStarts:
 
         assert await shown() == {
             desk.automation: {"available": True, "offer_required": False},
-            openai: {"available": False, "offer_required": True},
+            openai: {"available": True, "offer_required": True},
             manual: None,
         }
         desk.app.state.resources.settings.live_audio_socket_enabled = False

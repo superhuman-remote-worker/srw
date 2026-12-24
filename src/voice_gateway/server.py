@@ -18,7 +18,12 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-from shared.live_voice.push import MAX_PUSH_BYTES, PIPELINE_VERSION, check_push
+from shared.live_voice.push import (
+    MAX_PUSH_BYTES,
+    PIPELINE_VERSION,
+    check_push,
+    is_installed,
+)
 from shared.live_voice.schema import Refused
 from shared.live_voice.tryout import MAX_TEST_BYTES, TESTS_VERSION
 from voice_gateway.audio_socket import SocketSource, call_headers
@@ -519,15 +524,48 @@ class Gateway:
             raise ProtocolError(
                 400, "invalid_pipeline", str(exc), exc.at or None
             ) from None
-        voice = cascade.pushed_voice(push, self.config.pipeline_defaults)
+        voice = self.voice(push, "model")
+        if (part := push.get("backup")) is not None:
+            backup = self.voice(part, "backup.model")
+            if not backup.fits(part["instructions"]):
+                raise ProtocolError(
+                    400,
+                    "instructions_too_long",
+                    "The backup's instructions leave no room for a talk in its "
+                    "talking model's window.",
+                    "backup.instructions",
+                )
+            voice = cascade.WithBackup(
+                voice, backup, part["instructions"], part.get("voice")
+            )
         await session.push(push["model"], voice)
-        logger.info("call %s has a voice of its own", session.id)
+        logger.info(
+            "call %s has a voice of its own%s",
+            session.id,
+            "" if part is None else " and a backup",
+        )
         return web.Response(status=200)
 
     async def test(self, request: web.Request) -> web.StreamResponse:
         """A voice tried out in writing, answered line by line."""
         body = await pushed_body(request, MAX_TEST_BYTES, "test_too_large", "A test")
         return await self.tryouts.situations(request, body)
+
+    def voice(self, part: dict, at: str) -> cascade.CascadeFactory:
+        """One voice of a push: put together, or named and installed here."""
+        if not is_installed(part):
+            return cascade.pushed_voice(part, self.config.pipeline_defaults)
+        voice = self.engines.get(part["model"])
+        if voice is None:
+            raise ProtocolError(400, "model_not_found", "unknown model profile", at)
+        if not isinstance(voice, cascade.CascadeFactory):
+            raise ProtocolError(
+                400,
+                "invalid_pipeline",
+                f"{at} is a profile that cannot hand a talk over or take one",
+                at,
+            )
+        return voice
 
     async def control(self, request: web.Request) -> web.Response:
         session = self.session(request)

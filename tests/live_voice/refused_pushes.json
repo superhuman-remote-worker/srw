@@ -1,5 +1,4 @@
 [
-  {"set": ["backup", {}], "at": "backup", "reason": "is not a field here"},
   {"set": ["prompt", "Speak warmly."], "at": "prompt", "reason": "is not a field here"},
   {"set": ["tts.api_key_file", "/run/srw-voice/profiles/elevenlabs"], "at": "tts.api_key_file", "reason": "is not a field here"},
   {"set": ["turn.vad_model_file", "/etc/passwd"], "at": "turn.vad_model_file", "reason": "is not a field here"},

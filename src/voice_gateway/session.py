@@ -9,6 +9,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from shared.live_voice.push import MAX_INSTRUCTIONS
 from voice_gateway.config import Line
 from voice_gateway.interfaces import AudioPort, CallSource, Display, Engine
 
@@ -30,6 +31,11 @@ class ProtocolError(Exception):
         self.param = param
 
 
+def _servers(voice: Any) -> tuple[Iterable | None, Iterable]:
+    """The servers of a pushed voice and of its backup (``Places.take``)."""
+    return voice and voice.servers, getattr(voice, "backup_servers", ())
+
+
 class Session:
     """Lifecycle mutations are serialized; timeline publication never yields.
 
@@ -48,7 +54,7 @@ class Session:
         replay_window_s: float = 3.0,
         record: bool = False,
         session_id: str | None = None,
-        admit: Callable[[Session, str, Iterable | None], None] | None = None,
+        admit: Callable[..., None] | None = None,
     ):
         self.id = session_id or "live_" + uuid.uuid4().hex
         #: Refuses an accept whose voice has no place left (places.py).
@@ -202,7 +208,9 @@ class Session:
         if self.display is not None:
             self.display.state(state)
 
-    def problem(self, code: str, message: str, *, fatal: bool = False) -> None:
+    def problem(
+        self, code: str, message: str, *, fatal: bool = False, **more: str | None
+    ) -> None:
         """Say that something failed: in the timeline (the driver journals it)
         and on the display. ``message`` names the part and its status, never a
         provider's own error text, which may repeat a key."""
@@ -210,7 +218,7 @@ class Session:
             return
         self.emit(
             "error",
-            error={"type": "voice_error", "code": code, "message": message},
+            error={"type": "voice_error", "code": code, "message": message, **more},
         )
         if self.display is not None:
             self.display.error(code, message, fatal)
@@ -263,9 +271,15 @@ class Session:
                     "The talk no longer rings: it was accepted or is over.",
                 )
             if self.admit is not None:
-                self.admit(self, name, factory.servers)
+                self.admit(self, name, *_servers(factory))
             self.pushed = {name: factory}
             self.notify()
+
+    def use_only(self, name: str, servers) -> None:
+        """The talk goes on with its backup voice: the first one's places are
+        free again."""
+        if self.admit is not None:
+            self.admit(self, name, servers)
 
     def forget(self) -> bool:
         """Let go of a closed talk's voice; True if it came with the talk."""
@@ -301,7 +315,7 @@ class Session:
                     )
                     if (
                         not isinstance(instructions, str)
-                        or len(instructions) > 48000
+                        or len(instructions) > MAX_INSTRUCTIONS
                         or not isinstance(audio, dict)
                         or not isinstance(audio.get("output", {}), dict)
                         or not isinstance(audio.get("output", {}).get("voice", ""), str)
@@ -325,7 +339,7 @@ class Session:
                         )
                     if self.admit is not None:
                         try:
-                            self.admit(self, model, own and own.servers)
+                            self.admit(self, model, *_servers(own))
                         except ProtocolError:
                             await self.refuse(486)
                             self.notify()

@@ -208,7 +208,7 @@ describe('a start that brings no talk about', () => {
   });
 
   it('a way of carrying sound this file does not know', async () => {
-    const { error } = await refused({ start: async () => ({ transport: { ...TRANSPORT, type: 'webrtc' } }) });
+    const { error } = await refused({ start: async () => ({ transport: { ...TRANSPORT, type: 'pigeon' } }) });
     expect(await error).toMatchObject({ code: 'transport_unknown' });
     expect(audio.microphone.open).toBe(false);
   });

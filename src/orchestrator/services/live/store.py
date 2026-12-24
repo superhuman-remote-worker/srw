@@ -146,23 +146,53 @@ class LiveSessionStore:
         origin: str,
         transport: str = "sip",
         metadata: dict[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any] | None:
         """:meth:`ensure_session` for a caller that must know whether it was
-        the first: ``None`` when the session has its row already."""
+        the first: ``None`` when the session has its row already. One that SRW
+        records before its engine has named it (:meth:`name_at_engine`) is found
+        again by its ``request_id``, kept where a webhook's id stands."""
         return record(
             await conn.fetchrow(
                 """INSERT INTO live_sessions(connector_id, provider_session_id,
-                    origin, status, transport, metadata)
-                VALUES($1, $2, $3, 'ringing', $4, $5::jsonb)
-                ON CONFLICT (connector_id, provider_session_id) DO NOTHING
+                    origin, status, transport, metadata, webhook_id)
+                VALUES($1, $2, $3, 'ringing', $4, $5::jsonb, $6)
+                ON CONFLICT DO NOTHING
                 RETURNING *""",
                 UUID(str(connector_id)),
                 provider_session_id,
                 origin,
                 transport,
                 json.dumps(metadata or {}),
+                request_id,
             )
         )
+
+    async def name_at_engine(
+        self, session_id: Any, provider_session_id: str, handoff: dict[str, Any]
+    ) -> bool:
+        """The engine made a session that SRW recorded first: its id there takes
+        the place of SRW's own, on its job too, with the handoff that names it.
+        ``False``: the session does not ring any more."""
+        async with self.db.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """UPDATE live_sessions
+                      SET provider_session_id=$2, handoff=$3::jsonb
+                    WHERE id=$1 AND status='ringing' RETURNING job_id""",
+                UUID(str(session_id)),
+                provider_session_id,
+                json.dumps(handoff),
+            )
+            if row is None:
+                return False
+            await conn.execute(
+                """UPDATE jobs SET context = jsonb_set(context,
+                        '{live_session,provider_session_id}', to_jsonb($2::text))
+                    WHERE id=$1 AND context ? 'live_session'""",
+                row["job_id"],
+                provider_session_id,
+            )
+        return True
 
     async def find(
         self, conn: Any, connector_id: Any, provider_session_id: str
@@ -173,6 +203,18 @@ class LiveSessionStore:
                 "AND provider_session_id=$2",
                 UUID(str(connector_id)),
                 provider_session_id,
+            )
+        )
+
+    async def find_request(
+        self, conn: Any, connector_id: Any, request_id: str
+    ) -> dict[str, Any] | None:
+        """The session a request with this id made (:meth:`create_session`)."""
+        return record(
+            await conn.fetchrow(
+                "SELECT * FROM live_sessions WHERE connector_id=$1 AND webhook_id=$2",
+                UUID(str(connector_id)),
+                request_id,
             )
         )
 

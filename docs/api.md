@@ -478,7 +478,7 @@ curl -sS -X POST "https://api.example.com/api/automations/$AUTOMATION_ID/live-se
 |---|---|
 | `place` | Optional, up to 80 characters. Names the device the talk is held at. It is shown with the talk and stands in the job's description, so that a tool can name the right display. |
 | `briefing` | Optional, up to 4,000 characters. What the page knows right now, for example the day's plan or the open document. The voice answers from it without looking anything up. It is information for the voice, not instructions, and it is kept with the job's record. |
-| `offer` | Only for a line whose voice is GPT-Live (see `live_start` below): the page's WebRTC offer. This version refuses such a start with `501`. |
+| `offer` | Only for a line whose voice is GPT-Live (see `live_start` below): the SDP offer of the page's WebRTC connection, with a microphone track in it. |
 
 - You may start a talk where you may use `run-now`: on your own automation or
   as an editor or owner of its project. The job always belongs to the
@@ -491,6 +491,39 @@ curl -sS -X POST "https://api.example.com/api/automations/$AUTOMATION_ID/live-se
 - With an `Idempotency-Key` header (up to 200 characters) a repeated request
   returns the same job, and the same ticket while no page has connected.
   Without one, every request starts a talk.
+
+#### A line whose voice is GPT-Live
+
+Such a line (`live_start.offer_required`) needs no voice gateway. The page's
+sound goes straight to OpenAI, and SRW joins the same talk for the transcript,
+the questions to the job, the cost and the end.
+
+1. The page opens the microphone, makes an `RTCPeerConnection` with one audio
+   track and the data channel `oai-events`, and calls `createOffer()` and
+   `setLocalDescription()`. Give it a moment to gather its addresses.
+2. Your server sends `localDescription.sdp` as `offer`.
+3. The answer's `transport` is `{"type": "webrtc", "sdp": "…"}`. The page calls
+   `setRemoteDescription({type: "answer", sdp})` within 30 seconds, and the
+   voice greets.
+
+On the data channel the page may send one event, `{"type": "session.close"}`,
+which ends the talk. Send it when the page is left, too: OpenAI notices a page
+that vanished only after 30 seconds. The page receives
+`session.input_transcript.delta`, `session.output_transcript.delta`,
+`session.delegation.created` (the voice asks the job) and `error`. It never sees
+the voice's instructions. A talk cannot be joined again after a reload.
+
+- The offer holds the network addresses of the visitor. SRW passes it to OpenAI
+  and keeps it nowhere. OpenAI sees the visitor's address, because the browser
+  connects to it. Where that must not be, use a line with a voice of the
+  [voice gateway](voice-gateway.md).
+- With an `Idempotency-Key` a repeated request gets the same `sdp` for half a
+  minute, as long as it sends the same `offer`. Afterwards it is refused with
+  `already_connected`, and the talk goes on.
+- The line's driver must know such talks. An older image is refused with
+  `webrtc_unavailable` before anything is made: update the driver first.
+
+#### Refusals
 
 A start that is refused answers with `detail.code` and a sentence in
 `detail.message`. No job exists then, unless `detail` also has a `job_id`: that
@@ -506,10 +539,10 @@ To try again after such an answer or after `fire_limit`, use a new
 | `409` | `fire_limit` | `max_fires_per_day` is reached. |
 | `409` | `busy` | Every place at the voice is taken. Try again later. |
 | `409` | `audio_socket_off`, `no_audio_socket` | Talks from a page are off in this installation, or its voice gateway is too old for them. |
-| `409` | `offer_required` | The line's voice is GPT-Live and the request had no `offer`. |
+| `409` | `offer_required` | The line's voice is GPT-Live and the request had no `offer` with sound in it. |
 | `409` | `live_start_running`, `idempotency_key_used`, `live_session_over`, `session_over`, `already_connected` | The request repeats an `Idempotency-Key` whose talk is still starting, never started, is over, or has its page connected. |
-| `501` | `webrtc_unavailable` | A GPT-Live line cannot be talked to from a page in this version. |
-| `502` | `handoff_failed` | The job was created and the voice could not take the talk. `detail` has its `job_id` and `session_id`. |
+| `501` | `webrtc_unavailable` | This GPT-Live line cannot be talked to from a page: its driver's image is too old, or its provider cannot keep the voice's instructions from the page (Azure). The message says which. |
+| `502` | `handoff_failed` | The job was created and the voice could not take the talk, or its provider refused it. `detail` has its `job_id` and `session_id`. |
 | `502`, `503` | `gateway_refused`, `gateway_failed`, `gateway_unreachable`, `line_not_ready`, `stopping` | The voice gateway or the line's connector did not answer as it should, or SRW is restarting. |
 
 ### Choose the voice of a live job

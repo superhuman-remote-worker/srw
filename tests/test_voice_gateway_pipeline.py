@@ -243,10 +243,11 @@ class Talk:
         async for message in self.ws:
             self.events.append(json.loads(message.data))
 
-    async def append(self, kind: str, content: str) -> None:
-        await self.ws.send_json(
-            {"type": f"session.{kind}.append", "event_id": "e", "content": content}
-        )
+    async def append(self, kind: str, content: str, delegation=None) -> None:
+        command = {"type": f"session.{kind}.append", "event_id": "e"}
+        if delegation:
+            command["delegation_id"] = delegation
+        await self.ws.send_json({**command, "content": content})
 
     async def until(self, check, timeout: float = 10.0) -> None:
         try:
@@ -263,7 +264,7 @@ class Talk:
         async with asyncio.timeout(20):
             while asyncio.get_running_loop().time() - since < seconds:
                 await asyncio.sleep(0.02)
-                output = self.engine.output
+                output = getattr(self.engine, "now", self.engine).output
                 if self.port.voice_playing or (output and output.speaking()):
                     since = asyncio.get_running_loop().time()
 
