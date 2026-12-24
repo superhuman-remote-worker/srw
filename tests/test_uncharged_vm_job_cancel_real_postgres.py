@@ -28,7 +28,7 @@ from shared.workspace_contract import (
 from shared.worker_queue import claim_worker_batch
 
 from tests import test_job_vm_never_made_real_postgres as never_made
-from tests.test_job_end_saves_first_real_postgres import _open_admissions
+from tests.test_job_end_saves_first_real_postgres import _open_admissions, _unchecked
 from tests.test_job_vm_final_save_real_postgres import _context
 from tests.test_uncharged_vm_job_delete_real_postgres import (
     COMMANDS,
@@ -455,7 +455,8 @@ def test_a_child_in_the_vm_is_the_same_for_the_save():
 async def test_a_resume_waits_for_the_agent(
     db, monkeypatch, tmp_path, minutes, who, commands
 ):
-    """Two agents never work in one VM. The Resume is taken by itself later."""
+    """Its own, and that of a child that the Cancel has reached already. Nothing
+    is changed meanwhile, and the Resume is taken when the agent has stopped."""
     job = await _job(db, monkeypatch, tmp_path, "pinned", commands)
     await prepare_checkpoint_rows(db, job.owner, checkpoint_count=2)
     agent, child = job.executor["agent_id"], None
@@ -560,6 +561,74 @@ async def test_an_agent_that_hangs_is_told_again(db, monkeypatch, tmp_path, who)
     )
     await job.minutes()
     assert await job.how_it_ended() == SAVED
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_the_agent_of_a_child_is_told_again_when_the_parent_ended_by_itself(
+    db, monkeypatch, tmp_path, lane
+):
+    """Nobody cancels the parent, and the reaper just leaves its VM."""
+    clock = [1000.0]
+    job = await _job(db, monkeypatch, tmp_path, lane)
+    child, agent = await _child(job, "pinned")
+    controls = job.controls()
+    job.agent.hangs.add(agent)
+    await job.ends("completed")
+    if lane == "pinned":
+        await job.agent_is("ready", None)
+    await controls.cancel(str(child), job=await db.get_job(str(child)))
+    assert job.agent.told == [agent]
+    monkeypatch.setattr(
+        job_mutation_controls,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]),
+    )
+
+    told = []
+    for _ in range(7):
+        await controls.reconcile_terminal_vm_cleanups()
+        await job.reconciler.tick()
+        told.append(len(job.agent.told) - 1)
+        clock[0] += 60
+
+    assert told == [0] * 3 + [1] * 3 + [2]
+    assert job.controller.vm_present and job.store.saves == []
+    job.agent.hangs.clear()
+    clock[0] += 120
+    await controls.reconcile_terminal_vm_cleanups()
+    await job.minutes()
+    assert await job.how_it_ended() == SAVED
+    # Nobody is left to be told.
+    before = list(job.agent.told)
+    clock[0] += 1000
+    await controls.reconcile_terminal_vm_cleanups()
+    assert job.agent.told == before and controls._agents_told == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vm", ["none", "deleted"])
+async def test_an_agent_that_holds_no_vm_is_not_told_again(
+    db, monkeypatch, tmp_path, vm
+):
+    job = await _job(db, monkeypatch, tmp_path, "pinned")
+    job.controls()
+    job.agent.hangs.add(job.executor["agent_id"])
+    assert await job.cancel() == "cancelled"
+    [held] = await db.agents_that_hold_a_cancelled_vm()
+    assert dict(held) == {
+        "agent_id": job.executor["agent_id"],
+        "job_id": str(job.owner),
+    }
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=CASE $2 WHEN 'none' THEN context-'vm' "
+        "ELSE jsonb_set(context,'{vm,status}','\"deleted\"') END WHERE id=$1",
+        job.owner,
+        vm,
+    )
+
+    assert await db.agents_that_hold_a_cancelled_vm() == []
 
 
 @pytest.mark.asyncio

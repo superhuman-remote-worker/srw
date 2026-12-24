@@ -315,9 +315,9 @@ class JobControlOperations:
         self._waiting_vm_cleanups: set[str] = set()
         # Jobs whose clean-up is stuck: the tries so far, and when the next is due.
         self._stuck_vm_cleanups: dict[str, tuple[int, float]] = {}
-        # Cancelled Jobs in whose VM an agent still works: since when, or when it
-        # was last told again.
-        self._agents_told: dict[str, float] = {}
+        # The agents that still work in the VM of an ended Job, each with its
+        # cancelled Job: since when, or when it was last told again.
+        self._agents_told: dict[tuple[str, str], float] = {}
 
     @property
     def commands_enabled(self) -> bool:
@@ -331,6 +331,7 @@ class JobControlOperations:
         keep snapshot and exact admission replay single-flight across replicas.
         """
         d = self.dependencies
+        await self._tell_agents_again()
         now = time.monotonic()
         # They do not take the places of those that can be freed.
         paused = [job for job, (_, due) in self._stuck_vm_cleanups.items() if due > now]
@@ -497,11 +498,9 @@ class JobControlOperations:
                     return 0
                 self._waiting_vm_cleanups.discard(job_id)
                 self._stuck_vm_cleanups.pop(job_id, None)
-                self._agents_told.pop(job_id, None)
                 return 1
         except (JobVMSaveDue, FailedVMNotSettled) as due:
             d.logger.info("VM of ended job %s is kept: %s", job_id, due)
-            await self._tell_agents_again(job_id)
         except JobVMCleanupStuck as stuck:
             tries, _ = self._stuck_vm_cleanups.get(job_id, (0, 0.0))
             pause = min(STUCK_VM_CLEANUP_PAUSE_SECONDS * 2 ** min(tries, 6), 3600)
@@ -975,39 +974,46 @@ class JobControlOperations:
             )
             return False, None
 
-    async def _tell_agents_again(self, job_id: str) -> None:
-        """Tell the agents that hold the VM of this cancelled Job to stop.
+    async def _tell_agents_again(self) -> None:
+        """Tell the agents that hold the VM of an ended Job to stop.
 
         The Cancel tells an agent once, and not at all one that has not said yet
         that it works. An agent that hangs ends its work only when it was told.
-        Never while it may still answer the time before: the first of two answers
-        would leave it free for another Job, and the second would end that one.
+        It may work on a cancelled child whose parent ended by itself. Then this
+        is the only one that looks: the reaper just leaves that VM.
+        Never while it may still answer the time before.
         """
         d = self.dependencies
         try:
-            agents = await d.store.agents_that_hold_a_cancelled_vm(job_id)
+            held = [
+                (agent["agent_id"], agent["job_id"])
+                for agent in await d.store.agents_that_hold_a_cancelled_vm()
+            ]
         except Exception as exc:
-            d.logger.warning("Nobody says who works in the VM of %s: %s", job_id, exc)
-            return
-        if not agents:
-            self._agents_told.pop(job_id, None)
+            d.logger.warning("Nobody says who works in the VMs of ended jobs: %s", exc)
             return
         now = time.monotonic()
-        if now - self._agents_told.setdefault(job_id, now) < AGENT_STOP_SECONDS:
-            return
-        self._agents_told[job_id] = now
-        await asyncio.gather(
-            *(
-                self._signal(
-                    agent["job_id"],
-                    agent["agent_id"],
+        self._agents_told = {who: self._agents_told.get(who, now) for who in held}
+        due = [
+            who for who in held if now - self._agents_told[who] >= AGENT_STOP_SECONDS
+        ]
+        self._agents_told.update(dict.fromkeys(due, now))
+
+        async def tell(agent_id: str, job_id: str) -> None:
+            try:
+                await self._signal(
+                    job_id,
+                    agent_id,
                     "cancel",
                     reason="Cancelled via cockpit",
                     timeout_seconds=5,
                 )
-                for agent in agents
-            )
-        )
+            except Exception as exc:
+                d.logger.warning(
+                    "Could not tell agent %s to stop job %s: %s", agent_id, job_id, exc
+                )
+
+        await asyncio.gather(*(tell(*who) for who in due))
 
     async def cascade_cancel_to_children(self, job_id: str) -> bool:
         d = self.dependencies

@@ -7239,19 +7239,22 @@ class PostgresDB:
             return None
         return bool(row["cleanup_pending"])
 
-    async def agents_that_hold_a_cancelled_vm(self, job_id: str) -> list[Any]:
-        """The pinned agents that still work in the VM of this cancelled Job, each
-        as ``agent_id`` and the ``job_id`` it works on: this one, or a child."""
+    async def agents_that_hold_a_cancelled_vm(self) -> list[Any]:
+        """The pinned agents that still work in the VM of an ended Job, each as
+        ``agent_id`` and the cancelled ``job_id`` it works on: that Job, or a child."""
         async with self.acquire() as conn:
             return await conn.fetch(
-                "SELECT a.id::text AS agent_id, child.id::text AS job_id "
-                "FROM jobs JOIN jobs child "
-                f"ON child.id=jobs.id OR ({CHILD_IN_JOB_VM_SQL}) "
-                "JOIN agents a ON a.current_job_id=child.id "
-                "AND a.status NOT IN ('offline','failed') "
-                f"WHERE jobs.id=$1::uuid AND {CANCELLED_AGENT_WORKS_SQL} "
-                "AND child.status='cancelled'",
-                UUID(job_id),
+                "SELECT DISTINCT a.id::text AS agent_id, child.id::text AS job_id "
+                "FROM agents a "
+                "JOIN jobs child ON child.id=a.current_job_id "
+                "AND child.status='cancelled' "
+                "JOIN jobs ON jobs.id IN (child.id,child.parent_job_id) "
+                f"AND (child.id=jobs.id OR ({CHILD_IN_JOB_VM_SQL})) "
+                "WHERE a.status NOT IN ('offline','failed') "
+                "AND jsonb_typeof(jobs.context->'vm')='object' "
+                "AND COALESCE(jobs.context->'vm'->>'status','') "
+                "NOT IN ('deleted','deleting') "
+                f"AND {CANCELLED_AGENT_WORKS_SQL}"
             )
 
     async def list_terminal_vm_cleanup_jobs(
