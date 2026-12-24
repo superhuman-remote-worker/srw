@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
@@ -29,6 +29,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from orchestrator.services.endpoint_tls import LIVE_VOICE_REFUSAL
+from orchestrator.services.live.backup import switched_in_talk
 from orchestrator.services.live.ledger import record_session_usage
 from orchestrator.services.live.store import (
     MAX_EVENTS_PER_WRITE,
@@ -269,6 +270,10 @@ class LiveExchange:
         if any(event["kind"] not in JOURNAL_KINDS for event in events):
             return LiveOutcome(422, {"error": "unknown_event_kind"})
         inserted = await self.sessions.write_events(session_id, events)
+        for switched in filter(None, map(switched_in_talk, events)):
+            await self.sessions.note_backup(
+                session_id, **switched, since=datetime.now(timezone.utc)
+            )
         return LiveOutcome(200, {"inserted": inserted})
 
     async def lease(

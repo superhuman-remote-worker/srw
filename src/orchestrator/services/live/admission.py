@@ -22,15 +22,16 @@ the job, which starts tactical, reads that and ends as failed with the reason
 (§4.11). An engine that no longer knows the session is a missed call instead:
 the person hung up while it rang.
 
-A named voice is refused in a request (:func:`settle_voice`), and so it is when
-a page starts a talk. When a phone rings, nobody is there to read a refusal: a
-voice that broke since the automation was saved leaves a job that is already
-marked as failed, with the reason, and the call is rejected
-(browser_live_talk.md §4.11 "When a voice fails"; the backup voice takes this
-place later).
+A named voice that cannot speak is refused in a request (:func:`settle_voice`).
+One that broke since its automation was saved gives way to the installation's
+backup voice (``backup.py``, browser_live_talk.md §4.11 "When a voice fails").
+Without a backup a page's start is refused too. When a phone rings, nobody is
+there to read a refusal: the job is made and already marked as failed, with the
+reason, and the call is rejected.
 
-A voice of three own models goes to the line's gateway in :func:`hand_off`,
-before the pod accepts the session with its name (``own_voices.py``).
+A voice of three own models, and any backup voice, goes to the line's gateway in
+:func:`hand_off`, before the pod accepts the session with its name
+(``own_voices.py``).
 """
 
 from __future__ import annotations
@@ -44,7 +45,17 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from orchestrator.services.live.direct import DirectTalk, hand_off_direct
+from orchestrator.services.live.backup import (
+    both_failed,
+    same_voice,
+    with_voice,
+    without_backup,
+)
+from orchestrator.services.live.direct import (
+    DirectTalk,
+    TalkNotMade,
+    hand_off_direct,
+)
 from orchestrator.services.live.gateway import VOICE_REASONS, VoiceGatewayClient
 from orchestrator.services.live.instructions import (
     MAX_INSTRUCTION_CHARS,
@@ -64,7 +75,12 @@ from orchestrator.services.live.instructions import (
     with_default_voice,
     with_engine_rules,
 )
-from orchestrator.services.live.own_voices import give_own_voice, ready_gateway
+from orchestrator.services.live.line_voices import (
+    backup_voice,
+    primary_voice,
+    usable_voice,
+)
+from orchestrator.services.live.own_voices import TalkVoice, give_voices
 from orchestrator.services.live.pods import LivePodClient, LivePodError
 from orchestrator.services.live.store import LiveSessionStore
 from orchestrator.services.live.voices import (
@@ -72,7 +88,6 @@ from orchestrator.services.live.voices import (
     NamedVoice,
     VoiceRefused,
     check_engine,
-    find_voice,
     speaks_as,
 )
 from shared.connectors.builtin import spec_for_type
@@ -135,6 +150,17 @@ class LiveAdmission:
     #: It fired with nobody there to read a refusal: a broken voice fails the
     #: job instead.
     unattended: bool = False
+    #: The installation's primary voice, for a job whose expert has none either.
+    primary: NamedVoice | None = None
+    #: Whose voice :attr:`voice` is, when it is a stored or a named one.
+    speaker: NamedVoice | None = None
+    #: The installation's backup voice, or why it cannot speak on this line.
+    backup: NamedVoice | None = None
+    no_backup: str | None = None
+    #: The backup with this job's texts, until it is needed.
+    spare: LiveVoice | None = None
+    #: Why the talk begins with the backup.
+    switched: str | None = None
     #: Why no talk can be held: the job is made and marked as failed.
     failure: str | None = None
     #: The page's own connection with the engine, when no line rings.
@@ -143,10 +169,10 @@ class LiveAdmission:
     @property
     def job_inputs(self) -> dict[str, Any]:
         """What the job's configuration is resolved with, and nothing for a
-        job that names no voice of its own."""
+        job that has no voice but its expert's or its line's."""
         inputs: dict[str, Any] = {}
-        if self.named is not None:
-            inputs["voice"] = self.named
+        if (chosen := self.named or self.primary) is not None:
+            inputs["voice"] = chosen
         if self.voice_prompt:
             inputs["voice_prompt"] = self.voice_prompt
         return inputs
@@ -155,19 +181,30 @@ class LiveAdmission:
         """The voice of this talk for a person, as it is called now: a stored
         one may be renamed or deleted later. ``models``: the three of a voice
         of its own, whose ``model`` no catalog row has."""
-        named = self.named
+        return await self._spoken(self.speaker, self.voice, model)
+
+    async def spoken_spare(self) -> dict[str, Any] | None:
+        """The same of the backup, for the case that it goes on in the talk."""
+        if self.spare is None:
+            return None
+        model = talk_model(line_model_of(self.connector), self.spare)
+        return await self._spoken(self.backup, self.spare, model)
+
+    async def _spoken(
+        self, named: NamedVoice | None, voice: LiveVoice, model: str
+    ) -> dict[str, Any]:
         spoken = {
             "id": named.expert_id if named else None,
             "name": (named.name if named else None)
-            or await speaks_as(self.sessions.db, self.voice, model),
+            or await speaks_as(self.sessions.db, voice, model),
         }
-        if self.voice.own is not None:
-            spoken["models"] = list(engine_models({"engine": self.voice.own}))
+        if voice.own is not None:
+            spoken["models"] = list(engine_models({"engine": voice.own}))
         return spoken
 
     @property
     def voice_label(self) -> str:
-        return self.named.label if self.named is not None else EXPERTS_VOICE
+        return self.speaker.label if self.speaker is not None else EXPERTS_VOICE
 
     @property
     def context_value(self) -> dict[str, Any]:
@@ -188,23 +225,15 @@ class LiveAdmission:
             srw_snapshot_config,
         )
 
-        db = self.sessions.db
         snapshot = await read_execution(conn, "Job", job_id)
         blob, _policy = srw_snapshot_config(snapshot or {})
         try:
             if self.failure is not None:
                 raise VoiceRefused(self.failure)
-            async with db.using_connection(conn):
-                self.voice = await settle_voice(
-                    db,
-                    blob["agent"],
-                    named=self.named,
-                    line_model=line_model_of(self.connector),
-                    line_voice=self.line_voice,
-                    grants=self.grants,
-                    briefing=self.briefing,
-                )
-            if self.voice.cut and self.job_inputs and not self.fired:
+            async with self.sessions.db.using_connection(conn):
+                await self._choose_voices(blob["agent"])
+            asked = self.named is not None or self.voice_prompt
+            if self.voice.cut and asked and not self.fired:
                 raise too_long(self.voice, self.voice_prompt)
         except LiveVoiceError as exc:
             raise HTTPException(422, str(exc)) from None
@@ -223,11 +252,75 @@ class LiveAdmission:
         if self.failure is not None:
             await conn.execute(_FAILED, UUID(str(job_id)), self.failure)
             return {"status": "failed", "error_message": self.failure}
-        if self.voice.cut:
-            await conn.execute(
-                _NOTE, UUID(str(job_id)), json.dumps([_cut_note(self.voice)])
-            )
+        for voice, who in ((self.voice, "voice"), (self.spare, "backup voice")):
+            if voice is not None and voice.cut:
+                await self.sessions.note_on_job(conn, job_id, _cut_note(voice, who))
         return None
+
+    async def _choose_voices(self, agent: Mapping[str, Any]) -> None:
+        """Who speaks and who goes on when that voice fails. A talk that was set
+        up earlier begins with the backup when its own voice broke since."""
+        spare = await self._backup_for(agent)
+        self.speaker = self.named or (
+            self.primary
+            if self.primary is not None and self.primary.speaks_in(agent)
+            else None
+        )
+        try:
+            self.voice = await self._settled(agent, self.speaker)
+        except VoiceRefused as exc:
+            if not self.fired:
+                raise
+            if spare is None:
+                raise VoiceRefused(self.lost(str(exc))) from None
+            self.spare = spare
+            self.begin_with_backup(str(exc))
+            return
+        if spare is None:
+            return
+        if same_voice(line_model_of(self.connector), self.voice, spare):
+            self.no_backup = "it is the same voice"
+        else:
+            self.spare = spare
+
+    async def _backup_for(self, agent: Mapping[str, Any]) -> LiveVoice | None:
+        if self.backup is None:
+            return None
+        try:
+            return await self._settled(
+                with_voice(agent, self.backup.voice), self.backup
+            )
+        except (VoiceRefused, LiveVoiceError) as exc:
+            self.no_backup = str(exc)
+            return None
+
+    async def _settled(
+        self, agent: Mapping[str, Any], speaker: NamedVoice | None
+    ) -> LiveVoice:
+        return await settle_voice(
+            self.sessions.db,
+            agent,
+            named=speaker,
+            line_model=line_model_of(self.connector),
+            line_voice=self.line_voice,
+            grants=self.grants,
+            briefing=self.briefing,
+        )
+
+    def begin_with_backup(self, problem: str) -> None:
+        """The voice failed before the greeting: the backup has the talk."""
+        self.switched = problem
+        self.voice, self.speaker = self.spare, self.backup
+        self.spare, self.no_backup = None, None
+
+    def lost(self, problem: str, backup_problem: str | None = None) -> str:
+        """Why there is no talk, once nobody is left to speak: ``problem`` of the
+        voice that had it, ``backup_problem`` of one that was tried after it."""
+        if self.switched is not None:
+            return both_failed(self.switched, problem)
+        if backup_problem is not None:
+            return both_failed(problem, backup_problem)
+        return without_backup(problem, self.no_backup)
 
 
 #: The job never ran: no agent takes it, and there is nothing to clean up.
@@ -236,16 +329,11 @@ UPDATE jobs SET status = 'failed', error_message = $2,
        failed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
  WHERE id = $1
 """
-#: What a person should know about the talk, on the job (``live_session.notes``).
-_NOTE = """
-UPDATE jobs SET context = jsonb_set(context, '{live_session,notes}', $2::jsonb)
- WHERE id = $1 AND context ? 'live_session'
-"""
 
 
-def _cut_note(voice: LiveVoice) -> str:
+def _cut_note(voice: LiveVoice, who: str) -> str:
     return (
-        "The texts for the voice are longer than it can take: the last "
+        f"The texts for the {who} are longer than it can take: the last "
         f"{voice.cut} characters of what it should know were left out."
     )
 
@@ -286,7 +374,9 @@ async def settle_voice(
         if named is None:
             raise
         raise VoiceRefused(f"{named.label} cannot speak: {exc}") from None
-    if named is not None and not _hears_the_voice(agent):
+    # A default voice is no choice of this job's: it hears no worse than the one
+    # it stands in for.
+    if named is not None and not named.default and not _hears_the_voice(agent):
         raise VoiceRefused(
             f"{named.label} cannot be used with this job's expert: the agent "
             "behind a voice hears its questions through the delegation tools, and "
@@ -501,22 +591,28 @@ async def admit_session(
                 },
             )
     gateway = gateway or VoiceGatewayClient()
-    named, failure = None, None
-    if voice is not None:
+    line = {
+        "line_model": line_model_of(connector),
+        "grants": grants,
+        "gateway": gateway,
+    }
+    backup, no_backup = await backup_voice(db, **line)
+    named, primary, failure, switched = None, None, None, None
+    if voice is None:
+        primary = await primary_voice(db, **line)
+    else:
         try:
             named = await usable_voice(
-                db,
-                voice,
-                user_id=user_id,
-                project_id=project_id,
-                line_model=line_model_of(connector),
-                grants=grants,
-                gateway=gateway,
+                db, voice, user_id=user_id, project_id=project_id, **line
             )
         except VoiceRefused as exc:
-            if not unattended:
+            if fired and backup is not None:
+                # The job is made with the backup, as if it had been chosen.
+                named, backup, switched = backup, None, str(exc)
+            elif unattended:
+                failure = without_backup(str(exc), no_backup)
+            else:
                 raise exc.answer() from None
-            failure = str(exc)
     line_voice = await line_default_voice(db, connector)
     sessions = LiveSessionStore(db)
     async with db.acquire() as conn:
@@ -555,45 +651,19 @@ async def admit_session(
         fired=fired,
         unattended=unattended,
         failure=failure,
+        primary=primary,
+        backup=backup,
+        no_backup=no_backup,
+        switched=switched,
     )
 
 
-async def usable_voice(
-    db: Any,
-    voice: Any,
-    *,
-    user_id: str | None,
-    project_id: str | None,
-    line_model: str,
-    grants: Mapping[str, Any] | None,
-    gateway: VoiceGatewayClient | None = None,
-) -> NamedVoice:
-    """The voice a job names, if this user's job can speak with it on this
-    line; :class:`VoiceRefused` otherwise. With ``gateway`` a voice of its own
-    is refused too when the line's gateway cannot take one now."""
-    named = await find_voice(
-        db, voice, user_id=user_id, project_ids=[project_id] if project_id else []
-    )
-    usable = await check_engine(
-        db,
-        named.voice.engine,
-        label=named.label,
-        line_model=line_model,
-        grants=grants,
-    )
-    if usable.own is not None and gateway is not None:
-        await ready_gateway(db, gateway, line_model=line_model, label=named.label)
-    return replace(named, default_voice=usable.default_voice)
-
-
-def handoff_body(
-    admission: LiveAdmission, job_id: str, *, now: datetime | None = None
+def _accepts(
+    admission: LiveAdmission, voice: LiveVoice, now: datetime | None = None
 ) -> dict[str, Any]:
-    """What the line's pod accepts the session with; the instructions end
-    with the engine's delegation rules, the page's briefing and the call's date
-    and time (``now``, the handoff by default)."""
-    config = admission.connector.get("config") or {}
-    voice = admission.voice
+    """What an engine accepts the session with, for the talk's voice or its
+    backup; the instructions end with the engine's delegation rules, the page's
+    briefing and the call's date and time (``now``, the handoff by default)."""
     model = talk_model(line_model_of(admission.connector), voice)
     accept: dict[str, Any] = {
         "instructions": with_call_time(
@@ -606,14 +676,25 @@ def handoff_body(
     }
     if voice.speech_eagerness and is_gpt_live(model):
         accept["speech_eagerness"] = voice.speech_eagerness
-    return {
+    return {"model": model, "accept": accept}
+
+
+def handoff_body(
+    admission: LiveAdmission, job_id: str, *, now: datetime | None = None
+) -> dict[str, Any]:
+    """What the line's pod gets. ``backup``: what it accepts the session with when
+    the engine refuses the first; only for a voice whose name the engine knows by
+    itself (one of three own models is given to it, :func:`_voice_problem`)."""
+    config = admission.connector.get("config") or {}
+    voice, spare = admission.voice, admission.spare
+    accepts = _accepts(admission, voice, now)
+    body = {
         "session_id": str(admission.session["id"]),
         "provider_session_id": admission.session["provider_session_id"],
         "job_id": str(job_id),
-        "model": model,
-        "accept": accept,
+        **accepts,
         "greeting_instruction": voice.greeting_instruction,
-        "idle_instruction": idle_instruction(model),
+        "idle_instruction": idle_instruction(accepts["model"]),
         "waiting_instruction": WAITING_INSTRUCTION,
         "texts": {"fallback": voice.fallback},
         "limits": {
@@ -622,27 +703,45 @@ def handoff_body(
         },
         "transfer_target": config.get("transfer_target"),
     }
+    if spare is not None and spare.own is None and admission.direct is None:
+        body["backup"] = _accepts(admission, spare, now)
+    return body
 
 
 async def _voice_problem(
     admission: LiveAdmission, body: Mapping[str, Any]
 ) -> str | None:
-    """Gives the talk its own voice, if it has one. Why it cannot have it, or
-    ``None``. The keys of its models go to the gateway and nowhere else: an
-    unexpected failure is told by its kind alone."""
-    voice = admission.voice
-    if voice is None or voice.own is None:
+    """Gives the talk its own voice and its backup, if it has them. Why it cannot
+    have its voice, or ``None``. The keys of their models go to the gateway and
+    nowhere else: an unexpected failure is told by its kind alone."""
+    voice, spare = admission.voice, admission.spare
+    line_model = line_model_of(admission.connector)
+    if is_gpt_live(line_model) or voice is None or (voice.own is None and not spare):
         return None
+    used = TalkVoice(
+        model=body["model"],
+        label=admission.voice_label,
+        instructions=body["accept"]["instructions"],
+        engine=voice.own,
+    )
+    backup = None
+    if spare is not None:
+        accepts = _accepts(admission, spare)
+        backup = TalkVoice(
+            model=accepts["model"],
+            label=admission.backup.label,
+            instructions=accepts["accept"]["instructions"],
+            engine=spare.own,
+            voice=spare.voice,
+        )
     try:
-        await give_own_voice(
+        await give_voices(
             admission.sessions.db,
             admission.gateway,
-            engine=voice.own,
-            name=body["model"],
-            label=admission.voice_label,
-            line_model=line_model_of(admission.connector),
+            used,
+            backup,
+            line_model=line_model,
             provider_session_id=body["provider_session_id"],
-            instructions=body["accept"]["instructions"],
             grants=admission.grants,
         )
     except VoiceRefused as exc:
@@ -676,6 +775,36 @@ async def _turn_away(admission: LiveAdmission, pods: LivePodClient) -> dict[str,
     return row or {**session, "status": SessionStatus.FAILED}
 
 
+def _automation_of(job: Mapping[str, Any]) -> str | None:
+    context = job.get("context")
+    if isinstance(context, str):
+        # A row read back with get_job: its jsonb context is text. (The row
+        # create_job returns has no context at all; the inbound path notes its
+        # automation itself.)
+        try:
+            context = json.loads(context)
+        except ValueError:
+            context = None
+    return context.get("automation_id") if isinstance(context, dict) else None
+
+
+async def _recorded(
+    admission: LiveAdmission, job: Mapping[str, Any], automation_id: str | None
+) -> dict[str, Any]:
+    """The handoff with the voice the talk has now, kept in the session's row."""
+    body = handoff_body(admission, str(job["id"]))
+    await admission.sessions.note_admission(
+        str(admission.session["id"]),
+        automation_id=automation_id,
+        project_id=job.get("project_id"),
+        model=body["model"] or None,
+        handoff=body,
+        voice=await admission.spoken_voice(body["model"]),
+        spare=await admission.spoken_spare(),
+    )
+    return body
+
+
 async def hand_off(
     admission: LiveAdmission,
     job: dict[str, Any],
@@ -683,45 +812,35 @@ async def hand_off(
     *,
     automation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Give the admitted session to the connector's pod. Never raises: a
-    failure marks the session failed (the job sees it ended)."""
-    sessions = admission.sessions
-    session_id = str(admission.session["id"])
+    """Give the admitted session to the connector's pod. A voice that cannot
+    begin gives way to the backup. Never raises: a failure marks the session
+    failed (the job sees it ended)."""
     if admission.failure is not None:
         return await _turn_away(admission, pods)
-    body = handoff_body(admission, str(job["id"]))
-    if automation_id is None:
-        context = job.get("context")
-        if isinstance(context, str):
-            # A row read back with get_job: its jsonb context is text. (The
-            # row create_job returns has no context at all; the inbound
-            # path notes its automation itself.)
-            try:
-                context = json.loads(context)
-            except ValueError:
-                context = None
-        context = context if isinstance(context, dict) else {}
-        automation_id = context.get("automation_id")
-    await sessions.note_admission(
-        session_id,
-        automation_id=automation_id,
-        project_id=job.get("project_id"),
-        model=body["model"] or None,
-        handoff=body,
-        voice=await admission.spoken_voice(body["model"]),
-    )
-    admission.failure = await _voice_problem(admission, body)
-    if admission.failure is not None:
+    sessions, session_id = admission.sessions, str(admission.session["id"])
+    automation_id = automation_id or _automation_of(job)
+
+    async def record() -> dict[str, Any]:
+        return await _recorded(admission, job, automation_id)
+
+    body = await record()
+    problem = await _voice_problem(admission, body)
+    if problem is not None and admission.spare is not None:
+        admission.begin_with_backup(problem)
+        body = await record()
+        problem = await _voice_problem(admission, body)
+    if problem is not None:
+        admission.failure = admission.lost(problem)
         return await _turn_away(admission, pods)
-    connector_id = str(admission.connector["id"])
     began: dict[str, Any] = {}
     try:
         if admission.direct is not None:
-            began["accepted_at"] = await hand_off_direct(
-                admission.direct, body, connector_id, sessions, pods
-            )
+            began["accepted_at"] = await _begin_direct(admission, body, record, pods)
         else:
-            await pods.handoff(connector_id, body)
+            answer = await pods.handoff(str(admission.connector["id"]), body)
+            if admission.spare is not None and answer.get("backup"):
+                admission.begin_with_backup(_refused_at_accept(answer["backup"]))
+                await record()
     except LivePodError as exc:
         logger.warning(
             "Live session %s not handed to its pod: %s (HTTP %s)",
@@ -729,17 +848,9 @@ async def hand_off(
             exc,
             exc.status,
         )
-        # The job's error shows this to a person, and the status tells a
-        # refused key from a caller who is gone (404).
-        told = VOICE_REASONS.get(exc.code or "")
-        own = admission.voice is not None and admission.voice.own is not None
-        reason = f"handoff failed: {told[1] if told and own else exc}"
-        if exc.status and "HTTP" not in str(exc):
-            reason += f", HTTP {exc.status}"
-        if exc.code:
-            reason += f" {exc.code}"
+        reason = _not_taken(admission, exc)
         _, row = await sessions.transition(
-            session_id, SessionStatus.FAILED, error=reason
+            session_id, SessionStatus.FAILED, error=f"handoff failed: {reason}"
         )
         return row or admission.session
     except Exception as exc:
@@ -753,4 +864,54 @@ async def hand_off(
         )
         return row or admission.session
     _, row = await sessions.transition(session_id, SessionStatus.ACTIVE, **began)
+    if admission.switched is not None:
+        row = await sessions.note_backup(session_id, reason=admission.switched) or row
     return row or admission.session
+
+
+async def _begin_direct(
+    admission: LiveAdmission,
+    body: Mapping[str, Any],
+    record: Callable[[], Awaitable[dict[str, Any]]],
+    pods: LivePodClient,
+) -> datetime:
+    """A page's own talk with the engine, made once more with the backup when the
+    engine did not make it."""
+    connector_id, sessions = str(admission.connector["id"]), admission.sessions
+    try:
+        return await hand_off_direct(
+            admission.direct, body, connector_id, sessions, pods
+        )
+    except TalkNotMade as exc:
+        if admission.spare is None:
+            raise
+        admission.begin_with_backup(_told(admission, exc))
+    return await hand_off_direct(
+        admission.direct, await record(), connector_id, sessions, pods
+    )
+
+
+def _refused_at_accept(refusal: Any) -> str:
+    """Why the pod accepted the call with the backup (``{status, code}``)."""
+    refusal = refusal if isinstance(refusal, Mapping) else {}
+    code = refusal.get("code")
+    status = refusal.get("status") or 0
+    return f"its engine refused the call, HTTP {status} {code or ''}".rstrip()
+
+
+def _told(admission: LiveAdmission, exc: LivePodError) -> str:
+    """Why the line did not take the talk, for a person. The job's error shows it,
+    and the status tells a refused key from a caller who is gone (404)."""
+    known = VOICE_REASONS.get(exc.code or "")
+    own = admission.voice is not None and admission.voice.own is not None
+    reason = str(known[1] if known and own else exc)
+    if exc.status and "HTTP" not in str(exc):
+        reason += f", HTTP {exc.status}"
+    if exc.code:
+        reason += f" {exc.code}"
+    return reason
+
+
+def _not_taken(admission: LiveAdmission, exc: LivePodError) -> str:
+    backup = _refused_at_accept(exc.backup) if exc.backup is not None else None
+    return admission.lost(_told(admission, exc), backup)

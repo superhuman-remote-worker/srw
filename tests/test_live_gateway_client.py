@@ -87,6 +87,96 @@ class TestOpen:
         )
 
 
+class TestTryOut:
+    """``POST {api_base}/live/tests``, answered line by line."""
+
+    @pytest.mark.asyncio
+    async def test_the_lines_as_they_come(self):
+        seen: list[httpx.Request] = []
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            lines = ['{"type": "started", "runs": 3}', "no json", '{"runs": 1}', "[]"]
+            return httpx.Response(200, content="\n".join([*lines, '{"type": "run"}']))
+
+        client = VoiceGatewayClient(transport=httpx.MockTransport(answer))
+        test = await client.open_test(ENGINE, {"runs": 3})
+        lines = [line async for line in test.lines()]
+        await test.aclose()
+        assert lines == [{"type": "started", "runs": 3}, {"type": "run"}]
+        [request] = seen
+        assert str(request.url) == "https://voice.example/v1/live/tests"
+        assert request.headers["Authorization"] == "Bearer sk-engine-31"
+        assert json.loads(request.content) == {"runs": 3}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "error", "asked", "code", "words"),
+        [
+            (404, None, 409, "no_voice_tests", "Update the gateway"),
+            (
+                400,
+                {"code": "instructions_too_long", "message": "9000 tokens, room 8000"},
+                422,
+                "instructions_too_long",
+                "room 8000",
+            ),
+            (413, None, 422, "invalid_test", "refused the test"),
+            (
+                400,
+                {"code": "no_quick_check", "message": "No servers 5W."},
+                409,
+                "no_quick_check",
+                "servers 5W",
+            ),
+            (
+                404,
+                {"code": "no_pipeline", "message": "old"},
+                409,
+                "no_pipeline",
+                "cannot take a voice of its own",
+            ),
+            (
+                400,
+                {
+                    "code": "invalid_pipeline",
+                    "message": "a text that is not passed on",
+                    "param": "pipeline.tts.settings.speed",
+                },
+                409,
+                "invalid_pipeline",
+                "refuses engine.tts.settings.speed)",
+            ),
+            (
+                409,
+                {"code": "test_running", "message": "Another test 7Q is running."},
+                409,
+                "test_running",
+                "test 7Q",
+            ),
+        ],
+    )
+    async def test_why_there_is_no_test(self, status, error, asked, code, words):
+        client = _client(status, {"error": error} if error else None)
+        with pytest.raises(GatewayRefused) as refused:
+            await client.open_test(ENGINE, {})
+        assert (refused.value.status, refused.value.code) == (asked, code)
+        assert words in str(refused.value)
+
+    @pytest.mark.asyncio
+    async def test_a_gateway_that_does_not_answer(self):
+        def nobody(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("no route")
+
+        client = VoiceGatewayClient(transport=httpx.MockTransport(nobody))
+        with pytest.raises(GatewayRefused) as refused:
+            await client.open_test(ENGINE, {})
+        assert (refused.value.status, refused.value.code) == (
+            503,
+            "gateway_unreachable",
+        )
+
+
 class TestHangUp:
     @pytest.mark.parametrize(
         "status, ended",

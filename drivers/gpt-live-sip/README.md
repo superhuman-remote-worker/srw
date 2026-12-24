@@ -23,7 +23,12 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
 
 - Admission has a shared 12-second deadline, including lease and credential
   requests. Its result is stored even if the initiating HTTP client disconnects.
-  Accept itself is never retried. Exchange state writes happen in the background
+  Accept itself is never retried. A handoff may bring a `backup` (`model` and
+  `accept`, another voice for the same line): when the engine refuses the call's
+  own voice, the call is accepted once with that one, in the same 12 seconds, and
+  the answer has `backup`, the refusal of the first (`status`, `code`). When both
+  are refused, the answer is the first refusal, with the second as its `backup`.
+  A call that is gone or was decided already gets no second accept. Exchange state writes happen in the background
   and are ordered before the session's journal rows.
 - REST refusals preserve a bounded, validated error code but use a fixed message.
   Upstream REST messages can echo credentials or caller data. Transport failures

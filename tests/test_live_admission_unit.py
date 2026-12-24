@@ -772,6 +772,8 @@ class _Db:
     def __init__(self, *, connector: dict | None, rows: list[dict | None]):
         self.conn = _Conn(rows)
         self.get_datasource = AsyncMock(return_value=connector)
+        # No default voices.
+        self.get_system_setting = AsyncMock(return_value=None)
 
     @contextlib.asynccontextmanager
     async def acquire(self):
@@ -1121,6 +1123,7 @@ class TestHandOff:
             model="gpt-live-1",
             handoff=body,
             voice={"id": None, "name": live.voice.voice},
+            spare=None,
         )
         sessions.transition.assert_awaited_once_with(SESSION, SessionStatus.ACTIVE)
 

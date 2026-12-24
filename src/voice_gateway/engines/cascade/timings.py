@@ -27,6 +27,8 @@ class TurnTiming:
     #: End of the caller's speech to the reply's first audio at the call.
     first_audio_ms: float | None = None
     delegated: bool = False
+    #: The model said it was checking and forgot the call: the engine made it.
+    repaired: bool = False
 
     def as_dict(self) -> dict:
         data = asdict(self)
@@ -113,6 +115,10 @@ class Timings:
     def delegated(self) -> None:
         if self.current is not None:
             self.current.delegated = True
+
+    def repaired(self) -> None:
+        if self.current is not None:
+            self.current.repaired = True
 
     def audio_out(self) -> None:
         turn = self.current

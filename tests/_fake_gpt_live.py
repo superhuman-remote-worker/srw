@@ -97,6 +97,8 @@ class FakeGptLive:
         self.page_creates: List[Dict[str, Any]] = []
         #: ``(status, code, message)``: refuses such a create.
         self.create_refusal: Optional[tuple] = None
+        #: The voices it does not have: a create with one is refused.
+        self.unknown_voices: set[str] = set()
         #: Holds the answer to such a create until it is set.
         self.create_gate: Optional[asyncio.Event] = None
         self._ids = itertools.count(1)
@@ -187,6 +189,9 @@ class FakeGptLive:
         config = body.get("session") or {}
         if self.create_refusal is not None:
             return self._error(*self.create_refusal)
+        voice = ((config.get("audio") or {}).get("output") or {}).get("voice")
+        if voice in self.unknown_voices:
+            return self._error(400, "invalid_voice", f"No voice {voice!r}")
         for name in config:
             if name not in CREATE_FIELDS:
                 return self._error(

@@ -4,9 +4,10 @@ A ``live`` block stands in two places. The roster entry of a live job's expert
 (``subagents.roster.<name>`` with ``driver: live``) says who the assistant is
 and what it knows: persona, facts, greeting, fixed sentences. A stored voice
 (an expert with ``driver: live`` at its top) says what the voice is made of
-and how it speaks: ``engine`` and ``prompt``, nothing else. An entry may also
-hold ``engine`` and ``prompt`` itself, or take them from a stored voice by
-``$ref``.
+and how it speaks: ``engine`` and ``prompt``. Beside them it may keep ``test``,
+sentences to try it out with, which no job and no talk ever gets
+(:mod:`shared.live_voice.tryout`). An entry may also hold ``engine`` and
+``prompt`` itself, or take them from a stored voice by ``$ref``.
 
 :func:`set_voice` puts a chosen voice into the entry: always both parts, never
 merged with the ones before. Every way in (REST, ``srw apply``, an inline
@@ -19,22 +20,27 @@ from __future__ import annotations
 
 import copy
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterator, Mapping
 
 from shared.live_voice import STAGES, Refused, check_engine
+from shared.live_voice.tryout import check_test
 from shared.runtime.core.expert_resolution import reserved_prompt_tokens
 
 #: The only ``driver`` an expert or a roster entry may name.
 LIVE_DRIVER = "live"
 #: The two parts of a voice.
 VOICE_KEYS = ("engine", "prompt")
+#: What a voice is tried out with. It belongs to the voice alone.
+VOICE_TEST_KEY = "test"
 #: What the job's side writes, and the server's copy of the job's
 #: ``voice_prompt``: the resolver puts it on the frozen entry.
 VOICE_PROMPT_KEY = "voice_prompt"
 #: Written beside a frozen ``engine`` of three models: the settings its models do
 #: not take, as paths (``tts.settings.speed``). For people; nothing reads it.
 NOT_SENT_KEY = "engine_not_sent"
+#: Written beside a frozen ``engine`` that is the installation's primary voice.
+PRIMARY_KEY = "engine_is_primary"
 LIVE_TEXT_KEYS = ("fallback", "follow_up", "goodbye")
 #: The fields of an engine that is one model: GPT-Live, or a voice that is
 #: installed in the voice gateway.
@@ -91,6 +97,8 @@ class Voice:
 
     engine: Mapping[str, Any]
     prompt: str = ""
+    #: The installation's primary voice: it speaks only where nobody chose one.
+    primary: bool = False
 
 
 def is_live(config: Any) -> bool:
@@ -131,16 +139,20 @@ def voice_that_counts(chosen: Voice | None, entry: Mapping[str, Any]) -> Voice |
 
     1. the one the job or its automation names (``chosen``)
     2. the one of the expert's own live entry, if that has an ``engine``
-    3. the installation's primary voice, if it fits the line (not built yet:
-       this is its place)
+    3. the installation's primary voice (``chosen`` with ``primary``), which the
+       caller gives only if it fits the line. It replaces no voice, so where it
+       says nothing about how to speak, the entry's own prompt stays
     4. none: the line's model, as it stands on the connector
     """
-    if chosen is not None:
+    if chosen is not None and not chosen.primary:
         return chosen
     live = entry.get("live")
     engine = live.get("engine") if isinstance(live, Mapping) else None
     if isinstance(engine, Mapping):
         return Voice(engine=engine, prompt=str(live.get("prompt") or ""))
+    if chosen is not None:
+        own = live.get("prompt") if isinstance(live, Mapping) else None
+        return replace(chosen, prompt=chosen.prompt or str(own or ""))
     return None
 
 
@@ -153,15 +165,24 @@ def set_voice(
     result = dict(entry)
     live = dict(entry.get("live") or {})
     if voice is not None:
-        for key in (*VOICE_KEYS, NOT_SENT_KEY):
+        for key in (*VOICE_KEYS, NOT_SENT_KEY, PRIMARY_KEY):
             live.pop(key, None)
         live["engine"] = copy.deepcopy(dict(voice.engine))
+        if voice.primary:
+            live[PRIMARY_KEY] = True
         if voice.prompt:
             live["prompt"] = voice.prompt
     if voice_prompt:
         live[VOICE_PROMPT_KEY] = voice_prompt
     result["live"] = live
     return result
+
+
+def without_test(live: Any) -> Any:
+    """A voice's ``live`` block as a job may have it."""
+    if not isinstance(live, Mapping):
+        return live
+    return {key: value for key, value in live.items() if key != VOICE_TEST_KEY}
 
 
 def has_stages(engine: Any) -> bool:
@@ -198,6 +219,11 @@ def validate_live_block(live: Any, at: str) -> None:
         raise LiveBlockError(
             f"{at}.{VOICE_PROMPT_KEY}: {_NOT_IN_A_VOICE[VOICE_PROMPT_KEY]}; in an "
             "expert the same text is written in persona or facts"
+        )
+    if VOICE_TEST_KEY in live:
+        raise LiveBlockError(
+            f"{at}.{VOICE_TEST_KEY}: what a voice is tried out with is kept with "
+            "the voice (an expert with driver: live), never in a job's expert"
         )
     for text_key, file_key in (("persona", "persona_file"), ("facts", "facts_file")):
         if live.get(text_key) is not None and live.get(file_key) is not None:
@@ -323,7 +349,9 @@ def validate_voice_expert(config: Any, prompts: Any = None) -> Voice | None:
     voice, the checked :class:`Voice` for one that is.
 
     A voice is its ``live`` block and nothing else. The parts that belong to
-    the live job are refused here with the place where they are written.
+    the live job are refused here with the place where they are written. Its
+    ``test`` block is only looked at when it is saved
+    (:func:`validate_voice_test`): it cannot keep a talk from starting.
     """
     config = config if isinstance(config, Mapping) else {}
     driver = config.get("driver")
@@ -346,7 +374,7 @@ def validate_voice_expert(config: Any, prompts: Any = None) -> Voice | None:
             "live: a voice needs its live block: {engine: {model: ...}, prompt: ...}"
         )
     for key in live:
-        if key not in VOICE_KEYS:
+        if key not in (*VOICE_KEYS, VOICE_TEST_KEY):
             hint = _NOT_IN_A_VOICE.get(
                 str(key), f"not a field of a voice (they are {', '.join(VOICE_KEYS)})"
             )
@@ -379,6 +407,17 @@ def validate_voice_expert(config: Any, prompts: Any = None) -> Voice | None:
     )
 
 
+def validate_voice_test(config: Any) -> None:
+    """The ``test`` block of a voice that is saved or tried out."""
+    live = config.get("live") if is_live(config) else None
+    if not isinstance(live, Mapping) or live.get(VOICE_TEST_KEY) is None:
+        return
+    try:
+        check_test(live[VOICE_TEST_KEY], f"live.{VOICE_TEST_KEY}")
+    except Refused as exc:
+        raise LiveBlockError(f"{exc.at}: {exc.reason}") from None
+
+
 __all__ = [
     "ENGINE_MODEL_KEYS",
     "ENGINE_STAGES",
@@ -388,8 +427,10 @@ __all__ = [
     "LiveBlockError",
     "NOT_SENT_KEY",
     "SPEECH_EAGERNESS",
+    "PRIMARY_KEY",
     "VOICE_KEYS",
     "VOICE_PROMPT_KEY",
+    "VOICE_TEST_KEY",
     "Voice",
     "engine_models",
     "find_live_entry",
@@ -400,6 +441,8 @@ __all__ = [
     "validate_engine",
     "validate_live_block",
     "validate_voice_expert",
+    "validate_voice_test",
     "validate_voice_text",
     "voice_that_counts",
+    "without_test",
 ]

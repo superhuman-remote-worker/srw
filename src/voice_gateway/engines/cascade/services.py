@@ -24,6 +24,7 @@ import re
 import secrets
 import struct
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import (
     AsyncGenerator,
@@ -40,6 +41,7 @@ import openai
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
     Frame,
+    FunctionCallFromLLM,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     TranscriptionFrame,
@@ -72,6 +74,7 @@ from voice_gateway.engines.cascade.failures import (
     NOT_REACHED,
     UNREADABLE,
     StageFailure,
+    codes,
     is_permanent,
     is_text,
     refused,
@@ -82,7 +85,11 @@ from voice_gateway.engines.cascade.formats import (
     speech_request,
     transcription_request,
 )
-from voice_gateway.engines.cascade.prompt import HANDED_ON, delegate_schema
+from voice_gateway.engines.cascade.prompt import (
+    DELEGATE_TOOL,
+    HANDED_ON,
+    delegate_schema,
+)
 from voice_gateway.engines.cascade.settings import (
     LlmSettings,
     Stage,
@@ -117,6 +124,8 @@ WHISPER_PHANTOMS = frozenset(
 )
 
 
+#: For the requests of the recognition and the voice.
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=60, sock_connect=5, sock_read=20)
 #: Models whose missing settings the log already named.
 _named: set[tuple[str, str]] = set()
 
@@ -309,7 +318,13 @@ def _llm_failure(exc: Exception, answered: bool) -> StageFailure:
     if isinstance(exc, openai.APIConnectionError):
         return StageFailure("llm", CUT_OFF if answered else NOT_REACHED, cause=exc)
     if isinstance(exc, openai.APIError):  # an error inside the stream
-        return StageFailure("llm", ERROR, permanent=is_permanent(exc.body), cause=exc)
+        return StageFailure(
+            "llm",
+            ERROR,
+            permanent=is_permanent(exc.body),
+            cause=exc,
+            codes=codes(exc.body),
+        )
     if isinstance(exc, ValueError):
         return StageFailure("llm", UNREADABLE, cause=exc)
     return StageFailure("llm", CUT_OFF if answered else NOT_REACHED, cause=exc)
@@ -335,6 +350,7 @@ class VoiceLLM(OpenAILLMService):
         prepare: Callable[[object], bool],
         on_reply: Callable[[bool, bool], Awaitable[None]],
         on_failure: Callable[[StageFailure], Awaitable[None]],
+        forgotten: Callable[[str], str | None] = lambda said: None,
         **kwargs,
     ):
         super().__init__(
@@ -351,6 +367,8 @@ class VoiceLLM(OpenAILLMService):
         self._timings = timings
         self._prepare = prepare
         self._on_reply = on_reply
+        #: The request a reply without a call should have handed on.
+        self._forgotten = forgotten
         self._on_failure = on_failure
         #: Of the response in flight: whether its server answered, whether a
         #: chunk held a choice, and why it finished.
@@ -360,8 +378,10 @@ class VoiceLLM(OpenAILLMService):
         #: Whether the last reply used up its tokens without a word or a call.
         self.ran_out = False
         self._first_token = False
-        #: Whether the response in flight said anything before a tool call.
+        #: Whether the response in flight said anything before a tool call,
+        #: and what.
         self.spoke = False
+        self.said = ""
         #: Whether the response in flight called a tool.
         self.called = False
         #: Whether a request is in flight.
@@ -414,7 +434,10 @@ class VoiceLLM(OpenAILLMService):
             self._counted(asked, answer.usage)
         except Exception as exc:  # noqa: BLE001 - a cold cache only costs latency
             failure = _llm_failure(exc, False)
-            if failure.permanent:  # no use to wait for the caller's first words
+            # A refused key: no use to wait for the caller's first words. What
+            # was wrong with this one request may be its one token or that it
+            # is no stream, so it says nothing about a turn.
+            if failure.permanent and failure.status not in (400, 422):
                 await self._on_failure(failure)
 
     def build_chat_completion_params(self, params_from_context) -> dict:
@@ -428,7 +451,7 @@ class VoiceLLM(OpenAILLMService):
             self._window.counted(asked, usage.prompt_tokens)
 
     async def _process_context(self, context):
-        self.spoke = False
+        self.spoke, self.said = False, ""
         self.called = False
         self._first_token = False
         self._held = ""  # a lone "<" at a reply's end is no speech either
@@ -454,8 +477,22 @@ class VoiceLLM(OpenAILLMService):
         if failure is not None:
             await self._on_failure(failure)
             return
+        if not self.called and (request := self._forgotten(self.said)):
+            await self._call_for_the_model(context, request)
         self.ran_out = self._finish == "length" and not (self.spoke or self.called)
         await self._on_reply(self.spoke, self.called)
+
+    async def _call_for_the_model(self, context, request: str) -> None:
+        """The call its reply lacks, at the place where the model's would come:
+        from here on nothing tells the two apart."""
+        # Nine letters and digits: the form Mistral's models insist on.
+        call = FunctionCallFromLLM(
+            context=context,
+            tool_call_id=uuid.uuid4().hex[:9],
+            function_name=DELEGATE_TOOL,
+            arguments={"request": request},
+        )
+        await self.run_function_calls([call])
 
     async def get_chat_completions(self, context):
         """The reply's chunks, each within the stage's time. A server that is
@@ -516,6 +553,7 @@ class VoiceLLM(OpenAILLMService):
             return
         if text.strip():
             self.spoke = True
+        self.said += text
         await super()._push_llm_text(text)
 
     async def run_function_calls(self, function_calls):

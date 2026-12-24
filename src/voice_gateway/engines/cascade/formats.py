@@ -57,7 +57,7 @@ def _sent(stage: Stage, body: dict) -> dict:
     """Without the fields set to null and those the model does not take."""
     not_taken = _not_taken(stage)
     if "language" in not_taken:
-        not_taken += ("language_code",)
+        not_taken += ("languages", "language_code")
     return {k: v for k, v in body.items() if v is not None and k not in not_taken}
 
 
@@ -87,9 +87,13 @@ def _form(stage: Stage, body: dict, text, listed: str = "") -> list[tuple[str, s
 
 def _openai_transcription(stage: SttSettings, *, language: str) -> Request:
     """OpenAI's own client writes a list as ``keywords[]``."""
+    spoken: dict = {"language": language}
+    listed = stage.model.startswith(models.LANGUAGE_LISTED)
+    if listed and "language" not in stage.extra_body:
+        spoken = {"languages": [language]}
     body = {
         "model": stage.model,
-        "language": language,
+        **spoken,
         "response_format": "json",
         "temperature": "0",
         "prompt": stage.prompt,

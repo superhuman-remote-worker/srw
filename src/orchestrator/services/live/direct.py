@@ -106,7 +106,7 @@ def create_request(handoff: Mapping[str, Any], offer: str) -> dict[str, Any]:
     return {"session": session, "transport": {"type": TRANSPORT, "sdp": offer}}
 
 
-def _refused(response: httpx.Response) -> LivePodError:
+def _refused(response: httpx.Response) -> TalkNotMade:
     try:
         body = response.json()
     except ValueError:
@@ -119,13 +119,18 @@ def _refused(response: httpx.Response) -> LivePodError:
     if status == 404:
         # Not as "HTTP 404": at a phone's accept that is a caller who hung up.
         reason = " ".join(filter(None, ("404", code)))
-        return LivePodError(
+        return TalkNotMade(
             f"the voice's provider does not have its model or address ({reason})"
         )
     message = "the voice's provider refused the talk"
     if status in (401, 403):
         message = "the voice's provider did not accept its key (Admin → Models)"
-    return LivePodError(message, status=status, code=code)
+    return TalkNotMade(message, status=status, code=code)
+
+
+class TalkNotMade(LivePodError):
+    """The engine did not make the talk: nothing runs, and it may be asked for
+    another one."""
 
 
 @dataclass
@@ -152,7 +157,7 @@ class DirectTalk:
                     headers={"Authorization": f"Bearer {self.engine['api_key']}"},
                 )
         except (httpx.HTTPError, TimeoutError) as exc:
-            raise LivePodError(
+            raise TalkNotMade(
                 f"the voice's provider did not answer ({type(exc).__name__})"
             ) from None
         if response.status_code not in (200, 201):
@@ -163,7 +168,7 @@ class DirectTalk:
         except (ValueError, KeyError, TypeError):
             session_id = answer = None
         if not all(isinstance(v, str) and v for v in (session_id, answer)):
-            raise LivePodError(
+            raise TalkNotMade(
                 "the voice's provider answered in a way this version does not know"
             )
         self.answer = answer
@@ -238,6 +243,7 @@ __all__ = [
     "PAGE_MAY_SEND",
     "TRANSPORT",
     "DirectTalk",
+    "TalkNotMade",
     "answer_key",
     "create_request",
     "hand_off_direct",

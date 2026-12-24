@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+from orchestrator.services.live.backup import backup_note
 from shared.runtime.live.contract import (
     JOURNAL_KINDS,
     SESSION_STATUS_PREDECESSORS,
@@ -57,13 +58,15 @@ def record(row: Any) -> dict[str, Any] | None:
 def session_view(row: dict[str, Any]) -> dict[str, Any]:
     """What the cockpit and the agent see of a session: no handoff (the
     instructions), the caller's numbers from its metadata, or the place a page
-    gave itself, and the voice that spoke (``{id, name}``)."""
+    gave itself, the voice that spoke (``{id, name}``), and ``backup`` when the
+    backup voice had to (``{since, stage, reason, voice}``)."""
     view = {key: row.get(key) for key in SESSION_FIELDS}
     metadata = row.get("metadata") or {}
     view["from_number"] = metadata.get("from_number")
     view["to_number"] = metadata.get("to_number")
     view["place"] = metadata.get("place")
     view["voice"] = metadata.get("voice")
+    view["backup"] = metadata.get("backup")
     return view
 
 
@@ -242,6 +245,15 @@ class LiveSessionStore:
     async def job_sessions(self, job_id: Any) -> list[dict[str, Any]]:
         return [session_view(row) for row in await self.of_job(job_id)]
 
+    async def backup_spoke_since(self, days: int) -> int:
+        """In how many talks of the last days the backup voice went on."""
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT count(*) FROM live_sessions WHERE metadata ? 'backup' "
+                "AND created_at > now() - make_interval(days => $1)",
+                days,
+            )
+
     async def bind_job(self, conn: Any, session_id: Any, job_id: Any) -> bool:
         """One session, one job: binds only an unbound session."""
         return bool(
@@ -262,10 +274,14 @@ class LiveSessionStore:
         model: str | None = None,
         handoff: dict[str, Any] | None = None,
         voice: dict[str, Any] | None = None,
+        spare: dict[str, Any] | None = None,
     ) -> None:
         """What admission decided: the automation that fired, the project,
         the engine model, the handoff (the pod's adoption input; no secrets)
-        and what a person calls the voice (``{id, name}``)."""
+        and what a person calls the voice (``{id, name}``) and the ``spare`` one
+        that goes on when it fails."""
+        known = {"voice": voice, "spare_voice": spare}
+        known = {key: named for key, named in known.items() if named is not None}
         async with self.db.acquire() as conn:
             await conn.execute(
                 """UPDATE live_sessions SET
@@ -274,15 +290,62 @@ class LiveSessionStore:
                     model=COALESCE($4, model),
                     handoff=CASE WHEN $5::jsonb IS NULL THEN handoff ELSE $5::jsonb END,
                     metadata=CASE WHEN $6::jsonb IS NULL THEN metadata ELSE
-                        metadata || jsonb_build_object('voice', $6::jsonb) END
+                        (metadata - 'spare_voice') || $6::jsonb END
                 WHERE id=$1""",
                 UUID(str(session_id)),
                 _uuid(automation_id),
                 _uuid(project_id),
                 model,
                 json.dumps(handoff) if handoff is not None else None,
-                json.dumps(voice) if voice is not None else None,
+                json.dumps(known) if voice is not None else None,
             )
+
+    async def note_on_job(self, conn: Any, job_id: Any, note: str) -> None:
+        """What a person should know about the talk, on its job
+        (``context.live_session.notes``)."""
+        await conn.execute(
+            """UPDATE jobs SET context = jsonb_set(context, '{live_session,notes}',
+                    COALESCE(context #> '{live_session,notes}', '[]'::jsonb)
+                    || $2::jsonb)
+                WHERE id = $1 AND context ? 'live_session'""",
+            UUID(str(job_id)),
+            json.dumps([note]),
+        )
+
+    async def note_backup(
+        self,
+        session_id: Any,
+        *,
+        reason: str,
+        stage: str | None = None,
+        since: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """The backup voice has the talk (``backup.py``): once per talk, on its
+        row and on its job. ``since``: it took over in the talk; without it, it
+        began. Returns the row it changed."""
+        begins = since is None
+        backup = {
+            "since": None if begins else since.isoformat(),
+            "stage": stage,
+            "reason": reason[:500],
+        }
+        async with self.db.acquire() as conn, conn.transaction():
+            row = record(
+                await conn.fetchrow(
+                    """UPDATE live_sessions SET metadata = metadata
+                        || jsonb_build_object('backup', $2::jsonb || jsonb_build_object(
+                            'voice', metadata -> $3::text))
+                    WHERE id=$1 AND NOT metadata ? 'backup' RETURNING *""",
+                    UUID(str(session_id)),
+                    json.dumps(backup),
+                    "voice" if begins else "spare_voice",
+                )
+            )
+            if row is not None and row.get("job_id") is not None:
+                voice = row["metadata"]["backup"]["voice"] or {}
+                note = backup_note(voice.get("name"), backup["reason"], since)
+                await self.note_on_job(conn, row["job_id"], note)
+        return row
 
     async def transition(
         self,

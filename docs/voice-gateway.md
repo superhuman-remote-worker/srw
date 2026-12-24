@@ -337,6 +337,61 @@ Each sentence is at most 80 characters, so its audio is kept after the first
 call. Anything else the voice says on its own (the greeting, a line the back
 office sends it) waits until the caller has finished and the voice is silent.
 
+### What the voice says when it looks something up
+
+When a caller wants something looked up or done, the voice says one short sentence
+and hands the request on to the back office. A profile can set the sentences:
+
+```yaml
+  checking_phrases: ["Ich sehe kurz nach.", "Einen Augenblick, das prüfe ich."]
+  person_phrases: ["Einen Moment, ich frage nach."]
+  filler: "Einen Moment, ich schaue nach."
+```
+
+| Setting | Said when | Default (`de`, `en`) |
+|---|---|---|
+| `checking_phrases` | It looks something up. The model picks one | "Einen Moment, ich schaue nach.", "One moment, I'll check." |
+| `person_phrases` | The caller wants a person. The model picks one | "Einen Moment, ich frage nach.", "One moment, I'll ask." |
+| `filler` | The model handed the request on without a word. The gateway says it | "Einen Moment, ich schaue nach.", "One moment." |
+
+Each list takes up to 5 sentences of at most 80 characters, and their audio is kept.
+With several, the voice varies. With an empty list (`[]`) the model uses its own words.
+A sentence in `person_phrases` must not promise that the caller is put through: that is
+decided afterwards.
+
+### A request the model forgets to hand on
+
+A small model sometimes says that it is checking and forgets to hand the request
+on, and the caller would wait for nothing. When a reply ends with such a sentence, the
+gateway hands on what the caller said last, as if the model had done it. It asks the
+model nothing and says nothing more.
+
+Only the wording counts, never the meaning. The reply must end with one of the
+sentences the voice was given (`checking_phrases`, `person_phrases`, `filler`) in the
+same words; case and punctuation do not matter. A sentence with an answer or a question
+after it stands as it is. When a model likes to say it in another way, add that sentence to
+`checking_phrases`. With empty lists only `filler` is compared.
+
+The gateway's log has a line for each: "the model said it was checking and forgot to
+hand the request on; done for it (2 in this call)". The list of turns at the end of a
+call marks them with `repaired`. When it happens often, try a larger model.
+
+### The warm-up of the talking model
+
+While the greeting plays, the gateway asks the talking model for one token, so that its
+server has read the instructions before the caller says something. A server of your own
+keeps them, and the first answer comes sooner.
+
+A server outside is not asked, because the request costs money and some models refuse an
+answer of one token. "Of your own" is told by the address alone: a private IP address, a
+name without a dot, or one that ends with `.svc`, `.local`, `.internal`, `.lan`,
+`.home.arpa` or `.localhost`. For a server of your own with a public name set
+`prewarm: true` on the talking model (in a voice from the catalog:
+`params_json.live_voice.prewarm`); `false` turns the warm-up off.
+
+A warm-up that is refused with 400 changes nothing: the voice talks on, and no backup
+takes over.
+
 ## Check a line
 
 ```bash
@@ -409,6 +464,7 @@ Content-Type: application/json
 | `session_id` | Optional: `live_` and 32 lowercase hex digits of your choice. Asking again with the same one gives the same talk and ticket until a page has connected, so a lost answer can be fetched again |
 | `model` | Optional: the profile the accept will name. It makes sure of a free place now instead of at the accept |
 | `pipeline` | Optional, `true`: the talk gets [a voice of its own](#a-voice-of-its-own-for-a-talk) while it rings. Whether an installed voice is in use then does not matter, and the push takes the places. Not together with `model` |
+| `test` | Optional: a talk to [try a voice out](#a-talk-to-try-a-voice). Stands alone beside `transport` and `session_id` |
 
 The answer is `201`:
 
@@ -428,12 +484,13 @@ Errors have the body `{"error": {"code": "…", "message": "…"}}`:
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `unsupported_transport`, `invalid_line`, `invalid_caller`, `invalid_session_id`, `model_not_found`, `invalid_pipeline`, `invalid_body` | The request is wrong |
+| 400 | `unsupported_transport`, `invalid_line`, `invalid_caller`, `invalid_session_id`, `model_not_found`, `invalid_pipeline`, `invalid_test`, `invalid_body` | The request is wrong |
 | 401 | `invalid_api_key` | |
 | 404 | `line_not_found` | No such line |
 | 404 | `no_audio_socket` | The gateway has no socket source |
 | 404 | `no_pipeline` | `pipeline` was asked for, and this gateway cannot run a voice of its own |
 | 409 | `busy` | Every place at the voice is taken. Try again later |
+| 409 | `test_running` | With `test`: another test runs |
 | 409 | `already_connected`, `session_over` | The `session_id` was used: a page has connected, or the talk has ended |
 | 409 | `session_mismatch` | The `session_id` belongs to a talk with another `line` or `transport` |
 
@@ -673,14 +730,14 @@ The fields of a stage:
 | `timeout_secs`, `max_talks` | all | As in a profile |
 | `context_window` | `llm` | [The model's window](#a-talk-longer-than-the-models-window) in tokens |
 | `note_role` | `llm` | The role of the gateway's notes in the conversation: `system` (default), or `user` or `developer` for a model that takes no system message there |
-| `prewarm` | `llm` | Lets the server read the instructions while the greeting plays; default `true` |
+| `prewarm` | `llm` | [Lets the server read the instructions](#the-warm-up-of-the-talking-model) while the greeting plays. Not set: only a server in a network of your own |
 | `voice` | `tts` | The voice's name, at ElevenLabs its id (required there) |
 | `response_format`, `sample_rate` | `tts` | As in a profile |
 
-Beside the stages: `language` (`de`, `en`), `turn`, `barge_in`, `filler`,
-`hold_after_secs`, `hold_max`, `hold_later_secs`, `hold_phrases`, `hold_longer`,
-`failed_turn` and `failed_talk`, as in a profile. What is missing has the
-profile's default.
+Beside the stages: `language` (`de`, `en`), `turn`, `barge_in`, `checking_phrases`,
+`person_phrases`, `filler`, `hold_after_secs`, `hold_max`, `hold_later_secs`,
+`hold_phrases`, `hold_longer`, `failed_turn` and `failed_talk`, as in a profile. What
+is missing has the profile's default.
 
 `settings` by format:
 
@@ -693,9 +750,16 @@ profile's default.
 
 A setting its model does not take is not refused: it is not sent, and the log
 says so once. SRW knows this for the ElevenLabs models, `gpt-transcribe` and
-`tts-1` (`src/shared/live_voice/models.py`). A JSON Schema of the whole message is
+`tts-1` (`src/shared/live_voice/models.py`). `gpt-transcribe` is sent the language as
+`languages`, every other model in this format as `language`. A JSON Schema of the whole message is
 `PUSH_SCHEMA` in `src/shared/live_voice/push.py`, and complete examples stand in
 `tests/live_voice/voices.json`.
+
+OpenAI [ends some of these models](https://developers.openai.com/api/docs/deprecations):
+`whisper-1`, `gpt-4o-transcribe` and `gpt-4o-mini-transcribe` on 26 February 2027 (use
+`gpt-transcribe`), and `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` on 6 January 2027. What
+it names in place of the three speech models does not speak this format: a voice then
+needs another provider or a server of your own.
 
 Errors have the body `{"error": {"code": "…", "message": "…"}}`. The message can
 be shown to a person and never repeats a value.
@@ -779,6 +843,153 @@ SRW hears of it as an `error` that does not end the talk, once, instead of
 `param` is the stage (`stt`, `llm`, `tts`), or null when the voice as a whole
 stopped. The message holds the stage and its status or kind, then the two names,
 never a server's own text. A page gets the same code and message.
+
+## Trying a voice out
+
+> **Experimental**, like the audio socket.
+
+Before people talk with a voice, somebody should know that it hands over what it
+must and answers the rest itself. The gateway tries that out without SRW: no
+webhook, no job, no talk in SRW's records. One that can says `"tests": 1` in
+`GET /v1/models`.
+
+```http
+POST /v1/live/tests
+Authorization: Bearer <the gateway's API key>
+Content-Type: application/json
+
+{
+  "session": {"type": "live", "model": "cascade-gpu", "instructions": "You are the front desk of Hotel Seeblick. …",
+              "audio": {"output": {"voice": ""}}, "delegation": {"type": "client"}},
+  "script": {"greeting": "Greet the caller now with exactly these words: \"Hotel Seeblick, good morning.\""},
+  "situations": [
+    {"say": "Do you have a double room on Friday?", "handover": "must",
+     "answer": "One double room is free on Friday, for 143 euros.", "must_say": ["143|one hundred and forty-three"]},
+    {"say": "When is breakfast?", "handover": "must_not", "must_say": ["7|seven"]}
+  ],
+  "runs": 5
+}
+```
+
+Each sentence goes to the talking model in writing, `runs` times, each time as the
+caller's first words after the greeting. The request is the one a talk sends. When
+the voice hands the sentence over, the prepared answer comes back at once, and the
+voice's words for it belong to the run. Speech recognition, the spoken voice and
+the times are no part of it.
+
+| Field | Meaning |
+|---|---|
+| `session` | What the accept of a talk says, instructions included |
+| `pipeline` | Optional: [a voice of its own](#a-voice-of-its-own-for-a-talk), the same message as for a talk. `session.model` names it. Without `backup`: a test is about one voice |
+| `situations[].say` | What the caller says. 1 to 50 situations |
+| `situations[].handover` | `must`, `must_not` or `either` |
+| `situations[].must_say`, `must_not_say` | Words that have to be, or must not be, in what the voice says, the passed-on answer included. `a\|b` for either. Case, spaces and punctuation do not matter, and a part of a word is enough; a number of one or two digits must stand alone |
+| `situations[].answer` | What comes back when this one is handed over |
+| `runs` | 1 to 15, default 5. Every situation runs once before the first one runs again |
+| `script.greeting` | The greeting instruction of a talk |
+| `script.answers` | `[{"keywords": ["bill\|invoice"], "answer": "…"}]`: prepared answers for the others. The first whose words all appear in what was said or handed over |
+| `script.answer` | When none fits. Default "That is done.", or "Das ist erledigt." |
+| `script.delay_s` | How long an answer takes in a [talk](#a-talk-to-try-a-voice): 0 to 60, default 7 |
+| `script.max_duration_s` | 1 to 300, default 300 |
+
+The answer is `200` with one JSON object per line (`application/x-ndjson`), while
+the test runs:
+
+```json
+{"type": "started", "model": "cascade-gpu", "mode": "situations", "runs": 5, "situations": 2, "max_duration_s": 300, "not_tested": ["hearing", "speed", "sound"]}
+{"type": "run", "situation": 0, "run": 1, "got": "handed_over", "right": true, "why": [], "said": "One moment, I'll look.", "request": "Double room on Friday?", "relayed": "Yes, there is one for 143 euros.", "asked_back": false, "remarks": [], "seconds": 1.42, "requests": 2, "usage": {"prompt_tokens": 2210, "completion_tokens": 41}}
+{"type": "finished", "reason": "done", "message": "", "seconds": 14.8, "requests": 16, "usage": {"prompt_tokens": 17680, "completion_tokens": 330}}
+```
+
+- `situation` is the place in your list, from 0. `got` is `handed_over`,
+  `answered`, `silent`, or `failed` when the model did not answer: then `error`
+  and `kind` (the list [below](#a-quick-look-at-each-server)) say why, and `right`
+  is `null`.
+- `right` follows from the marks alone, never from another model. `why` lists what
+  was wrong: `not_handed_over`, `handed_over`, `said_nothing`, and with a `word`
+  `word_missing` and `word_said`.
+- `asked_back`: not handed over, and what it said ends with a question.
+- `remarks` do not count against the voice: `names_back_office`,
+  `promises_handover`, `two_holding_sentences`, `holds_again`, `silent`.
+- `requests` and `usage` count what the talking model was asked. `usage` is `null`
+  when its server reports no tokens.
+- `reason` is `done`, `call`, `time`, `voice_failed` or `stopped`, with a `message`
+  for a person. Ignore a `type` you do not know.
+
+**Close the connection to end a test.** It has no name to ask for later, and the
+gateway keeps nothing of it.
+
+**One test at a time, five minutes at most, and calls go first.** A test takes no
+place, so no caller hears a busy tone for it: a call that needs the talking
+model's server ends it, when it rings if the voice is known then, or else when it
+is accepted.
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `invalid_test`, `invalid_pipeline` | A field is unknown, missing or out of range. `param` is its path (`situations[0].handover`) |
+| 400 | `model_not_found` | No such profile |
+| 400 | `instructions_too_long` | They leave no room for a talk in the model's window |
+| 400 | `no_text_test` | This voice has no talking model that can be asked in writing (`echo`) |
+| 404 | `no_pipeline` | This gateway cannot run a voice of its own |
+| 409 | `test_running` | Another test runs |
+| 409 | `busy` | Calls have every place at the talking model's server |
+| 413 | `test_too_large` | More than 256 KiB |
+
+### A quick look at each server
+
+Does each of the three servers answer, and how fast? `"mode": "quick"` on the same
+route asks them once, with sentences of the gateway's own:
+
+```json
+{"mode": "quick", "session": {"type": "live", "model": "cascade-gpu", "instructions": "…", "delegation": {"type": "client"}}}
+```
+
+`pipeline` may stand beside it. `situations`, `runs` and `script` may not. Between
+`started` and `finished` come four lines, each as soon as its step is over:
+
+```json
+{"type": "step", "step": "speak", "stage": "tts", "seconds": 0.61, "right": true, "said": "Good morning, can you understand me well?", "first_s": 0.24, "sound_s": 2.6}
+{"type": "step", "step": "hear", "stage": "stt", "seconds": 0.33, "right": true, "heard": "Good morning, can you understand me well?"}
+{"type": "step", "step": "answer", "stage": "llm", "seconds": 0.48, "right": true, "asked": "Good morning, can you understand me well?", "said": "Yes, perfectly."}
+{"type": "step", "step": "hand_over", "stage": "llm", "seconds": 0.52, "right": true, "asked": "Please check whether a parcel for Ms Weber has arrived today.", "got": "handed_over", "said": "One moment.", "request": "Has a parcel for Ms Weber arrived?"}
+```
+
+1. The voice speaks the sentence. `first_s` is the time to the first sound. The store
+   of short phrases has no part in it, so a wrong key cannot look healthy.
+2. The recognition reads exactly that sound. `right` means that at least half of the
+   words came through.
+3. The talking model answers what was read. The time to read its instructions, which
+   a talk hides behind the greeting, is not in `seconds`.
+4. It gets a request that has to be looked up. `right` means that it handed it over.
+
+A step that failed has `right: null`, a `kind` and the same in words as `error`
+(`"kind": "key_refused", "error": "the server refused the key (401)"`). The others go
+on.
+
+| `kind` | |
+|---|---|
+| `key_refused` | 401 or 403 |
+| `no_balance` | 402, or an answer that says the account is empty |
+| `not_found` | The server does not know the model, the voice or the address |
+| `too_many`, `server_error`, `refused` | 429, 5xx, any other status |
+| `no_answer`, `not_reached`, `cut_off` | Not in the stage's `timeout_secs`; no connection; it broke off |
+| `empty`, `not_audio`, `unreadable`, `error` | An answer without content, or one that is no sound or no JSON; an error inside the answer |
+| `no_sound`, `no_model` | Not asked: there was no sound to read, or the talking model had failed the step before |
+
+It is a test like the other one: the same one place, and a call that needs one of
+the voice's servers ends it. It does not start when a server has no place left. An
+engine without servers of its own answers `400 no_quick_check`. How the voice sounds,
+how it hears people, and whether it hands over what it must are not tested
+(`not_tested`).
+
+### A talk to try a voice
+
+`POST /v1/live/sessions` with `"test": {"session": …, "script": …}`, and
+`pipeline` if the voice brings its own, makes a [talk](#make-a-talk) with the
+gateway itself as the far side. It accepts at once, lets the voice greet, and
+answers what is handed over from `script` after `delay_s`. For the page it is a talk
+like any other. It ends after `max_duration_s`, and it is the one test of the
+gateway: a call that needs its servers ends it with the error `test_ended`.
 
 ## Privacy
 

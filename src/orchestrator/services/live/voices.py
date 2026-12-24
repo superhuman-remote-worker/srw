@@ -39,12 +39,15 @@ from orchestrator.services.live.voice_models import (
 from shared.runtime.core.srw_manifest_config import SRW_HARNESS_ADAPTER
 from shared.runtime.live.live_block import (
     IS_A_VOICE,
+    PRIMARY_KEY,
     LiveBlockError,
     Voice,
+    find_live_entry,
     has_stages,
     is_live,
     live_entries,
     validate_voice_expert,
+    validate_voice_test,
 )
 
 #: What a message calls a voice that has no name of its own.
@@ -67,6 +70,17 @@ class NamedVoice:
     default_voice: str | None = None
     #: What a person calls a stored voice; an inline one has no such name.
     name: str | None = None
+    #: One of the installation's two voices: nobody chose it for this job.
+    default: bool = False
+
+    def speaks_in(self, agent: Any) -> bool:
+        """Whether the job with this resolved configuration has it. The
+        installation's primary voice gives way to one the expert has."""
+        if not self.voice.primary:
+            return True
+        found = find_live_entry(agent)
+        live = found[1].get("live") if found is not None else None
+        return isinstance(live, Mapping) and bool(live.get(PRIMARY_KEY))
 
 
 def called(name: str) -> str:
@@ -133,6 +147,7 @@ def refuse_unusable_voice(
     config = voice_config({"config": config, "harness_config_layers": layers})
     try:
         voice = validate_voice_expert(config, _object(prompts))
+        validate_voice_test(config)
     except LiveBlockError as exc:
         raise HTTPException(422, str(exc)) from None
     texts = [("live.prompt", {"prompt": voice.prompt})] if voice is not None else []

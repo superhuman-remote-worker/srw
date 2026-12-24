@@ -227,7 +227,8 @@ type fixture struct {
 	hangupFailures                                         int
 	closeOnHangup, ignoreClose                             bool
 	attachTimes                                            []time.Time
-	replay                                                 []map[string]any // sent on every attach
+	replay                                                 []map[string]any       // sent on every attach
+	refusals                                               map[string]engineError // of an accept, by its model
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -377,9 +378,12 @@ func (f *fixture) engine(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.records = append(f.records, recordedRequest{r.URL.Path, b})
-	status := f.engineStatus
+	status, code := f.engineStatus, "decision_already_made"
 	if strings.HasSuffix(r.URL.Path, "/accept") {
 		f.accepts++
+		if refused, ok := f.refusals[str(object(b["session"])["model"])]; ok {
+			status, code = refused.Status, refused.Code
+		}
 	}
 	if strings.HasSuffix(r.URL.Path, "/hangup") && f.hangupFailures > 0 {
 		f.hangupFailures--
@@ -388,7 +392,7 @@ func (f *fixture) engine(w http.ResponseWriter, r *http.Request) {
 	closeCall := strings.HasSuffix(r.URL.Path, "/hangup") && f.closeOnHangup && status == 0
 	f.mu.Unlock()
 	if status != 0 {
-		reply(w, status, map[string]any{"error": map[string]any{"code": "decision_already_made", "message": "secret-key header-secret Instructions"}})
+		reply(w, status, map[string]any{"error": map[string]any{"code": code, "message": "secret-key header-secret Instructions"}})
 		return
 	}
 	if closeCall {

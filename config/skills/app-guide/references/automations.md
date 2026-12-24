@@ -18,6 +18,14 @@ line's), and **What the voice should know** gives it its facts. To enable it, or
 connector must be available in the automation's project. For a mailbox, use a
 scheduled check or let an external service request a run.
 
+**Workspace** decides how soon a live automation can help. The voice speaks at
+once, but the agent behind it can answer questions only after the workspace has
+started: 40 to 60 seconds in our tests, about 10 with **No workspace**. A new
+live automation preselects what its expert recommends, unless the project has a
+workspace default of its own, and the form says so when the chosen workspace has
+to start first. One saved earlier keeps its workspace: open **Edit** and choose
+**No workspace** if its agent needs no files and no shell.
+
 ## Connectors and access
 
 For scheduled work that reads a mailbox or database, select the connectors

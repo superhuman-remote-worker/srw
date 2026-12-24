@@ -25,7 +25,7 @@ gets this request: a page's talk on a GPT-Live line has another
 
 ``"pipeline": true`` instead of ``model`` when the talk brings a voice of its own
 (docs/voice-gateway.md, "A voice of its own for a talk"). ``GET {api_base}/models``
-says whether the gateway takes one (:meth:`VoiceGatewayClient.own_voices`), and
+says whether the gateway takes one (:meth:`VoiceGatewayClient.about`), and
 ``POST {api_base}/live/sessions/{id}/pipeline`` gives it (``give_voice``). That
 message holds the keys of the voice's models: it has a handler of its own, and
 only a status and a code of the answer go any further.
@@ -36,17 +36,25 @@ nowhere else, no log, no row.
 ``POST {api_base}/live/sessions/{id}/hangup`` ends a talk whose job is deleted
 (``services/live/retire.py``). OpenAI has the same path, so it ends a phone call
 or a page's talk on a GPT-Live line as well.
+
+``POST {api_base}/live/tests`` tries a voice out in writing (``services/live/
+tryout.py``). It is answered line by line while the test runs, and closing the
+connection ends it. A gateway from before that answers 404.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 from urllib.parse import quote, urlsplit
 
 import httpx
+
+from shared.live_voice.tryout import MAX_TEST_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +62,8 @@ TRANSPORT = "websocket"
 #: A session that rings is made without touching a model, so it is quick.
 OPEN_TIMEOUT_SECONDS = 10.0
 HANG_UP_TIMEOUT_SECONDS = 5.0
+#: The longest silence in a test's answer: it ends by itself before that.
+TEST_TIMEOUT_SECONDS = MAX_TEST_SECONDS + 15.0
 #: A talk rings for 15 seconds, so a gateway that is asked for its abilities or
 #: given a voice must answer at once.
 VOICE_TIMEOUT_SECONDS = 3.0
@@ -97,13 +107,15 @@ VOICE_REASONS = {
 
 
 class GatewayRefused(Exception):
-    """The gateway made no session. ``status`` and ``code`` are what SRW answers
-    its own caller with; ``str(exc)`` is a sentence to show."""
+    """The gateway made no session, or no test. ``status`` and ``code`` are what SRW
+    answers its own caller with; ``str(exc)`` is a sentence to show. ``at``: the
+    field of a voice's message that the gateway names (``backup.model``)."""
 
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, at: str | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.at = at
 
 
 @dataclass(frozen=True)
@@ -171,6 +183,54 @@ def _refused(response: httpx.Response) -> GatewayRefused:
     )
 
 
+def _test_refused(response: httpx.Response) -> GatewayRefused:
+    error = _error(response)
+    code, message = error.get("code"), error.get("message")
+    if code in ("no_pipeline", "invalid_pipeline", "pipeline_too_large"):
+        return _voice_refused(response)
+    if response.status_code in (404, 405):
+        return GatewayRefused(
+            409,
+            "no_voice_tests",
+            "This voice gateway cannot try out this voice in writing yet. Update the "
+            "gateway.",
+        )
+    if code in ("no_text_test", "no_quick_check"):
+        return GatewayRefused(409, code, str(message)[:300])
+    if response.status_code in (400, 413) and code != "model_not_found":
+        code = code if isinstance(code, str) and code else "invalid_test"
+        if not isinstance(message, str) or not message:
+            message = "The voice gateway refused the test"
+        return GatewayRefused(422, code[:80], message[:300])
+    return _refused(response)
+
+
+class OpenedTest:
+    """A test that runs at the gateway, until :meth:`aclose`."""
+
+    def __init__(self, client: httpx.AsyncClient, response: httpx.Response):
+        self._client = client
+        self._response = response
+
+    async def lines(self) -> AsyncIterator[dict[str, Any]]:
+        """What the gateway says of it, one object after the other. It ends
+        early when the gateway goes away."""
+        try:
+            async for text in self._response.aiter_lines():
+                try:
+                    line = json.loads(text)
+                except ValueError:
+                    continue
+                if isinstance(line, dict) and isinstance(line.get("type"), str):
+                    yield line
+        except httpx.HTTPError as exc:
+            logger.warning("A voice's test broke off (%s)", type(exc).__name__)
+
+    async def aclose(self) -> None:
+        await self._response.aclose()
+        await self._client.aclose()
+
+
 #: The path of a field, as the gateway names one it refuses.
 _FIELD = re.compile(r"[a-z_]+(?:\[\d+\])?(?:\.[a-z_]+(?:\[\d+\])?){0,5}")
 
@@ -180,13 +240,18 @@ def _voice_refused(response: httpx.Response) -> GatewayRefused:
     code and ``param``, the name of a field, go any further."""
     error = _error(response)
     code = error.get("code")
+    # A test's message holds the voice one level lower (``pipeline``).
+    at = str(error.get("param") or "").removeprefix("pipeline.")
+    if not _FIELD.fullmatch(at):
+        at = None
     if code not in VOICE_REASONS:
-        return _refused(response)
+        refused = _refused(response)
+        refused.at = at
+        return refused
     status, reason = VOICE_REASONS[code]
-    at = error.get("param")
-    if code == "invalid_pipeline" and isinstance(at, str) and _FIELD.fullmatch(at):
+    if code == "invalid_pipeline" and at:
         reason += f" (it refuses engine.{at})"
-    return GatewayRefused(status, code, reason)
+    return GatewayRefused(status, code, reason, at)
 
 
 class VoiceGatewayClient:
@@ -292,6 +357,35 @@ class VoiceGatewayClient:
             raise _refused(response)
         return True
 
+    async def open_test(
+        self, engine: dict[str, Any], body: dict[str, Any]
+    ) -> OpenedTest:
+        """A voice tried out in writing, or :class:`GatewayRefused`. Whoever gets
+        it closes it."""
+        timeout = httpx.Timeout(OPEN_TIMEOUT_SECONDS, read=TEST_TIMEOUT_SECONDS)
+        client = httpx.AsyncClient(timeout=timeout, transport=self._transport)
+        opened = False
+        try:
+            response = await client.send(
+                client.build_request(
+                    "POST",
+                    engine["api_base"] + "/live/tests",
+                    json=body,
+                    headers={"Authorization": f"Bearer {engine['api_key']}"},
+                ),
+                stream=True,
+            )
+            if response.status_code != 200:
+                await response.aread()
+                raise _test_refused(response)
+            opened = True
+            return OpenedTest(client, response)
+        except httpx.HTTPError as exc:
+            raise _unreachable(exc) from None
+        finally:
+            if not opened:
+                await client.aclose()
+
     async def turn_away(self, engine: dict[str, Any], session_id: str) -> None:
         """Refuse a session that still rings, so that it holds no place. An
         engine hangs up only a talk that began (:meth:`hang_up`)."""
@@ -334,10 +428,14 @@ class VoiceGatewayClient:
                     headers={"Authorization": f"Bearer {engine['api_key']}"},
                 )
         except httpx.HTTPError as exc:
-            logger.warning("The voice gateway did not answer (%s)", type(exc).__name__)
-            raise GatewayRefused(
-                503, "gateway_unreachable", VOICE_REASONS["gateway_unreachable"][1]
-            ) from None
+            raise _unreachable(exc) from None
+
+
+def _unreachable(exc: httpx.HTTPError) -> GatewayRefused:
+    logger.warning("The voice gateway did not answer (%s)", type(exc).__name__)
+    return GatewayRefused(
+        503, "gateway_unreachable", VOICE_REASONS["gateway_unreachable"][1]
+    )
 
 
 def _opened(response: httpx.Response) -> OpenedSession | None:
@@ -363,5 +461,6 @@ __all__ = [
     "VOICE_REASONS",
     "GatewayRefused",
     "OpenedSession",
+    "OpenedTest",
     "VoiceGatewayClient",
 ]

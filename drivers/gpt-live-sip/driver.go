@@ -164,13 +164,17 @@ func (d *driver) accept(s *session) {
 		go s.run()
 		return
 	}
-	session := map[string]any{"type": "live", "model": s.h.Model, "instructions": s.h.Accept.Instructions, "audio": map[string]any{"output": map[string]any{"voice": s.h.Accept.Voice}}, "delegation": map[string]any{"type": "client"}}
-	if s.h.Accept.SpeechEagerness != "" {
-		session["speech_eagerness"] = s.h.Accept.SpeechEagerness
+	failure := enginePost(ctx, d.client, c, s.h.ProviderID, "accept", s.h.Accept.session(s.h.Model))
+	var switched *engineError
+	if b := s.h.Backup; failure != nil && b != nil && failure.stillRings() {
+		d.log("accept_backup", map[string]any{"session_id": s.h.SessionID, "status": failure.Status})
+		if failure.Backup = enginePost(ctx, d.client, c, s.h.ProviderID, "accept", b.Accept.session(b.Model)); failure.Backup == nil {
+			failure, switched = nil, failure
+		}
 	}
-	failure := enginePost(ctx, d.client, c, s.h.ProviderID, "accept", map[string]any{"session": session})
 	now := d.clock.Now()
 	s.mu.Lock()
+	s.switched = switched
 	if failure != nil {
 		s.failure = failure
 		s.view.Status = "failed"

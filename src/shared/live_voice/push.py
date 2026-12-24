@@ -74,8 +74,9 @@ _OWN = {
         #: Role of the gateway's notes: "system" when the model's chat template
         #: takes a system message in the middle of a conversation.
         "note_role": {"enum": ["system", "user", "developer"], "default": "system"},
-        #: Read the fixed part of the prompt while the greeting plays.
-        "prewarm": {"type": "boolean", "default": True},
+        #: Read the fixed part of the prompt while the greeting plays. Without
+        #: it only a server in the gateway's own networks does.
+        "prewarm": {"type": "boolean"},
     },
     "tts": {
         "voice": NAME,

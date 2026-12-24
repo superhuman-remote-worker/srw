@@ -117,6 +117,7 @@ import yaml
 
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.security.crypto import credential_fingerprint
+from orchestrator.services.live.line_voices import DEFAULT_KINDS, default_setting
 from orchestrator.services.readiness import try_auto_pin_required_defaults
 from shared.helm_provenance import (
     AUTO_PIN_BREADCRUMB,
@@ -1096,6 +1097,9 @@ async def _seed_defaults(
             continue
         declared_hash = value_hash(model)
         existing = await db.get_default_llm_model(kind)
+        if not existing and kind in DEFAULT_KINDS:
+            # An admin may have chosen a stored voice there instead of a model.
+            existing = (await default_setting(db, kind)).get("expert")
         previous_source: str | None = None
         replaces_auto_pin = False
         if existing:
