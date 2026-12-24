@@ -102,6 +102,7 @@ for (const [look, theme] of Object.entries(THEMES)) {
     await page.getByText(t.sharing.label, {exact: true}).click();
     await expect(page.locator('app-voice-sharing [role="alert"]')).toBeVisible();
     await expect(page.locator('app-voice-sharing li')).toHaveCount(3);
+    await expect(page.locator('app-voice-sharing li').last()).toContainText(d.kind.live_voice_fallback);
     await expect(share, 'a refused change goes back').toBeChecked();
     await assertLayout(page, 'the sharing cannot be taken back');
     await wholePicture(page, `${look}-d5-still-used`);

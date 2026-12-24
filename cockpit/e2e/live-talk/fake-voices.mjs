@@ -185,7 +185,7 @@ export class FakeVoices {
     const blockers = [
       ...this.uses(item),
       ...Object.entries(this.defaults).filter(([, {expert}]) => expert === item.linkedId)
-        .map(([id]) => ({type: 'default', id, label: id === 'live_voice' ? 'Live voice' : 'Backup live voice'})),
+        .map(([id]) => ({type: 'default', id, label: id === 'live_voice' ? 'Live voice' : 'Backup voice'})),
     ];
     if (!is_global && blockers.length) return [409, {detail: {message: 'Voice is in use by others or as a system default and cannot be un-published; repoint or remove these first', blockers}}];
     item.is_global = is_global;
