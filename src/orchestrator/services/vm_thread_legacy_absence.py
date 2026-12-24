@@ -243,8 +243,7 @@ async def never_asked_for(db: Any, job_id: str, vm: Mapping[str, Any]) -> str | 
         async with db.acquire() as conn:
             if await conn.fetchval(
                 "SELECT public.managed_repository_process_zero_receipt_exists("
-                "'job',$1,'vm','vm',$2) OR EXISTS(SELECT 1 FROM vm_creation_retries "
-                "WHERE job_id=$1 AND provision_generation::text=$2)",
+                "'job',$1,'vm','vm',$2)",
                 UUID(job_id),
                 generation,
             ):
