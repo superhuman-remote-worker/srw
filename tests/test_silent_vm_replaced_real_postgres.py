@@ -48,6 +48,7 @@ from shared.worker_queue import claim_worker_batch
 from tests import test_b11_job_dispatcher as dispatch_tests
 from tests import test_vm_creation_effects_real_postgres as creation_effects
 from tests import test_vm_creation_preflight_real_postgres as creation_preflight
+from tests._vm_job_delete import the_row_may_go
 from tests.test_job_control_operations import _operations
 from tests.test_job_end_saves_first_real_postgres import (
     Killed,
@@ -308,7 +309,7 @@ def _external(monkeypatch, controller):
 
 def _person_deletes(db, monkeypatch, controller, owner):
     """A person who clicks Delete until it is done, with the reaper beside them."""
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    the_row_may_go(db, monkeypatch)
     reaper, _reconciler, _store = _start(db, controller)
 
     async def deleted():
@@ -971,7 +972,7 @@ async def test_a_delete_at_each_step_never_starts_a_new_vm(db, monkeypatch, step
         await _ticks_until(_stopped(controller), dispatcher)
     if step == "freed":
         await _ticks_until(_freed(db, owner), dispatcher)
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    the_row_may_go(db, monkeypatch)
 
     try:
         await _delete_by_person(db, controller, owner)
@@ -1291,7 +1292,7 @@ async def test_an_open_delete_is_named_and_not_a_replacement(
 ):
     owner, controller, _guest, dispatcher = await _silent_job(db, monkeypatch, lane)
     await _no_worker_has_it(db, owner)
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    the_row_may_go(db, monkeypatch)
     with pytest.raises(HTTPException) as unproven:
         await _delete_by_person(db, controller, owner)
     assert unproven.value.status_code == 503

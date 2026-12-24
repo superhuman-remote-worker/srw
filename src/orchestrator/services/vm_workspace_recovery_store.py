@@ -2033,6 +2033,18 @@ class VMWorkspaceRecoveryStore:
                 is True
             )
 
+    async def delete_vm_left_open(self, job_id: str, pvc_uid: Any) -> bool:
+        """Whether "delete VM" of this disk died before its clean-up was closed."""
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind='job' AND owner_id=$1 AND pvc_uid::text=$2 "
+                "AND source='public_vm_delete' AND parent_admission_id IS NULL "
+                "AND completed_at IS NULL)",
+                UUID(job_id),
+                pvc_uid,
+            )
+
     async def take_over_job_vm_recycle(
         self, admission_id: UUID, job_id: str, identity: Any
     ) -> CleanupPermit | None:
@@ -2416,8 +2428,8 @@ class VMWorkspaceRecoveryStore:
             return True
 
     async def take_back_job_vm_cleanup(self, job_id: str, identity: Any) -> bool:
-        """Take back what the dispatcher, the reaper or the minute pass has open
-        for this VM.
+        """Take back what the dispatcher, the reaper, the minute pass or "delete
+        VM" has open for this VM.
 
         For a person who deletes the Job for good, and also when it has begun.
         What was done so far is in the VM's own record and in the receipt of its
@@ -2457,6 +2469,17 @@ class VMWorkspaceRecoveryStore:
             )[2:4]
             for source in ("job_terminal_vm_release", *VM_RECYCLE_SOURCES)
         ]
+        # "Delete VM" on a guest that does not answer. The Delete of the Job stops
+        # such a VM from outside.
+        requests.append(
+            vm_cleanup_request_identity(
+                owner_kind="job",
+                owner_id=job_id,
+                identity=identity,
+                source="public_vm_delete",
+                purge_disk=True,
+            )[2:4]
+        )
         try:
             async with self.db.acquire() as conn, conn.transaction():
                 # The lock order of admission: owner, disk, owner row, admission.

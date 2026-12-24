@@ -19,6 +19,7 @@ from orchestrator.services.vm_provisioning_cleanup import recycle_provisioning_v
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
 )
+from tests._vm_job_delete import the_row_may_go
 from tests.test_job_end_saves_first_real_postgres import _unchecked
 from tests.test_job_vm_final_save_real_postgres import _delete_by_person
 from tests.test_used_vm_disk_not_replaced_real_postgres import (
@@ -115,7 +116,7 @@ async def _reported_without_a_vm(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_a_job_without_a_vm_can_be_deleted_after_its_report(db, monkeypatch):
     owner, controller = await _reported_without_a_vm(db, monkeypatch)
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    the_row_may_go(db, monkeypatch)
 
     answer = await _delete_by_person(db, controller, owner)
 

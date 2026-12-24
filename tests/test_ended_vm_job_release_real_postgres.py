@@ -40,6 +40,7 @@ from shared.worker_queue import claim_worker_batch
 from shared.workspace_contract import build_workspace_contract
 from tests import b08_completion_helpers as b08_helpers
 from tests import test_vm_upgrade_lane_real_postgres as upgrade
+from tests._vm_job_delete import the_row_may_go
 from tests.test_job_completion_endpoint_wrapper import (
     _patch_normal_route_dependencies,
 )
@@ -244,8 +245,7 @@ class Ending:
         The audit of the row wants a durable creation, which these VMs do not
         have, and the record of the old container is its provisioner's.
         """
-        row = AsyncMock(return_value=True)
-        self.monkeypatch.setattr(self.db, "delete_job", row)
+        row = the_row_may_go(self.db, self.monkeypatch)
         self.monkeypatch.setattr(
             self.db, "job_workspace_delete_blocker", AsyncMock(return_value=None)
         )

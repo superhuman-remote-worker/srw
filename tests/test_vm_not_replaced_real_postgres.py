@@ -26,6 +26,7 @@ from shared.operator_pause_hold import (
 from shared.worker_queue import claim_worker_batch
 from shared.workspace_disk import WorkspaceDiskFullReport
 from tests import b08_completion_helpers as b08_helpers
+from tests._vm_job_delete import the_row_may_go
 from tests.test_job_completion_endpoint_wrapper import (
     _patch_normal_route_dependencies,
 )
@@ -333,9 +334,7 @@ async def test_delete_gives_the_files_up(db, monkeypatch, lane):
     owner, controller = await _running_job(db, monkeypatch, lane)
     controller.owns_disk = True
     await _report(db, owner, lane)
-    # The audit of the row itself needs a charged VM.
-    row = AsyncMock(return_value=True)
-    monkeypatch.setattr(db, "delete_job", row)
+    row = the_row_may_go(db, monkeypatch)
 
     assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
 

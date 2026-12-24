@@ -448,6 +448,7 @@ class _CheckpointPruneResult:
     boundary_complete: bool
     step: CheckpointPruneStep | None = None
     job_not_ended: bool = False
+    refused: Exception | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -556,9 +557,9 @@ _VM_DELETE_COUNTS_REMOVED_NODE_SQL = (
     "?& ARRAY['deleted_by_person', 'removed_at'])"
 )
 
-#: The clean-ups of an ended Job's VM or disk that its Resume waits for.
+#: The clean-ups of a Job's VM or disk that its Resume waits for.
 #: ``public_vm_delete``: a person deletes the disk. No other VM can take it, so the
-#: Job cannot go on before that delete is repeated and done.
+#: Job cannot go on before that delete is repeated and done, also one that waits.
 #: The others: the Job ended while its VM was replaced. The VM may still run, and
 #: the reaper finishes it by the record that a Resume would drop.
 _RESUME_WAITS_FOR_CLEANUPS = (
@@ -569,12 +570,13 @@ _RESUME_WAITS_FOR_CLEANUPS = (
 # One of them is open. Read it with the Job's row locked: they are admitted under
 # that lock.
 _ENDED_JOB_VM_CLEANUP_OPEN_SQL = (
-    "(status::text IN ('completed', 'failed', 'cancelled') AND EXISTS ("
-    "SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
+    "EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
     "WHERE vm_cleanup.owner_kind='job' AND vm_cleanup.owner_id=jobs.id "
     f"AND vm_cleanup.source IN ({', '.join(map(repr, _RESUME_WAITS_FOR_CLEANUPS))}) "
+    "AND (vm_cleanup.source='public_vm_delete' "
+    "OR jobs.status::text IN ('completed', 'failed', 'cancelled')) "
     "AND vm_cleanup.parent_admission_id IS NULL "
-    "AND vm_cleanup.completed_at IS NULL))"
+    "AND vm_cleanup.completed_at IS NULL)"
 )
 
 
@@ -6222,14 +6224,16 @@ class PostgresDB:
                 )
             )
 
-    async def refuse_a_delete_that_cannot_finish(self, job_id: str) -> None:
+    async def refuse_a_delete_that_cannot_finish(
+        self, job_id: str, *, vm_gone: bool = False
+    ) -> None:
         """See ``job_delete_check``: raises ``JobDeleteRefused``."""
         from orchestrator.services.job_delete_check import (
             refuse_a_delete_that_cannot_finish,
         )
 
         async with self.acquire() as conn:
-            await refuse_a_delete_that_cannot_finish(conn, job_id)
+            await refuse_a_delete_that_cannot_finish(conn, job_id, vm_gone=vm_gone)
 
     async def job_workspace_delete_blocker(self, job_id: str) -> str | None:
         """Ask the row-delete guard's workspace question before Delete deletes.
@@ -6391,7 +6395,13 @@ class PostgresDB:
                 )
             )
 
-    async def cancel_job(self, job_id: str, *, prune_checkpoints: bool = True) -> bool:
+    async def cancel_job(
+        self,
+        job_id: str,
+        *,
+        prune_checkpoints: bool = True,
+        for_delete: bool = False,
+    ) -> bool:
         """Cancel a job by setting its status to 'cancelled'.
 
         Clears assigned_agent_id so the agent is no longer associated with this job.
@@ -6399,6 +6409,9 @@ class PostgresDB:
         Args:
             job_id: Job UUID as string
             prune_checkpoints: False when the caller does that itself, later
+            for_delete: A person deletes the Job, and its VM is gone. Raises, and
+                cancels nothing, when that Delete cannot finish
+                (``job_delete_check``)
 
         Returns:
             True if cancelled, False if not found or already completed/cancelled
@@ -6409,7 +6422,13 @@ class PostgresDB:
             return False
 
         async with self.acquire() as conn, conn.transaction():
-            cancelled = await self.cancel_job_on_conn(conn, uuid_val)
+            cancelled = await self.cancel_job_on_conn(
+                conn, uuid_val, while_it_waits=for_delete
+            )
+            if for_delete:
+                refused = await self._refusal_of_a_delete_on_conn(conn, job_id)
+                if refused is not None:
+                    raise refused
         if cancelled and prune_checkpoints:
             # Terminal → prune the LangGraph checkpoint (no-op on sqlite backend).
             try:
@@ -6418,10 +6437,13 @@ class PostgresDB:
                 logger.debug("checkpoint prune skipped for %s: %s", job_id, e)
         return cancelled
 
-    async def cancel_job_on_conn(self, conn, job_uuid: UUID) -> bool:
+    async def cancel_job_on_conn(
+        self, conn, job_uuid: UUID, *, while_it_waits: bool = False
+    ) -> bool:
         """The write of :meth:`cancel_job`, in the transaction of the caller.
 
-        It takes the row of the queue and then that of the Job.
+        It takes the row of the queue and then that of the Job. ``while_it_waits``:
+        not when an agent works on it.
         """
         # Access admission takes queue -> Job before inserting a lease.
         # Lock both rows first, then read leases in a fresh statement:
@@ -6435,6 +6457,13 @@ class PostgresDB:
         )
         if job is None or job["status"] in {"completed", "cancelled"}:
             return False
+        if while_it_waits:
+            from orchestrator.services.vm_workspace_recovery_store import (
+                WAITING_JOB_STATUSES,
+            )
+
+            if job["status"] not in WAITING_JOB_STATUSES:
+                return False
         if await conn.fetchval(
             "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
             "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
@@ -8006,8 +8035,8 @@ class PostgresDB:
         method succeeds. A linked typed VM retention parent, an open clean-up of
         the Job's VM that blocks it, or the broad claim an older version left in
         front of that clean-up defer strict prune until that workspace cleanup
-        settles; the Delete service completes that prune before removing the jobs
-        row.
+        settles. So does a VM with a charge that is not proven gone. The Delete
+        service completes that prune before removing the jobs row.
 
         ``with_vm`` (``job_vm_without_charge.EndsWithItsVM``) admits the clean-up of
         the Job's VM in the same transaction. When that is refused, or the Delete
@@ -8026,6 +8055,7 @@ class PostgresDB:
             legacy_completion_cleanup_identity,
         )
         from orchestrator.services.job_delete_check import (
+            JobDeleteRefused,
             refuse_a_delete_that_cannot_finish,
         )
         from shared.worker_queue import hold_worker_batch_for_preflight
@@ -8127,12 +8157,15 @@ class PostgresDB:
             # Delete retries strict prune using the same persistent linked selector.
             return True
         try:
-            await self.delete_checkpoint_thread(job_id, strict=True)
+            await self.delete_checkpoint_thread(job_id, strict=True, for_delete=True)
         except _CheckpointPruneBlocked:
             if not row.get("vm_cleanup_open") and with_vm is None:
                 raise
             # The workspace step goes on with that clean-up, and says how long it
             # takes or who must help. Delete prunes after that.
+        except (JobDeleteRefused, JobVMAuditNotReady):
+            # The proof for its VM comes with the workspace step, or never.
+            pass
         return True
 
     async def pause_job(
@@ -10481,6 +10514,7 @@ class PostgresDB:
         thread_id: str,
         *,
         strict: bool = False,
+        for_delete: bool = False,
     ) -> int:
         """Prune LangGraph checkpoint rows for a terminal job (thread_id=job_id).
 
@@ -10514,6 +10548,10 @@ class PostgresDB:
         checkpoint table is empty before its jobs-row cleanup anchor may be
         removed.
 
+        ``for_delete``: a person deletes the Job, and its VM is gone. Each step
+        asks first whether that Delete can finish (``job_delete_check``) and raises
+        what it answers. A Job that was resumed meanwhile keeps its conversation.
+
         Returns the number of rows deleted.
         """
         if (
@@ -10546,6 +10584,7 @@ class PostgresDB:
             batch_bytes=checkpoint_prune_steps.DEFAULT_BATCH_BYTES,
             pacer=pacer,
             log_prefix="delete_checkpoint_thread",
+            for_delete=for_delete,
         )
         if not strict:
             return outcome.deleted
@@ -10615,6 +10654,23 @@ class PostgresDB:
             rate = float(checkpoint_prune_steps.FALLBACK_WAL_RATE_BYTES_S)
         return rate
 
+    @staticmethod
+    async def _refusal_of_a_delete_on_conn(conn, job_id: str) -> Exception | None:
+        """Why a Delete whose VM is gone may not go on. Locks the Job's row."""
+        from orchestrator.services.job_delete_check import (
+            JobDeleteRefused,
+            refuse_a_delete_that_cannot_finish,
+        )
+
+        await conn.fetchrow(
+            "SELECT id FROM jobs WHERE id=$1 FOR UPDATE", UUID(str(job_id))
+        )
+        try:
+            await refuse_a_delete_that_cannot_finish(conn, job_id, vm_gone=True)
+        except (JobDeleteRefused, JobVMAuditNotReady) as exc:
+            return exc
+        return None
+
     async def _prune_checkpoint_thread_steps(
         self,
         thread_id: str,
@@ -10631,6 +10687,7 @@ class PostgresDB:
         require_terminal_status: bool = False,
         pace_deadline: float | None = None,
         log_prefix: str = "prune_checkpoints_keep_last",
+        for_delete: bool = False,
     ) -> CheckpointThreadPrune:
         """Prune one checkpoint thread in short steps, one cleanup admission each.
 
@@ -10662,7 +10719,8 @@ class PostgresDB:
         completes the step's admission with nothing deleted and stops the loop
         with ``"status"``. A strict delete (``keep_n == 0``) checks inside the
         drained step's transaction that the thread has no rows left.
-        ``log_prefix`` starts the loop's existing warnings.
+        ``log_prefix`` starts the loop's existing warnings. ``for_delete``: see
+        :meth:`delete_checkpoint_thread`.
         """
 
         started = time.monotonic()
@@ -10793,6 +10851,13 @@ class PostgresDB:
                         return _CheckpointPruneResult(
                             deleted=0, boundary_complete=True, job_not_ended=True
                         )
+                if for_delete:
+                    refused = await self._refusal_of_a_delete_on_conn(conn, thread_id)
+                    if refused is not None:
+                        await _restore_caller_timeouts()
+                        return _CheckpointPruneResult(
+                            deleted=0, boundary_complete=True, refused=refused
+                        )
                 step = await checkpoint_prune_steps.run_checkpoint_prune_step(
                     conn, thread_id, keep_n=step_keep, byte_cap=step_cap
                 )
@@ -10879,6 +10944,8 @@ class PostgresDB:
                     exc,
                 )
 
+            if result.refused is not None:
+                raise result.refused
             if result.job_not_ended:
                 return _outcome(stopped_on="status")
             step = result.step
@@ -15352,28 +15419,6 @@ class PostgresDB:
 
         return result == "UPDATE 1"
 
-    async def kept_disk_needs_update(self, job_id: str) -> bool:
-        """Whether PostgreSQL lets no Delete purge the disk that the Job kept yet."""
-        from orchestrator.services.vm_workspace_recovery_store import (
-            KEEPS_THAT_DELETE_ACCEPTS,
-        )
-
-        async with self.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM jobs j "
-                    "JOIN vm_workspace_cleanup_admissions a "
-                    "ON a.owner_kind='job' AND a.owner_id=j.id "
-                    "AND a.pvc_uid::text=j.context->'vm'->>'rootdisk_pvc_uid' "
-                    "JOIN vm_resource_cleanup_stop_receipts s "
-                    "ON s.cleanup_admission_id=a.id "
-                    "WHERE j.id=$1::uuid AND a.source<>ALL($2::text[]) "
-                    "AND s.stop_evidence->>'pvc_disposition'='retained')",
-                    UUID(job_id),
-                    list(KEEPS_THAT_DELETE_ACCEPTS),
-                )
-            )
-
     async def job_vm_delete_open(self, job_id: str) -> bool:
         """Whether a person's Delete of this Job has begun with its VM or disk and
         is not finished.
@@ -15398,7 +15443,8 @@ class PostgresDB:
             )
 
     async def ended_job_vm_cleanup_open(self, job_id: str) -> bool:
-        """Whether a clean-up of this ended Job's VM or disk is still open.
+        """Whether a clean-up of this ended Job's VM or disk is still open, or a
+        person's delete of the disk of one that waits.
 
         Then its Resume is refused, see ``_RESUME_WAITS_FOR_CLEANUPS``.
         """

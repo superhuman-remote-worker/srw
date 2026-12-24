@@ -38,6 +38,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     cleanup_intent_digest,
     lifecycle_vm_cleanup_identity,
 )
+from tests._vm_job_delete import the_row_may_go
 from tests.test_pinned_job_delivery_real_postgres import (
     _pinned_claim,
     _schema,
@@ -1762,6 +1763,7 @@ async def test_the_permanent_delete_of_a_job_gets_through(db, monkeypatch, owns_
     controller.owns_disk = owns_disk
     await _set_status(db, owner, "completed")
     _control, delete = await _job_delete(db, controller, owner)
+    row = the_row_may_go(db, monkeypatch)
     proven = []
     controller.before_delete = lambda: _remember_receipt(db, owner, identity, proven)
 
@@ -1775,10 +1777,6 @@ async def test_the_permanent_delete_of_a_job_gets_through(db, monkeypatch, owns_
     assert controller.disk_present is not owns_disk
     assert not await _receipt(db, owner, identity)
 
-    # The audit of the row itself needs a charged VM, which this one is not: it
-    # refuses the Delete of a VM that was stopped over SSH here as well.
-    row = AsyncMock(return_value=True)
-    monkeypatch.setattr(db, "delete_job", row)
     await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
     assert (await delete())["status"] == "deleted"
     row.assert_awaited_once()
@@ -2268,6 +2266,7 @@ async def test_the_background_finishes_what_a_person_deleted(
         monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "false")
     await _set_status(db, owner, "completed")
     control, delete = await _job_delete(db, controller, owner)
+    the_row_may_go(db, monkeypatch)
     proven = []
     controller.before_delete = lambda: _remember_receipt(db, owner, identity, proven)
 
@@ -2297,7 +2296,6 @@ async def test_the_background_finishes_what_a_person_deleted(
     assert not controller.disk_present and await _receipt(db, owner, identity)
     assert controller.deletes[1:] == [{"purge_disk": True}] * (not at_once)
     assert proven == [False] + [True] * (not at_once)
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
     assert (await delete())["status"] == "deleted"
 
 
@@ -2312,6 +2310,7 @@ async def test_the_background_stops_a_vm_that_came_back_after_the_click(
     controller.accepts = False
     await _set_status(db, owner, "completed")
     control, delete = await _job_delete(db, controller, owner)
+    the_row_may_go(db, monkeypatch)
     with pytest.raises(HTTPException):
         await delete()
     assert controller.deletes == []
@@ -2333,6 +2332,7 @@ async def test_the_mark_of_a_persons_delete_ends_with_it(db, monkeypatch, case):
     controller.accepts = False
     await _set_status(db, owner, "completed")
     _control, delete = await _job_delete(db, controller, owner)
+    the_row_may_go(db, monkeypatch)
     with pytest.raises(HTTPException):
         await delete()
     marker = await _marker(db, owner)
@@ -2372,6 +2372,7 @@ async def test_a_person_is_told_when_the_delete_needs_help(db, monkeypatch):
     )
     await _set_status(db, owner, "completed")
     _control, delete = await _job_delete(db, controller, owner)
+    the_row_may_go(db, monkeypatch)
 
     for _ in range(2):
         with pytest.raises(HTTPException) as refused:
@@ -2481,7 +2482,7 @@ async def _clicked(db, monkeypatch, *, seen=True, owns_disk=False, **vm):
     controller.owns_disk = owns_disk
     await _set_status(db, owner, "completed")
     control, delete = await _job_delete(db, controller, owner)
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    the_row_may_go(db, monkeypatch)
 
     async def click():
         try:
@@ -2831,7 +2832,7 @@ async def _reaper_began(db, monkeypatch, *, seen=True, **vm):
     assert await _admissions(db, owner) == [("lifecycle_vm_delete", None)]
     await _set_status(db, owner, "failed")
     _control, delete = await _job_delete(db, controller, owner)
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    the_row_may_go(db, monkeypatch)
 
     async def click():
         try:

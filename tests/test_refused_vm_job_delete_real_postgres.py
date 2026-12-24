@@ -19,6 +19,7 @@ import asyncpg
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.services import job_delete_check
 from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services.completion_control import CompletionControl
 from orchestrator.services.completion_runtime import CompletionControlBoundary
@@ -67,7 +68,14 @@ from tests.test_job_vm_final_save_real_postgres import (
 )
 
 LANES = pytest.mark.parametrize("lane", ["pinned", "stateless"])
-CLEANUP_PENDING = (409, "Workspace cleanup is still pending")
+DISK_IS_BEING_DELETED = (
+    409,
+    {
+        "code": "job_disk_being_deleted",
+        "message": "The disk of this job is being deleted. Delete the job again to "
+        "finish.",
+    },
+)
 
 
 @pytest.fixture(autouse=True)
@@ -198,7 +206,9 @@ async def test_a_job_whose_disk_cannot_be_deleted_yet_is_as_before(
 
     assert before[1] == 1
     # The purge itself would have been refused too, and that costs nothing either.
-    monkeypatch.setattr(db, "kept_disk_needs_update", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        job_delete_check, "refuse_a_delete_that_cannot_finish", AsyncMock()
+    )
     with pytest.raises(HTTPException) as refused:
         await _delete_by_person(db, controller, owner)
     assert refused.value.status_code == 503
@@ -251,23 +261,6 @@ async def test_a_job_of_the_shared_pool_whose_disk_cannot_be_deleted_is_as_befor
 
     assert refused.value.detail["code"] == "job_disk_delete_needs_update"
     assert await _everything(db, owner) == before
-
-
-@pytest.mark.asyncio
-async def test_only_the_disk_that_the_job_has_now_is_asked_about(
-    charged_db, monkeypatch
-):
-    db = charged_db
-    owner, _controller = await _asleep(db, monkeypatch, "waiting_for_reply")
-    assert await db.kept_disk_needs_update(str(owner)) is True
-    async with db.acquire() as conn, conn.transaction():
-        await conn.execute("SET LOCAL session_replication_role=replica")
-        await conn.execute(
-            "UPDATE vm_workspace_cleanup_admissions SET pvc_uid=gen_random_uuid() "
-            "WHERE owner_id=$1",
-            owner,
-        )
-    assert await db.kept_disk_needs_update(str(owner)) is False
 
 
 @pytest.mark.asyncio
@@ -356,16 +349,16 @@ async def test_only_the_delete_itself_removes_the_conversation(
         await _has_talked(db, owner)
     prune, pruned = db.delete_checkpoint_thread, []
 
-    async def watched(thread_id, *, strict=False):
-        pruned.append((strict, controller.disk_present))
-        return await prune(thread_id, strict=strict)
+    async def watched(thread_id, *, strict=False, for_delete=False):
+        pruned.append((strict, for_delete, controller.disk_present))
+        return await prune(thread_id, strict=strict, for_delete=for_delete)
 
     monkeypatch.setattr(db, "delete_checkpoint_thread", watched)
     click = _clicks(db, monkeypatch, controller, owner, charged=True)
 
     assert await click() == ("deleted", "")
 
-    assert pruned == [(True, False)]
+    assert pruned == [(True, True, False)]
     await _nothing_is_left(db, controller, owner, charged=True)
 
 
@@ -385,7 +378,7 @@ async def _resume_waits_for_the_purge(
 
     assert ("public_vm_delete", None) in await _vm_admissions(db, owner)
     ended = "cancelled" if status == "paused" else status
-    refused = CLEANUP_PENDING
+    refused = DISK_IS_BEING_DELETED
     if lane == "stateless":
         # There the Delete marks the Job before it begins, and that is asked first.
         refused = (409, "Job lifecycle cleanup is already in progress")
@@ -452,7 +445,9 @@ async def test_a_resume_waits_for_a_vm_delete_and_goes_on_after_it(
     with pytest.raises((HTTPException, asyncpg.CheckViolationError)):
         await control.delete_vm(str(owner))
 
-    assert await _resume(db, owner, tmp_path, commands=commands) == CLEANUP_PENDING
+    assert (
+        await _resume(db, owner, tmp_path, commands=commands) == DISK_IS_BEING_DELETED
+    )
 
     assert (await _vm(db, owner))["rootdisk"] == "kept"
     controller.accepts = True
@@ -484,7 +479,7 @@ async def test_a_job_that_was_stopped_for_its_restarts_waits_too(
 
     assert (
         await _resume(db, owner, tmp_path, commands=commands, trip=trip)
-        == CLEANUP_PENDING
+        == DISK_IS_BEING_DELETED
     )
 
     assert (await db.get_job(str(owner)))["status"] == "cancelled"

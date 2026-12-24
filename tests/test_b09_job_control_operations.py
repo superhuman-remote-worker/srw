@@ -677,7 +677,9 @@ async def test_delete_answers_checkpoint_cleanup_incomplete_without_retrying_ret
 
     assert raised.value.status_code == 503
     assert raised.value.detail == "Job checkpoint cleanup is incomplete; retry deletion"
-    store.delete_checkpoint_thread.assert_awaited_once_with(_JOB_ID, strict=True)
+    store.delete_checkpoint_thread.assert_awaited_once_with(
+        _JOB_ID, strict=True, for_delete=True
+    )
     operations._wait_for_completion_teardown.assert_not_awaited()
     store.delete_job.assert_not_awaited()
 
@@ -706,7 +708,9 @@ async def test_delete_retry_answers_checkpoint_cleanup_incomplete():
     assert raised.value.status_code == 503
     assert raised.value.detail == "Job checkpoint cleanup is incomplete; retry deletion"
     assert cleanup.await_count == 2
-    store.delete_checkpoint_thread.assert_awaited_once_with(_JOB_ID, strict=True)
+    store.delete_checkpoint_thread.assert_awaited_once_with(
+        _JOB_ID, strict=True, for_delete=True
+    )
     store.delete_job.assert_not_awaited()
 
 

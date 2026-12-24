@@ -5713,6 +5713,12 @@
       "workspace_retirement_unavailable": "This deployment cannot replace the job's workspace.",
       "job_workspace_kept": "This job still keeps its workspace. Cancel the job first; it can be deleted once its workspace is released, about a minute later.",
       "job_workspace_releasing": "The job's workspace is still being released. Try deleting the job again in a minute.",
+      "job_running": "The job was not deleted: an agent still works on it. Cancel the job first, then delete it.",
+      "job_not_cancelled": "The job was not deleted: its VM still runs. Cancel the job first, then delete it.",
+      "vm_in_use": "The job was not deleted: its VM is still in use, or is being cleaned up. Close the editor and other access to it, then delete the job again in a minute.",
+      "job_disk_delete_needs_update": "This job cannot be deleted yet: its disk was kept when its VM was stopped, and this version of SRW cannot delete such a disk. Nothing was deleted and the job is unchanged. Delete it again after an update of SRW.",
+      "job_vm_delete_needs_update": "This job cannot be deleted yet: this version of SRW cannot prove that its VM is gone for good. Nothing was deleted and the job is unchanged. Delete it again after an update of SRW.",
+      "job_disk_being_deleted": "The disk of this job is being deleted. Delete the job again to finish.",
       "staging_missing": "The staged content is no longer available in storage, so it cannot be applied. Re-stage the changes and review them again.",
       "invalid_epoch": "This review is out of date. Reload it and decide again.",
       "completion_parked": "This job's last report could not be processed and is waiting for an administrator. It can be resumed once an administrator unparks or resolves the report."

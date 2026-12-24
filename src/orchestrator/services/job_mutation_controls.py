@@ -91,12 +91,8 @@ _CHANGED_VOLUME_DELETE_MESSAGE = (
     "This job cannot be deleted yet: {why}. An administrator has to correct or "
     "delete that claim."
 )
-# KEEPS_THAT_DELETE_ACCEPTS: nothing a person or an operator does helps here.
-_DISK_NEEDS_UPDATE_DELETE_MESSAGE = (
-    "This job cannot be deleted yet: its disk was kept when its VM was stopped, and "
-    "this version of SRW cannot delete such a disk. Nothing was deleted and the job "
-    "is unchanged. Delete it again after an update of SRW."
-)
+# What a Delete says as it is, also from its workspace step.
+_THIS_DELETE_STOPS = (JobCheckpointPruneNotReady, JobDeleteRefused, JobVMAuditNotReady)
 # The guest of the job's VM does not answer. The VM is stopped from outside,
 # which goes on in the background too, or somebody must do something first.
 _VM_STOP_UNPROVEN_MESSAGE = (
@@ -603,7 +599,6 @@ class JobControlOperations:
                     job = dict(await settle_failed_vm(job) or job)
                 except FailedVMNotSettled as exc:
                     raise _workspace_not_released(job_id, exc) from exc
-            await self._refuse_delete_of_a_disk_that_needs_an_update(job_id, job)
             if job.get("status") not in _TEARDOWN_TERMINAL_STATUSES:
                 # A job that is not finished (one waiting for review above
                 # all) keeps its workspace, and nothing below releases it for
@@ -660,17 +655,21 @@ class JobControlOperations:
                     or select_vm is not None
                     and await select_vm(job_id, retention_only=True) is True
                 ):
-                    await store.delete_checkpoint_thread(job_id, strict=True)
+                    await store.delete_checkpoint_thread(
+                        job_id, strict=True, for_delete=True
+                    )
                 if job.get("execution_lane") == "pinned":
                     # Approval writes completed directly, bypassing the
                     # best-effort prune in update_job_status. The Job remains
                     # the retry anchor until its terminal checkpoint thread
                     # is proven empty after workspace retirement.
-                    await store.delete_checkpoint_thread(job_id, strict=True)
+                    await store.delete_checkpoint_thread(
+                        job_id, strict=True, for_delete=True
+                    )
 
             try:
                 await retire_workspace_authority()
-            except JobCheckpointPruneNotReady:
+            except _THIS_DELETE_STOPS:
                 raise
             except Exception as exc:
                 # A Delete that lands while the job's own completion teardown
@@ -693,7 +692,7 @@ class JobControlOperations:
                 )
                 try:
                     await retire_workspace_authority()
-                except JobCheckpointPruneNotReady:
+                except _THIS_DELETE_STOPS:
                     raise
                 except Exception as retry_exc:
                     d.logger.warning(
@@ -747,6 +746,8 @@ class JobControlOperations:
                     },
                 )
             await self._refuse_delete_of_kept_workspace(job_id)
+            if ask is not None:
+                await ask(job_id, vm_gone=True)
             vm_proof = (
                 None if without_charge is None else await without_charge.proof(job_id)
             )
@@ -896,34 +897,6 @@ class JobControlOperations:
             raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    async def _refuse_delete_of_a_disk_that_needs_an_update(
-        self, job_id: str, job: Mapping[str, Any]
-    ) -> None:
-        """Answer 409 when PostgreSQL would not let the job's kept disk go.
-
-        Asked before anything is done. The purge itself is refused as well, and
-        then the job is as before too, but nobody could say why.
-        """
-        context = job.get("context") or {}
-        if isinstance(context, str):
-            context = json.loads(context)
-        vm = context.get("vm")
-        if (
-            not isinstance(vm, dict)
-            or vm.get("rootdisk") != "kept"
-            or vm_needs_release(vm)
-        ):
-            return
-        ask = getattr(self.dependencies.store, "kept_disk_needs_update", None)
-        if ask is not None and await ask(job_id) is True:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "job_disk_delete_needs_update",
-                    "message": _DISK_NEEDS_UPDATE_DELETE_MESSAGE,
-                },
-            )
 
     async def _refuse_delete_of_kept_workspace(self, job_id: str) -> None:
         """Answer 409 or 503 when the row delete would refuse the workspace."""

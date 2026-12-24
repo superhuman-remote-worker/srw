@@ -76,7 +76,10 @@ from orchestrator.services.job_vm_final_save import (
     purge_job_vm_disk,
 )
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
-from orchestrator.services.vm_provisioning_cleanup import job_waits_for_its_old_vm
+from orchestrator.services.vm_provisioning_cleanup import (
+    job_waits_for_its_old_vm,
+    open_cleanup_text,
+)
 from orchestrator.services.vm_thread_legacy_absence import (
     VM_TAKES_DISK_ALONG_MESSAGE,
     FailedVMNotSettled,
@@ -489,8 +492,11 @@ class JobControlOperations:
     async def _resume_refused(self, job_id: str, detail: str) -> HTTPException:
         """The answer when the write of a Resume was refused."""
         if await self.dependencies.store.ended_job_vm_cleanup_open(job_id):
-            # The next Delete finishes it. Until then the job can get no VM.
-            detail = "Workspace cleanup is still pending"
+            # Until it is finished the job can get no VM.
+            return HTTPException(
+                status_code=409,
+                detail=await open_cleanup_text(self.dependencies.store, job_id),
+            )
         return HTTPException(status_code=409, detail=detail)
 
     async def retry_workspace_recovery(
@@ -2021,8 +2027,8 @@ class JobControlOperations:
                                 if not await self.dependencies.store.shed_workspace_context(
                                     job_id, workspace_context_key
                                 ):
-                                    raise HTTPException(
-                                        409, "Workspace cleanup is still pending"
+                                    raise await self._resume_refused(
+                                        job_id, "Workspace cleanup is still pending"
                                     )
                             queued = await self.dependencies.store.queue_job_for_resume(
                                 job_id,
@@ -2162,7 +2168,9 @@ class JobControlOperations:
                     if not await self.dependencies.store.shed_workspace_context(
                         job_id, workspace_context_key
                     ):
-                        raise HTTPException(409, "Workspace cleanup is still pending")
+                        raise await self._resume_refused(
+                            job_id, "Workspace cleanup is still pending"
+                        )
                 # A released workspace keeps its ``suspended`` record; the
                 # dispatcher restores its snapshot instead of starting empty.
                 released_workspace = (

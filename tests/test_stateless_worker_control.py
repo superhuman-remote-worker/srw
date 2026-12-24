@@ -715,7 +715,9 @@ async def test_prepare_delete_fences_queue_before_job_and_strictly_prunes():
 
     assert await db.prepare_stateless_job_for_delete(JOB_ID)
     assert calls == ["queue_lock", "queue_close", "can_it_finish", "job_cancel"]
-    db.delete_checkpoint_thread.assert_awaited_once_with(JOB_ID, strict=True)
+    db.delete_checkpoint_thread.assert_awaited_once_with(
+        JOB_ID, strict=True, for_delete=True
+    )
     # The fence is the delete decision: it revokes the Job's leases (C2) and
     # requests the revoke of its minted credentials (C5).
     revoke = _fetch_with(conn, "UPDATE connector_credential_leases")

@@ -530,7 +530,7 @@ class TestDeleteJobGiteaCleanup:
             ):
                 mock_db.prepare_stateless_job_for_delete.assert_awaited_once()
                 mock_db.delete_checkpoint_thread.assert_awaited_once_with(
-                    str(job["id"]), strict=True
+                    str(job["id"]), strict=True, for_delete=True
                 )
                 assert prepared_stateless is True
                 assert deletion_actor_user_id == (
@@ -553,7 +553,7 @@ class TestDeleteJobGiteaCleanup:
             str(job["id"]), retention_only=True
         )
         mock_db.delete_checkpoint_thread.assert_awaited_once_with(
-            str(job["id"]), strict=True
+            str(job["id"]), strict=True, for_delete=True
         )
         mock_db.delete_job.assert_awaited_once_with(
             str(job["id"]),

@@ -58,6 +58,11 @@ VM_IS_BEING_DELETED = (
     "The delete of this job is not finished, because its VM does not answer. Delete "
     "the job again to go on."
 )
+#: The answer to a Resume, not a text of the page.
+DISK_IS_BEING_DELETED = {
+    "code": "job_disk_being_deleted",
+    "message": "The disk of this job is being deleted. Delete the job again to finish.",
+}
 #: Those of them that no hold comes with. They end when the Job is cancelled.
 WHILE_THE_VM_IS_REPLACED = (
     VM_IS_REPLACED,
@@ -82,7 +87,9 @@ def silent_vm_text(provisioner: Any) -> str:
     return VM_IS_REPLACED if provisioner.mode == "same-cluster" else VM_IS_ASKED_AGAIN
 
 
-async def job_waits_for_its_old_vm(db: Any, job: Mapping[str, Any]) -> str | None:
+async def job_waits_for_its_old_vm(
+    db: Any, job: Mapping[str, Any]
+) -> str | dict[str, str] | None:
     """Why this Job may not go on now, by a Resume or an admin's Assign.
 
     Its old VM may still run, or a clean-up of the VM or its disk is open. Then the
@@ -106,12 +113,16 @@ async def job_waits_for_its_old_vm(db: Any, job: Mapping[str, Any]) -> str | Non
             else "SRW is still replacing the VM of this job. Try again in a few minutes."
         )
     # Not by the mark: it can outlast a Delete that is finished.
-    if (
-        status in {"completed", "failed", "cancelled"}
-        and await db.ended_job_vm_cleanup_open(job_id) is True
-    ):
-        return "Workspace cleanup is still pending"
+    if await db.ended_job_vm_cleanup_open(job_id) is True:
+        return await open_cleanup_text(db, job_id)
     return None
+
+
+async def open_cleanup_text(db: Any, job_id: str) -> str | dict[str, str]:
+    """What a Resume is told while a clean-up of the Job's VM or disk is open."""
+    if await db.job_vm_delete_open(job_id) is True:
+        return DISK_IS_BEING_DELETED
+    return "Workspace cleanup is still pending"
 
 
 async def _say(db: Any, job_id: str, text: str) -> None:

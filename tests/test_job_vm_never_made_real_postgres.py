@@ -24,6 +24,7 @@ from fastapi import HTTPException
 
 from orchestrator.services import (
     job_controls,
+    job_delete_check,
     job_workspace_runtime,
     thread_retirement,
 )
@@ -685,12 +686,16 @@ async def test_a_second_import_whose_vm_was_refused(
 
 @pytest.mark.asyncio
 async def test_a_disk_that_needs_an_update_is_not_deleted(db, monkeypatch):
-    """It is the disk of the VM before, whose record is back by then."""
+    """This is asked first, while the record is that of the VM that failed."""
     job = await _job(db, monkeypatch, "a_disk")
     disk = job.disk_uid
     job.breaks("vm")
     await job.fails_to_start()
-    monkeypatch.setattr(db, "kept_disk_needs_update", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        db,
+        "refuse_a_delete_that_cannot_finish",
+        AsyncMock(side_effect=job_delete_check.disk_needs_an_update()),
+    )
 
     status, detail = await job.delete()
 

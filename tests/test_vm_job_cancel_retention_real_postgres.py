@@ -1245,7 +1245,7 @@ async def test_delete_keeps_strict_prune_for_legacy_open_true_parent(db, monkeyp
     prune = AsyncMock()
     monkeypatch.setattr(db, "delete_checkpoint_thread", prune)
     assert await db.prepare_stateless_job_for_delete(state["job_id"])
-    prune.assert_awaited_once_with(state["job_id"], strict=True)
+    prune.assert_awaited_once_with(state["job_id"], strict=True, for_delete=True)
 
 
 @pytest.mark.asyncio

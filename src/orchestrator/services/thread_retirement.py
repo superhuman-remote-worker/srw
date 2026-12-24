@@ -3956,7 +3956,11 @@ async def _release_job_vm(
             )
             actions.append("retained vm rootdisk permanently deleted")
 
-    if by_person and vm_ctx and vm_provisioner.lifecycle_available:
+    if (
+        by_person
+        and (vm_ctx or raw_context.get("last_vm"))
+        and vm_provisioner.lifecycle_available
+    ):
         fresh = await postgres_db.get_job(entity_id) or {}
         # Also a disk whose VM is gone, saved or not. The clean-up above may
         # have kept it a moment ago.
@@ -3966,10 +3970,15 @@ async def _release_job_vm(
             and vm_ctx.get("workspace_storage") is None
             and (
                 vm_ctx.get("rootdisk") == "kept"
-                or "rootdisk" not in vm_ctx
-                and vm_ctx.get("status") == "deleted"
-                and await recovery_store.recycle_kept_disk(
-                    entity_id, vm_ctx.get("rootdisk_pvc_uid")
+                or vm_ctx.get("status") == "deleted"
+                and (
+                    "rootdisk" not in vm_ctx
+                    and await recovery_store.recycle_kept_disk(
+                        entity_id, vm_ctx.get("rootdisk_pvc_uid")
+                    )
+                    or await recovery_store.delete_vm_left_open(
+                        entity_id, vm_ctx.get("rootdisk_pvc_uid")
+                    )
                 )
             )
         ):
@@ -3997,7 +4006,9 @@ async def _release_job_vm(
             # again. PostgreSQL also lets the row go only then. The Delete prunes
             # the checkpoints itself, when all of the workspace is gone.
             # False: somebody else has ended it meanwhile.
-            await postgres_db.cancel_job(entity_id, prune_checkpoints=False)
+            await postgres_db.cancel_job(
+                entity_id, prune_checkpoints=False, for_delete=True
+            )
     return actions
 
 

@@ -375,6 +375,7 @@ async def test_resume_joins_idle_vm_wake_before_missing_workspace_shed(
     monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
     store = MagicMock()
     store.prepare_stateless_job_for_workspace_resume = AsyncMock(return_value=True)
+    store.ended_job_vm_cleanup_open = AsyncMock(return_value=False)
     operations = _operations(tmp_path, store=store)
     job = {
         **_frozen_job(execution_lane="stateless"),
