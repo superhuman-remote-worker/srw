@@ -93,9 +93,10 @@ async def transcribe(http, settings, utterance_id: str) -> str:
 FOLLOW_UP = "Mein Name ist Jana Probe, meine Nummer ist 0150 123456."
 
 
-def verdict_of(utterance: dict, reply: Reply) -> dict:
+def verdict_of(utterance: dict, reply: Reply, own: tuple[str, ...]) -> dict:
     """One reply against its utterance: whether it is right, and beside that
-    whether the details the caller gave are in it."""
+    whether the details the caller gave are in it. ``own``: the sentences of the
+    voice for while it checks."""
     answered = utterance["expect"] == "answer"
     keywords = utterance.get("keywords") or []
     judged = judge(
@@ -113,7 +114,9 @@ def verdict_of(utterance: dict, reply: Reply) -> dict:
         "asked_first": not answered and reply.asked_back,
         "reply": reply.said,
         "request": reply.request or "",
-        "wording": wording(reply.said, handed_over),
+        # The model forgot the call and the engine made it.
+        "repaired": reply.repaired,
+        "wording": wording(reply.said, handed_over, own),
     }
 
 
@@ -126,6 +129,7 @@ async def run(args) -> dict:
         instructions=testset.instructions(),
         greeting=testset.greeting_instruction(),
     )
+    own = (*settings.checking_phrases, *settings.person_phrases, settings.filler)
     results = []
     timeout = aiohttp.ClientTimeout(total=120)
     async with aiohttp.ClientSession(timeout=timeout) as http, aclosing(talk):
@@ -140,13 +144,16 @@ async def run(args) -> dict:
             started = time.monotonic()
             reply = await talk.ask(turns)
             seconds = time.monotonic() - started
-            verdict = verdict_of(utterance, reply)
+            verdict = verdict_of(utterance, reply, own)
             if verdict["got"] == "delegate":
                 answer = testset.CANNED_ANSWERS.get(
                     utterance["id"], testset.DEFAULT_ANSWER
                 )
                 relayed = await talk.relay(turns, reply, answer)
-                verdict["relay"] = {"reply": relayed, "faults": relay_wording(relayed)}
+                verdict["relay"] = {
+                    "reply": relayed,
+                    "faults": relay_wording(relayed, own),
+                }
             if verdict["asked_first"]:
                 # A message usually needs a name and a number first: does the
                 # voice hand it over once the caller gave them?
@@ -155,7 +162,7 @@ async def run(args) -> dict:
                     {"role": "user", "content": FOLLOW_UP},
                 ]
                 second = await talk.ask(turns)
-                verdict["second_turn"] = verdict_of(utterance, second)["got"]
+                verdict["second_turn"] = verdict_of(utterance, second, own)["got"]
             results.append(
                 {
                     "id": utterance["id"],
@@ -172,6 +179,8 @@ async def run(args) -> dict:
             )
             if verdict["got"] == "delegate" and verdict["reply"]:
                 print(f"    says: {verdict['reply']}")
+            if verdict["repaired"]:
+                print("    forgot the call; the engine made it")
             if "relay" in verdict:
                 print(f"    then: {verdict['relay']['reply']}")
             faults = verdict["wording"] + [
@@ -197,6 +206,7 @@ async def run(args) -> dict:
         for expect, c in per_class.items()
     }
     total = sum(item["right"] for item in results)
+    repaired = sum(item["repaired"] for item in results)
     faults = Counter(f for item in results for f in item["wording"])
     faults.update(
         "relay_" + f
@@ -213,6 +223,7 @@ async def run(args) -> dict:
     print(
         f"overall {total}/{len(results)}; median {sorted(r['seconds'] for r in results)[len(results) // 2]:.2f}s per reply"
     )
+    print(f"calls the model forgot and the engine made: {repaired}")
     print(
         f"wording faults over {len(results)} replies and {relayed} relayed answers: "
         + (", ".join(f"{k} {v}" for k, v in sorted(faults.items())) or "none")
@@ -221,6 +232,7 @@ async def run(args) -> dict:
         "profile": args.profile,
         "from_audio": args.from_audio,
         "summary": summary,
+        "repaired": repaired,
         "wording": {"replies": len(results), "relayed": relayed, **dict(faults)},
         "results": results,
     }

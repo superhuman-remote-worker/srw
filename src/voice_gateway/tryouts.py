@@ -398,17 +398,19 @@ class _Situations:
 
     async def _asked(self, situation: dict) -> dict:
         turns = [{"role": "user", "content": situation["say"]}]
+        voice = self.talk.settings
+        own = (*voice.checking_phrases, *voice.person_phrases, voice.filler)
         reply = await self.talk.ask(turns)
         handed_over = reply.got == HANDED_OVER
-        remarks, relayed = wording(reply.said, handed_over), ""
+        remarks, relayed = wording(reply.said, handed_over, own), ""
         if handed_over:
             answer = situation.get("answer") or prepared(
                 self.test["script"],
                 f"{situation['say']} {reply.request}",
-                self.talk.settings.language,
+                voice.language,
             )
             relayed = await self.talk.relay(turns, reply, answer)
-            remarks += relay_wording(relayed)
+            remarks += relay_wording(relayed, own)
             # The engine says an answer itself that the model leaves unsaid.
             relayed = relayed or answer
         verdict = judge(
@@ -424,6 +426,7 @@ class _Situations:
             "why": list(verdict.why),
             "said": reply.said,
             "request": reply.request,
+            "repaired": reply.repaired,
             "relayed": relayed or None,
             "asked_back": reply.asked_back,
             "remarks": list(dict.fromkeys(remarks)),

@@ -45,27 +45,45 @@ def sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
 
 
-def wording(reply: str, delegated: bool) -> list[str]:
-    """What is wrong with a reply's wording; empty when it is fine."""
+def _without(own: Iterable[str], text: str) -> tuple[str, int]:
+    """``text`` without the sentences in ``own``, and how many of them it had."""
+    text, had = text.strip(), 0
+    for sentence in sorted(own, key=len, reverse=True):
+        words = r"\W+".join(map(re.escape, re.findall(r"\w+", sentence)))
+        if words:
+            whole = rf"(?:^|(?<=[^\w\s]\s)){words}\s*(?:[.!?…]+|$)"
+            text, found = re.subn(whole, " ", text, flags=re.IGNORECASE)
+            had += found
+    return text, had
+
+
+def wording(reply: str, delegated: bool, own: Iterable[str] = ()) -> list[str]:
+    """What is wrong with a reply's wording; empty when it is fine. ``own``: the
+    sentences the voice was given to say while it checks, which no pattern
+    knows. Each is one holding sentence."""
+    rest, holding = _without(own, reply)
+    holding += sum(
+        bool(HOLDING.search(s) or HANDOVER.search(s)) for s in sentences(rest)
+    )
     faults = []
     if BACK_OFFICE.search(reply):
         faults.append("names_back_office")
     if delegated and HANDOVER.search(reply):
         faults.append("promises_handover")
-    holding = [s for s in sentences(reply) if HOLDING.search(s) or HANDOVER.search(s)]
-    if delegated and len(holding) > 1:
+    if delegated and holding > 1:
         faults.append("two_holding_sentences")
     return faults
 
 
-def relay_wording(reply: str) -> list[str]:
+def relay_wording(reply: str, own: Iterable[str] = ()) -> list[str]:
     """Faults of the reply that tells the caller the back office's answer."""
+    rest, holding = _without(own, reply)
     faults = []
     if not reply.strip():
         faults.append("silent")
     if BACK_OFFICE.search(reply):
         faults.append("names_back_office")
-    if HOLDING.search(reply):
+    if holding or HOLDING.search(rest):
         faults.append("holds_again")
     return faults
 
@@ -92,6 +110,9 @@ class Reply:
     said: str
     #: The request it handed over; None when it did not.
     request: str | None = None
+    #: It only said that it was checking, and the engine handed the caller's
+    #: words over for it.
+    repaired: bool = False
 
     @property
     def got(self) -> str:
