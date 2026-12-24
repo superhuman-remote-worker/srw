@@ -114,6 +114,16 @@ class OpenedSession:
     ticket: str = field(repr=False)
 
 
+@dataclass(frozen=True)
+class GatewayAbout:
+    """What SRW's voice gateway says of itself (``GET /v1/models``)."""
+
+    #: Which voices of its own a talk may bring, 0 for none.
+    own_voices: int = 0
+    #: Its installed voices by name, each as it describes it.
+    installed: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+
 def _error(response: httpx.Response) -> dict[str, Any]:
     try:
         body = response.json()
@@ -211,10 +221,10 @@ class VoiceGatewayClient:
             )
         return opened
 
-    async def own_voices(self, engine: Mapping[str, Any]) -> int:
-        """Which voices of its own a talk may bring here, 0 for none: what the
-        gateway says of itself. An engine that is not SRW's gateway says 0,
-        whatever it answers. :class:`GatewayRefused` when it did not answer."""
+    async def about(self, engine: Mapping[str, Any]) -> GatewayAbout:
+        """What the gateway says of itself. An engine that is not SRW's gateway
+        can do nothing here, whatever it answers. :class:`GatewayRefused` when it
+        did not answer."""
         response = await self._send(
             "GET", engine, "/models", timeout=VOICE_TIMEOUT_SECONDS
         )
@@ -231,16 +241,21 @@ class VoiceGatewayClient:
             and bool(models)
             and all(isinstance(m, dict) and m.get("owned_by") == OWNER for m in models)
         )
-        if not ours or not isinstance(able, int) or isinstance(able, bool):
-            return 0
-        return max(able, 0)
+        if not ours:
+            return GatewayAbout()
+        if not isinstance(able, int) or isinstance(able, bool):
+            able = 0
+        return GatewayAbout(
+            own_voices=max(able, 0),
+            installed={str(model.get("id")): model for model in models},
+        )
 
     async def give_voice(
         self, engine: Mapping[str, Any], session_id: str, push: Mapping[str, Any]
     ) -> None:
         """Give a ringing session its voice (``shared.live_voice.build_push``),
         or :class:`GatewayRefused`. Only for a gateway that said it takes one
-        (:meth:`own_voices`): ``push`` holds keys. It is sent once more when no
+        (:meth:`about`): ``push`` holds keys. It is sent once more when no
         usable answer came; the same voice twice changes nothing."""
         path = f"/live/sessions/{quote(session_id, safe='')}/pipeline"
         for again in (True, False):

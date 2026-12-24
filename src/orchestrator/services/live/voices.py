@@ -161,50 +161,55 @@ def refuse_unusable_voice(
     return voice
 
 
-def voice_blocks(
-    config: Any, *, name: str, layers: Any = ()
-) -> list[tuple[str, Mapping[str, Any]]]:
-    """``(what a message calls it, live block)`` of the voice an expert is and of
-    each its live entries bring, for those with an ``engine``. ``name`` is the
+@dataclass(frozen=True)
+class VoiceBlock:
+    """A ``live`` block with an ``engine``, as an expert has it."""
+
+    #: What a message calls it.
+    label: str
+    #: Where it stands in the expert.
+    at: str
+    live: Mapping[str, Any]
+
+
+def voice_blocks(config: Any, *, name: str, layers: Any = ()) -> list[VoiceBlock]:
+    """The voice an expert is and each its live entries bring. ``name`` is the
     expert's."""
     config = voice_config({"config": config, "harness_config_layers": layers})
-    blocks = [(called(name), config.get("live") if is_live(config) else None)]
-    blocks += [
-        (f"The voice of {name!r} (subagents.roster.{entry})", live)
-        for entry, live in live_entries(config)
-    ]
+    blocks = [(called(name), "live", config.get("live") if is_live(config) else None)]
+    for entry, live in live_entries(config):
+        at = f"subagents.roster.{entry}"
+        blocks.append((f"The voice of {name!r} ({at})", f"{at}.live", live))
     return [
-        (label, live)
-        for label, live in blocks
+        VoiceBlock(label, at, live)
+        for label, at, live in blocks
         if isinstance(live, Mapping) and isinstance(live.get("engine"), Mapping)
-    ]
-
-
-def voice_engines(
-    config: Any, *, name: str, layers: Any = ()
-) -> list[tuple[str, Mapping[str, Any]]]:
-    """:func:`voice_blocks`, their engines alone."""
-    return [
-        (label, live["engine"])
-        for label, live in voice_blocks(config, name=name, layers=layers)
     ]
 
 
 async def refuse_missing_voice_models(
     db: Any,
-    engines: list[tuple[str, Mapping[str, Any]]],
+    blocks: list[VoiceBlock],
     *,
     grants: Mapping[str, Any] | None = None,
 ) -> None:
     """422 for a voice that is saved with a model that is unknown, off, no live
-    voice model or, with ``grants``, not open to its author."""
-    for label, engine in engines:
+    voice model or, with ``grants``, not open to its author, or with a setting
+    its model's format does not have. The message starts with the field, as
+    those of the other checks do, so that a form can show it there."""
+    for block in blocks:
         try:
             await check_engine(
-                db, engine, label=label, line_model=None, grants=grants, user="you"
+                db,
+                block.live["engine"],
+                label=block.label,
+                line_model=None,
+                grants=grants,
+                user="you",
             )
         except VoiceRefused as exc:
-            raise HTTPException(422, str(exc)) from None
+            told = f"{block.at}.{exc.at}: {exc.reason}" if exc.at else str(exc)
+            raise HTTPException(422, told) from None
 
 
 def named_voice(row: Mapping[str, Any], label: str) -> NamedVoice:
@@ -413,6 +418,7 @@ __all__ = [
     "INLINE_VOICE",
     "NamedVoice",
     "UsableEngine",
+    "VoiceBlock",
     "VoiceRefused",
     "called",
     "check_engine",
@@ -427,5 +433,4 @@ __all__ = [
     "refuse_voice_as_expert",
     "voice_blocks",
     "voice_config",
-    "voice_engines",
 ]

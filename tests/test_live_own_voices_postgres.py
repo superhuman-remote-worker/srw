@@ -755,6 +755,56 @@ class TestWhenItCannotSpeak:
         assert house.pushes() == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stages", "at", "why"),
+        [
+            ({"tts": {"settings": {"speed": 9}}}, "tts.settings.speed", "must be a"),
+            ({"tts": {"settings": {"sped": 1}}}, "tts.settings.sped", "is not a field"),
+            ({"tts": {"voice": None}}, "tts.voice", "name its voice"),
+            ({"stt": {"model": "nobody-7"}}, "stt.model", "'nobody-7' does not exist"),
+            ({"llm": {"model": "hears"}}, "llm.model", "'hears' is no talking model"),
+            ({"llm": {"top_p": 7}}, "llm.top_p", "must be a number from 0.01 to 1"),
+        ],
+    )
+    async def test_a_refused_save_starts_with_the_field(self, house, stages, at, why):
+        voice = engine(**stages)
+        if voice["tts"]["voice"] is None:
+            del voice["tts"]["voice"]
+        live = {"engine": voice}
+        roster = {"roster": {"desk": {"driver": "live", "live": live}}}
+        for config, path in (
+            ({"driver": "live", "live": live}, "live"),
+            ({"subagents": roster}, "subagents.roster.desk.live"),
+        ):
+            document = {
+                "apiVersion": "srw/v1alpha1",
+                "kind": "Expert",
+                "metadata": {"name": "desk"},
+                "spec": {
+                    "runtime": {"adapter": "srw/v1", "config": {"config": config}}
+                },
+            }
+            for route, body in (
+                (
+                    "/api/experts",
+                    {
+                        "name": f"desk-{uuid4().hex}",
+                        "display_name": "Desk",
+                        "expert_type": "worker",
+                        "config": config,
+                    },
+                ),
+                ("/api/manifests/apply", {"source": json.dumps(document)}),
+            ):
+                refused = await house.desk.client.post(
+                    route, json=body, headers=house.owner
+                )
+                assert refused.status_code == 422, refused.text
+                detail = refused.json()["detail"]
+                told = detail if isinstance(detail, str) else detail["message"]
+                assert told.startswith(f"{path}.engine.{at}: {why}"), told
+
+    @pytest.mark.asyncio
     async def test_a_save_warns_of_texts_without_room(self, house):
         """The talking model reads 3,000 tokens; what is saved is kept."""
         await house.rows(llm={"context_window": 3000})

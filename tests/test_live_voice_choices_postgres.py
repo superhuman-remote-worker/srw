@@ -6,11 +6,13 @@ models are never asked."""
 
 from __future__ import annotations
 
+import httpx
 import pytest
 import pytest_asyncio
 
 from orchestrator.services.live import voice_choices
-from shared.live_voice import check_engine, engine_schema
+from orchestrator.services.live.gateway import VoiceGatewayClient
+from shared.live_voice import check_engine, engine_schema, finished_engine
 from tests.test_live_own_voices_postgres import (  # noqa: F401 (fixtures)
     KEYS,
     engine,
@@ -194,7 +196,8 @@ class TestTheGateways:
     async def test_whether_one_can_speak_with_it(self, ask):
         async def told() -> list:
             [one] = (await ask())["gateways"]
-            assert one["models"] == [VOICE] and one["label"]
+            [voice] = one["models"]
+            assert (voice["id"], voice["engine"]) == (VOICE, None) and one["label"]
             return one["own_voices"]
 
         assert await told() is True
@@ -207,6 +210,184 @@ class TestTheGateways:
             str(row["provider_ref"]),
         )
         assert await told() is None
+
+
+class TestStartFromAnInstalledVoice:
+    """The gateway tells what its voices are made of, with its servers' names
+    (docs/voice-gateway.md); the page gets a voice it can save."""
+
+    ENGINE = finished_engine(
+        {
+            "language": "en",
+            "stt": {"model": "hears"},
+            "llm": {"model": "served-gemma", "thinking": "server", "temperature": 0.3},
+            "tts": {"model": "eleven_v4_turbo", "voice": "alma-7"},
+        }
+    )
+    FORMAT = {"stt": "openai-transcriptions", "llm": "openai-chat", "tts": "elevenlabs"}
+
+    async def _told(self, ask, **said) -> dict:
+        """The one installed voice, as the page gets it."""
+        entry = {"id": VOICE, "owned_by": "srw-voice-gateway"} | said
+        body = {"object": "list", "pipeline": 2, "data": [entry]}
+        client = VoiceGatewayClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=body)
+            )
+        )
+        answer = await voice_choices.voice_choices(ask.house.db, client, grants=None)
+        [one] = answer["gateways"]
+        [voice] = one["models"]
+        return voice
+
+    @pytest.mark.asyncio
+    async def test_it_is_a_voice_that_can_be_saved(self, ask):
+        await ask.house.rows(
+            llm={
+                "served_model_id": "served-gemma",
+                "context_window": 12288,
+                "params_json": {
+                    "live_voice": {"prewarm": False},
+                    "request_fields": {"cache_prompt": True},
+                },
+            }
+        )
+        voice = await self._told(
+            ask,
+            description="Calm, for a hotel",
+            engine=self.ENGINE,
+            format=self.FORMAT,
+            not_copied=[
+                "llm.context_window",
+                "llm.extra_body.cache_prompt",
+                "llm.extra_body.id_slot",
+                "llm.prewarm",
+                "prompt",
+                "tts.sample_rate",
+            ],
+        )
+        copy = voice["engine"]
+        assert copy["llm"]["model"] == "gemma-4-12b-it"
+        assert copy | {"llm": self.ENGINE["llm"]} == self.ENGINE
+        assert voice == {
+            "id": VOICE,
+            "label": "Front desk voice",
+            "description": "Calm, for a hotel",
+            "engine": copy,
+            "problem": None,
+            # The row says the rest itself.
+            "not_copied": ["llm.extra_body.id_slot", "prompt", "tts.sample_rate"],
+        }
+        saved = await ask.house.desk.client.post(
+            "/api/experts",
+            json={
+                "name": "copied",
+                "display_name": "Copied",
+                "expert_type": "worker",
+                "config": {"driver": "live", "live": {"engine": copy}},
+            },
+            headers=ask.house.owner,
+        )
+        assert saved.status_code == 200, saved.text
+
+    @pytest.mark.asyncio
+    async def test_the_row_made_for_voices_goes_first(self, ask):
+        only = {"live_voice": {"only": True}}
+        for name, params in (("aa", None), ("for-voices", only), ("zz", None)):
+            await ask.house.row("llm", name, "k", served_model_id="served-gemma")
+            row = await ask.house.db.find_model_by_model_id(name)
+            await ask.house.db.update_model(str(row["id"]), params_json=params)
+        try:
+            voice = await self._told(ask, engine=self.ENGINE, format=self.FORMAT)
+        finally:
+            for name in ("aa", "for-voices", "zz"):
+                row = await ask.house.db.find_model_by_model_id(name)
+                await ask.house.db.delete_model(str(row["id"]))
+        assert voice["engine"]["llm"]["model"] == "for-voices"
+
+    @pytest.mark.asyncio
+    async def test_what_a_person_must_still_choose(self, ask):
+        """A model without a row, one spoken to in another format, and a voice
+        that is a file on the gateway's machine."""
+        engine = finished_engine(
+            {**self.ENGINE, "tts": {"model": "eleven_v4_turbo", "voice_label": "Alma"}}
+        )
+        voice = await self._told(
+            ask,
+            engine=engine,
+            format=self.FORMAT | {"tts": "openai-speech"},
+            not_copied=["tts.voice"],
+        )
+        assert voice["engine"] == engine
+        assert voice["problem"] == (
+            "No model you can choose here is its talking model 'served-gemma' or its "
+            "speaking model 'eleven_v4_turbo' (Admin → Models). Choose another. Its "
+            "voice is a file of the gateway. Choose a voice."
+        )
+        assert voice["not_copied"] == []
+
+    @pytest.mark.asyncio
+    async def test_what_cannot_be_copied_has_no_engine(self, ask):
+        for said in (
+            {},
+            {"engine": {"stt": {"model": "x"}}, "format": self.FORMAT},
+            {"engine": self.ENGINE},
+            {"engine": self.ENGINE, "format": {"stt": 7}},
+            {"engine": [], "format": self.FORMAT, "description": 7},
+        ):
+            voice = await self._told(ask, **said)
+            assert voice["engine"] is None and voice["description"] is None
+
+
+class TestWhatAFormMustKnow:
+    @pytest.mark.asyncio
+    async def test_the_sentences_that_count_when_none_is_set(self, ask):
+        said = (await ask())["sentences"]
+        for language in ("de", "en"):
+            finished = finished_engine({**engine(), "language": language})
+            words = finished.pop("barge_in")["backchannels"]
+            told = dict(said[language])
+            assert told.pop("backchannels") == words
+            assert told == {name: finished[name] for name in told} and len(told) == 5
+
+    @pytest.mark.asyncio
+    async def test_the_room_a_save_warns_with(self, ask):
+        """The numbers of the read and the warning of a save are one: the longest
+        text the form allows is saved without a warning, a little more is not."""
+        await ask.house.rows(llm={"context_window": 4000})
+        room = (await ask())["room"]
+        left = 4000 - room["reserved_tokens"] - 300
+        fits = int(left * room["chars_per_token"])
+        for length, warned in ((fits, False), (fits + 60, True)):
+            saved = await ask.house.desk.client.post(
+                "/api/experts",
+                json={
+                    "name": f"room-{length}",
+                    "display_name": "Room",
+                    "expert_type": "worker",
+                    "config": {
+                        "driver": "live",
+                        "live": {"engine": engine(), "prompt": "w" * length},
+                    },
+                },
+                headers=ask.house.owner,
+            )
+            assert saved.status_code == 200, saved.text
+            assert ("voice_warnings" in saved.json()) is warned
+
+    def test_what_stands_on_top(self):
+        def top(stage, api) -> set:
+            stage = engine_schema({stage: {"api": api}})["properties"][stage]
+            settings = stage["properties"].get("settings", stage)["properties"]
+            return {n for n, each in settings.items() if "x-srw-group" not in each}
+
+        assert top("llm", "openai-chat") == {
+            "model",
+            "temperature",
+            "max_output_tokens",
+        }
+        assert top("tts", "elevenlabs") == {"speed"}
+        assert top("tts", "openai-speech") == {"speed", "instructions"}
 
 
 class TestOutside:
