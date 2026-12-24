@@ -13,6 +13,9 @@ the model, the row is priced by the model's catalog row
 engine such as a voice gateway profile, which the chart seeds), else by an
 engine's published list price (:data:`DEFAULT_RATES`); a model with neither
 stays unpriced. A configured rate always wins.
+
+A voice of three own models has no catalog row, so its row counts the seconds
+without a price; ``details.models`` names what spoke.
 """
 
 from __future__ import annotations
@@ -30,9 +33,16 @@ logger = logging.getLogger(__name__)
 
 SOURCE = "live"
 UNIT = "live-voice-second"
-#: List prices per voice second (OpenAI: gpt-live-1 is $0.05 per minute,
-#: billed per second).
-DEFAULT_RATES: dict[str, Decimal] = {"gpt-live-1": Decimal("0.05") / Decimal(60)}
+#: List prices per voice second. OpenAI bills these models per second, $0.05 for a
+#: minute of sound (2026-12-24):
+#: https://developers.openai.com/api/docs/pricing#live-session-duration
+#: The rate is the same on the phone and from a page (WebRTC). Two things on that
+#: list cannot happen in a talk SRW starts: standby ($0.02) needs a wake policy, and
+#: the video of gpt-live-1.2 (+$0.02) a page that shares it. One is not counted here:
+#: a talk from a page is billed for at least 15 s, also when it never began.
+DEFAULT_RATES: dict[str, Decimal] = dict.fromkeys(
+    ("gpt-live-1", "gpt-live-1.1", "gpt-live-1.2"), Decimal("0.05") / Decimal(60)
+)
 #: A ``live_voice`` catalog row's own price, in ``params`` (USD per minute).
 RATE_PARAM = "rate_usd_per_minute"
 
@@ -77,6 +87,11 @@ def usage_event(
     if seconds is None or float(seconds) <= 0:
         return None
     ended_at = session.get("ended_at") or datetime.now(timezone.utc)
+    details: dict[str, Any] = {"connector_id": str(session.get("connector_id") or "")}
+    spoke = (session.get("metadata") or {}).get("voice") or {}
+    if spoke.get("models"):
+        # Its name tells nobody what a voice of three own models was made of.
+        details["models"] = list(spoke["models"])
     return UsageEvent(
         category="llm",
         resource=str(session.get("model") or "live-voice"),
@@ -93,7 +108,7 @@ def usage_event(
         ),
         ref_kind="job" if session.get("job_id") else None,
         ref_id=str(session["job_id"]) if session.get("job_id") else None,
-        details={"connector_id": str(session.get("connector_id") or "")},
+        details=details,
     )
 
 

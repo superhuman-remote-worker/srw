@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
+from orchestrator.services.expert_unavailable import ExpertUnavailable
 from orchestrator.services.manifest_approved_images import approved_image_entry
 from orchestrator.services.manifest_store import ManifestStore, decoded
 from shared.manifests import parse_documents, preview_documents
@@ -379,7 +380,7 @@ async def bundled_expert_for_execution(db, selector: str) -> dict[str, Any] | No
     )
     if resource is None:
         if catalog_asset:
-            raise HTTPException(
+            raise ExpertUnavailable(
                 409, "The selected bundled Expert is retired or unavailable."
             )
         return None

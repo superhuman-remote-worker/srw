@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -19,6 +20,10 @@ from fastapi import HTTPException
 
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from orchestrator.services.config_overrides import NETWORK_CONFIG_KEY as NETWORK_KEY
+from orchestrator.services.expert_unavailable import (
+    ExpertUnavailable,
+    unknown_expert,
+)
 from orchestrator.services.manifest_store import (
     RENDERED_BY_ANNOTATION,
     ManifestStore,
@@ -380,6 +385,12 @@ def validate_srw_authored_fragment(value: Any) -> dict:
     return validated
 
 
+def _has_config_file(config_name: str) -> bool:
+    from shared.runtime.core.loader import resolve_config_path
+
+    return Path(resolve_config_path(config_name)[0]).is_file()
+
+
 async def prepare_srw_snapshot(
     db: Any,
     *,
@@ -476,7 +487,7 @@ async def prepare_srw_snapshot(
 
         expert = await bundled_expert_for_execution(db, config_name)
     if expert_id and expert is None:
-        raise HTTPException(409, "The selected Expert is no longer available.")
+        raise ExpertUnavailable(409, "The selected Expert is no longer available.")
     from orchestrator.services.live.voices import refuse_voice_as_expert
 
     # Every way to make a job or a session ends here, so a voice is refused
@@ -527,6 +538,9 @@ async def prepare_srw_snapshot(
     config_name = validated_config_name(config_name) or (
         "session_base" if role == "session" else "worker_base"
     )
+    if not _has_config_file(config_name):
+        # In a project any name comes back as an expert, so only this can tell.
+        raise unknown_expert(config_name)
     from orchestrator.services.model_grants import resolve_model_grants
 
     async def _model_grants(user_id, scope_ids):
@@ -650,6 +664,9 @@ async def prepare_srw_snapshot(
     filter_bound_skills(blob)
     policy = capture["merged_fragment"]
     if work_kind == "Job":
+        from orchestrator.services.live.own_voices import freeze_own_voice
+
+        await freeze_own_voice(db, blob["agent"])
         # Save even an explicitly empty request list. The resolved list
         # already includes any narrower Expert limit.
         if "email" in ((requested or {}).get("tools") or {}):

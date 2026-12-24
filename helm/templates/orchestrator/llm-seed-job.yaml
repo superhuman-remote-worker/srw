@@ -186,6 +186,17 @@ spec:
                 secretKeyRef:
                   name: {{ include "srw.voiceSecretName" . | quote }}
                   key: api-key
+            {{- if .Values.voiceGateway.catalog.stages }}
+            {{- range (include "srw.voiceStageServers" . | fromYaml).servers }}
+            {{- if .secret }}
+            - name: {{ .apiKeyEnv | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secret.name | quote }}
+                  key: {{ .secret.key | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- end }}
           volumeMounts:
             - name: seed-payload

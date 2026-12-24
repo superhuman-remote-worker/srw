@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
+from orchestrator.services.expert_unavailable import ExpertUnavailable
 from orchestrator.services.live.voices import refuse_voice_as_expert
 from orchestrator.services.manifest_experts import (
     bind_bundled_expert_identity,
@@ -345,7 +346,7 @@ async def project_expert_for_execution(
                     "SELECT EXISTS(SELECT 1 FROM srw_resources WHERE kind='Expert' AND scope_kind='Catalog' AND scope_name='shared' AND name=$1 AND deleted_at IS NOT NULL)",
                     catalog_name,
                 ):
-                    raise HTTPException(
+                    raise ExpertUnavailable(
                         409, "The selected bundled Expert resource is retired."
                     )
                 projected = _base_project_expert(

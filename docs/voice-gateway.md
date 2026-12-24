@@ -103,6 +103,49 @@ A stage that needs an API key reads it from a file: list the key under
 `voiceGateway.profileSecrets` and name `/run/srw-voice/profiles/<name>` as the
 stage's `api_key_file`.
 
+A `description` says in a sentence what a profile is for, at most 300 characters.
+People see it where they pick a voice, so it is no place for an address. Every
+engine takes one:
+
+```yaml
+cascade-gpu:
+  engine: cascade
+  description: "Runs on our own servers. Quick, and nothing leaves the house."
+```
+
+### What the list of voices says
+
+`GET /v1/models` (with the gateway's API key) lists the profiles. For a `cascade` it
+also says what is behind the voice, so that a page can show it and start a new voice
+from it:
+
+```json
+{"object": "list", "data": [{
+  "id": "cascade-cpu", "object": "model", "owned_by": "srw-voice-gateway",
+  "capabilities": ["live_voice"],
+  "description": "Runs on our own servers. Nothing leaves the house.",
+  "engine": {
+    "language": "de", "filler": "Einen Moment, ich schaue nach.", "hold_max": 2, "…": "…",
+    "stt": {"model": "Systran/faster-whisper-small"},
+    "llm": {"model": "gemma-4-12b-it", "thinking": "server", "temperature": 0.3, "max_output_tokens": 300},
+    "tts": {"model": "de_DE-mls-medium", "voice": "10"}
+  },
+  "format": {"stt": "openai-transcriptions", "llm": "openai-chat", "tts": "openai-speech"},
+  "not_copied": ["tts.response_format"]
+}]}
+```
+
+- **`engine`** is the voice as SRW stores one that a user put together, with every
+  default written out. A stage's `model` is the name its server is asked for.
+- **`format`** is each stage's `api`.
+- **`not_copied`** names the settings of the profile that such a voice has no field
+  for, never their values. What is true of a server (`tts.response_format`,
+  `max_talks`, `llm.context_window` and so on) can stand on the model's catalog row
+  instead. `prompt` and other fields of `extra_body` have no place there.
+
+No address, no key and no file's name is in it. A voice that is a file on its server
+(`voice: /voices/anna.wav`) is told as `voice_label: anna` only.
+
 ### Stages and their formats
 
 A profile has three stages: `stt` hears, `llm` is the talking model, `tts` is the
@@ -194,6 +237,8 @@ The caller hears it when a server gives no answer or a wrong one:
 - **One failed turn.** The voice says one short sentence ("I didn't catch that,
   please say it again") and the talk goes on. Words of its own, such as the
   greeting, it says again instead, and an answer of the back office is not lost.
+  Of a sentence that broke off half-way the talking model knows only the part the
+  caller heard, by an estimate from the length of its sound.
 - **The same stage twice in a row**, or a failure that a second try cannot help
   (a wrong key, an empty balance, an unknown model or voice): the talk ends. If
   the voice still can, it says so first. SRW marks the job as failed.
@@ -213,7 +258,9 @@ cascade-gpu:
 An empty text says nothing. The voice prepares both after the greeting, so that
 it has them when its own server is the one that fails. This costs up to three
 short requests at the voice's server. The gateway keeps the sound in memory for
-the next calls, unless the voice's `cache_phrases` is `false`.
+the next calls, unless the voice's `cache_phrases` is `false`: up to 64 short
+sentences for each voice, about 75 KB each, and at most 64 MB for all voices
+together.
 
 ### How the PBX reaches Asterisk
 
@@ -241,7 +288,10 @@ call) to Asterisk, so Asterisk needs an address on your LAN:
   the profile's name. Insert-only: rows you changed in Settings → Models stay as
   they are. Per profile you can set a display name, a price per minute for the
   usage ledger (`ratePerMinuteUsd`, default 0) and the voice an expert that
-  names none gets. The endpoint's URL is the gateway's in-cluster `http://`
+  names none gets. It also adds the models behind the `cascade` profiles, each at
+  its own server and with its profile's key, as `<model>-voice`: with them people
+  [put a voice together](api.md#a-voice-of-three-models). They are offered in
+  voices only; `voiceGateway.catalog.stages: false` leaves them out. The endpoint's URL is the gateway's in-cluster `http://`
   Service: editing it in Settings → Models needs "allow insecure".
 - The phone-line driver's pods reach the gateway's in-cluster Service: the
   Service admits `srw.gpt-live-sip/v1` (annotation `srw.io/driver-egress`) and
