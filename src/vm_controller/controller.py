@@ -64,6 +64,7 @@ from vm_controller.lifecycle_auth import (
     unsigned_payload,
     verify_payload,
 )
+from shared.pinned_vm_creation_retirement import RESERVATION_ABANDONED
 from shared.vm_disk_size import quantity_bytes as _quantity_bytes, resolved_disk_size
 from shared.vm_disk_unusable import DISK_UNUSABLE, DISK_UNUSABLE_TEXT
 from shared.logging_format import RedactingTextLogFormatter
@@ -3693,6 +3694,7 @@ class VMController:
                     if rootdisk_uid is not None
                     else {}
                 ),
+                **await self._rootdisk_made_by(rootdisk, rootdisk_uid),
             }
         if workspace_storage is not None:
             self._retained_storage().verify_vm(vm, workspace_storage, job_id)
@@ -3796,6 +3798,7 @@ class VMController:
                 wait=False,
             )
             result["rootdisk_identity_known"] = rootdisk_known
+            result.update(await self._rootdisk_made_by(rootdisk, rootdisk_pvc_uid))
             # KubeVirt leaves this empty until the first VMI and keeps it from
             # then on (1.8.4, watch/vm/vm.go, updateStatus).
             result["ran_before"] = bool(status.get("runStrategy"))
@@ -5677,6 +5680,26 @@ class VMController:
                 return None
             raise
 
+    async def _rootdisk_made_by(self, name: str, pvc_uid: str | None) -> dict[str, str]:
+        """Which creation made this disk, for whoever may delete it only then.
+
+        Empty when it is not known now: no DataVolume, or it cannot be read.
+        """
+        if pvc_uid is None:
+            return {}
+        try:
+            volume = await self._get_dv(name)
+        except Exception as exc:
+            log.warning("It is not known who made disk %s: %s", name, exc)
+            return {}
+        if volume is None:
+            return {}
+        annotations = (volume.get("metadata") or {}).get("annotations") or {}
+        return {
+            "rootdisk_made_by": annotations.get(_PROVISION_GENERATION_ANNOTATION)
+            or "unmarked"
+        }
+
     async def _exact_rootdisk_identity(
         self,
         name: str,
@@ -6077,6 +6100,9 @@ class VMController:
                 await CreationDisposer(self).run(resumed["creation_disposition"])
                 return False
             if resumed.get("allowed") is not True:
+                if resumed.get("completed_outcome") == RESERVATION_ABANDONED:
+                    await self._delete_workspace_cleanup_carrier(carrier)
+                    return True
                 if resumed.get("completed_outcome") == carrier["outcome"]:
                     if carrier["source"] == "controller_failed_dv_recreate":
                         # Completion proves a VM was admitted, but the successor
@@ -6635,13 +6661,20 @@ class VMController:
         # Settle an interrupted deletion before any same-name successor exists,
         # even when periodic rootdisk garbage collection is disabled.
         for carrier in await self._list_workspace_cleanup_carriers():
-            if (
-                carrier["owner_kind"] == owner_kind
-                and carrier["owner_id"] == job_id
-                and carrier["source"] == "controller_rootdisk_delete"
-            ):
+            if carrier["owner_kind"] != owner_kind or carrier["owner_id"] != job_id:
+                continue
+            if carrier["source"] == "controller_rootdisk_delete":
                 if not await self._reconcile_workspace_cleanup_carrier(carrier):
                     raise RuntimeError("rootdisk deletion is still reconciling")
+            elif (
+                carrier["source"]
+                in {"controller_rootdisk_adopt", "controller_failed_dv_recreate"}
+                and carrier["provision_generation"] != provision_generation
+            ):
+                # Of an earlier creation. It goes once that one was given up.
+                resumed = await self._resume_workspace_cleanup_reservation(carrier)
+                if resumed.get("completed_outcome") == RESERVATION_ABANDONED:
+                    await self._delete_workspace_cleanup_carrier(carrier)
         dv = await self._get_dv(name)
         phase = ((dv or {}).get("status") or {}).get("phase", "")
         dv_annotations = ((dv or {}).get("metadata") or {}).get("annotations") or {}
@@ -6890,6 +6923,12 @@ class VMController:
             # WaitForFirstConsumer so it binds on the VM's node.
             "spec": dvt.get("spec", {}),
         }
+        if _provision_generation(provision_generation) is not None:
+            # Stays with the disk, also under later VMs: once a creation has
+            # failed, it says whether the disk is of that creation.
+            body["metadata"]["annotations"] = {
+                _PROVISION_GENERATION_ANNOTATION: provision_generation
+            }
         replacement_reservation = manifest.get("_srwRootdiskReservation")
         if isinstance(replacement_reservation, Mapping) and replacement_reservation.get(
             "replacement"

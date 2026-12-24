@@ -415,10 +415,20 @@ async def test_a_first_creation_is_refused_before_its_end_begins(db, monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("work", ["runs", "kept", "kept_and_its_resume_failed"])
+@pytest.mark.parametrize(
+    "work",
+    [
+        "runs",
+        "kept",
+        "kept_and_its_resume_failed",
+        "ended_by_an_older_version_and_its_resume_failed",
+    ],
+)
 async def test_a_disk_with_work_on_it_never_goes_this_way(db, monkeypatch, work):
-    """What tells them apart is the VM's record: it names the VM that ran, or
-    says that its disk was kept, also after a new VM for that disk failed."""
+    """The record names the VM that ran. Once a new VM for its disk has failed,
+    the record of today names none, and an older End did not say that it kept
+    the disk. So the disk itself counts: which creation made it is on it, and
+    the record of the VM before is carried along."""
     installation, thread_id, generation, _agent = await _never_made(
         db, monkeypatch, "upgrade"
     )
@@ -441,10 +451,11 @@ async def test_a_disk_with_work_on_it_never_goes_this_way(db, monkeypatch, work)
         await db.merge_thread_vm_context(thread_id, {"status": "failed"})
     else:
         await _process_zero(db, thread_id, generation)
-        await db.merge_thread_vm_context(
-            thread_id, {"status": "deleted", "rootdisk": "kept"}
-        )
-    if work == "kept_and_its_resume_failed":
+        kept = {} if work.startswith("ended") else {"rootdisk": "kept"}
+        await db.merge_thread_vm_context(thread_id, {"status": "deleted", **kept})
+    before = _metadata(await db.get_thread(thread_id))["vm"]
+    failed = work.endswith("resume_failed")
+    if failed:
         thread = await db.get_thread(thread_id)
         installation.provisioner._create_http = AsyncMock(return_value=False)
         assert not await installation.provisioner.create_thread_vm(
@@ -456,19 +467,80 @@ async def test_a_disk_with_work_on_it_never_goes_this_way(db, monkeypatch, work)
         assert (vm["status"], vm["vm_uid"]) == ("failed", None)
         assert vm["provision_generation"] != generation
 
-    assert await installation.prove(thread_id) == "not_applicable"
+    # Also when the record changed only after End had read it, and whatever the
+    # controller says about the disk.
+    current = _metadata(await db.get_thread(thread_id))["vm"]["provision_generation"]
+    for made_by in (generation, current, legacy.DISK_UNMARKED, None):
+        permit = await legacy.admit_disk_of_absent_vm(
+            VMWorkspaceRecoveryStore(db), thread_id, current, disk, made_by=made_by
+        )
+        assert (permit.allowed, permit.reason) == (
+            False,
+            legacy.DISK_STAYS if failed else "vm_record_changed",
+        )
 
-    assert installation.requests == []
-    # Nor when the record changed only after End had read it.
-    permit = await legacy.admit_disk_of_absent_vm(
-        VMWorkspaceRecoveryStore(db),
-        thread_id,
-        _metadata(await db.get_thread(thread_id))["vm"]["provision_generation"],
-        disk,
+    assert await installation.prove(thread_id) == (
+        "proven" if failed else "not_applicable"
     )
-    assert (permit.allowed, permit.reason) == (False, "vm_record_changed")
+
+    assert installation.requests == (["GET", "DELETE", "GET"] if failed else [])
     assert installation.cluster.disk(thread_id)["metadata"]["uid"] == disk
+    assert installation.cluster.deleted == []
     assert await installation.clean_ups(thread_id) == []
+    if failed:
+        # The next VM starts on this disk, and an End or a Delete knows it.
+        after = _metadata(await db.get_thread(thread_id))["vm"]
+        assert after == {**before, "rootdisk": "kept"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mark", "earlier_vm", "outcome"),
+    [
+        ("of_an_older_controller", False, "goes"),
+        ("of_an_older_controller", True, "stays"),
+        ("of_another_creation", False, "stays"),
+        ("unreadable", False, "unclear"),
+    ],
+)
+async def test_whose_disk_it_is_when_the_record_names_no_vm(
+    db, monkeypatch, mark, earlier_vm, outcome
+):
+    installation, thread_id, generation, _agent = await _never_made(
+        db, monkeypatch, "upgrade"
+    )
+    if earlier_vm:
+        await db.execute(
+            "INSERT INTO managed_repository_process_zero_receipts "
+            "(owner_kind,owner_id,scope,provisioner,runtime_incarnation) "
+            "VALUES ('thread',$1,'vm','vm',$2)",
+            UUID(thread_id),
+            str(uuid4()),
+        )
+    cluster = installation.cluster
+    disk = cluster.disk(thread_id)["metadata"]["uid"]
+    volume = cluster.objects["datavolumes", f"agent-vm-{thread_id}-rootdisk"]
+    volume["metadata"]["annotations"] = (
+        {controller_module._PROVISION_GENERATION_ANNOTATION: str(uuid4())}
+        if mark == "of_another_creation"
+        else {}
+    )
+    if mark == "unreadable":
+        installation.controller._get_dv = AsyncMock(side_effect=TimeoutError)
+
+    answer = await installation.prove(thread_id)
+
+    vm = _metadata(await db.get_thread(thread_id)).get("vm")
+    if outcome == "goes":
+        assert (answer, cluster.disk(thread_id), vm) == ("proven", None, None)
+        return
+    assert cluster.disk(thread_id)["metadata"]["uid"] == disk
+    if outcome == "stays":
+        assert answer == "proven"
+        assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    else:
+        assert (answer, vm["status"]) == ("pending", "retiring_process_zero")
+        assert installation.requests == ["GET"]
 
 
 async def _process_zero(db, thread_id, generation):

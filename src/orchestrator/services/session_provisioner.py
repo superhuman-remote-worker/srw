@@ -32,6 +32,9 @@ from orchestrator.services.session_runtime_admission import (
     same_thread_runtime_authority,
     thread_runtime_authority,
 )
+from orchestrator.services.vm_thread_legacy_absence import (
+    settle_legacy_failed_vm_absence,
+)
 from orchestrator.services.workspace_binding import (
     ensure_virtual_thread_workspace_binding,
 )
@@ -45,6 +48,8 @@ from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
 from shared.backend_kinds import LITE_BACKENDS, VM_BACKENDS
+from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
+from shared.vm_disk_unusable import DISK_UNUSABLE
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +180,27 @@ async def ensure_session_workspace(
         )
         if retained is not None:
             return EnsureResult(EnsureOutcome.PENDING, status="restoring")
+
+    if (
+        pinned_authority is not None
+        and vm_ctx.get("status") in ("failed", "retiring_process_zero")
+        and vm_ctx.get("error_code") != DISK_UNUSABLE
+        and legacy_failed_vm_generation(vm_ctx) is None
+    ):
+        # The last start on a kept disk failed. Once it is proven to have left
+        # nothing, the record is as before it, and the next one can follow. A
+        # disk that was refused is not asked for again by itself.
+        absence = await settle_legacy_failed_vm_absence(
+            thread,
+            store=db,
+            vm_provisioner=getattr(suspension, "_vm_provisioner", None),
+            logger=logger,
+        )
+        if absence == "pending":
+            return EnsureResult(EnsureOutcome.PENDING, status="restoring")
+        if absence == "proven":
+            thread = await db.get_thread(thread_id)
+            vm_ctx = _thread_metadata(thread).get("vm") or {}
 
     if vm_ctx.get("rootdisk") == "kept" and vm_ctx.get("status") in (
         "suspended",

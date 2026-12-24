@@ -44,6 +44,15 @@ def initial_vm_creation_retirement_source(context):
     return source
 
 
+#: In the record of a VM that is being made: the record of the last VM before
+#: it, whose own fields it clears. Once the creation is proven to have failed,
+#: this record is put back (``vm_thread_legacy_absence``).
+REPLACED_VM_KEY = "replaced_vm"
+
+#: How a creation that is proven to have failed gives up the disk it reserved.
+#: The VM controller then drops its own note of the reservation.
+RESERVATION_ABANDONED = "abandoned"
+
 # Any of these names a VM, a retained disk or a durable creation source, so a
 # marker carrying one is never the bare legacy leftover recognized below.
 _LEGACY_FAILED_VM_AUTHORITY_FIELDS = (
@@ -62,6 +71,40 @@ _LEGACY_FAILED_VM_AUTHORITY_FIELDS = (
 )
 
 
+def failed_vm_generation(vm) -> str | None:
+    """Return the generation of a VM creation that failed without a trace.
+
+    ``legacy_failed_vm_generation`` says how such a marker comes about. This one
+    also knows a creation that failed for a Session with an earlier VM, whose
+    disk was kept. A record at rest (``deleted``, and its disk kept) is not one:
+    the next VM starts on that disk.
+    """
+    if not isinstance(vm, Mapping) or vm.get("status") not in {
+        "failed",
+        "deleted",
+        "retiring_process_zero",
+    }:
+        return None
+    if (
+        vm.get("identity_authenticated") is True
+        or any(
+            vm.get(field) is not None for field in _LEGACY_FAILED_VM_AUTHORITY_FIELDS
+        )
+        or (
+            vm["status"] == "deleted"
+            and vm.get("rootdisk") == "kept"
+            and vm.get(REPLACED_VM_KEY) is None
+        )
+    ):
+        return None
+    generation = vm.get("provision_generation")
+    try:
+        canonical = str(UUID(str(generation)))
+    except (TypeError, ValueError):
+        return None
+    return canonical if canonical == generation else None
+
+
 def legacy_failed_vm_generation(vm) -> str | None:
     """Return the generation of a VM marker the legacy create path left behind.
 
@@ -72,23 +115,13 @@ def legacy_failed_vm_generation(vm) -> str | None:
     Retirement cannot settle such a marker, so it must first be proven to have
     nothing behind it; that proof first claims the generation
     (``retiring_process_zero``). Recognizing the shape grants nothing itself.
+    A marker that names an earlier VM or a kept disk is not such a leftover.
     """
-    if not isinstance(vm, Mapping) or vm.get("status") not in {
-        "failed",
-        "deleted",
-        "retiring_process_zero",
-    }:
+    if not isinstance(vm, Mapping) or (
+        vm.get("rootdisk") == "kept" or vm.get(REPLACED_VM_KEY) is not None
+    ):
         return None
-    if vm.get("identity_authenticated") is True or vm.get("rootdisk") == "kept":
-        return None
-    if any(vm.get(field) is not None for field in _LEGACY_FAILED_VM_AUTHORITY_FIELDS):
-        return None
-    generation = vm.get("provision_generation")
-    try:
-        canonical = str(UUID(str(generation)))
-    except (TypeError, ValueError):
-        return None
-    return canonical if canonical == generation else None
+    return failed_vm_generation(vm)
 
 
 def pre_registration_vm_agent_zero_source(context):

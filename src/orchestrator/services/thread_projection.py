@@ -39,6 +39,7 @@ from orchestrator.services.session_workspace_view import (
     projected_idle_release,
     session_container_lifecycle,
 )
+from shared.pinned_vm_creation_retirement import REPLACED_VM_KEY
 from shared.session_retirement import (
     ACTIVE_CLAIM_KEY,
     CLAIM_LOSS_HOLD_KEY,
@@ -197,8 +198,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
             if key != "runtime_incarnation"
         }
     # C2's VM upgrade seed marker carries the same old binding in its source,
-    # and so does the copy a VM upgrade's abort restores (E4).
-    internal_vm_keys = (VM_UPGRADE_SEED_KEY, VM_UPGRADE_SOURCE_KEY)
+    # and so does the copy a VM upgrade's abort restores (E4). The record of
+    # the VM before is only there to be put back.
+    internal_vm_keys = (VM_UPGRADE_SEED_KEY, VM_UPGRADE_SOURCE_KEY, REPLACED_VM_KEY)
     vm = md.get("vm")
     if isinstance(vm, dict) and any(key in vm for key in internal_vm_keys):
         md["vm"] = {

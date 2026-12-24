@@ -144,6 +144,9 @@ class _VMTeardownProbe:
     vmi_uid: str | None = None
     machine_started: str | None = None
     launcher_unscheduled: bool = False
+    # The creation that made the disk, or that it has no such mark. None: the
+    # controller did not say.
+    rootdisk_made_by: str | None = None
     # How the guest ended, as far as the controller saw it. Never a proof.
     guest_stop: GuestStop = "unknown"
 
@@ -1822,11 +1825,14 @@ class VMProvisioner:
             "launcher_node_silent": type(ready_for_s) is int and ready_for_s == 0,
             "launcher_node_removed": result.get("launcher_node_removed") is True,
         }
+        made_by = result.get("rootdisk_made_by")
+        made_by = made_by if isinstance(made_by, str) else None
         if status == "not_found":
             return _VMTeardownProbe(
                 "absent",
                 identity,
                 rootdisk_identity_known=rootdisk_known,
+                rootdisk_made_by=made_by,
                 runtime_absence_known=result.get("runtime_absence_known") is True,
                 vmi_absent=result.get("vmi_absent") is True,
                 launcher_absent=result.get("launcher_absent") is True,
@@ -1841,6 +1847,7 @@ class VMProvisioner:
             "present",
             identity,
             rootdisk_identity_known=rootdisk_known,
+            rootdisk_made_by=made_by,
             vmi_absent=result.get("vmi_absent") is True,
             launcher_absent=result.get("launcher_absent") is True,
             shutdown_grace_s=_whole_seconds(result.get("shutdown_grace_s")) or None,
@@ -4381,7 +4388,7 @@ class VMProvisioner:
 
     async def prove_legacy_thread_vm_absent(
         self, thread_id: str, *, provision_generation: str
-    ) -> bool:
+    ) -> Literal["gone", "stays"] | None:
         """Delete a legacy-failed thread VM generation, then prove it absent.
 
         A legacy create that failed with an unknown transport outcome may still
@@ -4389,10 +4396,12 @@ class VMProvisioner:
         under the same lock and refuses a signed request older than its replay
         window, so once that window has passed a delete either removes what a
         late create made or finds nothing; 404 counts as done. Only a signed
-        absence observation after the delete is proof: VM, VMI, launcher Pod
-        and rootdisk all gone. True only then; anything ambiguous is False and
-        retryable. A disk that the create left behind goes under this proof's
-        own clean-up admission.
+        absence observation after the delete is proof: VM, VMI and launcher Pod
+        all gone, and the disk as it has to be. A disk that the create left
+        behind goes under this proof's own clean-up admission. One that it did
+        not make is kept, and a VM that would take it along is not deleted.
+
+        Says what became of the disk. None: nothing is proven, ask again.
         """
         from orchestrator.services import vm_thread_legacy_absence as legacy_absence
         from orchestrator.services.vm_workspace_recovery_store import (
@@ -4402,33 +4411,48 @@ class VMProvisioner:
 
         generation = _provision_generation(provision_generation)
         if generation is None:
-            return False
+            return None
         if await self._current_provision_generation("thread", thread_id) != generation:
-            return False
+            return None
         before = await self._probe_vm_teardown_identity(thread_id, generation)
         if before.disposition not in {"absent", "present"} or before.identity is None:
-            return False
+            return None
+        if not before.rootdisk_identity_known:
+            # There may be a disk, and nobody says whose.
+            return None
         store = VMWorkspaceRecoveryStore(self._db)
-        disk = (
-            before.identity.rootdisk_pvc_uid if before.rootdisk_identity_known else None
-        )
+        disk = before.identity.rootdisk_pvc_uid
         cleanup = None
+        stays = False
         if disk is not None:
             cleanup = await legacy_absence.admit_disk_of_absent_vm(
-                store, thread_id, generation, disk
+                store,
+                thread_id,
+                generation,
+                disk,
+                made_by=before.rootdisk_made_by,
             )
-            if not cleanup.allowed:
+            stays = cleanup.reason == legacy_absence.DISK_STAYS
+            if not cleanup.allowed and not stays:
                 logger.warning(
-                    "Thread %s: the disk of its failed VM creation stays: %s",
+                    "Thread %s: the disk of its failed VM creation is not "
+                    "deleted yet: %s",
                     thread_id,
                     cleanup.reason,
                 )
-                return False
+                return None
+        if stays and before.disposition == "present":
+            owned = self._owns_disk(before)
+            if owned is not False:
+                self._report_owned_disk(
+                    "thread", thread_id, generation, known=owned is True
+                )
+                return None
         # The admission names no VM, so the delete does not either. The
         # controller deletes only a VM of this generation, by its observed UID.
         if not await self._delete_vm_with_identity(
             thread_id,
-            purge_disk=True,
+            purge_disk=not stays,
             provision_generation=generation,
             expected_vm_uid=None,
             expected_rootdisk_pvc_uid=disk,
@@ -4436,7 +4460,7 @@ class VMProvisioner:
             record_deleted_status=False,
             **vm_cleanup_kwargs(cleanup),
         ):
-            return False
+            return None
         after = await self._probe_vm_teardown_identity(thread_id, generation)
         if not (
             after.disposition == "absent"
@@ -4445,11 +4469,11 @@ class VMProvisioner:
             and after.vmi_absent
             and after.launcher_absent
             and after.rootdisk_identity_known
-            and after.identity.rootdisk_pvc_uid is None
+            and after.identity.rootdisk_pvc_uid == (disk if stays else None)
         ):
-            return False
+            return None
         await legacy_absence.complete_clean_up_of_absent_vm(store, thread_id)
-        return True
+        return "stays" if stays else "gone"
 
     async def release_vm(
         self,

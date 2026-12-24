@@ -138,6 +138,15 @@ def test_detail_route_returns_the_redacted_owner_projection() -> None:
     assert body["session_runtime_generation"] == _raw_row()["runtime_generation"]
 
 
+def test_detail_route_hides_the_record_of_the_vm_before() -> None:
+    row = _raw_row()
+    vm = {"status": "provisioning", "replaced_vm": {"ssh_host": "10.1.2.3"}}
+    row["metadata"] = json.dumps({"vm": vm})
+    body = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}").json()
+
+    assert body["metadata"]["vm"] == {"status": "provisioning"}
+
+
 def test_detail_route_projects_settled_permanent_cleanup_as_ending() -> None:
     row = {
         **_raw_row(),

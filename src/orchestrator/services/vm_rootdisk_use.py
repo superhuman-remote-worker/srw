@@ -10,6 +10,7 @@ from collections.abc import Mapping
 import json
 from typing import Any
 
+from shared.pinned_vm_creation_retirement import REPLACED_VM_KEY
 from shared.vm_disk_unusable import DISK_UNUSABLE
 
 # What a new VM's record keeps about the disk of the one before, whose own
@@ -48,10 +49,22 @@ def _means(known: Mapping[str, Any] | None, pvc_uid: str) -> bool:
     return bool(known and known["used"] and known["pvc_uid"] in (None, pvc_uid))
 
 
+def _vm(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The VM this record names, or the last one before a creation that failed."""
+    if not record.get("vm_uid"):
+        return record.get(REPLACED_VM_KEY)
+    return {key: value for key, value in record.items() if key != REPLACED_VM_KEY}
+
+
 def of_the_vm_before(*records: Mapping[str, Any] | None) -> dict[str, Any]:
     """What the record of the next VM says about the ones before, newest first."""
     known = next((known for r in records if r and (known := _known(r))), None)
-    return {"error_code": None, **({_PREVIOUS: known} if known else {})}
+    last = next((last for r in records if r and (last := _vm(r))), None)
+    return {
+        "error_code": None,
+        **({_PREVIOUS: known} if known else {}),
+        **({REPLACED_VM_KEY: last} if last else {}),
+    }
 
 
 async def _records(db: Any, owner_kind: str, owner_id: str) -> list[Any]:

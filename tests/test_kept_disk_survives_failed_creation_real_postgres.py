@@ -1,0 +1,516 @@
+"""A Session whose VM's disk was kept survives a VM creation that fails.
+
+It can be resumed, ended and deleted afterwards as before the attempt, on real
+PostgreSQL. The reaper, End and Delete, the provisioner, the controller's HTTP
+handlers and the route by which the controller asks are the real ones.
+Kubernetes is faked, and so is the controller while the first VM still runs.
+"""
+# ruff: noqa: F811 -- imported pytest fixtures and their parameter names
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from kubernetes.client.exceptions import ApiException
+
+from orchestrator.services import vm_thread_legacy_absence as legacy
+from orchestrator.services.session_provisioner import ensure_session_workspace
+from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
+from tests.test_session_vm_disk_goes_only_by_delete_real_postgres import (
+    _retire,
+    _ticks,
+)
+from tests.test_used_vm_disk_not_replaced_real_postgres import Hosting
+from tests.test_vm_lifecycle_cleanup_real_postgres import (
+    ControllerFake,
+    _build,
+    _schema_applied,  # noqa: F401
+    _session,
+    controller_settings,  # noqa: F401
+    db as _db_fixture,
+    pg_dsn,  # noqa: F401
+    postgres_db_fixture,  # noqa: F401
+    profiled_idle_image_policy,  # noqa: F401
+)
+
+db = _db_fixture
+
+REFUSED = ["template", "vm", "answer_lost", "never_sent", "disk"]
+IDENTITY = ("provision_generation", "vm_uid", "rootdisk_pvc_uid")
+
+
+class Session(Hosting):
+    """One Session on this installation, and what a person does with it."""
+
+    refuses = None
+
+    def suspension(self):
+        service = WorkspaceSuspensionService()
+        service.connect(
+            db=self.db,
+            snapshot_service=SimpleNamespace(is_available=True),
+            container_provisioner=None,
+            vm_provisioner=self.provisioner,
+        )
+        return service
+
+    async def _controller_answers(self, request):
+        if request.method == "POST" and self.refuses is not None:
+            if self.refuses == "never_sent":
+                self.requests.append("POST")
+                raise httpx.ConnectError("no controller", request=request)
+            await super()._controller_answers(request)
+            raise httpx.ReadTimeout("the answer was lost", request=request)
+        return await super()._controller_answers(request)
+
+    def breaks(self, how):
+        """From now on no creation works. Returns what repairs it."""
+        cluster = self.cluster
+        if how == "template":
+
+            def broken(*_args, **_kwargs):
+                raise ValueError("the template is broken")
+
+            self.controller.render_template = broken
+        elif how in {"vm", "answer_lost"}:
+            make = cluster.create_namespaced_custom_object
+
+            def refuse(*, plural, **kwargs):
+                if plural == "virtualmachines":
+                    raise ApiException(status=422, reason="refused by a webhook")
+                return make(plural=plural, **kwargs)
+
+            cluster.create_namespaced_custom_object = refuse
+        elif how == "disk":
+            cluster.volume_lost(self.owner)
+        if how in {"never_sent", "answer_lost"}:
+            self.refuses = how
+
+        def repaired():
+            vars(self.controller).pop("render_template", None)
+            vars(cluster).pop("create_namespaced_custom_object", None)
+            self.refuses = None
+            if how == "disk":
+                cluster.volume_is_back(self.owner)
+
+        return repaired
+
+    async def opens(self):
+        """What a person's Resume does, and opening the Session again."""
+        thread = await self.db.get_thread(self.owner)
+        if thread["status"] == "ended":
+            assert await self.db.resume_thread(self.owner)
+            await self.db.execute(
+                "UPDATE threads SET metadata=jsonb_set(metadata,'{config_override}',"
+                '\'{"workspace":{"backend":"vm"}}\') WHERE id=$1',
+                UUID(self.owner),
+            )
+        await ensure_session_workspace(
+            self.owner,
+            db=self.db,
+            provisioner=SimpleNamespace(),
+            suspension=self.suspension(),
+        )
+        return await self.record()
+
+    async def ends(self, *, permanent=False):
+        """End, or Delete: first the proof, then the rest."""
+        if (await self.record())["vm_uid"] is None:
+            assert await self.prove(self.owner) == "proven"
+        retirement = await _retire(
+            self.db, self.provisioner, self.owner, permanent=permanent
+        )
+        ids = {"token": retirement["token"], "generation": retirement["generation"]}
+        if not permanent:
+            assert await self.db.settle_pinned_thread_retirement(
+                self.owner, **ids, final_status="ended"
+            )
+            assert (await self.db.get_thread(self.owner))["status"] == "ended"
+            return
+        await self.db.delete_thread(
+            self.owner,
+            expected_runtime_retirement_token=ids["token"],
+            expected_runtime_generation=ids["generation"],
+        )
+        assert await self.db.get_thread(self.owner) is None
+
+    def runs(self, vm, disk):
+        """Its VM was made, on this disk."""
+        assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", disk)
+        assert vm["vm_uid"]
+        assert ("virtualmachines", f"agent-vm-{self.owner}") in self.cluster.objects
+        assert self.disk_uid == disk
+
+    def asleep(self, vm, before):
+        """The record is the one from before the attempt."""
+        assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+        assert {key: vm[key] for key in IDENTITY} == {
+            key: before[key] for key in IDENTITY
+        }
+        assert vm.get("replaced_vm") is None
+
+
+@pytest.fixture(autouse=True)
+def no_wait(monkeypatch):
+    """The replay window of a create request has passed."""
+    monkeypatch.setattr(legacy, "LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS", 0)
+
+
+async def _kept_by_the_reaper(db, monkeypatch):
+    """An ended Session whose VM the reaper freed. Its disk is there."""
+    thread, identity = await _session(db)
+    fake = ControllerFake(identity)
+    _manager, reconciler, _saves = _build(db, fake)
+    await _ticks(reconciler, 3)
+    assert fake.disk_present and not fake.vm_present
+    session = Session(db, monkeypatch, "thread", thread, identity["pvc_uid"])
+    before = await session.record()
+    assert (before["status"], before["rootdisk"]) == ("deleted", "kept")
+    return session, before
+
+
+async def _failed(session, disk):
+    vm = await session.record()
+    assert vm["status"] == "failed" and vm["vm_uid"] is None
+    assert session.disk_uid == disk
+    return vm
+
+
+# --- after a creation that failed --------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", [how for how in REFUSED if how != "disk"])
+async def test_it_can_be_resumed(db, monkeypatch, how):
+    """Twice in a row, and the third time it works."""
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    disk = session.disk_uid
+    repaired = session.breaks(how)
+
+    generations = set()
+    for _ in range(2):
+        await session.opens()
+        generations.add((await _failed(session, disk))["provision_generation"])
+    assert len(generations) == 2
+    repaired()
+
+    session.runs(await session.opens(), disk)
+    assert await session.db.get_thread(session.owner)
+    # Nothing stays open that would hold the next End, neither here nor in the
+    # controller's own notes.
+    assert all(done for _s, done, _c in await session.clean_ups(session.owner))
+    assert not await session.controller._list_workspace_cleanup_carriers()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", REFUSED)
+async def test_it_can_be_ended_and_resumed(db, monkeypatch, how):
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    disk = session.disk_uid
+    repaired = session.breaks(how)
+
+    for _ in range(2):
+        await session.opens()
+        await _failed(session, disk)
+        await session.ends()
+        session.asleep(await session.record(), before)
+        assert session.disk_uid == disk
+    repaired()
+
+    session.runs(await session.opens(), disk)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_first", [False, True])
+@pytest.mark.parametrize("how", REFUSED)
+async def test_it_can_be_deleted(db, monkeypatch, how, ended_first):
+    session, _before = await _kept_by_the_reaper(db, monkeypatch)
+    disk = session.disk_uid
+    session.breaks(how)
+    await session.opens()
+    await _failed(session, disk)
+    if ended_first:
+        await session.ends()
+
+    await session.ends(permanent=True)
+
+    assert session.disk_uid is None
+    assert all(done for _s, done, _c in await session.clean_ups(session.owner))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["resume", "end", "delete"])
+async def test_a_vm_that_appears_late_goes_and_the_disk_stays(db, monkeypatch, then):
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    disk = session.disk_uid
+    repaired = session.breaks("never_sent")
+    await session.opens()
+    generation = (await _failed(session, disk))["provision_generation"]
+    repaired()
+    session.cluster.make_vm(session.owner, generation)
+
+    assert await session.prove(session.owner) == "pending"
+    assert "virtualmachines" in session.cluster.deleted
+    # Its machine still writes to the disk.
+    assert await session.prove(session.owner) == "pending"
+    session.cluster.machines_stop()
+    assert session.disk_uid == disk
+
+    if then == "resume":
+        session.runs(await session.opens(), disk)
+        return
+    await session.ends(permanent=then == "delete")
+    assert session.disk_uid == (disk if then == "end" else None)
+    if then == "end":
+        session.asleep(await session.record(), before)
+
+
+@pytest.mark.asyncio
+async def test_a_late_vm_that_would_take_the_disk_along_is_not_deleted(
+    db, monkeypatch, caplog
+):
+    session, _before = await _kept_by_the_reaper(db, monkeypatch)
+    disk = session.disk_uid
+    session.breaks("never_sent")
+    await session.opens()
+    generation = (await _failed(session, disk))["provision_generation"]
+    session.cluster.make_vm(session.owner, generation)
+    name = f"agent-vm-{session.owner}"
+    vm = session.cluster.objects["virtualmachines", name]
+    session.cluster.objects["datavolumes", name + "-rootdisk"]["metadata"][
+        "ownerReferences"
+    ] = [{"kind": "VirtualMachine", "name": name, "uid": vm["metadata"]["uid"]}]
+
+    assert await session.prove(session.owner) == "pending"
+
+    assert session.cluster.deleted == [] and session.disk_uid == disk
+    assert "its disk may go with it" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_refused_disk_is_not_asked_for_again_by_itself(db, monkeypatch):
+    session, _before = await _kept_by_the_reaper(db, monkeypatch)
+    session.breaks("disk")
+    await session.opens()
+    asked = list(session.requests)
+
+    vm = await session.opens()
+
+    assert (vm["status"], vm["error_code"]) == ("failed", "disk_unusable")
+    assert session.requests == asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["claimed", "deleted", "receipt"])
+async def test_a_stop_of_the_orchestrator_in_between_changes_nothing(
+    db, monkeypatch, step
+):
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    disk = session.disk_uid
+    session.breaks("vm")
+    await session.opens()
+    await _failed(session, disk)
+    target, name = {
+        "claimed": (session.provisioner, "prove_legacy_thread_vm_absent"),
+        "deleted": (session.provisioner, "_delete_vm_with_identity"),
+        "receipt": (legacy, "_put_back"),
+    }[step]
+    real = getattr(target, name)
+
+    async def killed(*args, **kwargs):
+        if step == "deleted":
+            await real(*args, **kwargs)
+        raise RuntimeError("killed")
+
+    with monkeypatch.context() as once:
+        once.setattr(target, name, killed)
+        with pytest.raises(RuntimeError, match="killed"):
+            await session.prove(session.owner)
+
+    await session.ends()
+
+    session.asleep(await session.record(), before)
+    assert session.disk_uid == disk
+
+
+@pytest.mark.asyncio
+async def test_two_orchestrators_at_once(db, monkeypatch):
+    """Both prove it, one puts the record back, and nobody touches the disk."""
+    import asyncio
+
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    disk = session.disk_uid
+    session.breaks("vm")
+    await session.opens()
+    await _failed(session, disk)
+
+    answers = await asyncio.gather(
+        session.prove(session.owner), session.prove(session.owner)
+    )
+
+    assert "proven" in answers
+    session.asleep(await session.record(), before)
+    assert session.disk_uid == disk
+
+
+# --- what a soft End says about the disk -------------------------------------
+
+
+async def _ended_by_a_person(db, monkeypatch):
+    """A Session whose VM ran, ended by its owner while creation is not durable."""
+    thread, identity = await _session(db, "active")
+    fake = ControllerFake(identity)
+    fake.connect(db)
+    retirement = await _retire(db, fake, thread, permanent=False)
+    assert fake.disk_present and not fake.vm_present
+    assert await db.settle_pinned_thread_retirement(
+        str(thread),
+        token=retirement["token"],
+        generation=retirement["generation"],
+        final_status="ended",
+    )
+    return Session(db, monkeypatch, "thread", thread, identity["pvc_uid"])
+
+
+@pytest.mark.asyncio
+async def test_a_soft_end_says_that_the_disk_was_kept(db, monkeypatch):
+    session = await _ended_by_a_person(db, monkeypatch)
+
+    vm = await session.record()
+
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    # F46: so a Resume brings a VM, on this disk.
+    session.runs(await session.opens(), vm["rootdisk_pvc_uid"])
+
+
+@pytest.mark.asyncio
+async def test_a_soft_end_does_not_say_it_of_a_disk_that_went_with_its_vm(
+    db, monkeypatch
+):
+    thread, identity = await _session(db, "active")
+    fake = ControllerFake(identity)
+    fake.owns_disk = True
+    fake.connect(db)
+
+    await _retire(db, fake, thread, permanent=False)
+
+    assert not fake.disk_present
+    metadata = (await db.get_thread(str(thread)))["metadata"]
+    metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
+    assert metadata["vm"]["status"] == "deleted"
+    assert metadata["vm"].get("rootdisk") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["end", "delete", "resume"])
+async def test_a_disk_an_older_end_said_nothing_about_stays(db, monkeypatch, then):
+    """An older version ended it, and the creation of the next VM failed."""
+    session = await _ended_by_a_person(db, monkeypatch)
+    disk = session.disk_uid
+    vm = await session.record()
+    del vm["rootdisk"]
+    await db.execute(
+        "UPDATE threads SET metadata=metadata||$2::jsonb WHERE id=$1",
+        UUID(session.owner),
+        json.dumps({"vm": vm}),
+    )
+    assert await db.resume_thread(session.owner)
+    repaired = session.breaks("vm")
+    assert not await session.start()
+    await _failed(session, disk)
+
+    assert await session.prove(session.owner) == "proven"
+
+    session.asleep(await session.record(), vm)
+    assert session.disk_uid == disk
+    repaired()
+    if then == "resume":
+        session.runs(await session.opens(), disk)
+        return
+    await session.ends(permanent=then == "delete")
+    assert session.disk_uid == (disk if then == "end" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept", [True, False], ids=["kept", "unmarked"])
+@pytest.mark.parametrize("stamp", ["none", "of_the_vm_before"])
+async def test_a_failed_record_of_an_older_version_keeps_the_disk(
+    db, monkeypatch, kept, stamp
+):
+    """It names neither the VM before nor its disk. Who made the disk decides,
+    and the Session gets a VM on it again."""
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    disk = session.disk_uid
+    repaired = session.breaks("never_sent")
+    await session.opens()
+    vm = await _failed(session, disk)
+    for key in ("replaced_vm", "previous_rootdisk", *(() if kept else ("rootdisk",))):
+        vm.pop(key, None)
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{vm}',$2::jsonb) WHERE id=$1",
+        UUID(session.owner),
+        json.dumps(vm),
+    )
+    volume = session.cluster.objects[
+        "datavolumes", f"agent-vm-{session.owner}-rootdisk"
+    ]
+    volume["metadata"]["annotations"] = (
+        {"srw.io/provision-generation": before["provision_generation"]}
+        if stamp == "of_the_vm_before"
+        else {}
+    )
+    repaired()
+
+    assert await session.prove(session.owner) == "proven"
+
+    assert session.disk_uid == disk
+    session.runs(await session.opens(), disk)
+
+
+# --- a disk that the failed creation made ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_empty_disk_that_the_failed_creation_made_goes(db, monkeypatch):
+    """The kept disk had vanished, and this creation made a new one."""
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    for kind in ("datavolumes", "pvc"):
+        del session.cluster.objects[kind, f"agent-vm-{session.owner}-rootdisk"]
+    session.breaks("vm")
+    await session.opens()
+    made = session.disk_uid
+    assert made not in {None, before["rootdisk_pvc_uid"]}
+
+    assert await session.prove(session.owner) == "proven"
+
+    assert session.disk_uid is None
+    session.asleep(await session.record(), before)
+
+
+@pytest.mark.asyncio
+async def test_a_disk_carries_the_creation_that_made_it(db, monkeypatch):
+    thread, _identity = await _session(db, "created")
+    session = Session(db, monkeypatch, "thread", thread)
+    generation = str(uuid4())
+    await session.controller._do_create(
+        {
+            "job_id": session.owner,
+            "entity_type": "thread",
+            "provision_generation": generation,
+        }
+    )
+
+    volume = session.cluster.objects[
+        "datavolumes", f"agent-vm-{session.owner}-rootdisk"
+    ]
+    assert (
+        volume["metadata"]["annotations"]["srw.io/provision-generation"] == generation
+    )
+    answer = await session.controller._do_status(
+        session.owner, provision_generation=generation, exact_absence=True
+    )
+    assert answer["rootdisk_made_by"] == generation

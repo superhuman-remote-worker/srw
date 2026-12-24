@@ -1,4 +1,4 @@
-"""Prove a legacy-failed Session VM absent so End can retire the Session.
+"""Prove a legacy-failed Session VM absent, so that the Session can end or go on.
 
 The legacy (non-durable) create path can fail and leave ``metadata.vm`` with a
 provision generation but no creation request and no VM identity. Retirement
@@ -14,9 +14,13 @@ for a failed upgrade from the virtual tier, undo the upgrade), and the Session
 retires as a life that never had a VM.
 
 That create may have made the lasting disk before it failed. No guest ever ran
-on it, so the proof deletes it, under a clean-up admission of its own: the
-marker names no VM that ran and no disk that was kept, and it is read again
-when the admission is given.
+on it, so the proof deletes it, under a clean-up admission of its own. Any
+other disk stays: the controller says which creation made the disk, and that is
+compared with the marker, which is read again when the admission is given.
+
+A Session that had a VM before, whose disk was kept, gets the record of that VM
+back. It can then be resumed, ended and deleted as before the attempt. Opening
+such a Session asks for the proof too, and then for the next VM.
 
 A create sent before the marker turned ``failed`` may still reach the
 controller within its signed-request window (``MAX_MESSAGE_AGE_SECONDS``). The
@@ -39,11 +43,17 @@ from orchestrator.services.vm_workspace_recovery_store import (
     CleanupPermit,
     acquire_vm_cleanup_permit,
 )
-from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
+from shared.pinned_vm_creation_retirement import (
+    REPLACED_VM_KEY,
+    RESERVATION_ABANDONED,
+    failed_vm_generation,
+    legacy_failed_vm_generation,
+)
 from shared.vm_lifecycle_auth import MAX_FUTURE_SKEW_SECONDS, MAX_MESSAGE_AGE_SECONDS
 from shared.workspace_upgrade import VM_UPGRADE_SOURCE_KEY
 
 __all__ = [
+    "DISK_STAYS",
     "LEGACY_VM_ABSENCE_CLEANUP_SOURCE",
     "LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS",
     "admit_disk_of_absent_vm",
@@ -58,6 +68,18 @@ LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS = 2 * (
 )
 
 LEGACY_VM_ABSENCE_CLEANUP_SOURCE = "legacy_thread_vm_absence"
+
+#: A creation reserves the disk that it takes over or makes anew, until its VM
+#: is there. After a creation that failed nobody ends that, and it would refuse
+#: every later creation and clean-up.
+CREATION_SOURCES = ("controller_rootdisk_adopt", "controller_failed_dv_recreate")
+
+#: Why a disk is not deleted: the failed creation did not make it.
+DISK_STAYS = "rootdisk_not_of_this_creation"
+
+#: The controller's answer for a disk that no creation is written on. It was
+#: made by a controller from before disks were marked.
+DISK_UNMARKED = "unmarked"
 
 # (thread, provision generation) -> monotonic time this process first saw the
 # failed marker. A marker is already failed when first seen, so every create
@@ -77,37 +99,98 @@ def _thread_metadata(thread: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return metadata if isinstance(metadata, Mapping) else None
 
 
-def _virtual_upgrade_source(thread: Mapping[str, Any]) -> Mapping[str, Any] | None:
+def _vm(thread: Mapping[str, Any]) -> Mapping[str, Any]:
     vm = (_thread_metadata(thread) or {}).get("vm")
-    source = vm.get(VM_UPGRADE_SOURCE_KEY) if isinstance(vm, Mapping) else None
+    return vm if isinstance(vm, Mapping) else {}
+
+
+def _virtual_upgrade_source(thread: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    source = _vm(thread).get(VM_UPGRADE_SOURCE_KEY)
     if isinstance(source, Mapping) and source.get("backend") == "virtual":
         return source
     return None
 
 
 def legacy_failed_vm_marker_generation(thread: Mapping[str, Any]) -> str | None:
-    """The marker's generation when ``thread`` is an open pinned legacy-failed life."""
+    """The marker's generation when ``thread`` is an open pinned legacy-failed life.
+
+    Also when it had a VM before that one."""
 
     if (
         str(thread.get("execution_lane") or "") != "pinned"
         or thread.get("runtime_retirement_token") is not None
     ):
         return None
-    metadata = _thread_metadata(thread)
-    if metadata is None:
+    return failed_vm_generation(_vm(thread))
+
+
+async def _refuses_the_delete(
+    conn: Any,
+    vm: Mapping[str, Any],
+    *,
+    thread_id: str,
+    generation: str,
+    rootdisk_pvc_uid: str,
+    made_by: str | None,
+) -> str | None:
+    """Why this disk may not go, or None: the failed creation made it."""
+    earlier = (vm.get(REPLACED_VM_KEY), vm.get("previous_rootdisk"))
+    if rootdisk_pvc_uid in {
+        (record or {}).get("rootdisk_pvc_uid") or (record or {}).get("pvc_uid")
+        for record in earlier
+    }:
+        return DISK_STAYS
+    if made_by == generation:
         return None
-    return legacy_failed_vm_generation(metadata.get("vm"))
+    if made_by is None and legacy_failed_vm_generation(vm) is not None:
+        # It may be of this creation, so nobody can go on without an answer.
+        return "rootdisk_maker_unknown"
+    if made_by != DISK_UNMARKED or legacy_failed_vm_generation(vm) is None:
+        return DISK_STAYS
+    # An unmarked disk is of this creation when there was none before it. Every
+    # earlier VM of a Session has a receipt, whatever its record says today.
+    earlier_vm = await conn.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM managed_repository_process_zero_receipts "
+        "WHERE owner_kind='thread' AND owner_id=$1 AND scope='vm' "
+        "AND runtime_incarnation<>$2)",
+        UUID(thread_id),
+        generation,
+    )
+    return DISK_STAYS if earlier_vm else None
+
+
+async def _end_reservations_on_conn(conn: Any, thread_id: str) -> None:
+    """The creation that failed takes no disk any more.
+
+    By owner: an open one can only be of this generation or of an earlier one,
+    which is over too. The controller then drops its own note of it.
+    """
+    await conn.execute(
+        "UPDATE vm_workspace_cleanup_admissions "
+        "SET completed_at=clock_timestamp(),outcome=$3 "
+        "WHERE owner_kind='thread' AND owner_id=$1 AND source=ANY($2::text[]) "
+        "AND completed_at IS NULL",
+        UUID(thread_id),
+        list(CREATION_SOURCES),
+        RESERVATION_ABANDONED,
+    )
 
 
 async def admit_disk_of_absent_vm(
-    recovery_store: Any, thread_id: str, generation: str, rootdisk_pvc_uid: str
+    recovery_store: Any,
+    thread_id: str,
+    generation: str,
+    rootdisk_pvc_uid: str,
+    *,
+    made_by: str | None,
 ) -> CleanupPermit:
     """Permit the delete of the disk that a failed creation left behind.
 
-    The Session's row is locked and read again: once its record names a VM or
-    a kept disk, there can be work on the disk, and it does not go this way.
-    The admission names no VM, also when a late one is there, so that a retry
-    after that VM has gone finds the same admission.
+    ``made_by``: the creation that made the disk, as the controller says it.
+    The Session's row is locked and read again: on a disk that this creation
+    did not make there can be work, and it does not go this way
+    (``DISK_STAYS``). The admission names no VM, also when a late one is there,
+    so that a retry after that VM has gone finds the same admission.
     """
     from orchestrator.services.vm_thread_retained_resume import lock_owner_on_conn
 
@@ -123,6 +206,18 @@ async def admit_disk_of_absent_vm(
             or legacy_failed_vm_marker_generation(dict(thread)) != generation
         ):
             return CleanupPermit(allowed=False, reason="vm_record_changed")
+        refused = await _refuses_the_delete(
+            conn,
+            _vm(dict(thread)),
+            thread_id=thread_id,
+            generation=generation,
+            rootdisk_pvc_uid=rootdisk_pvc_uid,
+            made_by=made_by,
+        )
+        if refused is not None:
+            return CleanupPermit(allowed=False, reason=refused)
+        # In one step with the admission: something always holds the disk.
+        await _end_reservations_on_conn(conn, thread_id)
         return await acquire_vm_cleanup_permit(
             recovery_store,
             owner_kind="thread",
@@ -139,11 +234,15 @@ async def admit_disk_of_absent_vm(
 
 
 async def complete_clean_up_of_absent_vm(recovery_store: Any, thread_id: str) -> None:
-    """The VM and its disk are proven gone, so their clean-up is over.
+    """The VM is proven gone, and its disk if it was to go: their clean-up is over.
 
     By owner, not by disk: after a lost answer the disk has no UID any more.
     """
-    async with recovery_store.db.acquire() as conn:
+    from orchestrator.services.vm_thread_retained_resume import lock_owner_on_conn
+
+    async with recovery_store.db.acquire() as conn, conn.transaction():
+        await lock_owner_on_conn(conn, thread_id)
+        await _end_reservations_on_conn(conn, thread_id)
         rows = await conn.fetch(
             "SELECT id FROM vm_workspace_cleanup_admissions "
             "WHERE owner_kind='thread' AND owner_id=$1 AND source=$2 "
@@ -153,6 +252,59 @@ async def complete_clean_up_of_absent_vm(recovery_store: Any, thread_id: str) ->
         )
     for row in rows:
         await recovery_store.complete_cleanup_permit(row["id"], outcome="completed")
+
+
+async def _put_back(
+    store: Any,
+    thread_id: str,
+    *,
+    runtime_generation: str,
+    generation: str,
+    disk_stays: bool,
+) -> bool:
+    """Undo the attempt: the record of the VM before it is the current one again.
+
+    A record from before that one was carried along names no VM. It then only
+    says that the disk is there, which is enough for the next VM.
+    False, changing nothing, unless the row is the same open pinned life and
+    its marker is still that of this generation, which has its receipt.
+    """
+    from orchestrator.services.vm_thread_retained_resume import lock_owner_on_conn
+
+    async with store.acquire() as conn, conn.transaction():
+        await lock_owner_on_conn(conn, thread_id)
+        thread = await conn.fetchrow(
+            "SELECT execution_lane,runtime_retirement_token,metadata "
+            "FROM threads WHERE id=$1 AND runtime_generation=$2 "
+            "AND status IN ('created','active','awaiting_user','suspended') "
+            "FOR UPDATE",
+            UUID(thread_id),
+            UUID(runtime_generation),
+        )
+        if (
+            thread is None
+            or legacy_failed_vm_marker_generation(dict(thread)) != generation
+            or not await conn.fetchval(
+                "SELECT public.managed_repository_process_zero_receipt_exists("
+                "'thread',$1,'vm','vm',$2)",
+                UUID(thread_id),
+                generation,
+            )
+        ):
+            return False
+        failed = _vm(dict(thread))
+        vm = dict(failed.get(REPLACED_VM_KEY) or failed)
+        if vm.get("status") != "suspended":
+            vm["status"] = "deleted"
+        if disk_stays:
+            vm["rootdisk"] = "kept"
+        await conn.execute(
+            "UPDATE threads SET metadata=jsonb_set(metadata,'{vm}',$2::jsonb),"
+            "last_activity=CURRENT_TIMESTAMP WHERE id=$1",
+            UUID(thread_id),
+            json.dumps(vm),
+        )
+        return True
 
 
 async def settle_legacy_failed_vm_absence(
@@ -167,7 +319,8 @@ async def settle_legacy_failed_vm_absence(
 
     ``not_applicable``: the row is not an open pinned life with such a marker.
     ``pending``: not proven yet; End must refuse and a later attempt retries.
-    ``proven``: the marker is gone and Begin sees a Session with no VM.
+    ``proven``: the marker is gone, and Begin sees a Session with no VM or with
+    the one it had before.
     """
 
     thread_id = str(thread.get("id") or "")
@@ -214,9 +367,10 @@ async def settle_legacy_failed_vm_absence(
             generation,
         )
         return "pending"
-    if not await vm_provisioner.prove_legacy_thread_vm_absent(
+    disk = await vm_provisioner.prove_legacy_thread_vm_absent(
         thread_id, provision_generation=generation
-    ):
+    )
+    if not disk:
         logger.warning(
             "Thread %s keeps its legacy failed VM marker: the controller has not "
             "yet confirmed generation %s absent after delete",
@@ -236,7 +390,15 @@ async def settle_legacy_failed_vm_absence(
             generation,
         )
         return "pending"
-    if _virtual_upgrade_source(thread) is not None:
+    if disk == "stays" or legacy_failed_vm_generation(_vm(thread)) is None:
+        dropped = await _put_back(
+            store,
+            thread_id,
+            runtime_generation=runtime_generation,
+            generation=generation,
+            disk_stays=disk == "stays",
+        )
+    elif _virtual_upgrade_source(thread) is not None:
         # A failed upgrade from the virtual tier is undone, exactly as the
         # agent's own abort would (E4): End then retires a virtual Session.
         dropped = await store.undo_thread_vm_upgrade(
@@ -262,8 +424,7 @@ async def settle_legacy_failed_vm_absence(
         return "pending"
     _first_seen.pop(key, None)
     logger.info(
-        "Thread %s: legacy failed VM generation %s proven absent; End can retire "
-        "the Session",
+        "Thread %s: legacy failed VM generation %s proven absent",
         thread_id,
         generation,
     )

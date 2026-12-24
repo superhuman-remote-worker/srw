@@ -283,6 +283,32 @@ class PinnedRetirementOperations:
                 provisioner=self.dependencies.vm_provisioner,
             )
 
+    async def _record_kept_disk(self, thread_id: str, vm: Any, outcome: str) -> None:
+        """The VM is proven gone and its disk is not, as after the reaper.
+
+        The next VM then starts on this disk, and nobody takes it for one
+        without work. Written before the clean-up is closed: an open one is
+        repeated after a crash. The durable creation has its own record of the
+        disk.
+        """
+        if outcome != "completed" or not isinstance(vm, Mapping):
+            return
+        if vm.get("creation_request_id") is not None:
+            return
+        went = await self.dependencies.vm_provisioner.rootdisk_went_with_vm(
+            "thread", thread_id
+        )
+        store = self.dependencies.store
+        if not await store.merge_thread_vm_context_if_provision_generation(
+            thread_id,
+            str(vm.get("provision_generation") or ""),
+            {"rootdisk": None if went is True else "kept"},
+        ):
+            self.dependencies.logger.warning(
+                "Kept rootdisk of thread %s was not recorded: its VM record changed",
+                thread_id,
+            )
+
     async def reconcile_settled_vm_resources(
         self, *, limit=25, after=None, timeout_seconds=5.0
     ):
@@ -2569,6 +2595,10 @@ class PinnedRetirementOperations:
                         )
                     )
                     disposition = vm_result.disposition
+                if not permanent:
+                    await self._record_kept_disk(
+                        thread_id, context.get("vm"), disposition
+                    )
                 await self._complete_vm_cleanup(cleanup, disposition)
                 if disposition != "completed":
                     self.dependencies.logger.warning(
@@ -3008,6 +3038,8 @@ class PinnedRetirementOperations:
                     **vm_cleanup_kwargs(cleanup),
                 )
                 disposition = vm_result.disposition
+            if not permanent:
+                await self._record_kept_disk(thread_id, vm, disposition)
             await self._complete_vm_cleanup(cleanup, disposition)
             if disposition != "completed":
                 raise RuntimeError("exact VM cleanup is retryable")

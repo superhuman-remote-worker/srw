@@ -301,6 +301,7 @@ class TestProveLegacyThreadVmAbsent:
             "present",
             _identity(vm_uid=VM_UID, rootdisk=DISK_UID),
             rootdisk_identity_known=True,
+            rootdisk_made_by=GENERATION,
         )
         provisioner = _proof_provisioner(present, _absent())
         assert await provisioner.prove_legacy_thread_vm_absent(
@@ -312,6 +313,7 @@ class TestProveLegacyThreadVmAbsent:
         assert kwargs["expected_rootdisk_pvc_uid"] == DISK_UID
         assert kwargs["parent_cleanup"] == self.PARENT
         assert admission.admit.await_args.args[1:] == (THREAD, GENERATION, DISK_UID)
+        assert admission.admit.await_args.kwargs == {"made_by": GENERATION}
         admission.complete.assert_awaited_once()
 
     @pytest.mark.asyncio
