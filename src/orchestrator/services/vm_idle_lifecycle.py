@@ -80,7 +80,7 @@ _FINAL_REFUSALS = {
     "execution_manifest_changed": "execution_manifest_changed",
     "job_admission_expired": "job_admission_expired",
 }
-# Refusals of a start that end by themselves.
+# Refusals of a start that belong to an ordinary control of the Job.
 _PASSING_REFUSALS = {
     "job_control_busy",
     "job_completion_pending",
@@ -192,11 +192,11 @@ def _log_held(
     )
 
 
-def _next_pause(operation: Mapping[str, Any]) -> int:
-    """Twice the pause before the last look at this VM."""
+def _next_pause(operation: Mapping[str, Any], *same: str) -> int:
+    """Twice the pause before the last look, while it waits for the same."""
     last, since = operation["retry_after"], operation["last_progress_at"]
     if (
-        operation["reason"] not in {VM_START_PENDING, START_TIMED_OUT}
+        operation["reason"] not in (same or (VM_START_PENDING, START_TIMED_OUT))
         or last is None
         or since is None
     ):
@@ -4220,6 +4220,7 @@ class VMIdleLifecycleStore:
                 SELECT o.wake_generation,o.wake_attempt,o.reason,
                   COALESCE(j.context,t.metadata)->'vm' AS vm,
                   r.state AS creation_state,r.reason AS creation_reason,r.resolved_at,
+                  r.admission_deadline,
                   (SELECT e.evidence->>'reason' FROM vm_creation_effects e
                    WHERE e.request_id=r.request_id
                    ORDER BY e.effect_number DESC LIMIT 1) AS effect_reason,
@@ -4280,6 +4281,10 @@ class VMIdleLifecycleStore:
                     and str(row["charged_vmi"]) == vm.get("vmi_uid")
                 ),
             )
+        time_limit = row["admission_deadline"]
+        if time_limit is not None and time_limit <= row["now"]:
+            # No VM may be made any more, whatever the creation waits for.
+            return WakeProgress("blocked", _FINAL_REFUSALS["job_admission_expired"])
         preflight = _object(vm.get("creation_preflight"))
         state, why = (
             (preflight.get("state"), preflight.get("reason"))
@@ -4497,6 +4502,16 @@ class VMIdleLifecycleService:
         self._thread_nomination_cursor: UUID | None = None
         self._operation_cursor: UUID | None = None
         self._continuation_cursor: UUID | None = None
+        # Since when this process knows that a wake waits for a reason. The row
+        # has no time for that, so after a restart it counts from there.
+        self._waits: dict[tuple[str, str], datetime] = {}
+
+    def _waits_since(self, operation: Mapping[str, Any], reason: str) -> datetime:
+        if len(self._waits) >= 10_000:
+            self._waits.clear()
+        return self._waits.setdefault(
+            (str(operation["wake_request_id"]), reason), operation["last_progress_at"]
+        )
 
     async def _held(
         self,
@@ -5329,12 +5344,16 @@ class VMIdleLifecycleService:
 
     async def _start_refused(self, operation: Mapping[str, Any], reason: str) -> bool:
         """The creation of this wake's VM was refused before it began."""
+        if reason in _FINAL_REFUSALS:
+            return await self._held(operation, _FINAL_REFUSALS[reason], seconds=900)
+        # Any other can end at any moment, for example with a clean-up.
         passing = reason in _PASSING_REFUSALS
         return await self._held(
             operation,
-            _FINAL_REFUSALS.get(reason, reason),
-            seconds=60 if passing else 900,
+            reason,
+            seconds=_next_pause(operation, reason),
             attention=not passing,
+            waits_since=self._waits_since(operation, reason) if passing else None,
         )
 
     async def _creation_stopped(
@@ -5343,7 +5362,18 @@ class VMIdleLifecycleService:
         """The creation of this wake's VM stopped before a VM was made."""
         try:
             if progress.state == "no_controller":
-                # An outage ends by itself, and then so does this wait.
+                # An outage ends by itself, and then so does this wait. When the
+                # wake already had this trouble it is worth a look, said once.
+                known = (str(operation["wake_request_id"]), _CONTROLLER_UNAVAILABLE)
+                if operation["reason"] == START_TIMED_OUT and known not in self._waits:
+                    self._waits_since(operation, _CONTROLLER_UNAVAILABLE)
+                    _log_held(
+                        "waking",
+                        operation["owner_kind"],
+                        operation["owner_id"],
+                        _CONTROLLER_UNAVAILABLE,
+                        known=False,
+                    )
                 await self.store.ask_for_vm_again(
                     operation, reasons=[_CONTROLLER_UNAVAILABLE]
                 )

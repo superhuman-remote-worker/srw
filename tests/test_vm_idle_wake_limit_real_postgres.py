@@ -773,6 +773,58 @@ async def test_a_wake_that_cannot_go_on_says_what_stopped_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("creation", ["queued", "attention", "succeeded"])
+async def test_a_time_limit_that_passes_before_the_vm_is_made_is_named(
+    db, monkeypatch, caplog, creation
+):
+    """With quotas the creation stops then; without them nobody touches it."""
+    job = await waking_job(db, monkeypatch)
+    assert await job.answer(ANSWER)
+    source = await job.ask_for_vm()
+    await job.tick()
+    assert (await job.operation())["reason"] == "vm_start_pending"
+    if creation == "attention":
+        assert (
+            await creation_fails(
+                db, source["request_id"], outcome="blocked", reason="unproven"
+            )
+            == "attention"
+        )
+    elif creation == "succeeded":
+        await job.grant(source)
+    async with db.acquire() as conn, conn.transaction():
+        # Only time does this: the deadline itself never changes.
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE vm_creation_retries SET admission_deadline=clock_timestamp()"
+            "-interval '1 second' WHERE request_id=$1",
+            source["request_id"],
+        )
+    if creation == "succeeded":
+        # The limit is for the start: a VM that is made may still get ready.
+        await job.tick()
+        assert (await job.operation())["reason"] == "vm_start_pending"
+        assert await job.ready()
+        await job.tick()
+        await job.tick()
+        assert (await job.operation())["phase"] == "ready"
+        return
+    for _ in range(2):
+        assert await job.tick() == 0
+        row = await job.operation()
+        assert (row["phase"], row["reason"], row["wake_attempt"]) == (
+            "wake_held",
+            "job_admission_expired",
+            0,
+        )
+        # A waiting IDE tab ends; the answer is kept.
+        assert row["wake_requested"] is False
+    assert (await job.public())["reason_code"] == "job_admission_expired"
+    assert (await job.context())["queued_feedback"] == ANSWER
+    assert held(caplog, job.owner, level=logging.WARNING) == ["job_admission_expired"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["configuration", "creation"])
 async def test_a_controller_outage_does_not_end_the_wake_of_a_job(
     db, monkeypatch, caplog, stage
@@ -796,7 +848,7 @@ async def test_a_controller_outage_does_not_end_the_wake_of_a_job(
             )
 
     # Hours: every quarter of an hour the creation gives up, the wake does not.
-    for _ in range(3):
+    for again in (0, 1, 2):
         assert await outage(16) == "attention"
         assert await job.tick() == 0
         row = await job.operation()
@@ -814,6 +866,10 @@ async def test_a_controller_outage_does_not_end_the_wake_of_a_job(
         # The trouble keeps its name while the controller is asked again.
         await job.tick()
         assert (await job.operation())["reason"] == "start_timed_out"
+        # The second time it is worth a look, and said once.
+        assert held(caplog, job.owner, level=logging.WARNING) == (
+            ["controller_unavailable"] if again else []
+        )
 
     # The controller is back. Nobody has to do anything.
     if stage == "configuration":
@@ -893,7 +949,10 @@ async def test_a_vm_that_was_started_again_before_it_was_ready_is_not_given_back
         ("vm_provisioning_exhausted", "vm_provisioning_exhausted", False),
         ("retained_disk_changed", "disk_missing", False),
         ("execution_manifest_changed", "execution_manifest_changed", False),
+        ("workspace_recovery_held", "workspace_recovery_held", False),
         ("job_control_busy", "job_control_busy", True),
+        ("job_completion_pending", "job_completion_pending", True),
+        ("predecessor_cleanup_pending", "predecessor_cleanup_pending", True),
     ],
 )
 async def test_a_refused_start_is_held_with_its_own_reason(
@@ -909,7 +968,8 @@ async def test_a_refused_start_is_held_with_its_own_reason(
         job.service.provisioner.create_vm = AsyncMock(
             side_effect=VMCreationRetryConflict(code)
         )
-    for _ in range(3):
+    final = shown in {"disk_missing", "execution_manifest_changed"}
+    for pause in (900, 900, 900) if final else (60, 120, 240):
         assert await job.tick() == 0
         row = await job.operation()
         assert (row["phase"], row["reason"]) == (
@@ -917,7 +977,7 @@ async def test_a_refused_start_is_held_with_its_own_reason(
             shown,
         )
         assert (row["retry_after"] - row["last_progress_at"]).total_seconds() == (
-            pytest.approx(60 if passing else 900, abs=1)
+            pytest.approx(pause, abs=1)
         )
     assert row["wake_attempt"] == 0 and row["wake_requested"] is passing
     assert held(caplog, job.owner) == [shown]
@@ -925,6 +985,41 @@ async def test_a_refused_start_is_held_with_its_own_reason(
         [] if passing else [shown]
     )
     assert not [record for record in caplog.records if record.exc_info]
+
+    # A new wish of a person does not start the ten minutes anew.
+    assert await job.answer(ANSWER)
+    for wait in job.service._waits:
+        job.service._waits[wait] -= timedelta(minutes=10)
+    for _ in range(2):
+        assert await job.tick() == 0
+        assert (await job.operation())["phase"] == "wake_held"
+    assert held(caplog, job.owner, level=logging.WARNING) == [shown]
+
+
+@pytest.mark.asyncio
+async def test_a_wake_goes_on_soon_after_a_clean_up_has_ended(db, monkeypatch):
+    job = await waking_job(db, monkeypatch)
+    await db.execute(CLEANUP.format(kind="job", owner=job.owner))
+    assert await job.tick() == 0
+    row = await job.operation()
+    assert (row["phase"], row["reason"]) == (
+        "wake_held",
+        "workspace_cleanup_already_admitted",
+    )
+    assert (row["retry_after"] - row["last_progress_at"]).total_seconds() == (
+        pytest.approx(60, abs=1)
+    )
+    await db.execute(
+        "UPDATE vm_workspace_cleanup_admissions SET outcome='completed',"
+        "completed_at=clock_timestamp() WHERE owner_id=$1 AND source='test'",
+        UUID(job.owner),
+    )
+    source = await job.ask_for_vm()
+    await job.grant(source)
+    assert await job.ready()
+    await job.tick()
+    await job.tick()
+    assert (await job.operation())["phase"] == "ready"
 
 
 @pytest.mark.asyncio
@@ -1523,7 +1618,10 @@ async def test_a_controller_outage_does_not_end_the_wake_of_a_session(
     assert await session.service.reconcile_once() == 1
     assert await session.tick() == 1
     assert (await session.operation())["phase"] == "ready" and len(session.made) == 1
-    assert held(caplog, session.owner, level=logging.WARNING) == []
+    # Said once, the second time.
+    assert held(caplog, session.owner, level=logging.WARNING) == [
+        "controller_unavailable"
+    ]
 
 
 # --- Every step that does not go on says why -------------------------------
