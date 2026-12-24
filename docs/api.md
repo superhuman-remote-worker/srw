@@ -185,7 +185,7 @@ every request creates a job. An installation that does not list
 | `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that stopped for a review needs the feedback, in `pending_review` and also when it was cancelled at the review of a phase: without it the answer is `422` with the code `feedback_required` and nothing changes. To accept the work as it is, approve the job. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. |
 | `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. A job that stopped after a phase goes on with the next one; any other job is completed. Optional body: `{"notes": "…"}`. |
 | `PUT /api/jobs/{id}/cancel` | Cancels the job. `"cleanup_pending": true` in the answer means the job is cancelled and its workspace is still being released in the background; there is no need to cancel again. |
-| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. |
+| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. What was said in the job's talks goes with it (see [What a delete removes](#what-a-delete-removes)). |
 
 `GET /api/jobs/{id}` and the job list also carry `workspace_lifecycle`, the
 state of the job's own workspace apart from the job's status. For a job on a
@@ -298,6 +298,24 @@ for every other session; a VM session reports `workspace_lifecycle` instead.
 
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.
+
+#### What a delete removes
+
+Deleting a job also deletes its talks: the transcript, what the voice was told,
+and what a page sent along at the start (`briefing`, `place`). A talk that is
+still running is ended first and its cost is recorded. If it cannot be ended, the
+answer is `503` with the code `live_talk_running` and nothing is deleted: end the
+talk, or repeat the request in a few minutes.
+
+These stay after a delete:
+
+- what the talks cost: their length and price, without words;
+- the copy in the audit store, when the installation has one;
+- database backups, until they expire (30 days by default when they are kept in
+  an object store);
+- notes and memories the job wrote.
+
+A talk that has no job, such as a refused call, is deleted with its connector.
 
 ## Network
 
