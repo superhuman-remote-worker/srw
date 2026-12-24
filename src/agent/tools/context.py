@@ -362,6 +362,11 @@ class ToolContext:
         # called by the voice subagent's runtime). Consumed by check_todos,
         # which writes the ``live_session_ended`` state flag.
     )
+    live_session_failure: Optional[str] = (
+        None  # Why that session failed instead of ending, as a sentence for a
+        # person (``end_live_session``); None after an ordinary end. Part of
+        # the same flag.
+    )
     _live_lease: Optional[Any] = field(
         default=None, repr=False
     )  # LiveLease: the job's lease for its live connector, read from the job
@@ -1114,16 +1119,18 @@ class ToolContext:
             self._replan_request = None
         return reason
 
-    def end_live_session(self, reason: str) -> None:
+    def end_live_session(self, reason: str, *, failure: Optional[str] = None) -> None:
         """The job's own live session ended: ask for the strategic phase.
 
         Called by the subagent runtime when the primary voice subagent
         settles because its session ended. Parks the reason for the
         ``live_session_ended`` state flag and requests the replan (``live
         session ended: <reason>``) in one step, so ``check_todos`` never sees
-        one without the other.
+        one without the other. ``failure``: why the session failed instead of
+        ending; the job then stops with it (``live_failure_stop``).
         """
         with self._phase_request_lock:
+            self.live_session_failure = failure
             self._live_session_end = str(reason or "ended")
             self._replan_request = live_session_replan_reason(self._live_session_end)
 

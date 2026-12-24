@@ -26,7 +26,10 @@ driver:
 * after ``answer_timeout_s`` without an answer, tells the caller the request
   is noted and marks the question a follow-up for after the session;
 * ends with the session's ``closed`` event and returns the transcript, the
-  questions and the follow-ups as its report.
+  questions and the follow-ups as its report;
+* says when the session did not end but **failed** (``failure``): its voice
+  broke (an ``error`` with the code ``voice_failed``), or its line never took
+  it. The job then ends as failed (``browser_live_talk.md`` §4.11).
 
 It never ends a session because its job is going away: only an explicit
 ``stop_agent`` (reason :data:`PARENT_STOP_REASON`) says goodbye and hangs up.
@@ -46,6 +49,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -69,11 +73,15 @@ import aiohttp
 
 from agent.subagents.driver import SubagentResult
 from shared.runtime.live.contract import (
+    IDLE_END,
     TERMINAL_SESSION_STATUSES,
+    VOICE_FAILED,
     AppendKind,
+    CloseReason,
     DelegationCreated,
     EngineError,
     SessionClosed,
+    SessionStatus,
     Speaker,
     TranscriptDelta,
     UsageUpdated,
@@ -127,6 +135,24 @@ _ATTACH_ATTEMPTS = 5
 _APPEND_ATTEMPTS = 3
 _SPEAKER_LABEL = {"caller": "Caller", "assistant": "Assistant"}
 _TERMINAL_STATUSES = frozenset(str(status) for status in TERMINAL_SESSION_STATUSES)
+#: A voice's stages (their configuration keys) in a person's words.
+_STAGE_WORDS = {
+    "stt": "speech recognition",
+    "llm": "talking model",
+    "tts": "speech output",
+}
+#: What a provider's HTTP status means for the person who has to repair it.
+_STATUS_WORDS = {
+    401: "the API key was refused",
+    402: "no credit left",
+    403: "access was refused",
+    404: "the model or the address was not found",
+    429: "too many requests or no credit left",
+}
+_NO_REASON = "no reason was recorded"
+#: The engine's answer to an accept when it has no such call any more: the
+#: person hung up while it rang.
+_CALL_GONE = re.compile(r"\bHTTP 404\b")
 
 
 def is_live_entry(entry: Optional[Mapping[str, Any]]) -> bool:
@@ -150,6 +176,26 @@ def live_session_block(config: Any) -> Optional[Mapping[str, Any]]:
     if not isinstance(block, Mapping) or not block.get("session_id"):
         return None
     return block
+
+
+def voice_failure_reason(message: str) -> str:
+    """Why a voice failed, from the engine's ``<stage>: <status>``, for a person."""
+
+    message = message.strip()
+    stage, colon, status = message.partition(":")
+    if not colon:
+        return message or _NO_REASON
+    stage, status = stage.strip(), status.strip()
+    code = re.fullmatch(r"(?:HTTP )?([1-5]\d\d)", status)
+    if code is not None:
+        number = int(code[1])
+        status = f"HTTP {number}"
+        meaning = _STATUS_WORDS.get(number)
+        if meaning is None and number >= 500:
+            meaning = "the provider had an error"
+        if meaning:
+            status += f", {meaning}"
+    return f"{_STAGE_WORDS.get(stage, stage)}: {status}"
 
 
 def _utcnow() -> datetime:
@@ -687,6 +733,9 @@ class LiveVoiceDriver:
         #: delegation_id → question dict (shared with ``BackgroundRun.questions``).
         self.questions: Dict[str, Dict[str, Any]] = {}
         self.close_reason: Optional[str] = None
+        #: Why the session failed instead of ending, as a sentence for a
+        #: person; ``None`` for every ordinary end.
+        self.failure: Optional[str] = None
         self.usage_seconds: Optional[float] = None
         self.attach_error: Optional[str] = None
         self._on_question = on_question
@@ -1051,6 +1100,11 @@ class LiveVoiceDriver:
                 answered.add(str(row["delegation_id"]))
             elif kind == "fallback" and row.get("delegation_id"):
                 noted.add(str(row["delegation_id"]))
+            elif kind in ("error", "closed"):
+                payload = row.get("payload")
+                payload = payload if isinstance(payload, Mapping) else {}
+                if VOICE_FAILED in (payload.get("code"), payload.get("raw_reason")):
+                    self._voice_failed(str(row.get("text") or ""))
         for delegation_id in noted:
             # The pod's fallback answered a question while the stream was down.
             question = self.questions.get(delegation_id)
@@ -1205,12 +1259,31 @@ class LiveVoiceDriver:
             question["status"] = "unanswered"
         await self._changed()
 
+    def _voice_failed(self, message: str) -> None:
+        """The talk ends because its voice failed. The first report counts."""
+
+        if self.failure is None:
+            self.failure = (
+                f"The live session's voice failed ({voice_failure_reason(message)})."
+            )
+
     def _settle_from_journal(
         self, session: Mapping[str, Any], fallback: str = "ended"
     ) -> None:
         self.close_reason = str(
             session.get("close_reason") or session.get("status") or fallback
         )
+        error = str(session.get("error") or "")
+        if (
+            session.get("status") == SessionStatus.FAILED
+            and self.failure is None
+            and not _CALL_GONE.search(error)
+        ):
+            detail = re.sub(r"^(?:handoff|accept) failed:\s*", "", error)
+            self.failure = (
+                "The live session could not start: its line did not take it "
+                f"({detail or _NO_REASON})."
+            )
         usage = session.get("usage_seconds")
         if isinstance(usage, (int, float)) and not isinstance(usage, bool):
             self.usage_seconds = float(usage)
@@ -1280,10 +1353,16 @@ class LiveVoiceDriver:
             logger.info(
                 "live %s: engine error %s: %s", self.handle, event.code, event.message
             )
+            if event.code == VOICE_FAILED:
+                self._voice_failed(event.message)
         elif isinstance(event, SessionClosed):
             self.close_reason = event.reason.value
             if event.usage_seconds is not None:
                 self.usage_seconds = event.usage_seconds
+            if event.raw_reason == VOICE_FAILED and self.failure is None:
+                # The stream lost the error before this close.
+                await self._catch_up()
+                self._voice_failed("")
             return True
         return False
 
@@ -1366,14 +1445,23 @@ class LiveVoiceDriver:
                     continue
                 break
             if str(pod_session.get("status") or "") in _TERMINAL_STATUSES:
-                await self._catch_up()
-                self._settle_from_journal(pod_session)
+                session = await self._catch_up()
+                # The pod does not say why a session failed; its row does.
+                self._settle_from_journal(
+                    {"error": (session or {}).get("error"), **pod_session}
+                )
                 break
             if outage.elapsed() >= _UNREACHABLE_WINDOW_S:
                 await self._catch_up()
                 self.close_reason = "connection_lost"
                 break
             await self._sleep_or_stop(outage.next_delay())
+        if self.failure is not None and self.close_reason not in (
+            None,
+            str(SessionStatus.FAILED),
+        ):
+            # The engine's own reason is one the pod cannot name.
+            self.close_reason = VOICE_FAILED
         for question in self.open_questions():
             question["status"] = "unanswered"
         self._connect_settled.set()
@@ -1386,12 +1474,21 @@ class LiveVoiceDriver:
             duration = self._clock() - self._started_at
         lines.append(f"Live session {self.settings.session_id}.")
         state = self.close_reason or ("detached" if self._stop_reason else "unknown")
-        lines.append(
-            f"Ended: {state}."
-            if self.close_reason
-            else f"Status: {state} (the session may still be running; its "
-            "connector keeps covering it)."
-        )
+        if not self.close_reason:
+            lines.append(
+                f"Status: {state} (the session may still be running; its "
+                "connector keeps covering it)."
+            )
+        elif self.failure is None:
+            told = f" {IDLE_END}" if state == CloseReason.IDLE else ""
+            lines.append(f"Ended: {state}.{told}")
+        elif state == VOICE_FAILED:
+            lines.append(
+                f"Ended: {state}. {self.failure} The conversation broke off; the "
+                "other person did not end it."
+            )
+        else:
+            lines.append(f"Ended: {state}. {self.failure}")
         if self.usage_seconds is not None:
             lines.append(f"Voice duration: {self.usage_seconds:.0f} s.")
         elif duration is not None:
@@ -1451,7 +1548,7 @@ class LiveVoiceDriver:
             handle=self.handle,
             subagent_type=self.subagent_type,
             subagent_id=self.subagent_id,
-            error=None
+            error=self.failure
             if status != "error"
             else (self.attach_error or "the session ended without a close event"),
         )

@@ -31,6 +31,7 @@ from shared.deliverable_contract import (
     normalize_deliverable,
     parse_required_deliverables,
 )
+from shared.runtime.live.contract import IDLE_END, CloseReason
 
 if TYPE_CHECKING:
     from shared.runtime.core.loader import AgentConfig
@@ -343,6 +344,43 @@ def get_live_post_session_todos(
 def live_session_replan_reason(reason: str) -> str:
     """The replan a live-session end requests (``ToolContext.end_live_session``)."""
     return f"live session ended: {reason}"
+
+
+#: ``error.type`` of a job that ended because its live session failed.
+LIVE_SESSION_FAILED = "live_session_failed"
+
+
+def live_failure_stop(ended: Any, config: Any) -> Dict[str, Any]:
+    """The stop of a job whose live session failed instead of ending, else ``{}``.
+
+    ``ended`` is the ``live_session_ended`` flag. The shape of the graph's
+    breakers: a non-recoverable ``error`` plus ``should_stop``, which the
+    orchestrator settles as ``failed`` (browser_live_talk.md §4.11). It stops
+    a job once: one resumed after it failed may have lost its checkpoint and
+    read the same failure from the session's journal again. It goes on to its
+    after-talk step (``live_session.resumed_after_failure``, set at dispatch).
+    """
+    failure = ended.get("failure") if isinstance(ended, dict) else None
+    if not failure or live_job_resumed_after_failure(config):
+        return {}
+    return {
+        "error": {
+            "type": LIVE_SESSION_FAILED,
+            "message": (
+                f"{failure} Resume the job to let it do the follow-up; anything "
+                "that was said is kept."
+            ),
+            "recoverable": False,
+        },
+        "should_stop": True,
+    }
+
+
+def live_job_resumed_after_failure(config: Any) -> bool:
+    """Whether dispatch says this live job had already ended as ``failed``."""
+    extra = getattr(config, "extra", None)
+    block = extra.get("live_session") if isinstance(extra, dict) else None
+    return isinstance(block, dict) and block.get("resumed_after_failure") is True
 
 
 def live_session_end_for_boundary(
@@ -2053,10 +2091,17 @@ def on_tactical_phase_complete(
             job_id=job_id,
         )
 
-    # Check autonomy level for phase boundary freeze (before loading new todos)
+    live_end = live_session_end_for_boundary(state)
+    live_flag = state.get("live_session_ended") if live_end is not None else None
+    live_stop = live_failure_stop(live_flag, config)
+
+    # Check autonomy level for phase boundary freeze (before loading new todos).
+    # A failed live session stops the job by itself, behind the transition: its
+    # resume finds the after-talk step loaded.
     if (
         config
         and not approved
+        and not live_stop
         and should_freeze_at_boundary(
             config, is_strategic=False, phase_number=phase_number
         )
@@ -2070,7 +2115,6 @@ def on_tactical_phase_complete(
 
     # Load predefined strategic todos (from config template or defaults). A
     # live session that ended this phase gets the post-session review instead.
-    live_end = live_session_end_for_boundary(state)
     if live_end is not None:
         strategic_todos = get_live_post_session_todos(config, tool_names=tool_names)
     else:
@@ -2088,8 +2132,12 @@ def on_tactical_phase_complete(
     )
 
     if live_end is not None:
+        failure = live_flag.get("failure")
+        if not failure and live_end == CloseReason.IDLE:
+            failure = IDLE_END
+        why = f"{failure} " if failure else ""
         banner = (
-            f"[LIVE SESSION ENDED: {live_end}] The live session is over and "
+            f"[LIVE SESSION ENDED: {live_end}] {why}The live session is over and "
             f"this job enters strategic phase {phase_number + 1}. The voice "
             "subagent's final report (transcript, questions, follow-ups) "
             "reaches you as subagent evidence. Review the session, act on "
@@ -2125,6 +2173,7 @@ def on_tactical_phase_complete(
             "todos": todo_state["todos"],
             "staged_todos": todo_state["staged_todos"],
             "todo_next_id": todo_state["next_id"],
+            **live_stop,
         },
     )
 
