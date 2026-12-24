@@ -52,7 +52,7 @@ from shared.runtime.live.webhook import (
     parse_incoming_call,
     verify_webhook,
 )
-from voice_gateway.judge import match_answer
+from shared.live_voice.answers import match_answer
 
 
 class Driver:

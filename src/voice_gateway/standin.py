@@ -12,17 +12,8 @@ import asyncio
 import uuid
 from collections.abc import Mapping
 
-from shared.live_voice.tryout import DEFAULT_ANSWER
-from voice_gateway.judge import match_answer
+from shared.live_voice.answers import prepared
 from voice_gateway.session import ProtocolError, Session
-
-
-def prepared(script: Mapping, heard: str, language: str) -> str:
-    """What comes back for a request with these words."""
-    default = script.get("answer") or DEFAULT_ANSWER[language]
-    return match_answer(script.get("answers") or (), heard, default=default)[1][
-        "answer"
-    ]
 
 
 class StandIn:

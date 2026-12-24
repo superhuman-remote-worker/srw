@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import pytest
 
+from shared.live_voice.answers import match_answer, matches, says
 from voice_gateway.judge import (
     Reply,
     judge,
-    match_answer,
-    matches,
     relay_wording,
-    says,
     understood,
     wording,
 )

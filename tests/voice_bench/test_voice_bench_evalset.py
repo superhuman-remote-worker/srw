@@ -18,7 +18,7 @@ from tests.voice_bench.evalset import scoring as S
 from tests.voice_bench.evalset import spec
 from tests.voice_bench.evalset import values as V
 from tests.voice_bench.evalset.spec import SpecError, Value
-from voice_gateway.judge import match_answer
+from shared.live_voice.answers import match_answer
 
 TODAY = dt.date(2026, 10, 22)  # a Thursday
 

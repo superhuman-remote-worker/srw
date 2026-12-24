@@ -384,9 +384,9 @@ def make_harness(settings, scenario, background):
     caller's lines, and a record of every flush (barge-in)."""
     from voice_cascade_try import Harness
 
+    from shared.live_voice.answers import match_answer
     from voice_gateway.engines.cascade.fileport import FRAME_MS
     from voice_gateway.interfaces import FRAME_BYTES
-    from voice_gateway.judge import match_answer
 
     class EvalHarness(Harness):
         def __init__(self):

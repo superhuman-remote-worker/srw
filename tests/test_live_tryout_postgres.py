@@ -29,6 +29,7 @@ from orchestrator.database.migrate import run_migrations
 from orchestrator.services.live import tryout
 from orchestrator.services.live.gateway import GatewayRefused, VoiceGatewayClient
 from orchestrator.services.usage_ledger import UsageLedger, UsageRates
+from shared.live_voice.answers import says
 from shared.live_voice.tryout import check_test
 from tests._fake_asterisk import until
 from tests.test_live_own_voices_postgres import (  # noqa: F401 (fixtures)
@@ -60,7 +61,7 @@ from tests.test_voice_gateway_tryouts import TestedVoice, hangs
 from voice_gateway.audio_socket import SocketSettings, SocketSource
 from voice_gateway.config import Config
 from voice_gateway.engines import cascade
-from voice_gateway.judge import Reply, judge, says
+from voice_gateway.judge import Reply, judge
 from voice_gateway.server import Gateway
 
 #: Stand nowhere else.

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
+from shared.live_voice.answers import prepared
 from shared.live_voice.schema import Refused
 from shared.live_voice.tryout import (
     NOT_TESTED,
@@ -39,7 +40,7 @@ from voice_gateway.engines.cascade.failures import StageFailure
 from voice_gateway.judge import HANDED_OVER, judge, relay_wording, wording
 from voice_gateway.places import GATEWAY
 from voice_gateway.session import ProtocolError, Session
-from voice_gateway.standin import StandIn, prepared
+from voice_gateway.standin import StandIn
 
 if TYPE_CHECKING:
     from voice_gateway.server import Gateway

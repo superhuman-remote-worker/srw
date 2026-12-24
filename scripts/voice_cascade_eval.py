@@ -44,6 +44,7 @@ from pathlib import Path
 import aiohttp
 import voice_cascade_testset as testset
 
+from shared.live_voice.answers import matches
 from voice_gateway.engines.cascade import parse_settings
 from voice_gateway.engines.cascade.fileport import read_wav
 from voice_gateway.engines.cascade.written import WrittenTalk
@@ -53,7 +54,6 @@ from voice_gateway.judge import (
     MUST_NOT,
     Reply,
     judge,
-    matches,
     relay_wording,
     wording,
 )
