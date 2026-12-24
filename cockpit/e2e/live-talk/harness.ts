@@ -1,0 +1,173 @@
+import {expect, test as base, type Locator, type Page} from '@playwright/test';
+import {fromPcm16, SPOKEN_HZ} from './sound';
+
+/**
+ * Shared wiring for the live-talk browser gate: the fixture's scenario and its
+ * voice gateway, and what the page did with the microphone and the
+ * loudspeaker. Nothing here can reach a real orchestrator or a real voice:
+ * fixture-server.mjs is the only backend.
+ */
+
+// Mirrors of fixture-server.mjs, which a spec cannot import.
+export const FRONT_DESK = 'aaaaaaaa-0000-4000-8000-000000000001';
+export const JOB_ID = 'bbbbbbbb-0000-4000-8000-000000000001';
+
+export interface Scenario {
+  name?: string;
+  refusal?: {status: number; detail: Record<string, unknown>};
+  closeHelloWith?: number;
+}
+
+export interface Talk {
+  origin: string | null;
+  /** The page's JSON messages, each with its time and the frames of sound before it. */
+  messages: ({type: string; at: number; afterSound: number} & Record<string, unknown>)[];
+  bytes: number;
+  frameSizes: number[];
+  firstSoundAt: number | null;
+  lastSoundAt: number | null;
+  closed: boolean;
+  closeCode: number | null;
+}
+
+export interface FixtureState {
+  starts: {automation: string; body: Record<string, unknown>; key: string | null}[];
+  unmatched: string[];
+  talks: Talk[];
+}
+
+export function fixtureState(page: Page): Promise<FixtureState> {
+  return page.request.get('/__e2e/state').then((r) => r.json());
+}
+
+/** The talk that was opened last, as the gateway sees it. */
+export async function gatewayTalk(page: Page): Promise<Talk> {
+  return (await fixtureState(page)).talks.at(-1)!;
+}
+
+export async function gateway(page: Page, command: {do: string} & Record<string, unknown>): Promise<void> {
+  expect((await page.request.post('/__e2e/gateway', {data: command})).ok()).toBe(true);
+}
+
+/** What the gateway heard, as 16 kHz samples, from byte `from` on. */
+export async function heard(page: Page, from = 0): Promise<Float32Array> {
+  return fromPcm16(await (await page.request.get(`/__e2e/sound?from=${from}`)).body());
+}
+
+/** Every test fails if the page made an /api call the fixture has no mock for. */
+export const test = base.extend<{allMocked: void}>({
+  allMocked: [
+    async ({page}, use) => {
+      await use();
+      expect((await fixtureState(page)).unmatched, 'API calls the fixture server has no mock for').toEqual([]);
+    },
+    {auto: true},
+  ],
+});
+export {expect};
+
+interface Sounds {
+  /** Every track `getUserMedia` handed out. */
+  tracks: MediaStreamTrack[];
+  /** What went to the loudspeaker, in the order it was played, and its rate. */
+  played: Float32Array[];
+  rate: number;
+}
+
+/**
+ * Records what the page plays and which microphones it opened. With `hz` the
+ * microphone is a sine made in the page: Firefox and WebKit have no switch
+ * for a file.
+ */
+function listen({hz}: {hz: number | null}): void {
+  const sounds: Sounds = {tracks: [], played: [], rate: 0};
+  (window as unknown as {__sounds: Sounds}).__sounds = sounds;
+
+  const connect = AudioNode.prototype.connect as (this: AudioNode, ...to: unknown[]) => AudioNode;
+  AudioNode.prototype.connect = function (this: AudioNode, ...to: unknown[]) {
+    if (to[0] instanceof AudioDestinationNode && this instanceof AudioWorkletNode) {
+      const tap = (this.context as AudioContext).createScriptProcessor(2048, 1, 1);
+      tap.onaudioprocess = ({inputBuffer}) => sounds.played.push(inputBuffer.getChannelData(0).slice());
+      sounds.rate = this.context.sampleRate;
+      connect.call(this, tap);
+      connect.call(tap, this.context.destination);
+    }
+    return connect.apply(this, to);
+  } as typeof AudioNode.prototype.connect;
+
+  if (hz !== null) {
+    const getUserMedia = async () => {
+      const context = new AudioContext();
+      const tone = new OscillatorNode(context, {frequency: hz});
+      const microphone = context.createMediaStreamDestination();
+      tone.connect(new GainNode(context, {gain: 0.5})).connect(microphone);
+      tone.start();
+      await context.resume();
+      return microphone.stream;
+    };
+    if (navigator.mediaDevices) navigator.mediaDevices.getUserMedia = getUserMedia;
+    else Object.defineProperty(navigator, 'mediaDevices', {value: {getUserMedia}});
+  }
+  const open = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = async (constraints) => {
+    const stream = await open(constraints);
+    sounds.tracks.push(...stream.getTracks());
+    return stream;
+  };
+}
+
+/** Every microphone the page opened, by whether it is still open. */
+export function microphones(page: Page): Promise<string[]> {
+  return page.evaluate(() =>
+    (window as unknown as {__sounds: Sounds}).__sounds.tracks.map((track) => track.readyState),
+  );
+}
+
+/** What the loudspeaker played from here on, once `ms` of it are not silent. */
+export async function played(page: Page, ms: number): Promise<{samples: number[]; rate: number}> {
+  const loud = () =>
+    page.evaluate(() => {
+      const {played: chunks, rate} = (window as unknown as {__sounds: Sounds}).__sounds;
+      const samples = chunks.filter((chunk) => chunk.some((v) => Math.abs(v) > 0.05)).flatMap((chunk) => [...chunk]);
+      return {samples, rate};
+    });
+  await expect
+    .poll(async () => {
+      const {samples, rate} = await loud();
+      return samples.length / rate;
+    }, `the page plays ${ms} ms`)
+    .toBeGreaterThan(ms / 1000);
+  return loud();
+}
+
+export const bar = (page: Page): Locator => page.locator('app-live-talk-bar section');
+export const inBar = (page: Page, name: string): Locator => bar(page).getByRole('button', {name, exact: true});
+
+export interface OpenOptions {
+  scenario?: Scenario;
+  theme?: 'travertine' | 'senate';
+  path?: string;
+}
+
+/** Reset the fixture, prime the page and open it (the Automations page by default). */
+export async function open(page: Page, options: OpenOptions = {}): Promise<void> {
+  await page.request.post('/__e2e/reset', {data: options.scenario ?? {}});
+  await page.addInitScript((theme) => localStorage.setItem('cockpit:theme', theme), options.theme ?? 'travertine');
+  const own = page.context().browser()?.browserType().name() !== 'chromium';
+  await page.addInitScript(listen, {hz: own ? SPOKEN_HZ : null});
+  // A container without a network is offline to the browser, and the page would say so.
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'onLine', {get: () => true}));
+  // domcontentloaded, not load: the shell holds event streams open.
+  await page.goto(options.path ?? '/automations', {waitUntil: 'domcontentloaded'});
+}
+
+/** The Call button of the automation that can be called. */
+export const callButton = (page: Page, name = 'Call'): Locator =>
+  page.locator('article.row').first().getByRole('button', {name, exact: true});
+
+/** Calls the front desk and waits until the talk is open. */
+export async function call(page: Page, options: OpenOptions = {}, words = {call: 'Call', end: 'End'}): Promise<void> {
+  await open(page, options);
+  await callButton(page, words.call).click();
+  await expect(inBar(page, words.end)).toBeVisible();
+}

@@ -1543,6 +1543,7 @@ jobs:
           - canvas
           - cloud-review
           - legion
+          - live-talk
     steps:
       - uses: actions/checkout@v4
         with:
