@@ -36,6 +36,7 @@ OWN = {
     "tests/test_voice_gateway_places.py",
     "tests/test_voice_gateway_meeting.py",
     "tests/test_voice_gateway_push.py",
+    "tests/test_voice_gateway_tryouts.py",
 }
 
 

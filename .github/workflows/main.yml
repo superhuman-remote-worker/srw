@@ -2346,6 +2346,7 @@ jobs:
           .voice-venv/bin/python -m pytest --noconftest -q
           tests/test_voice_gateway_cascade.py tests/test_voice_gateway_cascade_settings.py
           tests/test_voice_gateway_cascade_display.py tests/test_voice_gateway_stages.py
+          tests/test_voice_gateway_written.py tests/test_voice_gateway_tryouts.py
           tests/test_voice_gateway_pipeline.py tests/test_voice_gateway_push.py
           tests/test_voice_gateway_window.py
           tests/test_voice_gateway_channels.py tests/test_voice_gateway_audio_socket.py
