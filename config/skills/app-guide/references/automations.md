@@ -20,7 +20,8 @@ scheduled check or let an external service request a run.
 
 **Workspace** decides how soon a live automation can help. The voice speaks at
 once, but the agent behind it can answer questions only after the workspace has
-started: 40 to 60 seconds in our tests, about 10 with **No workspace**. A new
+started: 40 to 60 seconds in our tests, about 10 with **No workspace**. A
+question asked earlier waits, and the agent answers it when it is there. A new
 live automation preselects what its expert recommends, unless the project has a
 workspace default of its own, and the form says so when the chosen workspace has
 to start first. One saved earlier keeps its workspace: open **Edit** and choose
@@ -75,11 +76,10 @@ Check which connectors the job actually received before using it as a template.
 
 Each fired job gets the project's default network, or the installation's
 (see **Choosing a network** in the jobs guide), unless the automation names
-one. The editor's **Schedule** form has no **Network** field; through the
-API, an automation can carry `network_tier` (`no-internet`, `internet-only`
-or `home-allowed`). SRW checks it when the automation is saved and again at
-each fire, as the automation's owner, so a fire is refused when the project
-has since been narrowed below it.
+one: **Network** in the editor, or `network_tier` through the API
+(`no-internet`, `internet-only` or `home-allowed`). SRW checks it when the
+automation is saved and again at each fire, as the automation's owner, so a fire
+is refused when the project has since been narrowed below it.
 
 An expert selected from the database-backed roster is pinned by its
 stable ID, so renaming it does not silently repoint the schedule; later edits
