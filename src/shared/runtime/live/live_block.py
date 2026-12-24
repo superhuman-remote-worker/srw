@@ -296,7 +296,7 @@ def validate_engine(engine: Any, at: str) -> dict[str, Any]:
     """
     if not isinstance(engine, Mapping):
         raise LiveBlockError(
-            f"{at}: expected a mapping such as {{model: gpt-live-1.1}}, got "
+            f"{at}: expected a mapping such as {{model: gpt-live-1.2}}, got "
             f"{type(engine).__name__}"
         )
     if has_stages(engine):
@@ -398,7 +398,7 @@ def validate_voice_expert(config: Any, prompts: Any = None) -> Voice | None:
     if live.get("engine") is None:
         raise LiveBlockError(
             "live.engine: say what the voice is made of, for example "
-            "{model: gpt-live-1.1} or its three own models "
+            "{model: gpt-live-1.2} or its three own models "
             f"({', '.join(ENGINE_STAGES)})"
         )
     return Voice(

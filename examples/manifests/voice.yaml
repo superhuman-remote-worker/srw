@@ -20,5 +20,5 @@ spec:
       config:
         driver: live
         live:
-          engine: {model: gpt-live-1, voice: marin}
+          engine: {model: gpt-live-1.2, voice: marin}
           prompt: Speak slowly and warmly. One short sentence at a time.
