@@ -560,8 +560,9 @@ to you.
 - **They must know that they talk with an AI.** In the European Union the AI Act
   asks for it (Article 50), unless it is obvious. The bundled receptionist's
   greeting says so, and SRW's own rules for the voice, which stand after your
-  expert's text, tell it to follow the greeting with its disclosure. If you write
-  a greeting of your own, keep that sentence in it.
+  expert's text, tell it to follow the greeting with its disclosure and never to
+  claim to be a human, whatever name or role your texts give it. If you write a
+  greeting of your own, keep that sentence in it.
 - **A cloned voice needs the consent of the person it belongs to**, also when you
   paid for the voice. A voice that resembles a real person must be named as
   artificial too.

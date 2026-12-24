@@ -175,6 +175,7 @@ class _NoAuditStore:
 
 
 def _application(db):
+    from orchestrator.routers import expert_catalog as expert_catalog_routes
     from orchestrator.routers import identity as identity_routes
     from orchestrator.routers import manifests as manifest_routes
     from orchestrator.routers import me_legion as legion_routes
@@ -187,6 +188,12 @@ def _application(db):
     from unittest.mock import AsyncMock
     from orchestrator.services import legion as legion_service
     from orchestrator.services import run_record
+    from orchestrator.services.config_overrides import looks_like_uuid
+    from orchestrator.services.expert_catalog import ExpertCatalogService
+    from orchestrator.services.expert_catalog_contracts import (
+        ExpertCatalogDependencies,
+        ExpertCatalogState,
+    )
     from orchestrator.services.manifest_resources import ManifestResourceService
     from orchestrator.services.manifests import ManifestService
     from tests._mounted_router import mount_router
@@ -220,7 +227,31 @@ def _application(db):
         require_project_owner=access.require_project_owner,
         memory=PersonalMemoryDependencies(store=db, forge=forge, enabled=lambda: False),
     )
+    # The stored experts alone: the bundled ones are files, read at a start.
+    experts = expert_catalog_routes.ExpertCatalogRouteDependencies(
+        catalog=ExpertCatalogService(
+            ExpertCatalogDependencies(
+                store=db,
+                state=ExpertCatalogState(experts=[], library=[]),
+                get_config_dir=lambda: REPO_ROOT / "config",
+                load_settings_matrix=lambda _path: {},
+                experts_enabled=lambda: True,
+                account_defaults_layer=AsyncMock(return_value={}),
+                visible_project_ids=access.user_visible_project_ids,
+                with_validated_tool_overrides=lambda override: override,
+                looks_like_uuid=looks_like_uuid,
+                forge=forge,
+            )
+        ),
+        authoring=None,
+        require_approved_user=approved_user,
+        require_admin=AsyncMock(),
+        require_project_member=access.require_project_member,
+        require_project_owner=access.require_project_owner,
+        write_policy_factory=lambda _request: None,
+    )
     return mount_router(
+        expert_catalog_routes.router,
         project_officers.router,
         manifest_routes.router,
         identity_routes.router,
@@ -228,6 +259,7 @@ def _application(db):
         run_record_routes.router,
         legion_routes.router,
         factories={
+            "expert_catalog_dependencies_factory": lambda: experts,
             "manifest_dependencies_factory": lambda: manifests,
             "project_officers_dependencies_factory": lambda: officers,
             "run_record_dependencies_factory": lambda: run_records,
