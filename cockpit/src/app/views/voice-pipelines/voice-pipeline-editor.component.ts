@@ -8,6 +8,7 @@ import {VoiceChoices, VoiceDetails, VoiceDocument, VoiceItem, VoiceUse} from '..
 import {ApiService} from '../../core/services/api.service';
 import {ModelService} from '../../core/services/model.service';
 import {UserService} from '../../core/services/user.service';
+import {ViewModeService} from '../../core/services/view-mode.service';
 import {focusRefused} from '../../core/util/focus-refused';
 import {EditorHeaderComponent} from '../../shell/editor-header/editor-header.component';
 import {AppButtonComponent} from '../../ui/button';
@@ -204,6 +205,7 @@ export class VoicePipelineEditorComponent implements OnInit {
   private readonly route = inject(ActivatedRoute);
   private readonly transloco = inject(TranslocoService);
   private readonly users = inject(UserService);
+  private readonly viewMode = inject(ViewModeService);
   /** Router state is only readable during construction. */
   private readonly duplicateOf = (this.router.getCurrentNavigation()?.extras.state as VoiceEditorNavigationState | undefined)?.duplicateOf;
   private readonly uid = this.route.snapshot.paramMap.get('uid');
@@ -232,18 +234,20 @@ export class VoicePipelineEditorComponent implements OnInit {
   protected readonly bases = VOICE_BASES;
   protected readonly scopeOptions = injectScopeOptions(() => this.item()?.resource.metadata.scope).options;
   protected readonly scopeKey = computed(() => `${this.value().scope.kind}/${this.value().scope.name}`);
+  /** An admin to the server too: to it, one who views SRW as a user is a user. */
+  private readonly admin = computed(() => !!this.users.currentUser()?.is_admin && this.viewMode.effectiveMode() === 'all');
   readonly readOnly = computed(() => {
-    const [item, user] = [this.item(), this.users.currentUser()];
-    if (!item || !this.shared()) return !!item && !canEditItem(item, user);
+    const item = this.item();
+    if (!item || !this.shared()) return !!item && !canEditItem(item, this.users.currentUser());
     // What everybody uses is an admin's to change, whoever made it.
-    return !user?.is_admin || !!item.installationManaged || !!item.managedBy;
+    return !this.admin() || !!item.installationManaged || !!item.managedBy;
   });
   /** The stored voice with a switch to share it: an admin's, and its owner's to take that back.
    *  One that stands in the shared place says so by its place. */
   protected readonly sharing = computed(() => {
     const [item, user] = [this.item(), this.users.currentUser()];
     if (!item?.linkedId || !this.details() || item.installationManaged || item.managedBy || item.resource.metadata.scope.kind === 'Catalog') return null;
-    return user?.is_admin || (this.shared() && this.details()!.owner === user?.id) ? item.linkedId : null;
+    return this.admin() || (this.shared() && this.details()!.owner === user?.id) ? item.linkedId : null;
   });
   /** The texts leave no room for a talk with the talking model that is chosen. */
   private readonly tooLong = computed(() => {
