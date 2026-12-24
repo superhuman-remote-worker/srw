@@ -115,6 +115,21 @@ def operator_pause_hold_lift_sql(context_expression: str) -> str:
     )
 
 
+def error_message_without_hold_sql(also: tuple[str, ...] = ()) -> str:
+    """SQL value for ``jobs.error_message`` in the write that ends a hold.
+
+    A person's pause writes no text. Every other hold of a paused Job says why it
+    waits, in the same write, and that is not true any more. ``also`` names other
+    texts that end with the wait. Any other error stays.
+    """
+
+    source = f"context->'{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}'->>'source'"
+    ends = f"COALESCE({source},'public_pause')<>'public_pause'"
+    for text in also:
+        ends += " OR error_message='" + text.replace("'", "''") + "'"
+    return f"CASE WHEN status='paused' AND ({ends}) THEN NULL ELSE error_message END"
+
+
 HELD_FEEDBACK_REASON = (
     "This job was held pending an explicit resume. Every message that arrived while "
     "it was held is included below, oldest first, followed by any feedback "
@@ -290,6 +305,7 @@ def operator_pause_lift_token(job: Mapping[str, Any] | None) -> str:
 __all__ = [
     "HELD_FEEDBACK_REASON",
     "appended_queued_feedback_sql",
+    "error_message_without_hold_sql",
     "LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
     "OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
     "OPERATOR_PAUSE_HOLD_VERSION",

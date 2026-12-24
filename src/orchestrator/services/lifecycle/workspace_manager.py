@@ -736,7 +736,10 @@ class WorkspaceInstanceManager:
                     metadata["pod_ip"] = ws_ctx.get("pod_ip")
                     metadata["snapshot_attempts"] = ws_ctx.get("snapshot_attempts") or 0
                     snap = ctx.get("snapshot") or {}
-                    metadata["snapshot_status"] = snap.get("status")
+                    # Of a Job that went on in a VM it can be the archive of that.
+                    metadata["snapshot_status"] = (
+                        None if snap.get("source_type") == "vm" else snap.get("status")
+                    )
                     metadata["job_assigned_agent"] = (
                         row.get("assigned_agent_id") is not None
                     )

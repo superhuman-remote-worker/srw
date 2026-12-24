@@ -76,6 +76,7 @@ class Containers:
     def __init__(self, db):
         self.db = db
         self.works = True
+        self.saves = True
         self.released: list[bool | str] = []
 
     async def replay_terminal_workspace_cleanup(self, *_args, **_kwargs):
@@ -97,7 +98,7 @@ class Containers:
     async def release_workspace(
         self, owner, *, capture_snapshot=True, history_only=False, **_kwargs
     ):
-        if not self.works:
+        if not self.works or (history_only and not self.saves):
             return False
         self.released.append("history" if history_only else capture_snapshot)
         if capture_snapshot and not history_only:
@@ -309,6 +310,10 @@ async def _minutes_pass(db, owner):
     """The pause after a failed save, and the two minutes after the end."""
     if "save_retry_at" in await _vm(db, owner):
         await _set_vm(db, owner, save_retry_at=0)
+    await _long_ago(db, owner)
+
+
+async def _long_ago(db, owner):
     await _unchecked(
         db, "UPDATE jobs SET updated_at=now()-interval '5 minutes' WHERE id=$1", owner
     )
@@ -511,8 +516,57 @@ async def test_a_paused_job_is_not_offered(db):
     ]
 
     await _set_vm(db, owner, save_retry_at=retry_at)
+    # Writing the record counts as a change of the Job, and hides it too.
+    await _long_ago(db, owner)
 
     assert await db.list_terminal_vm_cleanup_jobs() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_a_save_that_the_store_does_not_have_is_a_failed_try(db, lane):
+    owner, _identity, controller = await _ended_job(db)
+    if lane == "stateless":
+        await _to_stateless(db, owner)
+    _manager, reconciler, store = _start(db, controller)
+    store.stored = False
+
+    await _again(db, owner, controller, reconciler)
+    vm = await _vm(db, owner)
+    assert (vm["snapshot_attempts"], vm["save_under_way"]) == (1, None)
+    assert vm["save_retry_at"] > time.time()
+    assert not vm.get(job_vm_final_save.FINAL_SAVE_KEY)
+    # No other try before that.
+    await reconciler.tick()
+    assert store.saves == ["strict"]
+
+    for _ in range(8):
+        await _again(db, owner, controller, reconciler)
+
+    assert store.saves == ["strict"] * 5
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+    assert (await _vm(db, owner))["rootdisk"] == "kept"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_a_store_without_an_answer_is_no_failed_try(db, lane):
+    owner, _identity, controller = await _ended_job(db)
+    if lane == "stateless":
+        await _to_stateless(db, owner)
+    _manager, reconciler, store = _start(db, controller)
+    store.stored = ConnectionError()
+
+    for _ in range(6):
+        await _again(db, owner, controller, reconciler)
+    assert store.saves == ["strict"] and controller.deletes == []
+    assert not (await _vm(db, owner)).get("snapshot_attempts")
+    store.stored = True
+    for _ in range(2):
+        await _again(db, owner, controller, reconciler)
+
+    assert store.saves == ["strict"]
+    assert controller.deletes == [{"purge_disk": True}]
 
 
 @pytest.mark.asyncio
@@ -686,6 +740,36 @@ async def test_the_container_does_not_replace_the_only_copy_of_the_vm(db):
     # Its own files are still saved, beside that one.
     assert containers.released == ["history"]
     assert (await _context(db, owner))["snapshot"]["source_type"] == "vm"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_person", [False, True])
+async def test_only_a_persons_delete_gives_up_the_files_of_the_old_container(
+    db, by_person
+):
+    owner, controller, _store, containers = await _upgraded(db)
+    _manager, reconciler, _store = _start(db, controller)
+    await _ticks(db, owner, reconciler, 1)
+    containers.saves = False
+    release = _archive_route(db, controller, containers)
+
+    if by_person:
+        assert await release(str(owner), by_person=True) == ["k8s workspace released"]
+        assert containers.released == [False]
+    else:
+        with pytest.raises(RuntimeError):
+            await release(str(owner))
+        assert containers.released == []
+    assert (await _context(db, owner))["snapshot"]["source_type"] == "vm"
+
+
+@pytest.mark.asyncio
+async def test_a_persons_delete_saves_a_container_that_has_no_other_archive(db):
+    owner, controller, _store, containers = await _upgraded(db)
+
+    await _archive_route(db, controller, containers)(str(owner), by_person=True)
+
+    assert containers.released == [True]
 
 
 @pytest.mark.asyncio

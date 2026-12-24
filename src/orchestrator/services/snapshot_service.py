@@ -12,6 +12,8 @@ Architecture:
   - ``history/<ts>/`` holds the last ``SNAPSHOT_KEEP_GENERATIONS`` prior
     canonical generations (§C3 no-clobber: the canonical write is staged,
     verified, then promoted — never overwritten in place)
+  - ``history/container-<ts>/`` holds the container of a Job that went on in a
+    VM. It is not pruned
 
 Selection logic:
   - S3_ENDPOINT configured → S3 features enabled
@@ -1157,7 +1159,8 @@ class SnapshotService:
                 ts = (
                     _terminal_generation_name(terminal_generation)
                     if terminal_generation is not None
-                    else self._history_generation_stamp(manifest, staging_uuid)
+                    else ("container-" if history_only else "")
+                    + self._history_generation_stamp(manifest, staging_uuid)
                 )
                 history_prefix = f"{prefix}/history/{ts}"
                 copy_source = {"Bucket": self._bucket, "Key": staging_key}
@@ -3548,6 +3551,10 @@ class SnapshotService:
         only after a successful promote; the caller treats this as
         best-effort — a prune failure must never undo an already-durable
         capture.
+
+        ``completion-`` and ``container-`` generations stay: later ones do not
+        replace them. The latter is the only copy of the container that a Job had
+        before its VM. They go with all others when the owner's period is over.
         """
         history_prefix = f"{prefix}/history/"
         paginator = self._s3.get_paginator("list_objects_v2")
@@ -3558,7 +3565,9 @@ class SnapshotService:
             for obj in page.get("Contents", []):
                 rest = obj["Key"][len(history_prefix) :]
                 generation = rest.split("/", 1)[0]
-                if generation and not generation.startswith("completion-"):
+                if generation and not generation.startswith(
+                    ("completion-", "container-")
+                ):
                     generations.add(generation)
 
         if len(generations) <= keep:

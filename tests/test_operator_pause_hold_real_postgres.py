@@ -37,6 +37,10 @@ from orchestrator.services.job_mutation_controls import (
     JobControlDependencies,
     JobControlOperations,
 )
+from orchestrator.services.vm_provisioning_cleanup import (
+    VM_CANNOT_BE_REPLACED,
+    VM_IS_REPLACED,
+)
 from shared.operator_pause_hold import (
     HELD_FEEDBACK_REASON,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
@@ -933,3 +937,131 @@ async def test_the_public_pause_writes_a_current_public_pause_hold(db):
         released, completion_commands_enabled=True, expected_agent_id=released_agent
     )
     assert not public_pause_hold_current((await _row(db, released))["context"])
+
+
+# --- the text of a hold ------------------------------------------------------
+
+
+REASON = "The VM of this job stopped answering."
+
+
+async def _held_by_its_workspace(db: PostgresDB, lane: str, *, source: str) -> str:
+    if lane == "pinned":
+        job_id, _agent_id = await _dispatched_job(db)
+    else:
+        job_id, claim = await _running_stateless_job(db, commands_enabled=False)
+    assert await db.pause_job(
+        job_id, operator_hold=True, hold_source=source, reason=REASON
+    )
+    if lane == "stateless":
+        await _holder_stops(db, claim)
+    assert await _error(db, job_id) == REASON
+    return job_id
+
+
+async def _error(db: PostgresDB, job_id: str) -> str | None:
+    return (await db.get_job(job_id))["error_message"]
+
+
+async def _set_error(db: PostgresDB, job_id: str, text: str | None) -> None:
+    await db.execute("UPDATE jobs SET error_message=$2 WHERE id=$1::uuid", job_id, text)
+
+
+async def _lift(db: PostgresDB, job_id: str, lane: str) -> bool:
+    queue = (
+        db.queue_job_for_resume
+        if lane == "pinned"
+        else db.queue_stateless_job_for_resume
+    )
+    return await queue(
+        job_id,
+        expected_status="paused",
+        lift_operator_pause_hold=operator_pause_lift_token(await db.get_job(job_id)),
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "workspace_recovery_unavailable",
+        "workspace_recovery_exhausted",
+        "workspace_disk_full",
+    ],
+)
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.asyncio
+async def test_a_resume_that_lifts_a_hold_takes_its_text_away(db, lane, source):
+    job_id = await _held_by_its_workspace(db, lane, source=source)
+
+    # A message for the held Job changes neither.
+    await db.queue_job_for_resume(job_id, {"queued_feedback": "later"})
+    assert await _error(db, job_id) == REASON
+
+    assert await _lift(db, job_id, lane)
+
+    assert await _error(db, job_id) is None
+
+
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.asyncio
+async def test_a_resume_after_a_persons_pause_keeps_another_error(db, lane):
+    """That pause writes no text, so what stands there is something else."""
+    job_id = await _held_by_its_workspace(db, lane, source="public_pause")
+    await _set_error(db, job_id, "a provider refused")
+
+    assert await _lift(db, job_id, lane)
+
+    assert await _error(db, job_id) == "a provider refused"
+
+
+async def _cancel(db: PostgresDB, job_id: str, by: str) -> bool:
+    if by == "linearize_pinned_cancel":
+        return await db.linearize_pinned_cancel(job_id, expected_status="paused")
+    if by == "cancel_stateless_job":
+        return (await db.cancel_stateless_job(job_id))[0]
+    return await db.cancel_job(job_id)
+
+
+CANCELS = pytest.mark.parametrize(
+    "by, lane",
+    [
+        ("linearize_pinned_cancel", "pinned"),
+        ("cancel_stateless_job", "stateless"),
+        ("cancel_job", "pinned"),
+    ],
+)
+
+
+@CANCELS
+@pytest.mark.asyncio
+async def test_a_cancel_takes_the_text_of_a_hold_away(db, by, lane):
+    job_id = await _held_by_its_workspace(db, lane, source="workspace_disk_full")
+
+    assert await _cancel(db, job_id, by)
+
+    assert await _error(db, job_id) is None
+
+
+@CANCELS
+@pytest.mark.parametrize("text", [VM_IS_REPLACED, VM_CANNOT_BE_REPLACED])
+@pytest.mark.asyncio
+async def test_a_cancel_takes_away_what_is_said_while_a_vm_is_replaced(
+    db, by, lane, text
+):
+    job_id = await _held_by_its_workspace(db, lane, source="public_pause")
+    await _set_error(db, job_id, text)
+
+    assert await _cancel(db, job_id, by)
+
+    assert await _error(db, job_id) is None
+
+
+@CANCELS
+@pytest.mark.asyncio
+async def test_a_cancel_keeps_another_error(db, by, lane):
+    job_id = await _held_by_its_workspace(db, lane, source="public_pause")
+    await _set_error(db, job_id, "a provider refused")
+
+    assert await _cancel(db, job_id, by)
+
+    assert await _error(db, job_id) == "a provider refused"

@@ -34,6 +34,8 @@ VM_CANNOT_BE_REPLACED = (
     "The VM of this job stopped answering. Its files are only on that VM, so SRW "
     "keeps it. Deleting the job gives the files up."
 )
+#: Those of them that no hold comes with. They end when the Job is cancelled.
+WHILE_THE_VM_IS_REPLACED = (VM_IS_REPLACED, VM_CANNOT_BE_REPLACED)
 VM_AND_DISK_ARE_GONE = (
     "The VM of this job is gone, and its disk with the files too. The job waits "
     "for Resume."

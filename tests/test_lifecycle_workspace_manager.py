@@ -564,6 +564,22 @@ class TestLiveSharedChildGuard:
         assert await mgr.is_reapable(inst) is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("made_of, saved", [("pod", True), ("vm", False)])
+    async def test_an_archive_of_the_vm_does_not_save_the_old_container(
+        self, made_of, saved
+    ):
+        # The Job was upgraded to a VM: both archives have the same record.
+        snapshot = {"status": "available", "source_type": made_of}
+        job = {"id": "up1", "status": "completed", "context": {"snapshot": snapshot}}
+        mgr, *_ = _make_manager(pods=[self._job_pod("up1")], job_rows={"up1": job})
+        with patch(
+            "orchestrator.services.lifecycle.workspace_manager.asyncio.to_thread",
+            side_effect=_fake_to_thread,
+        ):
+            (inst,) = await mgr.list_instances()
+        assert await mgr.is_dirty(inst) is not saved
+
+    @pytest.mark.asyncio
     async def test_processing_pod_skips_shared_child_query(self):
         # Not reapable by status → the guard is moot → don't spend a query.
         pod = self._job_pod("run1")

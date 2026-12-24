@@ -261,6 +261,7 @@ from shared.operator_pause_hold import (
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     OPERATOR_PAUSE_HOLD_VERSION,
     appended_queued_feedback_sql,
+    error_message_without_hold_sql,
     operator_pause_held_ancestor_sql,
     operator_pause_hold_jsonb_sql,
     operator_pause_hold_lift_sql,
@@ -925,6 +926,13 @@ def _completion_sweep_exclusion_clause(
         f"WHERE completion_route.job_id = {job_alias}.id"
         ")"
     )
+
+
+def _error_message_after_cancel_sql() -> str:
+    """What a cancelled Job still says: not why it waited."""
+    from orchestrator.services.vm_provisioning_cleanup import WHILE_THE_VM_IS_REPLACED
+
+    return error_message_without_hold_sql(WHILE_THE_VM_IS_REPLACED)
 
 
 def _completion_control_active_sql(context_expression: str) -> str:
@@ -6348,6 +6356,7 @@ class PostgresDB:
                     return False
                 result = await conn.execute(
                     "UPDATE jobs SET status='cancelled', assigned_agent_id=NULL, "
+                    f"error_message={_error_message_after_cancel_sql()}, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=$1 "
                     "AND status NOT IN ('completed','cancelled')",
                     uuid_val,
@@ -6516,6 +6525,7 @@ class PostgresDB:
                                 THEN '{{"retention_policy":4}}'::jsonb
                                 ELSE '{{}}'::jsonb END, true)
                           ELSE context END,
+                        error_message = {_error_message_after_cancel_sql()},
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = $1
                       AND execution_lane = 'pinned'
@@ -6716,6 +6726,7 @@ class PostgresDB:
                         UPDATE jobs
                            SET status = 'cancelled',
                                assigned_agent_id = NULL,
+                               error_message = {_error_message_after_cancel_sql()},
                                updated_at = CURRENT_TIMESTAMP
                          WHERE id = $1
                            AND execution_lane = 'stateless'
@@ -39572,10 +39583,12 @@ class PostgresDB:
             " #- '{vm,stop_without_guest,deleted_by_person}'"
         )
         context_base = "COALESCE(context, '{}'::jsonb)"
+        hold_text = ""
         hold_guard = ""
         if lift_operator_pause_hold is not None:
             args += (str(lift_operator_pause_hold),)
             context_base = operator_pause_hold_lift_sql("context")
+            hold_text = f"error_message = {error_message_without_hold_sql()},"
             hold_guard = " AND " + operator_pause_hold_matches_sql(
                 "context", f"${len(args)}"
             )
@@ -39612,6 +39625,7 @@ class PostgresDB:
                    status = 'paused',
                    assigned_agent_id = NULL,
                    freeze_data = NULL,
+                   {hold_text}
                    {idle_exit}
                    updated_at = CURRENT_TIMESTAMP
              WHERE id = $1{lane_guard}{lifecycle_guard}{status_guard}{route_guard}{completion_guard}{control_guard}{trip_guard}{retirement_guard}{pinned_retention_guard}{hold_guard}
@@ -40524,8 +40538,14 @@ class PostgresDB:
                         if hold is not None
                         else "COALESCE(context, '{}'::jsonb)"
                     )
+                    hold_text = (
+                        f"error_message = {error_message_without_hold_sql()}, "
+                        if hold is not None
+                        else ""
+                    )
                     updated = await conn.fetchval(
                         f"UPDATE jobs SET context = {base} || $2::jsonb, "
+                        f"{hold_text}"
                         "updated_at = CURRENT_TIMESTAMP "
                         "WHERE id=$1 AND status::text=$3 RETURNING id",
                         job_uuid,

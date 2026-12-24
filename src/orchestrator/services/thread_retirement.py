@@ -3986,9 +3986,14 @@ async def _release_job_container(
     entity_id: str,
     job: Mapping[str, Any],
     *,
+    by_person: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> list[str]:
-    """Release the workspace container of an ended Job, saved first."""
+    """Release the workspace container of an ended Job, saved first.
+
+    ``by_person``: see :func:`archive_and_cleanup_workspace`. The old container
+    of an upgraded Job is not saved then: its files go with the Job.
+    """
     ws_ctx = dependencies.get_container_context(job)
     container_provisioner = dependencies.container_provisioner
     docker_provisioner = dependencies.docker_provisioner
@@ -4069,11 +4074,12 @@ async def _release_job_container(
                     # The idle snapshot is the last whole copy; this Pod is
                     # only partly restored. Otherwise the job's processes
                     # are stopped and the snapshot is strict, with one
-                    # non-strict second try. It goes beside the archive that
-                    # holds the VM the job went on in, never over it.
+                    # non-strict second try. Where the current archive holds the
+                    # VM the job went on in, it goes beside that one, and without
+                    # it the container stays, unless a person deletes the Job.
                     **(
                         {"capture_snapshot": False, "require_snapshot": False}
-                        if restore_pending
+                        if restore_pending or (by_person and vm_archive)
                         else {
                             "strict_terminal_snapshot": True,
                             "non_strict_retry": True,
@@ -4107,7 +4113,7 @@ async def archive_and_cleanup_workspace(
     Args:
         job_id: Job UUID.
         by_person: A person deletes the Job for good. A VM whose guest does not
-            answer is then stopped from outside.
+            answer is then stopped from outside, and no save holds the Job.
 
     Returns:
         List of action descriptions for logging.
@@ -4139,7 +4145,9 @@ async def archive_and_cleanup_workspace(
     # upgrade copies nothing. Each side gets a try of its own.
     failures: list[Exception] = []
     try:
-        actions += await _release_job_container(job_id, job, dependencies=dependencies)
+        actions += await _release_job_container(
+            job_id, job, by_person=by_person, dependencies=dependencies
+        )
     except Exception as exc:
         failures.append(exc)
     try:

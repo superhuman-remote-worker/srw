@@ -1106,6 +1106,36 @@ class TestUploadSnapshotHistoryPruning:
         assert fake_s3.store[f"{prefix}/env.tar.zst"] == b"payload-03"
         assert _staging_keys(fake_s3, prefix) == []
 
+    @pytest.mark.asyncio
+    async def test_later_saves_do_not_push_out_the_one_of_the_container(
+        self, fake_svc, fake_s3, tmp_path, monkeypatch
+    ):
+        """There is no other copy of its files, and those of the VM do not have them."""
+        monkeypatch.setenv("SNAPSHOT_KEEP_GENERATIONS", "2")
+        prefix = "jobs/job-1"
+
+        for day in range(1, 6):
+            data = f"payload-{day}".encode()
+            assert await fake_svc.upload_snapshot(
+                "job-1",
+                _write_tar(tmp_path, f"env-{day}.tar.zst", data),
+                {
+                    "size_compressed_bytes": len(data),
+                    "created_at": f"2026-01-0{day}T00:00:00+00:00",
+                },
+                history_only=day == 1,
+            )
+
+        (of_the_container, *others) = sorted(
+            _history_generations(fake_s3, prefix), reverse=True
+        )
+        assert of_the_container.startswith("container-2026-01-01T")
+        assert (
+            fake_s3.store[f"{prefix}/history/{of_the_container}/env.tar.zst"]
+            == b"payload-1"
+        )
+        assert [name[:10] for name in others] == ["2026-01-05", "2026-01-04"]
+
 
 class TestUploadSnapshotBackwardCompat:
     """Restore reads (download_snapshot / get_manifest) are untouched:
@@ -1393,6 +1423,8 @@ class TestSnapshotRetention:
         "env.tar.zst",
         "history/2025-11-01-aa/env.tar.zst",
         "history/2025-11-01-aa/manifest.json",
+        "history/container-2025-11-01-bb/env.tar.zst",
+        "history/container-2025-11-01-bb/manifest.json",
         "manifest.json",
         "phases/phase_1/env.tar.zst",
         "phases/phase_1/manifest.json",
@@ -1549,7 +1581,7 @@ class TestSnapshotRetention:
         # The archive and its manifest stay together to the end: the next pass
         # finds it by them, and the row may say again that it is there.
         assert {f"{src}/env.tar.zst", f"{src}/manifest.json"} <= set(self.s3.store)
-        assert len(self.under(src)) == len(self.OBJECTS) - min(copies, 4)
+        assert len(self.under(src)) == max(len(self.OBJECTS) - copies, 2)
         self.db.unmark_snapshots_expired.assert_awaited_once_with(
             [self.JOB], entity_type="jobs", expired_at=self.claimed_at()
         )

@@ -1176,6 +1176,25 @@ class VMInstanceManager:
                                 settled=disposition == "superseded",
                             )
                         return None
+                if ended_job:
+                    # The disk goes with this save, so one that the store does
+                    # not have is a failed try. Without a clear answer the save
+                    # stands: the store is asked again before the disk goes.
+                    try:
+                        if not await save_is_there(
+                            self._db,
+                            self._snapshot,
+                            job_id=bound,
+                            generation=identity.provision_generation,
+                        ):
+                            return None
+                    except Exception as exc:
+                        logger.info(
+                            "The store does not say whether it has the save of the "
+                            "VM of job %s: %r",
+                            bound,
+                            exc,
+                        )
                 # Success clears the escape-hatch retry counter.
                 try:
                     if isinstance(
