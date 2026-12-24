@@ -848,7 +848,7 @@ async def _apply_model_row(
         return
     params = fields.get("params_json") or {}
     problem = row_prices_problem(params.get(ROW_PRICES_KEY))
-    if problem is None and params.get(REQUEST_FIELDS_KEY):
+    if problem is None and params.get(REQUEST_FIELDS_KEY) is not None:
         problem = request_fields_row_problem(
             {
                 "provider_kind": provider_kind,

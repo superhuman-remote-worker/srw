@@ -86,7 +86,7 @@ class TestCreate:
         assert "sk-value-not-repeated" not in detail
         catalog.store.create_model.assert_not_awaited()
 
-    @pytest.mark.parametrize("value", ["fast", ["speed"], 3, True])
+    @pytest.mark.parametrize("value", ["fast", ["speed"], 3, True, [], "", 0, False])
     @pytest.mark.asyncio
     async def test_anything_but_an_object_is_refused(self, catalog, value):
         detail = await _refusal(

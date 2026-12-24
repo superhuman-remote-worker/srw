@@ -469,7 +469,7 @@ class ModelCatalogService:
         as it would be stored, cannot have."""
         params = row.get("params_json") or {}
         problem = row_prices_problem(params.get(ROW_PRICES_KEY))
-        if problem is None and params.get(REQUEST_FIELDS_KEY):
+        if problem is None and params.get(REQUEST_FIELDS_KEY) is not None:
             endpoint = (
                 await self.store.get_system_llm_endpoint(row["provider_ref"])
                 if row["provider_kind"] == "endpoint"
