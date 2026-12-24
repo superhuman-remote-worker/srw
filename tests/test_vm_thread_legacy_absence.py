@@ -57,7 +57,14 @@ def _fresh_sightings():
 
 
 class TestLegacyFailedVmShape:
-    @pytest.mark.parametrize("status", ["failed", "deleted", "retiring_process_zero"])
+    @pytest.mark.parametrize(
+        "status",
+        [
+            *("failed", "deleted", "retiring_process_zero"),
+            # The orchestrator was stopped while it asked.
+            *(None, "provisioning", "ssh_unreachable"),
+        ],
+    )
     def test_recognizes_a_sourceless_marker(self, status):
         assert legacy_failed_vm_generation(_marker(status=status)) == GENERATION
 
@@ -65,7 +72,9 @@ class TestLegacyFailedVmShape:
         "overrides",
         [
             {"status": "ready"},
-            {"status": "provisioning"},
+            {"status": "created"},
+            {"status": "starting"},
+            {"status": "waiting_golden"},
             {"vm_uid": VM_UID},
             {"rootdisk_pvc_uid": DISK_UID},
             {"_runtime_incarnation": VM_UID},

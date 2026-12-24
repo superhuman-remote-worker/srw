@@ -68,6 +68,7 @@ from vm_controller.lifecycle_auth import (
 from shared.pinned_vm_creation_retirement import (
     CREATION_SOURCES,
     RESERVATION_ABANDONED,
+    RESERVATION_UNKNOWN,
 )
 from shared.vm_disk_size import quantity_bytes as _quantity_bytes, resolved_disk_size
 from shared.vm_disk_unusable import DISK_UNUSABLE, DISK_UNUSABLE_TEXT
@@ -6254,12 +6255,25 @@ class VMController:
     ) -> None:
         """Drop the note of a reservation whose creation is proven to have failed.
 
-        ``or_done``: also of one that worked.
+        ``or_done``: also of one that worked, and of one that the database does not
+        have (it was restored) once its old disk is gone. Nobody could finish that.
         """
         over = {RESERVATION_ABANDONED, *([carrier["outcome"]] if or_done else [])}
         resumed = await self._resume_workspace_cleanup_reservation(carrier)
-        if resumed.get("completed_outcome") in over:
+        if resumed.get("completed_outcome") in over or (
+            or_done
+            and resumed.get("reason") == RESERVATION_UNKNOWN
+            and await self._old_disk_is_gone(carrier)
+        ):
             await self._delete_workspace_cleanup_carrier(carrier)
+
+    async def _old_disk_is_gone(self, carrier: Mapping[str, object]) -> bool:
+        name = str(carrier["name"])
+        dv, pvc = await self._get_dv(name), await self._cleanup_carrier_pvc(name)
+        return (
+            _safe_uid(_metadata_value(dv, "uid")) != carrier["old_dv_uid"]
+            and _safe_uid(_metadata_value(pvc, "uid")) != carrier["old_pvc_uid"]
+        )
 
     async def _reconcile_workspace_cleanup_carriers(
         self,

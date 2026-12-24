@@ -195,11 +195,13 @@ async def ensure_session_workspace(
 
     if (
         pinned_authority is not None
-        and vm_ctx.get("status") in ("failed", "retiring_process_zero")
+        and vm_ctx.get("status")
+        in ("failed", "retiring_process_zero", "provisioning", "ssh_unreachable")
         and vm_ctx.get("error_code") != DISK_UNUSABLE
         and legacy_failed_vm_generation(vm_ctx) is None
     ):
-        # The last start on a kept disk failed. Once it is proven to have left
+        # The last start on a kept disk failed, or was never finished (it counts
+        # only without any VM, and after a while). Once it is proven to have left
         # nothing, the record is as before it, and the next one can follow. A
         # disk that was refused is not asked for again by itself.
         absence = await settle_legacy_failed_vm_absence(

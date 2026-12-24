@@ -19445,6 +19445,7 @@ class PostgresDB:
         scope: str,
         provisioner: str,
         runtime_incarnation: str,
+        expected_record: Mapping[str, Any] | None = None,
     ) -> bool:
         """Fence one exact runtime before remote credential-process retirement.
 
@@ -19452,6 +19453,8 @@ class PostgresDB:
         ``retiring_process_zero`` before any SSH side effect, so dispatch,
         attach, and credential materialization cannot reopen the same runtime
         while a later process-zero receipt is being established.
+
+        ``expected_record``: refuse when the runtime's record is another one by now.
         """
 
         if owner_kind not in {"job", "thread"}:
@@ -19522,6 +19525,8 @@ class PostgresDB:
                 except RuntimeError:
                     return False
                 if current_runtime != expected_runtime:
+                    return False
+                if expected_record is not None and raw_runtime != expected_record:
                     return False
                 has_receipt = bool(
                     await conn.fetchval(

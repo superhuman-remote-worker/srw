@@ -18,6 +18,7 @@ from orchestrator.services.vm_workspace_recovery_telemetry import (
     VMWorkspaceRecoveryTelemetry,
     workspace_recovery_telemetry,
 )
+from shared.pinned_vm_creation_retirement import RESERVATION_UNKNOWN
 from shared.vm_resource_admission import ResourceAdmissionError
 from shared.vm_provisioning_phases import rebind_recovered_provisioning
 from shared.worker_queue import (
@@ -3879,7 +3880,12 @@ class VMWorkspaceRecoveryStore:
             or row["request_id"] != request_id
             or row["intent_digest"] != intent_digest
         ):
-            return CleanupPermit(allowed=False, reason="cleanup_reservation_changed")
+            return CleanupPermit(
+                allowed=False,
+                reason=RESERVATION_UNKNOWN
+                if row is None
+                else "cleanup_reservation_changed",
+            )
         if row["completed_at"] is not None:
             return CleanupPermit(
                 allowed=False,

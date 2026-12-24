@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from shared.pinned_vm_creation_retirement import failed_vm_generation
+
 # Statuses from which a job can never make progress again.
 _TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 
@@ -153,6 +155,23 @@ def vm_phase_decision(
         now=now,
         boot_timeout_s=timeout_s,
         rootdisk_stall_timeout_s=rootdisk_stall_timeout_s,
+    )
+
+
+def vm_creation_was_cut_off(
+    vm_ctx: dict[str, Any], *, now: float, timeout_s: float
+) -> bool:
+    """Whether a Job's VM was asked for that long ago, and nobody knows of one.
+
+    So it is when the orchestrator was stopped while it asked. The phases say
+    nothing then, and nothing else would ever change the record.
+    """
+    began = vm_ctx.get("provisioned_at")
+    return (
+        vm_ctx.get("status") in ("provisioning", "ssh_unreachable")
+        and failed_vm_generation(vm_ctx) is not None
+        and type(began) in (int, float)
+        and now - began > timeout_s
     )
 
 

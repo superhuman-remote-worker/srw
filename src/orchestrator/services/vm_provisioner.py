@@ -1549,6 +1549,9 @@ class VMProvisioner:
                 else None,
                 initialization_receipt=None,
                 initialization_started_at=None,
+                # The record is that of the VM before, which is ``deleted``. For
+                # such a one no request is frozen, and none is sent.
+                status=None,
                 **await self._of_the_jobs_vm_before(job_id),
             )
             generation = fresh_context["provision_generation"]
@@ -4901,6 +4904,13 @@ class VMProvisioner:
                         initial_request=set_provisioning,
                     )
                     if snapshot is None:
+                        logger.warning(
+                            "No VM is asked for: the record of job %s takes no "
+                            "request for generation %s. The job ended, or its "
+                            "record is of another VM or of one that is stopped",
+                            job_id,
+                            generation,
+                        )
                         return False
             if snapshot is not None:
                 payload = snapshot["request"]
@@ -4944,7 +4954,9 @@ class VMProvisioner:
                         entity_type,
                         job_id,
                         generation,
-                        {"status": "provisioning"},
+                        # The request is signed: from now on it is valid for a
+                        # minute, and a proof that no VM came of it waits longer.
+                        {"status": "provisioning", "provisioned_at": time.time()},
                     )
                     if self._db is not None and not persisted:
                         return False
@@ -5579,13 +5591,20 @@ class VMProvisioner:
         }
 
     async def _of_the_jobs_vm_before(self, job_id: str) -> dict[str, Any]:
-        """What the next record keeps: a Resume may have put the last one aside."""
+        """What the next record keeps: a Resume may have put the last one aside,
+        and a try that was cut off before it asked for the VM is gone on with."""
         if not self._db:
             return of_the_vm_before()
+        from orchestrator.services.vm_thread_legacy_absence import never_asked_for
+
         context = (await self._db.get_job(job_id) or {}).get("context") or {}
         if isinstance(context, str):
             context = json.loads(context)
-        return of_the_vm_before(context.get("vm"), context.get("last_vm"))
+        begun = await never_asked_for(self._db, job_id, context.get("vm") or {})
+        return {
+            **of_the_vm_before(context.get("vm"), context.get("last_vm")),
+            **({"provision_generation": begun} if begun is not None else {}),
+        }
 
     async def _set_vm_context(self, job_id: str, updates: dict) -> None:
         """Atomically merge updates into the job's context.vm key."""

@@ -31,6 +31,14 @@ proof waits until this process has seen the same failed marker for longer than
 that, so a late create runs before the delete, never after it. The wait is
 kept in memory: a restart only delays the proof, it never shortens it. A Job's
 row says when it was last written, so one that failed long ago does not wait.
+
+A creation that nobody finished (``UNFINISHED_CREATION``: the orchestrator was
+stopped while it asked) is one that failed, after the same wait. Whether another
+orchestrator is still at it shows in the record: every try writes the time between
+its signature and its request, so none that is older than the wait can still reach
+the controller. The claim is refused unless the record is still the one that was
+looked at, and after it no try of this generation can send its request or write an
+answer.
 """
 
 from __future__ import annotations
@@ -53,6 +61,7 @@ from shared.pinned_vm_creation_retirement import (
     CREATION_SOURCES,
     REPLACED_VM_KEY,
     RESERVATION_ABANDONED,
+    UNFINISHED_CREATION,
     failed_vm_generation,
     legacy_failed_vm_generation,
 )
@@ -71,6 +80,7 @@ __all__ = [
     "failed_job_vm_generation",
     "job_without_failed_vm",
     "legacy_failed_vm_marker_generation",
+    "never_asked_for",
     "settle_legacy_failed_vm_absence",
 ]
 
@@ -169,12 +179,16 @@ def legacy_failed_vm_marker_generation(thread: Mapping[str, Any]) -> str | None:
 
     Also when it had a VM before that one."""
 
+    vm = _vm(thread)
     if (
         str(thread.get("execution_lane") or "") != "pinned"
         or thread.get("runtime_retirement_token") is not None
+        # The readiness check goes on with this one (``poll_thread_vm``).
+        or vm.get("status") == "provisioning"
+        and vm.get("preparation_request") is not None
     ):
         return None
-    return failed_vm_generation(_vm(thread))
+    return failed_vm_generation(vm)
 
 
 def failed_job_vm_generation(job: Mapping[str, Any]) -> str | None:
@@ -198,6 +212,32 @@ _GENERATION = {
     "thread": legacy_failed_vm_marker_generation,
     "job": failed_job_vm_generation,
 }
+_VM = {
+    "thread": _vm,
+    "job": lambda job: _object(_object(job.get("context")).get("vm")),
+}
+
+
+async def never_asked_for(db: Any, job_id: str, vm: Mapping[str, Any]) -> str | None:
+    """The generation of a Job's VM that was begun, and that nobody was asked for.
+
+    The next try goes on with it: PostgreSQL lets a generation go only with the
+    receipt that nothing of it runs. Older versions left such a record
+    ``deleted``, as it was for the VM before. That one has its receipt.
+    """
+    if vm.get("status") not in (None, "deleted"):
+        return None
+    generation = failed_vm_generation({**vm, "status": "failed"})
+    if generation is not None and vm.get("status") == "deleted":
+        async with db.acquire() as conn:
+            if await conn.fetchval(
+                "SELECT public.managed_repository_process_zero_receipt_exists("
+                "'job',$1,'vm','vm',$2)",
+                UUID(job_id),
+                generation,
+            ):
+                return None
+    return generation
 
 
 class VMTakesDiskAlong(RuntimeError):
@@ -462,6 +502,16 @@ async def job_without_failed_vm(
     None: it is gone. Raises :class:`FailedVMNotSettled` while that is not
     proven; whoever asks tries again later.
     """
+    context = _object(job.get("context"))
+    vm = _object(context.get("vm"))
+    if vm.get("status") == "deleted" and (
+        generation := await never_asked_for(store, str(job["id"]), vm)
+    ):
+        # From here on it counts as what it is. The wait is that of the old row.
+        if await store.merge_vm_context_if_provision_generation(
+            str(job["id"]), generation, {"status": None}
+        ):
+            job = {**job, "context": {**context, "vm": {**vm, "status": None}}}
     outcome = await settle_legacy_failed_vm_absence(
         job,
         owner_kind="job",
@@ -514,6 +564,14 @@ async def settle_legacy_failed_vm_absence(
         age = datetime.now(timezone.utc) - owner["updated_at"]
         waited = max(waited, age.total_seconds())
         _first_seen[key] = now - waited
+    vm = _VM[owner_kind](owner)
+    unfinished = vm.get("status") in UNFINISHED_CREATION
+    if unfinished or vm.get("status") == "retiring_process_zero":
+        # A later try has the same generation. A Delete gives such a one up too.
+        began = vm.get("provisioned_at")
+        if type(began) in (int, float):
+            waited = min(waited, max(0.0, time.time() - began))
+    as_seen = {"expected_record": vm} if unfinished else {}
     if waited < LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS:
         logger.info(
             "%s %s has a legacy failed VM marker (generation %s); its VM "
@@ -543,7 +601,7 @@ async def settle_legacy_failed_vm_absence(
     # The claim makes the generation absorbing (``retiring_process_zero``)
     # before the delete, so nothing can reopen it behind the proof.
     if not await store.claim_managed_repository_workspace_retirement(
-        owner_id, **receipt
+        owner_id, **receipt, **as_seen
     ):
         logger.warning(
             "%s %s keeps its legacy failed VM marker: generation %s could "

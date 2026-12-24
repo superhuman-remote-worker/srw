@@ -60,6 +60,10 @@ CREATION_SOURCES = frozenset(
 #: The VM controller then drops its own note of the reservation.
 RESERVATION_ABANDONED = "abandoned"
 
+#: The answer to the VM controller for a reservation that the database does not
+#: have: it was restored, and the note of the controller is younger.
+RESERVATION_UNKNOWN = "cleanup_reservation_unknown"
+
 # Any of these names a VM, a retained disk or a durable creation source, so a
 # marker carrying one is never the bare legacy leftover recognized below.
 _LEGACY_FAILED_VM_AUTHORITY_FIELDS = (
@@ -77,16 +81,23 @@ _LEGACY_FAILED_VM_AUTHORITY_FIELDS = (
     "_canvas_workspace_generation",
 )
 
+#: A creation that nobody finished, if its record names no VM. Without a status
+#: it was begun; ``provisioning`` is written just before the request is sent, and
+#: ``ssh_unreachable`` when the controller then knows no VM. All three also stand
+#: for one that still goes on: whoever decides on them waits first.
+UNFINISHED_CREATION = frozenset({None, "provisioning", "ssh_unreachable"})
+
 
 def failed_vm_generation(vm) -> str | None:
     """Return the generation of a VM creation that failed without a trace.
 
     ``legacy_failed_vm_generation`` says how such a marker comes about. This one
     also knows a creation that failed for a Session with an earlier VM, whose
-    disk was kept. A record at rest (``deleted``, and its disk kept) is not one:
-    the next VM starts on that disk.
+    disk was kept, and one that was never finished (``UNFINISHED_CREATION``). A
+    record at rest (``deleted``, and its disk kept) is not one: the next VM starts
+    on that disk.
     """
-    if not isinstance(vm, Mapping) or vm.get("status") not in {
+    if not isinstance(vm, Mapping) or vm.get("status") not in UNFINISHED_CREATION | {
         "failed",
         "deleted",
         "retiring_process_zero",
@@ -98,7 +109,7 @@ def failed_vm_generation(vm) -> str | None:
             vm.get(field) is not None for field in _LEGACY_FAILED_VM_AUTHORITY_FIELDS
         )
         or (
-            vm["status"] == "deleted"
+            vm.get("status") == "deleted"
             and vm.get("rootdisk") == "kept"
             and vm.get(REPLACED_VM_KEY) is None
         )

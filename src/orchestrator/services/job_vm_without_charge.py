@@ -36,6 +36,7 @@ from orchestrator.services.job_delete_check import (
     vm_records,
     works_in_the_parents_vm,
 )
+from orchestrator.services.vm_thread_legacy_absence import never_asked_for
 from orchestrator.services.vm_workspace_policy import vm_needs_release
 from orchestrator.services.vm_workspace_recovery_store import (
     _ENDED_JOB_STATUSES,
@@ -184,6 +185,10 @@ class JobVMWithoutCharge:
         if (generation := _still_to_be_made(vm)) is not None:
             await self._refuse_an_unknown_disk(job, generation)
             await self._give_up(job_id, vm, generation)
+        elif await never_asked_for(self.db, job_id, vm) is not None:
+            # An older version left it ``deleted``. ``job_without_failed_vm`` comes
+            # next and knows it, but not with the UID of a disk in it.
+            return job
         elif not vm or vm.get("status") == "deleted":
             if vm.get("rootdisk") != "kept":
                 await self._put_back_the_disk(job)

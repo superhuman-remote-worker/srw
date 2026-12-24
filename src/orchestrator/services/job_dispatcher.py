@@ -32,6 +32,7 @@ from orchestrator.database.dispatch_discovery import JobDiscoveryCursor, discove
 from orchestrator.security.access import vm_workspaces_on_pod_network
 from orchestrator.services.container_provisioner import WorkspaceContainerExitedError
 from orchestrator.services.dispatch_guards import (
+    VM_ATTENTION,
     VM_CAPACITY_POLL,
     VM_GOLDEN_POLL,
     VM_HEADSCALE_POLL,
@@ -46,6 +47,7 @@ from orchestrator.services.dispatch_guards import (
     VM_READY,
     preemption_blocked_reason,
     resume_lane_applies,
+    vm_creation_was_cut_off,
     vm_provisioning_decision,
 )
 from orchestrator.services.job_workspace_authority import project_inherited_workspace
@@ -96,6 +98,9 @@ from shared.workspace_contract import resolve_workspace_runtime
 from shared.workspace_contract import workspace_runtime_authority_digest
 
 logger = logging.getLogger(__name__)
+
+#: Why a Job without a VM is given up: see ``vm_creation_was_cut_off``.
+VM_CREATION_CUT_OFF = "SRW asked for the VM and got no answer"
 
 MUTATION_PREFLIGHT_LIMIT = 2
 READY_PREFLIGHT_LIMIT = 2
@@ -989,6 +994,13 @@ async def _preflight_job(
             golden_timeout_s=golden_timeout_s,
             headscale_timeout_s=headscale_timeout_s,
         )
+        if vm_decision == VM_ATTENTION and vm_creation_was_cut_off(
+            vm_ctx, now=time.time(), timeout_s=timeout_s
+        ):
+            # The record stays: a Resume or a Delete proves first that no VM of
+            # this generation came up.
+            vm_decision = VM_PARKED
+            vm_ctx = {**vm_ctx, "error": VM_CREATION_CUT_OFF}
         if vm_decision == VM_PARK_EXHAUSTED:
             # Retries used up — park the VM context AND fail the job.
             # 'failed' is terminal for the dispatcher (VM_PARKED) and

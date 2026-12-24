@@ -406,7 +406,9 @@ async def test_a_request_on_its_way_is_waited_for(
         await db.execute(
             "DO $$ BEGIN "
             "ALTER TABLE jobs DISABLE TRIGGER update_jobs_updated_at; "
-            "UPDATE jobs SET updated_at=now()-interval '141 seconds'; "
+            "UPDATE jobs SET updated_at=now()-interval '141 seconds', "
+            "context=jsonb_set(context,'{vm,provisioned_at}',to_jsonb("
+            "extract(epoch FROM now()-interval '142 seconds'))); "
             "ALTER TABLE jobs ENABLE TRIGGER update_jobs_updated_at; END $$"
         )
         # A claim writes the row, and a second try does not wait again.

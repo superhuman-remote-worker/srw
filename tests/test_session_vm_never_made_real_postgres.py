@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -348,7 +349,7 @@ class Installation:
         ]
 
 
-async def _never_made(db, monkeypatch, creation):
+async def _never_made(db, monkeypatch, creation, status="failed"):
     """A Session whose VM creation failed after its lasting disk was made."""
     agent = None
     if creation == "first":
@@ -360,7 +361,11 @@ async def _never_made(db, monkeypatch, creation):
         assert await db.merge_thread_vm_context_if_provision_generation(
             thread_id,
             generation,
-            {"status": "failed", "error": "VM controller transport unavailable"},
+            {
+                "status": status,
+                "error": "VM controller transport unavailable",
+                "provisioned_at": time.time() - 3600,
+            },
         )
     installation = Installation(db, monkeypatch)
     installation.cluster.make_disk(thread_id, generation)
@@ -403,9 +408,13 @@ async def _end(db, installation, thread_id, *, permanent):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("permanent", [False, True], ids=["end", "delete"])
-async def test_a_session_whose_vm_was_never_made_can_go(db, monkeypatch, permanent):
+@pytest.mark.parametrize("status", ["failed", "provisioning", "ssh_unreachable"])
+async def test_a_session_whose_vm_was_never_made_can_go(
+    db, monkeypatch, status, permanent
+):
+    """Also when the orchestrator was stopped while it asked for the VM."""
     installation, thread_id, _generation, _agent = await _never_made(
-        db, monkeypatch, "upgrade"
+        db, monkeypatch, "upgrade", status
     )
 
     assert await installation.prove(thread_id) == "proven"
