@@ -657,7 +657,8 @@ is `409`, and `detail.blockers` lists them (`type` is `automation`, `expert` or
 `default`). For the same reason an expert in use cannot be turned into a voice, or a
 voice into an ordinary expert.
 
-An admin can share a voice with everybody: `PUT /api/experts/{id}` with
+An admin can share a voice with everybody, with the switch **Share with everybody** in
+its form (Customize → Voice pipelines) or here: `PUT /api/experts/{id}` with
 `{"is_global": true}`, or the same field when it is created. Everybody can choose it
 then, and only an admin can change it. Its owner can take it back with `false`, unless
 it is a default voice or other people's automations or experts name it; the `409` lists
