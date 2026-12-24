@@ -1118,6 +1118,17 @@ class TestPodEndpointAndDispatch:
         with pytest.raises(ValueError):
             await live_session_config(db, {"id": other, "context": context})
 
+        # A failed job that somebody resumed: its next run is told, so that it
+        # does not fail again on what the session's journal still says.
+        assert await db.update_job_status(
+            job, status="failed", error_message="The live session's voice failed."
+        )
+        assert await db.queue_job_for_resume(job)
+        row = await db.get_job(job)
+        assert row["status"] == "paused"
+        resumed = await live_session_config(db, {"id": job, "context": context})
+        assert resumed == {**config, "resumed_after_failure": True}
+
 
 # =============================================================================
 # Admission's writes: the bind in the job's INSERT transaction, the handoff
@@ -1260,7 +1271,7 @@ class TestAdmissionWrites:
         )
         row = await hand_off(admission, job, pods)
         assert row["status"] == "failed"
-        assert row["error"] == "handoff failed: pod not ready"
+        assert row["error"] == "handoff failed: pod not ready, HTTP 503"
 
 
 # =============================================================================

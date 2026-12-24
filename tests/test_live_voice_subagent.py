@@ -836,6 +836,227 @@ class TestSessionStates:
         await runtime.close()
 
 
+class TestVoiceFailed:
+    """A talk whose voice failed tells the job so; a talk that ended does not
+    (browser_live_talk §4.11)."""
+
+    async def _settled(self, tmp_path, pod, sid):
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        return ctx, runtime, handle
+
+    @pytest.mark.asyncio
+    async def test_the_error_before_the_close_is_the_jobs_failure(self, tmp_path, pod):
+        sid = pod.open_session()
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "Do you have a room for the fourth of May?")
+        pod.delegate(sid)
+        assert (await runtime.wait_agent(handle, 10))["result"] == "question"
+        pod.fail_voice(sid, "llm: 401")
+
+        waited = await runtime.wait_agent(handle, 10)
+
+        failure = (
+            "The live session's voice failed (talking model: HTTP 401, the API "
+            "key was refused)."
+        )
+        assert waited["result"] == "ready" and waited["error"] == failure
+        assert ctx.consume_live_session_end() == "voice_failed"
+        assert ctx.live_session_failure == failure
+        report = report_of(runtime, handle)
+        assert f"Ended: voice_failed. {failure} The conversation broke off" in report
+        # Nothing of the talk is lost.
+        assert "Caller: Do you have a room for the fourth of May?" in report
+        assert "[unanswered] Do you have a room for the fourth of May?" in report
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("forgotten", [True, False])
+    async def test_a_failure_from_before_the_attach_comes_from_the_journal(
+        self, tmp_path, pod, forgotten
+    ):
+        sid = pod.open_session(forgotten=forgotten)
+        pod.say(sid, "caller", "Is breakfast included?")
+        pod.fail_voice(sid, "tts: 429")
+        session = pod.session(sid)
+        session.history = [(time.monotonic() - 10, e) for _, e in session.history]
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == "voice_failed"
+        assert ctx.live_session_failure == (
+            "The live session's voice failed (speech output: HTTP 429, too many "
+            "requests or no credit left)."
+        )
+        assert "Caller: Is breakfast included?" in report_of(runtime, handle)
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_close_whose_error_the_stream_lost_reads_the_journal(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session()
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        await pod.wait_for(lambda: bool(pod.session(sid).subscribers))
+        pod.fail_voice(sid, "stt: no answer", stream_error=False)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.live_session_failure == (
+            "The live session's voice failed (speech recognition: no answer)."
+        )
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_close_without_any_error_still_fails(self, tmp_path, pod):
+        sid = pod.open_session(status="ended", forgotten=True, close_reason="unknown")
+        pod.journal_row(
+            sid,
+            {
+                "event_id": "evt_only_the_close",
+                "kind": "closed",
+                "payload": {"reason": "unknown", "raw_reason": "voice_failed"},
+            },
+        )
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.live_session_failure == (
+            "The live session's voice failed (no reason was recorded)."
+        )
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_the_failure_stands_when_another_end_wins_the_race(
+        self, tmp_path, pod
+    ):
+        """The caller hangs up while the gateway is closing the failed talk."""
+        sid = pod.open_session()
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.engine_error(sid, "voice_failed", "llm: 402")
+        pod.close(sid, "remote_hangup")
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == "voice_failed"
+        assert "HTTP 402, no credit left" in ctx.live_session_failure
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["stage_failed", "rate_limited", None])
+    @pytest.mark.parametrize("missed", [True, False])
+    async def test_any_other_error_is_no_failure(self, tmp_path, pod, code, missed):
+        """One failed turn, then the talk went on and the person hung up."""
+        sid = pod.open_session()
+        if missed:
+            pod.engine_error(sid, code, "tts: 500")
+            pod.close(sid)
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+        if not missed:
+            await pod.wait_for(lambda: pod.session(sid).attached == 1)
+            pod.engine_error(sid, code, "tts: 500")
+            pod.close(sid)
+
+        waited = await runtime.wait_agent(handle, 10)
+
+        assert "error" not in waited
+        assert ctx.consume_live_session_end() == "remote_hangup"
+        assert ctx.live_session_failure is None
+        assert "Ended: remote_hangup.\n" in report_of(runtime, handle)
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reason", ["expired", "connection_lost", "close_requested", "unknown", "idle"]
+    )
+    async def test_every_ordinary_end_is_no_failure(self, tmp_path, pod, reason):
+        sid = pod.open_session()
+        pod.close(sid, reason)
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == reason
+        assert ctx.live_session_failure is None
+        silence = (
+            "Ended: idle. Nobody spoke any more, so the line ended the session. "
+            "That is a normal end, not a fault.\n"
+        )
+        assert (silence in report_of(runtime, handle)) is (reason == "idle")
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "detail"),
+        [
+            (
+                "handoff failed: engine request refused, HTTP 401 invalid_api_key",
+                "engine request refused, HTTP 401 invalid_api_key",
+            ),
+            ("accept failed: HTTP 500 server_error", "HTTP 500 server_error"),
+            (None, "no reason was recorded"),
+        ],
+    )
+    async def test_a_handover_that_failed_is_the_jobs_failure(
+        self, tmp_path, pod, error, detail
+    ):
+        sid = pod.open_session(status="failed", forgotten=True, error=error)
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == "failed"
+        assert ctx.live_session_failure == (
+            f"The live session could not start: its line did not take it ({detail})."
+        )
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "accept failed: HTTP 404 session_not_found",
+            "handoff failed: engine request refused, HTTP 404 session_not_found",
+        ],
+    )
+    async def test_a_caller_gone_before_the_accept_is_a_missed_call(
+        self, tmp_path, pod, error
+    ):
+        """The engine knows no such call any more: the person hung up while it
+        rang. Hanging up is no failure."""
+        sid = pod.open_session(status="failed", forgotten=True, error=error)
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == "failed"
+        assert ctx.live_session_failure is None
+        await runtime.close()
+
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            ("llm: 401", "talking model: HTTP 401, the API key was refused"),
+            (
+                "stt: HTTP 503",
+                "speech recognition: HTTP 503, the provider had an error",
+            ),
+            ("tts: 418", "speech output: HTTP 418"),
+            ("speech: no answer", "speech: no answer"),
+            ("the model would not load", "the model would not load"),
+            ("  ", "no reason was recorded"),
+        ],
+    )
+    def test_stage_and_status_in_a_persons_words(self, message, expected):
+        assert live_mod.voice_failure_reason(message) == expected
+
+
 class TestLeaseStaysInProcess:
     @pytest.mark.asyncio
     async def test_the_lease_never_reaches_logs_reports_or_the_journal(

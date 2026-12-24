@@ -500,6 +500,156 @@ def test_an_existing_secret_replaces_the_generated_one(tmp_path):
 # =============================================================================
 
 
+SOCKET = {"voiceGateway": {"audioSocket": {"enabled": True}}}
+PAGES_ONLY = {
+    "voiceGateway": {
+        "enabled": True,
+        "profiles": PROFILES,
+        "audioSocket": {"enabled": True},
+    }
+}
+SINGLE_ORIGIN = {
+    "exposure": {"mode": "single-origin", "singleOrigin": {"address": "192.0.2.80"}},
+    "opencloud": {"enabled": False},
+    "databases": {"neo4j": {"boltTls": {"enabled": False}}},
+}
+
+
+def _config(docs: dict) -> dict:
+    text = docs[("ConfigMap", f"{FULL}-voice-gateway")]["data"]["gateway.yaml"]
+    return yaml.safe_load(text)
+
+
+def _routes_to(docs: dict, service: str) -> list[tuple[str, str]]:
+    """(host, path) of every Ingress path that leads to ``service``."""
+    return [
+        (rule.get("host", ""), path["path"])
+        for (kind, _), doc in docs.items()
+        if kind == "Ingress"
+        for rule in doc["spec"]["rules"]
+        for path in rule["http"]["paths"]
+        if path["backend"]["service"]["name"] == service
+    ]
+
+
+def test_without_the_audio_socket_nothing_of_it_is_rendered(voice_docs):
+    assert "source" in _config(voice_docs) and "sources" not in _config(voice_docs)
+    assert ("Service", f"{FULL}-voice-gateway-audio") not in voice_docs
+    assert not _routes_to(voice_docs, f"{FULL}-voice-gateway-audio")
+    ports = _pod(voice_docs, "voice-gateway")["containers"][0]["ports"]
+    assert [p["name"] for p in ports] == ["api", "media"]
+
+
+def test_phone_and_pages_share_one_gateway(tmp_path):
+    docs = _docs(tmp_path, _merge(VOICE, SOCKET))
+    config = _config(docs)
+    assert "source" not in config
+    phone, pages = config["sources"]
+    assert phone == _config(_docs(tmp_path, VOICE))["source"]
+    assert pages["kind"] == "socket" and pages["listen"] == "0.0.0.0:18442"
+    ((host, path),) = _routes_to(docs, f"{FULL}-voice-gateway-audio")
+    assert path == "/live-audio"
+    assert pages["public_url"] == f"wss://{host}/live-audio"
+    assert pages["allowed_origins"] == [f"https://{host}"]
+    names = _voice_objects(docs)
+    assert ("Service", f"{FULL}-voice-gateway-media") in names
+    assert ("Service", f"{FULL}-voice-gateway-audio") in names
+
+
+def test_the_orchestrator_knows_whether_pages_may_talk(voice_docs, tmp_path):
+    def told(docs: dict) -> str | None:
+        env = _pod(docs, "orchestrator")["containers"][0]["env"]
+        return {e["name"]: e.get("value") for e in env}.get("LIVE_AUDIO_SOCKET_ENABLED")
+
+    assert told(voice_docs) is None
+    assert told(_docs(tmp_path, PAGES_ONLY)) == "true"
+    # The gateway itself off: the switch alone promises nothing.
+    assert told(_docs(tmp_path, SOCKET)) is None
+
+
+def test_the_api_port_is_on_no_ingress(tmp_path):
+    for extra in ({}, SINGLE_ORIGIN):
+        docs = _docs(tmp_path, _merge(PAGES_ONLY, extra))
+        assert not _routes_to(docs, f"{FULL}-voice-gateway")
+        audio = docs[("Service", f"{FULL}-voice-gateway-audio")]["spec"]["ports"]
+        assert [(p["port"], p["targetPort"]) for p in audio] == [(18442, 18442)]
+        api = docs[("Service", f"{FULL}-voice-gateway")]["spec"]["ports"]
+        assert [p["port"] for p in api] == [18440]
+
+
+def test_a_gateway_for_pages_only_has_no_asterisk_part(tmp_path):
+    docs = _docs(tmp_path, PAGES_ONLY)
+    names = {name for _, name in _voice_objects(docs)}
+    assert not {n for n in names if "asterisk" in n or n.endswith("-media")}, names
+    config = _config(docs)
+    assert [s["kind"] for s in config["sources"]] == ["socket"]
+    assert config["lines"] == []
+    pod = _pod(docs, "voice-gateway")
+    assert [p["name"] for p in pod["containers"][0]["ports"]] == ["api", "live-audio"]
+    assert {key for _, key in _mounted(pod).values()} == {"api-key"}
+    secret = docs[("Secret", f"{FULL}-voice-gateway")]
+    assert set(secret["data"]) == {"api-key"}
+    ports = [
+        port["port"]
+        for rule in docs[("NetworkPolicy", f"{FULL}-voice-gateway")]["spec"]["ingress"]
+        for port in rule["ports"]
+    ]
+    assert ports == [18440, 18442]
+
+
+def _audio_rule(docs: dict) -> dict:
+    policy = docs[("NetworkPolicy", f"{FULL}-voice-gateway")]
+    (rule,) = [r for r in policy["spec"]["ingress"] if r["ports"][0]["port"] == 18442]
+    return rule
+
+
+def test_single_origin_serves_the_socket_at_its_one_address(tmp_path):
+    docs = _docs(tmp_path, _merge(PAGES_ONLY, SINGLE_ORIGIN))
+    assert _routes_to(docs, f"{FULL}-voice-gateway-audio") == [("", "/live-audio")]
+    (pages,) = _config(docs)["sources"]
+    assert pages["public_url"] == "wss://192.0.2.80:30443/live-audio"
+    assert pages["allowed_origins"] == ["https://192.0.2.80:30443"]
+    (source,) = _audio_rule(docs)["from"]
+    labels = source["podSelector"]["matchLabels"]
+    assert labels["app.kubernetes.io/component"] == "single-origin-gateway"
+
+
+def test_who_may_reach_the_socket_can_be_narrowed(tmp_path):
+    assert "from" not in _audio_rule(_docs(tmp_path, PAGES_ONLY))
+    edge = {
+        "edgeNamespaceSelector": {
+            "matchLabels": {"kubernetes.io/metadata.name": "ingress"}
+        },
+        "edgePodSelector": {"matchLabels": {"app": "traefik"}},
+    }
+    narrowed = _merge(
+        PAGES_ONLY, {"voiceGateway": {"audioSocket": {"networkPolicy": edge}}}
+    )
+    assert _audio_rule(_docs(tmp_path, narrowed))["from"] == [
+        {
+            "namespaceSelector": edge["edgeNamespaceSelector"],
+            "podSelector": edge["edgePodSelector"],
+        }
+    ]
+
+
+def test_an_address_and_further_origins_can_be_named(tmp_path):
+    named = {
+        "publicUrl": "wss://talk.example.org/live-audio",
+        "allowedOrigins": ["https://kiosk.example.org"],
+    }
+    docs = _docs(tmp_path, _merge(PAGES_ONLY, {"voiceGateway": {"audioSocket": named}}))
+    (pages,) = _config(docs)["sources"]
+    assert pages["public_url"] == named["publicUrl"]
+    own, *further = pages["allowed_origins"]
+    assert further == named["allowedOrigins"]
+    # The Cockpit's own origin named once more is still one entry.
+    named = {**named, "allowedOrigins": [own, *further]}
+    docs = _docs(tmp_path, _merge(PAGES_ONLY, {"voiceGateway": {"audioSocket": named}}))
+    (pages,) = _config(docs)["sources"]
+    assert pages["allowed_origins"] == [own, *further]
+
+
 def _line(**changes) -> dict:
     return {"voiceGateway": {"lines": [{**LINES[0], **changes}, LINES[1]]}}
 
@@ -544,6 +694,21 @@ def _line(**changes) -> dict:
                 VOICE, {"voiceGateway": {"catalog": {"models": {"gpt-live-1": {}}}}}
             ),
             "names no profile",
+        ),
+        (
+            _merge(PAGES_ONLY, {"asterisk": VOICE["asterisk"]}),
+            "asterisk.enabled needs a phone line",
+        ),
+        (
+            _merge(
+                PAGES_ONLY,
+                {
+                    "voiceGateway": {
+                        "audioSocket": {"publicUrl": "https://talk.example"}
+                    }
+                },
+            ),
+            "audioSocket.publicUrl",
         ),
     ],
 )

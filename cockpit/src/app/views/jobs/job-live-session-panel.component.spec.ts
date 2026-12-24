@@ -295,6 +295,15 @@ describe('JobLiveSessionPanelComponent / JobLiveSessionCardComponent', () => {
     expect(root.querySelector('.session-duration')?.textContent).toBe('0:43');
   });
 
+  it.each([
+    ['en', 'Ended because nobody spoke any more'],
+    ['de-DE', 'Beendet, weil niemand mehr sprach'],
+  ])('says in %s that a line ended after silence', (locale, text) => {
+    const ended = session({ status: 'ended', ended_at: '2026-10-12T08:00:47Z', close_reason: 'idle' });
+    const { root } = mount([], ended, locale);
+    expect(root.querySelector('.close-reason')?.textContent).toContain(text);
+  });
+
   it.each(['ringing', 'failed', 'rejected'] as const)(
     'renders the %s pill without the live pulse',
     (status) => {

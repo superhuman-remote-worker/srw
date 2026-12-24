@@ -46,6 +46,7 @@ _CONFIG_KEYS = {
     "greeting_retry_ms",
     "idle_nudge_ms",
     "idle_nudge_max",
+    "idle_hangup_s",
 }
 #: Bounds the pod's own config parser enforces (drivers/gpt-live-sip/config.go).
 _GREETING_BOUNDS = {
@@ -54,6 +55,7 @@ _GREETING_BOUNDS = {
     "idle_nudge_ms": 30000,
 }
 _IDLE_NUDGE_MAX = 5
+_IDLE_HANGUP_MAX_S = 600
 
 
 def _webhook_secret_ok(secret: Any) -> bool:
@@ -128,6 +130,12 @@ class GptLiveSipDriver(DatasourceDriver):
                 config["idle_nudge_max"], 0, _IDLE_NUDGE_MAX
             ):
                 raise HTTPException(400, f"idle_nudge_max is 0 to {_IDLE_NUDGE_MAX}")
+            if "idle_hangup_s" in config and not _int_in(
+                config["idle_hangup_s"], 0, _IDLE_HANGUP_MAX_S
+            ):
+                raise HTTPException(
+                    400, f"idle_hangup_s is 0 to {_IDLE_HANGUP_MAX_S} seconds"
+                )
             target = config.get("transfer_target")
             if target is not None and (
                 not isinstance(target, str) or not _TRANSFER.fullmatch(target)
