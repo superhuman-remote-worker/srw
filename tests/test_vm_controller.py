@@ -4429,6 +4429,30 @@ class TestGcRootdisks:
         )
 
     @pytest.mark.asyncio
+    async def test_a_disk_the_orchestrator_refuses_stays(self, controller, caplog):
+        """The files of an ended Job that nobody could save, for one. One line in
+        each pass, and no lease that another loop would go on with."""
+        self._wire(controller, [self._dv("agent-vm-j1-rootdisk", 100)], [])
+        controller._acquire_workspace_cleanup_reservation = (
+            VMController._acquire_workspace_cleanup_reservation.__get__(controller)
+        )
+        controller._workspace_cleanup_authority_request = AsyncMock(
+            return_value={"allowed": False, "reason": "disk_not_saved"}
+        )
+        with (
+            patch("vm_controller.controller.VM_ROOTDISK_ORPHAN_HOURS", 72),
+            caplog.at_level("INFO"),
+        ):
+            await controller._gc_rootdisks()
+
+        assert not _calls_for(
+            controller.k8s_client.delete_namespaced_custom_object, CDI_PLURAL
+        )
+        controller.coordination_api.create_namespaced_lease.assert_not_called()
+        [line] = [r.getMessage() for r in caplog.records if "rootdisk GC" in r.message]
+        assert "agent-vm-j1-rootdisk" in line and "disk_not_saved" in line
+
+    @pytest.mark.asyncio
     async def test_pin_authority_failure_aborts_orphan_gc(self, controller):
         self._wire(controller, [self._dv("agent-vm-j1-rootdisk", 100)], [])
         controller.coordination_api.list_namespaced_lease.side_effect = RuntimeError(

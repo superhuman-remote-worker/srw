@@ -75,7 +75,9 @@ class Store:
     """The snapshot store: it writes the record of a save as the real one does.
 
     ``works`` is what a save answers. ``strict=False``: only the strict one
-    fails, an error: it raises that. ``during`` runs while a save runs.
+    fails, an error: it raises that. ``during`` runs while a save runs, ``after``
+    when it has written its record. ``strict_of`` names the Jobs of the strict
+    saves.
     """
 
     is_available = True
@@ -86,12 +88,16 @@ class Store:
         self.works = True
         self.strict = True
         self.during = None
+        self.after = None
         self.saves: list[str] = []
+        self.strict_of: list[str] = []
 
     async def capture_vm_snapshot(self, **kwargs):
         kind = "strict" if kwargs.get("strict_terminal") else "ordinary"
         assert await kwargs["capture_authority"]()
         self.saves.append(kind)
+        if kind == "strict":
+            self.strict_of.append(kwargs["job_id"])
         if self.during is not None:
             await self.during()
         if kind == "strict" and isinstance(self.strict, Exception):
@@ -109,6 +115,8 @@ class Store:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             },
         )
+        if self.after is not None:
+            await self.after()
         return True
 
 
@@ -542,6 +550,23 @@ async def test_files_changed_after_the_save_are_not_covered_by_it(db, who):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("seconds", [-60, 60], ids=["older", "newer"])
+async def test_the_mark_does_not_go_to_the_record_of_another_save(db, seconds):
+    """An ordinary save that ended just then has written over the strict one's."""
+    owner, identity, controller = await _ended_job(db)
+    _manager, _reconciler, store = _start(db, controller)
+
+    async def another_save_ends():
+        created = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        await db.merge_snapshot_context(str(owner), {"created_at": created.isoformat()})
+
+    store.after = another_save_ends
+
+    assert not await _save(db, owner, controller, store)
+    assert await _ask(db, owner, identity) == "disk_not_saved"
+
+
+@pytest.mark.asyncio
 async def test_files_changed_in_the_ide_after_the_save_are_saved_again(db):
     owner, identity, controller = await _ended_job(db)
     _manager, reconciler, store = _start(db, controller)
@@ -683,8 +708,145 @@ async def test_the_tries_of_the_waiting_time_do_not_count_at_the_end(db):
 
 
 @pytest.mark.asyncio
-async def test_a_vm_without_a_route_is_freed_at_once(db, monkeypatch):
-    owner, _identity, controller = await _ended_job(db)
+async def test_the_tries_after_the_end_do_not_count_in_the_next_waiting_time(db):
+    """Else the first silent pass deletes this VM, and its disk with it."""
+    owner, _identity, controller = await _ended_job(db, "failed")
+    controller.owns_disk = True
+    manager, reconciler, store = _start(db, controller)
+    store.works = False
+    await _ticks(db, owner, reconciler, 7)
+    assert (await _vm(db, owner))["snapshot_attempts"] == 7
+
+    await _resume_ended(db, owner, "failed")
+    await _run_again(db, owner)
+    await _set_status(db, owner, "pending_review")
+    manager._tcp_probe = AsyncMock(return_value=False)
+    for tries in range(1, 6):
+        await reconciler.tick()
+        assert controller.vm_present and controller.disk_present
+        vm = await _vm(db, owner)
+        assert vm["snapshot_attempts"] == tries
+        assert vm["snapshot_attempts_claim"] is None and vm["save_retry_at"] is None
+
+    # As before: a VM that waits and does not answer is given up.
+    await reconciler.tick()
+    assert controller.deletes == [{"purge_disk": False}]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_whole_save_of_a_waiting_job_is_tried_again_in_an_hour(db):
+    """It can take minutes, and the ordinary save is enough to free the VM."""
+    owner, route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+    _manager, reconciler, store = _start(db, controller)
+    store.works = False
+
+    await reconciler.tick()
+    began = time.time()
+    assert store.saves == ["strict", "ordinary"]
+    due = (await _vm(db, owner))["whole_save_retry_at"]
+    assert due - began == pytest.approx(3600, abs=30)
+    for _ in range(2):
+        await reconciler.tick()
+    assert store.saves == ["strict", "ordinary", "ordinary", "ordinary"]
+
+    await _set_vm(db, owner, whole_save_retry_at=began - 1)
+    await reconciler.tick()
+    assert store.saves[4:] == ["strict", "ordinary"]
+
+    # It is a pause of this waiting time only, and the end does not wait for it.
+    await _reply(db, owner, route)
+    await _run_again(db, owner)
+    await _set_status(db, owner, "pending_review")
+    await reconciler.tick()
+    assert store.saves[6:] == ["strict", "ordinary"]
+    await _set_status(db, owner, "completed")
+    await reconciler.tick()
+    assert store.saves[8:] == ["strict"]
+
+
+async def _more_waiting_jobs(db, owner, count):
+    """Copies of a waiting Job. They all name the same VM."""
+    return [
+        str(row["id"])
+        for row in await db.fetch(
+            "INSERT INTO jobs(description,status,execution_lane,context) "
+            "SELECT 'waits too','pending_review','pinned',context "
+            "FROM jobs,generate_series(1,$2::int) WHERE id=$1 RETURNING id",
+            owner,
+            count,
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_one_pass_makes_two_whole_saves_of_waiting_jobs(db, commands):
+    """The others wait for a later pass: an ordinary save proves nothing."""
+    owner, _route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+    _manager, reconciler, store = _start(db, controller, commands=commands)
+    jobs = {str(owner), *await _more_waiting_jobs(db, owner, 4)}
+    store.works = False
+
+    await reconciler.tick()
+    assert store.saves == ["strict", "ordinary"] * 2
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM jobs WHERE id=ANY($1::uuid[]) "
+            "AND COALESCE(context->'vm'->>'snapshot_attempts','0')='0'",
+            list(jobs),
+        )
+        == 3
+    )
+
+    await reconciler.tick()
+    await reconciler.tick()
+    assert set(store.strict_of) == jobs and len(store.strict_of) == 5
+
+
+@pytest.mark.asyncio
+async def test_jobs_that_stay_although_saved_do_not_keep_the_others_waiting(db):
+    """Somebody still uses their VMs, so they are saved again in every pass."""
+    owner, _route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+    controller.release_vm_captured = AsyncMock(
+        return_value=VMTeardownResult("remote_operation_busy", False)
+    )
+    _manager, reconciler, store = _start(db, controller)
+    jobs = {str(owner), *await _more_waiting_jobs(db, owner, 4)}
+
+    for _ in range(3):
+        await reconciler.tick()
+
+    assert set(store.strict_of) == jobs
+
+
+@pytest.mark.asyncio
+async def test_a_silent_vm_does_not_wait_for_the_whole_saves_of_others(db):
+    """It cannot be saved at all, so its tries count as before."""
+    owner, _route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+    manager, reconciler, store = _start(db, controller)
+    store.works = False
+    *_others, silent = await _more_waiting_jobs(db, owner, 4)
+    await _set_vm(db, UUID(silent), ssh_host="10.9.9.9")
+    manager._tcp_probe = AsyncMock(side_effect=lambda host, _port: host != "10.9.9.9")
+
+    await reconciler.tick()
+
+    assert store.saves == ["strict", "ordinary"] * 2
+    assert (await _vm(db, UUID(silent)))["snapshot_attempts"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left", [None, "admitted", "waiting_keep"])
+async def test_a_vm_without_a_route_is_freed_at_once(db, monkeypatch, left):
+    """Also when a stopped process left an unsent clean-up of it behind. The disk
+    is kept under the source that a Delete accepts."""
+    owner, identity, controller = await _ended_job(db)
+    if left is not None:
+        await _open_unsent(db, owner, identity, left)
     _manager, reconciler, store = _start(db, controller)
     monkeypatch.setattr(
         "orchestrator.services.lifecycle.vm_manager.orchestrator_can_reach",
@@ -696,6 +858,9 @@ async def test_a_vm_without_a_route_is_freed_at_once(db, monkeypatch):
     assert store.saves == []
     assert controller.deletes == [{"purge_disk": False}]
     assert controller.disk_present
+    assert await _all_admissions(db, owner) == [
+        ("job_terminal_vm_release", "completed")
+    ]
 
 
 @pytest.mark.asyncio
@@ -761,6 +926,37 @@ async def test_a_keep_left_open_by_a_crash_stays_a_keep(db, finisher, crash):
     assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
     assert controller.deletes == [{"purge_disk": False}]
     assert controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_a_kept_disk_that_could_not_be_recorded_leaves_the_clean_up_open(
+    db, monkeypatch
+):
+    """Nothing else would name the disk any more."""
+    owner, _identity, controller = await _ended_job(db)
+    _manager, reconciler, store = _start(db, controller)
+    store.works = False
+    await _ticks(db, owner, reconciler, 5)
+    release = controller.release_vm_captured
+    controller.release_vm_captured = AsyncMock(side_effect=RuntimeError("killed here"))
+    await _ticks(db, owner, reconciler, 1)
+    controller.release_vm_captured = release
+    merge = db.merge_vm_context_if_provision_generation
+
+    async def refused(job_id, generation, updates):
+        return "rootdisk" not in updates and await merge(job_id, generation, updates)
+
+    monkeypatch.setattr(db, "merge_vm_context_if_provision_generation", refused)
+    with pytest.raises(RuntimeError, match="not recorded"):
+        await _archive(db, controller)(str(owner))
+    assert await _all_admissions(db, owner) == [("job_terminal_vm_release", None)]
+
+    monkeypatch.setattr(db, "merge_vm_context_if_provision_generation", merge)
+    await _archive(db, controller)(str(owner))
+    assert (await _vm(db, owner))["rootdisk"] == "kept"
+    assert await _all_admissions(db, owner) == [
+        ("job_terminal_vm_release", "completed")
+    ]
 
 
 @pytest.mark.asyncio
@@ -876,6 +1072,22 @@ async def test_a_disk_that_went_with_its_vm_is_not_called_kept(db, terminating):
 
 
 @pytest.mark.asyncio
+async def test_a_disk_nobody_called_gone_stays_named(db, monkeypatch):
+    """An older controller does not say whether the disk goes with the VM. The
+    setting of now says nothing about a disk that was made before."""
+    owner, _route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+    controller.hides = {"rootdisk_outlives_vm"}
+    _manager, reconciler, _store = _start(db, controller)
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "false")
+
+    await reconciler.tick()
+
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+    assert (await _vm(db, owner))["rootdisk"] == "kept"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("disk_left", [True, False])
 async def test_a_disk_that_was_gone_before_the_clean_up_is_not_called_kept(
     db, disk_left
@@ -903,7 +1115,277 @@ async def test_a_disk_that_was_gone_before_the_clean_up_is_not_called_kept(
     assert went is not disk_left
 
 
+# --- a clean-up that was admitted and never sent ------------------------------
+
+
+async def _open_unsent(db, owner, identity, left):
+    """What a stopped process left behind.
+
+    ``admitted``: by the version before this rule. ``worked_on``: the Job was
+    resumed, worked and ended again. ``waiting_keep``: from when it waited.
+    """
+    keep = left == "waiting_keep"
+    if keep:
+        await _set_status(db, owner, "pending_review")
+    assert (await _admit(db, owner, identity, purge_disk=not keep)).allowed
+    if left == "worked_on":
+        await _resume_ended(db, owner, "failed")
+        await _run_again(db, owner)
+    await _set_status(db, owner, "failed")
+
+
+LEFT = pytest.mark.parametrize("left", ["admitted", "worked_on", "waiting_keep"])
+
+
+@pytest.mark.asyncio
+@COMMANDS
+@LEFT
+@pytest.mark.parametrize("owns_disk", [False, True])
+async def test_an_unsent_clean_up_does_not_hold_an_unsaved_vm(
+    db, monkeypatch, commands, left, owns_disk
+):
+    """Its disk may not go, so the keep was refused in every pass, and so was the
+    Delete by a person that the warning asks for."""
+    owner, identity, controller = await _ended_job(db, "failed")
+    controller.owns_disk = owns_disk
+    await _open_unsent(db, owner, identity, left)
+    _manager, reconciler, store = _start(db, controller, commands=commands)
+    store.works = False
+
+    await _ticks(db, owner, reconciler, 7)
+
+    assert controller.disk_present
+    if owns_disk:
+        assert controller.vm_present
+        assert await _all_admissions(db, owner) == []
+    else:
+        assert (await _vm(db, owner))["rootdisk"] == "kept"
+        assert await _all_admissions(db, owner) == [
+            ("job_terminal_vm_release", "completed")
+        ]
+    # The audit of the row itself needs a charged VM.
+    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
+    assert not controller.vm_present and not controller.disk_present
+    assert all(outcome for _source, outcome in await _all_admissions(db, owner))
+
+
+@pytest.mark.asyncio
+@LEFT
+@pytest.mark.parametrize("by", ["delete_job", "delete_vm"])
+async def test_a_persons_delete_does_not_wait_for_an_unsent_clean_up(
+    db, monkeypatch, left, by
+):
+    """Before the next pass has looked at it, saved or not."""
+    from orchestrator.services.job_controls import JobControlOperations
+
+    owner, identity, controller = await _ended_job(db, "failed")
+    _start(db, controller)
+    await _open_unsent(db, owner, identity, left)
+    if by == "delete_job":
+        monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+        await _delete_by_person(db, controller, owner)
+    else:
+        await JobControlOperations(
+            SimpleNamespace(
+                store=db,
+                vm_provisioner=controller,
+                recovery_store=VMWorkspaceRecoveryStore(db),
+            )
+        ).delete_vm(str(owner))
+
+    assert controller.deletes == [{"purge_disk": True}]
+    admissions = await _all_admissions(db, owner)
+    assert "lifecycle_vm_delete" not in {source for source, _outcome in admissions}
+    assert all(outcome == "completed" for _source, outcome in admissions)
+
+
+@pytest.mark.asyncio
+@COMMANDS
+@pytest.mark.parametrize("purge_disk", [True, False])
+async def test_an_unsent_clean_up_of_a_charged_vm_is_taken_back(
+    charged_db, monkeypatch, commands, purge_disk
+):
+    """Its admission gave the charge back, before anything was sent."""
+    db = charged_db
+    owner, controller, reconciler, store = await _charged_job(
+        db, monkeypatch, commands=commands
+    )
+    [manager] = reconciler.managers
+    manager._snapshot = None
+    assert await manager._admit_destructive_cleanup(
+        owner_kind="job",
+        owner_id=str(owner),
+        identity=await controller.capture_vm_teardown_identity(
+            str(owner), entity_type="job"
+        ),
+        source="delete",
+        purge_disk=purge_disk,
+    )
+    manager._snapshot = store
+    charge = "SELECT state FROM vm_resource_reservations"
+    assert await db.fetchval(charge) == "teardown"
+
+    await _ticks(db, owner, reconciler, 7)
+
+    assert controller.disk_present and (await _vm(db, owner))["rootdisk"] == "kept"
+    assert await _all_admissions(db, owner) == [
+        ("job_terminal_vm_release", "completed")
+    ]
+    assert await db.fetchval(charge) == "released"
+    assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
+    assert not controller.disk_present
+    assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", ["stopping", "from_outside", "disk"])
+async def test_a_clean_up_that_was_sent_is_not_taken_back(db, sent):
+    owner, identity, controller = await _ended_job(db)
+    _start(db, controller)
+    admitted = await _admit(db, owner, identity, purge_disk=True)
+    if sent == "stopping":
+        await _set_vm(db, owner, status="retiring_process_zero")
+    elif sent == "from_outside":
+        await _set_vm(
+            db, owner, stop_without_guest={"generation": identity["generation"]}
+        )
+    else:
+        await db.execute(
+            "INSERT INTO vm_workspace_cleanup_admissions "
+            "(id,owner_kind,owner_id,pvc_uid,source,request_id,intent_digest,"
+            "parent_admission_id) VALUES(gen_random_uuid(),'job',$1,$2::uuid,"
+            "'controller_rootdisk_delete',gen_random_uuid(),'sha256:child',$3)",
+            owner,
+            identity["pvc_uid"],
+            admitted.admission_id,
+        )
+    store = VMWorkspaceRecoveryStore(db)
+
+    assert not await store.withdraw_unsent_lifecycle_vm_delete(
+        admitted.admission_id, purge_disk=True
+    )
+    assert not await store.withdraw_unsent_job_vm_delete(
+        str(owner),
+        await controller.capture_vm_teardown_identity(str(owner), entity_type="job"),
+    )
+    assert ("lifecycle_vm_delete", None) in await _all_admissions(db, owner)
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_an_unsent_purge_of_a_saved_disk_goes_on(db, commands):
+    owner, identity, controller = await _ended_job(db)
+    _manager, reconciler, store = _start(db, controller, commands=commands)
+    release = controller.release_vm_captured
+    controller.release_vm_captured = AsyncMock(
+        return_value=VMTeardownResult("remote_operation_busy", False)
+    )
+    await reconciler.tick()
+    assert await _all_admissions(db, owner) == [("lifecycle_vm_delete", None)]
+    controller.release_vm_captured = release
+
+    await _ticks(db, owner, reconciler, 1)
+
+    assert store.saves == ["strict"]
+    assert await _all_admissions(db, owner) == [("lifecycle_vm_delete", "completed")]
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_an_unsent_purge_does_not_hold_a_silent_vm_with_nothing_to_save(
+    db, commands
+):
+    owner, identity, controller = await _ended_job(db, "cancelled")
+    await db.execute(
+        "UPDATE jobs SET context=context-$2::text WHERE id=$1",
+        owner,
+        WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
+    )
+    assert (await _admit(db, owner, identity, purge_disk=True)).allowed
+    _manager, reconciler, _store = _start(
+        db, controller, commands=commands, reachable=False
+    )
+
+    await _ticks(db, owner, reconciler, 7)
+
+    assert not controller.vm_present
+    assert (await _vm(db, owner))["status"] == "deleted"
+    assert all(outcome for _source, outcome in await _all_admissions(db, owner))
+
+
 # --- the other ways to a purge -----------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "what",
+    ["unsaved", "saved", "waiting", "no_store", "released", "vm_gate", "session"],
+)
+async def test_the_controllers_own_clean_up_asks_for_the_proof(db, monkeypatch, what):
+    """``VM_ROOTDISK_GC_ENABLED``: it takes every disk that had no VM for days."""
+    from orchestrator.routers import vm_workspace_cleanup_authority as authority
+    from orchestrator.services.vm_lifecycle_auth import configured_secret, sign_payload
+
+    owner, identity, controller = await _ended_job(db)
+    _manager, _reconciler, store = _start(db, controller)
+    if what == "saved":
+        assert await _save(db, owner, controller, store)
+    elif what == "waiting":
+        assert await _save(db, owner, controller, store)
+        await _set_status(db, owner, "pending_review")
+    elif what == "no_store":
+        store.is_available = False
+    elif what == "released":
+        # Somebody deletes a workspace that outlives its Jobs.
+        await db.execute(
+            "WITH person AS (INSERT INTO users(display_name,is_approved) "
+            "VALUES('person',TRUE) RETURNING id) "
+            "INSERT INTO srw_workspace_instances(id,owner_id,recipe,revision,pvc_name,"
+            "pvc_uid,status) SELECT gen_random_uuid(),id,'{}','r','p',$1,'Deleting' "
+            "FROM person",
+            identity["pvc_uid"],
+        )
+    elif what == "vm_gate":
+        # The operator's gate deletes its own test Job.
+        await db.execute(
+            "UPDATE jobs SET context=jsonb_set(context,"
+            "'{vm_workspace_recovery_gate_purge}',$2::jsonb) WHERE id=$1",
+            owner,
+            json.dumps({"uids": {"pvc": identity["pvc_uid"]}}),
+        )
+    monkeypatch.setattr(
+        authority, "_store_factory", lambda: VMWorkspaceRecoveryStore(db)
+    )
+    monkeypatch.setattr(authority, "_snapshot_store", lambda: store, raising=False)
+
+    operation = "recovery-cleanup-acquire"
+    request = sign_payload(
+        {
+            "source": "controller_rootdisk_delete",
+            "owner_kind": "thread" if what == "session" else "job",
+            "owner_id": str(owner),
+            "pvc_uid": identity["pvc_uid"],
+            "dv_uid": "the-disk",
+            "provision_generation": identity["generation"],
+            "request_id": "00000000-0000-4000-8000-000000000925",
+        },
+        direction="request",
+        operation=operation,
+        secret=configured_secret(),
+    )
+
+    answer = json.loads(
+        (
+            await authority.acquire(
+                SimpleNamespace(json=AsyncMock(return_value=request))
+            )
+        ).body
+    )
+
+    refused = {"unsaved": "disk_not_saved", "waiting": "job_not_ended"}
+    assert answer["reason"] == refused.get(what)
+    assert answer["allowed"] is (what not in refused)
 
 
 @pytest.mark.asyncio
@@ -1005,7 +1487,7 @@ async def test_delete_takes_the_kept_disk_and_the_row_uncharged(db, monkeypatch,
     assert all(outcome for _source, outcome in await _all_admissions(db, owner))
 
 
-async def _charged_job(db, monkeypatch, status="completed"):
+async def _charged_job(db, monkeypatch, status="completed", *, commands=False):
     """The same with a VM that has a charge, so PostgreSQL audits its end."""
     _, retry, _, _, ids = await charged_vm.charged_idle_wait(
         db, monkeypatch, lane="pinned"
@@ -1021,7 +1503,7 @@ async def _charged_job(db, monkeypatch, status="completed"):
     if status is not None:
         await _set_status(db, owner, status)
     controller = ControllerFake(ids)
-    _manager, reconciler, store = _start(db, controller)
+    _manager, reconciler, store = _start(db, controller, commands=commands)
     store.works = False
 
     async def attest(_candidate):
@@ -1171,10 +1653,14 @@ async def test_a_disk_that_a_person_deleted_is_not_called_kept(
 
 
 @pytest.mark.asyncio
-async def test_a_disk_kept_while_the_job_waited_is_named_once(
-    charged_db, monkeypatch, caplog
+@pytest.mark.parametrize(
+    "kept_by",
+    ["lifecycle_vm_delete", "job_workspace_suspension", "legacy_vm_recovery_release"],
+)
+async def test_nobody_is_told_to_delete_a_job_that_delete_refuses(
+    charged_db, monkeypatch, caplog, kept_by
 ):
-    """PostgreSQL does not let a Delete purge it, so nobody is told to delete."""
+    """PostgreSQL does not let a Delete purge a disk that one of these kept."""
     db = charged_db
     owner, controller, reconciler, store = await _charged_job(
         db, monkeypatch, status=None
@@ -1183,14 +1669,50 @@ async def test_a_disk_kept_while_the_job_waited_is_named_once(
     await _ticks(db, owner, reconciler, 1)
     assert await _all_admissions(db, owner) == [("lifecycle_vm_delete", "completed")]
     await _set_status(db, owner, "completed")
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE vm_workspace_cleanup_admissions SET source=$2 WHERE owner_id=$1 "
+            "AND source='lifecycle_vm_delete'",
+            owner,
+            kept_by,
+        )
 
     with caplog.at_level(logging.WARNING):
         await _ticks(db, owner, reconciler, 3)
 
     assert controller.disk_present
     [warning] = _warnings(caplog, str(owner))
-    assert "kept while the Job waited" in warning
-    assert "Delete the Job" not in warning
+    assert "cannot be freed yet" in warning
+    assert "elete the Job" not in warning
+    with pytest.raises(HTTPException) as refused:
+        await _delete_by_person(db, controller, owner)
+    assert refused.value.status_code == 503
+    assert controller.disk_present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", ["the_vm_stays", "given_up", "swept"])
+async def test_an_unsaved_disk_is_named_once_also_after_a_restart(db, caplog, what):
+    owner, _identity, controller = await _ended_job(db)
+    controller.owns_disk = what == "the_vm_stays"
+    _manager, reconciler, store = _start(db, controller)
+    if what == "swept":
+        await _set_status(db, owner, "pending_review")
+        store.strict = False
+        await _ticks(db, owner, reconciler, 1)
+        await _set_status(db, owner, "completed")
+    store.works = False
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            await _ticks(db, owner, reconciler, 7)
+            _manager, reconciler, store = _start(db, controller)
+            store.works = False
+
+    assert controller.disk_present
+    [warning] = _warnings(caplog, str(owner))
+    assert (await _vm(db, owner))["unsaved_reported"] is True
 
 
 @pytest.mark.asyncio
@@ -1306,6 +1828,9 @@ PURGES = {
     # The controller never got an order for this VM.
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
     ".settle_never_issued_job_terminal": OTHER,
+    # Takes a clean-up back, and deletes nothing.
+    "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
+    ".withdraw_unsent_job_vm_delete": OTHER,
     "vm_workspace_recovery_store"
     ".acquire_pinned_thread_retirement_cleanup_permit": SESSION,
     "vm_workspace_recovery_store.acquire_vm_cleanup_permit": CARRIES_OUT,
@@ -1351,5 +1876,10 @@ def _purging_functions():
 
 
 def test_every_purge_of_a_job_disk_is_known():
-    """A new place fails here until somebody decides which rule holds for it."""
+    """A new function of the orchestrator that names ``purge_disk`` fails here
+    until somebody decides which rule holds for it.
+
+    It does not see the operator commands, nor the VM controller, whose own
+    clean-up asks the orchestrator (see the test of that above).
+    """
     assert _purging_functions() == set(PURGES)

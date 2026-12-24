@@ -92,6 +92,7 @@ def _operations(
             recovery_store=MagicMock(
                 unresolved_participation=AsyncMock(return_value=None),
                 retry_paused=AsyncMock(),
+                withdraw_unsent_job_vm_delete=AsyncMock(return_value=False),
             ),
             resolve_execution_lane=MagicMock(return_value=None),
             archive_and_cleanup_workspace=archive_and_cleanup_workspace,

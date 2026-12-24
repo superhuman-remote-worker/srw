@@ -2800,11 +2800,9 @@ class VMProvisioner:
             not purge_disk
             and binding is None
             and probe.disposition == "present"
-            and (
-                probe.rootdisk_outlives_vm is False
-                # An older controller does not say it.
-                or not (probe.rootdisk_outlives_vm or vm_persistent_rootdisk_enabled())
-            )
+            # An older controller does not say it. Then the disk stays named
+            # until a look finds it gone.
+            and probe.rootdisk_outlives_vm is False
             and not await self._note_owned_disk(entity_type, job_id, identity)
         ):
             return VMTeardownResult("identity_unknown", False)

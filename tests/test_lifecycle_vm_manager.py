@@ -1658,7 +1658,15 @@ class TestAttemptCounter:
             metadata={"scope": "job", "snapshot_attempts": 2},
         )
         await mgr.record_attempt(inst)
-        db.merge_vm_context.assert_awaited_once_with("j1", {"snapshot_attempts": 3})
+        # What the tries after an earlier end left goes with it.
+        db.merge_vm_context.assert_awaited_once_with(
+            "j1",
+            {
+                "snapshot_attempts": 3,
+                "snapshot_attempts_claim": None,
+                "save_retry_at": None,
+            },
+        )
 
     @pytest.mark.asyncio
     async def test_record_attempt_increments_thread_vm_context(self):
@@ -2555,6 +2563,8 @@ class TestKeptDiskSweep:
         conn = db.acquire.return_value.__aenter__.return_value
         conn.fetch.side_effect = None
         conn.fetch.return_value = [{**job, "vm_context": job["context"]["vm"]}]
+        # Without a store the disk may go, so only the marker holds it.
+        mgr._snapshot = None
 
         assert await mgr.purge_kept_disks() == 0
 

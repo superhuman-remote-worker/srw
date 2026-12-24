@@ -24,6 +24,7 @@ from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_dig
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/internal/vm-workspace-cleanup-authority")
 _store_factory: Callable[[], Any] | None = None
+_snapshot_store: Callable[[], Any] | None = None
 _SOURCES = frozenset(
     {
         "controller_failed_dv_recreate",
@@ -34,9 +35,23 @@ _SOURCES = frozenset(
 )
 
 
-def configure(*, store_factory: Callable[[], Any]) -> None:
-    global _store_factory
+def configure(
+    *,
+    store_factory: Callable[[], Any],
+    snapshot_store: Callable[[], Any] | None = None,
+) -> None:
+    global _store_factory, _snapshot_store
     _store_factory = store_factory
+    _snapshot_store = snapshot_store
+
+
+def _snapshot_store_configured() -> bool:
+    """A store that is down for now is configured. Not known: also yes, because
+    then the disk stays."""
+    if _snapshot_store is None:
+        return True
+    snapshots = _snapshot_store()
+    return bool(snapshots.is_available or snapshots.needs_reprobe)
 
 
 def _response(
@@ -131,6 +146,13 @@ async def acquire(request: Request) -> JSONResponse:
                     "expected_vm_uid": payload.get("expected_vm_uid"),
                 }
                 if payload.get("parent_cleanup") is not None
+                # Without a parent nobody here decided about the disk: the
+                # controller sweeps disks that have had no VM for long.
+                else {
+                    "purges_job_disk": True,
+                    "store_configured": _snapshot_store_configured(),
+                }
+                if owner_kind == "job" and source == "controller_rootdisk_delete"
                 else {}
             ),
         )

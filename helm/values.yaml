@@ -5131,6 +5131,9 @@ vmController:
     # Orphan backstop for disks whose entity row the orchestrator no longer
     # knows (a DB reset). OFF by default: the controller has no DB, so it
     # cannot tell a leaked disk from a long-suspended session's workspace.
+    # The disk of a Job goes only when the Job has ended and its files were
+    # saved, which the controller asks the orchestrator. A refused disk stays,
+    # with one line in the controller's log.
     gc:
       enabled: false
       orphanHours: 72

@@ -1938,8 +1938,32 @@ class VMWorkspaceRecoveryStore:
                 "ORDER BY a.admitted_at LIMIT 100"
             )
 
+    async def withdraw_unsent_job_vm_delete(self, job_id: str, identity: Any) -> bool:
+        """Take back the unsent lifecycle delete of exactly this VM of a Job.
+
+        For whoever decides anew about the VM: a person who deletes it, and the
+        reaper that gives it up. So nobody asks whether it may still go on.
+        """
+        for purge_disk in (False, True):
+            cleanup = await self.open_lifecycle_vm_delete(
+                owner_kind="job",
+                owner_id=UUID(str(job_id)),
+                identity=identity,
+                purge_disk=purge_disk,
+            )
+            if cleanup is not None:
+                return await self.withdraw_unsent_lifecycle_vm_delete(
+                    cleanup.admission_id, purge_disk=purge_disk, decided_anew=True
+                )
+        return False
+
     async def withdraw_unsent_lifecycle_vm_delete(
-        self, admission_id: UUID, *, purge_disk: bool
+        self,
+        admission_id: UUID,
+        *,
+        purge_disk: bool,
+        store_configured: bool = True,
+        decided_anew: bool = False,
     ) -> bool:
         """Take back an admitted lifecycle delete that was never sent.
 
@@ -1949,9 +1973,16 @@ class VMWorkspaceRecoveryStore:
         is removed, not completed, because the same VM's next clean-up has the
         same request ID and would read a completed row as already done.
 
+        Or its owner is a Job that has ended. Then a purge is taken back while
+        the files are not proven saved, because it would never go on, and a keep
+        always: it is from when the Job waited, and a Delete of the Job does not
+        accept a disk that was kept under this source.
+
         False when the clean-up may still go on, or when something was sent or
-        recorded for it: the VM retires, the controller holds a child of it, or
-        its compute charge was given back.
+        recorded for it: the VM retires, it was stopped from outside, or the
+        controller holds a child of it. For an owner that has not ended also
+        when its compute charge was given back. An ended one gives it back
+        with every admission, before anything is sent.
         """
         async with self.db.acquire() as conn, conn.transaction():
             selected = await conn.fetchrow(
@@ -1982,22 +2013,43 @@ class VMWorkspaceRecoveryStore:
                 "FROM threads WHERE id=$1 FOR UPDATE",
                 owner_id,
             )
-            if (
-                owner is None
-                or _lifecycle_owner_refusal(owner_kind, owner, ended_only=purge_disk)
-                is None
-            ):
+            if owner is None:
+                return False
+            ended_job = owner_kind == "job" and owner["status"] in _ENDED_JOB_STATUSES
+            if decided_anew:
+                may_go_on = False
+            elif ended_job:
+                may_go_on = purge_disk and (
+                    await self._unsaved_job_disk(
+                        conn, owner_id, store_configured=store_configured
+                    )
+                    is None
+                )
+            else:
+                may_go_on = (
+                    _lifecycle_owner_refusal(owner_kind, owner, ended_only=purge_disk)
+                    is None
+                )
+            if may_go_on:
                 return False
             vm = _json(owner["vm"])
             if not isinstance(vm, dict) or vm.get("status") in RETIRING_VM_STATUSES:
                 return False
+            outside = vm.get("stop_without_guest")
+            if (
+                (ended_job or decided_anew)
+                and isinstance(outside, dict)
+                and outside.get("generation") == vm.get("provision_generation")
+            ):
+                return False
             if await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
-                "WHERE parent_admission_id=$1) OR EXISTS(SELECT 1 "
+                "WHERE parent_admission_id=$1) OR (NOT $3::bool AND EXISTS(SELECT 1 "
                 "FROM vm_resource_reservations WHERE vm_uid::text=$2 "
-                "AND state='teardown')",
+                "AND state='teardown'))",
                 admission_id,
                 vm.get("vm_uid"),
+                ended_job or decided_anew,
             ):
                 return False
             return bool(
@@ -2266,6 +2318,27 @@ class VMWorkspaceRecoveryStore:
             others=job["others"],
         )
         return None if decision == "purge" else "disk_not_saved"
+
+    @staticmethod
+    async def _disk_delete_was_asked_for(
+        conn: Any, job_id: UUID, pvc_uid: UUID | None
+    ) -> bool:
+        """Whether somebody ordered the controller to delete exactly this disk.
+
+        Such an order has no clean-up of its own and looks like the controller's
+        own sweep: a person deletes a retained workspace, or the operator's VM
+        gate deletes its test Job. Both are recorded before they are sent.
+        """
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM srw_workspace_instances "
+                "WHERE pvc_uid=$2 AND status='Deleting') OR EXISTS(SELECT 1 "
+                "FROM jobs WHERE id=$1 AND context->"
+                "'vm_workspace_recovery_gate_purge'->'uids'->>'pvc'=$2)",
+                job_id,
+                str(pvc_uid),
+            )
+        )
 
     async def acquire_cleanup_permit_on_conn(
         self,
@@ -2730,7 +2803,10 @@ class VMWorkspaceRecoveryStore:
             refusal = await self._unsaved_job_disk(
                 conn, owner_id, store_configured=store_configured
             )
-            if refusal is not None:
+            if refusal is not None and not (
+                source == "controller_rootdisk_delete"
+                and await self._disk_delete_was_asked_for(conn, owner_id, pvc_uid)
+            ):
                 return CleanupPermit(allowed=False, reason=refusal)
         admission_id = uuid4()
         await conn.execute(

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -78,6 +79,16 @@ def claim_digest(context: Mapping[str, Any]) -> str | None:
     return None if claim is None else _digest(claim)
 
 
+def _was_made_between(created_at: Any, began: datetime, ended: datetime) -> bool:
+    try:
+        created = datetime.fromisoformat(str(created_at))
+    except ValueError:
+        return False
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return began <= created <= ended
+
+
 def _is_whole_vm_save(snapshot: Mapping[str, Any]) -> bool:
     return (
         snapshot.get("status") == "available"
@@ -130,6 +141,42 @@ def save_tries(context: Mapping[str, Any]) -> int:
     return int(vm.get("snapshot_attempts") or 0)
 
 
+def failed_waiting_save(tries: int) -> dict[str, Any]:
+    """What a failed save of a Job that waits adds to its VM's record.
+
+    It drops what the tries after an earlier end of the Job left there.
+    """
+    return {
+        "snapshot_attempts": tries + 1,
+        "snapshot_attempts_claim": None,
+        "save_retry_at": None,
+    }
+
+
+def waiting_save_state(context: Mapping[str, Any]) -> dict[str, Any]:
+    """What the reaper must know about the saves of a Job that has not ended.
+
+    Tries from after an earlier end do not count, and the pause of the whole
+    save ends with the Job's next claim.
+    """
+    vm = _object(context.get("vm"))
+    claim = claim_digest(context)
+    paused = vm.get("whole_save_claim") == (claim or "none")
+    return {
+        "snapshot_attempts": 0
+        if vm.get("snapshot_attempts_claim")
+        else int(vm.get("snapshot_attempts") or 0),
+        "whole_save_retry_at": vm.get("whole_save_retry_at") if paused else None,
+        "claim_digest": claim,
+    }
+
+
+def failed_whole_save(claim: str | None, *, now: float) -> dict[str, Any]:
+    """The pause after a failed strict save of a Job that waits: one hour. The
+    ordinary save goes on meanwhile."""
+    return {"whole_save_retry_at": now + 3600, "whole_save_claim": claim or "none"}
+
+
 def failed_save(tries: int, claim: str | None, *, now: float) -> dict[str, Any]:
     """What a failed save of an ended Job adds to its VM's record.
 
@@ -175,11 +222,16 @@ async def save_job_vm(
     identity: Any,
     still_current: Callable[[], Awaitable[bool]],
 ) -> bool:
-    """Save all files of a VM whose Job does not run, and mark the save as whole.
+    """Save the work in a VM whose Job does not run, and mark the save as whole.
 
-    Strict: a file that changes or cannot be read makes it fail, and
-    ``repos/`` and the Git objects are in it. ``still_current`` says whether
-    ``identity`` is still the VM and the caller may still act.
+    The save holds ``/home/agent-host/`` and ``/usr/local/``, with ``repos/`` and
+    the Git objects. It leaves out ``node_modules``, caches and files that look
+    like credentials. Files elsewhere, as in ``/opt``, ``/srv``, ``/etc`` or
+    ``/root``, are not in it: they go with the disk.
+
+    Strict: a file that changes or cannot be read makes it fail.
+    ``still_current`` says whether ``identity`` is still the VM and the caller
+    may still act.
     """
     generation = identity.provision_generation
     token = str(uuid4())
@@ -215,6 +267,7 @@ async def save_job_vm(
         async with db.acquire() as conn:
             return is_ours(await _idle_job(conn, job_id, generation, lock=""))
 
+    began = datetime.now(timezone.utc)
     if not await snapshots.capture_vm_snapshot(
         job_id=job_id,
         ssh_host=identity.ssh_host,
@@ -226,12 +279,16 @@ async def save_job_vm(
         capture_authority=capture_authority,
     ):
         return False
+    ended = datetime.now(timezone.utc)
     async with db.acquire() as conn, conn.transaction():
         context = await _idle_job(conn, job_id, generation)
         if not is_ours(context):
             return False
         snapshot = _object(context.get("snapshot"))
-        if not _is_whole_vm_save(snapshot):
+        # Another save may have written its own record since.
+        if not _is_whole_vm_save(snapshot) or not _was_made_between(
+            snapshot["created_at"], began, ended
+        ):
             return False
         await _write_mark(conn, job_id, {**mark, "saved_at": snapshot["created_at"]})
     return True
@@ -243,12 +300,15 @@ async def admit_job_disk_purge(
     """Ask for the purge that a person's delete makes, saved or not.
 
     Returns the permit, and whether it is the typed purge of a disk that an
-    earlier clean-up kept.
+    earlier clean-up kept. The reaper's own clean-up of this VM is taken back
+    when it was never sent: it would hold this one, for good if its disk may
+    not go.
     """
     from orchestrator.services.vm_job_retained_disk_purge import (
         acquire_job_retained_disk_purge,
     )
 
+    await recovery_store.withdraw_unsent_job_vm_delete(job_id, identity)
     retained = await acquire_job_retained_disk_purge(
         recovery_store, job_id=job_id, identity=identity
     )

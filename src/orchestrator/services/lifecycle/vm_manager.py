@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import socket
 import time
@@ -44,10 +45,13 @@ from orchestrator.services.job_vm_final_save import (
     OTHER_WRITERS_SQL,
     claim_digest,
     failed_save,
+    failed_waiting_save,
+    failed_whole_save,
     job_disk_decision,
     job_vm_is_saved,
     save_job_vm,
     save_tries,
+    waiting_save_state,
 )
 from orchestrator.services.ssh_helpers import orchestrator_can_reach
 from orchestrator.services.vm_provisioner import (
@@ -119,6 +123,17 @@ _TORN_DOWN_VM_STATUSES = frozenset({"deleting", "deleted", "suspended"})
 # it (is_healthy=False → force-delete → status 'deleted') would flip it back to
 # the dispatcher's re-provision branch and churn. Skip like torn-down.
 _PARKED_VM_STATUSES = frozenset({"failed"})
+# A strict save can take minutes and the reaper makes one after the other, so one
+# pass makes at most this many for Jobs that wait. Ended Jobs have their pauses.
+_WHOLE_SAVES_PER_PASS = 2
+# PostgreSQL lets the Delete of a Job purge a disk only when each clean-up that
+# kept it had one of these sources (validate_vm_job_retained_disk_purge).
+_KEEPS_THAT_DELETE_ACCEPTS = (
+    "dispatcher_vm_recycle",
+    "lifecycle_vm_reap",
+    "job_terminal_vm_release",
+    "public_vm_delete",
+)
 
 
 def expected_vm_shas() -> set[str]:
@@ -226,6 +241,10 @@ class VMInstanceManager:
         self._reported_admissions: set[UUID] = set()
         # Ended Jobs whose VM or disk stays because it is not saved, likewise.
         self._reported_unsaved: set[str] = set()
+        # The strict saves of Jobs that wait: how many this pass may still make,
+        # and when each Job had its last one.
+        self._whole_saves_left = _WHOLE_SAVES_PER_PASS
+        self._whole_saved_at: dict[str, float] = {}
 
     @property
     def completion_lifecycle_ownership_enabled(self) -> bool:
@@ -242,6 +261,16 @@ class VMInstanceManager:
         if not self._provisioner_available():
             return []
         rows = await self._fetch_vm_rows()
+        # A new pass. Who had no whole save for longest comes first, so a few
+        # Jobs that are saved in every pass do not keep the others waiting.
+        self._whole_saves_left = _WHOLE_SAVES_PER_PASS
+        listed = {row["bound_id"] for row in rows}
+        self._whole_saved_at = {
+            job_id: at
+            for job_id, at in self._whole_saved_at.items()
+            if job_id in listed
+        }
+        rows.sort(key=lambda row: self._whole_saved_at.get(row["bound_id"], -math.inf))
         instances: list[Instance] = []
         for row in rows:
             inst = self._row_to_instance(row)
@@ -478,17 +507,33 @@ class VMInstanceManager:
             return True
         return (inst.metadata.get("snapshot_attempts") or 0) >= self._max_attempts()
 
+    def _whole_save_is_due(self, inst: Instance) -> bool:
+        """Whether a strict save of this Job, which has not ended, is tried now."""
+        return time.time() >= (inst.metadata.get("whole_save_retry_at") or 0)
+
     async def next_save_step(self, inst: Instance) -> str:
-        """What the reaper does with an ended Job whose files are not saved.
+        """What the reaper does with a VM whose files are not saved.
 
         "save": try, "wait": the pause after the last failed try has not
         passed, "give_up": the tries are used up, also when the VM answers. A VM
         whose disk goes with it is never given up: it runs on until a save
         succeeds or a person deletes the Job.
+
+        A Job that has not ended waits only when its whole save is due and this
+        pass has made enough of them. An ordinary save would free its VM now,
+        but the disk would then stay for good: nothing proves later that its
+        files were saved.
         """
-        if not self._is_ended_job(inst):
-            return "save"
         step = "save"
+        if not self._is_ended_job(inst):
+            if (
+                inst.metadata.get("scope") != "job"
+                or self._whole_saves_left > 0
+                or not self._whole_save_is_due(inst)
+                or not await self.is_reachable(inst)
+            ):
+                return step
+            return self._save_later(inst)
         if await self.attempts_exhausted(inst):
             takes_disk = False
             if inst.metadata.get("disk_decision") != "purge":
@@ -499,19 +544,23 @@ class VMInstanceManager:
                 step = "wait"
             else:
                 inst.metadata["disk_goes_with_vm"] = True
-                self._report_unsaved(
+                await self._report_unsaved(
                     inst.bound_to,
                     "VM of ended job %s stays: its files could not be saved and its "
                     "disk would go with it. It is tried again; delete the Job to "
                     "free the VM",
+                    reported=inst.metadata.get("unsaved_reported"),
                 )
         if time.time() < (inst.metadata.get("save_retry_at") or 0):
             step = "wait"
-        if step == "wait":
-            permit = inst.metadata.get("_completion_lifecycle_permit")
-            if isinstance(permit, LifecycleActionPermit):
-                permit.skip("vm_save_not_due", settled=True)
-        return step
+        return self._save_later(inst) if step == "wait" else step
+
+    @staticmethod
+    def _save_later(inst: Instance) -> str:
+        permit = inst.metadata.get("_completion_lifecycle_permit")
+        if isinstance(permit, LifecycleActionPermit):
+            permit.skip("vm_save_not_due", settled=True)
+        return "wait"
 
     async def _takes_its_disk(
         self, inst: Instance, identity: VMTeardownIdentity | None = None
@@ -532,10 +581,22 @@ class VMInstanceManager:
             logger.exception("Disk of VM %s could not be asked for", inst.id)
             return None
 
-    def _report_unsaved(self, job_id: Any, message: str) -> None:
-        if str(job_id) not in self._reported_unsaved:
-            self._reported_unsaved.add(str(job_id))
+    async def _report_unsaved(
+        self, job_id: Any, message: str | None, *, reported: Any
+    ) -> None:
+        """Name a Job's unsaved VM or disk once, and remember that in its record.
+
+        Without a message somebody else has named it already.
+        """
+        if reported or str(job_id) in self._reported_unsaved:
+            return
+        self._reported_unsaved.add(str(job_id))
+        if message is not None:
             logger.warning(message, job_id)
+        try:
+            await self._db.merge_vm_context(str(job_id), {"unsaved_reported": True})
+        except Exception:
+            logger.exception("Could not note the warning about job %s", job_id)
 
     def _store_configured(self) -> bool:
         """A store that is down for now is configured; its save has only failed."""
@@ -654,7 +715,8 @@ class VMInstanceManager:
     async def record_attempt(self, inst: Instance) -> None:
         """Persist an incremented snapshot-attempt counter to the bound VM ctx.
 
-        For an ended Job also when the next try is due.
+        For an ended Job also when the next try is due. A Job that waits drops
+        what the tries after an earlier end left in the record.
         """
         if _is_stateless_instance(inst):
             return
@@ -669,6 +731,8 @@ class VMInstanceManager:
             updates = failed_save(
                 tries, inst.metadata.get("claim_digest"), now=time.time()
             )
+        elif inst.metadata.get("scope") == "job":
+            updates = failed_waiting_save(tries)
         permit = inst.metadata.get("_completion_lifecycle_permit")
         if isinstance(
             permit, LifecycleActionPermit
@@ -706,7 +770,9 @@ class VMInstanceManager:
         )
         if freed and self._is_ended_job(inst):
             # The reaper's own warning names it; the kept-disk sweep need not.
-            self._reported_unsaved.add(str(inst.bound_to))
+            await self._report_unsaved(
+                inst.bound_to, None, reported=inst.metadata.get("unsaved_reported")
+            )
         return freed
 
     async def resume_pending_cleanup(self, inst: Instance) -> str:
@@ -960,7 +1026,12 @@ class VMInstanceManager:
                 )
 
             ok = False
-            if not is_thread:
+            ended_job = self._is_ended_job(inst)
+            whole = not is_thread and (ended_job or self._whole_save_is_due(inst))
+            if whole and not ended_job:
+                self._whole_saves_left -= 1
+                self._whole_saved_at[str(bound)] = self._clock()
+            if whole:
                 try:
                     async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
                         ok = await save_job_vm(
@@ -975,7 +1046,9 @@ class VMInstanceManager:
                     logger.exception("Whole save failed for VM of job %s", bound)
             # An ended Job's disk goes with this save, so it must be the whole
             # one. The others keep their disk, and an ordinary save is enough.
-            if not ok and not self._is_ended_job(inst):
+            if not ok and not ended_job:
+                if whole:
+                    await self._pause_whole_save(inst, identity)
                 async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
                     ok = await self._snapshot.capture_vm_snapshot(
                         job_id=bound,
@@ -1035,6 +1108,20 @@ class VMInstanceManager:
         except Exception:
             logger.exception("Snapshot failed for VM %s (bound=%s)", inst.id, bound)
             return None
+
+    async def _pause_whole_save(
+        self, inst: Instance, identity: VMTeardownIdentity
+    ) -> None:
+        """It can take minutes, so a failed one is not repeated in every pass."""
+        try:
+            await self._merge_vm_record(
+                "job",
+                str(inst.bound_to),
+                identity,
+                failed_whole_save(inst.metadata.get("claim_digest"), now=time.time()),
+            )
+        except Exception:
+            logger.exception("Could not note the failed save of VM %s", inst.id)
 
     async def restore(self, inst: Instance, snapshot_ref: str) -> None:
         # The suspension service dispatches to the right backend based
@@ -1129,11 +1216,19 @@ class VMInstanceManager:
                         bound,
                         entity_type=owner_kind,
                     )
+            left_open = inst.metadata.get("open_vm_delete")
             if (
-                not purge_disk
+                stop_without_guest
+                and left_open
                 and self._is_ended_job(inst)
-                and inst.metadata.get("open_vm_delete") != "keep"
+                and await self._workspace_recovery_store.withdraw_unsent_job_vm_delete(
+                    str(bound), identity
+                )
             ):
+                # Given up now. What was planned before was never sent: a purge
+                # that may not go on, or a keep that no Delete would accept.
+                left_open = None
+            if not purge_disk and self._is_ended_job(inst) and left_open != "keep":
                 cleanup = await self._admit_ended_job_keep(inst, identity, permit)
             else:
                 cleanup = await self._admit_destructive_cleanup(
@@ -1246,7 +1341,8 @@ class VMInstanceManager:
           Kubernetes accepted a delete, not when the machine is gone. A VM
           whose guest does not answer is stopped from outside.
         - A purge that is done, VM and disk proven gone, is closed.
-        - A delete that was never sent is taken back once its owner went on.
+        - A delete that was never sent is taken back once its owner went on,
+          or when its owner is an ended Job whose disk may not go.
 
         A purge that took the VM but not the disk of an owner that went on is
         never repeated: the disk holds its work. It is named once in the log.
@@ -1288,7 +1384,9 @@ class VMInstanceManager:
             return False
         retiring = row["vm_status"] in RETIRING_VM_STATUSES
         if not retiring and await store.withdraw_unsent_lifecycle_vm_delete(
-            row["id"], purge_disk=purge_disk
+            row["id"],
+            purge_disk=purge_disk,
+            store_configured=self._store_configured(),
         ):
             logger.info(
                 "VM clean-up %s of %s %s was never sent and is taken back: its "
@@ -1501,9 +1599,9 @@ class VMInstanceManager:
                                JOIN vm_resource_cleanup_stop_receipts s
                                  ON s.cleanup_admission_id=a.id
                                WHERE a.owner_kind='job' AND a.owner_id=jobs.id
-                                 AND a.source='lifecycle_vm_delete'
+                                 AND a.source<>ALL($5::text[])
                                  AND s.stop_evidence->>'pvc_disposition'='retained'
-                           ) AS kept_while_waiting,
+                           ) AS delete_refused,
                            EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a
                                WHERE a.owner_kind='job' AND a.owner_id=jobs.id
                                  AND a.source='lifecycle_vm_kept_disk'
@@ -1530,6 +1628,7 @@ class VMInstanceManager:
                     ["", *_TORN_DOWN_VM_STATUSES, *_PARKED_VM_STATUSES],
                     after,
                     WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
+                    list(_KEEPS_THAT_DELETE_ACCEPTS),
                 )
             found += page or []
             if len(page or []) < 100:
@@ -1590,15 +1689,18 @@ class VMInstanceManager:
                 )
                 != "purge"
             ):
-                self._report_unsaved(
+                await self._report_unsaved(
                     job_id,
                     "Rootdisk of ended job %s is kept: it is not proven that its "
                     "files were saved. "
                     + (
-                        # PostgreSQL accepts no Delete after such a clean-up.
-                        "It was kept while the Job waited, so it cannot be freed yet"
-                        if row.get("kept_while_waiting")
+                        "It cannot be freed yet: an earlier clean-up kept it in a way "
+                        "that Delete does not accept"
+                        if row.get("delete_refused")
                         else "Delete the Job to free it"
+                    ),
+                    reported=_coerce_jsonb(row.get("vm_context")).get(
+                        "unsaved_reported"
                     ),
                 )
                 continue
@@ -1985,10 +2087,10 @@ class VMInstanceManager:
                     "ide_session_status": _coerce_jsonb(ctx.get("ide_session")).get(
                         "status"
                     ),
-                    "ended_job": (
+                    "job_saves": (
                         self._ended_job_state(ctx, r.get("other_writers"))
                         if r.get("status") in _TERMINAL_JOB_STATUSES
-                        else {}
+                        else waiting_save_state(ctx)
                     ),
                 }
             )
@@ -2022,6 +2124,9 @@ class VMInstanceManager:
             "snapshot_attempts": save_tries(context),
             "save_retry_at": _coerce_jsonb(context.get("vm")).get("save_retry_at"),
             "claim_digest": claim_digest(context),
+            "unsaved_reported": _coerce_jsonb(context.get("vm")).get(
+                "unsaved_reported"
+            ),
             "terminal_marker": context.get("_job_terminal_vm_cleanup") is not None,
         }
 
@@ -2060,7 +2165,7 @@ class VMInstanceManager:
             # Reap-path inputs (mirror WorkspaceInstanceManager).
             "last_snapshot_turns": vm_ctx.get("last_snapshot_turns"),
             "snapshot_attempts": vm_ctx.get("snapshot_attempts") or 0,
-            **(row.get("ended_job") or {}),
+            **(row.get("job_saves") or {}),
         }
         if self._completion_lifecycle is not None:
             metadata.update(

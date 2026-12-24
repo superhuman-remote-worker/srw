@@ -140,6 +140,7 @@ from orchestrator.routers.tables import TablesDependencies, router as tables_rou
 from orchestrator.security import access
 from orchestrator.services import (
     expert_catalog,
+    snapshot_service as snapshot_service_module,
     vm_workspace_recovery_store as vm_workspace_recovery_store_module,
 )
 from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
@@ -460,7 +461,8 @@ def configure_process_routers(resources: ApplicationResources) -> None:
     vm_workspace_cleanup_authority_routes.configure(
         store_factory=lambda: vm_workspace_recovery_store_module.VMWorkspaceRecoveryStore(
             resources.postgres_db
-        )
+        ),
+        snapshot_store=lambda: snapshot_service_module.snapshot_service,
     )
     vm_creation_retry_authority_routes.configure(
         store_factory=lambda: VMCreationRetryStore(resources.postgres_db)

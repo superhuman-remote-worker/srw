@@ -3705,6 +3705,11 @@ async def archive_and_cleanup_workspace(
                     raise RuntimeError(
                         "terminal VM rootdisk belongs to idle review release"
                     )
+                if by_person:
+                    # What the reaper only planned must not hold this one.
+                    await recovery_store.withdraw_unsent_job_vm_delete(
+                        entity_id, teardown_identity
+                    )
                 # The reaper gave this VM up and stopped in between. Its keep
                 # is finished as a keep, whatever a purge would be allowed.
                 keep_open = (
@@ -3772,11 +3777,18 @@ async def archive_and_cleanup_workspace(
                         went = await vm_provisioner.rootdisk_went_with_vm(
                             "job", entity_id
                         )
-                        await postgres_db.merge_vm_context_if_provision_generation(
-                            entity_id,
-                            teardown_identity.provision_generation,
-                            {"status": "deleted", "rootdisk": None if went else "kept"},
+                        noted = (
+                            await postgres_db.merge_vm_context_if_provision_generation(
+                                entity_id,
+                                teardown_identity.provision_generation,
+                                {
+                                    "status": "deleted",
+                                    "rootdisk": None if went else "kept",
+                                },
+                            )
                         )
+                        if not noted:
+                            raise RuntimeError("kept Job VM rootdisk was not recorded")
                     if disposition in {"completed", "identity_superseded"}:
                         await complete_vm_cleanup_permit(
                             recovery_store,

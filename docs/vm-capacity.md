@@ -247,6 +247,10 @@ purge receipt from the original controller namespace and cluster. An unfinished
 controller cleanup child or a disk consumer keeps deletion pending. Prior stop
 receipts and released reservations remain immutable audit evidence.
 
+The snapshot of a VM holds `/home/agent-host/` and `/usr/local/`, without
+`node_modules`, caches and files that look like credentials. Files in `/opt`,
+`/srv`, `/etc` or `/root` are not in the snapshot and go with the disk.
+
 Roll out the updated VM Controller and its namespaced VM/Pod-finalizer patch
 permissions before the Orchestrator with migrations 0333 and 0334. Older or
 rerouted controllers cannot supply the required proof. When cleanup stays held,
