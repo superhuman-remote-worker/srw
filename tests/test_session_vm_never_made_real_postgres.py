@@ -475,7 +475,7 @@ async def test_a_late_vm_that_took_an_older_disk_over_stays(db, monkeypatch):
     )
     installation.cluster.make_vm_with_its_disk(thread_id, generation, found=True)
 
-    assert await installation.prove(thread_id) == "pending"
+    assert await installation.prove(thread_id) == "held"
 
     assert installation.cluster.deleted == []
     assert installation.cluster.disk(thread_id) is not None
