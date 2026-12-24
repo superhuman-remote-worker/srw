@@ -348,7 +348,7 @@ class TestWhatAFormMustKnow:
             words = finished.pop("barge_in")["backchannels"]
             told = dict(said[language])
             assert told.pop("backchannels") == words
-            assert told == {name: finished[name] for name in told} and len(told) == 5
+            assert told == {name: finished[name] for name in told} and len(told) == 7
 
     @pytest.mark.asyncio
     async def test_the_room_a_save_warns_with(self, ask):
