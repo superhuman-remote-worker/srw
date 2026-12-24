@@ -1,0 +1,49 @@
+{
+  "order": [
+    "checker",
+    "explorer"
+  ],
+  "subagents": {
+    "default": null,
+    "llm": {
+      "model": "golden-model-c"
+    },
+    "roster": {
+      "checker": {
+        "_ref": "22222222-2222-4222-8222-222222222222",
+        "_ref_kind": "db",
+        "_ref_name": "price-checker",
+        "agent_id": "checker",
+        "description": "The stored expert price-checker.",
+        "display_name": "Price Checker",
+        "llm": {
+          "model": "golden-model-c",
+          "temperature": 0.7
+        },
+        "tags": [
+          "worker"
+        ],
+        "tools": {
+          "research": [
+            "web_search"
+          ]
+        }
+      },
+      "explorer": {
+        "_deployment_dir": "config/subagents/explorer",
+        "_ref": "subagents/explorer",
+        "_ref_kind": "library",
+        "llm": {
+          "model": "golden-model-c",
+          "temperature": 0.0
+        }
+      }
+    }
+  },
+  "voice": {
+    "refused": "This expert has no live voice: a live job's expert names one subagent roster entry with driver: live"
+  },
+  "warnings": [
+    "subagents.roster.voice: $ref '33333333-3333-4333-8333-333333333333' has no prefetched row (only the orchestrator resolves stored Expert definitions) — entry dropped"
+  ]
+}
