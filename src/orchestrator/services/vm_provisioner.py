@@ -4453,7 +4453,8 @@ class VMProvisioner:
         not make is kept, and a VM that would take it along is not deleted.
 
         Says what became of the disk: ``gone``, or the UID of the one that stays.
-        None: nothing is proven, ask again.
+        None: nothing is proven, ask again. Raises ``VMTakesDiskAlong`` when that
+        does not help.
         """
         from orchestrator.services import vm_thread_legacy_absence as legacy_absence
         from orchestrator.services.vm_workspace_recovery_store import (
@@ -4501,11 +4502,20 @@ class VMProvisioner:
                 return None
         if stays and before.disposition == "present":
             owned = self._owns_disk(before)
-            if owned is not False:
-                self._report_owned_disk(
-                    entity_type, owner_id, generation, known=owned is True
-                )
+            if owned is None:
+                self._report_owned_disk(entity_type, owner_id, generation, known=False)
                 return None
+            if owned:
+                self._report_outside_stop(
+                    generation,
+                    "late_owner",
+                    "VM of %s %s was made late, on a disk that is not of its "
+                    "creation. It is not deleted, because its disk may go with it: "
+                    "copy the files out, then delete the VM",
+                    entity_type,
+                    owner_id,
+                )
+                raise legacy_absence.VMTakesDiskAlong
         # The admission names no VM, so the delete does not either. The
         # controller deletes only a VM of this generation, by its observed UID.
         if not await self._delete_vm_with_identity(

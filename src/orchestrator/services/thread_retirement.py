@@ -57,6 +57,7 @@ from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
 from orchestrator.services.vm_thread_legacy_absence import (
+    VM_TAKES_DISK_ALONG_MESSAGE,
     job_without_failed_vm,
     settle_legacy_failed_vm_absence,
 )
@@ -2652,23 +2653,26 @@ async def _end_thread_flow_owned(
         # Begin could retire. Prove that generation empty and drop the marker
         # first; until then End refuses rather than strand the agent Pod.
         legacy_vm_thread = await postgres_db.get_thread(thread_id)
-        if (
-            isinstance(legacy_vm_thread, Mapping)
-            and await settle_legacy_failed_vm_absence(
+        if isinstance(legacy_vm_thread, Mapping):
+            absence = await settle_legacy_failed_vm_absence(
                 legacy_vm_thread,
                 store=postgres_db,
                 vm_provisioner=vm_provisioner,
                 logger=logger,
             )
-            == "pending"
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "pinned_retirement_conflict",
-                    "reason": "legacy_vm_absence_pending",
-                },
-            )
+            if absence in ("pending", "held"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "pinned_retirement_conflict",
+                        "reason": "legacy_vm_absence_pending",
+                        **(
+                            {"message": VM_TAKES_DISK_ALONG_MESSAGE}
+                            if absence == "held"
+                            else {}
+                        ),
+                    },
+                )
         retirement = await _begin_pinned_thread_retirement(
             thread_id,
             permanent=permanent,

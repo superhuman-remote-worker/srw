@@ -78,6 +78,7 @@ from orchestrator.services.job_vm_final_save import (
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
 from orchestrator.services.vm_provisioning_cleanup import job_waits_for_its_old_vm
 from orchestrator.services.vm_thread_legacy_absence import (
+    VM_TAKES_DISK_ALONG_MESSAGE,
     FailedVMNotSettled,
     job_without_failed_vm,
 )
@@ -1736,6 +1737,11 @@ class JobControlOperations:
                 raise HTTPException(
                     status_code=409,
                     detail={
+                        "code": "vm_stop_needs_help",
+                        "message": VM_TAKES_DISK_ALONG_MESSAGE,
+                    }
+                    if exc.held
+                    else {
                         "code": "vm_stop_unproven",
                         "message": _VM_NEVER_MADE_MESSAGE,
                     },

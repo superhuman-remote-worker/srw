@@ -314,6 +314,7 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
+    from fastapi import HTTPException
     from orchestrator import main
     from orchestrator.application import controls
     from orchestrator.services import agent_provisioner as agent_module
@@ -372,6 +373,21 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     legacy._first_seen[(thread_id, generation)] -= (
         legacy.LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS
     )
+    # A person who ends it reads what helps, if waiting does not.
+    controller.prove_legacy_vm_absent.side_effect = legacy.VMTakesDiskAlong
+    with pytest.raises(HTTPException) as refused:
+        await dependencies.thread_retirement_operations().end_thread_flow(
+            thread_id,
+            dict(await db.get_thread(thread_id)),
+            permanent=False,
+            force=True,
+        )
+    assert refused.value.status_code == 409
+    assert refused.value.detail["reason"] == "legacy_vm_absence_pending"
+    assert "An operator has to" in refused.value.detail["message"]
+    assert (await db.get_thread(thread_id))["runtime_retirement_token"] is None
+    controller.prove_legacy_vm_absent.side_effect = None
+    controller.prove_legacy_vm_absent.reset_mock()
     assert await detector.retire_orphaned_pinned_runtime(
         candidate, dependencies=dependencies
     )

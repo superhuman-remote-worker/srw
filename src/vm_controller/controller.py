@@ -1085,6 +1085,8 @@ class VMController:
     _guest_stop_observer: GuestStopObserver | None = None
     # The UIDs of deleted VMs, by name, that were named for not going away.
     _late_shutdowns: dict[str, str] | None = None
+    # The UIDs of claims that were named for not being of their DataVolume.
+    _foreign_claims: set[str] | None = None
 
     def __init__(self):
         self.nc = None  # NATS client (when transport includes nats)
@@ -5736,6 +5738,26 @@ class VMController:
                 return None
             raise
 
+    def _name_foreign_claim(self, name: str, claim: object, volume: object) -> None:
+        """Say once why a disk is not taken for the one of its creation."""
+        uid = _metadata_value(claim, "uid")
+        if self._foreign_claims is None:
+            self._foreign_claims = set()
+        if uid in self._foreign_claims:
+            return
+        self._foreign_claims.add(uid)
+        marks = _metadata_value(claim, "annotations")
+        log.warning(
+            "Claim %s (UID %s) was not made for its DataVolume (UID %s): it names %s. "
+            "Somebody put it there, so its files are not of this creation, and it is "
+            "not deleted as a leftover",
+            name,
+            uid,
+            _metadata_value(volume, "uid"),
+            (marks.get(_CLAIM_MADE_FOR) if isinstance(marks, Mapping) else None)
+            or "none",
+        )
+
     async def _rootdisk_made_by(
         self, name: str, pvc_uid: str | None, vm: Mapping[str, object] | None = None
     ) -> dict[str, str]:
@@ -5758,6 +5780,7 @@ class VMController:
         if volume is None or claim is None or _metadata_value(claim, "uid") != pvc_uid:
             return {}
         if not _claim_made_for(claim, volume):
+            self._name_foreign_claim(name, claim, volume)
             return {"rootdisk_made_by": "unmarked"}
         metadata = volume.get("metadata") or {}
         made_by = (metadata.get("annotations") or {}).get(

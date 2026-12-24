@@ -208,7 +208,7 @@ async def ensure_session_workspace(
             vm_provisioner=getattr(suspension, "_vm_provisioner", None),
             logger=logger,
         )
-        if absence == "pending":
+        if absence in ("pending", "held"):
             return EnsureResult(EnsureOutcome.PENDING, status="restoring")
         if absence == "proven":
             thread = await db.get_thread(thread_id)

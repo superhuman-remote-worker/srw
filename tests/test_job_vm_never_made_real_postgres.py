@@ -46,6 +46,7 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     postgres_db_fixture,  # noqa: F401
     profiled_idle_image_policy,  # noqa: F401
 )
+from vm_controller import controller as controller_module
 
 db = _db_fixture
 
@@ -313,6 +314,35 @@ async def test_a_vm_that_appears_late_goes_first(
     assert job.disk_uid == disk or before == "nothing"
 
     await _goes_on(job, then, tmp_path, before, disk)
+
+
+@pytest.mark.asyncio
+@THEN
+async def test_a_late_vm_on_files_that_were_put_back_needs_an_operator(
+    db, monkeypatch, tmp_path, then
+):
+    """No time makes this better, so the person is not told to wait."""
+    monkeypatch.setattr(controller_module, "VM_PERSISTENT_ROOTDISK", False)
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "false")
+    job = await _job(db, monkeypatch)
+    repaired = job.breaks("never_sent")
+    generation = await job.fails_to_start()
+    repaired()
+    job.cluster.make_disk(job.owner, None)
+    job.cluster.make_vm_with_its_disk(job.owner, generation)
+    job.cluster.put_claim_back(job.owner)
+    files = job.disk_uid
+
+    for _ in range(2):
+        status, detail = await job.goes_on(then, tmp_path)
+        assert (status, detail["code"]) == (409, "vm_stop_needs_help")
+        assert "An operator has to" in detail["message"]
+        assert "minutes" not in detail["message"]
+    await job.background()
+    assert job.cluster.deleted == [] and job.disk_uid == files
+
+    job.cluster.operator_deletes_vm(job.owner)
+    await _goes_on(job, then, tmp_path, "nothing", None)
 
 
 @pytest.mark.asyncio

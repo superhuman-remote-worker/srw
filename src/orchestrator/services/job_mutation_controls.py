@@ -33,7 +33,10 @@ from orchestrator.services.job_delete_check import JobDeleteRefused
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
 from orchestrator.services.job_vm_final_save import JobVMCleanupStuck, JobVMSaveDue
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
-from orchestrator.services.vm_thread_legacy_absence import FailedVMNotSettled
+from orchestrator.services.vm_thread_legacy_absence import (
+    VM_TAKES_DISK_ALONG_MESSAGE,
+    FailedVMNotSettled,
+)
 from orchestrator.services.vm_workspace_policy import vm_needs_release
 from orchestrator.services.completion_teardown_replay import (
     CancelledContainerCompletionReplay,
@@ -137,6 +140,14 @@ _VM_STOP_NEEDS_HELP_MESSAGES = {
 
 def _workspace_not_released(job_id: str, exc: Exception) -> HTTPException:
     """The answer of a Delete that could not release the job's workspace."""
+    if isinstance(exc, FailedVMNotSettled) and exc.held:
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "vm_stop_needs_help",
+                "message": VM_TAKES_DISK_ALONG_MESSAGE,
+            },
+        )
     if isinstance(exc, FailedVMNotSettled):
         return HTTPException(
             status_code=503,

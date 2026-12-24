@@ -62,6 +62,8 @@ from shared.workspace_upgrade import VM_UPGRADE_SOURCE_KEY
 __all__ = [
     "DISK_STAYS",
     "FailedVMNotSettled",
+    "VMTakesDiskAlong",
+    "VM_TAKES_DISK_ALONG_MESSAGE",
     "LEGACY_VM_ABSENCE_CLEANUP_SOURCE",
     "LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS",
     "admit_disk_of_absent_vm",
@@ -117,7 +119,14 @@ _CLOCKS_APART_S = 60
 # for that generation was sent before this time.
 _first_seen: dict[tuple[str, str], float] = {}
 
-LegacyAbsenceOutcome = Literal["not_applicable", "pending", "proven"]
+LegacyAbsenceOutcome = Literal["not_applicable", "pending", "held", "proven"]
+
+#: What the person reads when the outcome is ``held``.
+VM_TAKES_DISK_ALONG_MESSAGE = (
+    "The VM was made late, on a disk that may hold other files. The disk would be "
+    "deleted with the VM, so nothing was deleted. An operator has to copy the files "
+    "out and delete the VM. Then try again."
+)
 
 
 def _object(value: Any) -> Mapping[str, Any]:
@@ -191,8 +200,19 @@ _GENERATION = {
 }
 
 
+class VMTakesDiskAlong(RuntimeError):
+    """A late VM owns a disk that its creation did not make: an operator must act."""
+
+
 class FailedVMNotSettled(RuntimeError):
-    """Not proven yet that nothing is left of a Job's VM that was never made."""
+    """Not proven yet that nothing is left of a Job's VM that was never made.
+
+    ``held``: asking again does not help before an operator has done something.
+    """
+
+    def __init__(self, message: str, *, held: bool = False) -> None:
+        super().__init__(message)
+        self.held = held
 
 
 async def _locked_row(
@@ -449,8 +469,10 @@ async def job_without_failed_vm(
         vm_provisioner=vm_provisioner,
         logger=logging.getLogger(__name__),
     )
-    if outcome == "pending":
-        raise FailedVMNotSettled("it is not proven yet that the VM was never made")
+    if outcome in ("pending", "held"):
+        raise FailedVMNotSettled(
+            "it is not proven yet that the VM was never made", held=outcome == "held"
+        )
     return await store.get_job(str(job["id"])) if outcome == "proven" else job
 
 
@@ -468,6 +490,7 @@ async def settle_legacy_failed_vm_absence(
     ``not_applicable``: the row is not an open pinned life, or a Job, with such a
     marker.
     ``pending``: not proven yet; End must refuse and a later attempt retries.
+    ``held``: the same, and no attempt succeeds before an operator has acted.
     ``proven``: the marker is gone, and the owner has no VM now, or the one it
     had before.
     """
@@ -530,9 +553,12 @@ async def settle_legacy_failed_vm_absence(
             generation,
         )
         return "pending"
-    disk = await vm_provisioner.prove_legacy_vm_absent(
-        owner_id, entity_type=owner_kind, provision_generation=generation
-    )
+    try:
+        disk = await vm_provisioner.prove_legacy_vm_absent(
+            owner_id, entity_type=owner_kind, provision_generation=generation
+        )
+    except VMTakesDiskAlong:
+        return "held"
     if not disk:
         logger.warning(
             "%s %s keeps its legacy failed VM marker: the controller has not "

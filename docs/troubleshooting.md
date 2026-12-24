@@ -942,6 +942,29 @@ session.
 Put a claim or a disk back only while no VM of this Job or session is being made, for
 example after **End**. Otherwise the VM can start on it before its files are complete.
 
+## A Job or session can't be deleted: its VM was made late
+
+**Symptom.** Resume or Delete of a Job, or End or Delete of a session, answers:
+**The VM was made late, on a disk that may hold other files. The disk would be
+deleted with the VM, so nothing was deleted. An operator has to copy the files out
+and delete the VM. Then try again.** Waiting does not help.
+
+**Cause.** The VM appeared after its creation had already counted as failed, on a
+disk that this creation did not make. Mostly somebody put a claim back under the
+name of the disk at that moment. The log of the VM controller then names the claim:
+`was not made for its DataVolume`. The disk belongs to the VM and is deleted with it.
+
+**Fix.** Stop the VM, copy the files out in a pod of your own that mounts the claim,
+and check the copy. Then delete the VM. This deletes the disk too:
+
+```bash
+virtctl -n srw stop agent-vm-<id>
+kubectl -n srw delete vm agent-vm-<id>
+```
+
+After that the Delete of the Job, or the End or Delete of the session, finishes. A
+Job that is resumed gets a new, empty disk.
+
 ## A Job shows "Workspace start needs attention"
 
 **Symptom.** A Job whose workspace was asleep was resumed, or its IDE was

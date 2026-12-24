@@ -155,6 +155,11 @@ class Namespace:
             }
         ]
 
+    def operator_deletes_vm(self, owner):
+        """Its disk goes with it, if it is the VM's own."""
+        self.machines_stop()
+        self._delete("virtualmachines", f"agent-vm-{owner}")
+
     def machines_stop(self):
         for key in [key for key in self.objects if key[0] == "pod"]:
             del self.objects[key]
@@ -480,10 +485,12 @@ async def test_a_late_vm_that_took_an_older_disk_over_stays(db, monkeypatch):
 @pytest.mark.parametrize("made_for", [None, "the-dv-before"])
 @pytest.mark.parametrize("made_at", ["2026-12-24T07:00:00Z", "2026-12-24T08:00:05Z"])
 async def test_a_late_vm_that_was_given_the_claim_of_somebody_stays(
-    db, monkeypatch, made_for, made_at
+    db, monkeypatch, caplog, made_for, made_at
 ):
     """The DataVolume is of this VM, and the files are not. A claim that was put
-    back is as old as the moment when that was done, so its age says nothing."""
+    back is as old as the moment when that was done, so its age says nothing.
+
+    Waiting does not help here, and both logs say once what does."""
     monkeypatch.setattr(controller_module, "VM_PERSISTENT_ROOTDISK", False)
     monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "false")
     installation, thread_id, generation, _agent = await _never_made(
@@ -496,10 +503,21 @@ async def test_a_late_vm_that_was_given_the_claim_of_somebody_stays(
     claim = cluster.put_claim_back(thread_id, made_for=made_for)
     claim["creationTimestamp"] = made_at
 
-    assert await installation.prove(thread_id) == "pending"
+    for _ in range(2):
+        assert await installation.prove(thread_id) == "held"
 
     assert cluster.deleted == []
     assert cluster.disk(thread_id)["metadata"]["uid"] == claim["uid"]
+    said = [record.getMessage() for record in caplog.records]
+    (why,) = [line for line in said if claim["uid"] in line]
+    assert volume["metadata"]["uid"] in why and (made_for or "names none") in why
+    (what,) = [line for line in said if "copy the files out" in line]
+    assert thread_id in what
+
+    # The operator has the files, and deletes the VM.
+    cluster.operator_deletes_vm(thread_id)
+    assert await installation.prove(thread_id) == "proven"
+    await _end(db, installation, thread_id, permanent=made_for is None)
 
 
 @pytest.mark.asyncio

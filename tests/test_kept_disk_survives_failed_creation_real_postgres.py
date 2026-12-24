@@ -364,7 +364,7 @@ async def test_a_late_vm_that_would_take_the_disk_along_is_not_deleted(
         "ownerReferences"
     ] = [{"kind": "VirtualMachine", "name": name, "uid": vm["metadata"]["uid"]}]
 
-    assert await session.prove(session.owner) == "pending"
+    assert await session.prove(session.owner) == "held"
 
     assert session.cluster.deleted == [] and session.disk_uid == disk
     assert "its disk may go with it" in caplog.text
