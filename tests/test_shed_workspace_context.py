@@ -55,6 +55,7 @@ async def db(pg_dsn):
                 id uuid PRIMARY KEY,
                 description text,
                 status text NOT NULL,
+                parent_job_id uuid,
                 context jsonb,
                 created_at timestamptz DEFAULT now(),
                 updated_at timestamptz DEFAULT now()
