@@ -136,6 +136,23 @@ async def lab(room, pg):  # noqa: F811
             detail["message"],
         )
 
+    async def reading(live: dict):
+        """The events of a test whose voice never answers, for a reader that
+        stops in the middle."""
+        room.desk.gateway.voices[VOICE].rule = lambda said: hangs()
+        test = await tryout.start_test(
+            tryout.VoiceTestDependencies(
+                db=room.db,
+                gateway=VoiceGatewayClient(),
+                ledger=resources.usage_ledger,
+                tasks=resources.live_tasks,
+            ),
+            live,
+            runs=5,
+            user_id=room.desk.owner,
+        )
+        return test.events()
+
     async def counts() -> dict[str, int]:
         found = {}
         for place, pool in (("app", room.db), ("audit", audit)):
@@ -161,6 +178,7 @@ async def lab(room, pg):  # noqa: F811
             "ask": ask,
             "tried": tried,
             "refused": refused,
+            "reading": reading,
             "counts": counts,
             "used": used,
         }
@@ -387,20 +405,7 @@ class TestTheGatewaysWord:
     @pytest.mark.asyncio
     async def test_a_talk_ends_the_test(self, lab):
         """The talk is started as a page starts one; the test held no place."""
-        lab.gateway.voices[VOICE].rule = lambda said: hangs()
-        dependencies = tryout.VoiceTestDependencies(
-            db=lab.db,
-            gateway=VoiceGatewayClient(),
-            ledger=lab.resources.usage_ledger,
-            tasks=lab.resources.live_tasks,
-        )
-
-        async def begin():
-            return await tryout.start_test(
-                dependencies, draft(model=VOICE), runs=5, user_id=lab.desk.owner
-            )
-
-        reading = (await begin()).events()
+        reading = await lab.reading(draft(model=VOICE))
         assert "started" in await anext(reading)
         assert (await lab.refused(draft()))[:2] == (409, "test_running")
         assert (await lab.desk.start()).status_code == 201
@@ -409,6 +414,14 @@ class TestTheGatewaysWord:
         assert [rest async for rest in reading] == []
         # The talk has the server's one place now.
         assert (await lab.refused(draft()))[:2] == (409, "busy")
+
+    @pytest.mark.asyncio
+    async def test_a_reader_that_stops_between_two_lines_ends_it(self, lab):
+        reading = await lab.reading(draft(model=VOICE))
+        assert "started" in await anext(reading)
+        assert lab.gateway.real.tryouts.running is not None
+        await reading.aclose()
+        await until(lambda: lab.gateway.real.tryouts.running is None)
 
     @pytest.mark.asyncio
     async def test_a_gateway_from_before_and_one_that_goes_away(self, lab, monkeypatch):
