@@ -15,7 +15,11 @@ from uuid import UUID, uuid4, uuid5
 from kubernetes.client import ApiClient
 from kubernetes.client.exceptions import ApiException
 
-from shared.vm_creation_retry import DISK_REFUSALS, canonical_request_digest
+from shared.vm_creation_retry import (
+    DISK_REFUSALS,
+    RETAINED_DISK_GONE,
+    canonical_request_digest,
+)
 from shared.vm_creation_unused_grant import NOT_ATTEMPTED_REASONS
 from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.vm_creation_issuance import (
@@ -525,9 +529,8 @@ class CreationActuator:
     async def refuse_lost_volume(self, row):
         """No VM starts on a disk whose volume is gone; an operator may bring it back.
 
-        Not in ``disk()``: a cancel reads the disk too, and needs no volume. And
-        before its first call: CDI makes the DataVolume of a clone ``Failed``
-        then, which reads there like a disk that is not the right one any more.
+        Before anything else of a step is looked at. ``disk()`` asks the same
+        again, up to the moment when the step is written.
         """
         from vm_controller.controller import _rootdisk_is_lost
 
@@ -539,6 +542,14 @@ class CreationActuator:
             raise CreationUnproven(DISK_UNUSABLE)
 
     async def disk(self, row, *, expected=None, require_attachment=True):
+        """The disk of this creation, if it is still the right one.
+
+        ``expected``: the disk is only looked at, and was recorded as this one if
+        it says so. Without it something is about to be written, and the volume
+        must be there.
+        """
+        from vm_controller.controller import _rootdisk_is_lost
+
         request = row["request"]
         binding = request.get("workspace_storage")
         from shared.vm_creation_lineage import disk_owner
@@ -556,12 +567,15 @@ class CreationActuator:
                 or str(UUID(metadata.get("uid", ""))) != metadata.get("uid")
             ):
                 raise CreationUnproven("retained_disk_changed")
+        lost = pvc is not None and _rootdisk_is_lost(pvc)
+        failed = dv is not None and dv.get("status", {}).get("phase") == "Failed"
         if dv is not None:
             meta = dv.get("metadata", {})
             labels = meta.get("labels", {})
             if (
                 meta.get("deletionTimestamp")
-                or dv.get("status", {}).get("phase") == "Failed"
+                or failed
+                and not lost
                 or labels.get("srw.io/owner-kind") != row.get("owner_kind", "job")
                 or labels.get("srw.io/owner-id") != owner
             ):
@@ -587,6 +601,14 @@ class CreationActuator:
                 for ref in meta.get("ownerReferences", [])
             ):
                 raise CreationUnproven("retained_disk_changed")
+            # CDI makes the DataVolume of a clone ``Failed`` when its volume is
+            # gone. A cancel makes no VM and needs no volume.
+            if (
+                lost
+                and row["state"] != "cancel_requested"
+                and (failed or expected is None)
+            ):
+                raise CreationUnproven(DISK_UNUSABLE)
             if self.controller._pvc_is_recovery_pinned(
                 await self.controller._active_recovery_pins(), meta["uid"]
             ):
@@ -635,7 +657,7 @@ class CreationActuator:
             ),
             None,
         )
-        _, dv, pvc = await self.disk(row, expected=disk_evidence)
+        _, dv, pvc = await self.disk(row, expected=disk_evidence or {})
         obj = dv if kind == "rootdisk" else await self.read(kind, values["object_name"])
         if obj is None or (kind == "rootdisk" and pvc is None):
             return None
@@ -1350,8 +1372,14 @@ class CreationActuator:
                     type(exc) is not CreationUnproven
                     or len(exc.args) != 1
                     or type(exc.args[0]) is not str
-                    or exc.args[0] not in NOT_ATTEMPTED_REASONS
                 ):
+                    raise
+                # PostgreSQL has a closed list of reasons for a grant that was
+                # not used. The next try names the lost volume.
+                reason = (
+                    RETAINED_DISK_GONE if exc.args[0] == DISK_UNUSABLE else exc.args[0]
+                )
+                if reason not in NOT_ATTEMPTED_REASONS:
                     raise
                 receipt = grant.get("issuer_receipt")
                 if type(receipt) is not str:
@@ -1363,7 +1391,7 @@ class CreationActuator:
                         effect_nonce=values["effect_nonce"],
                         carrier=carrier,
                         issuer_receipt=receipt,
-                        reason=exc.args[0],
+                        reason=reason,
                     )
                 except Exception:
                     return pending

@@ -300,9 +300,10 @@ async def read_vm_idle_states(
             f"SELECT owner.id,owner.status,owner.execution_lane,owner.{document},"
             f"{retirement_fields}owner.workspace_idle_episode,owner.workspace_idle_revision,"
             f"{retained_prior_episode_proof}"
-            # Why the durable creation of the current VM stopped.
+            # Why the durable creation of the current VM stopped. The kind is not
+            # a parameter: the index of the Sessions is a partial one.
             "(SELECT retry.reason FROM vm_creation_retries retry "
-            f"WHERE retry.owner_kind=$1 AND retry.{owner_kind}_id=owner.id "
+            f"WHERE retry.owner_kind='{owner_kind}' AND retry.{owner_kind}_id=owner.id "
             "AND retry.state='attention' AND retry.provision_generation::text="
             f"owner.{document}->'vm'->>'provision_generation') AS vm_creation_stopped,"
             "op.id AS idle_operation_id,op.phase AS idle_phase,op.episode_id AS idle_episode_id,"

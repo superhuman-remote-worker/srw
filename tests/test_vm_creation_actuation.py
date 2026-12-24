@@ -1507,13 +1507,18 @@ async def test_two_controller_handlers_share_one_stage_nonce(setup):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [None, "import", "clone"])
 async def test_exact_late_vm_adoption_survives_cancel_and_configuration_drift(
-    setup, monkeypatch
+    setup, monkeypatch, lost
 ):
     ctrl, api, authority, payload = setup
     api.lost.add("VirtualMachine")
     for _ in range(3):
         await ctrl._do_create_serialized(payload)
+    if lost:
+        # The cancel needs the VM, to end it, and not the volume.
+        name = "agent-vm-" + payload["job_id"] + "-rootdisk"
+        volume_is(api, name, "Lost", source=lost)
     authority.row["state"] = "cancel_requested"
     authority.deny = True
     monkeypatch.setattr(settings, "VM_STORAGE_CLASS", "changed")
@@ -1778,6 +1783,69 @@ async def test_a_volume_lost_between_two_steps_stops_the_next_one(setup, source)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["import", "clone"])
+@pytest.mark.parametrize("since", ["authorize", "begin-effect"])
+async def test_a_volume_lost_after_the_look_at_it_gets_no_vm(setup, source, since):
+    """Between the look and the write: before the grant, and after it."""
+    ctrl, api, authority, payload = setup
+    name = "agent-vm-" + payload["job_id"] + "-rootdisk"
+    for _ in range(2):
+        await ctrl._do_create_serialized(payload)
+    call = ctrl._workspace_cleanup_authority_request
+
+    async def lost_meanwhile(path, body, *, operation):
+        answer = await call(path, body, operation=operation)
+        if path.endswith("/" + since):
+            volume_is(api, name, "Lost", source=source)
+        return answer
+
+    ctrl._workspace_cleanup_authority_request = lost_meanwhile
+    result = await ctrl._do_create_serialized(payload)
+    assert api.writes == ["Lease", "DataVolume", "Secret"]
+    latest = authority.row["effects"][-1]
+    if since == "authorize":
+        assert result["reason"] == "disk_unusable"
+        assert latest["state"] == "observed"
+    else:
+        # PostgreSQL knows a closed list of reasons for a grant that was not used.
+        assert latest["evidence"] == {
+            "outcome": "not_attempted",
+            "reason": "retained_disk_changed",
+        }
+        authority.row["state"] = "reconciling"
+    ctrl._workspace_cleanup_authority_request = call
+    result = await ctrl._do_create_serialized(payload)
+    assert result["reason"] == "disk_unusable"
+
+    volume_is(api, name, "Bound", source=source)
+    result = await poll_until_terminal(ctrl._do_create_serialized, payload)
+    assert result["status"] == "created"
+    assert api.writes == ["Lease", "DataVolume", "Secret", "VirtualMachine"]
+
+
+@pytest.mark.asyncio
+async def test_a_vm_that_was_sent_on_a_lost_clone_waits_for_the_volume(setup):
+    ctrl, api, authority, payload = setup
+    name = "agent-vm-" + payload["job_id"] + "-rootdisk"
+    api.lost.add("VirtualMachine")
+    for _ in range(3):
+        await ctrl._do_create_serialized(payload)
+    volume_is(api, name, "Lost", source="clone")
+    for _ in range(2):
+        result = await ctrl._do_create_serialized(payload)
+        assert (result["status"], result["reason"]) == (
+            "creation_attention",
+            "disk_unusable",
+        )
+    assert authority.row["effects"][-1]["state"] == "issued"
+
+    volume_is(api, name, "Bound", source="clone")
+    result = await ctrl._do_create_serialized(payload)
+    assert result["status"] == "created"
+    assert api.writes.count("VirtualMachine") == 1
+
+
+@pytest.mark.asyncio
 async def test_another_claim_is_not_named_as_the_lost_disk(setup):
     """An operator who brings this volume back does not bring back the disk."""
     ctrl, api, _, payload = setup
@@ -1787,22 +1855,6 @@ async def test_another_claim_is_not_named_as_the_lost_disk(setup):
     result = await ctrl._do_create_serialized(payload)
     assert result["reason"] == "retained_disk_changed"
     assert api.writes == []
-
-
-@pytest.mark.asyncio
-async def test_the_cancel_of_a_creation_reads_a_lost_disk(setup):
-    """``DispositionResources.check`` reads the disk that a cancel keeps so."""
-    from vm_controller.creation_actuation import CreationActuator
-
-    ctrl, api, authority, _ = setup
-    name, dv_uid, pvc_uid = on_a_kept_disk(setup, bound=False)
-    volume_is(api, name, "Lost")
-    _, dv, pvc = await CreationActuator(ctrl).disk(
-        authority.row,
-        expected={"uid": dv_uid, "pvc_uid": pvc_uid},
-        require_attachment=False,
-    )
-    assert (dv["metadata"]["uid"], pvc["metadata"]["uid"]) == (dv_uid, pvc_uid)
 
 
 @pytest.mark.asyncio

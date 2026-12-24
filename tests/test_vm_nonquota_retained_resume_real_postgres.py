@@ -898,7 +898,9 @@ async def test_a_session_on_a_lost_volume_says_so_and_ends_and_resumes_on_the_sa
     assert api.writes == written
 
     # An End needs no volume. Whoever resumes when it is back has the old disk.
-    retirement = await cleaned_retirement(db, current, permanent=False)
+    retirement = await cleaned_retirement(
+        db, current, permanent=False, vm_was_made=False
+    )
     assert await db.settle_pinned_thread_retirement(
         thread_id,
         token=retirement["token"],

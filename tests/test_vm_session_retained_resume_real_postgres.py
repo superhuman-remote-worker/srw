@@ -1166,11 +1166,13 @@ async def test_native_resume_permanently_ended_before_binding_purges_exact_disk(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["rootdisk", "cloud_init"])
 @pytest.mark.parametrize("permanent", [False, True])
+@pytest.mark.parametrize("volume", ["there", "lost import", "lost clone"])
 async def test_partial_resumed_creation_retains_root_and_settles_current_actor(
-    db, monkeypatch, controller_setup, stage, permanent
+    db, monkeypatch, controller_setup, stage, permanent, volume
 ):
     from copy import deepcopy
     from kubernetes.client.exceptions import ApiException
+    from tests.test_vm_creation_actuation import volume_is
     from tests.test_vm_unadmitted_waiter_end_real_postgres import (
         _current_zero_arguments,
     )
@@ -1205,6 +1207,14 @@ async def test_partial_resumed_creation_retains_root_and_settles_current_actor(
         *[item["object"] for item in observations.values()],
     ]:
         api.objects[value["kind"], value["metadata"]["name"]] = deepcopy(value)
+    if volume != "there":
+        # An End needs no volume, also when nobody can bring it back.
+        volume_is(
+            api,
+            observations["rootdisk"]["pvc"]["metadata"]["name"],
+            "Lost",
+            source=volume.removeprefix("lost "),
+        )
     deletes = []
 
     def listed(kind):

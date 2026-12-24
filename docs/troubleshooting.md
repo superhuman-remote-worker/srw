@@ -935,6 +935,9 @@ kubectl get pv <volume>
 2. Then press **Resume** for a Job. For a session press **End** and then **Resume**,
    or send a message if it was asleep. The VM starts on the same disk.
 
+If the volume is lost for good, the files on it are gone. **Cancel** the Job, or
+**End** the session, delete it, and go on in a new one. None of this needs the volume.
+
 If the claim reads `Bound` and the disk `Failed`, starting again does not help. Copy
 the files out in a pod of your own that mounts the claim, and go on in a new Job or
 session.
