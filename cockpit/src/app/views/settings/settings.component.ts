@@ -35,9 +35,10 @@ import {
 } from '../../core/models/api.model';
 import {
   voicesForModelId,
-  voiceLanguageTag,
+  voiceOptionLabel,
   ttsBackendForModelId,
   TtsAccountVoice,
+  accountVoiceLabel,
   TtsLibraryVoice,
 } from '../../core/models/tts-voices';
 import { SidebarToggleComponent } from '../../shell/sidebar-toggle/sidebar-toggle.component';
@@ -2446,11 +2447,9 @@ export class SettingsComponent implements OnInit, OnDestroy {
   /** The user's chosen voice ('' = follow the admin/per-language default). */
   readonly ttsVoice = computed(() => this.settingsService.preferences().default_tts_voice ?? '');
 
-  /** Option label for a voice: the raw id plus a language tag when known
-   * (e.g. `af_bella [EN-US]`). The `<option>` value stays the raw id. */
+  /** Option label for a voice. The `<option>` value stays the raw id. */
   voiceOptionLabel(voice: string): string {
-    const tag = voiceLanguageTag(this.ttsModel(), voice);
-    return tag ? `${voice} [${tag}]` : voice;
+    return voiceOptionLabel(this.ttsModel(), voice);
   }
 
   // ── ElevenLabs account voices ─────────────────────────────────────
@@ -2470,13 +2469,9 @@ export class SettingsComponent implements OnInit, OnDestroy {
     () => this.elevenVoices().find((v) => v.id === this.ttsVoice()) ?? null,
   );
 
-  /** Option label for an ElevenLabs voice: name + its own accent/gender labels
-   * (e.g. `Sarah — american · female`) — strictly better than prefix-decoding.
-   * The `<option>` value is the opaque account `voice_id`. */
-  elevenVoiceLabel(v: TtsAccountVoice): string {
-    const tags = [v.labels?.['accent'], v.labels?.['gender']].filter(Boolean).join(' · ');
-    return tags ? `${v.name} — ${tags}` : v.name;
-  }
+  /** Option label for an ElevenLabs voice. The `<option>` value is the opaque
+   * account `voice_id`. */
+  readonly elevenVoiceLabel = accountVoiceLabel;
 
   /** Play the selected voice's hosted `preview_url` (a public ElevenLabs CDN
    * mp3) — a zero-cost audition, distinct from the synth preview which spends

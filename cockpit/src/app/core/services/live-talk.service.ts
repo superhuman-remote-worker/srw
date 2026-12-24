@@ -2,7 +2,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { TranslocoService } from '@jsverse/transloco';
 import { firstValueFrom, retry, throwError, timer } from 'rxjs';
-import { VoiceLive, isGptLive } from '../models/voice.model';
+import { VoiceEngine, VoiceLive, isGptLive } from '../models/voice.model';
 import {
   LiveTalkClient,
   LiveTalkEnd,
@@ -101,7 +101,7 @@ export class LiveTalkService {
     if (this.active()) return;
     let turns = new TalkTurns(0);
     const show = () => this.turns.set(turns.turns);
-    await this.run(null, name, isGptLive('model' in live.engine ? live.engine.model : null), {
+    await this.run(null, name, isGptLive((live.engine as Partial<VoiceEngine>).model), {
       start: (offer) => firstValueFrom(this.api.startVoiceTalk(live, offer)),
       started: ({ delay_s, max_duration_s }) => {
         turns = new TalkTurns(delay_s * 1000);

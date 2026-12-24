@@ -1,0 +1,670 @@
+{
+  "engine": {
+    "type": "object",
+    "properties": {
+      "language": {
+        "enum": [
+          "de",
+          "en"
+        ],
+        "default": "de"
+      },
+      "turn": {
+        "type": "object",
+        "properties": {
+          "vad_confidence": {
+            "type": "number",
+            "minimum": 0.05,
+            "maximum": 0.99,
+            "default": 0.7,
+            "x-srw-group": "Advanced"
+          },
+          "vad_start_secs": {
+            "type": "number",
+            "minimum": 0.05,
+            "maximum": 1.0,
+            "default": 0.2,
+            "x-srw-group": "Advanced"
+          },
+          "vad_stop_secs": {
+            "type": "number",
+            "minimum": 0.05,
+            "maximum": 2.0,
+            "default": 0.2,
+            "x-srw-group": "Advanced"
+          },
+          "vad_min_volume": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "default": 0.6,
+            "x-srw-group": "Advanced"
+          },
+          "smart_turn": {
+            "type": "boolean",
+            "default": true,
+            "x-srw-group": "Advanced"
+          },
+          "smart_turn_stop_secs": {
+            "type": "number",
+            "minimum": 0.3,
+            "maximum": 10.0,
+            "default": 2.0,
+            "description": "The longest wait at a pause."
+          },
+          "speech_timeout_secs": {
+            "type": "number",
+            "minimum": 0.1,
+            "maximum": 5.0,
+            "default": 0.6,
+            "x-srw-group": "Advanced"
+          }
+        },
+        "additionalProperties": false
+      },
+      "barge_in": {
+        "type": "object",
+        "properties": {
+          "min_speech_secs": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 3.0,
+            "default": 0.5
+          },
+          "min_words": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "default": 2
+          },
+          "backchannels": {
+            "type": "array",
+            "maxItems": 300,
+            "items": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "filler": {
+        "type": "string",
+        "maxLength": 80,
+        "description": "Said when it looks something up."
+      },
+      "hold_after_secs": {
+        "type": "number",
+        "minimum": 0.0,
+        "maximum": 60.0,
+        "default": 6.0
+      },
+      "hold_max": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10,
+        "default": 2,
+        "x-srw-group": "Advanced"
+      },
+      "hold_later_secs": {
+        "type": "number",
+        "minimum": 0.0,
+        "maximum": 120.0,
+        "default": 15.0,
+        "x-srw-group": "Advanced"
+      },
+      "hold_phrases": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+          "type": "string",
+          "maxLength": 80,
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      },
+      "hold_longer": {
+        "type": "string",
+        "maxLength": 80
+      },
+      "failed_turn": {
+        "type": "string",
+        "maxLength": 300,
+        "description": "Said when it did not understand."
+      },
+      "failed_talk": {
+        "type": "string",
+        "maxLength": 300,
+        "description": "Said before it ends because it failed."
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "stt",
+      "llm",
+      "tts"
+    ]
+  },
+  "stages": {
+    "stt": {
+      "formats": {
+        "openai-transcriptions": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "settings": {
+              "type": "object",
+              "properties": {
+                "prompt": {
+                  "type": "string",
+                  "maxLength": 4096,
+                  "description": "Words it should know, as a text."
+                },
+                "keywords": {
+                  "type": "array",
+                  "maxItems": 1000,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "pattern": "^[^<>\\r\\n]+$"
+                  },
+                  "description": "Words it should know (gpt-transcribe)."
+                },
+                "temperature": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "x-srw-group": "Advanced"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        },
+        "elevenlabs": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "settings": {
+              "type": "object",
+              "properties": {
+                "keyterms": {
+                  "type": "array",
+                  "maxItems": 1000,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 50,
+                    "minLength": 1,
+                    "pattern": "^[^\\s<>{}\\[\\]\\\\]+( [^\\s<>{}\\[\\]\\\\]+){0,4}$"
+                  },
+                  "description": "Words it should know: up to 5 words and 50 characters each. ElevenLabs charges 20 % more with them."
+                },
+                "no_verbatim": {
+                  "type": "boolean",
+                  "description": "Leave out filler words and false starts."
+                },
+                "temperature": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 2,
+                  "x-srw-group": "Advanced"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        }
+      },
+      "models": [
+        {
+          "model": "faster-whisper-large-v3-turbo",
+          "label": "Faster Whisper large-v3 turbo, on the server in the cellar",
+          "format": "openai-transcriptions",
+          "defaults": {},
+          "not_taken": [
+            "keywords"
+          ],
+          "problem": null,
+          "outside": false
+        },
+        {
+          "model": "gpt-transcribe",
+          "label": "GPT Transcribe",
+          "format": "openai-transcriptions",
+          "defaults": {},
+          "not_taken": [],
+          "problem": null,
+          "outside": true
+        },
+        {
+          "model": "scribe_v3",
+          "label": "ElevenLabs Scribe v3",
+          "format": "elevenlabs",
+          "defaults": {},
+          "not_taken": [],
+          "problem": null,
+          "outside": true
+        }
+      ]
+    },
+    "llm": {
+      "formats": {
+        "openai-chat": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "thinking": {
+              "enum": [
+                "off",
+                "on",
+                "server"
+              ],
+              "default": "off",
+              "description": "server: send nothing about it.",
+              "x-srw-group": "Advanced"
+            },
+            "temperature": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            },
+            "top_p": {
+              "type": "number",
+              "minimum": 0.01,
+              "maximum": 1,
+              "x-srw-group": "Advanced"
+            },
+            "top_k": {
+              "type": "integer",
+              "minimum": 0,
+              "x-srw-group": "Advanced"
+            },
+            "max_output_tokens": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 4096,
+              "default": 300,
+              "description": "The longest reply, in tokens."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        }
+      },
+      "models": [
+        {
+          "model": "gemma-4-12b-it",
+          "label": "Gemma 4 12B Instruct (quantised, for conversations on the phone)",
+          "format": "openai-chat",
+          "defaults": {
+            "thinking": "off",
+            "max_output_tokens": 300,
+            "temperature": 0.3,
+            "top_p": 0.95,
+            "top_k": 64
+          },
+          "not_taken": [],
+          "problem": null,
+          "context_window": 12288,
+          "outside": false
+        },
+        {
+          "model": "qwen-3.8-27b",
+          "label": "Qwen 3.8 27B",
+          "format": "openai-chat",
+          "defaults": {
+            "thinking": "off",
+            "max_output_tokens": 300,
+            "temperature": 0.0
+          },
+          "not_taken": [],
+          "problem": null,
+          "context_window": null,
+          "outside": null
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "label": "GPT-6.2 Sol",
+          "format": "openai-chat",
+          "defaults": {},
+          "not_taken": [],
+          "problem": "'gpt-6.2-sol' takes tools only in OpenAI's Responses format, which the voice gateway does not speak. At OpenAI, GPT-6 Sol and GPT-6 Luna work",
+          "context_window": 400000,
+          "outside": null
+        }
+      ]
+    },
+    "tts": {
+      "formats": {
+        "openai-speech": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "voice": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "voice_label": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "settings": {
+              "type": "object",
+              "properties": {
+                "speed": {
+                  "type": "number",
+                  "minimum": 0.25,
+                  "maximum": 4
+                },
+                "instructions": {
+                  "type": "string",
+                  "maxLength": 4096,
+                  "description": "How it should speak, where the server reads it."
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        },
+        "elevenlabs": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "voice": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "voice_label": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "settings": {
+              "type": "object",
+              "properties": {
+                "stability": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "similarity_boost": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "speed": {
+                  "type": "number",
+                  "minimum": 0.7,
+                  "maximum": 1.2
+                },
+                "style": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "use_speaker_boost": {
+                  "type": "boolean",
+                  "x-srw-group": "Advanced"
+                },
+                "clone_strength": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "x-srw-group": "Advanced"
+                },
+                "apply_text_normalization": {
+                  "enum": [
+                    "auto",
+                    "on",
+                    "off"
+                  ],
+                  "description": "Write out numbers and dates before speaking.",
+                  "x-srw-group": "Advanced"
+                },
+                "seed": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295,
+                  "x-srw-group": "Advanced"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        }
+      },
+      "models": [
+        {
+          "model": "kokoro-82m",
+          "label": "Kokoro 82M",
+          "format": "openai-speech",
+          "defaults": {},
+          "not_taken": [],
+          "problem": null,
+          "outside": false
+        },
+        {
+          "model": "house-voices",
+          "label": "Voices of our own server",
+          "format": "openai-speech",
+          "defaults": {},
+          "not_taken": [],
+          "problem": null,
+          "outside": false
+        },
+        {
+          "model": "eleven_multilingual_v2",
+          "label": "ElevenLabs Multilingual v2",
+          "format": "elevenlabs",
+          "defaults": {
+            "voice": "EXAVITQu4vr4xnSDxMaL"
+          },
+          "not_taken": [
+            "clone_strength",
+            "language"
+          ],
+          "problem": null,
+          "outside": true
+        },
+        {
+          "model": "eleven_v4_turbo",
+          "label": "ElevenLabs v4 Turbo",
+          "format": "elevenlabs",
+          "defaults": {},
+          "not_taken": [
+            "speed",
+            "style",
+            "use_speaker_boost"
+          ],
+          "problem": null,
+          "outside": true
+        }
+      ]
+    }
+  },
+  "gateways": [
+    {
+      "label": "Voice gateway of the Grand Hotel",
+      "models": [
+        {
+          "id": "cascade-hotel-evening",
+          "label": "Evening voice of the Grand Hotel",
+          "description": "Calm and slow, for the evening shift",
+          "engine": {
+            "language": "en",
+            "turn": {
+              "vad_confidence": 0.7,
+              "vad_start_secs": 0.2,
+              "vad_stop_secs": 0.2,
+              "vad_min_volume": 0.6,
+              "smart_turn": true,
+              "smart_turn_stop_secs": 2.5,
+              "speech_timeout_secs": 0.6
+            },
+            "barge_in": {
+              "min_speech_secs": 0.5,
+              "min_words": 2,
+              "backchannels": []
+            },
+            "filler": "One moment.",
+            "hold_after_secs": 6.0,
+            "hold_max": 2,
+            "hold_later_secs": 15.0,
+            "hold_phrases": [
+              "Just a moment longer, please.",
+              "I'm almost there.",
+              "I should have your answer in just a moment.",
+              "Thanks for your patience, just a moment more."
+            ],
+            "hold_longer": "This is taking a little longer, please stay on the line.",
+            "failed_turn": "Sorry, I didn't catch that, please say it again.",
+            "failed_talk": "Sorry, there is a technical problem. Please try again later.",
+            "stt": {
+              "model": "faster-whisper-large-v3-turbo",
+              "settings": {
+                "prompt": "Beispielhof"
+              }
+            },
+            "llm": {
+              "thinking": "server",
+              "max_output_tokens": 300,
+              "model": "gemma-4-12b-it"
+            },
+            "tts": {
+              "model": "eleven_multilingual_v2",
+              "voice": "7Rk2pXaLmQ9vBcTn4sWd",
+              "settings": {
+                "speed": 0.95
+              }
+            }
+          },
+          "problem": null,
+          "not_copied": [
+            "prompt"
+          ]
+        },
+        {
+          "id": "cascade-workshop",
+          "label": "Workshop, short and quick",
+          "description": null,
+          "engine": null,
+          "problem": null,
+          "not_copied": []
+        }
+      ],
+      "own_voices": true
+    }
+  ],
+  "sentences": {
+    "de": {
+      "filler": "Einen Moment, ich schaue nach.",
+      "hold_phrases": [
+        "Einen kleinen Moment noch, bitte.",
+        "Ich bin gleich so weit.",
+        "Ich habe gleich eine Antwort für Sie.",
+        "Danke für Ihre Geduld, nur noch einen Moment."
+      ],
+      "hold_longer": "Es dauert leider etwas länger, bitte bleiben Sie dran.",
+      "failed_turn": "Das habe ich gerade nicht verstanden, bitte noch einmal.",
+      "failed_talk": "Entschuldigung, es gibt eine Störung. Bitte versuchen Sie es später noch einmal.",
+      "backchannels": [
+        "ja",
+        "jaja",
+        "ja ja",
+        "jo",
+        "joa",
+        "jep",
+        "jup",
+        "mhm",
+        "mh",
+        "hm",
+        "hmm",
+        "aha",
+        "achso",
+        "ach so",
+        "okay",
+        "ok",
+        "genau",
+        "gut",
+        "richtig",
+        "stimmt",
+        "klar",
+        "verstehe",
+        "alles klar",
+        "ja genau",
+        "ah ja",
+        "ah okay"
+      ]
+    },
+    "en": {
+      "filler": "One moment.",
+      "hold_phrases": [
+        "Just a moment longer, please.",
+        "I'm almost there.",
+        "I should have your answer in just a moment.",
+        "Thanks for your patience, just a moment more."
+      ],
+      "hold_longer": "This is taking a little longer, please stay on the line.",
+      "failed_turn": "Sorry, I didn't catch that, please say it again.",
+      "failed_talk": "Sorry, there is a technical problem. Please try again later.",
+      "backchannels": []
+    }
+  },
+  "room": {
+    "chars_per_token": 4.0,
+    "reserved_tokens": 1703
+  }
+}

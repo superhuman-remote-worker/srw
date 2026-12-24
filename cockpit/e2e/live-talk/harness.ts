@@ -21,7 +21,14 @@ export interface Scenario {
   offerRequired?: boolean;
   noVoices?: boolean;
   noGateway?: boolean;
+  /** There is also a voice of three models of a person's choice. */
+  stages?: boolean;
+  ownVoices?: 'no' | 'unknown' | 'none';
+  /** false: the voices of the account cannot be read. */
+  voiceList?: boolean;
   refuseSave?: {status: number; detail: unknown};
+  /** The person is an admin, of an installation with an ElevenLabs endpoint. */
+  admin?: boolean;
 }
 
 export interface Talk {

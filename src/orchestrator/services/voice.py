@@ -148,6 +148,19 @@ async def list_tts_voices(
     )
 
 
+async def list_model_voices(
+    model: str,
+    *,
+    grants: Mapping[str, Any] | None,
+    dependencies: VoiceDependencies,
+) -> dict[str, Any]:
+    """The voices of one speaking model of the catalog, as :func:`list_tts_voices`
+    answers: for a voice put together from three models."""
+    return await tts_service.list_model_voices(
+        model, grants=grants, postgres_db=dependencies.store
+    )
+
+
 async def elevenlabs_library_enabled(*, dependencies: VoiceDependencies) -> bool:
     """The Voice Library *add* gate. DECIDED (tts_vendor_providers.md, OQ 1):
     library adds + designed voices consume the deployment account's plan-limited

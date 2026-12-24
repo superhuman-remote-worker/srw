@@ -2,9 +2,9 @@ import {ChangeDetectionStrategy, Component, OnInit, computed, inject, signal} fr
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {ResourceScope} from '../../core/models/workspace-template.model';
-import {Voice, VoiceItem} from '../../core/models/voice.model';
+import {VOICE_STAGES, Voice, VoiceEngine, VoiceItem, hasStages} from '../../core/models/voice.model';
 import {ApiService} from '../../core/services/api.service';
-import {ModelService} from '../../core/services/model.service';
+import {ModelService, chatModelLabels} from '../../core/services/model.service';
 import {UserService} from '../../core/services/user.service';
 import {ViewportService} from '../../core/services/viewport.service';
 import {AppButtonComponent} from '../../ui/button';
@@ -129,7 +129,10 @@ export class VoicePipelinesListComponent implements OnInit {
   readonly voices = signal<Voice[] | null>(null);
   readonly error = signal('');
   readonly pendingDelete = signal<VoiceToDelete | null>(null);
-  private readonly modelLabels = computed(() => new Map(this.models.liveVoiceModels().map((m) => [m.id, m.label])));
+  private readonly modelLabels = computed(() => new Map([
+    ...Object.entries(chatModelLabels(this.models.models())),
+    ...[this.models.whisperModels(), this.models.ttsModels(), this.models.liveVoiceModels()].flat().map((m) => [m.id, m.label] as [string, string]),
+  ]));
 
   ngOnInit(): void {
     this.models.load();
@@ -147,10 +150,11 @@ export class VoicePipelinesListComponent implements OnInit {
     });
   }
 
-  /** The model and the voice a person hears, each by the name people read. */
+  /** The model or models and the voice a person hears, each by the name people read. */
   madeOf({engine}: Voice): string {
-    const model = engine?.model;
-    return [model && (this.modelLabels().get(model) ?? model), engine?.voice_label || engine?.voice].filter(Boolean).join(' · ');
+    const models = hasStages(engine) ? VOICE_STAGES.map((stage) => engine[stage]?.model) : [(engine as Partial<VoiceEngine> | null)?.model];
+    const {voice, voice_label} = (hasStages(engine) ? engine.tts : engine as Partial<VoiceEngine> | null) ?? {};
+    return [...models.map((model) => model && (this.modelLabels().get(model) ?? model)), voice_label || voice].filter(Boolean).join(' · ');
   }
 
   create(): void {
