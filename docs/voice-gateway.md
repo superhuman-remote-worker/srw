@@ -376,7 +376,7 @@ Errors have the body `{"error": {"code": "…", "message": "…"}}`:
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `unsupported_transport`, `invalid_line`, `invalid_caller`, `invalid_session_id`, `model_not_found`, `invalid_pipeline`, `invalid_body` | The request is wrong |
+| 400 | `unsupported_transport`, `invalid_line`, `invalid_caller`, `invalid_session_id`, `model_not_found`, `invalid_pipeline`, `invalid_test`, `invalid_body` | The request is wrong |
 | 401 | `invalid_api_key` | |
 | 404 | `line_not_found` | No such line |
 | 404 | `no_audio_socket` | The gateway has no socket source |
