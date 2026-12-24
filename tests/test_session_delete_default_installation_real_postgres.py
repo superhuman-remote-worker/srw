@@ -339,14 +339,18 @@ async def test_it_goes_with_the_account_of_the_person(
 
 
 @pytest.mark.asyncio
-async def test_an_older_controller_is_asked_again(db, monkeypatch):
-    """It does not say who made the disk of a VM. Nothing begins until one does."""
+async def test_an_older_controller_is_asked_again(db, monkeypatch, caplog):
+    """It does not say who made the disk of a VM. Nothing begins until one does. The
+    same without the DataVolume of that disk, so it says what to look at."""
     session = await _second_vm(db, monkeypatch)
     with monkeypatch.context() as once:
         once.setattr(
             session.controller, "_rootdisk_made_by", AsyncMock(return_value={})
         )
-        await session.refused(503, "vm_check_failed")
+        for _ in range(2):
+            assert session.claim in await session.refused(503, "vm_check_failed")
+    (line,) = session.said(caplog)
+    assert f"agent-vm-{session.owner} " in line
 
     await session.deletes()
 
@@ -413,6 +417,74 @@ async def test_the_files_are_its_own_once_its_vm_has_run_on_them(db, monkeypatch
     await session.its_vm_boots()
 
     await session.deletes()
+
+
+async def _ended_with_files(db, monkeypatch):
+    """Somebody's files have the name of its disk, and its guest will not answer."""
+    session = await _no_vm(db, monkeypatch, "ended")
+    session.the_guest(answers=False)
+    return session
+
+
+@pytest.mark.asyncio
+async def test_a_delete_while_its_vm_is_made_on_them_is_refused(db, monkeypatch):
+    """The Delete was refused, so the person has pressed Resume, and Delete again."""
+    session = await _ended_with_files(db, monkeypatch)
+    files = session.disk_uid
+    is_read = await session.its_vm_is_being_made(monkeypatch, session.gets_a_vm)
+    session.after_the_first_question(monkeypatch, is_read)
+
+    with pytest.raises(HTTPException) as answer:
+        await session.flow()
+
+    assert answer.value.detail["code"] == NEEDS_HELP[1]
+    await session.has_not_begun()
+    assert session.vm_there and session.disk_uid == files
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", [False, True])
+async def test_a_vm_that_comes_after_the_last_question_stops_the_delete(
+    db, monkeypatch, account
+):
+    """Nothing was there when it was asked. Begin has seen a VM on somebody's files."""
+    session = await _ended_with_files(db, monkeypatch)
+    session.the_disk_vanishes()
+
+    async def a_vm_on_files():
+        session.files_are_put_back()
+        await session.gets_a_vm()
+
+    session.before_begin(monkeypatch, a_vm_on_files)
+    options = ACCOUNT if account else {}
+    with pytest.raises(HTTPException) as answer:
+        await session.flow(**options)
+
+    assert answer.value.status_code == 503
+    assert answer.value.detail["code"] == "vm_check_failed"
+    await session.has_not_begun()
+    await session.refused(*NEEDS_HELP, **options)
+
+    session.cluster.operator_deletes_vm(session.owner)
+    await session.deletes(**options)
+
+
+@pytest.mark.asyncio
+async def test_a_disk_that_comes_on_record_after_the_last_question_is_asked_about(
+    db, monkeypatch
+):
+    """KubeVirt makes the claim a moment after the answer about the VM."""
+    session = await _on_the_files(db, monkeypatch, "silent")
+    vm = await session.record()
+    await session.writes(vm | {"rootdisk_pvc_uid": None})
+    session.before_begin(monkeypatch, partial(session.writes, vm))
+
+    with pytest.raises(HTTPException) as answer:
+        await session.flow()
+
+    assert answer.value.detail["code"] == "vm_check_failed"
+    await session.has_not_begun()
+    await session.refused(*NEEDS_HELP)
 
 
 # --- somebody's files without a VM -------------------------------------------
@@ -490,7 +562,8 @@ async def test_a_vm_whose_disk_is_being_deleted_goes(db, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["ended", "failed", "second_vm", "on_the_files"])
-async def test_a_silent_controller_changes_nothing(db, monkeypatch, state):
+async def test_a_silent_controller_changes_nothing(db, monkeypatch, caplog, state):
+    """The clean-ups ask every few seconds, so it is logged once a day."""
     if state == "second_vm":
         session = await _second_vm(db, monkeypatch)
     elif state == "on_the_files":
@@ -504,8 +577,10 @@ async def test_a_silent_controller_changes_nothing(db, monkeypatch, state):
     client = session.provisioner._http_client
     monkeypatch.setattr(client, "_transport", httpx.MockTransport(silent))
 
-    message = await session.refused(503, "vm_check_failed")
-    assert "again in a few minutes" in message
+    for _ in range(3):
+        message = await session.refused(503, "vm_check_failed")
+        assert "again in a few minutes" in message
+    assert caplog.text.count("is not deleted: the VM controller does not say") == 1
 
 
 @pytest.mark.asyncio

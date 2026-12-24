@@ -1014,8 +1014,8 @@ can also name a DataVolume or a VM. Nothing was deleted, and waiting does not he
 **Cause.** Mostly somebody put a claim back under that name, for example from a backup.
 No VM of the Job or session has run on it, and its files may be the only copy.
 
-**Fix.** To use the files, press **Resume**: the next VM starts on that disk. From then
-on it is the Job's or session's own disk, and a later Delete deletes it too. Otherwise
+**Fix.** To use the files, press **Resume**: the next VM starts on that disk. Once that VM
+is ready, it is the Job's or session's own disk, and a later Delete deletes it too. Otherwise
 copy out what is needed in a pod of your own that mounts the claim, then delete the disk:
 
 ```bash
@@ -1029,10 +1029,14 @@ When an account is deleted, its sessions go and such a disk stays: the log of th
 orchestrator names it (`is deleted and leaves`). With
 `vmController.persistentRootdisk.gc.enabled` the VM controller deletes a disk without a
 session after `orphanHours` (72): copy the files out before that, or switch it off.
+With `orchestrator.vmProvisioning.creationRetryEnabled` the account waits instead, and goes
+on after you have deleted the disk as above.
 
 **503 `vm_check_failed`** is another answer of the same Delete: the VM controller did not
-say what is left of the VM. Nothing was deleted. Try again once the controller runs. With
-`VM_MODE=off` nobody can ask it: switch VMs on, and delete the session then.
+say what is left of the VM, or the VM changed at that moment. Nothing was deleted. Try
+again once the controller runs. If it stays so, the log of the orchestrator says why once
+a day (`is not deleted`). With `VM_MODE=off` nobody can ask the controller: switch VMs on,
+and delete the session then.
 
 ## A Job shows "Workspace start needs attention"
 

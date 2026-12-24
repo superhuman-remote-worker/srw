@@ -6,8 +6,10 @@ Delete takes it (``is_the_owners_disk``). A person's Delete is refused before it
 changed anything, and names the disk. Where nobody would read that, as when an
 account goes, the Delete goes on and leaves the disk.
 
-This is decided here, once, before the first write. What comes later reads only the
-mark in the record (``ROOTDISK_FOUND_KEY``) and never works it out from the rest:
+This is decided here, before the first write, and holds for the VM record that was
+looked at: when Begin has captured another one, the Delete does not begin
+(``vm_changed_meanwhile``). What comes later reads only the mark in the record
+(``ROOTDISK_FOUND_KEY``) and never works it out from the rest:
 without persistent disks every VM has a disk of its own, so that of its second VM is
 another one than the record still knows, and is the Session's own all the same.
 
@@ -38,18 +40,28 @@ from orchestrator.services.vm_thread_legacy_absence import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "is_what_was_looked_at",
     "leave_a_found_disk",
     "refuse_over_a_found_disk",
     "say_what_is_left",
     "takes_the_disk",
+    "vm_changed_meanwhile",
     "wait_for_the_vm_of_a_found_disk",
 ]
 
 #: The record of a VM that is gone, and whose disk may be there.
 _AT_REST = ("deleted", "suspended")
 
+#: What of a VM record says which disk a Delete takes.
+_DECIDES = (
+    "provision_generation",
+    "vm_uid",
+    "rootdisk_pvc_uid",
+    ROOTDISK_FOUND_KEY,
+)
+
 _A_DAY_S = 24 * 3600
-# (Session, UID) -> monotonic time this process last said that somebody has to help.
+# (Session, UID or reason) -> monotonic time this process last said it.
 _said: dict[tuple[str, str], float] = {}
 
 
@@ -70,10 +82,18 @@ def _is_there(vm: Mapping[str, Any]) -> bool:
     return bool(vm.get("vm_uid")) and vm.get("status") not in _AT_REST
 
 
+def _say_daily(thread_id: str, key: Any, message: str, *args: Any) -> None:
+    """For an operator. Whoever waits for them asks again and again."""
+    now, said = time.monotonic(), (thread_id, str(key))
+    if said not in _said or now - _said[said] >= _A_DAY_S:
+        _said[said] = now
+        logger.warning(message, *args)
+
+
 def _unknown(
     thread_id: str, why: str, then: str = "Delete it again in a few minutes."
 ) -> HTTPException:
-    logger.warning("Session %s is not deleted: %s", thread_id, why)
+    _say_daily(thread_id, why, "Session %s is not deleted: %s", thread_id, why)
     return HTTPException(
         status_code=503,
         detail={
@@ -99,6 +119,7 @@ async def _found(
         _is_there(vm) and not (disk and names_the_disk([vm], disk) is False)
     ):
         # It never had a VM, or its VM is there and no record speaks against its disk.
+        # Begin waits until the record names a disk (``is_what_was_looked_at``).
         return None
     thread_id, seen = str(thread["id"]), None
     if getattr(vm_provisioner, "mode", None) == "off":
@@ -139,27 +160,26 @@ async def _found(
         if seen["machine"]:
             return None
         raise _unknown(thread_id, "its disk is still being deleted")
-    goes_with_vm = seen["takes_disk"]
+    goes_with_vm, name = seen["takes_disk"], f"agent-vm-{thread_id}-rootdisk"
     # The disk of a VM has a DataVolume, which says who made it. A claim that somebody
     # put there may have none.
     known = seen.get("maker_known", seen["made_by"] is not None or not seen["machine"])
     if goes_with_vm is None or not known:
         # A controller of an older version, for example.
-        raise _unknown(thread_id, "the VM controller does not say whose its disk is")
+        raise _unknown(
+            thread_id,
+            f"the VM controller does not say who made the volume claim {name} (UID "
+            f"{disk}). If it stays so, copy the files out and delete the VM "
+            f"agent-vm-{thread_id} and the claim",
+            "Delete it again in a few minutes. If it stays so, an administrator has to "
+            f"look at the volume claim {name} and delete it, with its VM.",
+        )
     return {
         "kind": "PersistentVolumeClaim",
-        "name": f"agent-vm-{thread_id}-rootdisk",
+        "name": name,
         "uid": disk,
         "goes_with_vm": goes_with_vm,
     }
-
-
-def _say_daily(thread_id: str, uid: Any, message: str, *args: Any) -> None:
-    """What an operator has to do. Whoever waits for it asks again and again."""
-    now, key = time.monotonic(), (thread_id, str(uid))
-    if key not in _said or now - _said[key] >= _A_DAY_S:
-        _said[key] = now
-        logger.warning(message, *args)
 
 
 def _refusal(thread_id: str, found: Mapping[str, Any]) -> HTTPException:
@@ -203,13 +223,15 @@ def _refusal(thread_id: str, found: Mapping[str, Any]) -> HTTPException:
 
 async def refuse_over_a_found_disk(
     thread_id: str, *, store: Any, vm_provisioner: Any
-) -> None:
-    """409 while there is one, 503 while that is not known. Changes nothing."""
-    found = await _found(
-        await store.get_thread(thread_id), store=store, vm_provisioner=vm_provisioner
-    )
+) -> Mapping[str, Any]:
+    """409 while there is one, 503 while that is not known. Changes nothing.
+
+    Returns the VM record that it has looked at."""
+    thread = await store.get_thread(thread_id)
+    found = await _found(thread, store=store, vm_provisioner=vm_provisioner)
     if found is not None:
         raise _refusal(thread_id, found)
+    return _vm(thread)
 
 
 async def wait_for_the_vm_of_a_found_disk(
@@ -229,32 +251,45 @@ async def wait_for_the_vm_of_a_found_disk(
 
 async def leave_a_found_disk(
     thread_id: str, *, store: Any, vm_provisioner: Any
-) -> None:
+) -> Mapping[str, Any]:
     """The Delete goes on without it. Whoever finishes it reads that in the record.
+    Returns the VM record as it is now.
 
     Where it cannot be left, this raises like :func:`refuse_over_a_found_disk`: the
     next pass finds nothing any more once an operator has helped."""
     thread = await store.get_thread(thread_id)
     found = await _found(thread, store=store, vm_provisioner=vm_provisioner)
-    if found is None:
-        return
     vm = _vm(thread)
+    if found is None:
+        return vm
     if found.get("goes_with_vm") or vm.get("creation_request_id") is not None:
         raise _refusal(thread_id, found)
     at_rest = vm.get("status") in _AT_REST
     if found["kind"] != "PersistentVolumeClaim" or not (at_rest or vm.get("vm_uid")):
         # Nothing of this Delete can reach it.
         _say_what_is_left(thread_id, found)
-    elif not await store.merge_thread_vm_context_if_provision_generation(
-        thread_id,
-        str(vm["provision_generation"]),
-        {
-            "rootdisk_pvc_uid": found["uid"],
-            ROOTDISK_FOUND_KEY: True,
-            **({"rootdisk": "kept"} if at_rest else {}),
-        },
+        return vm
+    mark = {
+        "rootdisk_pvc_uid": found["uid"],
+        ROOTDISK_FOUND_KEY: True,
+        **({"rootdisk": "kept"} if at_rest else {}),
+    }
+    if not await store.merge_thread_vm_context_if_provision_generation(
+        thread_id, str(vm["provision_generation"]), mark
     ):
-        raise _unknown(thread_id, "the record of its VM changed meanwhile")
+        raise vm_changed_meanwhile(thread_id)
+    return {**vm, **mark}
+
+
+def is_what_was_looked_at(looked_at: Mapping[str, Any], captured: Any) -> bool:
+    """Whether Begin has captured the VM and the disk that were asked about."""
+    captured = captured if isinstance(captured, Mapping) else {}
+    return all(looked_at.get(key) == captured.get(key) for key in _DECIDES)
+
+
+def vm_changed_meanwhile(thread_id: str) -> HTTPException:
+    """Another VM, or another disk, than the one that was asked about."""
+    return _unknown(thread_id, "its VM changed while it was looked at")
 
 
 async def say_what_is_left(

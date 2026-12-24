@@ -15,6 +15,7 @@ controller, signed answers included. Faked: the Kubernetes API.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
@@ -28,7 +29,11 @@ from fastapi import HTTPException
 
 from orchestrator import main
 from orchestrator.application import controls
-from orchestrator.services import account_retirement, session_vm_disk_delete
+from orchestrator.services import (
+    account_retirement,
+    session_vm_disk_delete,
+    thread_retirement,
+)
 from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services import vm_thread_legacy_absence as legacy
 from orchestrator.services.pinned_retirement import PinnedRetirementOperations
@@ -87,6 +92,56 @@ class Home(Session):
         for _ in range(2):
             message = await self.refused(409, "vm_disk_unknown")
             assert self.claim in message and self.disk_uid in message
+
+    async def its_vm_is_being_made(self, monkeypatch, start):
+        """The VM exists, and SRW has not read the answer yet. Returns what reads it."""
+        made, read = asyncio.Event(), asyncio.Event()
+
+        async def late(request):
+            answer = await self._controller_answers(request)
+            if request.method == "POST" and not read.is_set():
+                made.set()
+                await read.wait()
+            return answer
+
+        client = self.provisioner._http_client
+        monkeypatch.setattr(client, "_transport", httpx.MockTransport(late))
+        starting = asyncio.create_task(start())
+        await asyncio.wait_for(made.wait(), 30)
+
+        async def is_read():
+            read.set()
+            await starting
+
+        return is_read
+
+    def after_the_first_question(self, monkeypatch, happens):
+        """A person's Delete asks whose the disk is. Then this happens."""
+        asks = thread_retirement.refuse_over_a_found_disk
+
+        async def then(*args, **kwargs):
+            answer = await asks(*args, **kwargs)
+            await happens()
+            return answer
+
+        monkeypatch.setattr(thread_retirement, "refuse_over_a_found_disk", then)
+
+    def before_begin(self, monkeypatch, happens):
+        """All questions are asked. Then this happens, once."""
+        begins, waiting = self.db.begin_pinned_thread_retirement, [happens]
+
+        async def then(*args, **kwargs):
+            if waiting:
+                await waiting.pop()()
+            return await begins(*args, **kwargs)
+
+        monkeypatch.setattr(self.db, "begin_pinned_thread_retirement", then)
+
+    async def has_not_begun(self):
+        """No Delete holds this Session."""
+        thread = await self.db.get_thread(self.owner)
+        assert thread["runtime_retirement_token"] is None
+        assert thread["status"] != "ending"
 
     def the_disk_vanishes(self):
         for kind in ("datavolumes", "pvc"):
@@ -290,7 +345,6 @@ async def test_a_disk_that_comes_after_the_look_is_not_taken(
     await session.opens()
     session.the_disk_vanishes()
     real = legacy.settle_legacy_failed_vm_absence
-    from orchestrator.services import thread_retirement
 
     async def after_the_look(*args, **kwargs):
         session.cluster.make_disk(session.owner, str(uuid4()))
@@ -356,6 +410,59 @@ async def test_its_own_disk_goes_with_it(db, monkeypatch, how):
 
     assert session.disk_uid is None
     assert await db.get_thread(session.owner) is None
+
+
+# --- a VM that appears while the Delete looks --------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_delete_while_its_next_vm_is_made_leaves_the_disk(db, monkeypatch):
+    """The Delete was refused, so the person has pressed Resume, and Delete again."""
+    session = await _with_a_found_disk(db, monkeypatch, "at_rest")
+    files = session.disk_uid
+    session.repaired()
+    is_read = await session.its_vm_is_being_made(monkeypatch, session.opens)
+    session.after_the_first_question(monkeypatch, is_read)
+
+    with pytest.raises(HTTPException) as answer:
+        await session.flow()
+
+    assert answer.value.detail["code"] == "vm_disk_unknown"
+    await session.has_not_begun()
+    session.runs(await session.record(), files)
+    await session.names_the_claim()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", [False, True])
+async def test_a_vm_that_comes_after_the_last_question_stops_the_delete(
+    db, monkeypatch, account
+):
+    """Nothing was there when it was asked. Begin has seen a VM on somebody's files."""
+    session, _before = await _home(db, monkeypatch)
+    session.the_disk_vanishes()
+
+    async def a_vm_on_files():
+        session.cluster.make_disk(session.owner, str(uuid4()))
+        session.cluster.volume_is_back(session.owner)
+        await session.opens()
+
+    session.before_begin(monkeypatch, a_vm_on_files)
+    options = {"leave_another_claim": True} if account else {}
+    with pytest.raises(HTTPException) as answer:
+        await session.flow(**options)
+
+    assert answer.value.status_code == 503
+    assert answer.value.detail["code"] == "vm_check_failed"
+    await session.has_not_begun()
+    files = session.disk_uid
+    session.runs(await session.record(), files)
+    if not account:
+        await session.names_the_claim()
+        return
+    session.cluster.machines_stop()
+    assert await session.flow(**options) == DELETED
+    assert session.disk_uid == files
 
 
 # --- a VM of the durable creation --------------------------------------------

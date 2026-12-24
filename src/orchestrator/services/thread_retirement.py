@@ -43,8 +43,10 @@ from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from orchestrator.services.pinned_k8s_effect import PINNED_AUTHORITY_FINALIZER
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_vm_disk_delete import (
+    is_what_was_looked_at,
     leave_a_found_disk,
     refuse_over_a_found_disk,
+    vm_changed_meanwhile,
     wait_for_the_vm_of_a_found_disk,
 )
 from orchestrator.services.session_workspace_view import (
@@ -2677,6 +2679,7 @@ async def _end_thread_flow_owned(
         # Begin could retire. Prove that generation empty and drop the marker
         # first; until then End refuses rather than strand the agent Pod.
         legacy_vm_thread = await postgres_db.get_thread(thread_id)
+        looked_at: Mapping[str, Any] | None = None
         if isinstance(legacy_vm_thread, Mapping):
             absence = await settle_legacy_failed_vm_absence(
                 legacy_vm_thread,
@@ -2697,9 +2700,10 @@ async def _end_thread_flow_owned(
                         ),
                     },
                 )
-            if asks_for_the_disk and (leave_another_claim or absence == "proven"):
-                # That proof keeps a disk that it finds.
-                await (
+            if asks_for_the_disk:
+                # That proof keeps a disk that it finds, and a VM that was still being
+                # made is on record now.
+                looked_at = await (
                     leave_a_found_disk
                     if leave_another_claim
                     else refuse_over_a_found_disk
@@ -2808,6 +2812,18 @@ async def _end_thread_flow_owned(
                 response["retiring_agent_exit_authorized"] = True
                 response["session_runtime_retirement_token"] = str(retirement["token"])
             return response
+
+        if (
+            looked_at is not None
+            and not already_authorized
+            and not is_what_was_looked_at(
+                looked_at, (retirement.get("context") or {}).get("vm")
+            )
+        ):
+            # Nobody has asked whose the disk of this VM is.
+            if await _abort_hidden_preflight() == "authorized":
+                return _ending_response(retry_after_ms=250)
+            raise vm_changed_meanwhile(thread_id)
 
         if expected_runtime_generation is not None:
             captured = retirement.get("context") or {}
