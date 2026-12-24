@@ -6450,7 +6450,7 @@
       "microphone_busy": "The microphone could not be opened. Another program may be using it.",
       "audio_blocked": "The browser does not let this page play sound.",
       "transport_unknown": "This line connects in a way this Cockpit does not know. Reload the page and call again.",
-      "connection_failed": "The voice gateway could not be reached.",
+      "connection_failed": "The voice could not be reached.",
       "not_accepted": "The voice line did not take the talk. Try again in a moment.",
       "ticket_refused": "The voice gateway did not accept this talk. Call again.",
       "version_refused": "The voice gateway speaks another version than this page. Reload the page and call again.",

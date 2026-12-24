@@ -6450,7 +6450,7 @@
       "microphone_busy": "Das Mikrofon ließ sich nicht öffnen. Vielleicht verwendet es ein anderes Programm.",
       "audio_blocked": "Der Browser lässt diese Seite keinen Ton abspielen.",
       "transport_unknown": "Diese Leitung verbindet sich auf eine Weise, die dieses Cockpit nicht kennt. Laden Sie die Seite neu und rufen Sie erneut an.",
-      "connection_failed": "Das Voice-Gateway war nicht erreichbar.",
+      "connection_failed": "Die Stimme war nicht erreichbar.",
       "not_accepted": "Die Sprachleitung hat das Gespräch nicht angenommen. Versuchen Sie es gleich noch einmal.",
       "ticket_refused": "Das Voice-Gateway hat dieses Gespräch nicht angenommen. Rufen Sie erneut an.",
       "version_refused": "Das Voice-Gateway spricht eine andere Version als diese Seite. Laden Sie die Seite neu und rufen Sie erneut an.",

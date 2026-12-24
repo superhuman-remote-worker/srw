@@ -11,7 +11,7 @@ import {
   LiveTalkState,
 } from '../audio/live-talk-client';
 import { newRequestId } from '../util/request-id';
-import { AutomationsService } from './automations.service';
+import { Automation, AutomationsService, LiveSessionStart } from './automations.service';
 import { ErrorMessageService } from './error-message.service';
 
 export interface LiveTalk {
@@ -59,23 +59,21 @@ export class LiveTalkService {
   private microphoneLost = false;
 
   /** Calls a live automation. Resolves when the talk is open, or came to nothing. */
-  async call(automation: { id: string; name: string }): Promise<void> {
+  async call(automation: Pick<Automation, 'id' | 'name' | 'live_start'>): Promise<void> {
     if (this.active()) return;
     const key = newRequestId();
     const client = (this.client = new LiveTalkClient({
       client: 'cockpit',
       tone: true,
-      start: async () => {
-        const started = await firstValueFrom(
-          this.automations.startLiveSession(automation.id, { place: PLACE }, key).pipe(
-            // The answer got lost on the way. The key makes asking again safe.
-            retry({
-              count: 1,
-              delay: (error: HttpErrorResponse) =>
-                error.status === 0 || error.status === 504 ? timer(1000) : throwError(() => error),
-            }),
-          ),
-        );
+      start: async (offer) => {
+        const ask = async (offered: boolean) =>
+          this.start(automation.id, key, offered ? await offer() : undefined);
+        const known = automation.live_start?.offer_required === true;
+        const started = await ask(known).catch((error) => {
+          // The line got another voice after this page had read the automation.
+          if (known || refusalOf(error)?.code !== 'offer_required') throw error;
+          return ask(true);
+        });
         if (this.client === client) this.patch({ jobId: started.job_id });
         return started;
       },
@@ -115,6 +113,20 @@ export class LiveTalkService {
       if ((error as LiveTalkError).code === 'cancelled') this.current.set(null);
       else this.patch({ phase: 'failed', ...this.refusal(error as LiveTalkError) });
     }
+  }
+
+  private start(id: string, key: string, offer?: string): Promise<LiveSessionStart> {
+    const body = { place: PLACE, ...(offer ? { offer } : {}) };
+    return firstValueFrom(
+      this.automations.startLiveSession(id, body, key).pipe(
+        // The answer got lost on the way. The key makes asking again safe.
+        retry({
+          count: 1,
+          delay: (error: HttpErrorResponse) =>
+            error.status === 0 || error.status === 504 ? timer(1000) : throwError(() => error),
+        }),
+      ),
+    );
   }
 
   /** Ends the talk, or gives up one that is still being set up. */
@@ -168,9 +180,7 @@ export class LiveTalkService {
     if (error.code !== 'start_failed') {
       return { outcome: this.transloco.translate(`liveTalk.failed.${error.code}`) };
     }
-    const detail = (error.cause as HttpErrorResponse | undefined)?.error?.detail as
-      | { code?: string; message?: string; job_id?: string }
-      | undefined;
+    const detail = refusalOf(error.cause);
     const outcome =
       (detail?.code ? this.words(`liveTalk.refused.${detail.code.replace('.', '_')}`) : null) ??
       detail?.message ??
@@ -190,6 +200,13 @@ export class LiveTalkService {
   /** The browser asks before a tab with a running talk is closed. */
   private readonly warn = (event: BeforeUnloadEvent): void => event.preventDefault();
   private readonly leave = (): void => this.end();
+}
+
+/** What the server says with a start it refuses. */
+function refusalOf(
+  error: unknown,
+): { code?: string; message?: string; job_id?: string } | undefined {
+  return (error as HttpErrorResponse | undefined)?.error?.detail;
 }
 
 /** A piece that comes again with its id replaces the one before. */

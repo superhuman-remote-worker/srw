@@ -37,9 +37,15 @@ export function workletProcessor(
 
 export class FakeTrack {
   readyState: 'live' | 'ended' = 'live';
+  enabled = true;
   onended: (() => void) | null = null;
+  readonly clones: FakeTrack[] = [];
   stop(): void {
     this.readyState = 'ended';
+  }
+  clone(): FakeTrack {
+    this.clones.push(new FakeTrack());
+    return this.clones.at(-1)!;
   }
 }
 
@@ -59,8 +65,11 @@ export class FakeStream {
 
 export class FakeNode {
   readonly to: FakeNode[] = [];
-  connect<T extends FakeNode>(node: T): T {
+  /** The input of the last node it was connected to. */
+  input = 0;
+  connect<T extends FakeNode>(node: T, _ = 0, input = 0): T {
     this.to.push(node);
+    this.input = input;
     return node;
   }
   disconnect(): void {
@@ -123,6 +132,81 @@ export class FakeSocket {
   }
 }
 
+/** The page's connection straight to the voice; a test is the other side. */
+export class FakePeer {
+  static all: FakePeer[] = [];
+  static readonly OFFER = 'v=0 offer of the page';
+  connectionState = 'new';
+  iceGatheringState = 'new';
+  localDescription: { type: string; sdp: string } | null = null;
+  remote: { type: string; sdp: string } | null = null;
+  closed = false;
+  readonly tracks: FakeTrack[] = [];
+  readonly sent: Record<string, unknown>[] = [];
+  onconnectionstatechange: (() => void) | null = null;
+  onicegatheringstatechange: (() => void) | null = null;
+  ontrack: ((event: { track: FakeTrack; streams: FakeStream[] }) => void) | null = null;
+  readonly channel = {
+    label: '',
+    readyState: 'connecting',
+    onopen: null as (() => void) | null,
+    onmessage: null as ((event: { data: unknown }) => void) | null,
+    onclose: null as (() => void) | null,
+    send: (data: string) => void this.sent.push(JSON.parse(data)),
+  };
+
+  constructor() {
+    FakePeer.all.push(this);
+  }
+  createDataChannel(label: string): unknown {
+    this.channel.label = label;
+    return this.channel;
+  }
+  addTrack(track: FakeTrack): void {
+    this.tracks.push(track);
+  }
+  setLocalDescription(): Promise<void> {
+    this.iceGatheringState = 'gathering';
+    this.localDescription = { type: 'offer', sdp: 'v=0 without an address' };
+    return Promise.resolve();
+  }
+  setRemoteDescription(description: { type: string; sdp: string }): Promise<void> {
+    // As a browser does: one answer to one offer, and none on a closed connection.
+    if (this.remote || this.closed) return Promise.reject(new Error('InvalidStateError'));
+    this.remote = description;
+    return Promise.resolve();
+  }
+  close(): void {
+    this.closed = true;
+    this.connectionState = 'closed';
+    this.channel.readyState = 'closed';
+  }
+
+  // -- the browser's and the voice's side
+  gathered(): void {
+    this.iceGatheringState = 'complete';
+    this.localDescription = { type: 'offer', sdp: FakePeer.OFFER };
+    this.onicegatheringstatechange?.();
+  }
+  open(): void {
+    this.ontrack?.({ track: new FakeTrack(), streams: [new FakeStream()] });
+    this.state('connected');
+    this.channel.readyState = 'open';
+    this.channel.onopen?.();
+  }
+  state(connectionState: string): void {
+    this.connectionState = connectionState;
+    this.onconnectionstatechange?.();
+  }
+  say(event: Record<string, unknown> | string): void {
+    this.channel.onmessage?.({ data: typeof event === 'string' ? event : JSON.stringify(event) });
+  }
+  hangUp(): void {
+    this.channel.readyState = 'closed';
+    this.channel.onclose?.();
+  }
+}
+
 export interface FakeAudioOptions {
   sampleRate?: number;
   /** The state a new context has, and whether `resume()` changes it. */
@@ -133,7 +217,7 @@ export interface FakeAudioOptions {
 
 /** Puts the browser's sound in place of jsdom's missing one. */
 export class FakeAudio {
-  static readonly names = ['AudioContext', 'AudioWorkletNode', 'GainNode', 'OscillatorNode', 'WebSocket', 'Audio'];
+  static readonly names = ['AudioContext', 'AudioWorkletNode', 'GainNode', 'OscillatorNode', 'WebSocket', 'Audio', 'RTCPeerConnection'];
 
   readonly sampleRate: number;
   readonly microphone = new FakeStream();
@@ -143,6 +227,7 @@ export class FakeAudio {
   readonly tones: { started: boolean }[] = [];
   node: FakeNode | null = null;
   source: FakeNode | null = null;
+  readonly sources: (FakeNode & { stream: unknown })[] = [];
   trackOutput: FakeNode | null = null;
   destination = new FakeNode();
   /** What the loudspeaker played so far. */
@@ -164,6 +249,7 @@ export class FakeAudio {
     const scope = globalThis as unknown as Record<string, unknown>;
     for (const name of FakeAudio.names) this.before.set(name, scope[name]);
     FakeSocket.all = [];
+    FakePeer.all = [];
 
     class Context {
       state = 'suspended';
@@ -186,8 +272,9 @@ export class FakeAudio {
         this.state = 'closed';
         return Promise.resolve();
       }
-      createMediaStreamSource(): FakeNode {
-        return (audio.source = new FakeNode());
+      createMediaStreamSource(stream: unknown): FakeNode {
+        audio.sources.push(Object.assign(new FakeNode(), { stream }));
+        return (audio.source = audio.sources.at(-1)!);
       }
       createMediaStreamDestination(): FakeNode {
         audio.trackOutput = Object.assign(new FakeNode(), { stream: new FakeStream() });
@@ -245,6 +332,7 @@ export class FakeAudio {
       OscillatorNode: Oscillator,
       WebSocket: FakeSocket,
       Audio: Element,
+      RTCPeerConnection: FakePeer,
     });
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
@@ -267,13 +355,22 @@ export class FakeAudio {
     Reflect.deleteProperty(navigator, 'mediaDevices');
   }
 
-  /** Lets the audio thread go on for `ms`; `person` is what the microphone hears. */
-  run(ms: number, person: (seconds: number) => number = () => 0): void {
+  /**
+   * Lets the audio thread go on for `ms`; `person` is what the microphone hears,
+   * `voice` what comes from the voice directly, once it is connected.
+   */
+  run(
+    ms: number,
+    person: (seconds: number) => number = () => 0,
+    voice: (seconds: number) => number = () => 0,
+  ): void {
     const until = this.time + Math.round((ms / 1000) * this.sampleRate);
     while (this.time < until && !this.stopped) {
-      const input = Float32Array.from({ length: 128 }, (_, i) => person((this.time + i) / this.sampleRate));
+      const block = (sound: (seconds: number) => number) =>
+        Float32Array.from({ length: 128 }, (_, i) => sound((this.time + i) / this.sampleRate));
+      const direct = this.sources.some((source) => source.input === 1);
       const output = new Float32Array(128);
-      if (!this.processor!.process([[input]], [[output]])) this.stopped = true;
+      if (!this.processor!.process([[block(person)], direct ? [block(voice)] : []], [[output]])) this.stopped = true;
       else this.played.push(...output);
       this.time += 128;
     }

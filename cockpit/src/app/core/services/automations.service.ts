@@ -268,9 +268,10 @@ export class AutomationsService {
   /**
    * Start a talk with a live automation from this page. The answer's ticket
    * works once and for seconds, so the microphone is opened first. The same
-   * `key` again answers with the same talk.
+   * `key` again answers with the same talk. `offer` is this page's WebRTC offer,
+   * for a line whose voice is reached directly (`live_start.offer_required`).
    */
-  startLiveSession(id: string, body: {place?: string}, key: string): Observable<LiveSessionStart> {
+  startLiveSession(id: string, body: {place?: string; offer?: string}, key: string): Observable<LiveSessionStart> {
     return this.http.post<LiveSessionStart>(`${this.baseUrl}/automations/${id}/live-sessions`, body, {
       headers: {'Idempotency-Key': key},
     });
