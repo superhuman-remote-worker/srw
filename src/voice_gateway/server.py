@@ -18,7 +18,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-from shared.live_voice.push import MAX_PUSH_BYTES, PIPELINE_VERSION, check_push
+from shared.live_voice.push import MAX_PUSH_BYTES, check_push
 from shared.live_voice.schema import Refused
 from voice_gateway.audio_socket import SocketSource, call_headers
 from voice_gateway.config import Config
@@ -225,7 +225,7 @@ class Gateway:
         ``live_voice``: SRW's Admin → Models tests the endpoint and imports
         the profiles from it, whatever they are named. ``pipeline`` says that
         a talk may bring a voice of its own, and which message (``push``)."""
-        ability = {"pipeline": PIPELINE_VERSION} if self.own_voices else {}
+        ability = {"pipeline": 1} if self.own_voices else {}
         return web.json_response(
             {
                 "object": "list",
@@ -499,6 +499,10 @@ class Gateway:
             raise ProtocolError(
                 400, "invalid_pipeline", str(exc), exc.at or None
             ) from None
+        if "backup" in push:  # the next commit's engine
+            raise ProtocolError(
+                400, "invalid_pipeline", "backup is not built yet", "backup"
+            )
         voice = cascade.pushed_voice(push, self.config.pipeline_defaults)
         await session.push(push["model"], voice)
         logger.info("call %s has a voice of its own", session.id)
