@@ -59,6 +59,14 @@ describe('a voice as a form', () => {
     expect(toVoice(value, doc)).toEqual(doc);
   });
 
+  it('keeps what the voice is tried out with', () => {
+    const doc = structuredClone(STORED);
+    const test = {situations: [{say: 'Is the pool 8V open?', handover: 'must'}]};
+    doc.spec.runtime.config.config.live.test = test;
+    const {live} = toVoice({...fromVoice(doc), prompt: 'Faster.'}, doc).spec.runtime.config.config;
+    expect(live).toEqual({engine: engine(STORED), prompt: 'Faster.', test});
+  });
+
   it('copies a voice into the own ones under a new name', () => {
     const copy = copyOf(STORED, 'Front desk (copy)');
     expect(copy).toMatchObject({displayName: 'Front desk (copy)', prompt: 'Speak warmly.', scope: {kind: 'Account', name: 'me'}});

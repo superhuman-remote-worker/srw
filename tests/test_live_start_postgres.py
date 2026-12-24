@@ -60,6 +60,8 @@ class _Pod:
         self.fail = False
         #: The engine refuses the accept: every place at the voice is taken.
         self.busy = False
+        #: What the engine refuses an accept with, by its voice: status, code.
+        self.refusals: dict[str, tuple[int, str]] = {}
         #: Runs before the pod answers a refusal: its own report of it.
         self.report = None
         #: Holds a handoff until it is set.
@@ -96,21 +98,43 @@ class _Pod:
         if body.get("transport") == "webrtc":
             # A talk that runs already: the driver joins it and decides nothing.
             return httpx.Response(200, json={"status": "active"})
-        refused = await self._decide(
-            body["provider_session_id"],
+        refused = await self._accept(body["provider_session_id"], body)
+        if refused is None:
+            return httpx.Response(200, json={"status": "active"})
+        if "backup" not in body:
+            return refused
+        # The driver accepts once more, and says why the first does not speak.
+        second = await self._accept(body["provider_session_id"], body["backup"])
+        error = refused.json()["error"]
+        if second is None:
+            return httpx.Response(200, json={"status": "active", "backup": error})
+        error["backup"] = second.json()["error"]
+        return httpx.Response(502, json={"error": error})
+
+    async def _accept(self, session_id: str, voice: dict) -> httpx.Response | None:
+        name = voice["accept"]["voice"]
+        if (refusal := self.refusals.get(name)) is not None:
+            status, code = refusal
+            error = {
+                "status": status,
+                "code": code,
+                "message": "engine request refused",
+            }
+            return httpx.Response(502, json={"error": error})
+        return await self._decide(
+            session_id,
             "accept",
             {
                 # What the driver sends (drivers/gpt-live-sip/driver.go, accept).
                 "session": {
                     "type": "live",
-                    "model": body["model"],
-                    "instructions": body["accept"]["instructions"],
-                    "audio": {"output": {"voice": body["accept"]["voice"]}},
+                    "model": voice["model"],
+                    "instructions": voice["accept"]["instructions"],
+                    "audio": {"output": {"voice": name}},
                     "delegation": {"type": "client"},
                 }
             },
         )
-        return refused or httpx.Response(200, json={"status": "active"})
 
     async def _decide(
         self, session_id: str, action: str, body: dict

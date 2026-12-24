@@ -114,9 +114,14 @@ h4 {
   padding: 14px 20px 0;
 }
 
-.read-error {
+.read-error,
+.session-backup {
   color: var(--warning);
   font-size: 12px;
+}
+
+.session-backup {
+  overflow-wrap: anywhere;
 }
 
 .session-follow-ups {

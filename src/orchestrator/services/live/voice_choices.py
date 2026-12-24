@@ -25,11 +25,10 @@ from orchestrator.services.live.gateway import (
     VoiceGatewayClient,
 )
 from orchestrator.services.live.instructions import (
-    is_gpt_live,
     session_instructions,
     with_call_time,
 )
-from orchestrator.services.live.own_voices import OWN_VOICE
+from orchestrator.services.live.own_voices import OWN_VOICE, gateways_here
 from orchestrator.services.live.voice_models import (
     CALLED,
     catalog_voice,
@@ -222,18 +221,9 @@ async def _gateways(
     rows: Mapping[tuple[str, str, str], Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     """The voice gateways whose voices the caller may use, each asked once."""
-    found: dict[str, dict[str, Any]] = {}
-    for row in await db.list_models(
-        capabilities=["live_voice"], provider_kind="endpoint", enabled_only=True
-    ):
-        model = row["model_id"]
-        if is_gpt_live(model) or not model_allowed(model, grants):
-            continue
-        house = found.setdefault(str(row["provider_ref"]), {"models": []})
-        house["models"].append(row)
 
-    async def able(house: dict[str, Any]) -> dict[str, Any]:
-        model = house["models"][0]["model_id"]
+    async def able(voices: list[dict[str, Any]]) -> dict[str, Any]:
+        model = voices[0]["model_id"]
         row = await db.resolve_catalog_model(model, capability="live_voice")
         about, answered = GatewayAbout(), True
         try:
@@ -246,13 +236,11 @@ async def _gateways(
             pass
         return {
             "label": (row or {}).get("endpoint_label"),
-            "models": [
-                _installed(each, about.installed, rows) for each in house["models"]
-            ],
+            "models": [_installed(each, about.installed, rows) for each in voices],
             "own_voices": about.own_voices >= OWN_VOICE if answered else None,
         }
 
-    return list(await asyncio.gather(*map(able, found.values())))
+    return list(await asyncio.gather(*map(able, await gateways_here(db, grants))))
 
 
 def _installed(

@@ -33,6 +33,22 @@ export class JobLiveSessionCardComponent {
     const translated = this.transloco.translate(key);
     return translated === key ? reason : translated;
   });
+  /** The backup voice had to speak, since when and why. */
+  readonly backup = computed(() => {
+    const backup = this.session().backup;
+    if (!backup) return null;
+    const time = backup.since
+      ? new Date(backup.since).toLocaleTimeString(this.transloco.getActiveLang(), {
+          hour: '2-digit',
+          minute: '2-digit',
+          hourCycle: 'h23',
+        })
+      : '';
+    return {
+      key: `jobs.liveSessions.backup.${backup.since ? 'since' : 'start'}`,
+      params: { name: backup.voice?.name ?? '', reason: backup.reason, time },
+    };
+  });
   readonly jobId = input.required<string>();
   readonly initialSession = input.required<LiveSession>();
   readonly viewport = inject(ViewportService);

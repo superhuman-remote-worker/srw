@@ -330,6 +330,20 @@ type engineError struct {
 	Status  int    `json:"status"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// The refusal of the backup, when that was tried too.
+	Backup *engineError `json:"backup,omitempty"`
+}
+
+// stillRings: the engine refused the voice and not the call. A call that is
+// gone, or that was decided already, takes no other voice either.
+func (e *engineError) stillRings() bool {
+	switch e.Code {
+	case "decision_already_made":
+		return false
+	case "model_not_found":
+		return true
+	}
+	return e.Status != 404 && e.Status != 410
 }
 
 func enginePost(ctx context.Context, client *http.Client, c credential, provider, action string, body any) *engineError {
@@ -339,7 +353,7 @@ func enginePost(ctx context.Context, client *http.Client, c credential, provider
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.APIBase, "/")+"/live/sessions/"+url.PathEscape(provider)+"/"+action, bytes.NewReader(b))
 	if err != nil {
-		return &engineError{0, "transport_error", "engine request failed"}
+		return &engineError{Code: "transport_error", Message: "engine request failed"}
 	}
 	req.Header = c.headers()
 	if body != nil {
@@ -347,7 +361,7 @@ func enginePost(ctx context.Context, client *http.Client, c credential, provider
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return &engineError{0, "transport_error", "engine request failed"}
+		return &engineError{Code: "transport_error", Message: "engine request failed"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -372,7 +386,7 @@ func enginePost(ctx context.Context, client *http.Client, c credential, provider
 		code = "engine_error"
 	}
 	// Error messages can echo keys, headers, instructions or caller data. Return a fixed message.
-	return &engineError{resp.StatusCode, code, "engine request refused"}
+	return &engineError{Status: resp.StatusCode, Code: code, Message: "engine request refused"}
 }
 func regexpCode(s string) bool {
 	if len(s) == 0 || len(s) > 100 {

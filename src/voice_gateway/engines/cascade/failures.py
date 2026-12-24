@@ -25,6 +25,32 @@ UNREADABLE = "unreadable answer"
 ERROR = "error"
 SAME_HANDOVER = "same handover again"
 
+#: The kinds of failure a person can do something about, for a page that says
+#: them in its own language (``StageFailure.code``), and the same in words.
+WORDS = {
+    "key_refused": "the server refused the key",
+    "no_balance": "the account has no balance left",
+    "not_found": "the server does not know this model, voice or address",
+    "too_many": "the server has too many requests",
+    "server_error": "the server failed",
+    "refused": "the server refused the request",
+    "no_answer": "no answer in time",
+    "not_reached": "the server was not reached",
+    "cut_off": "the answer broke off",
+    "not_audio": "the answer was no sound",
+    "empty": "the answer was empty",
+    "unreadable": "the answer could not be read",
+    "error": "the server reported an error",
+}
+_CODES = {
+    NO_ANSWER: "no_answer",
+    NOT_REACHED: "not_reached",
+    CUT_OFF: "cut_off",
+    NOT_AUDIO: "not_audio",
+    EMPTY: "empty",
+    UNREADABLE: "unreadable",
+}
+
 #: Wrong key, no money, not allowed, no such model, voice or address.
 _PERMANENT_STATUS = frozenset({401, 402, 403, 404})
 #: The same, said with another status (OpenAI answers an empty balance with
@@ -42,6 +68,16 @@ _PERMANENT_CODES = frozenset(
         "voice_not_found",
     }
 )
+#: Said with several statuses: ElevenLabs answers an empty balance with 401.
+_NO_BALANCE = frozenset(
+    {
+        "billing_hard_limit_reached",
+        "insufficient_credits",
+        "insufficient_quota",
+        "quota_exceeded",
+    }
+)
+_NOT_FOUND = frozenset({"model_not_found", "unsupported_model", "voice_not_found"})
 #: As much of an error's body as is read for its code.
 ERROR_BYTES = 4096
 
@@ -59,6 +95,7 @@ class StageFailure(Exception):
         status: int | None = None,
         permanent: bool = False,
         cause: BaseException | None = None,
+        codes: set[str] | frozenset[str] = frozenset(),
     ):
         self.stage = stage
         self.kind = kind or "status"
@@ -67,16 +104,38 @@ class StageFailure(Exception):
         self.permanent = permanent
         #: The exception's type, for the log.
         self.cause = type(cause).__name__ if cause is not None else None
+        self.code = _code(self.kind, status, codes)
         super().__init__(f"{STAGES[stage]}: {status or self.kind}")
+
+    @property
+    def words(self) -> str:
+        """What happened, for a person who set the voice up."""
+        return WORDS[self.code] + (f" ({self.status})" if self.status else "")
+
+
+def _code(kind: str, status: int | None, codes: set[str] | frozenset[str]) -> str:
+    if codes & _NO_BALANCE or status == 402:
+        return "no_balance"
+    if codes & _NOT_FOUND or status == 404:
+        return "not_found"
+    if status is None:
+        return _CODES.get(kind, "error")
+    if status in (401, 403):
+        return "key_refused"
+    if status == 429:
+        return "too_many"
+    return "server_error" if status >= 500 else "refused"
 
 
 def refused(stage: str, status: int, body: object = b"") -> StageFailure:
     """The failure of an answer with an error status. ``body`` is what it held:
     bytes, or JSON already read."""
+    found = codes(body)
     return StageFailure(
         stage,
         status=status,
-        permanent=status in _PERMANENT_STATUS or bool(codes(body) & _PERMANENT_CODES),
+        permanent=status in _PERMANENT_STATUS or bool(found & _PERMANENT_CODES),
+        codes=found,
     )
 
 

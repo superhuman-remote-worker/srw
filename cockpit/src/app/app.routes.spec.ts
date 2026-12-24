@@ -271,5 +271,6 @@ describe('app.routes — lazy pages', () => {
       const resolved = await (route.loadComponent as () => Promise<unknown>)();
       expect(typeof resolved, `loadComponent of '${route.path}'`).toBe('function');
     }
-  });
+    // It loads every page of the app, which takes longer than 5 s on a busy machine.
+  }, 30_000);
 });

@@ -1,6 +1,6 @@
 """Provider key, endpoint and default model request contracts."""
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 VALID_API_KEY_PROVIDERS = {
@@ -66,10 +66,25 @@ class AdminDefaultModelSet(BaseModel):
 
     ``model`` is the model ID to resolve via the registry (e.g.
     ``RedHatAI/gemma-4-31B-it-FP8-Dynamic``, ``gpt-4o``). Pass an empty
-    string to clear the default.
+    string to clear the default. The two live voices may name a stored voice
+    instead: ``expert`` is its id.
     """
 
-    model: str = Field(..., description="Model ID; empty string clears the default")
+    model: str | None = Field(
+        None, description="Model ID; empty string clears the default"
+    )
+    expert: str | None = Field(
+        None,
+        min_length=1,
+        description="For live_voice and live_voice_fallback: the id of a voice that "
+        "is shared with everybody, instead of model",
+    )
+
+    @model_validator(mode="after")
+    def _one_of_them(self) -> "AdminDefaultModelSet":
+        if (self.model is None) == (self.expert is None):
+            raise ValueError("Give either model or expert")
+        return self
 
 
 # Slots admins can pin cluster-wide via Admin → Providers → Defaults. The
@@ -98,12 +113,14 @@ VALID_DEFAULT_MODEL_KINDS = {
     "search_fallback",
     "rerank",
     "live_voice",
+    "live_voice_fallback",
     "image_generation",
 }
 
 
 #: The catalog capability a default pin of each kind must name (``citation``
-#: and ``browser`` are chat models; the search fallback is a search row).
+#: and ``browser`` are chat models; the search fallback is a search row and the
+#: backup voice a live voice).
 DEFAULT_PIN_CAPABILITY_BY_KIND: dict[str, str] = {
     "chat": "chat",
     "auxiliary": "auxiliary",
@@ -118,6 +135,7 @@ DEFAULT_PIN_CAPABILITY_BY_KIND: dict[str, str] = {
     "search_fallback": "search",
     "rerank": "rerank",
     "live_voice": "live_voice",
+    "live_voice_fallback": "live_voice",
     "image_generation": "image_generation",
 }
 
