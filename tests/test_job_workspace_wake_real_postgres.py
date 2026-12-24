@@ -63,6 +63,7 @@ from orchestrator.services.job_workspace_wake import (
     job_workspace_needs_wake,
     wake_job_workspace,
 )
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from shared.operator_pause_hold import operator_pause_lift_token
 from tests.test_container_idle_release_real_postgres import (
