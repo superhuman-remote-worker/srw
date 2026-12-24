@@ -130,7 +130,7 @@ func TestTheOrchestratorsHandoffOfAPageTalk(t *testing.T) {
 	s := f.d.sessions["5b1f6a0e-2d53-4c55-9a55-0d6b6f0f7a11"]
 	f.d.mu.Unlock()
 	began := time.Date(2026, 12, 24, 9, 15, 42, 305117000, time.UTC)
-	if s == nil || !s.h.page() || !s.view.AcceptedAt.Equal(began) || s.h.ProviderID != "rtc_page_7741" || *s.h.Limits.MaxDuration != 240 || *s.h.Limits.Fallback != 6 {
+	if s == nil || !s.h.page() || !s.view.AcceptedAt.Equal(began) || s.h.ProviderID != "rtc_page_7741" || s.h.Waiting != "WAITING" || *s.h.Limits.MaxDuration != 240 || *s.h.Limits.Fallback != 6 {
 		t.Fatalf("%+v", s)
 	}
 	for _, path := range f.engineRequests() {

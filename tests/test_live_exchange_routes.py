@@ -394,6 +394,7 @@ def _exchange(session: dict | None = None, **db_over: Any):
         transition=AsyncMock(),
         write_events=AsyncMock(return_value=2),
         lease=AsyncMock(),
+        job_over=AsyncMock(),
         adoptable=AsyncMock(return_value=[]),
     )
     return exchange
@@ -516,9 +517,11 @@ class TestLiveSessionsOfThePod:
         exchange = _exchange(_session())
         until = datetime(2026, 10, 13, 9, 0, tzinfo=timezone.utc)
         exchange.sessions.lease.return_value = (True, until)
+        exchange.sessions.job_over.return_value = False
         outcome = await exchange.lease(POD, SESSION, LeaseBody())
         assert outcome == LiveOutcome(
-            200, {"owned": True, "lease_until": until.isoformat()}
+            200,
+            {"owned": True, "lease_until": until.isoformat(), "job_over": False},
         )
         exchange.sessions.lease.assert_awaited_once_with(
             SESSION, POD.identity_id, release=False
