@@ -85,6 +85,11 @@ _VM_STOP_UNPROVEN_MESSAGE = (
     "The job's VM does not answer, so it is being stopped from outside and its disk "
     "is deleted. Delete the job again in about {wait} to finish."
 )
+_VM_STOP_NODE_UNREAD_MESSAGE = (
+    "The job's VM was stopped from outside, but it could not be checked whether its "
+    "node {node} is still there, so its stop is not proven yet. Delete the job again "
+    "in a few minutes. If this stays, the log of the VM controller names the reason."
+)
 _VM_STOP_NEEDS_HELP_MESSAGES = {
     "start": (
         "The job's VM is switched off, and it is not known on which node it ran, so "
@@ -112,6 +117,14 @@ _VM_STOP_NEEDS_HELP_MESSAGES = {
 
 def _workspace_not_released(job_id: str, exc: Exception) -> HTTPException:
     """The answer of a Delete that could not release the job's workspace."""
+    if isinstance(exc, VMTeardownUnproven) and exc.by_hand == "node_unread":
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "vm_stop_unproven",
+                "message": _VM_STOP_NODE_UNREAD_MESSAGE.format(node=exc.node),
+            },
+        )
     if isinstance(exc, VMTeardownUnproven) and exc.by_hand is not None:
         message = _VM_STOP_NEEDS_HELP_MESSAGES[exc.by_hand].format(
             job_id=job_id, node=exc.node

@@ -2550,7 +2550,16 @@ async def test_a_delete_with_a_node_that_cannot_be_read(db, monkeypatch, machine
     await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
 
     if machine == "gone":
-        assert (await click())[1] == "vm_stop_needs_help"
+        # Nobody is told to remove a node that may be there.
+        status, code, said = await click()
+        assert (status, code) == (503, "vm_stop_unproven")
+        assert "whether its node node-a is still there" in said
+        assert "kubectl" not in said
+        # It can be read again. The wait counts from there.
+        controller.unread = set()
+        assert "about 6 minutes" in (await click())[2]
+        await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+        assert (await click())[0] == "deleted"
         return
     assert await click() == (503, None, "")
     # Nor is anybody told to remove a node that answers.

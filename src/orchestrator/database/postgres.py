@@ -7955,7 +7955,9 @@ class PostgresDB:
                               AND a.source IN (
                                   'job_terminal_vm_release',
                                   'lifecycle_vm_delete',
-                                  'public_vm_delete'
+                                  'public_vm_delete',
+                                  'dispatcher_vm_recycle',
+                                  'legacy_vm_recovery_release'
                               )
                         ) AS vm_cleanup_open
                         """,

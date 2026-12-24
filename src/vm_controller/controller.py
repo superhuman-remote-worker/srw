@@ -4074,6 +4074,15 @@ class VMController:
         except ApiException as exc:
             if exc.status == 404:
                 return {"launcher_node_removed": True}
+            if exc.status == 403:
+                log.warning(
+                    "Node %s could not be read: the VM controller lacks the "
+                    'permission "get" on "nodes" (ClusterRole ...-node-observer), so '
+                    "it cannot be proven that a VM on that node has stopped: %s",
+                    name,
+                    exc,
+                )
+                return {}
             log.warning("Node %s could not be read: %s", name, exc)
         except Exception as exc:
             log.warning("Node %s could not be read: %s", name, exc)

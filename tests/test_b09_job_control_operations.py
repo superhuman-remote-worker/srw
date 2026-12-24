@@ -606,6 +606,12 @@ async def test_delete_answers_503_when_the_retry_fails_too():
         ({"wait_s": 360}, 503, "vm_stop_unproven", "in about 6 minutes to"),
         ({"wait_s": 61}, 503, "vm_stop_unproven", "in about 2 minutes to"),
         ({"wait_s": 0}, 503, "vm_stop_unproven", "in about 1 minute to"),
+        (
+            {"by_hand": "node_unread", "node": "node-a"},
+            503,
+            "vm_stop_unproven",
+            "whether its node node-a is still there",
+        ),
         ({"by_hand": "start"}, 409, "vm_stop_needs_help", "virtctl start agent-vm-"),
         (
             {"by_hand": "node", "node": "node-a"},

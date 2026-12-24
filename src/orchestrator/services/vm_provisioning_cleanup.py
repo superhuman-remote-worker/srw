@@ -241,6 +241,23 @@ async def recycle_provisioning_vm(
                     **vm_cleanup_kwargs(cleanup),
                 )
                 disposition, wait_s = outcome.disposition, outcome.wait_s
+                if disposition == "completed":
+                    # Before the clean-up is closed: nothing else names the disk
+                    # when the Job is deleted before it gets its next VM.
+                    # And which one: without its UID, a disk whose first import
+                    # failed counts as one that was used.
+                    # The next VM still waits for the end of this clean-up.
+                    gone: dict[str, Any] = {"status": "deleted"}
+                    if await provisioner.rootdisk_went_with_vm("job", job_id) is True:
+                        gone |= {"rootdisk": None}
+                    elif identity.rootdisk_pvc_uid is not None:
+                        gone |= {
+                            "rootdisk": "kept",
+                            "rootdisk_pvc_uid": identity.rootdisk_pvc_uid,
+                        }
+                    await db.merge_vm_context_if_provision_generation(
+                        job_id, generation, gone
+                    )
                 if disposition in {"completed", "identity_superseded"}:
                     await complete_vm_cleanup_permit(
                         recovery_store,
@@ -256,20 +273,18 @@ async def recycle_provisioning_vm(
                     provisioner=provisioner,
                 )
             if silence is not None:
-                if disposition == "completed":
-                    disk_went = (
-                        await provisioner.rootdisk_went_with_vm("job", job_id) is True
+                if (
+                    disposition == "completed"
+                    and await provisioner.rootdisk_went_with_vm("job", job_id) is True
+                ):
+                    # Before the write that lets the next VM start: only a person
+                    # goes on without the files.
+                    await db.hold_paused_job(
+                        job_id,
+                        paused_by=None,
+                        hold_source="workspace_recovery_unavailable",
+                        reason=VM_AND_DISK_ARE_GONE,
                     )
-                    if disk_went:
-                        # Before the write that lets the next VM start: only a
-                        # person goes on without the files.
-                        await db.hold_paused_job(
-                            job_id,
-                            paused_by=None,
-                            hold_source="workspace_recovery_unavailable",
-                            reason=VM_AND_DISK_ARE_GONE,
-                        )
-                    updates = {"rootdisk": None if disk_went else "kept"}
                 stopped_outside = vm.get("stop_without_guest") or {}
                 if disposition == "guest_refused":
                     updates = {GUEST_SILENCE_KEY: {"vm_uid": identity.vm_uid}}

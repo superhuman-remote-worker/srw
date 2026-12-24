@@ -17,24 +17,35 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.services import job_vm_final_save, thread_retirement
 from orchestrator.services import vm_provisioner as vm_provisioner_module
+from orchestrator.services.dispatch_guards import (
+    VM_PROVISION,
+    VM_RECYCLE,
+    vm_provisioning_decision,
+)
 from orchestrator.services.lifecycle import (
     InstanceLifecycleReconciler,
     VMInstanceManager,
 )
 from orchestrator.services.vm_provisioner import (
     STOP_WITHOUT_GUEST_SETTLE_S,
+    VMProvisioner,
     VMTeardownResult,
     job_vm_save_is_final,
 )
+from orchestrator.services.vm_provisioning_cleanup import handle_provisioning_wait
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
+    acquire_vm_cleanup_permit,
+    vm_cleanup_kwargs,
 )
+from shared.vm_provisioning_phases import observe_provisioning
 from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 from tests import test_vm_resource_job_runtime_real_postgres as charged_vm
 from tests.test_vm_job_retained_late_purge_real_postgres import _controller_scope
@@ -61,6 +72,7 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     postgres_db_fixture,  # noqa: F401
     profiled_idle_image_policy,  # noqa: F401
 )
+from tests.test_vm_provisioning_phases import running
 
 charged_db = charged_vm.db
 runtime_schema = charged_vm.runtime_schema
@@ -1857,6 +1869,579 @@ async def test_every_delete_of_a_job_on_the_shared_pool_says_how_it_stands(
     assert await db.fetchval("SELECT state FROM vm_resource_reservations") == "released"
 
 
+async def _failed_boot(db, monkeypatch, *, charged, lane="pinned"):
+    """A Job whose VM is started and does not get ready in time."""
+    if charged:
+        owner, controller, reconciler, store = await _charged_job(
+            db, monkeypatch, status=None
+        )
+    else:
+        owner, _identity, controller = await _ended_job(db, "processing")
+        _manager, reconciler, store = _start(db, controller)
+        store.works = False
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    await controller.query_status(str(owner))
+    if charged:
+        scoped = controller.attest_vm_cleanup_stop
+        plain = partial(VMProvisioner.attest_vm_cleanup_stop, controller)
+
+        async def attest(candidate):
+            # The controller names its scope for the purge of a disk kept before.
+            late = "controller_scope" in candidate
+            return await (scoped if late else plain)(candidate)
+
+        controller.attest_vm_cleanup_stop = attest
+    await _set_status(db, owner, "created")
+    ids = controller.identity
+    seen = {
+        "provision_generation": ids["generation"],
+        "vm_uid": ids["vm_uid"],
+        "rootdisk_pvc_uid": ids["pvc_uid"],
+        "namespace": "srw",
+    }
+    await _set_vm(
+        db,
+        owner,
+        **seen,
+        status="starting",
+        ssh_host=None,
+        ssh_port=None,
+        provisioning_attention_reason=None,
+        provisioning_revision=1,
+        provisioning=observe_provisioning(
+            None, running(owner_id=str(owner), **seen), now=100
+        ),
+    )
+    await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", owner, lane)
+    controller.running = False
+    return owner, controller, reconciler
+
+
+async def _dispatcher(db, controller, owner, *, after_s=0):
+    """A pass of the dispatcher over this Job, as far as its VM is concerned.
+
+    Returns what it found and what is written about the VM afterwards.
+    """
+    vm, now = await _vm(db, owner), time.time() + after_s
+    decision = vm_provisioning_decision(
+        vm, provision_attempts=1, max_provision_attempts=3, now=now, timeout_s=600
+    )
+    assert await handle_provisioning_wait(
+        decision,
+        str(owner),
+        vm,
+        db=db,
+        provisioner=controller,
+        recovery_store=VMWorkspaceRecoveryStore(db),
+        now=now,
+    ) is (decision != VM_PROVISION)
+    return decision, (await _vm(db, owner)).get("retirement_last_result")
+
+
+async def _recycles(db, controller, owner):
+    """Up to the stop from outside. Nobody has proven it yet."""
+    for after_s in (0, 1000):
+        assert await _dispatcher(db, controller, owner, after_s=after_s) == (
+            VM_RECYCLE,
+            "retry_pending",
+        )
+    assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", None)]
+    assert controller.deletes == [{"purge_disk": False}]
+
+
+async def _vm_admissions(db, owner):
+    return [
+        found
+        for found in await _all_admissions(db, owner)
+        if found[0] != "terminal_checkpoint_prune"
+    ]
+
+
+def _clicks(db, monkeypatch, controller, owner, *, charged):
+    """What a person gets who deletes the Job: the end, or the refusal."""
+    if not charged:
+        # The audit of the row itself needs a charged VM.
+        monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+
+    async def click():
+        try:
+            return (await _delete_by_person(db, controller, owner))["status"], ""
+        except HTTPException as exc:
+            told = exc.detail
+            return exc.status_code, told["message"] if isinstance(told, dict) else told
+
+    return click
+
+
+async def _background(db, controller, owner, reconciler):
+    """The passes that look at a Job which nobody starts any more."""
+    await reconciler.tick()
+    await reconciler.managers[0].settle_open_deletes()
+    await _controls(db, controller).reconcile_terminal_vm_cleanups(limit=50)
+    if await _marker(db, owner):
+        await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+
+
+async def _nothing_is_left(db, controller, owner, *, charged):
+    assert not controller.disk_present and not controller.vm_present
+    assert all(outcome for _source, outcome in await _all_admissions(db, owner))
+    if not charged:
+        return
+    assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
+    assert await db.fetchval("SELECT state FROM vm_resource_reservations") == "released"
+
+
+async def _end(db, owner, status, lane):
+    if status == "cancelled" and lane == "stateless":
+        assert (await db.cancel_stateless_job(str(owner)))[0]
+    else:
+        await _set_status(db, owner, status)
+
+
+async def _delete_during_a_recycle(db, monkeypatch, status, lane, node, *, charged):
+    owner, controller, reconciler = await _failed_boot(
+        db, monkeypatch, charged=charged, lane=lane
+    )
+    if node == "lost":
+        controller.lost = {"node-a"}
+    await _recycles(db, controller, owner)
+    await _end(db, owner, status, lane)
+    click = _clicks(db, monkeypatch, controller, owner, charged=charged)
+    # PostgreSQL gives a cancelled Job of the shared pool no other clean-up, so
+    # its recycle is finished as what it is. The Delete of one that waits cancels
+    # it first.
+    taken_back = lane == "pinned" or status == "failed"
+
+    if node == "healthy":
+        said = await click()
+        assert said[0] == 503 and ("6 minutes" in said[1]) is taken_back
+        for _ in range(2):
+            await _background(db, controller, owner, reconciler)
+        assert await click() == ("deleted", "")
+        await _nothing_is_left(db, controller, owner, charged=charged)
+        return
+
+    assert (await click())[0] == 503
+    for _ in range(2):
+        await _background(db, controller, owner, reconciler)
+        code, said = await click()
+        if taken_back:
+            assert code == 409 and "kubectl delete node node-a" in said
+        else:
+            assert (code, said) == (503, "Workspace authority retirement is incomplete")
+        assert controller.disk_present
+    controller.removed = {"node-a"}
+    if not taken_back:
+        # The removed node counts for a Delete that has its own clean-up.
+        await _background(db, controller, owner, reconciler)
+        assert (await click())[0] == 503 and controller.disk_present
+        controller.removed = controller.lost = set()
+    await click()
+    for _ in range(2):
+        await _background(db, controller, owner, reconciler)
+    assert await click() == ("deleted", "")
+    await _nothing_is_left(db, controller, owner, charged=charged)
+
+
+WAITING = ("created", "paused", "waiting_for_reply", "pending_review")
+RECYCLED = [
+    (status, lane, node)
+    for status in (*WAITING, "failed", "cancelled")
+    for lane in ("pinned", "stateless")
+    for node in ("healthy", "lost")
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "lane", "node"), RECYCLED)
+async def test_a_delete_ends_what_the_dispatcher_began(
+    charged_db, monkeypatch, status, lane, node
+):
+    """The VM did not boot and is recycled; then the Job is deleted, or cancelled
+    and deleted. Nobody starts it any more."""
+    await _delete_during_a_recycle(
+        charged_db, monkeypatch, status, lane, node, charged=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "lane", "node"), RECYCLED)
+async def test_a_delete_ends_what_the_dispatcher_began_uncharged(
+    db, monkeypatch, status, lane, node
+):
+    await _delete_during_a_recycle(db, monkeypatch, status, lane, node, charged=False)
+
+
+class Killed(BaseException):
+    """The process dies: nothing catches it."""
+
+
+async def _delete_after_a_recycle(
+    db, monkeypatch, lane, then, crash, *, charged, old_record=False
+):
+    owner, controller, reconciler = await _failed_boot(
+        db, monkeypatch, charged=charged, lane=lane
+    )
+    await _recycles(db, controller, owner)
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    if crash:
+        merge = db.merge_vm_context_if_provision_generation
+
+        async def killed(job_id, generation, updates):
+            if updates.get("retirement_cleanup_pending") is False:
+                raise Killed
+            return await merge(job_id, generation, updates)
+
+        monkeypatch.setattr(db, "merge_vm_context_if_provision_generation", killed)
+        with pytest.raises(Killed):
+            await _dispatcher(db, controller, owner, after_s=2000)
+        monkeypatch.setattr(db, "merge_vm_context_if_provision_generation", merge)
+    else:
+        assert await _dispatcher(db, controller, owner, after_s=2000) == (
+            VM_RECYCLE,
+            None,
+        )
+        vm = await _vm(db, owner)
+        assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+        assert await _dispatcher(db, controller, owner) == (VM_PROVISION, None)
+    assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", "completed")]
+    if old_record:
+        await db.execute(
+            "UPDATE jobs SET context=context #- '{vm,rootdisk}' WHERE id=$1", owner
+        )
+    if then == "cancel":
+        await _end(db, owner, "cancelled", lane)
+        for _ in range(2):
+            await _background(db, controller, owner, reconciler)
+    # A Resume needs the disk: only the Delete takes it.
+    assert controller.disk_present
+    click = _clicks(db, monkeypatch, controller, owner, charged=charged)
+
+    assert await click() == ("deleted", "")
+    await _nothing_is_left(db, controller, owner, charged=charged)
+
+
+RECYCLE_DONE = [
+    (lane, then, crash)
+    for lane in ("pinned", "stateless")
+    for then in ("delete", "cancel")
+    for crash in (False, True)
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lane", "then", "crash"), RECYCLE_DONE)
+async def test_a_delete_takes_the_disk_that_a_recycle_kept(
+    charged_db, monkeypatch, lane, then, crash
+):
+    """The dispatcher was done with the old VM and had not started the next one.
+    ``crash``: it died before it wrote that down."""
+    await _delete_after_a_recycle(
+        charged_db, monkeypatch, lane, then, crash, charged=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lane", "then", "crash"), RECYCLE_DONE)
+async def test_a_delete_takes_the_disk_that_a_recycle_kept_uncharged(
+    db, monkeypatch, lane, then, crash
+):
+    await _delete_after_a_recycle(db, monkeypatch, lane, then, crash, charged=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["delete", "cancel"])
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_a_delete_takes_the_disk_that_an_old_recycle_kept(
+    charged_db, monkeypatch, lane, then
+):
+    """An older version did not write that the disk is kept."""
+    await _delete_after_a_recycle(
+        charged_db, monkeypatch, lane, then, False, charged=True, old_record=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["delete", "cancel"])
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_a_delete_takes_the_disk_that_an_old_recycle_kept_uncharged(
+    db, monkeypatch, lane, then
+):
+    await _delete_after_a_recycle(
+        db, monkeypatch, lane, then, False, charged=False, old_record=True
+    )
+
+
+async def _delete_after_an_old_recovery(db, monkeypatch, lane, then, *, charged):
+    owner, controller, reconciler = await _failed_boot(
+        db, monkeypatch, charged=charged, lane=lane
+    )
+    # What the recovery of an older version did with a VM that ran and went silent.
+    # The key holds the dispatcher back while the Job waits, and nobody else.
+    await _set_vm(
+        db,
+        owner,
+        status="ready",
+        provisioning=None,
+        guest_silence={"vm_uid": controller.identity["vm_uid"]},
+    )
+    controller.running = True
+    await _set_status(db, owner, "paused")
+    store = VMWorkspaceRecoveryStore(db)
+    identity = await controller.capture_vm_teardown_identity(str(owner))
+    cleanup = await acquire_vm_cleanup_permit(
+        store,
+        owner_kind="job",
+        owner_id=str(owner),
+        identity=identity,
+        source="legacy_vm_recovery_release",
+        purge_disk=False,
+    )
+    assert cleanup.allowed
+    outcome = await controller.release_vm_captured(
+        str(owner),
+        identity,
+        purge_disk=False,
+        entity_type="job",
+        capture_snapshot=False,
+        **vm_cleanup_kwargs(cleanup),
+    )
+    assert outcome.disposition == "process_zero_unproven" and not controller.deletes
+    # Nobody but the dispatcher acts while it may start the Job.
+    await _background(db, controller, owner, reconciler)
+    assert await _vm_admissions(db, owner) == [("legacy_vm_recovery_release", None)]
+    if then == "cancel":
+        await _end(db, owner, "cancelled", lane)
+        await _background(db, controller, owner, reconciler)
+        # The first pass has stopped the VM, and the second finds it gone.
+        await _background(db, controller, owner, reconciler)
+    click = _clicks(db, monkeypatch, controller, owner, charged=charged)
+
+    if then == "delete":
+        # No pass looks at the VM of a Job that waits: each click does.
+        for _ in range(2):
+            assert (await click())[0] == 503
+            await _background(db, controller, owner, reconciler)
+    assert await click() == ("deleted", "")
+    await _nothing_is_left(db, controller, owner, charged=charged)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["delete", "cancel"])
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_a_delete_ends_what_an_old_recovery_began(
+    charged_db, monkeypatch, lane, then
+):
+    """PostgreSQL would not let the Delete purge a disk kept under the old name."""
+    await _delete_after_an_old_recovery(
+        charged_db, monkeypatch, lane, then, charged=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["delete", "cancel"])
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_a_delete_ends_what_an_old_recovery_began_uncharged(
+    db, monkeypatch, lane, then
+):
+    await _delete_after_an_old_recovery(db, monkeypatch, lane, then, charged=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_the_recycle_of_an_ended_job_is_finished_and_a_resume_goes_on(
+    charged_db, monkeypatch, lane
+):
+    """Without any Delete. The disk stays for the next VM of the Job."""
+    db = charged_db
+    owner, controller, reconciler = await _failed_boot(
+        db, monkeypatch, charged=True, lane=lane
+    )
+    await _recycles(db, controller, owner)
+    # While the dispatcher may start the Job, the recycle is the dispatcher's.
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    for status in ("created", "paused", "waiting_for_reply"):
+        await _set_status(db, owner, status)
+        assert await reconciler.managers[0].settle_open_deletes() == 0
+    await _set_status(db, owner, "failed")
+    # The dispatcher's note about a silent VM must not reach the next one.
+    await _set_vm(
+        db, owner, guest_silence={"vm_uid": controller.identity["vm_uid"], "tries": 2}
+    )
+    assert await reconciler.managers[0].settle_open_deletes() == 1
+    assert await reconciler.managers[0].settle_open_deletes() == 0
+
+    vm = await _vm(db, owner)
+    assert vm["guest_silence"] is None
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", "completed")]
+    assert await db.fetchval("SELECT state FROM vm_resource_reservations") == "released"
+    assert controller.disk_present
+
+    # The dispatcher has nothing left to clean up, and makes the next VM.
+    assert await db.queue_job_for_resume(str(owner), {"queued_feedback": "go on"})
+    assert await _dispatcher(db, controller, owner) == (VM_PROVISION, None)
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_a_recycle_is_closed_when_the_job_goes_on_after_a_crash(
+    charged_db, monkeypatch
+):
+    """The process dies when the VM's record says already that the VM is gone."""
+    db = charged_db
+    owner, controller, reconciler = await _failed_boot(db, monkeypatch, charged=True)
+    await _recycles(db, controller, owner)
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    await _set_status(db, owner, "failed")
+    [manager] = reconciler.managers
+    complete = manager._complete_destructive_cleanup
+    manager._complete_destructive_cleanup = AsyncMock(side_effect=Killed)
+    with pytest.raises(Killed):
+        await manager.settle_open_deletes()
+    manager._complete_destructive_cleanup = complete
+    assert await db.queue_job_for_resume(str(owner), {"queued_feedback": "go on"})
+    assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", None)]
+
+    # The dispatcher makes the next VM now, which an open clean-up would refuse.
+    assert await _dispatcher(db, controller, owner) == (VM_PROVISION, None)
+    assert await manager.settle_open_deletes() == 1
+    assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", "completed")]
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [*WAITING, "reviewing"])
+async def test_a_delete_of_a_waiting_job_takes_its_row_too(
+    charged_db, monkeypatch, status
+):
+    """Its VM answers. PostgreSQL lets the row go only when the Job has ended."""
+    db = charged_db
+    owner, controller, _reconciler, _store = await _charged_job(
+        db, monkeypatch, status=status
+    )
+    del controller.attest_vm_cleanup_stop
+    controller.vmi_uid = controller.identity["vmi_uid"]
+    click = _clicks(db, monkeypatch, controller, owner, charged=True)
+
+    assert await click() == ("deleted", "")
+    await _nothing_is_left(db, controller, owner, charged=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("machine", "source"),
+    [
+        ("another", "dispatcher_vm_recycle"),
+        ("another", "legacy_vm_recovery_release"),
+        ("owns_its_disk", "dispatcher_vm_recycle"),
+    ],
+)
+async def test_a_recycle_that_cannot_be_finished_stays_open(
+    db, monkeypatch, machine, source
+):
+    """``another``: the VM's record names a newer one by now."""
+    owner, controller, reconciler = await _failed_boot(db, monkeypatch, charged=False)
+    controller.owns_disk = machine == "owns_its_disk"
+    if source == "dispatcher_vm_recycle":
+        assert (await _dispatcher(db, controller, owner))[0] == VM_RECYCLE
+    else:
+        cleanup = await acquire_vm_cleanup_permit(
+            VMWorkspaceRecoveryStore(db),
+            owner_kind="job",
+            owner_id=str(owner),
+            identity=await controller.capture_vm_teardown_identity(str(owner)),
+            source=source,
+            purge_disk=False,
+        )
+        assert cleanup.allowed
+    await _set_status(db, owner, "failed")
+    deletes = list(controller.deletes)
+    if machine == "another":
+        controller.identity = {**controller.identity, "vm_uid": str(uuid4())}
+        await _set_vm(db, owner, vm_uid=controller.identity["vm_uid"])
+
+    assert await reconciler.managers[0].settle_open_deletes() == 0
+    assert await _vm_admissions(db, owner) == [(source, None)]
+    assert controller.deletes == deletes and controller.disk_present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["created", "paused", "waiting_for_reply"])
+@pytest.mark.parametrize("began", ["dispatcher", "reaper"])
+async def test_a_waiting_job_does_not_go_on_during_its_delete(
+    charged_db, monkeypatch, status, began
+):
+    """Between any two steps of the Delete the Job may be resumed or started."""
+    db = charged_db
+    if began == "dispatcher":
+        owner, controller, _reconciler = await _failed_boot(
+            db, monkeypatch, charged=True
+        )
+        await _recycles(db, controller, owner)
+    else:
+        owner, controller, _reconciler = await _silent_vm_given_up(
+            db, monkeypatch, "while_it_waited"
+        )
+        await _set_vm(db, owner, retirement_attempts=0)
+    controller.lost = {"node-a"}
+    await _set_status(db, owner, status)
+    click = _clicks(db, monkeypatch, controller, owner, charged=True)
+    release, admit = controller.release_vm_captured, job_vm_final_save.free_ended_job_vm
+
+    # The process dies after the take-back, before the Delete has its own clean-up.
+    killed = AsyncMock(side_effect=RuntimeError("killed"))
+    monkeypatch.setattr(thread_retirement, "free_ended_job_vm", killed)
+    assert (await click())[0] == 503
+    monkeypatch.setattr(thread_retirement, "free_ended_job_vm", admit)
+    assert await _vm_admissions(db, owner) == []
+    if status == "waiting_for_reply":
+        # While the dispatcher's own clean-up is not settled, a Resume is refused.
+        resumed = await db.queue_job_for_resume(
+            str(owner), {"queued_feedback": "go on"}, expected_status=status
+        )
+        assert bool(resumed) is (began == "reaper")
+        await _set_status(db, owner, "paused")
+    # The VM is retiring for good. The Job gets a recycle and no VM.
+    assert (await _dispatcher(db, controller, owner, after_s=2000))[0] == VM_RECYCLE
+    assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", None)]
+
+    # The next Delete takes that back too, and holds the dispatcher from then on.
+    assert (await click())[0] == 503
+    assert await _vm_admissions(db, owner) == [("job_terminal_vm_release", None)]
+    assert (await _dispatcher(db, controller, owner, after_s=3000)) == (
+        VM_RECYCLE,
+        "recovery_held",
+    )
+    controller.removed = {"node-a"}
+    assert (await click())[0] == 503
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    # The removed node counts as the stop now, and the purge does not get through.
+    controller.accepts = False
+    assert (await click())[0] == 503 and controller.disk_present
+    assert await db.managed_repository_workspace_process_zero_is_current(
+        str(owner),
+        owner_kind="job",
+        scope="vm",
+        provisioner="vm",
+        runtime_incarnation=controller.identity["generation"],
+    )
+    # That machine may still write to the disk, so no other one gets it.
+    assert not await db.queue_job_for_resume(str(owner), {"queued_feedback": "x"})
+    assert (await _dispatcher(db, controller, owner, after_s=4000)) == (
+        VM_RECYCLE,
+        "recovery_held",
+    )
+    controller.accepts = True
+    assert controller.release_vm_captured == release
+    assert await click() == ("deleted", "")
+    await _nothing_is_left(db, controller, owner, charged=True)
+
+
 @pytest.mark.asyncio
 async def test_a_disk_that_a_person_deleted_is_not_called_kept(
     charged_db, monkeypatch, caplog
@@ -2083,6 +2668,7 @@ PURGES = {
     "vm_manager.VMInstanceManager._admit_destructive_cleanup": ASKED,
     "vm_manager.VMInstanceManager._delete_in_scope": ASKED,
     "vm_manager.VMInstanceManager._delete_owned": ASKED,
+    "vm_manager.VMInstanceManager._finish_open_delete": REPEATS,
     "vm_manager.VMInstanceManager._settle_open_delete": REPEATS,
     "vm_manager.VMInstanceManager.delete": ASKED,
     "vm_manager.VMInstanceManager.drain": ASKED,

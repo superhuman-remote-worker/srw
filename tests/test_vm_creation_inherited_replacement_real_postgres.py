@@ -385,6 +385,9 @@ async def test_a1_admitted_cleanup_blocks_http_resume_then_settles(
                 rootdisk_pvc_uid=vm["rootdisk_pvc_uid"],
             )
 
+        async def rootdisk_went_with_vm(self, *_owner):
+            return False
+
         async def release_vm_captured(self, owner_id, identity, **kwargs):
             assert owner_id == str(job_id)
             assert identity.vm_uid == vm["vm_uid"]
@@ -1036,6 +1039,9 @@ async def test_a1_stale_workspace_resume_cannot_shed_new_ready_retirement(
                 old_vm["vm_uid"],
                 old_vm["rootdisk_pvc_uid"],
             )
+
+        async def rootdisk_went_with_vm(self, *_owner):
+            return False
 
         async def release_vm_captured(self, owner_id, identity, **kwargs):
             assert owner_id == str(job_id)

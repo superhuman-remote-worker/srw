@@ -398,6 +398,7 @@ async def test_retire_predecessor_forwards_charged_stop_attestation(
     scenario.provisioner = SimpleNamespace(
         capture_vm_teardown_identity=AsyncMock(return_value=identity),
         release_vm_captured=AsyncMock(side_effect=stop),
+        rootdisk_went_with_vm=AsyncMock(return_value=False),
         attest_vm_cleanup_stop=AsyncMock(
             return_value=evidence if attestation == "proved" else None,
             side_effect=TimeoutError if attestation == "unavailable" else None,

@@ -5882,7 +5882,7 @@ class TestLifecycleIdentityGeneration:
         ],
     )
     async def test_absent_status_says_how_long_that_node_is_ready(
-        self, controller, node, expected
+        self, controller, node, expected, caplog
     ):
         job_id = SAMPLE_JOB_CONFIG["job_id"]
         controller.k8s_client.get_namespaced_custom_object.side_effect = (
@@ -5921,6 +5921,8 @@ class TestLifecycleIdentityGeneration:
             assert (ready_for_s == 0) is (expected == 0)
         else:
             assert "launcher_node_ready_for_s" not in status
+        # An operator has to give the permission: waiting does not help.
+        assert ('lacks the permission "get" on "nodes"' in caplog.text) is (node == 403)
         unasked = await controller._do_status(
             job_id, PROVISION_GENERATION, exact_absence=True
         )

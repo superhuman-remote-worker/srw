@@ -72,6 +72,7 @@ async def test_cleanup_handoff_survives_delayed_delete_and_completed_replay(repl
             return_value=VMTeardownIdentity(GENERATION, "vm-uid", "pvc-uid")
         ),
         release_vm_captured=AsyncMock(side_effect=release),
+        rootdisk_went_with_vm=AsyncMock(return_value=False),
     )
     result = await recycle_provisioning_vm(
         "job-1",
@@ -158,6 +159,7 @@ async def test_completion_failure_keeps_replacement_fenced_for_retry():
             return_value=VMTeardownIdentity(GENERATION, "vm-uid", "pvc-uid")
         ),
         release_vm_captured=AsyncMock(return_value=VMTeardownResult("completed", True)),
+        rootdisk_went_with_vm=AsyncMock(return_value=False),
     )
     assert (
         await recycle_provisioning_vm(
@@ -171,5 +173,7 @@ async def test_completion_failure_keeps_replacement_fenced_for_retry():
         == "cleanup_unavailable"
     )
     assert vm["retirement_cleanup_pending"] is True
+    # The Job can be deleted now, and nothing else names its disk.
+    assert vm["rootdisk"] == "kept"
     assert decision(vm, 1000.0) == VM_WAIT
     assert decision(vm, 1060.0) == VM_RECYCLE

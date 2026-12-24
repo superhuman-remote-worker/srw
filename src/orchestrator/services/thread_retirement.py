@@ -65,6 +65,7 @@ from orchestrator.services.job_vm_final_save import (
 )
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_workspace_recovery_store import (
+    WAITING_JOB_STATUSES,
     acquire_vm_cleanup_permit,
     vm_cleanup_kwargs,
     completed_cleanup_outcome,
@@ -3952,13 +3953,26 @@ async def _release_job_vm(
             actions.append("retained vm rootdisk permanently deleted")
 
     if by_person and vm_ctx and vm_provisioner.lifecycle_available:
+        fresh = await postgres_db.get_job(entity_id) or {}
+        if fresh.get("status") in WAITING_JOB_STATUSES:
+            # Its VM is gone and its files are given up, so it must not start
+            # again. PostgreSQL also lets a kept disk and the row go only then.
+            # False: somebody else has ended it meanwhile.
+            await postgres_db.cancel_job(entity_id)
         # Also a disk whose VM is gone, saved or not. The clean-up above may
         # have kept it a moment ago.
-        vm_ctx = _get_vm_context(await postgres_db.get_job(entity_id) or {})
+        vm_ctx = _get_vm_context(fresh)
         if (
-            vm_ctx.get("rootdisk") == "kept"
-            and not _vm_needs_release(vm_ctx)
+            not _vm_needs_release(vm_ctx)
             and vm_ctx.get("workspace_storage") is None
+            and (
+                vm_ctx.get("rootdisk") == "kept"
+                or "rootdisk" not in vm_ctx
+                and vm_ctx.get("status") == "deleted"
+                and await recovery_store.recycle_kept_disk(
+                    entity_id, vm_ctx.get("rootdisk_pvc_uid")
+                )
+            )
         ):
             identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
             permit, retained = await admit_job_disk_purge(

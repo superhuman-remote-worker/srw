@@ -182,6 +182,7 @@ async def test_cleanup_completes_only_definitive_outcomes(disposition):
         release_vm_captured=AsyncMock(
             return_value=VMTeardownResult(disposition, False)
         ),
+        rootdisk_went_with_vm=AsyncMock(return_value=False),
     )
     result = await recycle_provisioning_vm(
         "job-1",

@@ -1747,7 +1747,11 @@ class TestGiveUp:
         db.merge_vm_context_if_provision_generation.assert_awaited_once_with(
             "j1",
             "00000000-0000-4000-8000-000000000001",
-            {"status": "deleted", "rootdisk": "kept"},
+            {
+                "status": "deleted",
+                "rootdisk": "kept",
+                "rootdisk_pvc_uid": "rootdisk-uid-1",
+            },
         )
 
     @pytest.mark.asyncio

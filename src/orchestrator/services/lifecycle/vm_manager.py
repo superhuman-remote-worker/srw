@@ -29,6 +29,7 @@ import os
 import socket
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
@@ -64,8 +65,10 @@ from orchestrator.services.vm_provisioner import (
     VMTeardownIdentity,
     VMTeardownResult,
 )
+from orchestrator.services.vm_provisioning_cleanup import GUEST_SILENCE_KEY
 from orchestrator.services.vm_workspace_recovery_store import (
     RETIRING_VM_STATUSES,
+    VM_RECYCLE_SOURCES,
     VMWorkspaceRecoveryStore,
     WorkspaceRecoveryControlConflict,
     acquire_vm_cleanup_permit,
@@ -1416,7 +1419,12 @@ class VMInstanceManager:
             return False
 
     async def _record_kept_disk(
-        self, owner_kind: str, owner_id: str, identity: VMTeardownIdentity
+        self,
+        owner_kind: str,
+        owner_id: str,
+        identity: VMTeardownIdentity,
+        *,
+        also: Mapping[str, Any] | None = None,
     ) -> None:
         """The VM is proven gone and its disk is not.
 
@@ -1428,11 +1436,19 @@ class VMInstanceManager:
         round nothing would name the disk any more.
         """
         went = await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
+        disk = identity.rootdisk_pvc_uid
         if not await self._merge_vm_record(
             owner_kind,
             owner_id,
             identity,
-            {"status": "deleted", "rootdisk": None if went is True else "kept"},
+            {
+                "status": "deleted",
+                "rootdisk": None if went is True else "kept",
+                # Without it, a disk whose first import failed counts as one that
+                # was used.
+                **({"rootdisk_pvc_uid": disk} if disk is not None else {}),
+                **(also or {}),
+            },
         ):
             logger.warning(
                 "Kept rootdisk of %s %s was not recorded: its VM record changed",
@@ -1475,6 +1491,10 @@ class VMInstanceManager:
 
         A purge that took the VM but not the disk of an owner that went on is
         never repeated: the disk holds its work. It is named once in the log.
+
+        And the recycle of a Job that has ended meanwhile: the VM did not boot or
+        did not answer, and the dispatcher does not start this Job any more. It
+        is finished like a keep.
         """
         if not self._provisioner_available() or self._db is None:
             return 0
@@ -1498,6 +1518,25 @@ class VMInstanceManager:
         async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
             identity = await self._provisioner.capture_vm_teardown_identity(
                 owner_id, entity_type=owner_kind
+            )
+        if row["source"] in VM_RECYCLE_SOURCES:
+            cleanup = await store.take_over_job_vm_recycle(
+                row["id"], owner_id, identity
+            )
+            return cleanup is not None and await self._finish_open_delete(
+                owner_kind,
+                owner_id,
+                identity,
+                cleanup,
+                purge_disk=False,
+                # As the dispatcher does at the end of a recycle. A Resume waits
+                # for it.
+                also={
+                    "retirement_cleanup_pending": False,
+                    "retirement_last_result": None,
+                    "retirement_retry_after": None,
+                    GUEST_SILENCE_KEY: None,
+                },
             )
         for purge_disk in (False, True):
             cleanup = await store.open_lifecycle_vm_delete(
@@ -1559,6 +1598,21 @@ class VMInstanceManager:
                         "the VM owns it and stays" if takes_disk else "it is kept",
                     )
                     return True
+        return await self._finish_open_delete(
+            owner_kind, owner_id, identity, cleanup, purge_disk=purge_disk
+        )
+
+    async def _finish_open_delete(
+        self,
+        owner_kind: str,
+        owner_id: str,
+        identity: VMTeardownIdentity,
+        cleanup: Any,
+        *,
+        purge_disk: bool,
+        also: Mapping[str, Any] | None = None,
+    ) -> bool:
+        store = self._workspace_recovery_store
         if owner_kind == "job":
             from orchestrator.services.vm_workspace_recovery_store import (
                 prepare_vm_cleanup_resource,
@@ -1584,7 +1638,7 @@ class VMInstanceManager:
                 owner_kind, owner_id, identity, {"status": "deleted", "rootdisk": None}
             )
         else:
-            await self._record_kept_disk(owner_kind, owner_id, identity)
+            await self._record_kept_disk(owner_kind, owner_id, identity, also=also)
         await self._complete_destructive_cleanup(cleanup, outcome="completed")
         return True
 

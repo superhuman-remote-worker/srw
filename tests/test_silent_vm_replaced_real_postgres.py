@@ -489,7 +489,11 @@ async def test_a_crash_at_each_step_changes_nothing(db, monkeypatch, lane, says,
         dies_once(vm_provisioning_cleanup, "complete_vm_cleanup_permit")
     else:
         dies_once(
-            db, merge, when=lambda _id, _gen, updates, **_k: "rootdisk" in updates
+            db,
+            merge,
+            when=lambda _id, _gen, updates, **_k: (
+                updates.get("retirement_cleanup_pending") is False
+            ),
         )
 
     try:

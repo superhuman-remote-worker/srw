@@ -102,7 +102,8 @@ class VMTeardownResult:
     proven, or ``by_hand``, what it needs from somebody before it can go on:
     "start" the VM, bring back or remove its "node" (``node`` names it), only
     bring it back ("node_back"), or "settle" a VM that is gone and whose node
-    nobody knows.
+    nobody knows. "node_unread": the controller could not ask about the node,
+    which can be over at the next try.
     """
 
     disposition: str
@@ -387,16 +388,16 @@ def _outside_stop_wait(
         if not probe.machine_absent:
             shutdown_s = _whole_seconds(marker.get("shutdown_s")) or _GUEST_SHUTDOWN_S
             left += max(0, shutdown_s + _LAUNCHER_SHUTDOWN_S - sent_for_s)
-    elif (
-        probe.launcher_node_silent
-        or probe.launcher_node_removed
-        or (probe.machine_absent and not probe.launcher_node_ready_for_s)
-    ):
+    elif probe.launcher_node_silent or probe.launcher_node_removed:
         return VMTeardownResult(
             "retry_pending",
             False,
             by_hand="node" if for_good else "node_back",
             node=marker["node"]["name"],
+        )
+    elif probe.machine_absent and not probe.launcher_node_ready_for_s:
+        return VMTeardownResult(
+            "retry_pending", False, by_hand="node_unread", node=marker["node"]["name"]
         )
     else:
         left = 0
