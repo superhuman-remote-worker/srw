@@ -216,7 +216,7 @@ class Tryouts:
                 max_duration_s=seconds,
                 not_tested=list(NOT_TESTED[test["mode"]]),
             )
-            reason, message = await self._watch(
+            reason, message, failure = await self._watch(
                 request, running, runs, started + seconds
             )
             logger.info("test of %s ended: %s", name, reason)
@@ -226,6 +226,7 @@ class Tryouts:
                     type="finished",
                     reason=reason,
                     message=message,
+                    **failure,
                     seconds=round(time.monotonic() - started, 1),
                     **_use(work.talk.use),
                 )
@@ -248,8 +249,9 @@ class Tryouts:
 
     async def _watch(
         self, request: web.Request, test: Running, runs: asyncio.Task, until: float
-    ) -> tuple[str, str]:
-        """Until the test is over: why, and what to say of it."""
+    ) -> tuple[str, str, dict]:
+        """Until the test is over: why, what to say of it, and of a failed request
+        whose it was and how it failed."""
         while not runs.done():
             await asyncio.wait({runs}, timeout=WATCH_SECS)
             if runs.done() or test.reason is not None:
@@ -264,14 +266,14 @@ class Tryouts:
         reason = test.reason
         if reason is None and not runs.cancelled() and (exc := runs.exception()):
             if isinstance(exc, StageFailure):
-                return VOICE_FAILED, str(exc)
+                return VOICE_FAILED, str(exc), {"kind": exc.code, "stage": exc.stage}
             if isinstance(exc, ConnectionError):
-                return GONE, ""
+                return GONE, "", {}
             # Its kind only: the text may repeat what it was about.
             logger.error("a test failed with %s", type(exc).__name__)
             reason = VOICE_FAILED
         reason = reason or DONE
-        return reason, MESSAGES.get(reason, "")
+        return reason, MESSAGES.get(reason, ""), {}
 
     # -- a talk --------------------------------------------------------------------
 

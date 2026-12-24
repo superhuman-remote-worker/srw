@@ -853,7 +853,8 @@ the test runs:
 - `requests` and `usage` count what the talking model was asked. `usage` is `null`
   when its server reports no tokens.
 - `reason` is `done`, `call`, `time`, `voice_failed` or `stopped`, with a `message`
-  for a person. Ignore a `type` you do not know.
+  for a person. After a failed request `voice_failed` also has its `kind` and its
+  `stage` (`llm`). Ignore a `type` you do not know.
 
 **Close the connection to end a test.** It has no name to ask for later, and the
 gateway keeps nothing of it.

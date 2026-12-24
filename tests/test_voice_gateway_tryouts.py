@@ -303,6 +303,8 @@ async def test_one_failure_is_no_verdict_and_two_in_a_row_end_the_test(house):
         "voice_failed",
         "talking model: no answer",
     )
+    # For a page that says it in its own language, and whose server it is about.
+    assert (last["kind"], last["stage"]) == ("no_answer", "llm")
 
 
 @pytest.mark.asyncio
