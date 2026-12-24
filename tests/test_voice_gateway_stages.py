@@ -403,6 +403,14 @@ class Faults(cascade.Fakes):
             return web.Response()
         if kind == "text":
             return web.json_response({where: error})
+        if kind == "ran out":  # a model that thought until its tokens were used
+            choice = {"index": 0, "delta": {"content": ""}, "finish_reason": "length"}
+            chunk = {"id": "c", "object": "chat.completion.chunk", "created": 0}
+            chunk |= {"model": "llm-model", "choices": [choice]}
+            return web.Response(
+                text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+                content_type="text/event-stream",
+            )
         kinds = {
             "stt": "application/json",
             "llm": "text/event-stream",
@@ -410,7 +418,7 @@ class Faults(cascade.Fakes):
         }
         if kind == "empty":
             return web.Response(content_type=kinds[stage])
-        assert kind == "cut"
+        assert kind in {"cut", "stuck"}  # it begins, then breaks or waits
         response = web.StreamResponse(headers={"Content-Type": kinds[stage]})
         await response.prepare(request)
         if stage == "stt":
@@ -429,6 +437,8 @@ class Faults(cascade.Fakes):
             asked = request.query.get("output_format", "pcm_24000")
             rate = int(asked.removeprefix("pcm_"))
             await response.write(tone(0.4, rate=rate, freq=REPLY))
+        if kind == "stuck":
+            await asyncio.wait_for(self.over.wait(), 30)
         await asyncio.sleep(0.1)
         request.transport.close()
         return response
@@ -686,12 +696,12 @@ TOLD = {
     "tts": {"empty": "empty answer", "text": "not audio"},
 }
 for told in TOLD.values():
-    told |= {"cut": "cut off", "gone": "not reachable", "no answer": "no answer"}
+    told |= {"cut": "cut off", "gone": "not reachable", "stuck": "no answer"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "kind", [429, 500, "no answer", "cut", "empty", "text", "gone"]
+    "kind", [429, 500, "no answer", "stuck", "cut", "empty", "text", "gone"]
 )
 async def test_one_failed_turn_is_heard_and_the_next_one_works(tmp_path, kind):
     async def check(talk, faults, stage):
@@ -708,7 +718,7 @@ async def test_one_failed_turn_is_heard_and_the_next_one_works(tmp_path, kind):
         assert talk.errors() == [("stage_failed", f"{NAMES[stage]}: {told}")]
         # What came before the connection broke was said, and nothing else: a
         # text or an error page never becomes sound.
-        begun = [REPLY] if kind == "cut" and stage != "stt" else []
+        begun = [REPLY] if kind in {"cut", "stuck"} and stage != "stt" else []
         assert pitches(talk.port) == [*begun, SORRY]
         if stage == "tts" and begun:
             assert 200 <= heard(talk.port)[0][1] <= 600
@@ -726,6 +736,29 @@ async def test_one_failed_turn_is_heard_and_the_next_one_works(tmp_path, kind):
         assert len(talk.errors()) == 1
 
     await on_every_stage(tmp_path, check)
+
+
+@pytest.mark.asyncio
+async def test_a_busy_talking_model_is_asked_again_before_the_turn_fails(talk, faults):
+    await talk.greet()
+    faults.faults["llm"] = [429]
+    faults.llm_replies = ["Ab fünfzehn Uhr."]
+    await talk.ask()
+    await talk.until(lambda: "Uhr" in "".join(talk.transcripts("assistant")))
+    await talk.quiet()
+    assert len(faults.llm_requests) == 2
+    assert talk.errors() == [] and pitches(talk.port) == [REPLY]
+
+
+@pytest.mark.asyncio
+async def test_a_question_without_a_word_in_reply_is_a_failed_turn(talk, faults):
+    await talk.greet()
+    faults.faults["llm"] = ["ran out"]
+    await talk.ask()
+    await talk.until(talk.errors)
+    await talk.quiet()
+    assert talk.errors() == [("stage_failed", "talking model: empty answer")]
+    assert pitches(talk.port) == [SORRY]
 
 
 @pytest.mark.asyncio
@@ -819,14 +852,14 @@ async def test_silence_and_an_interruption_are_no_failures(talk, faults):
 @pytest.mark.asyncio
 async def test_the_goodbye_is_not_cut_off_by_the_caller(talk, faults):
     await talk.greet()
-    faults.always["stt"] = 401
+    faults.always["llm"] = 401
     await talk.ask()
     await talk.until(lambda: talk.port.voice_playing)
+    faults.stt_texts = ["Hallo? Sind Sie noch da?"]
     talk.port.say(tone(2.0))
     assert await talk.closed() == "voice_failed"
-    goodbye = [ms for pitch, ms in heard(talk.port) if pitch > 550]
     words = sum(map(len, sentences(FAILED_TALK["de"]))) * MS_PER_CHAR
-    assert abs(sum(goodbye) - words) <= 300
+    assert abs(sum(ms for _, ms in heard(talk.port)) - words) <= 200
 
 
 @pytest.mark.asyncio
