@@ -111,6 +111,9 @@ class Stage:
     api: str = ""
     #: The longest it may take to begin its answer, and to go on with it.
     timeout_secs: float = STAGE_TIMEOUT_SECS
+    #: Talks this server takes at once, over all profiles that name it
+    #: (places.py); None: no limit.
+    max_talks: int | None = None
 
 
 @dataclass(frozen=True)
@@ -332,6 +335,7 @@ _STAGE_KEYS = {
     "api_key_file",
     "extra_body",
     "timeout_secs",
+    "max_talks",
 }
 
 
@@ -350,6 +354,9 @@ def _stage(raw, label: str, extra: set[str], base: Path | None) -> dict:
         "timeout_secs": _number(
             raw, "timeout_secs", label, STAGE_TIMEOUT_SECS, 0.5, 60.0
         ),
+        "max_talks": None
+        if raw.get("max_talks") is None
+        else _integer(raw, "max_talks", label, 1, 1, 10_000),
     }
 
 
