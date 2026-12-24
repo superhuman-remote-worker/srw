@@ -171,9 +171,10 @@ async def prepare(db: Any, live: Any, *, user_id: str) -> Prepared:
 def _what_it_knows(
     test: Mapping[str, Any], draft: Voice
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
-    """``(the test, the texts of the assistant, the automation)``. The example
-    in the voice's language (German where the engine names none, as in a talk)
-    stands in for a voice without a test of its own, and an example brings its situations and answers for those that are missing."""
+    """``(the test, the texts of the assistant, the automation)``. A voice without
+    a test of its own gets the example in its language, German where the engine
+    names none. An example brings its situations and answers where the test has
+    none of its own."""
     knows = dict(test.get("knows") or {})
     automation = knows.pop("automation", None)
     language = draft.engine.get("language") or "de"
