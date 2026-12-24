@@ -14,6 +14,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -428,6 +430,7 @@ def test_a_run_goes_through_the_checks_of_its_mode(
             gate.STEP_MODEL: "1\n",
             gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
             gate.STEP_IMAGES: "docker.io/library/postgres:17",
+            gate.STEP_NODES: "amd64",
         }
     )
     _use(monkeypatch, fake)
@@ -471,9 +474,11 @@ def test_volumes_mode_needs_the_save_at_a_jobs_end(value):
 _INDEX = {
     "manifests": [
         {"digest": "sha256:amd", "platform": {"os": "linux", "architecture": "amd64"}},
+        {"digest": "sha256:arm", "platform": {"os": "linux", "architecture": "arm64"}},
         {"digest": "sha256:att", "platform": {"os": "unknown"}},
     ]
 }
+_ONLY_ARM = {"manifests": _INDEX["manifests"][1:]}
 
 
 @pytest.mark.parametrize(
@@ -488,6 +493,11 @@ _INDEX = {
         # The nightly clean-up leaves the tag, which still answers, and takes
         # what it points to.
         ("srw-registry:5000/srw-ws:t1", {"srw-ws/manifests/t1": _INDEX}, "sha256:amd"),
+        (
+            "srw-registry:5000/srw-ws:t1",
+            {"srw-ws/manifests/t1": _ONLY_ARM, "srw-ws/manifests/sha256:arm": {}},
+            "for amd64",
+        ),
         ("srw-registry:5000/srw-ws:t1", {}, "t1"),
         (
             "srw-registry:5000/a/srw-ws:t1@sha256:own",
@@ -496,7 +506,15 @@ _INDEX = {
         ),
         ("ghcr.io/somebody/srw-ws:t1", {}, None),
     ],
-    ids=["plain", "index", "index without its parts", "gone", "digest", "elsewhere"],
+    ids=[
+        "plain",
+        "index",
+        "index without its parts",
+        "index for other nodes",
+        "gone",
+        "digest",
+        "elsewhere",
+    ],
 )
 def test_an_image_that_nobody_can_pull_is_refused_before_any_job_is_created(
     image, registry, problem, monkeypatch, no_cluster
@@ -508,6 +526,7 @@ def test_an_image_that_nobody_can_pull_is_refused_before_any_job_is_created(
             gate.STEP_MODEL: "1\n",
             gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
             gate.STEP_IMAGES: "docker.io/library/postgres:17 docker.io/library/nats:2",
+            gate.STEP_NODES: "amd64 amd64",
         },
     )
     monkeypatch.setattr(gate, "read_registry", lambda path: registry.get(path))
@@ -521,6 +540,25 @@ def test_an_image_that_nobody_can_pull_is_refused_before_any_job_is_created(
     assert fake.unexpected == []
 
 
+def test_the_image_of_an_init_container_is_looked_up_too(monkeypatch, no_cluster):
+    init = "srw-registry:5000/srw-init:t1"
+    g, _ = _gate(
+        monkeypatch,
+        {
+            gate.STEP_SETTINGS: _settings(),
+            gate.STEP_MODEL: "1\n",
+            gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
+            gate.STEP_IMAGES: lambda arguments, _stdin: (
+                "docker.io/library/postgres:17 "
+                + (init if ".initContainers[*].image" in arguments[-1] else "")
+            ),
+            gate.STEP_NODES: "amd64",
+        },
+    )
+    monkeypatch.setattr(gate, "read_registry", lambda path: None)
+    assert init in (g.requirements() or "")
+
+
 def test_a_registry_that_does_not_answer_is_not_an_image_that_is_gone(monkeypatch):
     def refused(request, timeout):
         assert request.full_url == "http://localhost:5005/v2/srw-ws/manifests/t1"
@@ -531,6 +569,10 @@ def test_a_registry_that_does_not_answer_is_not_an_image_that_is_gone(monkeypatc
     assert gate.read_registry("srw-ws/manifests/t1") is None
     for error in (ConnectionRefusedError(), TimeoutError()):
         with pytest.raises(gate.GateFailure, match="registry does not answer"):
+            gate.read_registry("srw-ws/manifests/t1")
+    for code in (401, 500, 503):
+        error = gate.urllib.error.HTTPError("", code, "", {}, None)
+        with pytest.raises(gate.GateFailure, match=f"answered HTTP {code}"):
             gate.read_registry("srw-ws/manifests/t1")
 
 
@@ -546,6 +588,7 @@ def _only_check_9(monkeypatch, deny_answer):
             gate.STEP_MODEL: "1\n",
             gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
             gate.STEP_IMAGES: "",
+            gate.STEP_NODES: "amd64",
             gate.STEP_KEYS: (
                 "List of keys:\n"
                 "GKaaaaaaaaaaaaaaaaaaaaaaaa  someone-else\n"
@@ -932,15 +975,41 @@ def test_check_5_looks_for_the_notice_of_its_mode(volumes, monkeypatch, no_clust
     assert seen["notice"] == (gate.VOLUME_NOTICE if volumes else gate.RESTORED_NOTICE)
 
 
-class FakeEndedJobs:
-    """The jobs of check 11v, at the level of the gate's steps. After a job's
-    end the clock decides: at ``saved`` its archive is in the store, at
-    ``gone`` its claim is. Every step takes a second."""
+class _WatchedClock(_Clock):
+    """A clock that runs the gate's ``looks`` twice a second while somebody
+    sleeps; the gate itself runs them in threads."""
 
-    def __init__(self, monkeypatch, *, saved=20, gone=40, archive=None, dies=()):
-        self.clock = _Clock()
+    looks = ()
+
+    def sleep(self, seconds):
+        until = self.now + seconds
+        while self.now < until:
+            self.now += 0.5
+            for look in self.looks:
+                look()
+
+
+class FakeEndedJobs:
+    """The jobs of check 11v, at the level of the gate's steps. Seconds after
+    a job's end is asked for the clock decides: at ``saved`` its archive is in
+    the store, at ``gone`` its claim is asked to go, which takes ``marked``.
+    The request that ends the job answers after ``takes``."""
+
+    def __init__(
+        self,
+        monkeypatch,
+        *,
+        saved=20,
+        gone=40,
+        marked=2,
+        takes=0,
+        archive=None,
+        dies=(),
+    ):
+        self.clock = _WatchedClock()
         monkeypatch.setattr(gate, "time", self.clock)
-        self.saved, self.gone = saved, gone
+        self.saved, self.gone, self.marked = saved, gone, marked
+        self.takes = takes
         self.archive = archive or {"readable": True, "listed": True}
         self.dies = dies  # the jobs that have no Pod although they should
         self.asleep, self.ended, self.log = set(), {}, []
@@ -962,6 +1031,13 @@ class FakeEndedJobs:
             [] if selector.split("=")[-1] in {*self.asleep, *self.dies} else [{}]
         )
         g.end_job = self.end
+        g.meanwhile = self.meanwhile
+
+    @contextlib.contextmanager
+    def meanwhile(self, *looks):
+        self.clock.looks = looks
+        yield
+        self.clock.looks = ()
 
     def create(self, label):
         self.log.append(label)
@@ -976,30 +1052,51 @@ class FakeEndedJobs:
     def end(self, job_id, how):
         self.ended[job_id] = self.clock.now
         self.log.append((how, job_id))
+        self.clock.sleep(self.takes)
         return []
 
     def since_end(self, name):
-        self.clock.now += 1
         job_id = next(job for job in self.gate.jobs if job[:12] in name)
-        return self.clock.now - self.ended.get(job_id, self.clock.now)
+        now, self.clock.now = self.clock.now, self.clock.now + 0.1  # a look takes this
+        return now - self.ended[job_id] if job_id in self.ended else -1
 
     def claim(self, arguments, _stdin):
-        return "" if self.since_end(arguments[2]) > self.gone else f"{_CLAIM} "
+        since = self.since_end(arguments[2])
+        if since < self.gone:
+            return f"{_CLAIM} "
+        if since >= self.gone + self.marked:
+            return ""
+        # Whole seconds, as Kubernetes writes them.
+        going = datetime.fromtimestamp(int(self.clock.now - since + self.gone), UTC)
+        return f"{_CLAIM} {going:%Y-%m-%dT%H:%M:%SZ}"
 
     def look(self, _arguments, stdin):
         spec = json.loads(stdin)
         assert spec["file"] == "home/agent-host/workspace/not-pushed.txt"
-        there = self.since_end(spec["job"]) > self.saved
-        return json.dumps(self.archive if there else {"error": "NoSuchKey"})
+        if self.since_end(spec["job"]) < self.saved:
+            return json.dumps({"error": "NoSuchKey"})
+        return json.dumps(
+            {**self.archive, "written": int(self.ended[spec["job"]] + self.saved)}
+        )
 
 
 _ELEVEN_V = ["asleep-cancel", "asleep-approve", "awake-cancel", "awake-approve"]
 
 
+@pytest.mark.parametrize(
+    "how",
+    [
+        {},
+        {"takes": 60},
+        {"takes": 60, "saved": 20.2, "gone": 22.5, "marked": 0},
+        {"takes": 1, "saved": 0.2, "gone": 3},
+    ],
+    ids=["after the request", "in the request", "close together", "at once"],
+)
 def test_check_11v_ends_four_jobs_and_wants_the_file_before_the_claim_goes(
-    monkeypatch, no_cluster
+    how, monkeypatch, no_cluster
 ):
-    jobs = FakeEndedJobs(monkeypatch)
+    jobs = FakeEndedJobs(monkeypatch, **how)
 
     detail = jobs.gate.check_11v()
 
@@ -1012,11 +1109,15 @@ def test_check_11v_ends_four_jobs_and_wants_the_file_before_the_claim_goes(
         ("approve", "awake-approve"),
     ]
     assert jobs.asleep == {"asleep-cancel", "asleep-approve"}
+    # A job that is to sleep has its file before the next one is made: it
+    # could be asleep by the time that one waits.
+    file = "workspace/not-pushed.txt"
+    assert jobs.log[:4] == ["asleep-cancel", file, "asleep-approve", file]
     # Each has its file before it ends, and one that is awake ends at once,
     # not after the next one was made: it would be asleep by then.
     at = jobs.log.index
     assert at(("cancel", "awake-cancel")) < at("awake-approve")
-    assert jobs.log.count("workspace/not-pushed.txt") == 4
+    assert jobs.log.count(file) == 4
     assert "archive lists the file" in detail
     assert jobs.runner.unexpected == []
 
@@ -1024,18 +1125,36 @@ def test_check_11v_ends_four_jobs_and_wants_the_file_before_the_claim_goes(
 @pytest.mark.parametrize(
     ("how", "problem"),
     [
+        # A product that deletes first: all of it in the request, or after it.
+        ({"takes": 60, "gone": 20, "saved": 40}, "went before its files were saved"),
+        ({"takes": 3, "gone": 1, "saved": 2}, "went before its files were saved"),
+        ({"gone": 20, "saved": 40}, "went, and the store has no archive"),
         ({"saved": 9999}, "went, and the store has no archive"),
+        ({"takes": 60, "saved": 9999}, "went, and the store has no archive"),
         (
             {"archive": {"readable": True, "listed": False}},
             "went, and its archive does not list the file",
         ),
         ({"archive": {"readable": False, "listed": False}}, "cannot be read"),
-        # Written and gone between two looks: perhaps in the right order.
-        ({"saved": 37.5, "gone": 37}, "not proven, run it again"),
+        # Written and gone in one second: perhaps in the right order.
+        ({"takes": 60, "saved": 20.6, "gone": 20.9, "marked": 0}, "order not seen"),
+        ({"saved": 20.6, "gone": 20.9}, "order not seen"),
         ({"gone": 9999}, "is still there"),
         ({"dies": ("awake-cancel",)}, "has no Pod any more"),
     ],
-    ids=["no archive", "file missing", "unreadable", "too close", "stays", "asleep"],
+    ids=[
+        "claim first, in the request",
+        "claim first, at once",
+        "claim first, archive later",
+        "no archive",
+        "no archive, in the request",
+        "file missing",
+        "unreadable",
+        "too close",
+        "too close, marked",
+        "stays",
+        "asleep",
+    ],
 )
 def test_check_11v_fails_when_the_file_is_not_safe_or_the_claim_stays(
     how, problem, monkeypatch, no_cluster
@@ -1055,6 +1174,81 @@ def test_check_11v_fails_when_another_claim_has_the_name(monkeypatch, no_cluster
         jobs.gate.check_11v()
 
 
+@pytest.mark.parametrize(
+    ("times", "order"),
+    [
+        # A look found the file, and a later one still found the claim.
+        ({"written": 20, "saved": 25, "stood": 30, "went": 40}, "saved first"),
+        # No such pair of looks; the times of the store and the cluster tell.
+        ({"written": 20, "saved": 41, "stood": 30, "went": 40}, "saved first"),
+        (
+            {"written": 38, "saved": 41, "stood": 35, "marked": 39, "went": 40},
+            "saved first",
+        ),
+        ({"written": 41, "saved": 42, "stood": 38, "went": 40.5}, "claim first"),
+        (
+            {"written": 40, "saved": 42, "stood": 38, "marked": 39, "went": 41},
+            "claim first",
+        ),
+        # Both times are whole seconds: the same one says nothing.
+        (
+            {"written": 39, "saved": 41, "stood": 38.5, "marked": 39, "went": 40},
+            "not seen",
+        ),
+        # Between the last look with the claim and the first one without it.
+        ({"written": 39, "saved": 41, "stood": 38, "went": 40.5}, "not seen"),
+        ({"written": 29.5, "saved": 41, "stood": 30, "went": 40.5}, "not seen"),
+        ({"stood": 38, "went": 40.5}, "not seen"),
+        ({"written": 20, "saved": 25, "stood": 30}, "not seen"),
+    ],
+)
+def test_the_order_is_only_told_where_the_times_prove_it(times, order):
+    assert gate.EndSeen(claim=_CLAIM, **times).order() == order
+
+
+def test_the_gate_looks_again_and_again_while_the_end_runs(monkeypatch):
+    g, _ = _gate(monkeypatch)
+    monkeypatch.setattr(gate, "LOOK_PAUSE_SECONDS", 0.001)
+    looks = {"claim": 0, "archive": 0}
+    enough = {name: threading.Event() for name in looks}
+
+    def look(name):
+        looks[name] += 1
+        if looks[name] == 3:
+            enough[name].set()
+        raise gate.GateFailure("one look that failed is not the last one")
+
+    with g.meanwhile(lambda: look("claim"), lambda: look("archive")):
+        # The end runs here, and it takes as long as it takes.
+        assert all(event.wait(30) for event in enough.values())
+    after = dict(looks)
+    threading.Event().wait(0.05)
+    assert looks == after
+
+
+def test_the_looks_stop_when_the_end_fails(monkeypatch):
+    g, _ = _gate(monkeypatch)
+    before = threading.active_count()
+    with pytest.raises(gate.GateFailure, match="the end failed"):
+        with g.meanwhile(lambda: None):
+            raise gate.GateFailure("the end failed")
+    assert threading.active_count() == before
+
+
+def _run_store_program(monkeypatch, store, spec):
+    """The in-pod store program with ``store`` in place of boto3's client."""
+    boto3 = SimpleNamespace(client=lambda *args, **kwargs: store)
+    config = SimpleNamespace(Config=lambda **kwargs: None)
+    monkeypatch.setitem(sys.modules, "boto3", boto3)
+    monkeypatch.setitem(sys.modules, "botocore.config", config)
+    monkeypatch.setenv("S3_ENDPOINT", "http://store.invalid")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(spec)))
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        exec(compile(gate.IN_POD_S3, "IN_POD_S3", "exec"), {})
+    return json.loads(printed.getvalue())
+
+
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="needs zstd")
 @pytest.mark.parametrize("name", ["not-pushed.txt", "other.txt"])
 def test_the_store_program_finds_a_file_in_an_archive(name, monkeypatch, tmp_path):
@@ -1069,27 +1263,63 @@ def test_the_store_program_finds_a_file_in_an_archive(name, monkeypatch, tmp_pat
     class Store:
         def get_object(self, *, Bucket, Key):
             assert Key == f"jobs/{_JOB}/env.tar.zst"
-            return {"Body": io.BytesIO(packed.stdout)}
+            return {
+                "Body": io.BytesIO(packed.stdout),
+                "LastModified": datetime(2026, 12, 24, 12, 0, 7, tzinfo=UTC),
+            }
 
-    boto3 = SimpleNamespace(client=lambda *args, **kwargs: Store())
-    config = SimpleNamespace(Config=lambda **kwargs: None)
-    monkeypatch.setitem(sys.modules, "boto3", boto3)
-    monkeypatch.setitem(sys.modules, "botocore.config", config)
-    monkeypatch.setenv("S3_ENDPOINT", "http://store.invalid")
     asked = {
         "action": "lists",
         "job": _JOB,
         "file": "home/agent-host/workspace/not-pushed.txt",
     }
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(asked)))
-    printed = io.StringIO()
-    with contextlib.redirect_stdout(printed):
-        exec(compile(gate.IN_POD_S3, "IN_POD_S3", "exec"), {})
-
-    assert json.loads(printed.getvalue()) == {
+    assert _run_store_program(monkeypatch, Store(), asked) == {
         "readable": True,
         "listed": name == "not-pushed.txt",
+        "written": datetime(2026, 12, 24, 12, 0, 7, tzinfo=UTC).timestamp(),
     }
+
+
+def test_the_inventory_names_the_runs_own_objects_that_are_left(monkeypatch):
+    # A run that was killed while a save was under way leaves an archive that
+    # no later delete knows about.
+    other = "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f"
+    keys = [
+        f"jobs/{_JOB}/env.tar.zst",
+        f"jobs/{_JOB}/manifest.json",
+        f"jobs/{other}/env.tar.zst",
+        "threads/x/env.tar.zst",
+    ]
+
+    class Store:
+        def list_objects_v2(self, *, Bucket):
+            return {"Contents": [{"Key": k, "ETag": "e", "Size": 1} for k in keys]}
+
+    g, fake = _gate(
+        monkeypatch,
+        {
+            "read the model rows": "1 rows x\n",
+            gate.STEP_KEYS: "",
+            "list the store": lambda _arguments, stdin: json.dumps(
+                _run_store_program(monkeypatch, Store(), json.loads(stdin))
+            ),
+            "read the other jobs": "0 jobs -\n",
+            "read the other Sessions": "0 Sessions -\n",
+        },
+    )
+    left = "S3 objects of the run that are left"
+    assert left not in g.inventory()
+
+    g.removed_ids = ([_JOB], [])  # what a clean-up of an earlier run knows
+    found = g.inventory()
+    assert found[left] == f"2 under jobs/{_JOB}/"
+    assert found["S3 objects outside the run"].startswith("2 objects ")
+    # The job kept for a check by hand sleeps in the store on purpose.
+    g.jobs["kept"] = other
+    found = g.inventory()
+    assert found[left] == f"2 under jobs/{_JOB}/"
+    assert found["S3 objects outside the run"].startswith("1 objects ")
+    assert fake.unexpected == []
 
 
 class FakeSession:

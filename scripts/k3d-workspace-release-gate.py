@@ -63,18 +63,22 @@ its key is made inside the orchestrator Pod and never leaves it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+from dataclasses import dataclass
+from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 CONTEXT = "k3d-srw"
 NAMESPACE = "srw"
@@ -122,6 +126,8 @@ NOT_PUSHED_IN_ARCHIVE = "home/agent-host/" + NOT_PUSHED
 #: How long after a job's end its volume may still be there: a pass of the
 #: worker that saves, one save, and one that failed and is tried again.
 CLAIM_WAIT_SECONDS = 900
+#: Between two looks at a job's claim, or at its archive, while the job ends.
+LOOK_PAUSE_SECONDS = 0.3
 #: The local registry as the nodes name it, and where this machine reads it.
 REGISTRY = "srw-registry:5000"
 REGISTRY_URL = "http://localhost:5005/v2/"
@@ -249,7 +255,8 @@ PLAN: tuple[tuple[str, str, str], ...] = (
         "Only with --volumes. Ending a job on a volume: two released jobs and two with "
         "a live Pod, each with a file that was never pushed. One of each is cancelled, "
         "the other approved. The claim goes only after the archive in the store lists "
-        "that file.",
+        "that file: both are watched while the end runs, and an order that was not seen "
+        "is a FAIL.",
     ),
     (
         "12",
@@ -296,6 +303,7 @@ STEP_SETTINGS = "read the orchestrator's settings"
 STEP_MODEL = "look up the model row"
 STEP_USER = "look up the user"
 STEP_IMAGES = "read the images of the installation"
+STEP_NODES = "read the nodes' CPU types"
 STEP_KEYS = "list the store's keys"
 STEP_RIGHTS = "read the store key's rights"
 STEP_DENY = "deny the store key read and write"
@@ -602,8 +610,9 @@ print(json.dumps({"env": env, "store": store, "bucket": bucket,
 
 #: ``manifest``: two fields of a job's manifest; ``corrupt``: other bytes in
 #: place of a job's archive; ``lists``: whether a job's archive can be read to
-#: its end and has the given file; ``inventory``: a digest of every object
-#: outside the given prefixes.
+#: its end and has the given file, and when it was written; ``inventory``: a
+#: digest of every object outside the given prefixes, and how many each of
+#: these has.
 IN_POD_S3 = (
     _IN_POD_S3
     + r"""
@@ -622,28 +631,31 @@ try:
     elif spec["action"] == "lists":
         import shutil, subprocess, tempfile
         with tempfile.TemporaryFile() as archive:
-            body = s3.get_object(Bucket=bucket, Key=f"jobs/{spec['job']}/env.tar.zst")["Body"]
-            shutil.copyfileobj(body, archive)
+            found = s3.get_object(Bucket=bucket, Key=f"jobs/{spec['job']}/env.tar.zst")
+            shutil.copyfileobj(found["Body"], archive)
             archive.seek(0)
             names = subprocess.run(["bash", "-o", "pipefail", "-c", "zstd -dc | tar -tf -"],
                                    stdin=archive, capture_output=True, timeout=120)
         out = {"readable": names.returncode == 0,
-               "listed": spec["file"].encode() in names.stdout.splitlines()}
+               "listed": spec["file"].encode() in names.stdout.splitlines(),
+               "written": found["LastModified"].timestamp()}
     elif spec["action"] == "inventory":
-        skip = tuple(spec["skip"])
-        lines, token = [], None
+        lines, own, token = [], {}, None
         while True:
             kwargs = {"Bucket": bucket}
             if token:
                 kwargs["ContinuationToken"] = token
             page = s3.list_objects_v2(**kwargs)
             for item in page.get("Contents", []):
-                if not item["Key"].startswith(skip):
+                prefix = next((p for p in spec["skip"] if item["Key"].startswith(p)), None)
+                if prefix is None:
                     lines.append(f"{item['Key']} {item.get('ETag')} {item['Size']}")
+                else:
+                    own[prefix] = own.get(prefix, 0) + 1
             if not page.get("IsTruncated"):
                 break
             token = page.get("NextContinuationToken")
-        out = {"count": len(lines),
+        out = {"count": len(lines), "own": own,
                "digest": hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:12]}
 except Exception as error:
     out = {"error": type(error).__name__}
@@ -770,7 +782,8 @@ def requirement_problem(
 
 
 def read_registry(path: str) -> dict[str, Any] | None:
-    """One read of the local registry; None when it has no such thing."""
+    """One read of the local registry; None when it has no such thing. Any
+    other refusal says nothing about the image."""
     request = urllib.request.Request(
         REGISTRY_URL + path,
         headers={
@@ -787,15 +800,17 @@ def read_registry(path: str) -> dict[str, Any] | None:
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
             return json.loads(response.read())
-    except urllib.error.HTTPError:
-        return None
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise GateFailure(f"the local registry answered HTTP {error.code}") from None
     except (OSError, ValueError):
         raise GateFailure("the local registry does not answer") from None
 
 
-def image_problem(image: str) -> str | None:
-    """Why nobody can pull ``image`` from the local registry; None when it can
-    be pulled or comes from somewhere else.
+def image_problem(image: str, cpus: set[str]) -> str | None:
+    """Why a node with one of these CPU types cannot pull ``image`` from the
+    local registry; None when each can or it comes from somewhere else.
 
     The tag alone proves nothing: scripts/local-dev-gc.sh takes the manifests an
     image index points to and leaves the index, whose tag still answers.
@@ -809,13 +824,22 @@ def image_problem(image: str) -> str | None:
     manifest = read_registry(f"{name}/manifests/{reference}")
     if manifest is None:
         return f"the image {image} cannot be pulled: the registry has no {reference}"
-    for part in manifest.get("manifests") or []:
-        if (part.get("platform") or {}).get("os") == "unknown":
-            continue  # an attestation; nobody pulls it to run the image
-        if read_registry(f"{name}/manifests/{part.get('digest')}") is None:
+    if "manifests" not in manifest:
+        return None
+    parts = {
+        (part.get("platform") or {}).get("architecture"): part.get("digest")
+        for part in manifest["manifests"]
+        # Not an attestation: nobody pulls it to run the image.
+        if (part.get("platform") or {}).get("os") != "unknown"
+    }
+    for cpu in sorted(cpus):
+        part = parts.get(cpu) or parts.get(None)  # None: it does not say for what
+        if part is None:
+            return f"the image {image} cannot be pulled: it has no part for {cpu}"
+        if read_registry(f"{name}/manifests/{part}") is None:
             return (
                 f"the image {image} cannot be pulled: its tag is there, but not "
-                f"its part {part.get('digest')}. Push it again"
+                f"its part {part}. Push it again"
             )
     return None
 
@@ -877,6 +901,41 @@ def _short(job_id: str) -> str:
 # ---------------------------------------------------------------------------
 # One run
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class EndSeen:
+    """What the gate saw of a job's claim and archive while the job ended.
+
+    Every time is of the same clock: the gate, the store and the cluster run
+    on one machine. ``marked`` and ``written`` are the cluster's and the
+    store's own, in whole seconds, so each may be up to a second later.
+    """
+
+    claim: str
+    #: A look that began then found the claim, and nobody had asked it to go.
+    stood: float = 0.0
+    #: When it was asked to go, where a look met it on its way.
+    marked: float | None = None
+    #: A look that was over then found it on its way or gone.
+    went: float | None = None
+    other: str = ""  # the UID of another claim with its name
+    archive: dict[str, Any] | None = None  # the last look at the archive
+    #: When the archive with the file was written, and when a look that found
+    #: the file in it was over. (The product copies a finished upload to this
+    #: name, so its bytes are in the store by then.)
+    written: float | None = None
+    saved: float | None = None
+
+    def order(self) -> str:
+        """``saved first``, ``claim first`` or ``not seen``: the first two only
+        where the times prove it."""
+        if self.written is None or self.saved is None or self.went is None:
+            return "not seen"
+        if min(self.saved, self.written + 1) <= max(self.stood, self.marked or 0.0):
+            return "saved first"
+        gone_by = self.went if self.marked is None else min(self.went, self.marked + 1)
+        return "claim first" if self.written >= gone_by else "not seen"
 
 
 class Gate:
@@ -1195,12 +1254,20 @@ class Gate:
         self.user_id = user[0]
         images = self.kubectl.run(
             ["get", "deploy,statefulset", "-o"]
-            + ["jsonpath={.items[*].spec.template.spec.containers[*].image}"],
+            + [
+                "jsonpath={.items[*].spec.template.spec.containers[*].image} "
+                "{.items[*].spec.template.spec.initContainers[*].image}"
+            ],
             step=STEP_IMAGES,
+        ).split()
+        cpus = self.kubectl.run(
+            ["get", "nodes", "-o"]
+            + ["jsonpath={.items[*].status.nodeInfo.architecture}"],
+            step=STEP_NODES,
         ).split()
         images.append((self.settings.get("env") or {}).get("WORKSPACE_IMAGE") or "")
         for image in sorted(set(images)):
-            problem = image_problem(image)
+            problem = image_problem(image, set(cpus))
             if problem:
                 return problem
         return None
@@ -1474,7 +1541,8 @@ class Gate:
 
     def archive(self, job_id: str) -> dict[str, Any] | None:
         """Whether the job's archive in the store is ``readable`` and has the
-        file of check 11v (``listed``); None without an archive."""
+        file of check 11v (``listed``), and when it was ``written``; None
+        without an archive."""
         found = self.in_pod(
             IN_POD_S3,
             {"action": "lists", "job": job_id, "file": NOT_PUSHED_IN_ARCHIVE},
@@ -1486,17 +1554,18 @@ class Gate:
             raise GateFailure(f"look into the job's archive: {found['error']}")
         return found
 
-    def job_claim(self, job_id: str) -> tuple[str, bool]:
-        """The UID of the job's claim, empty when there is none, and whether it
-        was asked to go. Empty in the mode without volumes."""
+    def job_claim(self, job_id: str) -> tuple[str, str]:
+        """The UID of the job's claim, empty when there is none, and when it
+        was asked to go, empty if nobody did. Empty in the mode without
+        volumes."""
         if not self.args.volumes:
-            return "", False
+            return "", ""
         uid, _, going = self.kubectl.run(
             ["get", "pvc", self.claim_name(job_id, "job"), "--ignore-not-found"]
             + ["-o", "jsonpath={.metadata.uid} {.metadata.deletionTimestamp}"],
             step="read the job's claim",
         ).partition(" ")
-        return uid.strip(), bool(going.strip())
+        return uid.strip(), going.strip()
 
     def same_job_claim(self, job_id: str) -> str:
         """What checks 4 to 6 add to their line on a volume."""
@@ -2282,14 +2351,14 @@ class Gate:
         return "cancelled and approved while released; both deleted"
 
     def check_11v(self) -> str:
-        asleep = [(how, self.create_job(f"asleep-{how}")) for how in ENDS]
-        claims = [self.write_not_pushed(job_id) for _, job_id in asleep]
-        for _, job_id in asleep:
+        # One after the other: each has its file before it can fall asleep.
+        asleep = []
+        for how in ENDS:
+            job_id = self.create_job(f"asleep-{how}")
+            asleep.append((job_id, how, self.write_not_pushed(job_id)))
+        for job_id, _, _ in asleep:
             self.wait_suspended(job_id, timeout=WAIT_SECONDS + 300)
-        seconds = [
-            self.saved_before_its_claim_goes(job_id, how, claim)
-            for (how, job_id), claim in zip(asleep, claims)
-        ]
+        seconds = [self.saved_before_its_claim_goes(*job) for job in asleep]
         # One after the other: it has to end within the wait, with its Pod.
         for how in ENDS:
             job_id = self.create_job(f"awake-{how}")
@@ -2318,45 +2387,96 @@ class Gate:
             raise GateFailure(f"job {_short(job_id)} has no claim")
         return claim
 
-    def saved_before_its_claim_goes(self, job_id: str, how: str, claim: str) -> int:
-        """End the job and watch until its claim goes; the seconds that took.
+    @contextlib.contextmanager
+    def meanwhile(self, *looks: Callable[[], None]) -> Iterator[None]:
+        """Run each look again and again, in a thread of its own, until the
+        block is left. A look that fails is one look less: who needs the last
+        one takes it after the block and gets its failure."""
+        over = threading.Event()
 
-        The store is read before the claim each time, so a file seen in the
-        archive was there before the claim went.
+        def again(look: Callable[[], None]) -> None:
+            while not over.is_set():
+                with contextlib.suppress(GateFailure):
+                    look()
+                over.wait(LOOK_PAUSE_SECONDS)
+
+        threads = [
+            threading.Thread(target=again, args=(look,), daemon=True) for look in looks
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            yield
+        finally:
+            over.set()
+            for thread in threads:
+                thread.join()
+
+    def look_at_claim(self, job_id: str, seen: EndSeen) -> None:
+        if seen.went is not None:
+            return
+        began = time.time()
+        now, going = self.job_claim(job_id)
+        if now == seen.claim and not going:
+            seen.stood = began
+            return
+        if now == seen.claim:
+            seen.marked = datetime.fromisoformat(going).timestamp()
+        seen.other = now if now != seen.claim else ""
+        seen.went = time.time()
+
+    def look_at_archive(self, job_id: str, seen: EndSeen) -> None:
+        if seen.written is not None:
+            return
+        seen.archive = self.archive(job_id)
+        if seen.archive and seen.archive["readable"] and seen.archive["listed"]:
+            seen.saved = time.time()
+            seen.written = seen.archive["written"]
+
+    def saved_before_its_claim_goes(self, job_id: str, how: str, claim: str) -> int:
+        """End the job and prove that its archive had the file while its claim
+        was still there; the seconds until the claim went.
+
+        Both are watched from before the end is asked for: with a live Pod the
+        whole end, the save and the delete, happens inside that one request.
         """
-        problems = self.end_job(job_id, how)
-        if problems:
-            raise GateFailure("; ".join(problems))
         what = f"job {_short(job_id)} ({how}): its claim"
+        seen = EndSeen(claim=claim)
         started = time.time()
-        found: dict[str, Any] | None = None
-        while time.time() - started < CLAIM_WAIT_SECONDS:
-            if not (found and all(found.values())):
-                found = self.archive(job_id)
-            now, going = self.job_claim(job_id)
-            if now and now != claim:
-                raise GateFailure(f"{what} is another claim: {now}, was {claim}")
-            if not now or going:
-                break
-            time.sleep(2)
-        else:
+        with self.meanwhile(
+            lambda: self.look_at_claim(job_id, seen),
+            lambda: self.look_at_archive(job_id, seen),
+        ):
+            problems = self.end_job(job_id, how)
+            if problems:
+                raise GateFailure("; ".join(problems))
+            ended = time.time()
+            while seen.went is None and time.time() - ended < CLAIM_WAIT_SECONDS:
+                time.sleep(1)
+        self.look_at_claim(job_id, seen)
+        self.look_at_archive(job_id, seen)
+        if seen.other:
+            raise GateFailure(f"{what} is another claim: {seen.other}, was {claim}")
+        if seen.went is None:
             raise GateFailure(
                 f"{what} is still there {CLAIM_WAIT_SECONDS} s after the end; archive: "
-                f"{found or 'none'}"
+                f"{seen.archive or 'none'}"
             )
-        if found and all(found.values()):
-            return round(time.time() - started)
-        found = self.archive(job_id)
-        if found is None:
+        if seen.archive is None:
             raise GateFailure(f"{what} went, and the store has no archive")
-        if not found["readable"]:
+        if not seen.archive["readable"]:
             raise GateFailure(f"{what} went, and its archive cannot be read")
-        if not found["listed"]:
+        if not seen.archive["listed"]:
             raise GateFailure(f"{what} went, and its archive does not list the file")
-        raise GateFailure(
-            f"{what} went between two looks at the store, which has the file now: "
-            "not proven, run it again"
-        )
+        order = seen.order()
+        if order == "claim first":
+            raise GateFailure(f"{what} went before its files were saved")
+        if order != "saved first":
+            raise GateFailure(
+                f"{what} went, and the store has the file: order not seen, not "
+                "proven, run it again"
+            )
+        return round(seen.went - started)
 
     def check_13(self) -> str:
         job_id = self.released_batch_job("repository")
@@ -2586,7 +2706,9 @@ class Gate:
     # -- outside the run -----------------------------------------------------
 
     def inventory(self) -> dict[str, str]:
-        """What must be the same after the run: one short line each."""
+        """What must be the same after the run: one short line each; and what
+        the store still has of the run itself, as a run that was killed in the
+        middle of a save can leave it."""
         removed_jobs, removed_threads = self.removed_ids
         run_jobs = set(self.jobs.values()) | set(removed_jobs)
         run_threads = set(self.sessions) | set(removed_threads)
@@ -2610,6 +2732,7 @@ class Gate:
         skip = [f"jobs/{i}/" for i in sorted(run_jobs)] + [
             f"threads/{i}/" for i in sorted(run_threads)
         ]
+        own: dict[str, int] = {}
 
         def objects() -> str:
             answer = self.in_pod(
@@ -2620,9 +2743,15 @@ class Gate:
             )
             if answer.get("error"):
                 raise GateFailure(f"list the store: {answer['error']}")
+            own.update(answer["own"])
             return f"{answer['count']} objects {answer['digest']}"
 
         read("S3 objects outside the run", objects)
+        own.pop(f"jobs/{self.jobs.get('kept')}/", None)  # asleep there on purpose
+        if own:
+            found["S3 objects of the run that are left"] = ", ".join(
+                f"{count} under {prefix}" for prefix, count in sorted(own.items())
+            )
         not_ours = f"NOT (coalesce(title, '') LIKE '%{self.tag}%' OR description LIKE '%{self.tag}%')"
         read(
             "jobs not created by the run",
