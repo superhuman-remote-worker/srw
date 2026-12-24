@@ -57,8 +57,9 @@ logger = logging.getLogger(__name__)
 
 MAX_PLACE_CHARS = 80
 #: How long a repeated request waits for the first one with its key to be
-#: decided (the pod answers a handoff within 14 s).
-REPEAT_WAIT_SECONDS = 20.0
+#: decided: at the longest the provider's 10 s for a page's own talk, the pod's 14
+#: for its handoff and 5 to end a talk no pod took.
+REPEAT_WAIT_SECONDS = 30.0
 REPEAT_POLL_SECONDS = 0.25
 
 _NOT_READY = "The line's connector pod is not ready. Try again soon."
