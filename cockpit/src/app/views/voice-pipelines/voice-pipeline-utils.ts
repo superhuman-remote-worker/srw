@@ -1,5 +1,7 @@
 import {ACCOUNT_ME, ResourceScope} from '../../core/models/workspace-template.model';
-import {OwnVoiceEngine, VoiceChoices, VoiceDocument, VoiceEngine, VOICE_STAGES, hasStages, isGptLive} from '../../core/models/voice.model';
+import {
+  OwnVoiceEngine, VoiceChoices, VoiceDocument, VoiceEngine, VoiceLive, VOICE_STAGES, hasStages, isGptLive,
+} from '../../core/models/voice.model';
 import type {HelperModel} from '../../core/services/model.service';
 import {DESCRIPTION, DISPLAY_NAME, displayName, templateDescription} from '../workspaces/workspace-template-utils';
 import {VoiceDraft, VoiceErrors, ownVoices, valueAt} from './voice-stages';
@@ -32,6 +34,8 @@ export interface VoiceFormValue {
   kind: VoiceKind | null;
   /** The settings of each kind. The one not shown keeps its values, and only the chosen one is stored. */
   engines: VoiceEngines;
+  /** What the voice is tried out with (`shared/live_voice/tryout.py`). */
+  test?: Record<string, unknown>;
 }
 
 export function emptyVoice(scope: ResourceScope): VoiceFormValue {
@@ -39,7 +43,7 @@ export function emptyVoice(scope: ResourceScope): VoiceFormValue {
 }
 
 export function fromVoice(doc: VoiceDocument): VoiceFormValue {
-  const {engine, prompt} = doc.spec.runtime.config.config.live;
+  const {engine, prompt, test} = doc.spec.runtime.config.config.live;
   const kind: VoiceKind = hasStages(engine) ? 'stages' : isGptLive(engine.model) ? 'gpt-live' : 'installed';
   const empty = emptyVoice(doc.metadata.scope);
   return {
@@ -49,6 +53,7 @@ export function fromVoice(doc: VoiceDocument): VoiceFormValue {
     prompt: prompt ?? '',
     kind,
     engines: {...empty.engines, [kind]: structuredClone(engine)},
+    ...(test && {test: structuredClone(test)}),
   };
 }
 
@@ -96,15 +101,14 @@ export function toVoice(value: VoiceFormValue, stored?: VoiceDocument): VoiceDoc
   if (description) annotations[DESCRIPTION] = description;
   else delete annotations[DESCRIPTION];
   doc.metadata.annotations = annotations;
-  const prompt = value.prompt.trim();
-  const {test} = doc.spec.runtime.config.config.live;
-  doc.spec.runtime.config.config.live = {
-    ...(prompt ? {prompt} : {}),
-    engine: storedEngine(value),
-    // The form does not show it yet.
-    ...(test ? {test} : {}),
-  };
+  doc.spec.runtime.config.config.live = liveOf(value);
   return doc;
+}
+
+/** The block of the voice as the form has it: what a save stores and a test speaks with. */
+export function liveOf(value: VoiceFormValue): VoiceLive {
+  const prompt = value.prompt.trim();
+  return {...(prompt && {prompt}), engine: storedEngine(value), ...(value.test && {test: value.test})};
 }
 
 /** The server refuses an empty name: what is not set is left out. */

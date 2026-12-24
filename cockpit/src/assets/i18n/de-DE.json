@@ -4013,7 +4013,9 @@
     },
     "editor": {
       "notEditable": "Sie können diese Stimme nicht bearbeiten. Duplizieren Sie sie für eine eigene.",
-      "copyName": "{{name}} (Kopie)"
+      "copyName": "{{name}} (Kopie)",
+      "tests": "Ausprobieren",
+      "cannotSpeak": "In den Einstellungen fehlt noch etwas, oder etwas ist nicht möglich. Bis dahin kann diese Stimme nicht sprechen."
     },
     "delete": {
       "title": "Stimme löschen",

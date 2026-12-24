@@ -176,6 +176,37 @@ describe('VoicePipelineEditorComponent', () => {
     expect(c.error()).toBe('live.engine.tts.settings.stability: is not a field');
   });
 
+  it('hands the tests the voice as a save would store it', () => {
+    const {c, api} = create({uid: 'u-1', item: OWN_ITEM});
+    c.patch({prompt: ' Speak slowly. '});
+    expect(c.live()).toEqual({prompt: 'Speak slowly.', engine: OWN});
+    c.save();
+    expect(api.applyManifest.mock.calls[0][0].spec.runtime.config.config.live).toEqual(c.live());
+  });
+
+  it('knows when a voice cannot speak yet, whatever its name', () => {
+    const {c} = create();
+    expect(c.value().displayName).toBe('');
+    c.choose('gpt-live');
+    expect(c.cannotSpeak()).toBe(false);
+    c.choose('pipeline');
+    expect(c.cannotSpeak()).toBe(true);
+    c.patch({engines: {...c.value().engines, stages: OWN}});
+    expect(c.cannotSpeak()).toBe(false);
+    c.patch({engines: {...c.value().engines, stages: {...OWN, tts: {...OWN.tts, settings: {speed: 9}}}}});
+    expect(c.cannotSpeak()).toBe(true);
+  });
+
+  it('shows what a test refused at its field, and leaves the rest to the test', () => {
+    const {c} = create({uid: 'u-1', item: OWN_ITEM});
+    c.testRefused({field: 'live.engine.llm.temperature', message: 'must be a number from 0 to 2'});
+    expect(c.fieldErrors()).toEqual({'llm.temperature': 'must be a number from 0 to 2'});
+    c.testRefused({field: 'live.test.situations', message: 'at most 20'});
+    c.testRefused({field: 'live.engine.stt.settings.keywords', message: 'is not a field'});
+    expect(c.fieldErrors()).toEqual({'llm.temperature': 'must be a number from 0 to 2'});
+    expect(c.error()).toBe('');
+  });
+
   it('opens a stored voice with what uses it, and saves it with the version it read', () => {
     const {c, api, router} = create({uid: 'u-1'});
     expect(api.getResource).toHaveBeenCalledExactlyOnceWith('u-1');

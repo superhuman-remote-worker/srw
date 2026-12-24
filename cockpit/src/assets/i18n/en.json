@@ -4013,7 +4013,9 @@
     },
     "editor": {
       "notEditable": "You can't edit this voice. Duplicate it to make your own.",
-      "copyName": "{{name}} (copy)"
+      "copyName": "{{name}} (copy)",
+      "tests": "Try it out",
+      "cannotSpeak": "Something in the settings is still missing or not possible. Until then this voice can't speak."
     },
     "delete": {
       "title": "Delete voice",

@@ -2,7 +2,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { TranslocoService } from '@jsverse/transloco';
 import { firstValueFrom, retry, throwError, timer } from 'rxjs';
-import { VoiceLive, isGptLive } from '../models/voice.model';
+import { VoiceEngine, VoiceLive, isGptLive } from '../models/voice.model';
 import {
   LiveTalkClient,
   LiveTalkEnd,

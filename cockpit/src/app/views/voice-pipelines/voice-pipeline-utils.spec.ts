@@ -75,12 +75,15 @@ describe('a voice as a form', () => {
     expect(engine(toVoice(value, doc))).toEqual(own);
   });
 
-  it('keeps what the voice is tried out with', () => {
+  it('keeps what the voice is tried out with, in a copy too', () => {
     const doc = structuredClone(STORED);
     const test = {situations: [{say: 'Is the pool 8V open?', handover: 'must'}]};
     doc.spec.runtime.config.config.live.test = test;
     const {live} = toVoice({...fromVoice(doc), prompt: 'Faster.'}, doc).spec.runtime.config.config;
     expect(live).toEqual({engine: engine(STORED), prompt: 'Faster.', test});
+    expect(toVoice(copyOf(doc, 'Night desk')).spec.runtime.config.config.live.test).toEqual(test);
+    // Taken out in the form, it is gone from the stored voice.
+    expect(toVoice({...fromVoice(doc), test: undefined}, doc).spec.runtime.config.config.live).not.toHaveProperty('test');
   });
 
   it('copies a voice into the own ones under a new name', () => {

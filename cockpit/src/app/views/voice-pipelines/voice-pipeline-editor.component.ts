@@ -20,10 +20,11 @@ import {canEditItem, displayName, expectedVersionKey} from '../workspaces/worksp
 import {VoiceDeleteDialogComponent, VoiceToDelete} from './voice-delete-dialog.component';
 import {VoiceEngineComponent} from './voice-engine.component';
 import {
-  VOICE_BASES, VoiceBase, VoiceFormValue, copyOf, emptyVoice, fieldRefusal, fromVoice, pipelineKind, projectsOf, standingErrors, toVoice,
+  VOICE_BASES, VoiceBase, VoiceFormValue, copyOf, emptyVoice, fieldRefusal, fromVoice, liveOf, pipelineKind, projectsOf, standingErrors, toVoice,
   voicesOf, withKind,
 } from './voice-pipeline-utils';
 import {VoiceErrors, draftProblems, drawnPaths, noRoom} from './voice-stages';
+import {VoiceTalkTestComponent} from './voice-talk-test.component';
 import {VoiceTextFieldComponent} from './voice-text-field.component';
 import {problemText, voiceLanguage} from './voice-texts';
 import {VoiceUsesComponent} from './voice-uses.component';
@@ -44,8 +45,10 @@ export interface VoiceEditorNavigationState {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     TranslocoPipe, AppButtonComponent, AppFormFieldComponent, AppInputComponent, AppSelectComponent, AppSpinnerComponent,
-    EditorHeaderComponent, VoiceDeleteDialogComponent, VoiceEngineComponent, VoiceTextFieldComponent, VoiceUsesComponent,
+    EditorHeaderComponent, VoiceDeleteDialogComponent, VoiceEngineComponent, VoiceTalkTestComponent, VoiceTextFieldComponent,
+    VoiceUsesComponent,
   ],
+  host: {'[class.beside]': '!!value().kind'},
   template: `
     <app-editor-header [heading]="heading()" [backLabel]="'voicePipelines.title' | transloco" backLink="/voice-pipelines">
       <div editorActions class="head-actions">
@@ -60,73 +63,82 @@ export interface VoiceEditorNavigationState {
     </app-editor-header>
 
     <div class="editor">
-      @if (readOnly()) { <div class="banner info">{{ 'voicePipelines.editor.notEditable' | transloco }}</div> }
-      @if (conflict()) {
-        <div class="banner err" role="alert">
-          {{ 'voicePipelines.errors.versionConflict' | transloco }}
-          <app-button variant="secondary" size="sm" (clicked)="load()">{{ 'workspaces.editor.reload' | transloco }}</app-button>
-        </div>
-      }
-      @if (saved()) { <div class="banner ok" role="status">{{ 'workspaces.editor.saved' | transloco }}</div> }
-
-      @if (loading()) {
-        <app-spinner />
-      } @else if (value().kind) {
-        <section class="card">
-          <div class="row">
-            <app-form-field forId="srw-voice-name" [required]="true" [label]="'voicePipelines.form.name' | transloco" [error]="fieldErrors()['name'] ?? ''">
-              <app-input inputId="srw-voice-name" [value]="value().displayName" [invalid]="!!fieldErrors()['name']" [disabled]="readOnly()" [maxLength]="200"
-                (valueChange)="patch({displayName: $event})" />
-            </app-form-field>
-            <app-form-field forId="srw-voice-scope" [label]="'workspaces.form.saveTo' | transloco">
-              <app-select inputId="srw-voice-scope" [value]="scopeKey()" [disabled]="readOnly() || !!item()" (changed)="setScope($event)">
-                @for (option of scopeOptions(); track option.key) { <option [value]="option.key">{{ option.label }}</option> }
-              </app-select>
-            </app-form-field>
+      <div class="settings">
+        @if (readOnly()) { <div class="banner info">{{ 'voicePipelines.editor.notEditable' | transloco }}</div> }
+        @if (conflict()) {
+          <div class="banner err" role="alert">
+            {{ 'voicePipelines.errors.versionConflict' | transloco }}
+            <app-button variant="secondary" size="sm" (clicked)="load()">{{ 'workspaces.editor.reload' | transloco }}</app-button>
           </div>
-          <app-form-field forId="srw-voice-description" [label]="'voicePipelines.form.description' | transloco"
-            [optional]="'voicePipelines.form.optional' | transloco">
-            <app-input inputId="srw-voice-description" [value]="value().description" [disabled]="readOnly()" (valueChange)="patch({description: $event})" />
-          </app-form-field>
-          <app-voice-text-field [label]="'voicePipelines.form.speaks' | transloco" [info]="'voicePipelines.form.speaksInfo' | transloco"
-            [placeholder]="'voicePipelines.form.speaksPlaceholder' | transloco" [value]="value().prompt" [rows]="6"
-            [disabled]="readOnly()" [error]="fieldErrors()['prompt'] ?? ''" (edited)="patch({prompt: $event})" />
-          @for (text of warnings(); track text) { <p class="warn" role="status">{{ text }}</p> }
-        </section>
+        }
+        @if (saved()) { <div class="banner ok" role="status">{{ 'workspaces.editor.saved' | transloco }}</div> }
 
-        <section class="card">
-          <h2>{{ 'voicePipelines.kind.label' | transloco }}</h2>
-          <app-voice-engine [value]="value()" [readOnly]="readOnly()" [errors]="fieldErrors()" [choices]="choices()"
-            [choicesFailed]="choicesFailed()" [room]="room()" (changed)="patch($event)" (retry)="loadChoices()" />
-        </section>
-
-        @if (uses(); as places) {
+        @if (loading()) {
+          <app-spinner />
+        } @else if (value().kind) {
           <section class="card">
-            <h2>{{ 'voicePipelines.uses.title' | transloco }}</h2>
-            @if (places.length) { <app-voice-uses [uses]="places" /> }
-            @else { <p class="none">{{ 'voicePipelines.uses.none' | transloco }}</p> }
+            <div class="row">
+              <app-form-field forId="srw-voice-name" [required]="true" [label]="'voicePipelines.form.name' | transloco" [error]="fieldErrors()['name'] ?? ''">
+                <app-input inputId="srw-voice-name" [value]="value().displayName" [invalid]="!!fieldErrors()['name']" [disabled]="readOnly()" [maxLength]="200"
+                  (valueChange)="patch({displayName: $event})" />
+              </app-form-field>
+              <app-form-field forId="srw-voice-scope" [label]="'workspaces.form.saveTo' | transloco">
+                <app-select inputId="srw-voice-scope" [value]="scopeKey()" [disabled]="readOnly() || !!item()" (changed)="setScope($event)">
+                  @for (option of scopeOptions(); track option.key) { <option [value]="option.key">{{ option.label }}</option> }
+                </app-select>
+              </app-form-field>
+            </div>
+            <app-form-field forId="srw-voice-description" [label]="'voicePipelines.form.description' | transloco"
+              [optional]="'voicePipelines.form.optional' | transloco">
+              <app-input inputId="srw-voice-description" [value]="value().description" [disabled]="readOnly()" (valueChange)="patch({description: $event})" />
+            </app-form-field>
+            <app-voice-text-field [label]="'voicePipelines.form.speaks' | transloco" [info]="'voicePipelines.form.speaksInfo' | transloco"
+              [placeholder]="'voicePipelines.form.speaksPlaceholder' | transloco" [value]="value().prompt" [rows]="6"
+              [disabled]="readOnly()" [error]="fieldErrors()['prompt'] ?? ''" (edited)="patch({prompt: $event})" />
+            @for (text of warnings(); track text) { <p class="warn" role="status">{{ text }}</p> }
           </section>
-        }
 
-        <!-- Delete stays down here, away from Save. -->
-        @if (item() && !readOnly()) {
-          <footer class="actions">
-            <app-button variant="danger" (clicked)="askDelete()">{{ 'common.delete' | transloco }}</app-button>
-          </footer>
-        }
-      } @else if (!error()) {
-        <h2 class="ask" id="srw-voice-ask">{{ 'voicePipelines.ask' | transloco }}</h2>
-        <div class="kinds" role="group" aria-labelledby="srw-voice-ask">
-          @for (base of bases; track base) {
-            <button type="button" class="kind" [disabled]="missing(base)" (click)="choose(base)">
-              <strong>{{ 'voicePipelines.kind.' + base + '.title' | transloco }}</strong>
-              <span>{{ 'voicePipelines.kind.' + base + '.what' | transloco }}</span>
-              @if (missing(base)) {
-                <span class="missing">{{ 'voicePipelines.kind.' + base + '.missing' | transloco }}</span>
-              }
-            </button>
+          <section class="card">
+            <h2>{{ 'voicePipelines.kind.label' | transloco }}</h2>
+            <app-voice-engine [value]="value()" [readOnly]="readOnly()" [errors]="fieldErrors()" [choices]="choices()"
+              [choicesFailed]="choicesFailed()" [room]="room()" (changed)="patch($event)" (retry)="loadChoices()" />
+          </section>
+
+          @if (uses(); as places) {
+            <section class="card">
+              <h2>{{ 'voicePipelines.uses.title' | transloco }}</h2>
+              @if (places.length) { <app-voice-uses [uses]="places" /> }
+              @else { <p class="none">{{ 'voicePipelines.uses.none' | transloco }}</p> }
+            </section>
           }
-        </div>
+
+          <!-- Delete stays down here, away from Save. -->
+          @if (item() && !readOnly()) {
+            <footer class="actions">
+              <app-button variant="danger" (clicked)="askDelete()">{{ 'common.delete' | transloco }}</app-button>
+            </footer>
+          }
+        } @else if (!error()) {
+          <h2 class="ask" id="srw-voice-ask">{{ 'voicePipelines.ask' | transloco }}</h2>
+          <div class="kinds" role="group" aria-labelledby="srw-voice-ask">
+            @for (base of bases; track base) {
+              <button type="button" class="kind" [disabled]="missing(base)" (click)="choose(base)">
+                <strong>{{ 'voicePipelines.kind.' + base + '.title' | transloco }}</strong>
+                <span>{{ 'voicePipelines.kind.' + base + '.what' | transloco }}</span>
+                @if (missing(base)) {
+                  <span class="missing">{{ 'voicePipelines.kind.' + base + '.missing' | transloco }}</span>
+                }
+              </button>
+            }
+          </div>
+        }
+      </div>
+
+      @if (!loading() && value().kind) {
+        <aside class="tests" [attr.aria-label]="'voicePipelines.editor.tests' | transloco">
+          @if (cannotSpeak()) { <p class="notYet">{{ 'voicePipelines.editor.cannotSpeak' | transloco }}</p> }
+          <section class="card"><app-voice-talk-test [live]="live()" [disabled]="cannotSpeak()" (refused)="testRefused($event)" /></section>
+        </aside>
       }
     </div>
 
@@ -155,6 +167,13 @@ export interface VoiceEditorNavigationState {
     .banner.ok { background: var(--success-tint); color: var(--success); }
     .banner.err { background: var(--danger-tint); color: var(--danger); }
     .banner.info { background: var(--info-tint); color: var(--text-primary); }
+    .notYet { margin: 0 0 1rem; color: var(--text-secondary); font-size: 0.875rem; }
+    /* The tests stay in view beside the settings, which are longer than a screen. */
+    @media (width >= 1200px) {
+      :host(.beside) { --editor-width: 1320px; }
+      :host(.beside) .editor { display: grid; grid-template-columns: minmax(0, 1fr) minmax(18rem, 24rem); gap: 1rem; align-items: start; }
+      .tests { position: sticky; top: 5.5rem; max-height: calc(100dvh - 6.5rem); overflow-y: auto; }
+    }
     @media (width <= 768px) {
       .editor { padding: 0.75rem 1rem 3rem; }
       .card { padding: 1rem; }
@@ -206,6 +225,15 @@ export class VoicePipelineEditorComponent implements OnInit {
   private readonly tooLong = computed(() => {
     const [choices, {kind, engines, prompt}] = [this.choices(), this.value()];
     return choices && kind === 'stages' ? noRoom(choices, engines.stages, prompt) : null;
+  });
+
+  /** The voice as it stands in the form, for the tests beside it. */
+  readonly live = computed(() => liveOf(this.value()));
+  /** The form knows that nothing can speak with this voice yet. */
+  readonly cannotSpeak = computed(() => {
+    const [{kind, engines}, choices] = [this.value(), this.choices()];
+    if (kind !== 'stages') return !kind || !engines[kind].model;
+    return !!choices && Object.keys(draftProblems(choices, engines.stages)).length > 0;
   });
 
   ngOnInit(): void {
@@ -370,6 +398,12 @@ export class VoicePipelineEditorComponent implements OnInit {
     const refusal = detail && fieldRefusal(detail);
     if (refusal && this.drawn().has(refusal.path)) this.refuse({[refusal.path]: this.refusalText(refusal)});
     else this.error.set(detail ?? this.transloco.translate('voicePipelines.errors.saveFailed'));
+  }
+
+  /** What a test was refused for stands at its field too, if the form has one. The test shows it itself. */
+  testRefused({field, message}: {field: string; message: string}): void {
+    const refusal = fieldRefusal(`${field}: ${message}`);
+    if (refusal && this.drawn().has(refusal.path)) this.refuse({...this.fieldErrors(), [refusal.path]: this.refusalText(refusal)});
   }
 
   /** What stands in the way of a save, as far as the form knows it. */
