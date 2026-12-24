@@ -83,6 +83,7 @@ class _PoolDB:
     _completion_resume_blocked_on_conn = PostgresDB._completion_resume_blocked_on_conn
     _UNSTICK_REVIEWING_SQL = PostgresDB._UNSTICK_REVIEWING_SQL
     _UNSTICK_REVIEWING_WALLCLOCK_SQL = PostgresDB._UNSTICK_REVIEWING_WALLCLOCK_SQL
+    get_job = PostgresDB.get_job
 
     def __init__(self, pool) -> None:
         self.pool = pool
