@@ -2145,8 +2145,9 @@ CONTROLLER = {
     # The disk made for a creation that was cancelled before its VM was made. It
     # needs that cancellation as its parent.
     "controller_creation_rootdisk_delete": NEVER_MADE,
-    # The import of the disk's image failed, so nothing ran on it. Known gap: CDI
-    # also calls a finished disk Failed when its PersistentVolume is lost.
+    # The import of the disk's image failed, so nothing ran on it. CDI also calls a
+    # finished disk Failed, when its volume is lost: that one is refused
+    # (test_used_vm_disk_not_replaced_real_postgres).
     "controller_failed_dv_recreate": OTHER,
     # It deletes nothing.
     "controller_rootdisk_adopt": OTHER,

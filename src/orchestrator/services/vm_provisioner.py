@@ -41,6 +41,8 @@ from orchestrator.services.vm_lifecycle_auth import (
     unsigned_payload,
     verify_payload,
 )
+from orchestrator.services.vm_rootdisk_use import of_the_vm_before, start_was_refused
+from shared.vm_disk_unusable import DISK_UNUSABLE
 
 logger = logging.getLogger(__name__)
 
@@ -1535,6 +1537,7 @@ class VMProvisioner:
                 else None,
                 initialization_receipt=None,
                 initialization_started_at=None,
+                **await self._of_the_jobs_vm_before(job_id),
             )
             generation = fresh_context["provision_generation"]
             await self._set_vm_context(job_id, fresh_context)
@@ -5062,6 +5065,8 @@ class VMProvisioner:
                 "provisioned_by": "http",
                 "creation_observation": observation,
             }
+            if response_authenticated and data.get("error_code") == DISK_UNUSABLE:
+                failure["error_code"] = DISK_UNUSABLE
             if generation is not None:
                 await self._set_context_if_generation(
                     entity_type, job_id, generation, failure
@@ -5475,6 +5480,15 @@ class VMProvisioner:
             "provisioned_at": time.time(),
         }
 
+    async def _of_the_jobs_vm_before(self, job_id: str) -> dict[str, Any]:
+        """What the next record keeps: a Resume may have put the last one aside."""
+        if not self._db:
+            return of_the_vm_before()
+        context = (await self._db.get_job(job_id) or {}).get("context") or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+        return of_the_vm_before(context.get("vm"), context.get("last_vm"))
+
     async def _set_vm_context(self, job_id: str, updates: dict) -> None:
         """Atomically merge updates into the job's context.vm key."""
         if not self._db:
@@ -5844,6 +5858,8 @@ class VMProvisioner:
                 }
             except (CreationConfigurationUnavailable, ValueError, TypeError, KeyError):
                 return False
+        else:
+            fresh_context.update(of_the_vm_before(expected_vm_context))
         try:
             persisted = await begin_impl(
                 thread_id,
@@ -5921,7 +5937,9 @@ class VMProvisioner:
             )
         else:
             result = False
-        if not result:
+        if not result and not await start_was_refused(
+            self._db, owner_kind="thread", owner_id=thread_id
+        ):
             await self._set_thread_vm_context_if_generation(
                 thread_id,
                 generation,

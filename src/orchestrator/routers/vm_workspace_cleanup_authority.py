@@ -19,7 +19,9 @@ from orchestrator.services.vm_lifecycle_auth import (
     unsigned_payload,
     verify_payload,
 )
+from orchestrator.services.vm_rootdisk_use import was_used
 from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
+from shared.vm_disk_unusable import DISK_UNUSABLE
 
 
 logger = logging.getLogger(__name__)
@@ -131,6 +133,17 @@ async def acquire(request: Request) -> JSONResponse:
             }
         )
         store = _store_factory()
+        if source == "controller_failed_dv_recreate" and await was_used(
+            store.db,
+            owner_kind=owner_kind,
+            owner_id=str(owner_id),
+            pvc_uid=str(pvc_uid),
+        ):
+            return _response(
+                {"allowed": False, "reason": DISK_UNUSABLE},
+                operation=operation,
+                correlation_id=correlation_id,
+            )
         # Without a parent nobody here decided about the disk: the controller
         # sweeps disks that have had no VM for long.
         swept = (

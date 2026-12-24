@@ -65,6 +65,7 @@ from vm_controller.lifecycle_auth import (
     verify_payload,
 )
 from shared.vm_disk_size import quantity_bytes as _quantity_bytes, resolved_disk_size
+from shared.vm_disk_unusable import DISK_UNUSABLE, DISK_UNUSABLE_TEXT
 from shared.logging_format import RedactingTextLogFormatter
 
 _log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
@@ -91,6 +92,20 @@ CREATION_LOCK_WAIT_SECONDS = 1.0
 
 class _CreationLockBusy(Exception):
     pass
+
+
+class RootdiskUnusable(RuntimeError):
+    """The disk was used, and is not replaced although it cannot be used."""
+
+    def __init__(self):
+        super().__init__(DISK_UNUSABLE_TEXT)
+
+
+def _error_code(error: Exception) -> dict[str, str]:
+    """What the orchestrator tells this failure of a create by."""
+    if isinstance(error, RootdiskUnusable):
+        return {"error_code": DISK_UNUSABLE}
+    return {}
 
 
 async def _acquire_creation_lock(lock: asyncio.Lock, wait_timeout: float | None):
@@ -642,6 +657,30 @@ def _metadata(value: object) -> object:
 
 def _metadata_value(value: object, key: str, default=None):
     return _object_value(_metadata(value), key, default)
+
+
+def _rootdisk_was_used(pvc: object) -> str | None:
+    """Why the disk of a ``Failed`` DataVolume may have files on it, or None.
+
+    CDI (read in v1.66) also sets ``Failed`` for a finished disk whose
+    PersistentVolume is gone: its claim is ``Lost``. A claim that was filled
+    carries one of the three marks. A claim that cannot be read counts as used.
+    """
+    phase = _object_value(_object_value(pvc, "status"), "phase")
+    if phase not in ("Pending", "Bound"):
+        return f"its claim is {phase or 'unreadable'}"
+    marks = _metadata_value(pvc, "annotations") or {}
+    if not isinstance(marks, Mapping):
+        return "its claim is unreadable"
+    for mark, done in (
+        ("storage.populatedFor", None),
+        ("storage.pod.phase", "Succeeded"),
+        ("clonePhase", "Succeeded"),
+    ):
+        value = marks.get(f"cdi.kubevirt.io/{mark}")
+        if value and done in (None, value):
+            return f"its claim was filled ({mark}: {value})"
+    return None
 
 
 def _owner_references(value: object) -> list[object]:
@@ -1574,6 +1613,15 @@ class VMController:
             operation="recovery-cleanup-acquire",
         )
         if result.get("allowed") is not True:
+            if result.get("reason") == DISK_UNUSABLE:
+                log.error(
+                    "rootdisk PVC %s of %s %s is not replaced: the DataVolume is "
+                    "Failed, and the orchestrator's records say it was used",
+                    pvc_uid,
+                    owner_kind,
+                    owner_id,
+                )
+                raise RootdiskUnusable
             raise RuntimeError(
                 "workspace cleanup is blocked by recovery authority: "
                 f"{result.get('reason') or 'refused'}"
@@ -5965,6 +6013,14 @@ class VMController:
         pvc = await self._cleanup_carrier_pvc(name)
         if pvc is not None:
             self._validate_cleanup_carrier_pvc(pvc, carrier)
+            if (
+                require_failed_dv
+                and dv is not None
+                and not _metadata_value(dv, "deletionTimestamp")
+                and _rootdisk_was_used(pvc)
+            ):
+                # An older version asked for it. A delete that began goes on.
+                raise RootdiskUnusable
 
         if dv is not None:
             if before_delete is not None:
@@ -6524,7 +6580,7 @@ class VMController:
         ) -> tuple[dict, str, str, dict[str, object]]:
             (
                 exact_dv,
-                _pvc,
+                exact_pvc,
                 exact_dv_uid,
                 exact_pvc_uid,
             ) = await self._exact_rootdisk_identity(
@@ -6553,6 +6609,17 @@ class VMController:
                 raise RuntimeError(
                     "rootdisk carries cleanup metadata without an exact carrier"
                 )
+            if source == "controller_failed_dv_recreate" and (
+                used := _rootdisk_was_used(exact_pvc)
+            ):
+                log.error(
+                    "rootdisk %s (PVC %s) is not replaced: the DataVolume is "
+                    "Failed, but %s",
+                    log_name,
+                    exact_pvc_uid,
+                    used,
+                )
+                raise RootdiskUnusable
             reservation = await self._acquire_workspace_cleanup_reservation(
                 source=source,
                 owner_kind=owner_kind,
@@ -7202,6 +7269,7 @@ class VMController:
                 "job_id": job_id,
                 "status": "failed",
                 "error": str(e),
+                **_error_code(e),
             }
             if request_generation is not None:
                 error_result["provision_generation"] = request_generation
@@ -7731,6 +7799,7 @@ class VMController:
                 "job_id": payload.get("job_id", "unknown"),
                 "status": "failed",
                 "error": str(e),
+                **_error_code(e),
             }
             if request_generation is not None:
                 error_result["provision_generation"] = request_generation

@@ -33,6 +33,7 @@ describe('workspaceLifecycleReasonKey', () => {
 
   it('maps the reasons a VM cannot start for', () => {
     expect(workspaceLifecycleReasonKey('disk_missing')).toBe('jobs.lifecycle.reason.diskMissing');
+    expect(workspaceLifecycleReasonKey('disk_unusable')).toBe('jobs.lifecycle.reason.diskUnusable');
     expect(workspaceLifecycleReasonKey('execution_manifest_changed')).toBe('jobs.lifecycle.reason.settingsChanged');
     expect(workspaceLifecycleReasonKey('job_admission_expired')).toBe('jobs.lifecycle.reason.timeLimitPassed');
     expect(workspaceLifecycleReasonKey('start_overdue')).toBe('jobs.lifecycle.reason.startOverdue');

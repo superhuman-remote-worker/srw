@@ -79,6 +79,7 @@ from orchestrator.services.vm_provisioner import (
     vm_persistent_rootdisk_enabled,
 )
 from orchestrator.services.workspace_binding import CANVAS_WORKSPACE_GENERATION_KEY
+from orchestrator.services.vm_rootdisk_use import start_was_refused
 from orchestrator.services.vm_workspace_config import vm_provisioning_options
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
@@ -3708,7 +3709,9 @@ class WorkspaceSuspensionService:
                     logger.error(
                         "Failed to create VM for restore of thread %s", thread_id
                     )
-                    if wake_operation_id is None:
+                    if wake_operation_id is None and not await start_was_refused(
+                        self._db, owner_kind="thread", owner_id=thread_id
+                    ):
                         await self._db.merge_thread_vm_context(
                             thread_id,
                             {

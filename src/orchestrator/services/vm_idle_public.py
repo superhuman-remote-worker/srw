@@ -12,6 +12,7 @@ from typing import Any
 from uuid import UUID
 
 from orchestrator.services.vm_creation_owner_view import thread_creation_is_starting
+from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.workspace_idle_policy import (
     DEFAULT_WARM_SECONDS,
     IdlePolicyError,
@@ -79,6 +80,8 @@ def project_vm_idle_state(
         return {"state": "unsupported", "reason_code": "unsupported_lane"}
     if row["status"] in {"completed", "failed", "cancelled", "ended"}:
         return None
+    if vm.get("status") == "failed" and vm.get("error_code") == DISK_UNUSABLE:
+        return {"state": "wake_held", "reason_code": DISK_UNUSABLE}
 
     document = _object(row.get("workspace_idle_episode"))
     episode = None

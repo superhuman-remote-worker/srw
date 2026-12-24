@@ -3493,7 +3493,10 @@ class TestPersistentRootdiskEnabled:
         controller._complete_workspace_cleanup_reservation.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_failed_rootdisk_is_deleted_and_recreated(self, controller):
+    @pytest.mark.parametrize("claim", ["Bound", "Pending"])
+    async def test_failed_rootdisk_is_deleted_and_recreated(self, controller, claim):
+        """The import failed: CDI says so on the claim, which is bound already or,
+        with a volume populator, still waits for its files."""
         owner_id = SAMPLE_JOB_CONFIG["job_id"]
         name = _rootdisk_name(owner_id)
         recreated = False
@@ -3549,7 +3552,12 @@ class TestPersistentRootdiskEnabled:
                             kind="DataVolume", uid=dv_uid, controller=True
                         )
                     ],
-                )
+                    annotations={
+                        "cdi.kubevirt.io/storage.pod.phase": "Failed",
+                        "cdi.kubevirt.io/storage.import.fatalError": "true",
+                    },
+                ),
+                status=types.SimpleNamespace(phase=claim),
             )
 
         controller.k8s_client.get_namespaced_custom_object.side_effect = get_object
@@ -3582,6 +3590,136 @@ class TestPersistentRootdiskEnabled:
             ]
             == "recreated"
         )
+
+    @staticmethod
+    def _failed_rootdisk(controller, phase, annotations):
+        """A DataVolume that reads Failed, with its claim as given."""
+        read = controller.core_api.read_namespaced_persistent_volume_claim.side_effect
+
+        def claim(**kwargs):
+            value = read(**kwargs)
+            value.metadata.annotations = annotations
+            if phase is not None:
+                value.status = types.SimpleNamespace(phase=phase)
+            return value
+
+        controller.core_api.read_namespaced_persistent_volume_claim.side_effect = claim
+        controller.k8s_client.get_namespaced_custom_object.side_effect = _dv_phase(
+            "Failed"
+        )
+
+    @staticmethod
+    def _nothing_was_changed(controller):
+        controller.k8s_client.delete_namespaced_custom_object.assert_not_called()
+        core = controller.core_api
+        core.delete_namespaced_persistent_volume_claim.assert_not_called()
+        core.create_namespaced_secret.assert_not_called()
+        controller.k8s_client.create_namespaced_custom_object.assert_not_called()
+        controller.coordination_api.create_namespaced_lease.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("phase", "annotations"),
+        [
+            ("Lost", None),
+            ("Lost", {"cdi.kubevirt.io/storage.pod.phase": "Failed"}),
+            ("Bound", {"cdi.kubevirt.io/storage.populatedFor": "a-rootdisk"}),
+            ("Bound", {"cdi.kubevirt.io/storage.pod.phase": "Succeeded"}),
+            ("Bound", {"cdi.kubevirt.io/clonePhase": "Succeeded"}),
+            (None, None),
+            ("", {"cdi.kubevirt.io/storage.pod.phase": "Failed"}),
+            ("Bound", "unreadable"),
+        ],
+    )
+    async def test_a_failed_rootdisk_that_was_used_is_not_replaced(
+        self, controller, phase, annotations
+    ):
+        """CDI also calls a finished disk Failed, when its volume is lost. So does
+        a claim that cannot say how it stands: then nobody knows, and it stays."""
+        self._failed_rootdisk(controller, phase, annotations)
+
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            with pytest.raises(RuntimeError, match="^The disk of this VM can't be"):
+                await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        self._nothing_was_changed(controller)
+        # Nor is anything left open that End or Delete would have to wait for.
+        controller._acquire_workspace_cleanup_reservation.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_rootdisk_the_orchestrator_calls_used_is_not_replaced(
+        self, controller
+    ):
+        """The claim looks like that of a failed import, but a VM was ready on it."""
+        self._failed_rootdisk(
+            controller, "Bound", {"cdi.kubevirt.io/storage.pod.phase": "Failed"}
+        )
+        controller._acquire_workspace_cleanup_reservation = (
+            VMController._acquire_workspace_cleanup_reservation.__get__(controller)
+        )
+        controller._workspace_cleanup_authority_request = AsyncMock(
+            return_value={"allowed": False, "reason": "disk_unusable"}
+        )
+
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            with pytest.raises(RuntimeError, match="^The disk of this VM can't be"):
+                await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        self._nothing_was_changed(controller)
+
+    @pytest.mark.asyncio
+    async def test_the_answer_says_why_a_used_rootdisk_is_not_replaced(
+        self, controller
+    ):
+        self._failed_rootdisk(controller, "Lost", None)
+        request = MagicMock()
+        request.json = AsyncMock(
+            return_value=sign_payload(
+                {**SAMPLE_JOB_CONFIG, "provision_generation": PROVISION_GENERATION},
+                direction="request",
+                operation="create",
+                secret=LIFECYCLE_SECRET,
+            )
+        )
+        with (
+            patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True),
+            patch("vm_controller.controller.LIFECYCLE_HMAC_SECRET", LIFECYCLE_SECRET),
+        ):
+            response = await controller.http_create(request)
+
+        answer = json.loads(response.body)
+        assert (response.status, answer["status"]) == (500, "failed")
+        assert answer["error_code"] == "disk_unusable"
+        assert answer["error"] == (
+            "The disk of this VM can't be used: its storage volume is gone. "
+            "An operator has to look at it before the VM can start"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_recreation_left_open_does_not_take_a_used_rootdisk(
+        self, controller
+    ):
+        """An older controller asked for it and stopped before the delete."""
+        self._failed_rootdisk(controller, "Lost", None)
+        lease = _cleanup_carrier_lease(
+            source="controller_failed_dv_recreate",
+            outcome="recreated",
+            generation="legacy",
+            old_dv_uid="rootdisk-dv-uid",
+            old_pvc_uid=f"root-pvc-uid-{SAMPLE_JOB_CONFIG['job_id']}",
+        )
+        controller.coordination_api.list_namespaced_lease.return_value = {
+            "items": [lease]
+        }
+        controller.coordination_api.read_namespaced_lease.return_value = lease
+
+        # The background pass, and then the next start.
+        await controller._reconcile_workspace_cleanup_carriers()
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            with pytest.raises(RuntimeError, match="^The disk of this VM can't be"):
+                await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        self._nothing_was_changed(controller)
 
     @pytest.mark.asyncio
     async def test_in_progress_rootdisk_is_adopted(self, controller):
@@ -7986,7 +8124,8 @@ class TestWorkspaceRecoveryControllerPins:
                             kind="DataVolume", uid="failed-dv-uid", controller=True
                         )
                     ],
-                )
+                ),
+                status=types.SimpleNamespace(phase="Bound"),
             )
         )
         controller._delete_dv = AsyncMock(side_effect=delete)

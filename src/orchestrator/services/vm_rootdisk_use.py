@@ -1,0 +1,87 @@
+"""Whether a VM ever ran on a disk, as the owner's VM records say it.
+
+The VM controller makes a disk anew when its DataVolume is ``Failed``. That is
+right after a failed import, and never for a disk with somebody's files on it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import json
+from typing import Any
+
+from shared.vm_disk_unusable import DISK_UNUSABLE
+
+# What a new VM's record keeps about the disk of the one before, whose own
+# fields it clears.
+_PREVIOUS = "previous_rootdisk"
+
+
+def _ran(record: Mapping[str, Any]) -> bool:
+    """A record without the first field is older than it, and cannot say no."""
+    return bool(
+        "ssh_verified_at" not in record
+        or record["ssh_verified_at"]
+        or record.get("registered_at")
+    )
+
+
+def _known(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The disk this record knows, and whether it was used.
+
+    ``pvc_uid`` None: a disk was kept, and the record does not say which one.
+    """
+    before = record.get(_PREVIOUS)
+    pvc_uid = record.get("rootdisk_pvc_uid")
+    if pvc_uid:
+        used = _ran(record) or _means(before, pvc_uid)
+        return {"pvc_uid": pvc_uid, "used": used}
+    if before:
+        return dict(before)
+    if record.get("rootdisk") == "kept":
+        return {"pvc_uid": None, "used": True}
+    return None
+
+
+def _means(known: Mapping[str, Any] | None, pvc_uid: str) -> bool:
+    """Whether ``known`` says that this disk was used, or may mean it."""
+    return bool(known and known["used"] and known["pvc_uid"] in (None, pvc_uid))
+
+
+def of_the_vm_before(*records: Mapping[str, Any] | None) -> dict[str, Any]:
+    """What the record of the next VM says about the ones before, newest first."""
+    known = next((known for r in records if r and (known := _known(r))), None)
+    return {"error_code": None, **({_PREVIOUS: known} if known else {})}
+
+
+async def _records(db: Any, owner_kind: str, owner_id: str) -> list[Any]:
+    """The owner's current VM record, and the one that a Resume put aside."""
+    if owner_kind == "job":
+        row, column = await db.get_job(owner_id), "context"
+    else:
+        row, column = await db.get_thread(owner_id), "metadata"
+    value = (row or {}).get(column)
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, Mapping):
+        raise ValueError(f"the {owner_kind} has no readable VM record")
+    return [value.get("vm"), value.get("last_vm")]
+
+
+async def was_used(db: Any, *, owner_kind: str, owner_id: str, pvc_uid: str) -> bool:
+    """Whether the records say so, or cannot say no."""
+    try:
+        records = await _records(db, owner_kind, owner_id)
+        return any(_means(_known(record), pvc_uid) for record in records if record)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return True
+
+
+async def start_was_refused(db: Any, *, owner_kind: str, owner_id: str) -> bool:
+    """Whether the last start failed because of its disk. Its text says more
+    than that of the caller."""
+    try:
+        record = (await _records(db, owner_kind, owner_id))[0]
+        return record["status"] == "failed" and record["error_code"] == DISK_UNUSABLE
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False

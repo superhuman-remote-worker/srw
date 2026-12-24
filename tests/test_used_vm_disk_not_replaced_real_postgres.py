@@ -1,0 +1,504 @@
+"""A VM's disk that was used is not replaced by an empty one, on real PostgreSQL.
+
+CDI calls a disk Failed when its import failed, and also when it was finished
+and its volume is lost. Only the first one is made anew. The provisioner, the
+controller's HTTP handlers, the route by which the controller asks, and the
+store are the real ones; Kubernetes is faked.
+"""
+# ruff: noqa: F811 -- imported pytest fixtures and their parameter names
+
+from __future__ import annotations
+
+import copy
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+
+from orchestrator.services.dispatch_guards import vm_provisioning_decision
+from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
+from tests.test_job_vm_final_save_real_postgres import _delete_by_person
+from tests.test_session_vm_never_made_real_postgres import Installation, Namespace
+from tests.test_vm_lifecycle_cleanup_real_postgres import (
+    _schema,
+    _schema_applied,  # noqa: F401
+    _session,
+    db as _db_fixture,
+    pg_dsn,  # noqa: F401
+    postgres_db_fixture,  # noqa: F401
+    profiled_idle_image_policy,  # noqa: F401
+)
+from vm_controller import controller as controller_module
+
+db = _db_fixture
+
+GONE = (
+    "The disk of this VM can't be used: its storage volume is gone. "
+    "An operator has to look at it before the VM can start"
+)
+POD = "cdi.kubevirt.io/storage.pod.phase"
+FATAL = "cdi.kubevirt.io/storage.import.fatalError"
+
+TEMPLATE = """\
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: agent-vm-${JOB_ID}
+spec:
+  dataVolumeTemplates:
+    - metadata:
+        name: agent-vm-${JOB_ID}-rootdisk
+      spec:
+        source:
+          registry:
+            url: docker://${VM_IMAGE}
+  template:
+    spec: {}
+"""
+
+
+class Cluster(Namespace):
+    """The namespace, where a VM and its disk can also be made."""
+
+    def create_namespaced_custom_object(self, *, plural, body, **_kwargs):
+        name = body["metadata"]["name"]
+        made = copy.deepcopy(body)
+        made["metadata"] |= {"uid": str(uuid4()), "resourceVersion": "1"}
+        self.objects[plural, name] = made
+        if plural == "datavolumes":
+            made["status"] = {"phase": "ImportScheduled"}
+            self.put("pvc", name, owned_by=("DataVolume", made["metadata"]["uid"]))
+            claim = self.objects["pvc", name]
+            claim["metadata"]["labels"] = dict(made["metadata"]["labels"])
+            claim["status"]["phase"] = "Bound"
+        return copy.deepcopy(made)
+
+    def disk_reads(self, owner, volume, claim, **annotations):
+        """How the DataVolume and its claim stand from now on."""
+        name = f"agent-vm-{owner}-rootdisk"
+        self.objects["datavolumes", name]["status"]["phase"] = volume
+        self.objects["pvc", name]["status"]["phase"] = claim
+        self.objects["pvc", name]["metadata"]["annotations"] = annotations
+
+    def import_failed(self, owner):
+        self.disk_reads(owner, "Failed", "Bound", **{POD: "Failed", FATAL: "true"})
+
+    def volume_lost(self, owner):
+        self.disk_reads(owner, "Failed", "Lost", **{POD: "Succeeded"})
+
+    def volume_is_back(self, owner):
+        self.disk_reads(owner, "Succeeded", "Bound", **{POD: "Succeeded"})
+
+
+class Hosting(Installation):
+    """The installation, with starts. ``kind`` and ``owner`` have one VM disk."""
+
+    def __init__(self, db, monkeypatch, kind, owner, pvc_uid=None):
+        super().__init__(db, monkeypatch)
+        self.kind, self.owner = kind, str(owner)
+        self.cluster = Cluster()
+        self.controller.k8s_client = self.cluster
+        self.controller.core_api = self.cluster
+        self.controller.coordination_api = self.cluster
+        self.controller.template_text = TEMPLATE
+        monkeypatch.setattr(controller_module, "VM_PERSISTENT_ROOTDISK", True)
+        monkeypatch.setattr(controller_module, "ORCHESTRATOR_ID", "test-oid")
+        if pvc_uid is not None:
+            self.cluster.make_disk(self.owner, "the-one-before")
+            for key in ("datavolumes", "pvc"):
+                made = self.cluster.objects[key, f"agent-vm-{owner}-rootdisk"]
+                made["metadata"]["labels"]["srw.io/owner-kind"] = kind
+            self.cluster.disk(self.owner)["metadata"]["uid"] = pvc_uid
+            self.cluster.volume_is_back(self.owner)
+
+    async def _controller_answers(self, request):
+        if request.method != "POST":
+            return await super()._controller_answers(request)
+        self.requests.append("POST")
+        answer = await self.controller.http_create(
+            SimpleNamespace(json=AsyncMock(return_value=json.loads(request.content)))
+        )
+        return httpx.Response(answer.status, content=answer.body)
+
+    @property
+    def disk_uid(self):
+        disk = self.cluster.disk(self.owner)
+        return disk and disk["metadata"]["uid"]
+
+    async def record(self, name="vm"):
+        if self.kind == "job":
+            row, column = await self.db.get_job(self.owner), "context"
+        else:
+            row, column = await self.db.get_thread(self.owner), "metadata"
+        value = row[column]
+        return (json.loads(value) if isinstance(value, str) else value)[name]
+
+    async def start(self):
+        if self.kind == "job":
+            return await self.provisioner.create_vm(self.owner)
+        thread = await self.db.get_thread(self.owner)
+        return await self.provisioner.create_thread_vm(
+            self.owner,
+            expected_runtime_generation=str(thread["runtime_generation"]),
+            expected_vm_context=json.loads(thread["metadata"]).get("vm")
+            if isinstance(thread["metadata"], str)
+            else thread["metadata"].get("vm"),
+        )
+
+    async def asks(self, source="controller_failed_dv_recreate", **changed):
+        """The controller's question, as the route answers it."""
+        return await self.controller._workspace_cleanup_authority_request(
+            "/api/internal/vm-workspace-cleanup-authority/acquire",
+            {
+                "source": source,
+                "owner_kind": self.kind,
+                "owner_id": self.owner,
+                "pvc_uid": self.disk_uid,
+                "dv_uid": "dv-uid",
+                "provision_generation": str(uuid4()),
+                "request_id": str(uuid4()),
+                **changed,
+            },
+            operation="recovery-cleanup-acquire",
+        )
+
+
+async def _write(db, kind, owner, **records):
+    """Replace what the owner's row says about its VMs."""
+    table, column = ("jobs", "context") if kind == "job" else ("threads", "metadata")
+    await db.execute(
+        f"UPDATE {table} SET {column}=({column}-'vm'-'last_vm')||$2::jsonb WHERE id=$1",
+        UUID(str(owner)),
+        json.dumps(records),
+    )
+
+
+async def _stopped(db, kind, owner, generation):
+    """It is on record that the VM of this generation does not run."""
+    receipt = {
+        "owner_kind": kind,
+        "scope": "vm",
+        "provisioner": "vm",
+        "runtime_incarnation": generation,
+    }
+    assert await db.claim_managed_repository_workspace_retirement(str(owner), **receipt)
+    assert await db.record_managed_repository_workspace_process_zero(
+        str(owner), **receipt
+    )
+
+
+async def _owner(db, monkeypatch, kind):
+    """A Job or a Session whose VM was ready, and is gone. Its disk was kept."""
+    if kind == "job":
+        await _schema(db)
+        owner = uuid4()
+        identity = {key: str(uuid4()) for key in ("generation", "vm_uid", "pvc_uid")}
+        await db.execute(
+            "INSERT INTO jobs(id,description,status,execution_lane,context,"
+            "config_override) VALUES($1,'a VM','created','pinned',$2::jsonb,"
+            '\'{"workspace":{"backend":"vm"}}\')',
+            owner,
+            json.dumps(
+                {
+                    "vm": {
+                        "status": "ready",
+                        "provision_generation": identity["generation"],
+                    }
+                }
+            ),
+        )
+    else:
+        owner, identity = await _session(db, status="created")
+    await _stopped(db, kind, owner, identity["generation"])
+    vm = {
+        "status": "deleted",
+        "rootdisk": "kept",
+        "provision_generation": identity["generation"],
+        "identity_authenticated": True,
+        "identity_provision_generation": identity["generation"],
+        "vm_uid": identity["vm_uid"],
+        "_runtime_incarnation": identity["vm_uid"],
+        "rootdisk_pvc_uid": identity["pvc_uid"],
+        "ssh_verified_at": time.time() - 3600,
+    }
+    # The Resume of a Job puts the record of its old VM aside.
+    await _write(db, kind, owner, vm=vm)
+    if kind == "job":
+        assert await db.shed_workspace_context(str(owner), "vm")
+    return Hosting(db, monkeypatch, kind, owner, identity["pvc_uid"])
+
+
+BOTH = pytest.mark.parametrize("kind", ["job", "thread"])
+
+
+# --- what the route answers --------------------------------------------------
+
+P = "the disk"
+OTHER = str(uuid4())
+READY = {"ssh_verified_at": 1.0}
+NEVER = {"ssh_verified_at": None, "registered_at": None}
+
+
+@pytest.mark.asyncio
+@BOTH
+@pytest.mark.parametrize(
+    ("vm", "allowed"),
+    [
+        # The record names this disk.
+        ({"rootdisk_pvc_uid": P, **READY}, False),
+        ({"rootdisk_pvc_uid": P, **NEVER, "registered_at": "2026-12-24"}, False),
+        ({"rootdisk_pvc_uid": P, **NEVER}, True),
+        ({"rootdisk_pvc_uid": P, **NEVER, "rootdisk": "kept"}, True),
+        # An older record does not say whether its VM was ready.
+        ({"rootdisk_pvc_uid": P}, False),
+        # A start that did not get this far keeps what the one before knew.
+        ({"previous_rootdisk": {"pvc_uid": P, "used": True}, **NEVER}, False),
+        ({"previous_rootdisk": {"pvc_uid": P, "used": False}, **NEVER}, True),
+        ({"previous_rootdisk": {"pvc_uid": OTHER, "used": True}, **NEVER}, True),
+        (
+            {
+                "rootdisk_pvc_uid": P,
+                "previous_rootdisk": {"pvc_uid": P, "used": True},
+                **NEVER,
+            },
+            False,
+        ),
+        # Kept, and nobody says which one.
+        ({"rootdisk": "kept", **NEVER}, False),
+        # The answer of the first create was lost: nothing ever ran.
+        ({"status": "failed", **NEVER}, True),
+        ({"rootdisk_pvc_uid": OTHER, **READY}, True),
+        # Nobody can read it.
+        ("broken", False),
+    ],
+)
+async def test_the_records_say_whether_a_disk_was_used(
+    db, monkeypatch, kind, vm, allowed
+):
+    hosting = await _owner(db, monkeypatch, kind)
+
+    def named(value):
+        if isinstance(value, dict):
+            return {key: named(item) for key, item in value.items()}
+        return hosting.disk_uid if value == P else value
+
+    await _write(db, kind, hosting.owner, vm=named(vm))
+
+    answer = await hosting.asks()
+
+    assert answer["allowed"] is allowed
+    assert answer["reason"] == (None if allowed else "disk_unusable")
+    # A refusal leaves nothing open that End or Delete would have to wait for.
+    assert len(await hosting.clean_ups(hosting.owner)) == allowed
+
+
+@pytest.mark.asyncio
+async def test_the_record_that_a_resume_of_a_job_puts_aside_counts(db, monkeypatch):
+    hosting = await _owner(db, monkeypatch, "job")
+
+    assert (await hosting.asks())["reason"] == "disk_unusable"
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_an_owner_nobody_knows_is_not_a_yes(db, monkeypatch, kind):
+    hosting = await _owner(db, monkeypatch, kind)
+
+    answer = await hosting.asks(owner_id=str(uuid4()))
+
+    assert (answer["allowed"], answer["reason"]) == (False, "disk_unusable")
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_a_repeated_question_is_answered_by_the_record_of_now(
+    db, monkeypatch, kind
+):
+    hosting = await _owner(db, monkeypatch, kind)
+    vm = {"rootdisk_pvc_uid": hosting.disk_uid, **NEVER}
+    await _write(db, kind, hosting.owner, vm=vm)
+    same = {"provision_generation": str(uuid4()), "request_id": str(uuid4())}
+    assert (await hosting.asks(**same))["allowed"]
+
+    await _write(db, kind, hosting.owner, vm={**vm, **READY})
+
+    assert (await hosting.asks(**same))["reason"] == "disk_unusable"
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_a_used_disk_is_still_taken_over(db, monkeypatch, kind):
+    hosting = await _owner(db, monkeypatch, kind)
+
+    assert (await hosting.asks(source="controller_rootdisk_adopt"))["allowed"]
+
+
+# --- a start -----------------------------------------------------------------
+
+
+def _is_refused(hosting, vm, disk):
+    assert (vm["status"], vm["error"]) == ("failed", GONE)
+    assert vm["error_code"] == "disk_unusable"
+    assert hosting.disk_uid == disk
+    assert hosting.cluster.deleted == []
+    assert not [
+        name for kind, name in hosting.cluster.objects if name.startswith("srw-cleanup")
+    ]
+
+
+@pytest.mark.asyncio
+@BOTH
+@pytest.mark.parametrize("known_by", ["controller", "orchestrator"])
+async def test_a_used_disk_whose_volume_is_gone_stays(db, monkeypatch, kind, known_by):
+    """Either of them is enough. It is asked once, and no pass asks again."""
+    hosting = await _owner(db, monkeypatch, kind)
+    disk = hosting.disk_uid
+    if known_by == "controller":
+        hosting.cluster.volume_lost(hosting.owner)
+        await _write(db, kind, hosting.owner)
+    else:
+        hosting.cluster.import_failed(hosting.owner)
+
+    assert not await hosting.start()
+
+    vm = await hosting.record()
+    _is_refused(hosting, vm, disk)
+    assert await hosting.clean_ups(hosting.owner) == []
+    # What the dispatcher makes of it: it gives the Job up, with this text.
+    assert (
+        vm_provisioning_decision(
+            vm,
+            provision_attempts=1,
+            max_provision_attempts=3,
+            now=time.time(),
+            timeout_s=900,
+        )
+        == "parked"
+    )
+
+
+async def _resume_after_a_failed_start(hosting):
+    """Resume puts the record of the VM that did not start aside. An operator has
+    to settle first, after any failed creation, that this VM does not run."""
+    generation = (await hosting.record())["provision_generation"]
+    await _stopped(hosting.db, "job", hosting.owner, generation)
+    assert await hosting.db.shed_workspace_context(hosting.owner, "vm")
+
+
+@pytest.mark.asyncio
+async def test_every_later_start_of_a_job_is_refused_too(db, monkeypatch):
+    """A start wipes the record of the VM before it, and it must not forget."""
+    hosting = await _owner(db, monkeypatch, "job")
+    disk = hosting.disk_uid
+    hosting.cluster.import_failed(hosting.owner)
+
+    for _ in range(3):
+        assert not await hosting.start()
+        _is_refused(hosting, await hosting.record(), disk)
+        await _resume_after_a_failed_start(hosting)
+
+
+@pytest.mark.asyncio
+async def test_no_pass_tries_the_start_of_a_session_again(db, monkeypatch):
+    from orchestrator.services.session_provisioner import ensure_session_workspace
+
+    hosting = await _owner(db, monkeypatch, "thread")
+    hosting.cluster.volume_lost(hosting.owner)
+    assert not await hosting.start()
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{config_override}',"
+        '\'{"workspace":{"backend":"vm"}}\') WHERE id=$1',
+        UUID(hosting.owner),
+    )
+    suspension = SimpleNamespace(
+        _vm_provisioner=hosting.provisioner, restore=AsyncMock()
+    )
+
+    await ensure_session_workspace(
+        hosting.owner, db=db, provisioner=SimpleNamespace(), suspension=suspension
+    )
+
+    suspension.restore.assert_not_awaited()
+    assert hosting.requests == ["POST"]
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_a_failed_import_is_still_made_anew(db, monkeypatch, kind):
+    hosting = await _owner(db, monkeypatch, kind)
+    first = hosting.disk_uid
+    # Its VM was made and waited for the disk.
+    name = "last_vm" if kind == "job" else "vm"
+    vm = {**await hosting.record(name), **NEVER}
+    del vm["rootdisk"]
+    await _write(db, kind, hosting.owner, **{name: vm})
+    hosting.cluster.import_failed(hosting.owner)
+
+    assert await hosting.start()
+
+    vm = await hosting.record()
+    assert (vm["status"], vm.get("error_code")) == ("created", None)
+    assert hosting.disk_uid not in {None, first}
+    assert vm["rootdisk_pvc_uid"] == hosting.disk_uid
+    assert await hosting.clean_ups(hosting.owner) == [
+        ("controller_failed_dv_recreate", "recreated", False)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_job_starts_on_its_disk_when_the_volume_is_back(db, monkeypatch):
+    hosting = await _owner(db, monkeypatch, "job")
+    disk = hosting.disk_uid
+    hosting.cluster.volume_lost(hosting.owner)
+    assert not await hosting.start()
+    await _resume_after_a_failed_start(hosting)
+    hosting.cluster.volume_is_back(hosting.owner)
+
+    assert await hosting.start()
+
+    vm = await hosting.record()
+    assert (vm["status"], vm.get("error_code")) == ("created", None)
+    assert vm["rootdisk_pvc_uid"] == hosting.disk_uid == disk
+
+
+@pytest.mark.asyncio
+async def test_the_job_can_be_deleted_as_after_any_failed_start(db, monkeypatch):
+    hosting = await _owner(db, monkeypatch, "job")
+    hosting.cluster.volume_lost(hosting.owner)
+    assert not await hosting.start()
+    await db.execute("UPDATE jobs SET status='failed' WHERE id=$1", UUID(hosting.owner))
+    generation = (await hosting.record())["provision_generation"]
+    await _stopped(db, "job", hosting.owner, generation)
+    # The audit of the row itself needs a charged VM.
+    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+
+    answer = await _delete_by_person(db, hosting.provisioner, hosting.owner)
+
+    assert answer["status"] == "deleted"
+    assert hosting.disk_uid is None
+    assert all(outcome for _s, outcome, _c in await hosting.clean_ups(hosting.owner))
+
+
+@pytest.mark.asyncio
+async def test_a_wake_from_a_save_keeps_the_reason(db, monkeypatch):
+    """It used to say only that the creation failed."""
+    hosting = await _owner(db, monkeypatch, "thread")
+    disk = hosting.disk_uid
+    vm = await hosting.record()
+    await _write(db, "thread", hosting.owner, vm={**vm, "status": "suspended"})
+    hosting.cluster.volume_lost(hosting.owner)
+    service = WorkspaceSuspensionService()
+    service.connect(
+        db=db,
+        snapshot_service=SimpleNamespace(is_available=True),
+        container_provisioner=None,
+        vm_provisioner=hosting.provisioner,
+    )
+
+    assert not await service.restore_thread_workspace(hosting.owner)
+
+    _is_refused(hosting, await hosting.record(), disk)

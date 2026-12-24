@@ -260,7 +260,8 @@ def test_acquire_forwards_authenticated_parent_and_captured_vm(
 
 def test_acquire_fails_closed_with_signed_unavailable_response(monkeypatch) -> None:
     store = SimpleNamespace(
-        acquire_cleanup_permit=AsyncMock(side_effect=RuntimeError("database down"))
+        db=SimpleNamespace(get_job=AsyncMock(return_value={"context": {}})),
+        acquire_cleanup_permit=AsyncMock(side_effect=RuntimeError("database down")),
     )
     client = _client(monkeypatch, store)
     request, correlation_id = _signed(

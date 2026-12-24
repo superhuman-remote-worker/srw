@@ -106,6 +106,22 @@ def test_a_held_wake_names_why_the_vm_did_not_start(reason, shown):
     assert project_vm_idle_state(row) == {"state": "wake_held", "reason_code": shown}
 
 
+@pytest.mark.parametrize("owner_kind", ["job", "thread"])
+def test_a_start_that_was_refused_because_of_its_disk_says_so(owner_kind):
+    row = _owner()
+    vm = {"status": "failed", "error_code": "disk_unusable", "error": "secret-host"}
+    row |= {"owner_kind": owner_kind, "execution_lane": "pinned"}
+    row |= {"context": {"vm": vm}, "metadata": {"vm": vm}}
+    assert project_vm_idle_state(row) == {
+        "state": "wake_held",
+        "reason_code": "disk_unusable",
+    }
+
+    # Not after a later start, whatever became of it.
+    vm["status"] = "provisioning"
+    assert project_vm_idle_state(row)["reason_code"] != "disk_unusable"
+
+
 @pytest.mark.parametrize(
     "reason,shown",
     [
