@@ -86,6 +86,7 @@ from orchestrator.services import (
     thread_rewind as thread_rewind_operations,
     thread_workspace_delivery,
     vm_provisioner as vm_provisioner_module,
+    vm_thread_legacy_absence,
     vm_workspace_policy,
     vm_workspace_recovery_store as vm_workspace_recovery_store_module,
     workspace,
@@ -545,6 +546,13 @@ def job_mutation_operations(
             reclaim_kept_job_volume=lambda job_id: (
                 container_provisioner_module.container_provisioner.reclaim_kept_job_volume(
                     WorkspaceOwner.job(job_id), without_save=True
+                )
+            ),
+            job_without_failed_vm=lambda job: (
+                vm_thread_legacy_absence.job_without_failed_vm(
+                    job,
+                    store=resources.postgres_db,
+                    vm_provisioner=vm_provisioner_module.vm_provisioner,
                 )
             ),
         )

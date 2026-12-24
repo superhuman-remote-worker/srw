@@ -57,6 +57,7 @@ from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
 from orchestrator.services.vm_thread_legacy_absence import (
+    job_without_failed_vm,
     settle_legacy_failed_vm_absence,
 )
 from orchestrator.services.job_vm_final_save import (
@@ -3703,6 +3704,18 @@ async def _release_job_vm(
     _get_vm_context = dependencies.get_vm_context
     _vm_needs_release = dependencies.vm_needs_release
     actions: list[str] = []
+
+    settled = await job_without_failed_vm(
+        job, store=postgres_db, vm_provisioner=vm_provisioner
+    )
+    if settled is not job:
+        actions.append("vm that was never made settled")
+        if settled is None:
+            return actions
+        job = {**settled, "id": entity_id}
+        raw_context = job.get("context") or {}
+        if isinstance(raw_context, str):
+            raw_context = json.loads(raw_context)
 
     vm_ctx = _get_vm_context(job)
     terminal_marker = (

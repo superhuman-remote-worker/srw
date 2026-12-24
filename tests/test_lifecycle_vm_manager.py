@@ -443,6 +443,19 @@ class TestListInstances:
         assert ids == ["j-ready"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("identified", [False, True])
+    async def test_skips_a_vm_that_was_never_made(self, identified):
+        # It is being proven gone (vm_thread_legacy_absence): there is no VM.
+        vm = {
+            "status": "retiring_process_zero",
+            "provision_generation": "7c1f4b1e-5f39-4a0c-9d5c-0d6d3c1f6a11",
+            "vm_uid": "a VM" if identified else None,
+        }
+        jobs = [{"id": "j-never", "status": "failed", "context": {"vm": vm}}]
+        mgr, *_ = _make_manager(job_rows=jobs)
+        assert len(await mgr.list_instances()) == identified
+
+    @pytest.mark.asyncio
     async def test_skips_failed_provisioning_vm(self):
         # 'failed' is a provisioning failure the dispatcher parks (does NOT
         # hot-retry). It must not surface to the reconciler, else is_healthy=False

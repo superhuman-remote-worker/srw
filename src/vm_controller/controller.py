@@ -6206,10 +6206,16 @@ class VMController:
                 )
             return False
 
-    async def _drop_if_given_up(self, carrier: Mapping[str, object]) -> None:
-        """Drop the note of a reservation whose creation is proven to have failed."""
+    async def _drop_if_given_up(
+        self, carrier: Mapping[str, object], *, or_done: bool = False
+    ) -> None:
+        """Drop the note of a reservation whose creation is proven to have failed.
+
+        ``or_done``: also of one that worked.
+        """
+        over = {RESERVATION_ABANDONED, *([carrier["outcome"]] if or_done else [])}
         resumed = await self._resume_workspace_cleanup_reservation(carrier)
-        if resumed.get("completed_outcome") == RESERVATION_ABANDONED:
+        if resumed.get("completed_outcome") in over:
             await self._delete_workspace_cleanup_carrier(carrier)
 
     async def _reconcile_workspace_cleanup_carriers(
@@ -6694,18 +6700,9 @@ class VMController:
             )
             if self._pvc_is_recovery_pinned(pins, exact_pvc_uid):
                 raise RuntimeError("rootdisk is pinned for workspace recovery")
-            annotations = (exact_dv.get("metadata") or {}).get("annotations") or {}
-            if isinstance(annotations, Mapping) and any(
-                annotations.get(key)
-                for key in (
-                    _CLEANUP_ANNOTATIONS["admission_id"],
-                    "srw.io/cleanup-carrier-uid",
-                    _CLEANUP_ANNOTATIONS["nonce"],
-                )
-            ):
-                raise RuntimeError(
-                    "rootdisk carries cleanup metadata without an exact carrier"
-                )
+            # A disk that replaced a failed import names the note of that for
+            # good. The note goes once it is over. One that was lost before is
+            # still open in the database, which then refuses the reservation.
             look = (
                 _rootdisk_was_used
                 if source == "controller_failed_dv_recreate"
@@ -6745,8 +6742,8 @@ class VMController:
                 carrier["source"] in CREATION_SOURCES
                 and carrier["provision_generation"] != provision_generation
             ):
-                # Of an earlier creation.
-                await self._drop_if_given_up(carrier)
+                # Of an earlier creation, so nobody asks for it again.
+                await self._drop_if_given_up(carrier, or_done=True)
         dv = await self._get_dv(name)
         phase = ((dv or {}).get("status") or {}).get("phase", "")
         dv_annotations = ((dv or {}).get("metadata") or {}).get("annotations") or {}

@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 import logging
+import time
 from collections.abc import Callable
 from typing import Any, Optional
 from uuid import uuid4
@@ -82,6 +83,12 @@ def _thread_backend(thread: dict) -> Optional[str]:
     return (co.get("workspace") or {}).get("backend")
 
 
+#: Sessions whose VM could not be made: until when the sweep does not ask for the
+#: next one, and how long it waits after that one.
+_vm_pauses: dict[str, tuple[float, float]] = {}
+_FIRST_VM_PAUSE_S, _LONGEST_VM_PAUSE_S = 120.0, 3600.0
+
+
 async def ensure_session_workspace(
     thread_id: str,
     *,
@@ -92,6 +99,7 @@ async def ensure_session_workspace(
     expected_runtime_generation: str | None = None,
     _pinned_runtime_lock_held: bool = False,
     _restore_pod_given_back: bool = False,
+    _by_the_sweep: bool = False,
 ) -> Optional[EnsureResult]:
     """Idempotently drive a session's *container* workspace toward ready.
 
@@ -138,6 +146,7 @@ async def ensure_session_workspace(
                         _workspace_lifecycle_lock_held=(_workspace_lifecycle_lock_held),
                         expected_runtime_generation=expected_runtime_generation,
                         _pinned_runtime_lock_held=True,
+                        _by_the_sweep=_by_the_sweep,
                     )
 
     if thread.get("execution_lane") == "stateless":
@@ -169,6 +178,8 @@ async def ensure_session_workspace(
     # then the sweep asks for its next VM too. Double-fire converges: restore
     # sets vm.status='restoring' immediately, which this condition excludes.
     vm_ctx = _thread_metadata(thread).get("vm") or {}
+    if vm_ctx.get("status") == "ready":
+        _vm_pauses.pop(thread_id, None)
     if pinned_authority is not None and vm_ctx.get("status") != "ready":
         from orchestrator.services.vm_thread_retained_resume import (
             ensure_retained_thread_vm,
@@ -202,12 +213,20 @@ async def ensure_session_workspace(
         if absence == "proven":
             thread = await db.get_thread(thread_id)
             vm_ctx = _thread_metadata(thread).get("vm") or {}
+            _, pause = _vm_pauses.get(thread_id, (0.0, 0.0))
+            _vm_pauses[thread_id] = (
+                time.monotonic() + pause,
+                min(2 * pause or _FIRST_VM_PAUSE_S, _LONGEST_VM_PAUSE_S),
+            )
 
     if vm_ctx.get("rootdisk") == "kept" and vm_ctx.get("status") in (
         "suspended",
         "deleted",
         "deleting",
     ):
+        if _by_the_sweep and time.monotonic() < _vm_pauses.get(thread_id, (0.0,))[0]:
+            # The last ones could not be made. A person who opens it asks at once.
+            return EnsureResult(EnsureOutcome.PENDING, status=vm_ctx.get("status"))
         logger.info(
             "session %s has a kept VM rootdisk (vm.status=%s) — restoring the VM",
             thread_id,
@@ -532,7 +551,11 @@ async def reconcile_session_workspaces(*, db, provisioner, suspension) -> int:
         tid = t["id"] if isinstance(t, dict) else t
         try:
             res = await ensure_session_workspace(
-                str(tid), db=db, provisioner=provisioner, suspension=suspension
+                str(tid),
+                db=db,
+                provisioner=provisioner,
+                suspension=suspension,
+                _by_the_sweep=True,
             )
             if res is not None:
                 ensured += 1

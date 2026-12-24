@@ -1620,6 +1620,48 @@ async def test_delete_takes_the_kept_disk_and_the_row_charged(charged_db, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["resume", "delete"])
+async def test_a_charged_job_whose_next_vm_was_never_made(
+    charged_db, monkeypatch, tmp_path, then
+):
+    """Its next VM was asked for without a charge, and could not be made. The
+    rest is in tests/test_job_vm_never_made_real_postgres.py."""
+    from orchestrator.services import vm_thread_legacy_absence as absence
+    from tests.test_job_vm_never_made_real_postgres import Job
+
+    db = charged_db
+    owner, controller, reconciler, _store = await _charged_job(db, monkeypatch)
+    await _ticks(db, owner, reconciler, 6)
+    disk = (await _vm(db, owner))["rootdisk_pvc_uid"]
+    assert await db.shed_workspace_context(str(owner), "vm")
+    await _set_status(db, owner, "created")
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
+    monkeypatch.setattr(absence, "LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS", 0)
+    monkeypatch.setattr(
+        "orchestrator.services.manifest_execution_snapshot.srw_snapshot_config",
+        lambda _snapshot: ({}, {}),
+    )
+    job = Job(db, monkeypatch, "job", owner, disk)
+
+    async def attest(candidate):
+        controller.disk_present = job.disk_uid is not None
+        return await controller.attest_vm_cleanup_stop(candidate)
+
+    job.provisioner.attest_vm_cleanup_stop = attest
+    job.breaks("vm")
+    await job.fails_to_start()
+
+    if then == "resume":
+        assert await job.resume(tmp_path) == (200, "queued")
+        assert "vm" not in await job.context()
+        assert job.disk_uid == disk
+        return
+    assert await job.delete() == (200, "deleted")
+    assert job.disk_uid is None
+    assert await job.row() is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("owns_disk", [False, True])
 @pytest.mark.parametrize("machine", ["off", "unreachable"])
 async def test_the_background_finishes_the_delete_of_an_unsaved_silent_vm(
@@ -2700,7 +2742,7 @@ PURGES = {
     "vm_provisioner.VMProvisioner.delete_thread_vm_exact": UNUSED,
     "vm_provisioner.VMProvisioner.delete_vm": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.delete_vm_captured": CARRIES_OUT,
-    "vm_provisioner.VMProvisioner.prove_legacy_thread_vm_absent": NEVER_MADE,
+    "vm_provisioner.VMProvisioner.prove_legacy_vm_absent": NEVER_MADE,
     "vm_provisioner.VMProvisioner.release_vm": UNUSED,
     "vm_provisioner.VMProvisioner.release_vm_captured": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.release_vm_captured.guest_not_stopped": CARRIES_OUT,

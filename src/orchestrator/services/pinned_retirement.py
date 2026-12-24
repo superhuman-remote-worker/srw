@@ -44,6 +44,7 @@ from shared.pinned_workspace_evidence import (
 )
 from shared.pinned_vm_creation_retirement import (
     bound_vm_without_source,
+    disk_without_a_vm,
     initial_vm_creation_retirement_source,
     pre_registration_vm_agent_zero_source,
 )
@@ -2136,6 +2137,14 @@ class PinnedRetirementOperations:
             UUID(generation)
         except (TypeError, ValueError):
             return None
+        if disk_without_a_vm(vm):
+            return VMTeardownIdentity(
+                provision_generation=generation,
+                vm_uid=None,
+                rootdisk_pvc_uid=rootdisk_uid,
+                ssh_host=None,
+                ssh_port=None,
+            )
         if (
             identity_generation != generation
             or vm.get("identity_authenticated") is not True

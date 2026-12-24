@@ -346,7 +346,7 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     )
     controller = SimpleNamespace(
         lifecycle_available=True,
-        prove_legacy_thread_vm_absent=AsyncMock(return_value=True),
+        prove_legacy_vm_absent=AsyncMock(return_value="gone"),
     )
     monkeypatch.setattr(vm_module, "vm_provisioner", controller)
     monkeypatch.setattr(legacy, "_first_seen", {})
@@ -364,7 +364,7 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     assert not await detector.retire_orphaned_pinned_runtime(
         candidate, dependencies=dependencies
     )
-    controller.prove_legacy_thread_vm_absent.assert_not_awaited()
+    controller.prove_legacy_vm_absent.assert_not_awaited()
     assert (await db.get_thread(thread_id))["runtime_retirement_token"] is None
     assert not detector._offline_retirement_backoff
 
@@ -375,8 +375,8 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     assert await detector.retire_orphaned_pinned_runtime(
         candidate, dependencies=dependencies
     )
-    controller.prove_legacy_thread_vm_absent.assert_awaited_once_with(
-        thread_id, provision_generation=generation
+    controller.prove_legacy_vm_absent.assert_awaited_once_with(
+        thread_id, entity_type="thread", provision_generation=generation
     )
     pending = await db.get_thread(thread_id)
     assert pending["runtime_retirement_token"] is not None

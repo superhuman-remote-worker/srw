@@ -4398,10 +4398,14 @@ class VMProvisioner:
             ),
         )
 
-    async def prove_legacy_thread_vm_absent(
-        self, thread_id: str, *, provision_generation: str
-    ) -> Literal["gone", "stays"] | None:
-        """Delete a legacy-failed thread VM generation, then prove it absent.
+    async def prove_legacy_vm_absent(
+        self,
+        owner_id: str,
+        *,
+        provision_generation: str,
+        entity_type: str = "thread",
+    ) -> str | None:
+        """Delete a legacy-failed VM generation, then prove it absent.
 
         A legacy create that failed with an unknown transport outcome may still
         have made a VM. The controller runs create and delete for one name
@@ -4413,7 +4417,8 @@ class VMProvisioner:
         behind goes under this proof's own clean-up admission. One that it did
         not make is kept, and a VM that would take it along is not deleted.
 
-        Says what became of the disk. None: nothing is proven, ask again.
+        Says what became of the disk: ``gone``, or the UID of the one that stays.
+        None: nothing is proven, ask again.
         """
         from orchestrator.services import vm_thread_legacy_absence as legacy_absence
         from orchestrator.services.vm_workspace_recovery_store import (
@@ -4424,9 +4429,12 @@ class VMProvisioner:
         generation = _provision_generation(provision_generation)
         if generation is None:
             return None
-        if await self._current_provision_generation("thread", thread_id) != generation:
+        if (
+            await self._current_provision_generation(entity_type, owner_id)
+            != generation
+        ):
             return None
-        before = await self._probe_vm_teardown_identity(thread_id, generation)
+        before = await self._probe_vm_teardown_identity(owner_id, generation)
         if before.disposition not in {"absent", "present"} or before.identity is None:
             return None
         if not before.rootdisk_identity_known:
@@ -4439,18 +4447,20 @@ class VMProvisioner:
         if disk is not None:
             cleanup = await legacy_absence.admit_disk_of_absent_vm(
                 store,
-                thread_id,
+                owner_id,
                 generation,
                 disk,
+                owner_kind=entity_type,
                 made_by=before.rootdisk_made_by,
                 made_at=before.rootdisk_made_at,
             )
             stays = cleanup.reason == legacy_absence.DISK_STAYS
             if not cleanup.allowed and not stays:
                 logger.warning(
-                    "Thread %s: the disk of its failed VM creation is not "
+                    "The disk of the failed VM creation of %s %s is not "
                     "deleted yet: %s",
-                    thread_id,
+                    entity_type,
+                    owner_id,
                     cleanup.reason,
                 )
                 return None
@@ -4458,23 +4468,23 @@ class VMProvisioner:
             owned = self._owns_disk(before)
             if owned is not False:
                 self._report_owned_disk(
-                    "thread", thread_id, generation, known=owned is True
+                    entity_type, owner_id, generation, known=owned is True
                 )
                 return None
         # The admission names no VM, so the delete does not either. The
         # controller deletes only a VM of this generation, by its observed UID.
         if not await self._delete_vm_with_identity(
-            thread_id,
+            owner_id,
             purge_disk=not stays,
             provision_generation=generation,
             expected_vm_uid=None,
             expected_rootdisk_pvc_uid=disk,
-            entity_type="thread",
+            entity_type=entity_type,
             record_deleted_status=False,
             **vm_cleanup_kwargs(cleanup),
         ):
             return None
-        after = await self._probe_vm_teardown_identity(thread_id, generation)
+        after = await self._probe_vm_teardown_identity(owner_id, generation)
         if not (
             after.disposition == "absent"
             and after.identity is not None
@@ -4486,9 +4496,9 @@ class VMProvisioner:
         ):
             return None
         await legacy_absence.complete_clean_up_of_absent_vm(
-            store, thread_id, generation
+            store, owner_id, generation, owner_kind=entity_type
         )
-        return "stays" if stays else "gone"
+        return disk if stays else "gone"
 
     async def release_vm(
         self,

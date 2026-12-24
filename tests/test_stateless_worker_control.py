@@ -2656,6 +2656,10 @@ async def test_cancel_settle_prunes_then_cleans_workspace(monkeypatch):
         "quiesce_cancelled_stateless_vm_parent",
         AsyncMock(return_value=False),
     )
+    # Nor a VM that was never made.
+    monkeypatch.setattr(
+        main.app.state.resources.postgres_db, "get_job", AsyncMock(return_value=None)
+    )
     finalize = AsyncMock(side_effect=(False, True))
     monkeypatch.setattr(
         main.app.state.resources.postgres_db,
@@ -2713,6 +2717,10 @@ async def test_cancel_settle_keeps_resume_block_until_workspace_cleanup_succeeds
         "quiesce_cancelled_stateless_vm_parent",
         AsyncMock(return_value=False),
     )
+    # Nor a VM that was never made.
+    monkeypatch.setattr(
+        main.app.state.resources.postgres_db, "get_job", AsyncMock(return_value=None)
+    )
     finalize = AsyncMock(return_value=True)
     monkeypatch.setattr(
         main.app.state.resources.postgres_db,
@@ -2767,6 +2775,10 @@ async def test_concurrent_cancel_settlers_run_destructive_cleanup_once(monkeypat
         main.app.state.resources.postgres_db,
         "quiesce_cancelled_stateless_vm_parent",
         AsyncMock(return_value=False),
+    )
+    # Nor a VM that was never made.
+    monkeypatch.setattr(
+        main.app.state.resources.postgres_db, "get_job", AsyncMock(return_value=None)
     )
     cleanup_lock = asyncio.Lock()
     marker_pending = True

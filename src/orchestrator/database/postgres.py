@@ -30689,7 +30689,7 @@ class PostgresDB:
         """Replace a proven-empty legacy VM marker with its absence proof.
 
         The caller has just deleted the generation's VM by name, observed it,
-        its runtime and its rootdisk absent (``prove_legacy_thread_vm_absent``)
+        its runtime and its rootdisk absent (``prove_legacy_vm_absent``)
         and recorded that generation's VM process-zero receipt. Without
         ``metadata.vm`` End retires the Session as a bound VM life with no VM
         (migration 0529). False, changing nothing, unless the row is the same
@@ -48252,11 +48252,27 @@ class PostgresDB:
                 vm_creation_source: dict[str, Any] | None = None
                 try:
                     if vm_evidence:
+                        from shared.pinned_vm_creation_retirement import (
+                            disk_without_a_vm,
+                            legacy_failed_vm_generation,
+                        )
+
                         _canonical_uuid_text(
                             vm_context.get("provision_generation"),
                             label="VM provision generation",
                         )
-                        if vm_context.get("vm_uid") is None:
+                        if disk_without_a_vm(vm_context):
+                            # Its creation was proven to have made no VM. Without
+                            # that receipt it is no authority for the disk.
+                            if not await conn.fetchval(
+                                "SELECT public."
+                                "managed_repository_process_zero_receipt_exists("
+                                "'thread',$1,'vm','vm',$2)",
+                                parsed_thread_id,
+                                str(vm_context["provision_generation"]),
+                            ):
+                                raise RuntimeError("thread VM absence is unproven")
+                        elif vm_context.get("vm_uid") is None:
                             # A typed, immutable creation source can be
                             # retired before its VM identity is observed.
                             # Lock it after the thread row so Begin and every
@@ -48266,9 +48282,6 @@ class PostgresDB:
                             )
                             from shared.vm_creation_issuance import (
                                 canonical_configuration_digest,
-                            )
-                            from shared.pinned_vm_creation_retirement import (
-                                legacy_failed_vm_generation,
                             )
 
                             if legacy_failed_vm_generation(vm_context) is not None:

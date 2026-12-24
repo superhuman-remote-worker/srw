@@ -31,6 +31,7 @@ from orchestrator.services.manifest_runtime_ownership import (
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
 from orchestrator.services.job_vm_final_save import JobVMSaveDue
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
+from orchestrator.services.vm_thread_legacy_absence import FailedVMNotSettled
 from orchestrator.services.vm_workspace_policy import vm_needs_release
 from orchestrator.services.completion_teardown_replay import (
     CancelledContainerCompletionReplay,
@@ -91,6 +92,11 @@ _VM_STOP_UNPROVEN_MESSAGE = (
     "The job's VM does not answer, so it is being stopped from outside and its disk "
     "is deleted. Delete the job again in about {wait} to finish."
 )
+# Its VM could not be made. The wait is that of ``vm_thread_legacy_absence``.
+_VM_NEVER_MADE_MESSAGE = (
+    "The job's VM could not be created. It is being checked that nothing of it is "
+    "left. Delete the job again in about 3 minutes to finish."
+)
 _VM_STOP_NODE_UNREAD_MESSAGE = (
     "The job's VM was stopped from outside, but it could not be checked whether its "
     "node {node} is still there, so its stop is not proven yet. Delete the job again "
@@ -123,6 +129,11 @@ _VM_STOP_NEEDS_HELP_MESSAGES = {
 
 def _workspace_not_released(job_id: str, exc: Exception) -> HTTPException:
     """The answer of a Delete that could not release the job's workspace."""
+    if isinstance(exc, FailedVMNotSettled):
+        return HTTPException(
+            status_code=503,
+            detail={"code": "vm_stop_unproven", "message": _VM_NEVER_MADE_MESSAGE},
+        )
     if isinstance(exc, VMTeardownUnproven) and exc.by_hand == "node_unread":
         return HTTPException(
             status_code=503,
@@ -262,6 +273,11 @@ class JobControlDependencies:
     #: ``ContainerProvisioner.reclaim_kept_job_volume`` without a save: False
     #: while the volume that an ended Job kept is still there.
     reclaim_kept_job_volume: Callable[[str], Awaitable[bool]] | None = None
+    #: ``vm_thread_legacy_absence.job_without_failed_vm``. A creation that failed
+    #: can still hold the Job's disk, and then no checkpoint is pruned.
+    job_without_failed_vm: (
+        Callable[[Mapping[str, Any]], Awaitable[Mapping[str, Any] | None]] | None
+    ) = None
 
 
 class JobControlOperations:
@@ -438,7 +454,7 @@ class JobControlOperations:
                     return 0
                 self._waiting_vm_cleanups.discard(job_id)
                 return 1
-        except JobVMSaveDue as due:
+        except (JobVMSaveDue, FailedVMNotSettled) as due:
             d.logger.info("VM of ended job %s is kept: %s", job_id, due)
         except Exception as exc:
             if not isinstance(exc, VMTeardownUnproven) or (
@@ -524,6 +540,12 @@ class JobControlOperations:
                 raise HTTPException(
                     status_code=409, detail="Job has child jobs; delete them first"
                 )
+            settle_failed_vm = getattr(d, "job_without_failed_vm", None)
+            if settle_failed_vm is not None:
+                try:
+                    job = dict(await settle_failed_vm(job) or job)
+                except FailedVMNotSettled as exc:
+                    raise _workspace_not_released(job_id, exc) from exc
             await self._refuse_delete_of_a_disk_that_needs_an_update(job_id, job)
             if job.get("status") not in _TEARDOWN_TERMINAL_STATUSES:
                 # A job that is not finished (one waiting for review above
@@ -1108,6 +1130,11 @@ class JobControlOperations:
                         if pending is False:
                             return True
                         if pending is not None:
+                            settle_failed_vm = getattr(d, "job_without_failed_vm", None)
+                            if settle_failed_vm is not None:
+                                await settle_failed_vm(
+                                    await d.store.get_job(job_id) or {}
+                                )
                             # An admitted VM terminal parent may still be open
                             # after its initial physical delete returned
                             # retry_pending. Replaying strict checkpoint prune
@@ -1169,6 +1196,8 @@ class JobControlOperations:
                                 ):
                                     return True
                                 settled = False
+            except FailedVMNotSettled as due:
+                d.logger.info("Cancel of job %s is not settled: %s", job_id, due)
             except Exception:
                 d.logger.warning(
                     "Stateless cancel settle check failed for job %s; retrying",

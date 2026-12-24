@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 
+from orchestrator.services import vm_thread_legacy_absence as legacy
 from orchestrator.services.dispatch_guards import vm_provisioning_decision
 from orchestrator.services.vm_rootdisk_use import of_the_vm_before
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
@@ -433,6 +434,16 @@ async def test_a_used_disk_whose_volume_is_gone_stays(db, monkeypatch, kind, kno
     )
 
 
+async def _import_failed(hosting):
+    """Its VM was made and waited for the disk. Says where its record is."""
+    name = "last_vm" if hosting.kind == "job" else "vm"
+    vm = {**await hosting.record(name), **NEVER}
+    del vm["rootdisk"]
+    await _write(hosting.db, hosting.kind, hosting.owner, **{name: vm})
+    hosting.cluster.import_failed(hosting.owner)
+    return name
+
+
 async def _resume_after_a_failed_start(hosting):
     """Resume puts the record of the VM that did not start aside. An operator has
     to settle first, after any failed creation, that this VM does not run."""
@@ -483,12 +494,7 @@ async def test_no_pass_tries_the_start_of_a_session_again(db, monkeypatch):
 async def test_a_failed_import_is_still_made_anew(db, monkeypatch, kind):
     hosting = await _owner(db, monkeypatch, kind)
     first = hosting.disk_uid
-    # Its VM was made and waited for the disk.
-    name = "last_vm" if kind == "job" else "vm"
-    vm = {**await hosting.record(name), **NEVER}
-    del vm["rootdisk"]
-    await _write(db, kind, hosting.owner, **{name: vm})
-    hosting.cluster.import_failed(hosting.owner)
+    await _import_failed(hosting)
 
     assert await hosting.start()
 
@@ -501,6 +507,36 @@ async def test_a_failed_import_is_still_made_anew(db, monkeypatch, kind):
     assert await hosting.clean_ups(hosting.owner) == [
         ("controller_failed_dv_recreate", "recreated", False)
     ]
+
+
+@pytest.mark.asyncio
+@BOTH
+@pytest.mark.parametrize("note", ["dropped", "left"])
+async def test_the_disk_made_anew_is_started_on_again(db, monkeypatch, kind, note):
+    """It names the controller's note of the failed import for good. ``left``: the
+    controller stopped after the VM was made, before it dropped that note."""
+    hosting = await _owner(db, monkeypatch, kind)
+    name = await _import_failed(hosting)
+    if note == "left":
+        hosting.controller._delete_workspace_cleanup_carrier = AsyncMock()
+    assert await hosting.start()
+    vars(hosting.controller).pop("_delete_workspace_cleanup_carrier", None)
+    assert len(await hosting.controller._list_workspace_cleanup_carriers()) == (
+        note == "left"
+    )
+    disk = hosting.disk_uid
+    hosting.cluster.volume_is_back(hosting.owner)
+    # The VM worked on it and is gone.
+    del hosting.cluster.objects["virtualmachines", f"agent-vm-{hosting.owner}"]
+    vm = await hosting.record()
+    await _stopped(db, kind, hosting.owner, vm["provision_generation"])
+    vm |= {"status": "deleted", "rootdisk": "kept", **READY}
+    await _write(db, kind, hosting.owner, **{name: vm})
+
+    assert await hosting.start(), (await hosting.record())["error"]
+
+    assert (await hosting.record())["rootdisk_pvc_uid"] == hosting.disk_uid == disk
+    assert not await hosting.controller._list_workspace_cleanup_carriers()
 
 
 @pytest.mark.asyncio
@@ -527,12 +563,12 @@ async def test_a_job_starts_on_its_disk_when_the_volume_is_back(
 
 @pytest.mark.asyncio
 async def test_the_job_can_be_deleted_as_after_any_failed_start(db, monkeypatch):
+    # The replay window of its create request has passed.
+    monkeypatch.setattr(legacy, "LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS", 0)
     hosting = await _owner(db, monkeypatch, "job")
     hosting.cluster.volume_lost(hosting.owner)
     assert not await hosting.start()
     await db.execute("UPDATE jobs SET status='failed' WHERE id=$1", UUID(hosting.owner))
-    generation = (await hosting.record())["provision_generation"]
-    await _stopped(db, "job", hosting.owner, generation)
     # The audit of the row itself needs a charged VM.
     monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
 

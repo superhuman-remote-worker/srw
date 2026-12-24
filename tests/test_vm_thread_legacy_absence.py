@@ -97,10 +97,10 @@ def _store(*, claim=True, record=True, drop=True):
     )
 
 
-def _provisioner(proven=True, *, lifecycle=True):
+def _provisioner(proven="gone", *, lifecycle=True):
     return SimpleNamespace(
         lifecycle_available=lifecycle,
-        prove_legacy_thread_vm_absent=AsyncMock(return_value=proven),
+        prove_legacy_vm_absent=AsyncMock(return_value=proven),
     )
 
 
@@ -131,14 +131,14 @@ class TestSettleLegacyFailedVmAbsence:
         assert await _settle(_thread(), store, provisioner, 100.0 + DELAY - 1) == (
             "pending"
         )
-        provisioner.prove_legacy_thread_vm_absent.assert_not_awaited()
+        provisioner.prove_legacy_vm_absent.assert_not_awaited()
 
         assert await _settle(_thread(), store, provisioner, 100.0 + DELAY) == "proven"
         store.claim_managed_repository_workspace_retirement.assert_awaited_once_with(
             THREAD, **RECEIPT
         )
-        provisioner.prove_legacy_thread_vm_absent.assert_awaited_once_with(
-            THREAD, provision_generation=GENERATION
+        provisioner.prove_legacy_vm_absent.assert_awaited_once_with(
+            THREAD, entity_type="thread", provision_generation=GENERATION
         )
         store.record_managed_repository_workspace_process_zero.assert_awaited_once_with(
             THREAD, **RECEIPT
@@ -201,7 +201,7 @@ class TestSettleLegacyFailedVmAbsence:
         assert await _settle(_thread(), store, provisioner, DELAY) == "pending"
         steps = [
             store.claim_managed_repository_workspace_retirement,
-            provisioner.prove_legacy_thread_vm_absent,
+            provisioner.prove_legacy_vm_absent,
             store.record_managed_repository_workspace_process_zero,
             store.drop_legacy_failed_thread_vm_marker,
         ]
@@ -278,7 +278,7 @@ class TestProveLegacyThreadVmAbsent:
     @pytest.mark.asyncio
     async def test_absent_vm_is_still_deleted_by_name_before_the_proof(self, admission):
         provisioner = _proof_provisioner(_absent(), _absent())
-        assert await provisioner.prove_legacy_thread_vm_absent(
+        assert await provisioner.prove_legacy_vm_absent(
             THREAD, provision_generation=GENERATION
         )
         provisioner._delete_vm_with_identity.assert_awaited_once_with(
@@ -304,7 +304,7 @@ class TestProveLegacyThreadVmAbsent:
             rootdisk_made_by=GENERATION,
         )
         provisioner = _proof_provisioner(present, _absent())
-        assert await provisioner.prove_legacy_thread_vm_absent(
+        assert await provisioner.prove_legacy_vm_absent(
             THREAD, provision_generation=GENERATION
         )
         kwargs = provisioner._delete_vm_with_identity.await_args.kwargs
@@ -314,6 +314,7 @@ class TestProveLegacyThreadVmAbsent:
         assert kwargs["parent_cleanup"] == self.PARENT
         assert admission.admit.await_args.args[1:] == (THREAD, GENERATION, DISK_UID)
         assert admission.admit.await_args.kwargs == {
+            "owner_kind": "thread",
             "made_by": GENERATION,
             "made_at": None,
         }
@@ -325,7 +326,7 @@ class TestProveLegacyThreadVmAbsent:
             allowed=False, reason="vm_record_changed"
         )
         provisioner = _proof_provisioner(_absent(rootdisk=DISK_UID))
-        assert not await provisioner.prove_legacy_thread_vm_absent(
+        assert not await provisioner.prove_legacy_vm_absent(
             THREAD, provision_generation=GENERATION
         )
         provisioner._delete_vm_with_identity.assert_not_awaited()
@@ -344,7 +345,7 @@ class TestProveLegacyThreadVmAbsent:
     )
     async def test_only_complete_absence_after_delete_is_proof(self, admission, after):
         provisioner = _proof_provisioner(_absent(), after)
-        assert not await provisioner.prove_legacy_thread_vm_absent(
+        assert not await provisioner.prove_legacy_vm_absent(
             THREAD, provision_generation=GENERATION
         )
         admission.complete.assert_not_awaited()
@@ -353,7 +354,7 @@ class TestProveLegacyThreadVmAbsent:
     @pytest.mark.parametrize("before", ["unknown", "superseded"])
     async def test_an_unknown_first_observation_sends_no_delete(self, before):
         provisioner = _proof_provisioner(_VMTeardownProbe(before))
-        assert not await provisioner.prove_legacy_thread_vm_absent(
+        assert not await provisioner.prove_legacy_vm_absent(
             THREAD, provision_generation=GENERATION
         )
         provisioner._delete_vm_with_identity.assert_not_awaited()
@@ -361,14 +362,14 @@ class TestProveLegacyThreadVmAbsent:
     @pytest.mark.asyncio
     async def test_a_refused_delete_is_not_proof(self):
         provisioner = _proof_provisioner(_absent(), _absent(), deleted=False)
-        assert not await provisioner.prove_legacy_thread_vm_absent(
+        assert not await provisioner.prove_legacy_vm_absent(
             THREAD, provision_generation=GENERATION
         )
 
     @pytest.mark.asyncio
     async def test_a_changed_generation_is_left_alone(self):
         provisioner = _proof_provisioner(generation=str(uuid4()))
-        assert not await provisioner.prove_legacy_thread_vm_absent(
+        assert not await provisioner.prove_legacy_vm_absent(
             THREAD, provision_generation=GENERATION
         )
         provisioner._probe_vm_teardown_identity.assert_not_awaited()

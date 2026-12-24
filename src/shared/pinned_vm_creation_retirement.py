@@ -131,6 +131,29 @@ def legacy_failed_vm_generation(vm) -> str | None:
     return failed_vm_generation(vm)
 
 
+def disk_without_a_vm(vm) -> bool:
+    """Whether a Session's record says that there is a disk, and no VM.
+
+    So it is once a creation is proven to have failed, if its record names no VM
+    before it: an older version wrote it, or nobody knows whose the disk is. The
+    disk is the only thing left that an End keeps and a Delete takes.
+    """
+    if (
+        not isinstance(vm, Mapping)
+        or (vm.get("status"), vm.get("rootdisk")) != ("deleted", "kept")
+        or vm.get("vm_uid") is not None
+        or vm.get("identity_authenticated") is True
+        or vm.get("creation_request_id") is not None
+    ):
+        return False
+    try:
+        UUID(str(vm.get("provision_generation")))
+        UUID(str(vm.get("rootdisk_pvc_uid")))
+    except ValueError:
+        return False
+    return True
+
+
 def pre_registration_vm_agent_zero_source(context):
     """Recognize a never-issued VM life with only its published Agent Pod.
 

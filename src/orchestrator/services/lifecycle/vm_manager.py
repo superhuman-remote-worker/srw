@@ -80,6 +80,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     completed_cleanup_outcome,
     lifecycle_vm_cleanup_identity,
 )
+from shared.pinned_vm_creation_retirement import failed_vm_generation
 from shared.vm_resource_admission import ResourceAdmissionError
 from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 
@@ -2359,8 +2360,12 @@ class VMInstanceManager:
         # provisioning failure → not a live instance the reconciler should act
         # on. Skip so reap/drift/crash don't loop on a VM whose teardown is
         # already in flight (_TORN_DOWN_VM_STATUSES) or that the dispatcher is
-        # deliberately holding parked (_PARKED_VM_STATUSES).
-        if vm_ctx.get("status") in _TORN_DOWN_VM_STATUSES | _PARKED_VM_STATUSES:
+        # deliberately holding parked (_PARKED_VM_STATUSES), or that was never
+        # made and is being proven gone (vm_thread_legacy_absence).
+        if (
+            vm_ctx.get("status") in _TORN_DOWN_VM_STATUSES | _PARKED_VM_STATUSES
+            or failed_vm_generation(vm_ctx) is not None
+        ):
             return None
         # Identity: prefer a backend-native id when present, otherwise
         # synthesize one from scope+bound_id so the reconciler can

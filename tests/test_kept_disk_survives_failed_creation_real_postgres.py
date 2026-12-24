@@ -18,9 +18,11 @@ import httpx
 import pytest
 from kubernetes.client.exceptions import ApiException
 
+from orchestrator.services import session_provisioner
 from orchestrator.services import vm_thread_legacy_absence as legacy
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
+from shared.pinned_vm_creation_retirement import failed_vm_generation
 from tests.test_session_vm_disk_goes_only_by_delete_real_postgres import (
     _retire,
     _ticks,
@@ -100,6 +102,13 @@ class Session(Hosting):
 
         return repaired
 
+    async def swept(self):
+        """One pass of the sweep, once a minute."""
+        await session_provisioner.reconcile_session_workspaces(
+            db=self.db, provisioner=SimpleNamespace(), suspension=self.suspension()
+        )
+        return await self.record()
+
     async def opens(self):
         """What a person's Resume does, and opening the Session again."""
         thread = await self.db.get_thread(self.owner)
@@ -120,7 +129,7 @@ class Session(Hosting):
 
     async def ends(self, *, permanent=False):
         """End, or Delete: first the proof, then the rest."""
-        if (await self.record())["vm_uid"] is None:
+        if failed_vm_generation(await self.record()) is not None:
             assert await self.prove(self.owner) == "proven"
         retirement = await _retire(
             self.db, self.provisioner, self.owner, permanent=permanent
@@ -216,6 +225,41 @@ async def test_it_can_be_resumed(db, monkeypatch, how):
     # controller's own notes.
     assert all(done for _s, done, _c in await session.clean_ups(session.owner))
     assert not await session.controller._list_workspace_cleanup_carriers()
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_asks_for_the_next_vm_ever_later(db, monkeypatch):
+    """No VM can be made for an open Session. A person who opens it asks at once."""
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    monkeypatch.setattr(session_provisioner, "_vm_pauses", {})
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        session_provisioner, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    repaired = session.breaks("vm")
+    assert (await session.opens())["status"] == "failed"
+    await db.execute(
+        "UPDATE threads SET status='active',metadata=jsonb_set(metadata,"
+        "'{workspace_container}','{\"repo_name\":\"a\"}')"
+    )
+
+    asked = []
+    for minute in range(6 * 60):
+        clock.now = 60.0 * minute
+        posts = session.requests.count("POST")
+        await session.swept()
+        if session.requests.count("POST") > posts:
+            asked.append(minute)
+    assert [later - now for now, later in zip(asked, asked[1:])] == [
+        *(3, 5, 9, 17, 33),
+        *(61, 61, 61, 61),
+    ]
+
+    session.asleep(await session.swept(), before)
+    assert (await session.opens())["status"] == "failed"
+    repaired()
+    vm = await session.opens()
+    session.runs(vm, before["rootdisk_pvc_uid"])
 
 
 @pytest.mark.asyncio
@@ -350,7 +394,7 @@ async def test_a_stop_of_the_orchestrator_in_between_changes_nothing(
     await session.opens()
     await _failed(session, disk)
     target, name = {
-        "claimed": (session.provisioner, "prove_legacy_thread_vm_absent"),
+        "claimed": (session.provisioner, "prove_legacy_vm_absent"),
         "deleted": (session.provisioner, "_delete_vm_with_identity"),
         "receipt": (legacy, "_put_back"),
     }[step]
@@ -398,11 +442,11 @@ async def test_a_slow_proof_leaves_the_next_creation_its_disk(db, monkeypatch):
     await session.opens()
     real = legacy.complete_clean_up_of_absent_vm
 
-    async def slow(*args):
+    async def slow(*args, **kwargs):
         monkeypatch.setattr(legacy, "complete_clean_up_of_absent_vm", real)
         assert await session.prove(session.owner) == "proven"
         await session.opens()
-        await real(*args)
+        await real(*args, **kwargs)
 
     monkeypatch.setattr(legacy, "complete_clean_up_of_absent_vm", slow)
 
@@ -530,6 +574,69 @@ async def test_a_failed_record_of_an_older_version_keeps_the_disk(
 
 
 # --- a disk that the failed creation made ------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", [["end"], ["delete"], ["end", "delete"]])
+@pytest.mark.parametrize("disk", ["good", "lost"])
+async def test_a_record_that_names_no_vm_can_be_ended_and_deleted(
+    db, monkeypatch, disk, then
+):
+    """Nor has the Session one: each start fails, on a lost disk for good."""
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    uid = session.disk_uid
+    repaired = session.breaks("disk" if disk == "lost" else "vm")
+    for older in (True, False):
+        await session.opens()
+        vm = await _failed(session, uid)
+        if older:
+            for key in ("replaced_vm", "previous_rootdisk", "rootdisk"):
+                vm.pop(key, None)
+            await db.execute(
+                "UPDATE threads SET metadata=jsonb_set(metadata,'{vm}',$2::jsonb) "
+                "WHERE id=$1",
+                UUID(session.owner),
+                json.dumps(vm),
+            )
+        assert await session.prove(session.owner) == "proven"
+        assert session.disk_uid == uid
+
+    if "end" in then:
+        await session.ends()
+        assert session.disk_uid == uid
+        assert (await session.record())["rootdisk"] == "kept"
+    if "delete" in then:
+        await session.ends(permanent=True)
+        assert session.disk_uid is None
+        assert all(done for _s, done, _c in await session.clean_ups(session.owner))
+        return
+    repaired()
+    session.runs(await session.opens(), uid)
+
+
+@pytest.mark.asyncio
+async def test_such_a_record_without_the_proof_ends_nothing(db, monkeypatch):
+    """PostgreSQL refuses to write it today. It did not always."""
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    vm = {
+        "status": "deleted",
+        "rootdisk": "kept",
+        "rootdisk_pvc_uid": before["rootdisk_pvc_uid"],
+        "provision_generation": str(uuid4()),
+    }
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE threads SET metadata=jsonb_set(metadata,'{vm}',$2::jsonb) "
+            "WHERE id=$1",
+            UUID(session.owner),
+            json.dumps(vm),
+        )
+
+    with pytest.raises(AssertionError, match="physical_runtime_identity_malformed"):
+        await session.ends(permanent=True)
+
+    assert session.disk_uid == before["rootdisk_pvc_uid"]
 
 
 @pytest.mark.asyncio

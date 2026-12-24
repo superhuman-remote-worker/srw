@@ -59,6 +59,8 @@ class Namespace:
     only marked, as Kubernetes does it.
     """
 
+    owner_kind = "thread"
+
     def __init__(self):
         self.objects: dict[tuple[str, str], dict] = {}
         self.deleted: list[str] = []
@@ -72,7 +74,7 @@ class Namespace:
         }
         if owner is not None:
             metadata["labels"] = {
-                "srw.io/owner-kind": "thread",
+                "srw.io/owner-kind": self.owner_kind,
                 "srw.io/owner-id": owner,
             }
         if generation is not None:

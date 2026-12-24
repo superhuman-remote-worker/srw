@@ -76,6 +76,10 @@ from orchestrator.services.job_vm_final_save import (
     purge_job_vm_disk,
 )
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
+from orchestrator.services.vm_thread_legacy_absence import (
+    FailedVMNotSettled,
+    job_without_failed_vm,
+)
 from orchestrator.services.vm_provisioning_cleanup import resume_while_replaced_text
 from shared.runtime.core.tool_policy import ToolPolicyError
 from shared.vm_replacement import vm_replacement_open
@@ -238,6 +242,12 @@ def workspace_authority_conflict(
         constraint,
     )
     return HTTPException(status_code=409, detail=dict(JOB_STATE_CONFLICT_DETAIL))
+
+
+_VM_NEVER_MADE_MESSAGE = (
+    "The job's VM could not be created. It is being checked that nothing of it is "
+    "left. Resume the job again in about 3 minutes."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1711,6 +1721,26 @@ class JobControlOperations:
                     "message": "Redispatch circuit acknowledged; job queued for dispatch",
                     "job_id": job_id,
                 }
+
+            # The next VM is made only once nothing is left of one that was never
+            # made, and the Job has the disk back that it had before.
+            try:
+                job = dict(
+                    await job_without_failed_vm(
+                        job,
+                        store=self.dependencies.store,
+                        vm_provisioner=self.dependencies.vm_provisioner,
+                    )
+                    or job
+                )
+            except FailedVMNotSettled as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "vm_stop_unproven",
+                        "message": _VM_NEVER_MADE_MESSAGE,
+                    },
+                ) from exc
 
             if (
                 getattr(self.dependencies.store, "supports_vm_creation_retry", False)
