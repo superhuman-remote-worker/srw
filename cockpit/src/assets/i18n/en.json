@@ -795,6 +795,7 @@
       "voiceUnavailable": "A voice that is not available to you",
       "voicesFailed": "The voices couldn't be loaded.",
       "voicesNone": "No voices yet. You make them under Customize → Voice pipelines.",
+      "savedWithWarnings": "Saved. The form stays open because of this:",
       "voiceKnows": "What the voice should know",
       "voiceKnowsInfo": "What the voice should know: its role, facts, opening hours, prices. How it speaks belongs to the voice pipeline.",
       "voiceKnowsPlaceholder": "For example: “You answer for a small hotel. Breakfast is from 7 to 10:30. The pool closes at 9 pm.”",

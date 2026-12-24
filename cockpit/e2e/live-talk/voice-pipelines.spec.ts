@@ -112,6 +112,26 @@ for (const [look, theme] of Object.entries(THEMES)) {
     });
   });
 
+  test(`texts too long for the voice's model, ${look}`, async ({page}) => {
+    const t = words().automations.editor;
+    const voiceWarning = "The model 'hotel-evening-front-desk-gemma-4-12b-it-qat' of the voice 'Anna, warm and slow, for the evening' reads 12,288 tokens at once. These texts leave no room for a talk: shorten them, or choose another model.";
+    await open(page, {path: `/automations?automation=${FRONT_DESK}`, theme, scenario: {voiceWarning}});
+    const knows = page.getByRole('textbox', {name: t.voiceKnows});
+    const warnings = page.getByTestId('automation-voice-warnings');
+    await knows.fill('Breakfast ends at half past ten. '.repeat(3));
+    await expect(warnings).toHaveCount(0);
+    await page.getByRole('button', {name: t.save, exact: true}).click();
+    await expect(warnings).toContainText(t.savedWithWarnings);
+    await expect(warnings).toContainText(voiceWarning);
+    await expect(warnings, 'Save stands far below it on a phone').toBeInViewport();
+    await assertLayout(page, 'a stored warning');
+    await picture(page, `${look}-v8-automation-warned`);
+    await knows.fill('Breakfast ends at half past ten.');
+    await expect(warnings).toHaveCount(0);
+    await page.getByRole('button', {name: t.save, exact: true}).click();
+    await expect(knows).toHaveCount(0);
+  });
+
   test(`the workspace of a live automation, ${look}`, async ({page}) => {
     const {automations: {new: create, editor: t}, agentSettings: {workspacePicker: w}} = words();
     const expert = 'Front desk and concierge of the Grand Hotel by the lake';

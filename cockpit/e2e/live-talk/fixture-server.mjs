@@ -236,6 +236,7 @@ async function answerApi(req, res, method, pathname, query) {
     return json(res, 200, {
       ...automation, ...body,
       voice_if_none: {from: 'line', name: 'marin', model: 'gpt-live-1.1', problem: null},
+      ...(state.scenario.voiceWarning && body?.job_shape?.voice_prompt?.length > 60 && {voice_warnings: [state.scenario.voiceWarning]}),
     });
   }
   if (method === 'POST' && pathname === '/api/automations') return json(res, 201, {...automations()[0], ...body});

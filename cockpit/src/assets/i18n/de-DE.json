@@ -795,6 +795,7 @@
       "voiceUnavailable": "Eine Stimme, die für Sie nicht verfügbar ist",
       "voicesFailed": "Die Stimmen konnten nicht geladen werden.",
       "voicesNone": "Noch keine Stimmen. Sie legen sie unter Anpassen → Sprach-Pipelines an.",
+      "savedWithWarnings": "Gespeichert. Das Formular bleibt deswegen offen:",
       "voiceKnows": "Was die Stimme wissen soll",
       "voiceKnowsInfo": "Was die Stimme wissen soll: ihre Rolle, Fakten, Öffnungszeiten, Preise. Wie sie spricht, gehört zur Sprach-Pipeline.",
       "voiceKnowsPlaceholder": "Zum Beispiel: „Du antwortest für ein kleines Hotel. Frühstück gibt es von 7 bis 10:30 Uhr. Das Schwimmbad schließt um 21 Uhr.“",
