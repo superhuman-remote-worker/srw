@@ -132,6 +132,8 @@ class SocketPort(MediaPort):
         #: Set when the page takes nothing more.
         self.stalled = asyncio.Event()
         self._writer: asyncio.Task | None = None
+        #: Hears the page; True once the page has ended the talk itself.
+        self.reader: asyncio.Task[bool] | None = None
         self._early: deque[dict] = deque(maxlen=EARLY_MESSAGES)
         self._early_state: dict | None = None
         # What was heard, in ms. ``_sent`` is where the page's queue ends;
@@ -189,6 +191,12 @@ class SocketPort(MediaPort):
                 await asyncio.wait({self._writer}, timeout=CLOSE_S)
             self._writer.cancel()
             await asyncio.gather(self._writer, return_exceptions=True)
+            # Under a reader, aiohttp's close drops the connection at once
+            # instead of waiting for the page's answer; the page still sends
+            # sound then, and its reset could overtake the close frame.
+            if self.reader is not None:
+                self.reader.cancel()
+                await asyncio.wait({self.reader})
             async with asyncio.timeout(CLOSE_S):
                 await self.ws.close(code=code)
         except TimeoutError:
@@ -549,19 +557,15 @@ class SocketSource:
         return port
 
     async def listen(self, port: SocketPort, ws: web.WebSocketResponse) -> None:
-        session, said_goodbye = port.session, False
-        while True:
-            message = await ws.receive()
-            if message.type == aiohttp.WSMsgType.BINARY:
-                port.sound(message.data)
-            elif message.type == aiohttp.WSMsgType.TEXT:
-                if self.command(port, _object(message.data) or {}):
-                    said_goodbye = True
-                    break
-            else:
-                said_goodbye = message.type == aiohttp.WSMsgType.CLOSE
-                break
-        if said_goodbye:
+        session = port.session
+        port.reader = asyncio.create_task(self.hear(port, ws))
+        try:
+            await asyncio.wait({port.reader})
+        finally:
+            port.reader.cancel()
+        if port.reader.cancelled():
+            pass  # the talk is over and ``finish`` closes the socket
+        elif port.reader.result():
             async with session.lock:
                 if session.state != "closed":
                     await session.close("remote_hangup")
@@ -572,6 +576,18 @@ class SocketSource:
             await asyncio.wait_for(port.gone.wait(), 2 * CLOSE_S)
         except TimeoutError:
             pass
+
+    async def hear(self, port: SocketPort, ws: web.WebSocketResponse) -> bool:
+        """What the page sends, until it ends the talk (True) or is lost."""
+        while True:
+            message = await ws.receive()
+            if message.type == aiohttp.WSMsgType.BINARY:
+                port.sound(message.data)
+            elif message.type == aiohttp.WSMsgType.TEXT:
+                if self.command(port, _object(message.data) or {}):
+                    return True
+            else:
+                return message.type == aiohttp.WSMsgType.CLOSE
 
     def command(self, port: SocketPort, message: dict) -> bool:
         """One text frame of the page; True when it ends the talk. What this
