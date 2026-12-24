@@ -13,6 +13,9 @@ the model, the row is priced by the model's catalog row
 engine such as a voice gateway profile, which the chart seeds), else by an
 engine's published list price (:data:`DEFAULT_RATES`); a model with neither
 stays unpriced. A configured rate always wins.
+
+A voice of three own models has no catalog row, so its row counts the seconds
+without a price; ``details.models`` names what spoke.
 """
 
 from __future__ import annotations
@@ -77,6 +80,11 @@ def usage_event(
     if seconds is None or float(seconds) <= 0:
         return None
     ended_at = session.get("ended_at") or datetime.now(timezone.utc)
+    details: dict[str, Any] = {"connector_id": str(session.get("connector_id") or "")}
+    spoke = (session.get("metadata") or {}).get("voice") or {}
+    if spoke.get("models"):
+        # Its name tells nobody what a voice of three own models was made of.
+        details["models"] = list(spoke["models"])
     return UsageEvent(
         category="llm",
         resource=str(session.get("model") or "live-voice"),
@@ -93,7 +101,7 @@ def usage_event(
         ),
         ref_kind="job" if session.get("job_id") else None,
         ref_id=str(session["job_id"]) if session.get("job_id") else None,
-        details={"connector_id": str(session.get("connector_id") or "")},
+        details=details,
     )
 
 

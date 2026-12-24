@@ -719,6 +719,75 @@ class TestWhenItCannotSpeak:
         assert house.pushes() == []
 
     @pytest.mark.asyncio
+    async def test_a_save_warns_of_texts_without_room(self, house):
+        """The talking model reads 3,000 tokens; what is saved is kept."""
+        await house.rows(llm={"context_window": 3000})
+        client, long = house.desk.client, "Speak slowly. " * 500
+
+        async def expert(prompt, method="POST", path="", **config) -> dict:
+            config = config or {
+                "driver": "live",
+                "live": {"engine": engine(), "prompt": prompt},
+            }
+            answer = await client.request(
+                method,
+                f"/api/experts{path}",
+                json={
+                    "name": f"desk-{uuid4().hex}",
+                    "display_name": "Front desk",
+                    "expert_type": "worker",
+                    "config": config,
+                },
+                headers=house.owner,
+            )
+            assert answer.status_code == 200, answer.text
+            return answer.json()
+
+        async def read(path) -> dict:
+            answer = await client.get(path, headers=house.owner)
+            assert answer.status_code == 200, answer.text
+            return answer.json()
+
+        saved = await expert(long)
+        at = f"/api/experts/{saved['id']}"
+        for answer in (saved, await read(at)):
+            [warning] = answer["voice_warnings"]
+            assert warning.startswith("The texts for the voice 'Front desk' leave no")
+            assert "3000 tokens" in warning
+        for answer in (
+            await expert("Slowly.", "PUT", f"/{saved['id']}"),
+            await read(at),
+        ):
+            assert "voice_warnings" not in answer
+        entry = {"driver": "live", "live": {"engine": engine(), "facts": long}}
+        clerk = await expert("", subagents={"roster": {"voice": entry}})
+        assert "of 'Front desk' (subagents.roster.voice)" in clerk["voice_warnings"][0]
+
+        # The automation's jobs add their own texts, and only those are too long.
+        connector = await house.desk.line()
+        body = {
+            "name": "Desk",
+            "prompt": "Answer",
+            "trigger_type": "live",
+            "primary_connector": "line",
+            "project_id": house.desk.project,
+            "expert": "receptionist",
+            "job_shape": {
+                "execution": {"connectors": {"line": {"ref": {"uid": connector}}}},
+                "voice": saved["id"],
+                "voice_prompt": long,
+            },
+        }
+        made = await client.post("/api/automations", json=body, headers=house.owner)
+        assert made.status_code == 201, made.text
+        at = f"/api/automations/{made.json()['id']}"
+        for answer in (made.json(), await read(at)):
+            [warning] = answer["voice_warnings"]
+            assert "'Front desk' leave no room for a talk" in warning
+        await house.rows(llm={"context_window": 12288})
+        assert "voice_warnings" not in await read(at)
+
+    @pytest.mark.asyncio
     async def test_an_unexpected_failure_says_no_more_than_its_kind(
         self, house, monkeypatch, caplog
     ):

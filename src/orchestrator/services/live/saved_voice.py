@@ -40,7 +40,13 @@ from orchestrator.services.live.instructions import (
     LiveVoiceError,
     talk_model,
 )
-from orchestrator.services.live.voices import NamedVoice, VoiceRefused, speaks_as
+from orchestrator.services.live.own_voices import no_room_for, voice_warnings
+from orchestrator.services.live.voices import (
+    EXPERTS_VOICE,
+    NamedVoice,
+    VoiceRefused,
+    speaks_as,
+)
 from shared.job_phases import PHASES_KEY
 
 logger = logging.getLogger(__name__)
@@ -163,8 +169,18 @@ async def voice_of(
 ) -> LiveVoice | None:
     """The voice a talk on this stored automation speaks with, as
     :func:`automation_voice` says it; ``shape`` instead of its own."""
+    voice, _named = await _stored_voice(db, automation, connector, shape)
+    return voice
+
+
+async def _stored_voice(
+    db: Any,
+    automation: Mapping[str, Any],
+    connector: Mapping[str, Any],
+    shape: Mapping[str, Any] | None = None,
+) -> tuple[LiveVoice | None, NamedVoice | None]:
     owner_id = str(automation["owner_id"])
-    voice, _named = await automation_voice(
+    return await automation_voice(
         db,
         (automation.get("job_shape") or {}) if shape is None else shape,
         owner_id=owner_id,
@@ -178,7 +194,6 @@ async def voice_of(
         ),
         config_override=automation.get("config_override"),
     )
-    return voice
 
 
 async def voice_if_none(
@@ -216,6 +231,28 @@ async def voice_if_none(
         "model": model,
         "problem": None,
     }
+
+
+async def read_voice(db: Any, automation: Mapping[str, Any]) -> dict[str, Any]:
+    """What a read of a live automation says of its voice: ``voice_if_none``, and
+    ``voice_warnings`` when its next talk could not be held for want of room."""
+    return {
+        "voice_if_none": await voice_if_none(db, automation),
+        **voice_warnings([await _no_room(db, automation)]),
+    }
+
+
+async def _no_room(db: Any, automation: Mapping[str, Any]) -> str | None:
+    connector = await db.get_datasource(str(automation.get("trigger_connector_id")))
+    try:
+        voice, named = await _stored_voice(db, automation, connector or {})
+    except Exception:
+        # A voice that is gone is a refusal, which the start of a talk tells.
+        return None
+    if voice is None:
+        return None
+    label = named.label if named is not None else EXPERTS_VOICE
+    return await no_room_for(db, voice.own, voice.instructions, label=label)
 
 
 async def checked_live_shape(
@@ -311,6 +348,7 @@ __all__ = [
     "automation_voice",
     "checked_live_shape",
     "live_jobs_project",
+    "read_voice",
     "refuse_voice_outside_live",
     "voice_if_none",
     "voice_of",

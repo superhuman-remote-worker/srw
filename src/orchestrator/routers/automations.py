@@ -70,8 +70,8 @@ from orchestrator.services.live.saved_voice import (
     VOICE_PROMPT,
     checked_live_shape,
     live_jobs_project,
+    read_voice,
     refuse_voice_outside_live,
-    voice_if_none,
 )
 from orchestrator.services.live.start import (
     MAX_PLACE_CHARS,
@@ -583,7 +583,8 @@ async def _read(
 ) -> dict[str, Any]:
     """An automation as these routes answer it: a live one also says whether a
     page can start a talk on it (``live_start``) and, outside a list, which voice
-    speaks when it names none (``voice_if_none``: its job is rendered for it)."""
+    speaks when it names none and what is wrong with its texts (``read_voice``:
+    its job is rendered for it)."""
     view = public_automation(row)
     if not row or row.get("trigger_type") != "live" or dependencies.live is None:
         return view
@@ -594,11 +595,7 @@ async def _read(
             dependencies.store,
             audio_socket_enabled=dependencies.live().audio_socket_enabled,
         ),
-        **(
-            {}
-            if listed
-            else {"voice_if_none": await voice_if_none(dependencies.store, row)}
-        ),
+        **({} if listed else await read_voice(dependencies.store, row)),
     }
 
 

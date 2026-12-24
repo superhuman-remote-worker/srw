@@ -12,11 +12,13 @@ A changed key counts from the next talk, because the catalog is read again here.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from orchestrator.services.live.exchange import line_engine
 from orchestrator.services.live.gateway import GatewayRefused, VoiceGatewayClient
-from orchestrator.services.live.voice_models import VoiceRefused, own_voice
+from orchestrator.services.live.instructions import LIVE_VOICE_RULES, with_call_time
+from orchestrator.services.live.voice_models import OwnVoice, VoiceRefused, own_voice
+from orchestrator.services.live.voices import known_as, voice_blocks
 from shared.live_voice import Refused, build_push
 from shared.live_voice.engine import instructions_fit
 from shared.runtime.live.live_block import NOT_SENT_KEY, find_live_entry, has_stages
@@ -69,6 +71,52 @@ async def freeze_own_voice(db: Any, agent: dict[str, Any]) -> None:
         live[NOT_SENT_KEY] = list(own.not_sent)
 
 
+async def no_room_for(
+    db: Any, engine: Any, instructions: str, *, label: str
+) -> str | None:
+    """The warning for a voice of its own whose texts fill the window of its
+    talking model, ``None`` for any other. A save only warns: the window may be
+    corrected on the model's row, and the start of a talk refuses it."""
+    if not has_stages(engine):
+        return None
+    try:
+        own = await own_voice(db, engine, label=label, grants=None)
+    except VoiceRefused:
+        return None
+    return None if _fits(own, with_call_time(instructions)) else _too_long(label, own)
+
+
+async def expert_voice_warnings(db: Any, row: Mapping[str, Any]) -> dict[str, Any]:
+    """``{"voice_warnings": [...]}`` for a stored expert that is such a voice or
+    brings one, for the answer of a save and of a read; ``{}`` without any."""
+    blocks = voice_blocks(
+        row.get("config"),
+        name=known_as(row),
+        layers=row.get("harness_config_layers") or (),
+    )
+    found = []
+    for label, live in blocks:
+        texts = [
+            text.strip()
+            for key in ("persona", "facts", "prompt")
+            if isinstance(text := live.get(key), str)
+        ]
+        found.append(
+            await no_room_for(
+                db,
+                live["engine"],
+                "\n\n".join([*texts, LIVE_VOICE_RULES]),
+                label=label,
+            )
+        )
+    return voice_warnings(found)
+
+
+def voice_warnings(found: Iterable[str | None]) -> dict[str, Any]:
+    warnings = [warning for warning in found if warning]
+    return {"voice_warnings": warnings} if warnings else {}
+
+
 async def give_own_voice(
     db: Any,
     gateway: VoiceGatewayClient,
@@ -86,10 +134,8 @@ async def give_own_voice(
     have it."""
     line = await ready_gateway(db, gateway, line_model=line_model, label=label)
     own = await own_voice(db, engine, label=label, grants=grants)
-    if not instructions_fit(
-        instructions, own.context_window, own.engine["llm"]["max_output_tokens"]
-    ):
-        raise VoiceRefused(too_long_for(label, own.engine, own.context_window))
+    if not _fits(own, instructions):
+        raise VoiceRefused(_too_long(label, own))
     try:
         push = build_push(name, own.engine, own.servers, own.request_fields)
     except Refused as exc:
@@ -106,22 +152,27 @@ def _told(label: str, exc: GatewayRefused) -> VoiceRefused:
     )
 
 
-def too_long_for(label: str, engine: Mapping[str, Any], window: int | None) -> str:
-    return (
-        f"The texts for {_small(label)} leave no room for a talk: its talking model "
-        f"{engine['llm']['model']!r} reads {window} tokens at once. Shorten the "
-        "texts, or choose a model with a larger context window."
+def _fits(own: OwnVoice, instructions: str) -> bool:
+    return instructions_fit(
+        instructions, own.context_window, own.engine["llm"]["max_output_tokens"]
     )
 
 
-def _small(label: str) -> str:
-    return label[:1].lower() + label[1:]
+def _too_long(label: str, own: OwnVoice) -> str:
+    return (
+        f"The texts for {label[:1].lower()}{label[1:]} leave no room for a talk: its "
+        f"talking model {own.engine['llm']['model']!r} reads {own.context_window} "
+        "tokens at once. Shorten the texts, or choose a model with a larger context "
+        "window."
+    )
 
 
 __all__ = [
     "OWN_VOICE",
+    "expert_voice_warnings",
     "freeze_own_voice",
     "give_own_voice",
+    "no_room_for",
     "ready_gateway",
-    "too_long_for",
+    "voice_warnings",
 ]

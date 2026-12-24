@@ -47,6 +47,7 @@ from orchestrator.services.expert_catalog_contracts import (
     DefaultModels,
     PrefetchRosterRefs,
 )
+from orchestrator.services.live.own_voices import expert_voice_warnings
 from orchestrator.services.live.voices import (
     is_voice_expert,
     known_as,
@@ -349,7 +350,7 @@ class ExpertAuthoringService:
             await self.catalog.require_visible_skill_refs(body.config, user=user)
         await write_policy.enforce_save(body.config or {}, user=user)
         try:
-            return await self.store.create_expert(
+            created = await self.store.create_expert(
                 name=body.name,
                 display_name=body.display_name,
                 expert_type=body.expert_type,
@@ -370,6 +371,7 @@ class ExpertAuthoringService:
                     detail=f"You already have an expert named '{body.name}'",
                 ) from e
             raise
+        return {**created, **await expert_voice_warnings(self.store, created)}
 
     async def update_expert(
         self,
@@ -439,7 +441,9 @@ class ExpertAuthoringService:
                 expert_type=existing["expert_type"],
                 actor_user_id=str(user["id"]),
             )
-        return updated
+        if not updated:
+            return updated
+        return {**updated, **await expert_voice_warnings(self.store, updated)}
 
     async def _refuse_change_of_kind(
         self, existing: dict[str, Any], config: dict[str, Any]

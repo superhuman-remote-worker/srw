@@ -187,3 +187,39 @@ async def test_the_ledger_prices_a_model_by_its_catalog_rows_rate():
         assert unpriced.rate_usd is None and unpriced.cost_usd is None
     # Without a row rate, a GPT-Live row keeps its list price.
     assert (await event("gpt-live-1", {})).cost_usd == Decimal("0.10")
+
+
+@pytest.mark.asyncio
+async def test_the_cost_row_of_an_own_voice_names_its_models_and_no_price():
+    """Three models at three providers have no price per second: the row counts
+    the seconds, and a rate for the voice's name is an admin's to set."""
+    from decimal import Decimal
+    from unittest.mock import AsyncMock, Mock
+
+    from orchestrator.services.live.ledger import record_session_usage
+
+    session = {
+        "id": "00000000-0000-0000-0000-0000000000ac",
+        "model": "own:Front desk",
+        "usage_seconds": 90,
+        "ended_at": None,
+        "job_id": None,
+        "metadata": {
+            "voice": {"id": None, "name": "Alma", "models": ["hears", "g-4", "says"]}
+        },
+    }
+    db = Mock(resolve_catalog_model=AsyncMock(return_value=None))
+    ledger = Mock(is_available=True)
+    ledger.resolve_rate = AsyncMock(return_value=None)
+    ledger.record_events = AsyncMock(return_value=1)
+    await record_session_usage(ledger, db, session)
+    [event] = ledger.record_events.await_args.args[0]
+    assert (event.resource, event.quantity) == ("own:Front desk", 90)
+    assert (event.rate_usd, event.cost_usd) == (None, None)
+    assert event.details["models"] == ["hears", "g-4", "says"]
+
+    ledger.resolve_rate = AsyncMock(return_value=Decimal("0.001"))
+    session["metadata"] = {}
+    await record_session_usage(ledger, db, session)
+    [event] = ledger.record_events.await_args.args[0]
+    assert "models" not in event.details

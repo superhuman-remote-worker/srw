@@ -82,9 +82,13 @@ def _object(value: Any) -> dict[str, Any]:
 def known_as(row: Mapping[str, Any]) -> str:
     """What a person calls a stored expert. Its ``name`` may be made by SRW: the
     page's and a manifest's have an id in it."""
+    return _known_as(row) or "without a name"
+
+
+def _known_as(row: Mapping[str, Any]) -> str | None:
     metadata = (row.get("manifest") or {}).get("metadata") or {}
     name = row.get("display_name") or metadata.get("name") or row.get("name")
-    return str(name or "without a name")
+    return str(name) if name else None
 
 
 def missing_voice(name: str | None) -> VoiceRefused:
@@ -157,11 +161,12 @@ def refuse_unusable_voice(
     return voice
 
 
-def voice_engines(
+def voice_blocks(
     config: Any, *, name: str, layers: Any = ()
 ) -> list[tuple[str, Mapping[str, Any]]]:
-    """``(what a message calls it, engine)`` of the voice an expert is and of
-    each its live entries bring. ``name`` is the expert's."""
+    """``(what a message calls it, live block)`` of the voice an expert is and of
+    each its live entries bring, for those with an ``engine``. ``name`` is the
+    expert's."""
     config = voice_config({"config": config, "harness_config_layers": layers})
     blocks = [(called(name), config.get("live") if is_live(config) else None)]
     blocks += [
@@ -169,9 +174,19 @@ def voice_engines(
         for entry, live in live_entries(config)
     ]
     return [
-        (label, live["engine"])
+        (label, live)
         for label, live in blocks
         if isinstance(live, Mapping) and isinstance(live.get("engine"), Mapping)
+    ]
+
+
+def voice_engines(
+    config: Any, *, name: str, layers: Any = ()
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """:func:`voice_blocks`, their engines alone."""
+    return [
+        (label, live["engine"])
+        for label, live in voice_blocks(config, name=name, layers=layers)
     ]
 
 
@@ -214,7 +229,7 @@ def named_voice(row: Mapping[str, Any], label: str) -> NamedVoice:
         label=label,
         expert_id=str(row["id"]) if row.get("id") else None,
         dependency=dependency,
-        name=row.get("display_name") or row.get("name"),
+        name=_known_as(row),
     )
 
 
@@ -410,6 +425,7 @@ __all__ = [
     "refuse_missing_voice_models",
     "refuse_unusable_voice",
     "refuse_voice_as_expert",
+    "voice_blocks",
     "voice_config",
     "voice_engines",
 ]
