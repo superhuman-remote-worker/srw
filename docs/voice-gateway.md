@@ -551,6 +551,32 @@ writes no call records, the gateway keeps a call's audio in memory, and both
 run on a read-only root with memory volumes. The model servers are yours to
 configure the same way.
 
+### People who talk with a line
+
+A caller, a guest at a display or somebody in a meeting never signed up for SRW.
+What you owe them depends on your country; this is what SRW does and what is left
+to you.
+
+- **They must know that they talk with an AI.** In the European Union the AI Act
+  asks for it (Article 50), unless it is obvious. The bundled receptionist's
+  greeting says so, and SRW's own rules for the voice, which stand after your
+  expert's text, tell it to follow the greeting with its disclosure. If you write
+  a greeting of your own, keep that sentence in it.
+- **A cloned voice needs the consent of the person it belongs to**, also when you
+  paid for the voice. A voice that resembles a real person must be named as
+  artificial too.
+- **Consent to a recording is your duty.** SRW keeps no sound. It does keep the
+  transcript of every talk with its job, and in many countries people have to be
+  told that before it begins.
+- **What a page sends along is stored too.** The `briefing` of a talk that a page
+  starts becomes part of the voice's instructions and is kept as long as the
+  transcript. Send only what the voice needs.
+- **Deleting the job deletes what was said**: the transcript, the voice's
+  instructions and the briefing. Talks without a job, such as refused calls, go
+  when you delete their connector. The cost of a talk stays without words, and so
+  do the copy in the audit store, database backups until they expire, and notes
+  and memories the job wrote ([details](api.md#what-a-delete-removes)).
+
 ## Licences
 
 The Asterisk addon is GPL-2.0 software running as its own process in its own

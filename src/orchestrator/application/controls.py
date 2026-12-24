@@ -20,6 +20,7 @@ from orchestrator.application import (
     catalogue as catalogue_composition,
     completion as completion_composition,
     jobs as jobs_composition,
+    live as live_composition,
     preparation as preparation_composition,
     sessions as sessions_composition,
     workflows as workflows_composition,
@@ -92,6 +93,7 @@ from orchestrator.services import (
     workspace_suspension,
     workspace_tier_policy,
 )
+from orchestrator.services.live import retire as live_retire
 from orchestrator.services.job_mutation_target import (
     PinnedJobMutationTarget as _PinnedJobMutationTarget,
 )
@@ -539,6 +541,11 @@ def job_mutation_operations(
             archive_and_delete_workspace=functools.partial(
                 thread_retirement_operations(resources).archive_and_cleanup_workspace,
                 discard_unsaved_files=True,
+            ),
+            end_live_talks=bound(
+                live_retire.end_job_talks,
+                live_composition.live_retire_dependencies,
+                resources,
             ),
         )
     )

@@ -16,6 +16,7 @@ Pure data: no I/O and no imports beyond the standard library.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Mapping, Optional, Union
@@ -231,6 +232,18 @@ def clip_append_content(text: str, limit: int = MAX_APPEND_CHARS) -> str:
     if space >= limit // 2:
         cut = cut[:space]
     return cut.rstrip() + " …"
+
+
+#: Whoever records that a session failed at its accept (the handoff, or the
+#: pod's own report) ends the reason with the engine's status and code.
+_BUSY = re.compile(r"\bHTTP 409 busy\b")
+
+
+def refused_as_busy(error: Optional[str]) -> bool:
+    """Whether a failed session's ``error`` says that every place at its voice
+    was taken: an ordinary refusal, nothing to repair."""
+
+    return bool(_BUSY.search(error or ""))
 
 
 def _int(value: Any) -> Optional[int]:

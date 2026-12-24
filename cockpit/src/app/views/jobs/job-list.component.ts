@@ -648,7 +648,8 @@ export type {JobCloudAction};
         size="sm"
         (closed)="confirmDeleteOpen.set(false)"
       >
-        {{ jobName(pendingJob()) }}
+        <p>{{ jobName(pendingJob()) }}</p>
+        <p class="delete-hint">{{ 'jobs.confirmDeleteHint' | transloco }}</p>
         <div appDialogActions>
           <app-button variant="secondary" (clicked)="confirmDeleteOpen.set(false)">
             {{ 'common.cancel' | transloco }}
@@ -692,6 +693,12 @@ export type {JobCloudAction};
   `,
   styles: [
     `
+      .delete-hint {
+        margin: 8px 0 0;
+        color: var(--text-secondary);
+        font-size: 0.875rem;
+      }
+
       /* Inset from the header's bottom border and from the table head: the
          filters are their own band, not a fringe of either. */
       .filter-row {

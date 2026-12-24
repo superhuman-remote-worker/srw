@@ -171,6 +171,7 @@ POST   /api/automations                                                         
 DELETE /api/automations/{automation_id}                                                 pat=jobs:write      gated:require_project_member
 GET    /api/automations/{automation_id}                                                 pat=jobs:read       gated:require_project_member
 PATCH  /api/automations/{automation_id}                                                 pat=jobs:write      gated:require_project_member
+POST   /api/automations/{automation_id}/live-sessions                                   pat=live:start      gated:require_project_member
 POST   /api/automations/{automation_id}/pause                                           pat=jobs:write      gated:require_project_member
 POST   /api/automations/{automation_id}/resume                                          pat=jobs:write      gated:require_project_member
 POST   /api/automations/{automation_id}/run-now                                         pat=jobs:write      gated:require_project_member

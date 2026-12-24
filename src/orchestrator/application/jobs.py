@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -725,16 +726,25 @@ async def _load_expert(
     return await resources.postgres_db.get_expert_by_id(expert_id)
 
 
-def _live_admission_dependencies(resources: ApplicationResources):
+def _live_admission_dependencies(resources: ApplicationResources, briefing: str = ""):
     from orchestrator.application.live import live_admission_dependencies
 
-    return live_admission_dependencies(resources)
+    return live_admission_dependencies(resources, briefing=briefing)
 
 
 async def create_bench_job(
-    resources: ApplicationResources, creator_id: str, command: JobCreate
+    resources: ApplicationResources,
+    creator_id: str,
+    command: JobCreate,
+    *,
+    briefing: str = "",
 ) -> dict[str, Any]:
-    """Compose trusted in-process admission with deferred creator revalidation."""
+    """Compose trusted in-process admission with deferred creator revalidation.
+
+    ``briefing`` is what the page that starts a live job's talk tells its voice
+    (``services/live/start.py``). It is no part of the job request, so no other
+    caller can name it.
+    """
     from functools import partial
 
     from orchestrator.services.job_admission_creator import authenticate_job_creator
@@ -765,7 +775,10 @@ async def create_bench_job(
         command=command,
         actor=JobAdmissionActor(forwarded_user_id=creator_id),
         origin="internal_rest",
-        dependencies=job_admission_dependencies(resources, scope_factory),
+        dependencies=replace(
+            job_admission_dependencies(resources, scope_factory),
+            live=partial(_live_admission_dependencies, resources, briefing),
+        ),
     )
 
 

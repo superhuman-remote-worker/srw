@@ -1001,6 +1001,7 @@
     },
     "title": "Aufträge",
     "confirmDelete": "Diesen Job endgültig löschen? Ein vorhandener Backlog-Ticket-Anspruch bleibt bestehen und wird nicht erneut freigegeben.",
+    "confirmDeleteHint": "Was in den Gesprächen des Jobs gesagt wurde, wird mit ihm gelöscht, und ein noch laufendes Gespräch endet. Es bleiben: die Kosten der Gespräche (ohne Worte), die Kopie im Audit-Speicher, Datenbank-Backups bis zu ihrem Ablauf sowie Notizen und Erinnerungen, die der Job geschrieben hat.",
     "confirmCancel": "Diesen Job abbrechen?",
     "confirmCancelHint": "Sie können ihn später von einem Checkpoint fortsetzen.",
     "confirmCancelDismiss": "Weiterlaufen lassen",
@@ -1894,6 +1895,7 @@
       "scopes": {
         "jobsRead": "Jobs, Projekte und Audit-Trail einsehen; Manifeste validieren, als Vorschau prüfen und exportieren.",
         "jobsWrite": "Jobs erstellen, abbrechen, fortsetzen; Nachrichten senden; Dateien anhängen.",
+        "liveStart": "Ein Gespräch mit einer Live-Automation starten, die Sie ausführen dürfen. Erlaubt sonst nichts.",
         "chatRead": "Sitzungen und ihren Nachrichtenverlauf lesen.",
         "chatWrite": "Sitzungen erstellen, Nachrichten senden, Slash-Befehle ausführen.",
         "knowledgeRead": "Wissen durchsuchen, Quellen und Zitate auflisten.",
@@ -5600,6 +5602,7 @@
       "workspace_retirement_unavailable": "Diese Installation kann den Arbeitsbereich des Jobs nicht ersetzen.",
       "job_workspace_kept": "Dieser Job hält seinen Arbeitsbereich noch. Brich den Job zuerst ab; gelöscht werden kann er, sobald sein Arbeitsbereich freigegeben ist, etwa eine Minute später.",
       "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuchen Sie das Löschen in einer Minute noch einmal.",
+      "live_talk_running": "Das Gespräch des Jobs läuft noch und ließ sich nicht beenden. Beenden Sie das Gespräch oder versuchen Sie das Löschen in einigen Minuten noch einmal.",
       "staging_missing": "Der bereitgestellte Inhalt ist im Speicher nicht mehr vorhanden und kann daher nicht übernommen werden. Stellen Sie die Änderungen erneut bereit und prüfen Sie sie noch einmal.",
       "invalid_epoch": "Diese Prüfung ist veraltet. Laden Sie sie neu und entscheiden Sie erneut.",
       "completion_parked": "Der letzte Bericht dieses Jobs konnte nicht verarbeitet werden und wartet auf einen Administrator. Der Job lässt sich fortsetzen, sobald ein Administrator den Bericht wieder freigibt oder auflöst.",

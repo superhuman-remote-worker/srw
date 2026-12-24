@@ -87,6 +87,7 @@ from shared.runtime.live.contract import (
     UsageUpdated,
     clip_append_content,
     event_from_wire,
+    refused_as_busy,
 )
 from shared.runtime.live.voice_entry import LiveVoiceError, live_entry_text
 
@@ -1299,6 +1300,8 @@ class LiveVoiceDriver:
             and not _CALL_GONE.search(error)
         ):
             detail = re.sub(r"^(?:handoff|accept) failed:\s*", "", error)
+            if refused_as_busy(error):
+                detail = "every place at its voice was taken, try again later"
             self.failure = (
                 "The live session could not start: its line did not take it "
                 f"({detail or _NO_REASON})."

@@ -7,12 +7,14 @@ inbound replies, guidance, pending actions and freeze notifications.
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Any
 
 from orchestrator.application import (
     controls as controls_composition,
     jobs as jobs_composition,
+    live as live_composition,
     preparation as preparation_composition,
     projects as projects_composition,
 )
@@ -160,6 +162,7 @@ def automations_dependencies(
         project_job=lambda job: jobs_composition.with_cloud_review_mode(
             resources, jobs_composition.redact_job_config_override(job)
         ),
+        live=functools.partial(live_composition.live_start_dependencies, resources),
     )
 
 
