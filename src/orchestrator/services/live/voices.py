@@ -36,6 +36,7 @@ from shared.runtime.live.live_block import (
     is_live,
     live_entries,
     validate_voice_expert,
+    validate_voice_test,
 )
 
 #: What a message calls a voice that has no name of its own.
@@ -131,6 +132,7 @@ def refuse_unusable_voice(
     config = voice_config({"config": config, "harness_config_layers": layers})
     try:
         voice = validate_voice_expert(config, _object(prompts))
+        validate_voice_test(config)
     except LiveBlockError as exc:
         raise HTTPException(422, str(exc)) from None
     texts = [("live.prompt", {"prompt": voice.prompt})] if voice is not None else []

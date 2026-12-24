@@ -12,12 +12,14 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator
 
+from shared.live_voice.tryout import TEST_SCHEMA
 from shared.manifests import parse_documents, validate_documents
 from shared.runtime.core.subagent_roster import LiveEntryError, validate_roster_fragment
 from shared.runtime.live.live_block import (
     ENGINE_MODEL_KEYS,
     SPEECH_EAGERNESS,
     VOICE_KEYS,
+    VOICE_TEST_KEY,
     LiveBlockError,
     Voice,
     engine_models,
@@ -26,7 +28,9 @@ from shared.runtime.live.live_block import (
     validate_engine,
     validate_live_block,
     validate_voice_expert,
+    validate_voice_test,
     voice_that_counts,
+    without_test,
 )
 
 GATEWAY = {"model": "cascade-de", "voice": "de-3"}
@@ -169,6 +173,31 @@ def _valid(value: Any, *, definition: str) -> bool:
     ).is_valid(value)
 
 
+class TestWhatAVoiceIsTriedOutWith:
+    GOOD = {"situations": [{"say": "Is the pool open?", "handover": "must"}]}
+    BAD = {"situations": [{"say": "Is the pool open?", "handover": "maybe"}]}
+
+    def test_it_stands_beside_the_voice_and_changes_nothing_of_it(self):
+        plain = validate_voice_expert(voice_config(prompt="Slow."))
+        config = voice_config(prompt="Slow.", test=self.GOOD)
+        assert validate_voice_expert(config) == plain
+        validate_voice_test(config)
+        assert without_test(config["live"]) == {"engine": GATEWAY, "prompt": "Slow."}
+        assert config["live"]["test"] == self.GOOD
+
+    def test_a_mistake_is_said_when_it_is_saved_and_stops_no_talk(self):
+        config = voice_config(test=self.BAD)
+        assert validate_voice_expert(config) is not None
+        with pytest.raises(
+            LiveBlockError, match=r"^live\.test\.situations\[0\]\.handover: "
+        ):
+            validate_voice_test(config)
+
+    def test_a_jobs_expert_has_none(self):
+        with pytest.raises(LiveBlockError, match="live.test: .*kept with the voice"):
+            validate_live_block({"greeting": "Hi.", "test": self.GOOD}, "live")
+
+
 class TestTheSchemaSaysTheSame:
     """An editor that reads ``config/schema.json`` marks what the check refuses."""
 
@@ -178,7 +207,11 @@ class TestTheSchemaSaysTheSame:
         assert tuple(engine) == ENGINE_MODEL_KEYS
         assert tuple(engine["speech_eagerness"]["enum"]) == SPEECH_EAGERNESS
         voice = defs["voiceExpert"]["properties"]["live"]["properties"]
-        assert tuple(voice) == VOICE_KEYS
+        assert tuple(voice) == (*VOICE_KEYS, VOICE_TEST_KEY)
+        assert {**defs["voiceTest"], "description": ""} == {
+            **TEST_SCHEMA,
+            "description": "",
+        }
         entry = defs["subagentRosterEntry"]["properties"]["live"]["properties"]
         assert set(VOICE_KEYS) <= set(entry)
 
