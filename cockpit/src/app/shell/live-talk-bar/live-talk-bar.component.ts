@@ -72,6 +72,9 @@ export class LiveTalkBarComponent {
     });
     return bubbles;
   });
+  readonly panelShown = computed(
+    () => this.transcriptOpen() && (this.live.talk()?.phase === 'talking' || this.timeline().length > 0),
+  );
 
   constructor() {
     effect((onCleanup) => {
