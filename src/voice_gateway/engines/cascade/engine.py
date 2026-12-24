@@ -673,6 +673,13 @@ class CascadeEngine:
         if run:
             self._owed = False
             self._for_caller = role == "user"
+            waiting = {pending.tool_call_id for pending in self._pending.values()}
+            if gone := self._llm.shorten(context, waiting):
+                logger.info(
+                    "call %s outgrew the model's window: %d messages left out",
+                    self._session.id,
+                    gone,
+                )
         return run
 
     async def _replied(self, spoke: bool, called: bool) -> None:

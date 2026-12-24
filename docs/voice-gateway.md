@@ -164,7 +164,7 @@ Settings of a stage:
 | `prompt` | `stt` | Words the recognition should prefer. ElevenLabs has `extra_body.keyterms` instead |
 | `temperature`, `max_tokens` | `llm` | Default 0.3 and 300 |
 | `max_tokens_field` | `llm` | `max_tokens` (default) or `max_completion_tokens` |
-| `context_window` | `llm` | The model's window in tokens. A talk whose instructions leave no room in it is refused (`400 instructions_too_long`) |
+| `context_window` | `llm` | The model's window in tokens. See [below](#a-talk-longer-than-the-models-window) |
 | `voice` | `tts` | The voice's name, at ElevenLabs its id |
 | `speed` | `tts` | 0.25 to 4, at ElevenLabs 0.7 to 1.2. Not sent when it is not set |
 | `sample_rate` | `tts` | The rate of the PCM sound. Default 24000, at ElevenLabs 16000 |
@@ -177,6 +177,15 @@ Settings of a stage:
 - What a model is known not to take is not sent, and the log says so once: the
   speed of `eleven_v4` models, for example. The list is
   `src/shared/live_voice/models.py`.
+
+### A talk longer than the model's window
+
+Name `context_window` when a talk can become long. Before a request that would
+no longer fit, the voice then leaves out the oldest turns, several at once, down
+to about 60 % of the room. The instructions, a request whose answer is still due,
+the back office's notes and the latest turns stay. A talk whose instructions leave
+no room for it is refused at the accept (`400 instructions_too_long`). Without
+`context_window` nothing is left out, and the server refuses such a request.
 
 ### When a stage fails
 
@@ -605,7 +614,7 @@ The fields of a stage:
 | `request_fields` | all | More fields for every request; `null` leaves one out. They win over `settings`. The talking model's settings stand here as its server calls them |
 | `not_taken` | all | Settings the model does not take, beside those SRW knows |
 | `timeout_secs`, `max_talks` | all | As in a profile |
-| `context_window` | `llm` | The model's window in tokens |
+| `context_window` | `llm` | [The model's window](#a-talk-longer-than-the-models-window) in tokens |
 | `note_role` | `llm` | The role of the gateway's notes in the conversation: `system` (default), or `user` or `developer` for a model that takes no system message there |
 | `prewarm` | `llm` | Lets the server read the instructions while the greeting plays; default `true` |
 | `voice` | `tts` | The voice's name, at ElevenLabs its id (required there) |

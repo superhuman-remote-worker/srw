@@ -633,3 +633,55 @@ async def test_a_voice_is_gone_when_its_talk_ends(monkeypatch, end):
         await asyncio.sleep(0.1)
         assert talk.session.pushed == {} and settings() is None
         assert voice() is None and connections() is None
+
+
+# -- a talk longer than the window ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_talk_longer_than_the_window_goes_on(monkeypatch):
+    async with house(monkeypatch) as home:
+        push, providers = await home.voice(PUSH)
+        push["llm"].update(context_window=4_000, prewarm=False)
+        providers.window = 4_000
+        talk = await home.ring()
+        await talk.begin(push)
+        await talk.greet()
+        await talk.append("thinking", "Der Anrufer ist Stammgast 4711.")
+        for number in range(1, 13):
+            question = f"Frage {number}: " + "wie war das noch mit dem Zimmer " * 30
+            await talk.ask(providers, question, f"Antwort {number}, gern.")
+    asked = [request["json"]["messages"] for request in providers.seen["llm"]]
+    assert len(asked) == 12 and not providers.refused
+    for number, messages in enumerate(asked, 1):
+        assert INSTRUCTIONS in messages[0]["content"]
+        assert messages[-1]["content"].startswith(f"Frage {number}: ")
+        assert "Stammgast 4711" in json.dumps(messages)
+    assert "Frage 1: " not in json.dumps(asked[-1])
+    assert "Antwort 11, gern." in json.dumps(asked[-1])
+    # Cut now and then, not before every request: the server's cache holds.
+    lengths = [len(messages) for messages in asked]
+    cuts = [b for a, b in zip(lengths, lengths[1:]) if b <= a]
+    assert 1 <= len(cuts) <= 3
+
+
+@pytest.mark.asyncio
+async def test_without_its_window_the_same_talk_ends(monkeypatch):
+    async with house(monkeypatch) as home:
+        push, providers = await home.voice(PUSH)
+        push["llm"].pop("context_window")
+        providers.window = 4_000
+        talk = await home.ring()
+        await talk.begin(push)
+        await talk.greet()
+        question = "Frage: " + "wie war das noch mit dem Zimmer " * 30
+        while not providers.refused:
+            providers.questions.append(question)
+            talk.port.say(tone(0.6))
+            asked = len(providers.seen["llm"])
+            await talk.until(lambda n=asked: len(providers.seen["llm"]) > n)
+            await talk.quiet()
+        providers.questions.append(question)
+        talk.port.say(tone(0.6))
+        await talk.until(lambda: talk.session.state == "closed")
+    assert talk.session.close_reason == "voice_failed"
