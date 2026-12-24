@@ -34,6 +34,7 @@ OWN = {
     "tests/test_voice_gateway_channels.py",
     "tests/test_voice_gateway_audio_socket.py",
     "tests/test_voice_gateway_places.py",
+    "tests/test_voice_gateway_meeting.py",
 }
 
 
@@ -120,6 +121,7 @@ def test_what_the_voice_tests_read_starts_the_voice_job():
     assert {
         "src/voice_gateway/",
         "src/shared/runtime/live/",
+        "docs/voice-gateway.md",
         "tests/test_voice_gateway_*",
     } <= named
     helpers = {

@@ -967,8 +967,8 @@ jobs:
           # environment (test-voice-gateway), not in the combined suite.
           if git diff --name-only "$BASE" HEAD -- 'src/voice_gateway/' \
             'src/shared/runtime/live/' 'tests/test_voice_gateway_*' 'tests/_fake_asterisk.py' \
-            'tests/_voice_venv.py' 'requirements/' 'scripts/lock_dependencies.py' \
-            '.github/workflows/develop.yml' | grep -q .; then
+            'tests/_meeting_client.py' 'tests/_voice_venv.py' 'docs/voice-gateway.md' \
+            'requirements/' 'scripts/lock_dependencies.py' '.github/workflows/develop.yml' | grep -q .; then
             echo "voice=true" >> "$GITHUB_OUTPUT"
           else
             echo "voice=false" >> "$GITHUB_OUTPUT"
@@ -3116,7 +3116,7 @@ jobs:
           tests/test_voice_gateway_cascade.py tests/test_voice_gateway_cascade_settings.py
           tests/test_voice_gateway_cascade_display.py tests/test_voice_gateway_stages.py
           tests/test_voice_gateway_channels.py tests/test_voice_gateway_audio_socket.py
-          tests/test_voice_gateway_places.py
+          tests/test_voice_gateway_places.py tests/test_voice_gateway_meeting.py
           tests/test_voice_gateway_config.py tests/test_voice_gateway_asterisk_render.py
           tests/test_voice_gateway_asterisk_media.py tests/test_voice_gateway_asterisk_source.py
 

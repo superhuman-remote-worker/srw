@@ -39,6 +39,9 @@ caller ── PSTN ── your PBX ──SIP/RTP (LAN)──▶ Asterisk addon
 Both components are off by default (`voiceGateway.enabled`, `asterisk.enabled`
 in the Helm values).
 
+A web page or a device can talk to the same voices without a phone: see
+[Talk from a page: the audio socket](#talk-from-a-page-the-audio-socket).
+
 ## Before you start
 
 - **The phone-line driver**: `connectors.servicePods.enabled` and
@@ -204,6 +207,242 @@ model servers.
 - **Updates** end the calls in progress (the gateway holds them in memory and
   runs as one replica); roll out between calls.
 
+## Talk from a page: the audio socket
+
+> **Experimental.** Version 1 of this contract works and is tested, but it may
+> still change in a release while this mark stands. The release notes say so
+> when it does.
+
+A phone is one way to the gateway. The audio socket is another: a web page, a
+wall display, a meeting client or a device opens a WebSocket, sends the sound
+of its microphone and plays the voice. The voice, the live job and its journal
+are the same as for a call. A gateway may serve phone lines, the socket, or both.
+
+A talk has two halves:
+
+1. **A server** asks the gateway for a talk and gets an address and a ticket.
+   This uses the gateway's API key, which must never reach a page.
+2. **The page** opens the address, shows the ticket and talks. The ticket opens
+   this one talk, once.
+
+```
+your server ── POST /v1/live/sessions (API key) ──▶ gateway API, port 18440
+     │  url, ticket                                     │ signed webhook, with `line`
+     ▼                                                  ▼
+   page ══ WebSocket: sound and JSON ══▶ gateway     orchestrator ─▶ live job
+                                         port 18442
+```
+
+### Make a talk
+
+```http
+POST /v1/live/sessions
+Authorization: Bearer <the gateway's API key>
+Content-Type: application/json
+
+{"transport": {"type": "websocket"}, "line": "reception", "caller": "Lobby display"}
+```
+
+| Field | Meaning |
+|---|---|
+| `transport.type` | `websocket`. Required |
+| `line` | Optional. The name of a line in the gateway's configuration. The talk then belongs to that line: the gateway sends the line's signed webhook, and SRW starts its live job as for a phone call. Without `line` no webhook goes out, and whoever makes the talk has to accept it over the API |
+| `caller` | Optional, with `line`: who is talking, 1 to 80 characters. SRW shows it where a call shows the number. Default `browser` |
+| `session_id` | Optional: `live_` and 32 lowercase hex digits of your choice. Asking again with the same one gives the same talk and ticket until a page has connected, so a lost answer can be fetched again |
+| `model` | Optional: the profile the accept will name. It makes sure of a free place now instead of at the accept |
+
+The answer is `201`:
+
+```json
+{
+  "session_id": "live_5f0c2b7e9d1a4c3e8b6f7a9d0e1c2b3a",
+  "url": "wss://srw.example.com/live-audio",
+  "ticket": "Zk3…",
+  "version": 1
+}
+```
+
+Hand `url`, `ticket` and `version` to the page. An unaccepted talk ends after
+15 seconds, like a call nobody answers.
+
+Errors have the body `{"error": {"code": "…", "message": "…"}}`:
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `unsupported_transport`, `invalid_line`, `invalid_caller`, `invalid_session_id`, `model_not_found`, `invalid_body` | The request is wrong |
+| 401 | `invalid_api_key` | |
+| 404 | `line_not_found` | No such line |
+| 404 | `no_audio_socket` | The gateway has no socket source |
+| 409 | `busy` | Every place at the voice is taken. Try again later |
+| 409 | `already_connected`, `session_over` | The `session_id` was used: a page has connected, or the talk has ended |
+| 409 | `session_mismatch` | The `session_id` belongs to a talk with another `line` or `transport` |
+
+### Open the socket
+
+Open `url` as a WebSocket. **Text frames are JSON objects with a `type`; binary
+frames are sound.** No subprotocol and no compression.
+
+1. Send `hello` as the first frame, within 5 seconds:
+
+   ```json
+   {"type": "hello", "version": 1, "ticket": "Zk3…", "client": "lobby-display"}
+   ```
+
+   `client` is optional: a name for the gateway's log.
+2. Wait for `ready`. It comes once the page has said hello **and** SRW has
+   accepted the talk, whichever is later:
+
+   ```json
+   {"type": "ready", "version": 1, "session_id": "live_…",
+    "audio": {"in": {"type": "audio/pcm", "rate": 16000, "channels": 1},
+              "out": {"type": "audio/pcm", "rate": 16000, "channels": 1}}}
+   ```
+
+   Sound sent before `ready` is thrown away. The greeting waits for `ready`.
+   When SRW refuses the talk, `closed` comes instead.
+3. From `ready` on, send sound all the time and play the sound that arrives.
+
+### Sound
+
+Both directions are signed 16-bit little-endian PCM, mono, 16 kHz (32 bytes per
+millisecond). A frame has any length made of whole samples; 20 ms (640 bytes) is
+normal, and a message larger than 64 KiB ends the talk.
+
+- **Send without a pause, in real time, silence included.** The gateway finds
+  the end of a sentence in the silence after it. If no sound arrives for 5
+  seconds, the talk ends with `connection_lost`. A muted microphone sends
+  zeros.
+- The gateway has **one** incoming stream. A client with several microphones or
+  speakers mixes them into it.
+- The gateway sends the voice up to about 200 ms ahead of its playback and
+  nothing while the voice is silent. Queue what arrives and play it in order;
+  start with about 60 ms in the queue.
+- Use echo cancellation. A voice that hears itself interrupts itself.
+
+### Messages from the page
+
+| Message | Meaning |
+|---|---|
+| `{"type": "played", "ms": 1234}` | How many milliseconds of the gateway's sound the listener has heard since `ready`. Send it about twice a second while something plays. Pauses in between do not count, and neither does sound you dropped |
+| `{"type": "flushed", "played_ms": 1180}` | The answer to `flush`: the same count at the moment you dropped the queue. `played` goes on from there |
+| `{"type": "interrupt"}` | The person tapped while the voice was speaking: it stops and listens |
+| `{"type": "end"}` | The person ends the talk |
+
+`played` and `flushed` tell the voice which of its words were heard when it is
+interrupted. A client that sends neither works; the gateway then goes by its
+clock, which is ahead of the listener by your queue and your network.
+
+### Messages from the gateway
+
+| Message | Meaning |
+|---|---|
+| `{"type": "ready", …}` | The talk is open (above) |
+| `{"type": "state", "state": "listening"}` | What to show: `listening`, `thinking` or `speaking` |
+| `{"type": "transcript", "id": "…", "speaker": "user", "text": "…", "final": true}` | What was said, one whole piece at a time. `speaker` is a side: `user` for your sound, `assistant` for the voice. The voice's sentences come when they start to play, not when they were heard |
+| `{"type": "flush"}` | The voice was interrupted: drop all sound you have queued, at once, then answer with `flushed`. Sound that arrives after `flush` is new and is played |
+| `{"type": "error", "code": "…", "message": "…", "fatal": false}` | Something failed. Unless `fatal` is true the talk goes on |
+| `{"type": "closed", "reason": "…"}` | The last frame; the gateway then closes the socket |
+
+`reason` is one of:
+
+| `reason` | Why the talk ended |
+|---|---|
+| `remote_hangup` | The page sent `end` or closed the socket |
+| `close_requested` | SRW ended it, usually because the talk was finished |
+| `rejected` | SRW refused it: no such line, or no job could be started |
+| `busy` | Every place at the voice is taken |
+| `expired` | Nobody accepted it in time |
+| `voice_failed` | The voice cannot go on; an `error` with `fatal` came before |
+| `connection_lost` | The connection broke, no sound arrived, or the gateway stopped |
+
+### How the socket closes
+
+| Code | Meaning |
+|---|---|
+| 1000 | A normal end; `closed` said why |
+| 1009 | A message was too large |
+| 1011 | The gateway or its voice failed |
+| 4400 | The first frame was no `hello`, or it came too late |
+| 4401 | The ticket is unknown, used, or too old |
+| 4406 | The gateway does not speak this `version` |
+| 4409 | The talk has a page already |
+
+Before the socket opens, the gateway answers `403` to a page of an origin it
+does not know and `503` when too many connections wait for their `hello`.
+
+To end a talk, send `end` or close the socket with a normal close: the talk ends
+at once. If the connection breaks without a close (a lost network, a page that
+answers no ping for some seconds), it ends with `connection_lost`. A closed talk
+cannot be joined again; make a new one.
+
+### Rules for a client that lasts
+
+- **Ignore what you do not know:** message types, fields, `state`, `code` and
+  `reason` values. New ones are added without a new version. The gateway
+  ignores what it does not know, too.
+- Take the sound format from `ready`.
+- A change that breaks these rules gets a new `version`, and a gateway that does
+  not speak yours closes with 4406.
+
+### Switch it on
+
+In the Helm values:
+
+```yaml
+voiceGateway:
+  enabled: true
+  audioSocket:
+    enabled: true
+    publicUrl: ""          # empty: wss://<the Cockpit's host>/live-audio
+    allowedOrigins: []     # other sites whose pages may connect
+```
+
+A gateway for pages alone needs no `lines` and no Asterisk. In the gateway's
+own configuration file the ways in are a list:
+
+```yaml
+sources:
+  - kind: asterisk         # the phone, as before
+    # …
+  - kind: socket
+    listen: 0.0.0.0:18442
+    public_url: wss://srw.example.com/live-audio
+    allowed_origins: ["https://kiosk.example.com"]
+max_sessions: 10           # optional: talks and calls at once in this gateway
+```
+
+`source:` with a single entry still works. A socket entry has these keys:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `127.0.0.1:18442` | The socket's own port. The API port stays internal |
+| `public_url` | from `listen` | The address a page opens; required when `listen` is `0.0.0.0` |
+| `allowed_origins` | `[]` | Origins (`https://host[:port]`) whose pages may connect, `*` for any. The origin of `public_url` always may. Clients that send no `Origin` header, which is everything but a browser, are not checked: the ticket is what protects a talk |
+| `hello_timeout_s` | 5 | How long a connection may wait with its `hello` |
+| `connect_timeout_s` | 10 | How long an accepted talk waits for its page |
+| `silence_timeout_s` | 5 | How long the page's sound may be missing |
+| `max_message_bytes` | 65536 | The largest message |
+| `max_waiting` | 50 | Connections that have not said `hello` yet |
+| `lead_ms` | 200 | How far the voice is sent ahead of its playback |
+
+A browser gives a page the microphone only over HTTPS or on `localhost`, so
+`public_url` is a `wss://` address in practice.
+
+### Several talks at once
+
+A model server keeps up with only so many talks. Say how many next to each
+stage, and one talk more is refused instead of making all of them stutter:
+
+```yaml
+tts: {base_url: "http://tts.voice.svc:8000/v1", model: my-voice, voice: "10", max_talks: 1}
+```
+
+Empty means no limit. A talk needs a free place at every server of its profile;
+profiles that name the same `base_url` share its places, and the smallest number
+counts. When no place is free, a phone caller hears the busy tone and a new talk
+gets `409 busy`; no job starts. With several profiles the gateway may learn only
+at the accept which one a talk uses, and refuses it then.
+
 ## Privacy
 
 Nothing in the path writes audio to disk: Asterisk loads no file formats and
@@ -226,3 +465,4 @@ for the gateway image's components.
 - The PBX registering to SRW (SRW as the registrar), outbound calls, attended
   transfers.
 - Managing lines in the Cockpit: lines are Helm values for now.
+- Joining a talk over the audio socket again after its connection broke.
