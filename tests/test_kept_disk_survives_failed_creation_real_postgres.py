@@ -661,7 +661,8 @@ async def test_an_empty_disk_that_the_failed_creation_made_goes(db, monkeypatch)
 async def test_files_put_back_under_the_disk_of_a_failed_creation_stay(
     db, monkeypatch, then
 ):
-    """The disk itself names that creation. The person's Delete takes them."""
+    """The disk itself names that creation, and no VM has run on them. Whole Deletes:
+    ``test_session_delete_leaves_a_found_disk_real_postgres``."""
     session, _before = await _kept_by_the_reaper(db, monkeypatch)
     for kind in ("datavolumes", "pvc"):
         del session.cluster.objects[kind, f"agent-vm-{session.owner}-rootdisk"]
@@ -680,7 +681,7 @@ async def test_files_put_back_under_the_disk_of_a_failed_creation_stay(
         session.runs(await session.opens(), files)
         return
     await session.ends(permanent=then == "delete")
-    assert session.disk_uid == (files if then == "end" else None)
+    assert session.disk_uid == files
 
 
 @pytest.mark.asyncio

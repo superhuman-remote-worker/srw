@@ -42,6 +42,10 @@ from orchestrator.services.managed_repository_authority import (
 from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from orchestrator.services.pinned_k8s_effect import PINNED_AUTHORITY_FINALIZER
 from orchestrator.services.session_provisioner import ensure_session_workspace
+from orchestrator.services.session_vm_disk_delete import (
+    leave_a_found_disk,
+    refuse_over_a_found_disk,
+)
 from orchestrator.services.session_workspace_view import (
     REASON_VOLUME_REPLACED,
     released_pod_of_a_wake,
@@ -2451,7 +2455,21 @@ async def _end_thread_flow_owned(
     stateless = thread.get("execution_lane") == "stateless"
     initial_status = thread.get("status")
     initial_stateless_authority: dict[str, Any] | None = None
+    # A Delete that has begun already knows which disk it takes.
+    asks_for_the_disk = (
+        permanent
+        and not stateless
+        and not (
+            thread.get("runtime_retirement_permanent") is True
+            and thread.get("runtime_retirement_authorized_at") is not None
+        )
+    )
 
+    if asks_for_the_disk and not leave_another_claim:
+        # Before anything is written: nothing is stopped or discarded for it.
+        await refuse_over_a_found_disk(
+            thread_id, store=postgres_db, vm_provisioner=vm_provisioner
+        )
     if not stateless and permanent:
         terminal_join = await postgres_db.reserve_pinned_thread_idle_terminal_end(
             thread_id,
@@ -2674,6 +2692,13 @@ async def _end_thread_flow_owned(
                         ),
                     },
                 )
+            if asks_for_the_disk and (leave_another_claim or absence == "proven"):
+                # That proof keeps a disk that it finds.
+                await (
+                    leave_a_found_disk
+                    if leave_another_claim
+                    else refuse_over_a_found_disk
+                )(thread_id, store=postgres_db, vm_provisioner=vm_provisioner)
         retirement = await _begin_pinned_thread_retirement(
             thread_id,
             permanent=permanent,

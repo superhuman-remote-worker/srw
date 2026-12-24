@@ -28,6 +28,7 @@ from orchestrator.services.pinned_agent_authority import (
     reconcile_legacy_pinned_agent_authority,
     release_pinned_warm_binding_protection,
 )
+from orchestrator.services.session_vm_disk_delete import takes_the_disk
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.vm_workspace_recovery_store import (
     acquire_pinned_thread_retirement_cleanup_permit,
@@ -2580,10 +2581,11 @@ class PinnedRetirementOperations:
             if not isinstance(workspace, Mapping) or not isinstance(binding, Mapping):
                 return False
             if captured_vm_identity is not None:
+                purge_disk = permanent and takes_the_disk(context.get("vm"))
                 cleanup = await self._admit_vm_cleanup(
                     thread_id,
                     captured_vm_identity,
-                    purge_disk=permanent,
+                    purge_disk=purge_disk,
                     retirement=retirement,
                 )
                 if cleanup is None:
@@ -2596,7 +2598,7 @@ class PinnedRetirementOperations:
                             captured_vm_identity,
                             ssh_host=captured_vm_identity.ssh_host,
                             ssh_port=captured_vm_identity.ssh_port,
-                            purge_disk=permanent,
+                            purge_disk=purge_disk,
                             entity_type="thread",
                             capture_snapshot=False,
                             **({"stop_without_guest": True} if permanent else {}),
@@ -3025,10 +3027,11 @@ class PinnedRetirementOperations:
                 or vm_identity is None
             ):
                 raise RuntimeError("exact VM cleanup authority is incomplete")
+            purge_disk = permanent and takes_the_disk(vm)
             cleanup = await self._admit_vm_cleanup(
                 thread_id,
                 vm_identity,
-                purge_disk=permanent,
+                purge_disk=purge_disk,
                 retirement=retirement,
             )
             if cleanup is None:
@@ -3040,7 +3043,7 @@ class PinnedRetirementOperations:
                     vm_identity,
                     ssh_host=vm.get("ssh_host"),
                     ssh_port=vm.get("ssh_port"),
-                    purge_disk=permanent,
+                    purge_disk=purge_disk,
                     entity_type="thread",
                     capture_snapshot=False,
                     **({"stop_without_guest": True} if permanent else {}),

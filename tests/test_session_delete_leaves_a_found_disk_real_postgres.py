@@ -1,0 +1,354 @@
+"""A permanent Delete of a Session does not take a disk that is not its own.
+
+Somebody put a volume claim with files under the name of the Session's VM disk. No
+creation of the Session made it, and no VM of the Session ran on it. The Delete is
+refused before it changes anything, and names the claim. Once a VM of the Session
+has run on the disk, it is the Session's own.
+
+Real: PostgreSQL, the End flow that the route calls, the orchestrator and the
+controller, signed answers included. Faked: the Kubernetes API.
+"""
+# ruff: noqa: F811 -- imported pytest fixtures and their parameter names
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from orchestrator import main
+from orchestrator.application import controls
+from orchestrator.services import account_retirement
+from orchestrator.services import vm_provisioner as vm_module
+from orchestrator.services import vm_thread_legacy_absence as legacy
+from tests.test_kept_disk_survives_failed_creation_real_postgres import (
+    Session,
+    _failed,
+    _kept_by_the_reaper,
+    db,  # noqa: F401
+    no_wait,  # noqa: F401
+)
+from tests.test_vm_lifecycle_cleanup_real_postgres import (
+    _schema_applied,  # noqa: F401
+    controller_settings,  # noqa: F401
+    pg_dsn,  # noqa: F401
+    postgres_db_fixture,  # noqa: F401
+    profiled_idle_image_policy,  # noqa: F401
+)
+
+DELETED = {"status": "deleted"}
+
+
+class Home(Session):
+    """The Session of a person, and what the page and the clean-ups can do with it."""
+
+    @property
+    def claim(self):
+        return f"agent-vm-{self.owner}-rootdisk"
+
+    async def flow(self, _thread_id=None, _thread=None, **options):
+        """The body of End and Delete, as the route calls it."""
+        resources = main.app.state.resources
+        operations = controls.stale_agent_detector_dependencies(
+            resources
+        ).thread_retirement_operations()
+        return await operations.end_thread_flow(
+            self.owner,
+            dict(await self.db.get_thread(self.owner)),
+            **{"permanent": True, "force": True, **options},
+        )
+
+    async def refused(self, status, code):
+        """A Delete that is refused leaves everything as it was."""
+        before = dict(await self.db.get_thread(self.owner))
+        objects = copy.deepcopy(self.cluster.objects)
+        clean_ups = await self.clean_ups(self.owner)
+        with pytest.raises(HTTPException) as answer:
+            await self.flow()
+        assert (answer.value.status_code, answer.value.detail["code"]) == (status, code)
+        assert dict(await self.db.get_thread(self.owner)) == before
+        assert self.cluster.objects == objects
+        assert await self.clean_ups(self.owner) == clean_ups
+        return answer.value.detail["message"]
+
+    async def names_the_claim(self):
+        """Twice, as a person clicks. An administrator finds the claim by it."""
+        for _ in range(2):
+            message = await self.refused(409, "vm_disk_unknown")
+            assert self.claim in message and self.disk_uid in message
+
+    def the_disk_vanishes(self):
+        for kind in ("datavolumes", "pvc"):
+            self.cluster.objects.pop((kind, self.claim), None)
+
+    async def writes(self, vm):
+        await self.db.execute(
+            "UPDATE threads SET metadata=jsonb_set(metadata,'{vm}',$2::jsonb) "
+            "WHERE id=$1",
+            UUID(self.owner),
+            json.dumps(vm),
+        )
+
+
+async def _home(db, monkeypatch):
+    """A Session whose VM is gone. Its own disk is there."""
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    session.__class__ = Home
+    resources = main.app.state.resources
+    monkeypatch.setattr(resources, "postgres_db", db)
+    monkeypatch.setattr(
+        resources.session_router, "teardown_route", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(vm_module, "vm_provisioner", session.provisioner)
+    return session, before
+
+
+async def _with_a_found_disk(db, monkeypatch, state, retry="false"):
+    """Its own disk vanished, a start failed, and there are somebody's files now.
+
+    ``failed``: nobody has looked since. ``at_rest``: the sweep has. ``ended``: a
+    person has ended it. ``replaced``: no start was tried, so the record still names
+    its own disk. ``started``: its next VM is there, on that disk, and has not run
+    yet."""
+    session, _before = await _home(db, monkeypatch)
+    session.the_disk_vanishes()
+    if state == "replaced":
+        session.cluster.make_disk(session.owner, str(uuid4()))
+        monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", retry)
+        return session
+    session.repaired = session.breaks("vm")
+    await session.opens()
+    session.cluster.put_claim_back(session.owner)
+    if state != "failed":
+        assert await session.prove(session.owner) == "proven"
+    if state == "ended":
+        await session.ends()
+    if state == "started":
+        session.repaired()
+        session.runs(await session.opens(), session.disk_uid)
+        session.cluster.machines_stop()
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", retry)
+    return session
+
+
+STATES = ["failed", "at_rest", "ended", "started", "replaced"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", ["false", "true"])
+@pytest.mark.parametrize("state", STATES)
+async def test_the_delete_is_refused_and_names_the_claim(
+    db,
+    monkeypatch,
+    state,
+    retry,
+):
+    session = await _with_a_found_disk(db, monkeypatch, state, retry)
+
+    await session.names_the_claim()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", STATES)
+async def test_the_delete_goes_on_when_the_claim_is_gone(
+    db,
+    monkeypatch,
+    state,
+):
+    session = await _with_a_found_disk(db, monkeypatch, state)
+    await session.names_the_claim()
+    if state == "started":
+        # Kubernetes keeps a claim while a VM uses it.
+        await session.flow(permanent=False)
+
+    session.the_disk_vanishes()
+
+    assert await session.flow() == DELETED
+    assert await db.get_thread(session.owner) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", STATES[:4])
+async def test_an_end_goes_on_and_leaves_the_disk(
+    db,
+    monkeypatch,
+    state,
+):
+    session = await _with_a_found_disk(db, monkeypatch, state)
+    files = session.disk_uid
+
+    assert (await session.flow(permanent=False))["status"] == "ended"
+
+    assert session.disk_uid == files
+    await session.names_the_claim()
+
+
+@pytest.mark.asyncio
+async def test_a_disk_on_which_its_vm_has_run_is_its_own(
+    db,
+    monkeypatch,
+):
+    session = await _with_a_found_disk(db, monkeypatch, "at_rest")
+    files = session.disk_uid
+    session.repaired()
+    session.runs(await session.opens(), files)
+    vm = await session.record()
+    await session.writes(vm | {"ssh_verified_at": "2026-12-24T09:00:00+00:00"})
+    session.cluster.machines_stop()
+
+    await session.ends()
+    assert session.disk_uid == files
+
+    assert await session.flow() == DELETED
+    assert session.disk_uid is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", STATES)
+async def test_a_silent_controller_changes_nothing(
+    db,
+    monkeypatch,
+    state,
+):
+    session = await _with_a_found_disk(db, monkeypatch, state)
+
+    def silent(request):
+        raise httpx.ConnectError("no controller", request=request)
+
+    with monkeypatch.context() as once:
+        client = session.provisioner._http_client
+        once.setattr(client, "_transport", httpx.MockTransport(silent))
+        for _ in range(2):
+            message = await session.refused(503, "vm_check_failed")
+            assert "again in a few minutes" in message
+
+    await session.names_the_claim()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", STATES)
+async def test_the_deletion_of_an_account_leaves_the_disk_and_says_so_once(
+    db,
+    monkeypatch,
+    caplog,
+    state,
+):
+    """Nobody can answer a refusal there."""
+    session = await _with_a_found_disk(db, monkeypatch, state)
+    files = session.disk_uid
+    owner = await db.fetchval(
+        "SELECT user_id::text FROM threads WHERE id=$1", UUID(session.owner)
+    )
+    retired = {"user_id": owner}
+    store = SimpleNamespace(
+        get_thread=db.get_thread,
+        retiring_user_active_jobs=AsyncMock(return_value=[]),
+        retiring_user_thread_ids=db.retiring_user_thread_ids,
+    )
+    dependencies = SimpleNamespace(
+        store=store,
+        end_thread_flow=session.flow,
+        cancel_job=None,
+        log=logging.getLogger("tests.account_retirement"),
+    )
+    caplog.clear()
+
+    await account_retirement._end_work(retired, dependencies)
+    await account_retirement._delete_sessions(retired, dependencies)
+
+    assert await db.get_thread(session.owner) is None
+    assert session.disk_uid == files
+    (warning,) = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+        and record.name.startswith("orchestrator.")
+        and session.claim in record.getMessage()
+    ]
+    assert files in warning
+
+
+@pytest.mark.asyncio
+async def test_a_disk_that_comes_after_the_look_is_not_taken(
+    db,
+    monkeypatch,
+):
+    session, _before = await _home(db, monkeypatch)
+    session.the_disk_vanishes()
+    session.breaks("vm")
+    await session.opens()
+    session.the_disk_vanishes()
+    real = legacy.settle_legacy_failed_vm_absence
+    from orchestrator.services import thread_retirement
+
+    async def after_the_look(*args, **kwargs):
+        session.cluster.make_disk(session.owner, str(uuid4()))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(
+        thread_retirement, "settle_legacy_failed_vm_absence", after_the_look
+    )
+    with pytest.raises(HTTPException) as answer:
+        await session.flow()
+
+    assert answer.value.detail["code"] == "vm_disk_unknown"
+    assert session.disk_uid is not None
+    assert (await db.get_thread(session.owner))["runtime_retirement_token"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("made_by", ["nobody", "the_vm_before", "an_older_controller"])
+async def test_what_an_older_version_left(
+    db,
+    monkeypatch,
+    made_by,
+):
+    """v0.6.1 wrote only that a creation had failed. The disk says who made it."""
+    session, before = await _home(db, monkeypatch)
+    session.breaks("never_sent")
+    await session.opens()
+    vm = await _failed(session, before["rootdisk_pvc_uid"])
+    for key in ("replaced_vm", "previous_rootdisk", "rootdisk"):
+        vm.pop(key, None)
+    await session.writes(vm)
+    if made_by == "an_older_controller":
+        # It marked no disk. The clean-up of the VM before names this one.
+        volume = session.cluster.objects["datavolumes", session.claim]
+        volume["metadata"]["annotations"] = {}
+    else:
+        session.the_disk_vanishes()
+        generation = {
+            "nobody": str(uuid4()),
+            "the_vm_before": before["provision_generation"],
+        }[made_by]
+        session.cluster.make_disk(session.owner, generation)
+
+    if made_by == "nobody":
+        await session.names_the_claim()
+        return
+    session.refuses = None
+    assert await session.flow() == DELETED
+    assert session.disk_uid is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", [None, "vm", "never_sent"])
+async def test_its_own_disk_goes_with_it(db, monkeypatch, how):
+    """The ordinary case, and the one after a start that failed."""
+    session, _before = await _home(db, monkeypatch)
+    if how is not None:
+        repaired = session.breaks(how)
+        await session.opens()
+        repaired()
+
+    assert await session.flow() == DELETED
+
+    assert session.disk_uid is None
+    assert await db.get_thread(session.owner) is None

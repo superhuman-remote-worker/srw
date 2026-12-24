@@ -970,27 +970,29 @@ kubectl -n srw delete vm agent-vm-<id>
 After that the Delete of the Job, or the End or Delete of the session, finishes. A
 Job that is resumed gets a new, empty disk.
 
-## A Job can't be deleted: SRW does not know its disk
+## A Job or session can't be deleted: SRW does not know its disk
 
-**Symptom.** Delete of a Job answers `409` with `vm_disk_unknown`: **The job was not
-deleted: the volume claim agent-vm-<id>-rootdisk (UID <uid>) has the name of its disk,
-but SRW does not know whose it is. An administrator has to look at it and delete it,
-with its DataVolume if there is one. Then delete the job again.** The message can also
-name a DataVolume or a VM. Nothing was deleted, and waiting does not help.
+**Symptom.** Delete of a Job or a session answers `409` with `vm_disk_unknown`: **The
+job was not deleted: the volume claim agent-vm-<id>-rootdisk (UID <uid>) has the name of
+its disk, but SRW does not know whose it is. An administrator has to look at it and
+delete it, with its DataVolume if there is one. Then delete the job again.** The message
+can also name a DataVolume or a VM. Nothing was deleted, and waiting does not help.
 
 **Cause.** Mostly somebody put a claim back under that name, for example from a backup.
-No VM of the Job has run on it, and its files may be the only copy.
+No VM of the Job or session has run on it, and its files may be the only copy.
 
 **Fix.** To use the files, press **Resume**: the next VM starts on that disk. From then
-on it is the Job's own disk, and a later Delete deletes it too. Otherwise copy out what
-is needed in a pod of your own that mounts the claim, then delete the disk:
+on it is the Job's or session's own disk, and a later Delete deletes it too. Otherwise
+copy out what is needed in a pod of your own that mounts the claim, then delete the disk:
 
 ```bash
 kubectl -n srw get datavolume,pvc agent-vm-<id>-rootdisk
 kubectl -n srw delete datavolume,pvc agent-vm-<id>-rootdisk --ignore-not-found
 ```
 
-After that the Delete of the Job finishes.
+After that the Delete finishes. **End** of a session leaves such a disk where it is.
+When an account is deleted, its sessions go and such a disk stays: the log of the
+orchestrator names it (`is deleted and leaves`).
 
 ## A Job shows "Workspace start needs attention"
 
