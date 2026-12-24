@@ -767,6 +767,7 @@ async def run_completion_workspace_teardown(
                 from orchestrator.services.vm_legacy_completion_cleanup import (
                     borrows_its_workspace,
                     has_vm_record,
+                    is_over,
                     routes_terminal_vm_to_archive,
                 )
 
@@ -780,7 +781,12 @@ async def run_completion_workspace_teardown(
                         borrows_its_workspace(legacy_job)
                         or routes_terminal_vm_to_archive(legacy_job)
                     ):
-                        raise RuntimeError("the VM of the job is still in use")
+                        raise RuntimeError(
+                            "the VM of a child job is freed by the next clean-up "
+                            "pass, in a few minutes"
+                            if is_over(legacy_job)
+                            else "the VM of the job is still in use"
+                        )
                     cleanup_actions = await _archive_workspace()
                     return {
                         "actions": list(cleanup_actions),

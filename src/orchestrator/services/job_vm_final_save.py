@@ -573,6 +573,13 @@ class JobVMSaveDue(RuntimeError):
     actions: Sequence[str] = ()
 
 
+class JobVMCleanupStuck(RuntimeError):
+    """What an older version left open refuses the clean-up of an ended Job's VM.
+
+    Another try alone does not change that. The text says what it is.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class FreedJobVM:
     """How the release of an ended Job's VM went."""
@@ -805,6 +812,8 @@ async def free_ended_job_vm(
             "active_workspace_access",
         }:
             raise JobVMSaveDue("the job or its files went on: " + cleanup.reason)
+        if cleanup.held_by is not None:
+            raise JobVMCleanupStuck(cleanup.held_by)
         raise RuntimeError("job VM cleanup held for workspace recovery")
     context = await end.context()
     if context.get(

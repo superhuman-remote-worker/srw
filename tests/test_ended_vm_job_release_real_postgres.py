@@ -11,16 +11,20 @@ from __future__ import annotations
 import itertools
 import json
 import time
+from contextlib import suppress
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 
 from orchestrator import main
 from orchestrator.schemas.job_runtime import JobCompleteRequest
 from orchestrator.services import completion_effects
 from orchestrator.services import container_provisioner as container_module
+from orchestrator.services import job_mutation_controls
 from orchestrator.services import vm_legacy_completion_cleanup as legacy
 from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services.completion_teardown_replay import (
@@ -42,6 +46,7 @@ from tests.test_job_completion_endpoint_wrapper import (
 from tests.test_job_end_saves_first_real_postgres import (
     RELEASE,
     Containers,
+    Killed,
     _admissions,
     _archive_route,
     _command,
@@ -74,6 +79,10 @@ from tests.test_vm_workspace_recovery_real_postgres import (
 )
 
 BROAD = "completion_workspace_teardown"
+UNDELIVERED = (
+    "UPDATE jobs SET status='cancelled',"
+    "completion_outcome_kind='blocked_undelivered' WHERE id=$1"
+)
 PURGE = {"purge_disk": True}
 SHAPES = ["stateless", "stateless_upgraded", "pinned", "pinned_upgraded"]
 
@@ -212,6 +221,7 @@ class Ending:
     def controls(self):
         controls = _controls(self.db, self.controller)
         controls.dependencies.archive_and_cleanup_workspace = self.archive
+        controls.dependencies.completion_commands_enabled = lambda: False
         return controls
 
     async def minute_pass(self):
@@ -364,9 +374,18 @@ HELD = {
     "child": "UPDATE jobs SET parent_job_id=$2 WHERE id=$1",
     "borrowed": "UPDATE jobs SET parent_job_id=$2,context=context||"
     "'{\"inherits_parent_workspace\":true}' WHERE id=$1",
-    "ide": "UPDATE jobs SET context=context||"
-    '\'{"ide_session":{"status":"active","restore_type":"vm"}}\' WHERE id=$1',
 }
+STILL_USED = "the VM of the job is still in use"
+CHILD_LATER = (
+    "the VM of a child job is freed by the next clean-up pass, in a few minutes"
+)
+
+
+async def _parent(db):
+    return await db.fetchval(
+        "INSERT INTO jobs(description,status,execution_lane) "
+        "VALUES('parent','processing','pinned') RETURNING id"
+    )
 
 
 @pytest.mark.asyncio
@@ -390,12 +409,7 @@ async def test_what_must_not_be_released(db, monkeypatch, tmp_path, shape, why):
             )
         ]
     elif why in {"child", "borrowed"}:
-        other = [
-            await db.fetchval(
-                "INSERT INTO jobs(description,status,execution_lane) "
-                "VALUES('parent','processing','pinned') RETURNING id"
-            )
-        ]
+        other = [await _parent(db)]
     await _unchecked(db, HELD[why], job.owner, *other)
     before = await _context(db, job.owner)
 
@@ -405,10 +419,82 @@ async def test_what_must_not_be_released(db, monkeypatch, tmp_path, shape, why):
         assert result["actions"] == ["inherited workspace retained by root owner"]
     else:
         assert result["teardown_disposition"] == "retry_pending"
+        assert result["error"] == (CHILD_LATER if why == "child" else STILL_USED)
     assert (job.store.saves, job.controller.deletes) == ([], [])
     assert job.containers.released == []
     assert await _admissions(db, job.owner) == []
     assert await _context(db, job.owner) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["stateless", "pinned"])
+async def test_the_vm_of_a_child_goes_with_the_next_pass(
+    db, monkeypatch, tmp_path, shape
+):
+    job = await _ending(db, monkeypatch, tmp_path, shape)
+    await job.end_without_teardown()
+    await _unchecked(db, HELD["child"], job.owner, await _parent(db))
+    assert (await job.teardown())["error"] == CHILD_LATER
+
+    await job.later()
+
+    assert (job.store.saves, job.controller.deletes) == (["strict"], [PURGE])
+    assert await _open_admissions(db, job.owner) == []
+
+
+async def _opens_the_ide(db, job, *, until):
+    """Somebody has the IDE of the VM open: its connection holds a lease."""
+    await db.merge_ide_session_context(str(job.owner), {"status": "active"})
+    identity = job.controller.identity
+    await _unchecked(
+        db,
+        "INSERT INTO vm_idle_access_leases(id,owner_kind,owner_id,"
+        "provision_generation,vm_uid,kind,claimed_by,expires_at,max_expires_at) "
+        "VALUES(gen_random_uuid(),'job',$1,$2,$3,'ide','tab',"
+        "clock_timestamp()+$4::interval,clock_timestamp()+interval '1 hour')",
+        job.owner,
+        UUID(identity["generation"]),
+        UUID(identity["vm_uid"]),
+        until,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by", ["end", "pass"])
+@pytest.mark.parametrize("stuck", [False, True], ids=["fresh", "stuck"])
+@pytest.mark.parametrize("shape", ["stateless", "pinned"])
+async def test_an_open_ide_keeps_the_vm(db, monkeypatch, tmp_path, shape, stuck, by):
+    """The same rule for the end and for the pass: the lease of its connection."""
+    job = await _ending(db, monkeypatch, tmp_path, shape)
+    await (_stuck(job) if stuck else job.end_without_teardown())
+    before = await _admissions(db, job.owner)
+    await _opens_the_ide(db, job, until=timedelta(minutes=5))
+
+    async def tries():
+        if by == "end":
+            return (await job.teardown())["actions"]
+        await _minutes_pass(db, job.owner)
+        await job.minute_pass()
+
+    assert await tries() in (None, ["vm kept, save is due"])
+    assert (job.store.saves, job.controller.deletes) == ([], [])
+    assert await _admissions(db, job.owner) == before
+
+    # The browser went away, and nobody closed the IDE.
+    await _unchecked(
+        db,
+        "UPDATE vm_idle_access_leases SET expires_at=clock_timestamp() WHERE owner_id=$1",
+        job.owner,
+    )
+    if by == "pass" and shape == "pinned" and not stuck:
+        # The reaper also waits until the IDE is written off.
+        await _unchecked(
+            db, "UPDATE jobs SET context=context-'ide_session' WHERE id=$1", job.owner
+        )
+        await _ticks(db, job.owner, job.reconciler, 1)
+    else:
+        assert await tries() in (None, ["vm released"])
+    assert (job.store.saves, job.controller.deletes) == (["strict"], [PURGE])
 
 
 @pytest.mark.asyncio
@@ -489,6 +575,8 @@ async def test_a_row_that_is_stuck_already_is_freed(
             ["container", "critic", "ide", "vm_before"],
         ),
         ("pinned", "undelivered"),
+        ("pinned", "parent"),
+        ("stateless", "parent"),
     ],
 )
 async def test_what_a_stuck_job_may_have_had(db, monkeypatch, tmp_path, shape, with_it):
@@ -508,12 +596,10 @@ async def test_what_a_stuck_job_may_have_had(db, monkeypatch, tmp_path, shape, w
             job.owner,
         )
     elif with_it == "undelivered":
-        await _unchecked(
-            db,
-            "UPDATE jobs SET status='cancelled',"
-            "completion_outcome_kind='blocked_undelivered' WHERE id=$1",
-            job.owner,
-        )
+        await _unchecked(db, UNDELIVERED, job.owner)
+    elif with_it == "parent":
+        # A child with a VM of its own.
+        await _unchecked(db, HELD["child"], job.owner, await _parent(db))
 
     await job.minute_pass()
 
@@ -561,6 +647,78 @@ async def test_a_stuck_job_waits_for_its_critic(db, monkeypatch, tmp_path):
     assert await _open_admissions(db, job.owner) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["stateless", "pinned"])
+async def test_a_person_deletes_a_stuck_child(db, monkeypatch, tmp_path, shape):
+    job = await _ending(db, monkeypatch, tmp_path, shape)
+    await _stuck(job)
+    await _unchecked(db, HELD["child"], job.owner, await _parent(db))
+
+    await job.delete()
+
+    assert (job.store.saves, job.controller.deletes) == ([], [PURGE])
+    assert await _open_admissions(db, job.owner) == []
+
+
+async def _children(db, parent):
+    """One that works and one that waits for a person, on both lanes, each in a
+    container of its own."""
+    agent = await db.fetchval(
+        "INSERT INTO agents(config_name,hostname,status) "
+        "VALUES('worker_base','child-agent','working') RETURNING id"
+    )
+    for status, lane in itertools.product(
+        ["processing", "waiting_for_reply"], ["pinned", "stateless"]
+    ):
+        await _unchecked(
+            db,
+            "INSERT INTO jobs(description,status,execution_lane,parent_job_id,"
+            "assigned_agent_id,context) VALUES('child',$2,$3,$1,$4,"
+            '\'{"workspace_container":{"status":"ready"}}\')',
+            parent,
+            status,
+            lane,
+            agent if (status, lane) == ("processing", "pinned") else None,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left", ["stuck", "cut_off"])
+@pytest.mark.parametrize("shape", ["stateless", "pinned"])
+async def test_the_children_of_a_job_nobody_cancelled_go_on(
+    db, monkeypatch, tmp_path, shape, left
+):
+    """``cancelled`` is only how an undelivered end is written."""
+    job = await _ending(db, monkeypatch, tmp_path, shape)
+    if left == "stuck":
+        await _stuck(job)
+        await _unchecked(db, UNDELIVERED, job.owner)
+    else:
+        await job.end_without_teardown()
+        await _unchecked(db, UNDELIVERED, job.owner)
+        job.controller.before_delete = AsyncMock(side_effect=Killed)
+        with suppress(Killed):
+            await job.teardown()
+        job.controller.before_delete = None
+        await _minutes_pass(db, job.owner)
+    await _children(db, job.owner)
+    of_the_children = (
+        "SELECT array_agg(j ORDER BY id) FROM jobs j WHERE parent_job_id=$1"
+    )
+    before = await db.fetchval(of_the_children, job.owner)
+    assert len(before) == 4
+    assert [row["id"] for row in await db.list_terminal_vm_cleanup_jobs()] == [
+        str(job.owner)
+    ]
+
+    await job.minute_pass()
+
+    assert await db.fetchval(of_the_children, job.owner) == before
+    if shape == "pinned":
+        assert job.controller.deletes == [PURGE]
+        assert await _open_admissions(db, job.owner) == []
+
+
 TOUCHED = {
     "goes_on": "UPDATE jobs SET status='processing' WHERE id=$1",
     "retires": "UPDATE jobs SET context=jsonb_set(context,'{vm,status}',"
@@ -572,10 +730,24 @@ TOUCHED = {
     "stopped": "INSERT INTO managed_repository_process_zero_receipts(owner_kind,"
     "owner_id,scope,provisioner,runtime_incarnation) SELECT 'job',$1,'vm','vm',"
     "context->'vm'->>'provision_generation' FROM jobs WHERE id=$1",
+    "slept": "INSERT INTO vm_idle_operations(owner_kind,owner_id,phase,episode_id,"
+    "episode_revision,provision_generation,vm_uid,vmi_uid,launcher_uid,pvc_uid,"
+    "retained_kind,closed_at) VALUES('job',$1,'ready',gen_random_uuid(),1,"
+    "gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),"
+    "gen_random_uuid(),'rootdisk',now())",
     "disk_kept_by_name": "UPDATE jobs SET context=jsonb_set(context,"
     "'{vm,workspace_storage}','{}') WHERE id=$1",
     "resumed": "UPDATE jobs SET context=context||'{\"_vm_creation_pending\":true}' "
     "WHERE id=$1",
+}
+WHY = {
+    "goes_on": "the job is not over",
+    "retires": "its VM is not recorded as running",
+    "sent": "a clean-up or a stop was begun under it",
+    "stopped": "its VM was stopped",
+    "slept": "its VM was stopped, slept",
+    "disk_kept_by_name": "its disk belongs to a workspace of its own",
+    "resumed": "a resume or a cancel of it is open",
 }
 
 
@@ -602,7 +774,82 @@ async def test_a_claim_that_may_have_led_to_something_stays(
     )
 
     assert not permit.allowed
+    assert WHY[what] in permit.held_by
     assert await _open_admissions(db, job.owner) == [(BROAD, None)]
+
+
+class Clock:
+    now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", ["slept", "sent"])
+async def test_a_job_that_stays_stuck_is_said_once(
+    db, monkeypatch, tmp_path, caplog, what
+):
+    """It tells what a person can do, and does not stand in front of the others."""
+    clock = Clock()
+    monkeypatch.setattr(job_mutation_controls, "time", clock)
+    job = await _ending(db, monkeypatch, tmp_path, "pinned")
+    await _stuck(job)
+    await _unchecked(db, TOUCHED[what], job.owner)
+    controls = job.controls()
+    caplog.set_level("INFO")
+    pauses = []
+
+    for _ in range(8):
+        said = len(caplog.records)
+        await controls.reconcile_terminal_vm_cleanups()
+        [record] = [
+            record
+            for record in caplog.records[said:]
+            if str(job.owner) in record.getMessage()
+        ]
+        assert record.levelname == ("INFO" if pauses else "WARNING")
+        assert record.exc_info is None
+        assert WHY[what] in record.getMessage()
+        due = controls._stuck_vm_cleanups[str(job.owner)][1]
+        pauses.append((due - clock.now) / 60)
+        clock.now = due - 1
+        assert await controls.reconcile_terminal_vm_cleanups() == 0
+        clock.now = due
+
+    assert pauses == [1, 2, 4, 8, 16, 32, 60, 60]
+    assert await db.list_terminal_vm_cleanup_jobs(without=[str(job.owner)]) == []
+    assert (job.store.saves, job.controller.deletes) == ([], [])
+
+    # What the message asks for.
+    await db.execute(
+        "UPDATE vm_workspace_cleanup_admissions SET completed_at=now(),"
+        "outcome='completed' WHERE owner_id=$1 AND completed_at IS NULL",
+        job.owner,
+    )
+    await job.later()
+
+    assert (job.store.saves, job.controller.deletes) == (["strict"], [PURGE])
+
+
+@pytest.mark.asyncio
+async def test_a_delete_of_a_job_that_stays_stuck_takes_nothing(
+    db, monkeypatch, tmp_path
+):
+    job = await _ending(db, monkeypatch, tmp_path, "stateless_upgraded")
+    await _stuck(job)
+    await _unchecked(db, TOUCHED["sent"], job.owner)
+    await prepare_checkpoint_rows(db, job.owner, checkpoint_count=2)
+
+    for _ in range(2):
+        with pytest.raises(HTTPException) as refused:
+            await job.delete()
+        assert refused.value.status_code == 503
+
+    assert (job.store.saves, job.controller.deletes) == ([], [])
+    assert await checkpoint_row_counts(db, job.owner) == (2, 2, 2)
+    assert await _admissions(db, job.owner) == [(BROAD, None)]
+    assert (await job.row())["status"] == "completed"
 
 
 # --- commands on --------------------------------------------------------------
@@ -628,7 +875,8 @@ async def test_with_commands_on_nothing_changes(db, monkeypatch, tmp_path, shape
         nominated.append(await db.list_terminal_vm_cleanup_jobs())
         return await release(*args, **kwargs)
 
-    if shape == "pinned_upgraded":
+    upgraded = shape.endswith("upgraded")
+    if upgraded:
         monkeypatch.setattr(
             job.containers, "release_workspace", while_the_container_goes
         )
@@ -642,14 +890,13 @@ async def test_with_commands_on_nothing_changes(db, monkeypatch, tmp_path, shape
     )
 
     assert result.state == "done", result
-    upgraded = shape.endswith("upgraded")
     assert result.outcome["actions"] == [
         *["k8s workspace released"] * upgraded,
         "vm released",
     ]
     assert job.archived == 0
-    # The pass of every minute leaves a pinned Job to its command.
-    assert nominated == [[]] * (shape == "pinned_upgraded")
+    # The pass of every minute leaves the Job to its command.
+    assert nominated == [[]] * upgraded
     assert (job.store.saves, job.controller.deletes) == (["strict"], [PURGE])
     # The first one is that of the old container alone.
     assert await _admissions(db, job.owner) == [

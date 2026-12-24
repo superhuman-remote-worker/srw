@@ -435,6 +435,8 @@ class CleanupPermit:
     creation_disposition: Mapping[str, Any] | None = None
     # Set when admission used a reviewed successor instead of the asked ID.
     request_id: UUID | None = None
+    # An older version's open clean-up refuses this one, and why it stays.
+    held_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -661,8 +663,8 @@ async def acquire_vm_cleanup_permit(
                 purges_job_disk=purges_job_disk,
                 store_configured=store_configured,
             )
-        except (ResourceAdmissionError, ValueError, TypeError):
-            return permit
+        except (ResourceAdmissionError, ValueError, TypeError) as exc:
+            return replace(permit, held_by=getattr(exc, "held_by", None))
     bound = bind_vm_cleanup_permit(
         permit,
         request_id=getattr(permit, "request_id", None) or request_id,

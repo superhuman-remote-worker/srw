@@ -7159,6 +7159,7 @@ class PostgresDB:
         *,
         limit: int = 4,
         after_id: str | None = None,
+        without: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         """Nominate shared stateless cancellation and terminal VM cleanup.
 
@@ -7180,6 +7181,8 @@ class PostgresDB:
         One whose end an older version left with a broad claim is nominated on
         both lanes: that claim refuses the reaper too, and the end takes it over.
         While a completion command still runs, a claim like it can be that one's.
+
+        ``without``: Jobs that are left out for now.
         """
         cursor = UUID(after_id) if after_id is not None else None
         async with self.acquire() as conn:
@@ -7190,6 +7193,7 @@ class PostgresDB:
                 FROM jobs j
                 WHERE j.status IN ('completed','failed','cancelled')
                   AND ($2::uuid IS NULL OR j.id > $2::uuid)
+                  AND j.id <> ALL($3::uuid[])
                   AND (j.parent_job_id IS NULL OR
                        j.context->>'inherits_parent_workspace' IS DISTINCT FROM 'true')
                   AND (
@@ -7204,17 +7208,11 @@ class PostgresDB:
                         j.context ? '_job_terminal_vm_cleanup'
                         OR j.context ? '_stateless_cancel_cleanup_pending'
                         OR (
-                            (
-                                (j.status IN ('failed','completed')
-                                 AND j.execution_lane='stateless')
-                                OR (
-                                    (j.status IN ('failed','completed') OR
-                                     j.completion_outcome_kind='blocked_undelivered')
-                                    AND NOT EXISTS (
-                                        SELECT 1 FROM job_completion_sweep_exclusions c
-                                        WHERE c.job_id=j.id
-                                    )
-                                )
+                            (j.status IN ('failed','completed')
+                             OR j.completion_outcome_kind='blocked_undelivered')
+                            AND NOT EXISTS (
+                                SELECT 1 FROM job_completion_sweep_exclusions c
+                                WHERE c.job_id=j.id
                             )
                             AND EXISTS (
                                 SELECT 1 FROM vm_workspace_cleanup_admissions legacy
@@ -7302,6 +7300,7 @@ class PostgresDB:
                 """,
                 max(1, min(int(limit), 25)),
                 cursor,
+                [UUID(job_id) for job_id in without],
             )
         return [dict(row) for row in rows]
 
