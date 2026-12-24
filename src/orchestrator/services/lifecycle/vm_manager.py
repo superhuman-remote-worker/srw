@@ -504,7 +504,7 @@ class VMInstanceManager:
         # ORCHESTRATOR_HAS_TAILNET_ROUTE escape hatch via orchestrator_can_reach
         # (see knowledge-history/done/golden_image_cold_import_fails_inflight_vm_jobs.md §C
         # and vm_ssh_readiness_probe_unroutable_from_orchestrator.md §F4).
-        if inst.metadata.get("disk_goes_with_vm"):
+        if inst.metadata.get("disk_may_go_with_vm"):
             return False
         host = inst.metadata.get("ssh_host")
         if host and not orchestrator_can_reach(host):
@@ -520,15 +520,14 @@ class VMInstanceManager:
 
         "save": try, "wait": the pause after the last failed try has not
         passed, "give_up": the tries are used up, also when the VM answers. A VM
-        whose disk goes with it is never given up: it runs on until a save
-        succeeds or a person deletes the Job.
+        whose disk goes with it, or of which nobody says that it stays, is never
+        given up: it runs on until a save succeeds or a person deletes the Job.
 
         A Job that has not ended waits only when its whole save is due and this
         pass has made enough of them. An ordinary save would free its VM now,
         but the disk would then stay for good: nothing proves later that its
         files were saved.
         """
-        step = "save"
         if not self._is_ended_job(inst):
             if (
                 inst.metadata.get("scope") != "job"
@@ -536,7 +535,7 @@ class VMInstanceManager:
                 or not self._whole_save_is_due(inst)
                 or not await self.is_reachable(inst)
             ):
-                return step
+                return "save"
             return self._save_later(inst)
         if await self.attempts_exhausted(inst):
             takes_disk = False
@@ -544,21 +543,24 @@ class VMInstanceManager:
                 takes_disk = await self._takes_its_disk(inst)
             if takes_disk is False:
                 return "give_up"
-            if takes_disk is None:
-                step = "wait"
-            else:
-                inst.metadata["disk_goes_with_vm"] = True
-                await self._report_unsaved(
-                    inst.bound_to,
-                    "VM of ended job %s stays: its files could not be saved and its "
-                    "disk would go with it. It is tried again; delete the Job to "
-                    "free the VM",
-                    claim=inst.metadata.get("claim_digest"),
-                    reported=inst.metadata.get("unsaved_reported"),
-                )
+            inst.metadata["disk_may_go_with_vm"] = True
+            await self._report_unsaved(
+                inst.bound_to,
+                "VM of ended job %s stays: its files could not be saved and "
+                + (
+                    "its disk would go with it. It is tried again; delete the Job "
+                    "to free the VM"
+                    if takes_disk
+                    else "nobody says whether its disk would go with it. It is "
+                    "tried again. If this lasts, the VM controller may be older "
+                    "than this orchestrator"
+                ),
+                claim=inst.metadata.get("claim_digest"),
+                reported=inst.metadata.get("unsaved_reported"),
+            )
         if time.time() < (inst.metadata.get("save_retry_at") or 0):
-            step = "wait"
-        return self._save_later(inst) if step == "wait" else step
+            return self._save_later(inst)
+        return "save"
 
     @staticmethod
     def _save_later(inst: Instance) -> str:

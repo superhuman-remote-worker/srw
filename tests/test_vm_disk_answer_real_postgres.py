@@ -2,6 +2,7 @@
 recorded from it, and no disk is lost by it."""
 
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,7 +16,12 @@ from orchestrator.services.vm_idle_lifecycle import (
 )
 from orchestrator.services.vm_provisioner import VMTeardownResult
 from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
-from tests.test_job_vm_final_save_real_postgres import _start, _ticks
+from tests.test_job_vm_final_save_real_postgres import (
+    COMMANDS,
+    _ended_job,
+    _start,
+    _ticks,
+)
 from tests.test_vm_idle_lifecycle_real_postgres import _schema
 from tests.test_vm_idle_terminal_review_real_postgres import (
     _quiet_forge,
@@ -31,6 +37,7 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     _switched_off,
     _vm,
     _waiting_job,
+    _warnings,
     controller_settings,  # noqa: F401
     db as _db_fixture,
     pg_dsn,  # noqa: F401
@@ -95,6 +102,42 @@ async def test_a_failed_read_before_a_keep_does_not_forget_the_disk(db):
     await _set_status(db, owner, "completed")
     await _ticks(db, owner, reconciler, 1)
     assert not controller.disk_present
+
+
+@COMMANDS
+@pytest.mark.parametrize("route", [True, False], ids=["reachable", "no_route"])
+async def test_an_ended_job_is_saved_though_nobody_says_whether_its_disk_stays(
+    db, monkeypatch, caplog, commands, route
+):
+    """An older controller never says it. Its VM is saved, not left alone."""
+    owner, _identity, controller = await _ended_job(db)
+    controller.hides = {"rootdisk_outlives_vm"}
+    _manager, reconciler, store = _start(
+        db, controller, commands=commands, reachable=route
+    )
+    store.works = False
+    if not route:
+        monkeypatch.delenv("ORCHESTRATOR_HAS_TAILNET_ROUTE", raising=False)
+        await _set_vm(db, owner, ssh_host="100.64.23.194")
+
+    with caplog.at_level(logging.WARNING):
+        await _ticks(db, owner, reconciler, 8)
+        # Between two tries it waits.
+        await reconciler.tick()
+
+        assert controller.deletes == [] and controller.vm_present
+        # Every try is a whole save, also after the fifth.
+        assert len(store.saves) == (8 if route else 0)
+        assert (await _vm(db, owner))["snapshot_attempts"] == 8
+        [said] = _warnings(caplog, "its files could not be saved")
+        assert str(owner) in said and "older" in said
+
+        store.works = True
+        await _ticks(db, owner, reconciler, 1)
+
+    assert controller.deletes == ([{"purge_disk": True}] if route else [])
+    assert controller.vm_present is not route
+    assert len(_warnings(caplog, "its files could not be saved")) == 1
 
 
 async def _approved(db, monkeypatch, tmp_path):

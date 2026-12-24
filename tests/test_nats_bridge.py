@@ -976,6 +976,21 @@ class TestOnVmLifecycleStatus:
         assert updates["golden_progress"] == "68.19%"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("older_vm", ["agent-vm-job-full", None])
+    async def test_a_wait_for_an_older_vm_is_told_from_the_vm_limit(
+        self, bridge_with_db, mock_db, older_vm
+    ):
+        answer = {"job_id": "job-full", "status": "waiting_capacity"}
+        if older_vm:
+            answer["waits_for_vm"] = older_vm
+
+        await bridge_with_db._on_vm_lifecycle_status(make_msg(answer))
+
+        # None as well: the name of an earlier wait must not stay.
+        updates = mock_db.merge_vm_context.call_args.args[1]
+        assert updates["waits_for_vm"] == older_vm
+
+    @pytest.mark.asyncio
     async def test_non_golden_status_has_no_golden_keys(self, bridge_with_db, mock_db):
         msg = make_msg(
             {

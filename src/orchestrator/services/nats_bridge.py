@@ -851,6 +851,9 @@ class NatsBridge:
             ):
                 if data.get(key) is not None:
                     updates[key] = data[key]
+            if updates["status"] == "waiting_capacity":
+                # The old VM of this name, or None: then the VM cap is full.
+                updates["waits_for_vm"] = data.get("waits_for_vm")
 
             # What the controller ACTUALLY did with the rootdisk, which is not
             # necessarily what we asked for: a controller without
