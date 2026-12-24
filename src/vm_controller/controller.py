@@ -3446,11 +3446,13 @@ class VMController:
         ):
             allowed_runtime = None
             if not vm_already_absent:
-                allowed_runtime = {"vm_name": vm_name, "vm_uid": admitted_vm_uid}
-                if parent_cleanup["intent"].get("purge_disk") is True:
-                    # The Job is deleted for good, and its guest does not answer.
-                    # The machine that still uses the disk goes with this VM.
-                    allowed_runtime |= await self._machine_of(vm_name)
+                # Its own machine still uses the disk, and goes with this VM. A
+                # disk that would go too has an owner, which is refused below.
+                allowed_runtime = {
+                    "vm_name": vm_name,
+                    "vm_uid": admitted_vm_uid,
+                    **await self._machine_of(vm_name),
+                }
             await self._qualify_cancel_retained_rootdisk(
                 job_id,
                 expected_rootdisk_pvc_uid,

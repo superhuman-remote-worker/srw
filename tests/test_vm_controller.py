@@ -9660,25 +9660,26 @@ class TestRenderDiskSize:
         ("off", True),
         ("running", True),
         ("machine_without_launcher", True),
-        ("keeps_the_disk", False),
+        ("disk_of_the_vm", False),
         ("foreign_pod", False),
         ("machine_of_another_vm", False),
         ("launcher_of_another_machine", False),
         ("two_launchers", False),
     ],
 )
-async def test_the_outside_delete_of_a_job_that_is_deleted_for_good(
-    controller, case, sent
+@pytest.mark.parametrize("disk_goes_next", [True, False])
+async def test_the_vm_of_an_ended_job_is_deleted_while_its_machine_runs(
+    controller, case, sent, disk_goes_next
 ):
-    """The disk is used by this VM's own machine, which goes with it.
-
-    A clean-up that keeps the disk still wants it unused, and nobody else may
-    use it in either case.
-    """
+    """The disk is used by this VM's own machine, which goes with it, also when the
+    disk is to stay. Nobody else may use it, and one that would go along with the VM
+    is never taken for one that stays."""
     from uuid import uuid4
 
-    owner, pvc_uid, _dv, pvc = _wire_cancel_retention_disk(controller)
+    owner, pvc_uid, dv, pvc = _wire_cancel_retention_disk(controller)
     name, vm_uid, vmi_uid = f"agent-vm-{owner}", str(uuid4()), str(uuid4())
+    if case == "disk_of_the_vm":
+        dv["metadata"]["ownerReferences"] = [{"kind": "VirtualMachine", "uid": vm_uid}]
     disk = {"claimName": pvc["metadata"]["name"]}
     volumes = [{"name": "root", "persistentVolumeClaim": disk}]
 
@@ -9751,7 +9752,7 @@ async def test_the_outside_delete_of_a_job_that_is_deleted_for_good(
             "intent_digest": "sha256:" + "a" * 64,
             "intent": {
                 "source": "job_terminal_vm_release",
-                "purge_disk": case != "keeps_the_disk",
+                "purge_disk": disk_goes_next,
                 "owner_kind": "job",
                 "owner_id": owner,
             },
@@ -9761,6 +9762,6 @@ async def test_the_outside_delete_of_a_job_that_is_deleted_for_good(
     if sent:
         assert (await delete)["rootdisk"] == "kept"
     else:
-        with pytest.raises(RuntimeError, match="consumers are unproven"):
+        with pytest.raises(RuntimeError, match="consumers are unproven|standalone"):
             await delete
     assert controller.k8s_client.delete_namespaced_custom_object.called is sent
