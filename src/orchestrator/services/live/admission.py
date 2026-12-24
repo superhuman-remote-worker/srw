@@ -39,6 +39,7 @@ from orchestrator.services.live.instructions import (
     find_live_entry,
     idle_instruction,
     live_voice_of,
+    with_briefing,
     with_call_time,
     with_default_voice,
     with_engine_rules,
@@ -65,6 +66,9 @@ class LiveAdmissionDependencies:
     #: Who names the session: ``api`` (a REST caller), ``manifest``, or
     #: ``webhook`` (SRW received it; the row exists already).
     session_origin: str = "api"
+    #: What the page that starts the talk tells the voice; browser_live_talk.md
+    #: §4.1. Empty for every other way in.
+    briefing: str = ""
 
 
 @dataclass
@@ -76,6 +80,8 @@ class LiveAdmission:
     line_voice: str | None = None
     #: What the job froze; read when the job is created.
     voice: LiveVoice | None = None
+    #: What the page that starts the talk tells the voice.
+    briefing: str = ""
 
     @property
     def context_value(self) -> dict[str, Any]:
@@ -97,7 +103,7 @@ class LiveAdmission:
         snapshot = await read_execution(conn, "Job", job_id)
         blob, _policy = srw_snapshot_config(snapshot or {})
         try:
-            voice = frozen_live_voice(blob["agent"])
+            voice = frozen_live_voice(blob["agent"], briefing=self.briefing)
         except LiveVoiceError as exc:
             raise HTTPException(422, str(exc)) from None
         self.voice = with_default_voice(voice, self.line_voice)
@@ -137,7 +143,7 @@ def refuse_session_contradictions(command: Any) -> tuple[str, str] | None:
     return session.connector, session.id
 
 
-def frozen_live_voice(agent: Mapping[str, Any]) -> LiveVoice:
+def frozen_live_voice(agent: Mapping[str, Any], *, briefing: str = "") -> LiveVoice:
     """The voice in a job's frozen ``agent`` configuration.
 
     Also refuses a configuration without phases: a live job has its own
@@ -159,7 +165,7 @@ def frozen_live_voice(agent: Mapping[str, Any]) -> LiveVoice:
         # an expert that is gone or private): say which.
         left_out = "; ".join(str(text) for text in agent[ROSTER_WARNINGS_KEY])
         raise LiveVoiceError(f"{NO_LIVE_VOICE}. While resolving it: {left_out}")
-    return live_voice_of(agent)
+    return live_voice_of(agent, briefing=briefing)
 
 
 async def line_default_voice(db: Any, connector: dict[str, Any]) -> str | None:
@@ -208,6 +214,7 @@ async def prepare_live_session(
         origin=dependencies.session_origin,
         user_id=str(effective_user_id) if effective_user_id else None,
         project_id=str(project_id) if project_id else None,
+        briefing=dependencies.briefing,
     )
 
 
@@ -220,6 +227,7 @@ async def admit_session(
     origin: str,
     user_id: str | None,
     project_id: str | None,
+    briefing: str = "",
 ) -> LiveAdmission:
     """The session of a live job on one of its connectors, for a REST job and
     a Job manifest alike: the connector is a line whose model the job's user
@@ -286,6 +294,7 @@ async def admit_session(
         connector=connector,
         sessions=sessions,
         line_voice=line_voice,
+        briefing=briefing,
     )
 
 
@@ -293,8 +302,8 @@ def handoff_body(
     admission: LiveAdmission, job_id: str, *, now: datetime | None = None
 ) -> dict[str, Any]:
     """What the line's pod accepts the session with; the instructions end
-    with the engine's delegation rules and the call's date and time (``now``,
-    the handoff by default)."""
+    with the engine's delegation rules, the page's briefing and the call's date
+    and time (``now``, the handoff by default)."""
     config = admission.connector.get("config") or {}
     voice = admission.voice
     model = str(config.get("model") or "")
@@ -305,7 +314,10 @@ def handoff_body(
         "model": model,
         "accept": {
             "instructions": with_call_time(
-                with_engine_rules(voice.instructions, model), now
+                with_briefing(
+                    with_engine_rules(voice.instructions, model), admission.briefing
+                ),
+                now,
             ),
             "voice": voice.voice,
         },

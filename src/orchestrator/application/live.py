@@ -6,13 +6,15 @@ from orchestrator.application.resources import ApplicationResources
 from orchestrator.routers.live import LiveDependencies
 from orchestrator.services.connector_refs import resolve_execution_connectors
 from orchestrator.services.live.admission import LiveAdmissionDependencies
+from orchestrator.services.live.gateway import VoiceGatewayClient
 from orchestrator.services.live.inbound import LiveInboundDependencies
 from orchestrator.services.live.pods import LivePodClient
+from orchestrator.services.live.start import LiveStartDependencies
 from orchestrator.services.live.store import LiveSessionStore
 
 
 def live_admission_dependencies(
-    resources: ApplicationResources, *, session_origin: str = "api"
+    resources: ApplicationResources, *, session_origin: str = "api", briefing: str = ""
 ) -> LiveAdmissionDependencies:
     """A live-session job's admission stage (§4.2)."""
     return LiveAdmissionDependencies(
@@ -22,6 +24,7 @@ def live_admission_dependencies(
         ),
         pods=LivePodClient(resources.postgres_db),
         session_origin=session_origin,
+        briefing=briefing,
     )
 
 
@@ -37,6 +40,16 @@ def live_inbound_dependencies(
         pods=LivePodClient(resources.postgres_db),
         tasks=resources.live_tasks,
         admit_as_owner=functools.partial(jobs_composition.create_bench_job, resources),
+    )
+
+
+def live_start_dependencies(resources: ApplicationResources) -> LiveStartDependencies:
+    """A page's start (browser_live_talk.md §4.1): the webhook's admission,
+    asked for by the page and answered by the line's voice gateway."""
+    return LiveStartDependencies(
+        inbound=live_inbound_dependencies(resources),
+        gateway=VoiceGatewayClient(),
+        audio_socket_enabled=resources.settings.live_audio_socket_enabled,
     )
 
 

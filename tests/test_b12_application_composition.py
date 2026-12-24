@@ -227,6 +227,8 @@ def test_importing_the_package_has_no_side_effects():
             "completion_finalizer_inline_delay_seconds",
             2.5,
         ),
+        ({}, "live_audio_socket_enabled", False),
+        ({"LIVE_AUDIO_SOCKET_ENABLED": "true"}, "live_audio_socket_enabled", True),
         ({}, "session_subagent_fanout_lanes", frozenset()),
         (
             {"SESSION_SUBAGENT_FANOUT_LANES": ""},
@@ -266,6 +268,7 @@ def test_deployment_settings_keep_their_environment_contract(
         "OFFICER_AUTO_PULL_RELEASE_ENABLED",
         "COMPLETION_FINALIZER_INLINE_DELAY_SECONDS",
         "SESSION_SUBAGENT_FANOUT_LANES",
+        "LIVE_AUDIO_SOCKET_ENABLED",
     ):
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():

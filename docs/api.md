@@ -373,6 +373,7 @@ is useful for setting automations up from a script or keeping a copy of them.
 | `PATCH /api/automations/{id}` | Changes the fields you send. |
 | `DELETE /api/automations/{id}` | Deletes the automation. Jobs it already started are kept. Returns `204`. |
 | `POST /api/automations/{id}/run-now` | Starts a job now. The schedule is not changed. An optional body `{"prompt": "..."}` replaces the stored prompt for this one job. The run counts toward `max_fires_per_day`; once that limit is reached the answer is `409` and nothing is started. |
+| `POST /api/automations/{id}/live-sessions` | Starts a talk on an automation that answers live sessions, from a page instead of a phone. See [Talk to an automation from a page](#talk-to-an-automation-from-a-page). |
 | `POST /api/automations/{id}/pause` | Stops the schedule. |
 | `POST /api/automations/{id}/resume` | Starts the schedule again from now. |
 | `GET /api/automations/{id}/runs` | Lists the jobs the automation started, newest first, each with its `origin` and, when its expert declares outcomes, the `outcome` it ended with. |
@@ -419,6 +420,67 @@ An automation with an expert from the Cockpit checks each time it fires that
 you can still use that expert. If you cannot, the run fails instead of
 falling back to another expert. To switch a `PATCH` back to a bundled expert,
 send `"expert_id": null` with the new `expert`.
+
+### Talk to an automation from a page
+
+An automation that answers live sessions (`trigger_type: live`) is started by
+a phone call on its line. A page can start the same talk: SRW starts the
+automation's job and answers with the address and the ticket the page
+connects its sound with.
+
+```bash
+curl -sS -X POST "https://api.example.com/api/automations/$AUTOMATION_ID/live-sessions" \
+  -H "Authorization: Bearer $SRW_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: 5d0c1a52" \
+  -d '{"place": "Lobby display", "briefing": "Today: breakfast ends at 10:30."}'
+```
+
+```json
+{
+  "job_id": "0b0f4a4e-…",
+  "session_id": "6b1d2c52-…",
+  "transport": {
+    "type": "websocket",
+    "url": "wss://voice.example.com/live-audio",
+    "version": 1,
+    "ticket": "…"
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `place` | Optional, up to 80 characters. Names the device the talk is held at. It is shown with the talk and stands in the job's description, so that a tool can name the right display. |
+| `briefing` | Optional, up to 4,000 characters. What the page knows right now, for example the day's plan or the open document. The voice answers from it without looking anything up. It is information for the voice, not instructions, and it is kept with the job's record. |
+| `offer` | Only for a line whose voice is GPT-Live (see `live_start` below): the page's WebRTC offer. This version refuses such a start with `501`. |
+
+- You may start a talk where you may use `run-now`: on your own automation or
+  as an editor or owner of its project. The job always belongs to the
+  automation's owner, and the talk counts toward `max_fires_per_day`.
+- Reading a live automation returns `live_start`. `available` says whether a
+  page can start a talk on it now, `offer_required` whether the start needs an
+  `offer`.
+- The ticket opens this one talk's sound. It is valid for a short time and for
+  one connection. Do not store or log it.
+- With an `Idempotency-Key` header (up to 200 characters) a repeated request
+  returns the same job, and the same ticket while no page has connected.
+  Without one, every request starts a talk.
+
+A start that is refused answers with `detail.code` and a sentence in
+`detail.message`. No job exists then, except after `handoff_failed`.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| `409` | `not_live`, `automation_paused`, `no_line`, `no_live_voice_model` | The automation takes no talk: it has another trigger, is paused, or its line or the line's voice is gone. |
+| `409` | `fire_limit` | `max_fires_per_day` is reached. |
+| `409` | `busy` | Every place at the voice is taken. Try again later. |
+| `409` | `audio_socket_off`, `no_audio_socket` | Talks from a page are off in this installation, or its voice gateway is too old for them. |
+| `409` | `offer_required` | The line's voice is GPT-Live and the request had no `offer`. |
+| `409` | `live_start_running`, `idempotency_key_used`, `live_session_over`, `already_connected` | The request repeats an `Idempotency-Key` whose talk is still starting, never started, is over, or has its page connected. |
+| `501` | `webrtc_unavailable` | A GPT-Live line cannot be talked to from a page in this version. |
+| `502` | `handoff_failed` | The job was created and the voice could not take the talk. `detail` also has `job_id` and `session_id`. |
+| `502`, `503` | `gateway_refused`, `gateway_failed`, `gateway_unreachable`, `line_not_ready`, `stopping` | The voice gateway or the line's connector did not answer as it should, or SRW is restarting. |
 
 ## Project officers
 
