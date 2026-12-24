@@ -783,6 +783,38 @@ async def test_an_emptydir_job_is_unchanged(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cluster", ["away_for_a_moment", "none"])
+async def test_a_job_without_a_volume_is_deleted(db, monkeypatch, cluster):
+    """Only the cluster can say that there is no volume. While it does not
+    answer, nothing is deleted and the next click gets through; without a
+    cluster (Docker) there is nothing to ask."""
+    w = await waiting_pod_job(db)
+    save_pods_on(w)
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    controls = await controls_of(db, w)
+    await cancel(db, w, controls)
+    assert w.cluster.resources == {}
+
+    if cluster == "none":
+        monkeypatch.setattr(w.provisioner, "_k8s_available", False)
+        monkeypatch.setattr(w.provisioner, "_core_api", None)
+    else:
+        read = w.provisioner._core_api.read_namespaced_persistent_volume_claim
+        works, read.side_effect = read.side_effect, ApiException(status=500)
+        with pytest.raises(HTTPException) as refused:
+            await delete(db, w, controls)
+        assert (refused.value.status_code, refused.value.detail["code"]) == (
+            503,
+            "job_workspace_releasing",
+        )
+        assert await db.get_job(str(w.job_id)) is not None
+        read.side_effect = works
+
+    assert (await delete(db, w, controls))["status"] == "deleted"
+    assert await db.get_job(str(w.job_id)) is None
+
+
+@pytest.mark.asyncio
 async def test_a_claim_no_pod_ever_used_goes_as_today(
     db,
     monkeypatch,
