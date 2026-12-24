@@ -10,14 +10,17 @@ behind its front. Its entry carries the endpoint URL and a lease token,
 which is the client's bearer; the upstream credential never reaches this
 process. The pod may still be starting when a session binds it, so the
 connect first waits for the front's ``/readyz`` (up to
-:data:`MANAGED_MCP_START_TIMEOUT`), and a pod replaced mid-session (a lost
-pod, a re-pin, a new credential generation) is reconnected transparently
-within a budget (:data:`MANAGED_MCP_RECONNECTS` per
-:data:`MANAGED_MCP_RECONNECT_WINDOW`) instead of the single reconnect a
-remote server gets. When the front refuses the lease (it was revoked or
-expired: a 401, or :data:`LEASE_ENDED_CODE` on a call in flight), the agent
-is told so in plain words and nothing reconnects until the entry carries
-another lease.
+:data:`MANAGED_MCP_START_TIMEOUT`). When the front refuses the lease (it was
+revoked or expired: a 401, or :data:`LEASE_ENDED_CODE` on a call in flight),
+the agent is told so in plain words and nothing reconnects until the entry
+carries another lease.
+
+Any server that goes away while the job or session lives on (a restart, a
+lost pod, a re-pin, a new credential generation) is reconnected by the call
+that notices it, within a budget: :data:`MCP_RECONNECTS` per
+:data:`MCP_RECONNECT_WINDOW`. When nothing answers at once, that call tries
+a second time after :data:`MCP_RECONNECT_PAUSE`; a server gone for longer is
+tried again on the next call.
 
 Every call goes through one path, :meth:`MCPManager._call_session`, and
 every result through one converter, :func:`_render_result`. Text reaches the
@@ -94,9 +97,13 @@ MCP_CALL_TIMEOUT = 60.0
 MANAGED_MCP_START_TIMEOUT = 180.0
 #: Connect, initialize and list tools once the pod is ready.
 MANAGED_MCP_CONNECT_TIMEOUT = 30.0
-#: Reconnects a managed server may use in a sliding window.
-MANAGED_MCP_RECONNECTS = 3
-MANAGED_MCP_RECONNECT_WINDOW = 600.0
+#: Reconnects a server may use in a sliding window. One counts once, however
+#: often it had to be tried.
+MCP_RECONNECTS = 3
+MCP_RECONNECT_WINDOW = 600.0
+#: The wait before a reconnect's second try, for a server that is just
+#: starting again. Short: a person may be waiting for this call's answer.
+MCP_RECONNECT_PAUSE = 2.0
 _READY_POLL_SECONDS = (1.0, 2.0, 3.0, 5.0)
 _TRANSPORTS = REMOTE_TRANSPORTS
 #: JSON-RPC errors that mean the session is gone, not that a tool failed:
@@ -378,8 +385,7 @@ class _ServerHandle:
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     shutdown: asyncio.Event = field(default_factory=asyncio.Event)
     restart_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    reconnected_once: bool = False
-    #: When a managed server reconnected, within the budget's window.
+    #: When the server was reconnected, within the budget's window.
     reconnects: deque[float] = field(default_factory=deque)
     #: The headers (its bearer) a managed server's front refused as a dead
     #: lease; ``None`` while none was refused.
@@ -875,26 +881,20 @@ class MCPManager:
 
     @staticmethod
     def _may_reconnect(handle: _ServerHandle) -> bool:
-        """A remote server reconnects once per runtime; a managed
-        one within its budget, since its pod is replaced on a re-pin, a lost
-        pod or a credential change while the session lives on."""
-        if not handle.managed:
-            return not handle.reconnected_once
+        """Whether the budget has a reconnect left. A server that keeps going
+        away would otherwise cost every call another wait."""
         now = time.monotonic()
-        while (
-            handle.reconnects
-            and now - handle.reconnects[0] > MANAGED_MCP_RECONNECT_WINDOW
-        ):
+        while handle.reconnects and now - handle.reconnects[0] > MCP_RECONNECT_WINDOW:
             handle.reconnects.popleft()
-        return len(handle.reconnects) < MANAGED_MCP_RECONNECTS
+        return len(handle.reconnects) < MCP_RECONNECTS
 
-    async def _restart_server(
-        self,
-        handle: _ServerHandle,
-        *,
-        force: bool = False,
-    ) -> bool:
-        """Reconnect a server, within what it may still use."""
+    async def _restart_server(self, handle: _ServerHandle, *, dead: Any = None) -> bool:
+        """Reconnect a server, within what it may still use.
+
+        ``dead`` is the session a call just failed on. Calls that ran at the
+        same time fail together: the first of them reconnects, the others
+        find another session here and use it.
+        """
         async with handle.restart_lock:
             if self._closing:
                 return False
@@ -902,49 +902,64 @@ class MCPManager:
                 # The same dead lease would be refused again: no reconnect,
                 # no budget spent.
                 return False
-            if not self._may_reconnect(handle):
-                return self._is_live(handle)
-            if not force and self._is_live(handle):
+            if self._is_live(handle) and handle.session is not dead:
                 return True
-
-            old_task = handle.task
-            handle.shutdown.set()
-            if old_task is not None and not old_task.done():
-                try:
-                    # The old transport's own teardown, never a pod start.
-                    await asyncio.wait_for(
-                        asyncio.shield(old_task),
-                        timeout=MCP_CONNECT_TIMEOUT,
-                    )
-                except TimeoutError:
-                    old_task.cancel()
-                    await asyncio.gather(old_task, return_exceptions=True)
-            if handle.refused_lease is not None and not _lease_renewed(handle):
-                # The old connection ended on a refused lease, which its
-                # teardown has now recorded.
+            if not self._may_reconnect(handle):
                 return False
-
-            handle.reconnected_once = True
             handle.reconnects.append(time.monotonic())
 
-            try:
-                handle.config = parse_mcp_config(handle.ds)
-            except ValueError as exc:
-                handle.status = f"unavailable: invalid config ({exc})"
-                handle.tools = []
+            started = time.monotonic()
+            if await self._reopen(handle):
+                return True
+            if handle.refused_lease is not None and not _lease_renewed(handle):
+                # The connection ended on a refused lease, not on a server
+                # that went away: nothing to try again, no budget spent.
+                handle.reconnects.pop()
                 return False
+            if time.monotonic() - started >= MCP_RECONNECT_PAUSE:
+                # That try already gave the server the time (a pod's start, a
+                # server that accepts and stays silent).
+                return False
+            await asyncio.sleep(MCP_RECONNECT_PAUSE)
+            return not self._closing and await self._reopen(handle)
 
-            handle.status = "pending"
+    async def _reopen(self, handle: _ServerHandle) -> bool:
+        """Close the server's connection and open another one: one try."""
+        old_task = handle.task
+        handle.shutdown.set()
+        if old_task is not None and not old_task.done():
+            try:
+                # The old transport's own teardown, never a pod start.
+                await asyncio.wait_for(
+                    asyncio.shield(old_task),
+                    timeout=MCP_CONNECT_TIMEOUT,
+                )
+            except TimeoutError:
+                old_task.cancel()
+                await asyncio.gather(old_task, return_exceptions=True)
+        if handle.refused_lease is not None and not _lease_renewed(handle):
+            # The old connection ended on a refused lease, which its
+            # teardown has now recorded.
+            return False
+
+        try:
+            handle.config = parse_mcp_config(handle.ds)
+        except ValueError as exc:
+            handle.status = f"unavailable: invalid config ({exc})"
             handle.tools = []
-            handle.session = None
-            handle.ready = asyncio.Event()
-            handle.shutdown = asyncio.Event()
-            handle.task = asyncio.create_task(
-                self._run_server(handle),
-                name=f"mcp-owner-{handle.slug}-reconnect",
-            )
-            await self._await_ready(handle)
-            return self._is_live(handle)
+            return False
+
+        handle.status = "pending"
+        handle.tools = []
+        handle.session = None
+        handle.ready = asyncio.Event()
+        handle.shutdown = asyncio.Event()
+        handle.task = asyncio.create_task(
+            self._run_server(handle),
+            name=f"mcp-owner-{handle.slug}-reconnect",
+        )
+        await self._await_ready(handle)
+        return self._is_live(handle)
 
     async def _call_session(
         self,
@@ -1219,6 +1234,7 @@ class MCPManager:
                 except Exception as exc:
                     return failed(exc)
 
+            session = handle.session
             try:
                 return await call_session(kwargs)
             except asyncio.CancelledError:
@@ -1232,8 +1248,10 @@ class MCPManager:
                     # refused too), or the server answered with an error (the
                     # session is alive and the call reached it).
                     return failed(exc)
-                handle.status = f"unavailable: {type(exc).__name__}"
-                if await self._restart_server(handle, force=True):
+                if handle.session is session or handle.session is None:
+                    # Not when a call beside this one has reconnected already.
+                    handle.status = f"unavailable: {type(exc).__name__}"
+                if await self._restart_server(handle, dead=session):
                     try:
                         return await call_session(kwargs)
                     except asyncio.CancelledError:
@@ -1438,15 +1456,21 @@ def _tool_error(handle: _ServerHandle, tool_name: str, detail: str) -> str:
     It starts with ``Error:``, which is how a Session tells a failed call
     from a result. It names the server and the tool, carries the server's
     own words when it answered, and only says to give up on the server
-    when the server is no longer usable. Transport errors are reported by
-    type only, so no URL or credential is echoed.
+    when the server is no longer usable: while it may still be reconnected,
+    the model is told that the next call does so. Transport errors are
+    reported by type only, so no URL or credential is echoed.
     """
     detail = detail.rstrip()
     if not detail.endswith((".", "!", "?", "]", ")")):
         detail += "."
     message = f"Error: MCP tool {handle.name}/{tool_name} failed: {detail}"
     if handle.status != "connected":
-        message += " Continue without this server's tools."
+        if handle.refused_lease is None and MCPManager._may_reconnect(handle):
+            message += (
+                " The server cannot be reached right now; the next call tries it again."
+            )
+        else:
+            message += " Continue without this server's tools."
     return message
 
 

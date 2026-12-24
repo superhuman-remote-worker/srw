@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from agent.tools.mcp import manager as manager_module
 from agent.tools.mcp.manager import MCPManager, parse_mcp_config
 from shared.connectors.builtin import MCP_STDIO_RETIRED
 
@@ -37,6 +38,73 @@ HTTP_ECHO_SERVER = textwrap.dedent(
         return a + b
 
     mcp.run(transport=transport, host="127.0.0.1", port=port)
+    """
+)
+
+#: A server of the older protocol: a handshake, then a session id on every
+#: request, which a restarted server does not know any more (404).
+SESSION_SERVER = textwrap.dedent(
+    """
+    import json, sys, uuid
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    SESSIONS = set()
+    ECHO = {
+        "name": "echo",
+        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def answer(self, code, body=None, **headers):
+            data = json.dumps(body).encode() if body is not None else b""
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            for name, value in headers.items():
+                self.send_header(name.replace("_", "-"), value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self.answer(405)
+
+        def do_DELETE(self):
+            self.answer(200)
+
+        def do_POST(self):
+            message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method, number = message.get("method"), message.get("id")
+            reply = {"jsonrpc": "2.0", "id": number}
+            if method == "initialize":
+                session = uuid.uuid4().hex
+                SESSIONS.add(session)
+                reply["result"] = {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "sessions", "version": "1"},
+                }
+                return self.answer(200, reply, Mcp_Session_Id=session)
+            if self.headers.get("Mcp-Session-Id") not in SESSIONS:
+                known = self.headers.get("Mcp-Session-Id")
+                reply["error"] = {"code": -32600, "message": "no such session"}
+                return self.answer(404 if known else 400, reply)
+            if number is None:
+                return self.answer(202)
+            if method == "tools/list":
+                reply["result"] = {"tools": [ECHO]}
+            elif method == "tools/call":
+                text = "echo: " + message["params"]["arguments"]["text"]
+                reply["result"] = {"content": [{"type": "text", "text": text}]}
+            else:
+                reply["result"] = {}
+            self.answer(200, reply)
+
+    ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
     """
 )
 
@@ -325,7 +393,7 @@ async def test_tool_error_returns_string_not_raise(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reconnect_once_revives_tool(tmp_path):
+async def test_a_reconnect_revives_the_tool(tmp_path):
     async with _echo_server(tmp_path) as (_process, port):
         manager = MCPManager([_http_ds(port)])
         await manager.connect_all()
@@ -342,6 +410,122 @@ async def test_reconnect_once_revives_tool(tmp_path):
             result = await echo.coroutine(text="revived")
 
             assert "echo: revived" in str(result)
-            assert handle.reconnected_once is True
+            assert len(handle.reconnects) == 1
         finally:
             await manager.aclose()
+
+
+class _Server:
+    """An MCP server that can go away and come back at its address."""
+
+    def __init__(self, tmp_path, source: str) -> None:
+        self.script = tmp_path / "server.py"
+        self.script.write_text(source)
+        self.port = _free_port()
+        self.process = None
+
+    async def start(self) -> None:
+        self.process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(self.script),
+            str(self.port),
+            "streamable-http",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await _wait_for_port(self.port)
+
+    async def stop(self) -> None:
+        if self.process is not None and self.process.returncode is None:
+            self.process.kill()
+            await self.process.wait()
+
+
+@asynccontextmanager
+async def _connected_echo(tmp_path, source: str):
+    """A server, and its ``echo`` tool as an agent holds it for a whole job."""
+    server = _Server(tmp_path, source)
+    await server.start()
+    manager = MCPManager([_http_ds(server.port)])
+    try:
+        await manager.connect_all()
+        echo = next(
+            tool
+            for tool in manager.get_langchain_tools()
+            if tool.name.endswith("__echo")
+        )
+        yield server, echo.coroutine, manager._handles[0]
+    finally:
+        await manager.aclose()
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    "source", [HTTP_ECHO_SERVER, SESSION_SERVER], ids=["current", "with-sessions"]
+)
+@pytest.mark.asyncio
+async def test_a_server_that_missed_one_call_answers_the_next(
+    tmp_path, monkeypatch, source
+):
+    """One call into an outage must not cost the job its tools: the server is
+    tried again on the next call."""
+    monkeypatch.setattr(manager_module, "MCP_RECONNECT_PAUSE", 0.05)
+    async with _connected_echo(tmp_path, source) as (server, echo, _):
+        assert "echo: before" in await echo(text="before")
+        await server.stop()
+
+        missed = await echo(text="missed")
+
+        assert missed.startswith("Error: MCP tool Echo Server/echo failed:"), missed
+        assert "the next call tries it again" in missed
+        assert "Continue without" not in missed
+        await server.start()
+        assert "echo: after" in await echo(text="after")
+
+
+@pytest.mark.asyncio
+async def test_a_server_back_within_the_pause_answers_the_same_call(tmp_path):
+    """The first try finds nothing listening. The second, after a short wait,
+    finds the restarted server, and the agent never hears of it."""
+    async with _connected_echo(tmp_path, HTTP_ECHO_SERVER) as (server, echo, _):
+        await server.stop()
+        call = asyncio.create_task(echo(text="patient"))
+        await asyncio.sleep(0.2)
+        await server.start()
+
+        assert "echo: patient" in await call
+
+
+@pytest.mark.asyncio
+async def test_lookups_at_the_same_time_share_one_reconnect(tmp_path):
+    """Both fail on the same lost connection. The second must use the first
+    one's new connection, not close it again."""
+    async with _connected_echo(tmp_path, SESSION_SERVER) as (server, echo, handle):
+        await server.stop()
+        await server.start()
+
+        answers = await asyncio.gather(*(echo(text=str(n)) for n in range(4)))
+
+        assert [a.splitlines()[0] for a in answers] == [f"echo: {n}" for n in range(4)]
+        assert len(handle.reconnects) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_server_may_restart_as_often_as_the_budget_allows(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(manager_module, "MCP_RECONNECT_PAUSE", 0.05)
+    async with _connected_echo(tmp_path, SESSION_SERVER) as (server, echo, _):
+        for number in range(manager_module.MCP_RECONNECTS):
+            await server.stop()
+            await server.start()
+            assert f"echo: {number}" in await echo(text=str(number))
+        await server.stop()
+        await server.start()
+
+        # A server that keeps going away is not reconnected without end, and
+        # the agent is told to do without it.
+        spent = await echo(text="once more")
+
+        assert spent.startswith("Error: ")
+        assert spent.endswith("Continue without this server's tools.")
