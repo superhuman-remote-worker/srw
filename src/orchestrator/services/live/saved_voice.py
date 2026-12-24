@@ -1,7 +1,7 @@
 """The voice a live automation's jobs speak with, before there is a job.
 
 :func:`automation_voice` renders the job the automation would start, as its
-owner, and asks the same functions the start asks (``admission.usable_voice``,
+owner, and asks the same functions the start asks (``line_voices.usable_voice``,
 ``settle_voice``): a voice that is gone, off, restricted or made for another kind
 of line is refused by its name. It is asked when the automation is saved, which
 also refuses texts that cannot fit together (:func:`checked_live_shape`), and
@@ -32,7 +32,6 @@ from orchestrator.services.live.admission import (
     line_model_of,
     settle_voice,
     too_long,
-    usable_voice,
 )
 from orchestrator.services.live.exchange import line_engine
 from orchestrator.services.live.instructions import (
@@ -40,7 +39,17 @@ from orchestrator.services.live.instructions import (
     LiveVoiceError,
     talk_model,
 )
-from orchestrator.services.live.own_voices import no_room_for, voice_warnings
+from orchestrator.services.live.gateway import VoiceGatewayClient
+from orchestrator.services.live.line_voices import (
+    backup_voice,
+    primary_voice,
+    usable_voice,
+)
+from orchestrator.services.live.own_voices import (
+    no_room_for,
+    ready_gateway,
+    voice_warnings,
+)
 from orchestrator.services.live.voices import (
     EXPERTS_VOICE,
     NamedVoice,
@@ -87,9 +96,12 @@ async def automation_voice(
     expert: str,
     expert_id: str | None,
     config_override: Mapping[str, Any] | None,
+    gateway: VoiceGatewayClient | None = None,
 ) -> tuple[LiveVoice | None, NamedVoice | None]:
-    """``(the voice its job would speak with, the voice it names)``.
-    :class:`VoiceRefused` for a voice that cannot speak, and one of
+    """``(the voice its job would speak with, whose it is)``: the one it names,
+    or the installation's primary voice (``voice.primary``), else ``None``: its
+    expert's or its line's. With ``gateway`` a voice of its own must also be one
+    that the line's gateway takes. :class:`VoiceRefused` for a voice that cannot speak, and one of
     :data:`EXPERT_UNAVAILABLE` when the job has no expert to begin with. An
     automation that names no voice is refused for nothing else: whatever more its
     job would be refused for is the job's admission to say, and the first is
@@ -103,20 +115,17 @@ async def automation_voice(
     line_model = line_model_of(connector)
     project_ids = [project_id] if project_id else []
     grants = await resolve_model_grants(db, user_id=owner_id, project_ids=project_ids)
-    inputs: dict[str, Any] = {}
-    named = None
-    if shape.get(VOICE) is not None:
-        named = await usable_voice(
-            db,
-            shape[VOICE],
-            user_id=owner_id,
-            project_id=project_id,
-            line_model=line_model,
-            grants=grants,
+    line = {"line_model": line_model, "grants": grants, "gateway": gateway}
+    inputs = {key: shape[key] for key in (VOICE, VOICE_PROMPT) if shape.get(key)}
+    asked = bool(inputs)
+    if VOICE in inputs:
+        speaker = await usable_voice(
+            db, shape[VOICE], user_id=owner_id, project_id=project_id, **line
         )
-        inputs[VOICE] = named
-    if shape.get(VOICE_PROMPT):
-        inputs[VOICE_PROMPT] = shape[VOICE_PROMPT]
+    else:
+        speaker = await primary_voice(db, **line)
+    if speaker is not None:
+        inputs[VOICE] = speaker
     try:
         selection = await _job_configuration(
             db,
@@ -139,38 +148,68 @@ async def automation_voice(
             **inputs,
         )
         blob, _policy = srw_snapshot_config({"harness_adapter": "srw/v1", **snapshot})
+        if speaker is not None and not speaker.speaks_in(blob["agent"]):
+            speaker = None
         voice = await settle_voice(
             db,
             blob["agent"],
-            named=named,
+            named=speaker,
             line_model=line_model,
             line_voice=await line_default_voice(db, connector),
             grants=grants,
         )
     except LiveVoiceError as exc:
-        if not inputs:
+        if not asked:
             return None, None
         raise VoiceRefused(str(exc)) from None
     except ExpertUnavailable:
         raise
     except HTTPException:
-        if not inputs:
+        if not asked:
             return None, None
         raise
-    return voice, named
+    if gateway is not None and speaker is None and voice.own is not None:
+        # Every other voice of three models was asked for when it was looked up.
+        await ready_gateway(db, gateway, line_model=line_model, label=EXPERTS_VOICE)
+    return voice, speaker
 
 
 async def voice_of(
     db: Any,
     automation: Mapping[str, Any],
     connector: Mapping[str, Any],
-    *,
     shape: Mapping[str, Any] | None = None,
+    *,
+    gateway: VoiceGatewayClient | None = None,
 ) -> LiveVoice | None:
     """The voice a talk on this stored automation speaks with, as
     :func:`automation_voice` says it; ``shape`` instead of its own."""
-    voice, _named = await _stored_voice(db, automation, connector, shape)
+    voice, _speaker = await _stored_voice(db, automation, connector, shape, gateway)
     return voice
+
+
+async def backup_of(
+    db: Any,
+    automation: Mapping[str, Any],
+    connector: Mapping[str, Any],
+    *,
+    gateway: VoiceGatewayClient,
+) -> NamedVoice | None:
+    """The installation's backup voice, if it can speak on this automation's line
+    for its owner."""
+    from orchestrator.services.model_grants import resolve_model_grants
+
+    owner_id = str(automation["owner_id"])
+    project_id = live_jobs_project(
+        await db.get_user(owner_id), automation.get("project_id")
+    )
+    grants = await resolve_model_grants(
+        db, user_id=owner_id, project_ids=[project_id] if project_id else []
+    )
+    backup, _why = await backup_voice(
+        db, line_model=line_model_of(connector), grants=grants, gateway=gateway
+    )
+    return backup
 
 
 async def _stored_voice(
@@ -178,7 +217,9 @@ async def _stored_voice(
     automation: Mapping[str, Any],
     connector: Mapping[str, Any],
     shape: Mapping[str, Any] | None = None,
+    gateway: VoiceGatewayClient | None = None,
 ) -> tuple[LiveVoice | None, NamedVoice | None]:
+    """:func:`automation_voice` of a stored one; ``shape`` instead of its own."""
     owner_id = str(automation["owner_id"])
     return await automation_voice(
         db,
@@ -193,6 +234,7 @@ async def _stored_voice(
             str(automation["expert_id"]) if automation.get("expert_id") else None
         ),
         config_override=automation.get("config_override"),
+        gateway=gateway,
     )
 
 
@@ -200,7 +242,8 @@ async def voice_if_none(
     db: Any, automation: Mapping[str, Any]
 ) -> dict[str, Any] | None:
     """Who speaks when this automation names no voice, and why: ``from``
-    ``expert`` (the voice its expert brings) or ``line`` (the line's model).
+    ``expert`` (the voice its expert brings), ``default`` (the installation's
+    primary voice) or ``line`` (the line's model).
     ``problem`` says why that one cannot speak, and then it has no name. ``None``
     when its job would be refused for another reason (its expert has no live
     entry) or the line is gone."""
@@ -208,7 +251,7 @@ async def voice_if_none(
     if connector is None:
         return None
     try:
-        voice = await voice_of(db, automation, connector, shape={})
+        voice, speaker = await _stored_voice(db, automation, connector, {})
     except (VoiceRefused, *EXPERT_UNAVAILABLE) as exc:
         return {"from": "expert", "name": None, "model": None, "problem": str(exc)}
     except Exception:
@@ -221,13 +264,16 @@ async def voice_if_none(
         return None
     line_model = line_model_of(connector)
     speaks = "line" if voice.model is None else "expert"
+    if speaker is not None:
+        speaks = "default"
     _engine, problem = await line_engine(db, line_model)
     if problem is not None:
         return {"from": speaks, "name": None, "model": None, "problem": problem}
     model = talk_model(line_model, voice)
     return {
         "from": speaks,
-        "name": await speaks_as(db, voice, model),
+        "name": (speaker.name if speaker is not None else None)
+        or await speaks_as(db, voice, model),
         "model": model,
         "problem": None,
     }
@@ -245,13 +291,13 @@ async def read_voice(db: Any, automation: Mapping[str, Any]) -> dict[str, Any]:
 async def _no_room(db: Any, automation: Mapping[str, Any]) -> str | None:
     connector = await db.get_datasource(str(automation.get("trigger_connector_id")))
     try:
-        voice, named = await _stored_voice(db, automation, connector or {})
+        voice, speaker = await _stored_voice(db, automation, connector or {})
     except Exception:
         # A voice that is gone is a refusal, which the start of a talk tells.
         return None
     if voice is None:
         return None
-    label = named.label if named is not None else EXPERTS_VOICE
+    label = speaker.label if speaker is not None else EXPERTS_VOICE
     return await no_room_for(db, voice.own, voice.instructions, label=label)
 
 
@@ -270,7 +316,7 @@ async def checked_live_shape(
     not break. 422 names what cannot run."""
     checked = dict(shape)
     try:
-        voice, named = await automation_voice(
+        voice, speaker = await automation_voice(
             db,
             shape,
             owner_id=owner_id,
@@ -280,7 +326,8 @@ async def checked_live_shape(
             expert_id=expert_id,
             config_override=config_override,
         )
-        if voice is not None and voice.cut and (named or shape.get(VOICE_PROMPT)):
+        asked = shape.get(VOICE) or shape.get(VOICE_PROMPT)
+        if voice is not None and voice.cut and asked:
             raise too_long(voice, shape.get(VOICE_PROMPT))
     except VoiceRefused as exc:
         raise exc.answer() from None
@@ -291,8 +338,8 @@ async def checked_live_shape(
         if named_one or isinstance(exc, ExpertUnavailable):
             raise HTTPException(422, str(exc)) from None
         return checked
-    if named is not None:
-        checked[VOICE] = named.expert_id or shape[VOICE]
+    if shape.get(VOICE) is not None and speaker is not None:
+        checked[VOICE] = speaker.expert_id or shape[VOICE]
     return checked
 
 
@@ -346,6 +393,7 @@ __all__ = [
     "VOICE",
     "VOICE_PROMPT",
     "automation_voice",
+    "backup_of",
     "checked_live_shape",
     "live_jobs_project",
     "read_voice",

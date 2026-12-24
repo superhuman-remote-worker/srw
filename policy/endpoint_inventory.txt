@@ -48,6 +48,7 @@ POST   /api/admin/projects/{project_id}/officer/runtime-verification            
 POST   /api/admin/projects/{project_id}/officer/runtime-verification/{plan_id}/{action} pat=admin           admin:_require_admin
 GET    /api/admin/providers/codex/availability                                          pat=admin           admin:_require_admin
 GET    /api/admin/providers/defaults                                                    pat=admin           admin:_require_admin
+GET    /api/admin/providers/defaults/live-voices                                        pat=admin           admin:_require_admin
 PUT    /api/admin/providers/defaults/{kind}                                             pat=admin           admin:_require_admin
 GET    /api/admin/providers/endpoints                                                   pat=admin           admin:_require_admin
 POST   /api/admin/providers/endpoints                                                   pat=admin           admin:_require_admin

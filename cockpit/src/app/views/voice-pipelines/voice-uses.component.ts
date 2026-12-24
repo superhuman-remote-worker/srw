@@ -3,7 +3,7 @@ import {RouterLink} from '@angular/router';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {VoiceUse} from '../../core/models/voice.model';
 
-/** The automations and experts that name a voice, each a link to where another one is chosen. */
+/** What names a voice: automations and experts, each a link to where another one is chosen, and system defaults. */
 @Component({
   selector: 'app-voice-uses',
   standalone: true,
@@ -21,6 +21,9 @@ import {VoiceUse} from '../../core/models/voice.model';
             @case ('expert') {
               <span class="type">{{ 'voicePipelines.uses.type.expert' | transloco }}</span>
               <a [routerLink]="['/experts', use.id]">{{ use.label }}</a>
+            }
+            @case ('default') {
+              <span class="type">{{ 'voicePipelines.uses.type.default' | transloco }}</span> {{ use.label }}
             }
             @default { <span class="type">{{ use.type }}</span> {{ use.label }} }
           }
