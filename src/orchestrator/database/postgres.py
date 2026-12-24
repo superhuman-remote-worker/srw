@@ -15697,6 +15697,8 @@ class PostgresDB:
             "jobs": [
                 # The disk of its VM was kept: nobody proved its files saved.
                 "context #>> '{vm,rootdisk}' IS DISTINCT FROM 'kept'",
+                # The volume of its container was kept, for the same reason.
+                "context #>> '{final_save,state}' IS DISTINCT FROM 'due'",
             ],
             "threads": [
                 # Its End is not finished.

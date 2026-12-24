@@ -346,6 +346,8 @@ async def test_a_resume_at_the_same_moment_wins(db, entity_type, status):
         ("jobs", {"snapshot": {**ARCHIVE, "pinned": True}}),
         # The files on that disk are not proven saved.
         ("jobs", {"vm": {"status": "deleted", "rootdisk": "kept"}}),
+        # Nor those on the volume of its container.
+        ("jobs", {"final_save": {"state": "due", "pvc_uid": str(uuid4())}}),
         ("threads", {"ended": RECENTLY}),
         ("threads", {"ended": None}),
         ("threads", {"snapshot": {**ARCHIVE, "pinned": True}}),

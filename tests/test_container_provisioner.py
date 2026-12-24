@@ -3929,6 +3929,7 @@ class TestRecreatedWorkspaceVolume:
     ):
         store = db()
         provisioner = self._provisioner(monkeypatch, pvc_enabled=False, db=store)
+        provisioner.read_volume_claim = AsyncMock(return_value=("gone", None))
         answer = await provisioner._recreated_workspace_volume(
             WorkspaceOwner.job(_SAVED_JOB),
             operation_kind=operation_kind,
@@ -3938,6 +3939,45 @@ class TestRecreatedWorkspaceVolume:
         assert answer is expected
         if reads is not None:
             assert store.reads == reads
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("claim", "expected"),
+        [("present", True), ("deleting", None), ("replaced", None), ("unknown", None)],
+    )
+    async def test_a_job_goes_on_with_the_claim_its_end_kept(
+        self, monkeypatch, claim, expected
+    ):
+        """Its files are not saved. One read that fails is no answer."""
+        from orchestrator.services.container_provisioner import (
+            WorkspaceRuntimeAuthorityError,
+        )
+
+        store = _SavedJobWorkspaceDB(
+            workspace=_LET_GO_JOB_WORKSPACE,
+            intent=_cleanup_intent(
+                pvc_uid=_TEST_RESOURCE_UID, policy="terminal_reclaim"
+            ),
+        )
+        provisioner = self._provisioner(monkeypatch, pvc_enabled=False, db=store)
+        provisioner.read_volume_claim = AsyncMock(return_value=(claim, None))
+
+        async def volume():
+            return await provisioner._recreated_workspace_volume(
+                WorkspaceOwner.job(_SAVED_JOB),
+                operation_kind="create",
+                stateless_creation_generation=None,
+                operation_id=None,
+            )
+
+        if claim == "unknown":
+            with pytest.raises(WorkspaceRuntimeAuthorityError):
+                await volume()
+        else:
+            assert await volume() is expected
+        provisioner.read_volume_claim.assert_awaited_once_with(
+            WorkspaceOwner.job(_SAVED_JOB), pvc_uid=_TEST_RESOURCE_UID
+        )
 
 
 @pytest.mark.asyncio
@@ -8305,6 +8345,17 @@ class TestWorkspaceNamedResourceAuthority:
     POD_UID = "66666666-7777-4888-8999-aaaaaaaaaaaa"
     RESOURCE_UID = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
 
+    @pytest.fixture(autouse=True)
+    def saves(self, monkeypatch):
+        """What the end of a job records about its volume needs PostgreSQL:
+        ``test_job_final_save_real_postgres.py``. Here: that it is asked."""
+        from orchestrator.services import container_provisioner as module
+
+        saves = AsyncMock(return_value=None)
+        monkeypatch.setattr(module, "last_claim", AsyncMock(return_value="a-claim"))
+        monkeypatch.setattr(module, "prove_and_record_final_save", saves)
+        return saves
+
     @classmethod
     def _provisioner(cls):
         from orchestrator.services.container_provisioner import ContainerProvisioner
@@ -9134,7 +9185,7 @@ class TestWorkspaceNamedResourceAuthority:
 
     @pytest.mark.asyncio
     async def test_job_capture_is_quiesced_before_a_strict_snapshot(
-        self, job_end_quiesce
+        self, job_end_quiesce, saves
     ):
         p, identity = self._live_release(events=job_end_quiesce.events)
 
@@ -9156,6 +9207,11 @@ class TestWorkspaceNamedResourceAuthority:
         ]
         p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
             **self._job_end_capture_kwargs(strict_terminal=True)
+        )
+        [save] = saves.await_args_list
+        assert (save.kwargs["pvc_uid"], save.kwargs["runtime_incarnation"]) == (
+            self.RESOURCE_UID,
+            self.POD_UID,
         )
 
     @pytest.mark.asyncio
@@ -10456,6 +10512,19 @@ class TestLeftoverWorkspaceClaim:
     UNRECORDED = "88888888-9999-4aaa-8bbb-cccccccccccc"
     LOGGER = "orchestrator.services.container_provisioner"
 
+    @pytest.fixture(autouse=True)
+    def the_files_of_a_job_are_saved(self, monkeypatch):
+        """Otherwise its claim stays: ``test_job_final_save_real_postgres.py``."""
+        from orchestrator.services import container_provisioner as module
+
+        for name, answer in (
+            ("last_pod_on_claim", None),
+            ("claim_was_never_used", False),
+            ("volume_delete_allowed", "delete"),
+            ("drop_final_save", True),
+        ):
+            monkeypatch.setattr(module, name, AsyncMock(return_value=answer))
+
     @staticmethod
     def _provisioner(db):
         from orchestrator.services.container_provisioner import ContainerProvisioner
@@ -10479,6 +10548,11 @@ class TestLeftoverWorkspaceClaim:
         return TestStrictStatelessWorkspaceCreation._claim(
             p, owner=owner, uid=cls.RECORDED, deleting=deleting
         )
+
+    @staticmethod
+    def _reads_before_the_delete(owner, claim):
+        """One more for a job: whether the claim may go is asked of itself."""
+        return [claim] * (3 if owner.kind == "job" else 2)
 
     @staticmethod
     def _messages(caplog, *, at_least):
@@ -10521,7 +10595,7 @@ class TestLeftoverWorkspaceClaim:
         claim = self._claim(p, owner)
         p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
             TestWorkspaceNamedResourceAuthority._pvc_reads(
-                claim, claim, ApiException(status=404)
+                *self._reads_before_the_delete(owner, claim), ApiException(status=404)
             )
         )
 
@@ -10624,7 +10698,10 @@ class TestLeftoverWorkspaceClaim:
         deleting = self._claim(p, owner, deleting=True)
         p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
             TestWorkspaceNamedResourceAuthority._pvc_reads(
-                claim, claim, deleting, deleting, ApiException(status=404)
+                *self._reads_before_the_delete(owner, claim),
+                deleting,
+                deleting,
+                ApiException(status=404),
             )
         )
         sleep = AsyncMock()

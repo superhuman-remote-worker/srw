@@ -126,6 +126,7 @@ from orchestrator.services.workspace_startup_gate import (
 )
 from orchestrator.services.snapshot_service import (
     SnapshotStoreUnreachable,
+    _terminal_generation_name,
     snapshot_store_unreachable,
 )
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
@@ -133,6 +134,17 @@ from orchestrator.services.managed_repository_process_retirement import (
     retire_managed_repository_processes,
 )
 from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
+from orchestrator.services.job_final_save import (
+    claim_was_never_used,
+    drop_final_save,
+    final_save_from_context,
+    last_claim,
+    last_pod_on_claim,
+    lock_job,
+    prove_and_record_final_save,
+    volume_delete_allowed,
+)
+from orchestrator.services.job_vm_final_save import store_is_configured
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
 from orchestrator.services.job_workspace_restore_record import (
     VOLUME_REPLACED_MESSAGE,
@@ -405,6 +417,12 @@ _SHARED_RESOURCE_REFUSED = SharedResourceDeletionOutcome("refused")
 # Owner decision; k3d: claim gone < 1 s after its delete.
 _TERMINAL_PVC_ABSENCE_WAIT_SECONDS: float = 10.0
 _TERMINAL_PVC_ABSENCE_POLL_SECONDS: float = 0.5
+# The Pod that saves the volume of an ended job. It has this label, whose value
+# is the job's id, and not the ``srw/job-id`` of the job's own workspace.
+JOB_SAVE_POD_LABEL = "srw/save-for-job"
+_SAVE_POD_GRACE_SECONDS = 10
+_SAVE_POD_ABSENCE_WAIT_SECONDS: float = 60.0
+_SAVE_POD_POLL_SECONDS: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -1083,6 +1101,11 @@ def _env_flag(name: str, default: bool) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _job_save_pod_name(owner: WorkspaceOwner) -> str:
+    """The Pod that saves the volume of the ended job ``owner``."""
+    return f"workspace-save-{owner.id[:12]}"
 
 
 def _pvc_name_for(owner: WorkspaceOwner) -> str:
@@ -2028,14 +2051,31 @@ class ContainerProvisioner:
         )
         if not callable(read_intent):
             return None
-        return _saved_volume_of_cleanup(
-            await read_intent(
-                owner.id,
-                owner_kind="job",
-                scope="workspace_container",
-                runtime_incarnation=str(runtime),
-            )
+        intent = await read_intent(
+            owner.id,
+            owner_kind="job",
+            scope="workspace_container",
+            runtime_incarnation=str(runtime),
         )
+        volume = _saved_volume_of_cleanup(intent)
+        if (
+            volume is None
+            and not self._pvc_enabled
+            and isinstance(intent, Mapping)
+            and intent.get("result_kind") == "settled"
+            and intent.get("pvc_uid") is not None
+        ):
+            # The job ended, and its claim was kept because its files are not
+            # saved: the job goes on with them, whatever the setting says now.
+            state, _ = await self.read_volume_claim(
+                owner, pvc_uid=str(intent["pvc_uid"])
+            )
+            if state == "unknown":
+                raise WorkspaceRuntimeAuthorityError(
+                    "the job's kept volume claim could not be read"
+                )
+            return True if state == "present" else None
+        return volume
 
     async def _ide_creation_plan(
         self,
@@ -10251,6 +10291,14 @@ class ContainerProvisioner:
                 observed_uid,
             )
             return False
+        if (
+            owner.kind == "job"
+            and uid is not None
+            and uid not in recorded
+            and await last_pod_on_claim(self._db, job_id=owner.id, pvc_uid=uid)
+        ):
+            # Kept by an earlier end of the job, for its save.
+            recorded = recorded | {uid}
         if uid is None or uid not in recorded:
             logger.warning(
                 "The workspace of %s %s is not removed yet: a volume claim %s "
@@ -10262,6 +10310,9 @@ class ContainerProvisioner:
                 observed_uid,
             )
             return False
+        decision = await self._job_volume_decision(owner, pvc_uid=uid)
+        if decision != "delete":
+            return decision == "keep"
         outcome = await self._delete_pvc_outcome(
             name,
             expected_owner=owner,
@@ -10270,6 +10321,8 @@ class ContainerProvisioner:
         )
         if not outcome.captured_absent:
             return False
+        if owner.kind == "job":
+            await drop_final_save(self._db, job_id=owner.id, pvc_uid=uid)
         logger.warning(
             "Deleted the volume claim %s (UID %s) of %s %s with its workspace: "
             "an earlier Pod of this workspace used it, and the last Pod ran "
@@ -10280,6 +10333,271 @@ class ContainerProvisioner:
             owner.id,
         )
         return True
+
+    async def _job_volume_decision(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        pvc_uid: str,
+        runtime_incarnation: str | None = None,
+    ) -> Literal["delete", "keep", "retry"]:
+        """Whether a clean-up may delete the volume claim of an ended job.
+
+        ``delete`` says only that no file on it is missing in the store, or
+        that there is no such claim; the delete itself still checks the claim.
+        Without ``runtime_incarnation`` it is about the last Pod that the
+        job's records name with the claim. The claim of a session is not
+        asked about here.
+        """
+
+        if owner.kind != "job" or self._db is None:
+            return "delete"
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=_pvc_name_for(owner),
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            return "delete" if getattr(error, "status", None) == 404 else "retry"
+        metadata = claim.metadata
+        if str(metadata.uid) != pvc_uid or metadata.deletion_timestamp is not None:
+            return "delete"
+        annotations = getattr(metadata, "annotations", None) or {}
+        if await claim_was_never_used(
+            self._db,
+            job_id=owner.id,
+            pvc_uid=pvc_uid,
+            made_by=annotations.get(WORKSPACE_CREATION_RESERVATION_ANNOTATION),
+        ):
+            return "delete"
+        decision = await volume_delete_allowed(
+            self._db,
+            job_id=owner.id,
+            pvc_uid=pvc_uid,
+            runtime_incarnation=runtime_incarnation
+            or await last_pod_on_claim(self._db, job_id=owner.id, pvc_uid=pvc_uid),
+            store_configured=store_is_configured(self._snapshot_service),
+        )
+        if decision == "keep":
+            logger.info(
+                "Volume claim %s (UID %s) of ended job %s stays until its files "
+                "are saved",
+                _pvc_name_for(owner),
+                pvc_uid,
+                owner.id,
+            )
+        return decision
+
+    async def reclaim_kept_job_volume(
+        self, owner: WorkspaceOwner, *, without_save: bool = False
+    ) -> bool:
+        """Delete the volume claim that the end of a job kept, once it may go.
+
+        True: no claim of the job is left, and neither is the record about it.
+        The claim goes when the save on record is of exactly this claim, or
+        with ``without_save``: a person deletes the job for good, and its files
+        with it. False, and nothing is done, for a claim that may not go, and
+        while a Pod, a clean-up or a creation of the job's workspace is there:
+        the running clean-up deletes the claim itself.
+        """
+
+        if owner.kind != "job" or self._db is None:
+            return False
+        if not self._k8s_available:
+            job = await self._db.get_job(owner.id)
+            return final_save_from_context((job or {}).get("context")) is None
+        async with self._workspace_mutation_guard(
+            owner, scope="workspace_container"
+        ) as owned:
+            return owned and await self._reclaim_kept_job_volume_guarded(
+                owner, without_save=without_save
+            )
+
+    async def _reclaim_kept_job_volume_guarded(
+        self, owner: WorkspaceOwner, *, without_save: bool
+    ) -> bool:
+        name = _pvc_name_for(owner)
+        pvc_uid: str | None = None
+        going = False
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=name,
+                namespace=self._namespace,
+            )
+            if await self._claim_is_foreign(owner, claim):
+                self._log_other_claim_left(owner)
+            else:
+                pvc_uid = str(claim.metadata.uid)
+                going = claim.metadata.deletion_timestamp is not None
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                return False
+        if pvc_uid is not None and not going:
+            self._require_stateless_pvc_identity(
+                claim, owner=owner, pvc_name=name, allow_any_storage_class=True
+            )
+            async with self._db.acquire() as conn, conn.transaction():
+                if not await self._kept_job_volume_may_go(
+                    conn, owner, pvc_uid=pvc_uid, without_save=without_save
+                ):
+                    return False
+        if not await self._remove_job_save_pod_guarded(owner):
+            return False
+        if pvc_uid is not None and not going:
+            # The job's row stays locked until the cluster took the delete: a
+            # Resume comes before it, and the claim stays, or after it.
+            async with self._db.acquire() as conn, conn.transaction():
+                if not await self._kept_job_volume_may_go(
+                    conn, owner, pvc_uid=pvc_uid, without_save=without_save
+                ):
+                    return False
+                try:
+                    await self._bounded_kubernetes_mutation(
+                        self._core_api.delete_namespaced_persistent_volume_claim,
+                        name=name,
+                        namespace=self._namespace,
+                        body={"preconditions": {"uid": pvc_uid}},
+                    )
+                except Exception as error:
+                    if getattr(error, "status", None) != 404:
+                        logger.info(
+                            "Volume claim %s of ended job %s could not be deleted "
+                            "(%s); it is tried again",
+                            name,
+                            owner.id,
+                            type(error).__name__,
+                        )
+                        return False
+        if pvc_uid is not None and not await self._job_claim_is_gone(owner, pvc_uid):
+            return False
+        await drop_final_save(self._db, job_id=owner.id)
+        if pvc_uid is not None:
+            logger.info(
+                "Volume claim %s of ended job %s deleted: %s",
+                name,
+                owner.id,
+                "a person deleted the job" if without_save else "its files are saved",
+            )
+        return True
+
+    async def _kept_job_volume_may_go(
+        self,
+        conn: Any,
+        owner: WorkspaceOwner,
+        *,
+        pvc_uid: str,
+        without_save: bool,
+    ) -> bool:
+        """Asked with the job's row locked by the transaction of ``conn``."""
+
+        job = await lock_job(conn, owner.id)
+        if job is None:
+            return False
+        save = job.final_save
+        if not without_save and not (
+            job.ended
+            and save is not None
+            and save.state == "saved"
+            and save.pvc_uid == pvc_uid
+        ):
+            return False
+        return await self._job_workspace_is_quiet(conn, owner)
+
+    async def _job_workspace_is_quiet(self, conn: Any, owner: WorkspaceOwner) -> bool:
+        """No Pod of the job's workspace is there, and no clean-up or creation
+        of it is open."""
+
+        if await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='job' AND owner_id=$1 AND scope='workspace_container' "
+            "AND settled_at IS NULL) OR EXISTS(SELECT 1 "
+            "FROM managed_repository_workspace_creation_reservations "
+            "WHERE owner_kind='job' AND owner_id=$1 AND scope='workspace_container' "
+            "AND settled_at IS NULL)",
+            UUID(owner.id),
+        ):
+            return False
+        try:
+            await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            return getattr(error, "status", None) == 404
+        return False
+
+    async def _job_claim_is_gone(self, owner: WorkspaceOwner, pvc_uid: str) -> bool:
+        """Whether the deleted claim is gone, within a short wait."""
+
+        polls = math.ceil(
+            _TERMINAL_PVC_ABSENCE_WAIT_SECONDS / _TERMINAL_PVC_ABSENCE_POLL_SECONDS
+        )
+        for poll in range(polls + 1):
+            if poll:
+                await asyncio.sleep(_TERMINAL_PVC_ABSENCE_POLL_SECONDS)
+            state, _ = await self.read_volume_claim(owner, pvc_uid=pvc_uid)
+            if state in ("gone", "replaced"):
+                return True
+        return False
+
+    async def remove_job_save_pod(self, owner: WorkspaceOwner) -> bool:
+        """Remove the Pod that saves the volume of an ended job. True: no such
+        Pod is left."""
+
+        if owner.kind != "job" or not self._k8s_available:
+            return False
+        async with self._workspace_mutation_guard(
+            owner, scope="workspace_container"
+        ) as owned:
+            return owned and await self._remove_job_save_pod_guarded(owner)
+
+    async def _remove_job_save_pod_guarded(self, owner: WorkspaceOwner) -> bool:
+        """:meth:`remove_job_save_pod` for who holds the owner's guard."""
+
+        name = _job_save_pod_name(owner)
+        polls = math.ceil(_SAVE_POD_ABSENCE_WAIT_SECONDS / _SAVE_POD_POLL_SECONDS)
+        for poll in range(polls + 1):
+            if poll:
+                await asyncio.sleep(_SAVE_POD_POLL_SECONDS)
+            try:
+                pod = await self._bounded_kubernetes_call(
+                    self._core_api.read_namespaced_pod,
+                    name=name,
+                    namespace=self._namespace,
+                )
+                labels = pod.metadata.labels or {}
+                if labels.get(JOB_SAVE_POD_LABEL) != owner.id:
+                    logger.warning(
+                        "Pod %s has the name of the Pod that saves job %s, but is "
+                        "another one; it stays",
+                        name,
+                        owner.id,
+                    )
+                    return False
+                if pod.metadata.deletion_timestamp is None:
+                    await self._bounded_kubernetes_mutation(
+                        self._core_api.delete_namespaced_pod,
+                        name=name,
+                        namespace=self._namespace,
+                        grace_period_seconds=_SAVE_POD_GRACE_SECONDS,
+                        body={
+                            "preconditions": {"uid": str(pod.metadata.uid)},
+                            "gracePeriodSeconds": _SAVE_POD_GRACE_SECONDS,
+                        },
+                    )
+            except Exception as error:
+                if getattr(error, "status", None) == 404:
+                    return True
+                logger.info(
+                    "The Pod that saves job %s could not be removed (%s)",
+                    owner.id,
+                    type(error).__name__,
+                )
+                return False
+        return False
 
     async def _exact_workspace_pod_never_started(
         self,
@@ -10784,8 +11102,21 @@ class ContainerProvisioner:
             ):
                 return _WORKSPACE_CLEANUP_RETRYABLE
             pvc_uid = intent.get("pvc_uid")
+            volume_decision = (
+                "delete"
+                if pvc_uid is None
+                else await self._job_volume_decision(
+                    owner,
+                    pvc_uid=str(pvc_uid),
+                    runtime_incarnation=expected_runtime_incarnation,
+                )
+            )
             if pvc_uid is None:
                 pvc_absent = await self._earlier_runtime_claim_is_absent(owner)
+            elif volume_decision != "delete":
+                # Kept: the clean-up ends without the claim, and whoever saves
+                # its files deletes it (``reclaim_kept_job_volume``).
+                pvc_absent = volume_decision == "keep"
             else:
                 pvc_outcome = await self._delete_pvc_outcome(
                     _pvc_name_for(owner),
@@ -10797,6 +11128,10 @@ class ContainerProvisioner:
                 if pvc_outcome.replacement_present:
                     self._log_other_claim_left(owner)
                     pvc_absent = True
+                if pvc_absent and owner.kind == "job":
+                    await drop_final_save(
+                        self._db, job_id=owner.id, pvc_uid=str(pvc_uid)
+                    )
             if not pvc_absent or not await self._cleanup_claim_is_current(
                 intent, claimant=claimant
             ):
@@ -12042,13 +12377,23 @@ class ContainerProvisioner:
                         owner, reservation
                     ):
                         return False
-                    pvc_outcome = await self._delete_pvc_outcome(
-                        pvc_name,
-                        expected_owner=owner,
-                        expected_uid=observed_pvc_uid,
+                    decision = await self._job_volume_decision(
+                        owner, pvc_uid=observed_pvc_uid
                     )
-                    if not pvc_outcome.captured_absent:
+                    if decision == "retry":
                         return False
+                    if decision == "delete":
+                        pvc_outcome = await self._delete_pvc_outcome(
+                            pvc_name,
+                            expected_owner=owner,
+                            expected_uid=observed_pvc_uid,
+                        )
+                        if not pvc_outcome.captured_absent:
+                            return False
+                        if owner.kind == "job":
+                            await drop_final_save(
+                                self._db, job_id=owner.id, pvc_uid=observed_pvc_uid
+                            )
 
             try:
                 service = await self._bounded_kubernetes_call(
@@ -13861,6 +14206,16 @@ class ContainerProvisioner:
             return False
 
         snapshot_captured = False
+        # A strict capture of a job's volume frees it, once it was read back.
+        files_saved = False
+        saved_generation: str | None = None
+        saves_a_volume = (
+            owner.kind == "job"
+            and identity.pvc_uid is not None
+            and strict_terminal_snapshot
+            and self._db is not None
+        )
+        began_after = await last_claim(self._db, owner.id) if saves_a_volume else None
         if require_snapshot:
             if (
                 not strict_terminal_snapshot
@@ -13886,6 +14241,11 @@ class ContainerProvisioner:
                 expected_host_key_fingerprint=(identity.ssh_host_key_fingerprint),
                 **({"history_only": True} if history_only else {}),
             )
+            files_saved = snapshot_captured
+            if history_only:
+                saved_generation = _terminal_generation_name(
+                    terminal_snapshot_generation
+                )
         if identity.pod_uid is None:
             if (
                 require_snapshot and not snapshot_captured
@@ -13943,8 +14303,13 @@ class ContainerProvisioner:
                     }
                     if strict_terminal_snapshot:
                         capture_kwargs["strict_terminal"] = True
+                    stored_generations: list[str] = []
                     if history_only:
                         capture_kwargs["history_only"] = True
+                        if saves_a_volume and terminal_snapshot_generation is None:
+                            capture_kwargs["on_history_stored"] = (
+                                stored_generations.append
+                            )
                     if terminal_snapshot_generation is not None:
                         capture_kwargs.update(
                             {
@@ -14026,6 +14391,9 @@ class ContainerProvisioner:
                     if not captured and (require_snapshot or history_only):
                         return False
                     snapshot_captured = snapshot_captured or captured
+                    files_saved = captured and "strict_terminal" in capture_kwargs
+                    if stored_generations:
+                        saved_generation = stored_generations[-1]
                 elif require_snapshot and not snapshot_captured:
                     return False
             elif require_snapshot and not snapshot_captured:
@@ -14065,6 +14433,26 @@ class ContainerProvisioner:
             or intent.get("reclaim_shared_resources") is not reclaim_volume
         ):
             return False
+
+        if saves_a_volume and files_saved and intent.get("pvc_uid") is not None:
+            # The intent names the claim this Pod ran on, which need not be
+            # the one that has its name now.
+            why = await prove_and_record_final_save(
+                self._db,
+                self._snapshot_service,
+                job_id=owner.id,
+                pvc_uid=str(intent["pvc_uid"]),
+                runtime_incarnation=str(identity.pod_uid),
+                began_after=began_after,
+                beside=history_only,
+                generation=saved_generation,
+            )
+            if why is not None:
+                logger.info(
+                    "The snapshot at the end of job %s does not free its volume: %s",
+                    owner.id,
+                    why,
+                )
 
         # Snapshot first, then contain the exact credential-bearing process
         # namespace before asking Kubernetes to delete it. API acceptance or

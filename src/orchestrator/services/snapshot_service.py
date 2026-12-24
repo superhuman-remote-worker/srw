@@ -964,6 +964,7 @@ class SnapshotService:
         capture_token: Optional[str] = None,
         previously_available: bool = False,
         history_only: bool = False,
+        on_history_stored: Optional[Callable[[str], None]] = None,
     ) -> bool:
         """Upload a snapshot tarball + manifest to S3.
 
@@ -989,6 +990,7 @@ class SnapshotService:
 
         ``history_only``: only the ``history/`` generation is written. The
         canonical archive and the entity's record stay as they are.
+        ``on_history_stored`` is then told the name of that generation.
 
         Args:
             job_id: Job or thread UUID.
@@ -1220,6 +1222,8 @@ class SnapshotService:
 
             if history_only:
                 logger.info("Snapshot stored as %s", history_prefix)
+                if on_history_stored is not None:
+                    on_history_stored(ts)
                 return True
 
             # Update entity context
@@ -1542,6 +1546,7 @@ class SnapshotService:
         expected_runtime_incarnation: Optional[str] = None,
         capture_authority: Optional[SnapshotCaptureAuthority] = None,
         history_only: bool = False,
+        on_history_stored: Optional[Callable[[str], None]] = None,
     ) -> bool:
         """Capture a VM environment snapshot via SSH tar and upload to S3.
 
@@ -1558,6 +1563,8 @@ class SnapshotService:
             entity_type: S3 prefix namespace ("jobs" or "threads").
             history_only: Store it beside the entity's current snapshot, which
                 is of something else. Nothing is written to its record.
+            on_history_stored: Told the name of the generation under
+                ``history/`` that a ``history_only`` capture has stored.
 
         Returns:
             True if capture + upload succeeded.
@@ -2048,7 +2055,11 @@ class SnapshotService:
                 publication_authority=capture_authority,
                 capture_token=capture_token,
                 previously_available=had_available_snapshot,
-                **({"history_only": True} if history_only else {}),
+                **(
+                    {"history_only": True, "on_history_stored": on_history_stored}
+                    if history_only
+                    else {}
+                ),
             )
             # Record the work-marker (turn count at capture) into the workspace
             # context so the lifecycle reaper's is_dirty can tell whether new
@@ -2780,6 +2791,37 @@ class SnapshotService:
                 return False, "sha256 mismatch"
 
         return True, "ok"
+
+    async def verified_history_checksum(
+        self, owner_id: str, generation: str, *, entity_type: str = "jobs"
+    ) -> str | None:
+        """The checksum of the archive ``history/<generation>/`` after it was
+        read back as a whole, or None when it is not there, not complete, not
+        what its manifest says, or when the store gives no answer. Never
+        raises: like :meth:`verify_snapshot` it stands before the delete of a
+        volume."""
+        if not self._available:
+            return None
+        prefix = f"{entity_type}/{owner_id}/history/{generation}"
+        try:
+            manifest = json.loads(
+                await self.get_blob(
+                    f"{prefix}/manifest.json", max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES
+                )
+                or b"null"
+            )
+            checksum = (
+                manifest.get("checksum_sha256") if isinstance(manifest, dict) else None
+            )
+            if not checksum:
+                return None
+            stored = await _joined_blocking_call(
+                self._streaming_sha256_from_s3, f"{prefix}/env.tar.zst"
+            )
+        except Exception as e:
+            logger.info("The archive %s could not be read back: %s", prefix, e)
+            return None
+        return checksum if stored == checksum else None
 
     # =========================================================================
     # Delete / GC

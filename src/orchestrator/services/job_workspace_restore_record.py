@@ -543,13 +543,15 @@ def git_rebuild_expected(job: Mapping[str, Any], *, volume_lost: bool = False) -
     snapshot. ``_workspace_binding.backing_id`` names an ``emptyDir``
     (``volume_kept_from_backing`` is False), or a volume (``k8s-pvc:``) of a
     job whose status is ``completed``, ``failed`` or ``cancelled``: the
-    job's end deleted that volume. A volume of a job that has not ended, or
-    a backing that is not known, keeps or may keep the files. And
+    job's end deleted that volume, unless ``context.final_save`` is about it:
+    then it is still there, with the files. A volume of a job that has not
+    ended, or a backing that is not known, keeps or may keep the files. And
     ``repo_name`` is a non-empty string: the agent clones that repository.
     ``volume_lost=True`` is the provisioner's word that the job's volume
     claim was gone and a new, empty one was made: the backing rules are
     skipped, every other rule holds. Pure.
     """
+    from orchestrator.services.job_final_save import final_save_from_context
     from orchestrator.services.job_workspace_runtime import job_needs_vm
     from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
 
@@ -575,6 +577,10 @@ def git_rebuild_expected(job: Mapping[str, Any], *, volume_lost: bool = False) -
         if volume_kept is None:
             return False
         if volume_kept and status not in _TERMINAL_JOB_STATUSES:
+            return False
+        save = final_save_from_context(context)
+        volume = volume_from_backing(backing_id)
+        if save is not None and volume is not None and volume[1] == save.pvc_uid:
             return False
     repo_name = job.get("repo_name")
     return isinstance(repo_name, str) and bool(repo_name)

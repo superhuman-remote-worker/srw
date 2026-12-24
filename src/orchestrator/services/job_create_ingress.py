@@ -100,6 +100,11 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
         # session service writes it, after it started the IDE pod. A seeded
         # one would aim the proxy (and its credentials) at any address.
         "ide_session",
+        # The records of the last save of an ended job's volume
+        # (services.job_final_save). A seeded one that cannot be read would
+        # stop the saves of every job.
+        "final_save",
+        "container_snapshot",
         # A path on the agent's own filesystem. The agent ignores both now;
         # a seeded one used to copy the agent's files into the workspace.
         "document_path",

@@ -28,6 +28,7 @@ from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import workspace_suspension as suspension_module
 from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
 from orchestrator.services.container_provisioner import WorkspaceImagePullError
+from orchestrator.services.job_final_save import final_save_from_context
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_WAITS_FOR_LAST_POD,
     note_wait_for_last_pod,
@@ -256,13 +257,23 @@ async def still_ending(db, w, controls):
 
 
 async def ended_and_deleted(db, w, controls):
-    """Nothing of the job is open or left in the cluster, no second Pod was
-    asked for, and Delete answers 200."""
+    """Nothing of the job is open or left in the cluster but its volume, which
+    waits for its save. No second Pod was asked for, and Delete answers 200:
+    the volume goes with the job."""
     [creation] = await restore_reservations(db, w)
     assert (creation["phase"], creation["result_kind"]) == ("aborted", "aborted")
-    assert w.cluster.resources == {} and len(w.restore.created) <= 1
+    assert_only_its_volume_is_left(w, await context_of(db, w))
+    assert len(w.restore.created) <= 1
     assert (await delete(db, w, controls))["status"] == "deleted"
     assert await db.get_job(str(w.job_id)) is None
+    assert w.cluster.resources == {}
+
+
+def assert_only_its_volume_is_left(w, context):
+    left = {kind: r.metadata.uid for kind, r in w.cluster.resources.items()}
+    save = final_save_from_context(context)
+    assert left == ({} if save is None else {"pvc": save.pvc_uid})
+    assert save is None or save.state == "due"
 
 
 @pytest.mark.asyncio
@@ -279,7 +290,7 @@ async def test_a_job_cancelled_after_its_pod_was_refused_is_deleted(
     assert await cancel(db, w, controls) == {"status": "cancelled"}
     await sweep(w)
 
-    assert w.removed == ([("pvc", w.claim)] if volume else [])
+    assert w.removed == [] and ("pvc" in w.cluster.resources) is volume
     await ended_and_deleted(db, w, controls)
 
 
@@ -304,7 +315,7 @@ async def test_a_job_cancelled_without_an_answer_ends_after_the_open_call(
 
     await past_the_open_call(db, w)
     await sweep(w)
-    assert w.removed == ([("pvc", w.claim)] if volume else [])
+    assert w.removed == [] and ("pvc" in w.cluster.resources) is volume
     await ended_and_deleted(db, w, controls)
 
 
@@ -315,7 +326,8 @@ async def test_a_job_cancelled_without_an_answer_ends_after_the_open_call(
 async def test_a_pod_that_comes_after_the_cancel_is_removed(
     db, monkeypatch, lane, commands_on, volume
 ):
-    """The late Pod goes first, and only then the volume it mounts."""
+    """The late Pod goes. Nobody worked in it, but the one before it did: the
+    volume waits for its save."""
     w = await job_asleep(db, monkeypatch, lane=lane, volume=volume)
     late = await wake_stops(db, w, "late")
     controls = await end_controls(db, w, commands_on=commands_on)
@@ -328,7 +340,7 @@ async def test_a_pod_that_comes_after_the_cancel_is_removed(
 
     await past_the_open_call(db, w)
     await sweep(w)
-    assert w.removed == [("pod", pod)] + ([("pvc", w.claim)] if volume else [])
+    assert w.removed == [("pod", pod)] and ("pvc" in w.cluster.resources) is volume
     await ended_and_deleted(db, w, controls)
 
 
@@ -348,7 +360,7 @@ async def test_a_job_cancelled_with_its_new_pod_there_is_deleted(
     await past_the_open_call(db, w)
     await sweep(w)
 
-    assert w.removed == [("pod", pod)] + ([("pvc", w.claim)] if volume else [])
+    assert w.removed == [("pod", pod)] and ("pvc" in w.cluster.resources) is volume
     await ended_and_deleted(db, w, controls)
 
 
@@ -379,11 +391,11 @@ def killed_before(w, monkeypatch, step):
         # Its finalizer is released.
         ("_wait_for_exact_workspace_pod_absent", ["pod"]),
         # The Pod is gone, and its volume is next.
-        ("_delete_pvc_outcome", ["pod"]),
-        # The volume is gone, and the creation is still open.
-        ("settle_cancelled_partial_workspace_creation_reservation", ["pod", "pvc"]),
+        ("_job_volume_decision", ["pod"]),
+        # The volume is kept, and the creation is still open.
+        ("settle_cancelled_partial_workspace_creation_reservation", ["pod"]),
         # The creation is closed, and the clean-up of the sleep's Pod is open.
-        ("reconcile_workspace_cleanup_intent", ["pod", "pvc"]),
+        ("reconcile_workspace_cleanup_intent", ["pod"]),
     ],
 )
 async def test_an_end_killed_between_its_steps_goes_on(db, monkeypatch, step, removed):
@@ -402,7 +414,7 @@ async def test_an_end_killed_between_its_steps_goes_on(db, monkeypatch, step, re
 
     await lease_has_passed(db, w)
     await sweep(w)
-    assert w.removed == [("pod", pod), ("pvc", w.claim)]
+    assert w.removed == [("pod", pod)] and "pvc" in w.cluster.resources
     await ended_and_deleted(db, w, controls)
 
 
@@ -431,7 +443,7 @@ async def test_a_late_pod_that_still_runs_keeps_its_volume(db, monkeypatch):
 
     stop_every_container(w.cluster.resources["pod"])
     await sweep(w)
-    assert w.removed == [("pvc", w.claim)] and w.restore.deleted == [pod]
+    assert w.removed == [] and w.restore.deleted == [pod]
     await ended_and_deleted(db, w, controls)
 
 
@@ -469,7 +481,7 @@ async def test_a_job_cancelled_during_its_wake_and_resumed_starts_anew(
 
     await past_the_open_call(db, w)
     await sweep(w)
-    assert w.cluster.resources == {}
+    assert_only_its_volume_is_left(w, await context_of(db, w))
     result = await resume_for_a_new_workspace(db, tmp_path, w)
     assert result["status"] == "queued"
     w.provisioner._core_api.patch_namespaced_pod.side_effect = None
@@ -517,8 +529,8 @@ async def test_a_job_that_ends_in_another_way_during_its_wake_is_deleted(
     await past_the_snapshot_hold(db, w)
     await sweep(w)
 
-    expected = [("pod", uid) for uid in w.restore.created] + [("pvc", w.claim)]
-    assert w.removed == expected
+    assert w.removed == [("pod", uid) for uid in w.restore.created]
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
     await ended_and_deleted(db, w, await end_controls(db, w, commands_on=False))
 
 
@@ -721,9 +733,9 @@ async def test_a_job_whose_first_wake_was_given_back_is_deleted_later(
 
     await ends(db, w, controls, end, monkeypatch, tmp_path)
 
-    assert w.cluster.resources == {}
+    assert_only_its_volume_is_left(w, await context_of(db, w))
     assert (await delete(db, w, controls))["status"] == "deleted"
-    assert await db.get_job(str(w.job_id)) is None
+    assert await db.get_job(str(w.job_id)) is None and w.cluster.resources == {}
 
 
 async def ends(db, w, controls, end, monkeypatch, tmp_path):
@@ -784,6 +796,9 @@ async def test_a_record_without_a_place_needs_everything_of_the_job_gone(
         read.side_effect = real
     elif left != "nothing":
         w.cluster.resources[left] = there[left]
+        # Delete would take the volume along; this one cannot be deleted.
+        going = w.provisioner._core_api.delete_namespaced_persistent_volume_claim
+        going.side_effect = ApiException(status=500, reason="Internal Server Error")
         await still_ending(db, w, controls)
         del w.cluster.resources[left]
 
@@ -801,8 +816,10 @@ async def test_a_vanished_pod_whose_claim_is_still_there_ends_with_its_claim(
     db, monkeypatch, caplog
 ):
     """Bound, not in the job's record: the Pod object is gone, its volume is
-    not. The first pass takes the volume, and the creation waits for that."""
+    not. The first pass takes the volume, and the creation waits for that.
+    (Without a snapshot store: the volume does not wait for a save.)"""
     w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    w.snapshots.is_available = False
     await wake_stops(db, w, "bound")
     vanishes(w, claim=False)
     going = w.provisioner._core_api.delete_namespaced_persistent_volume_claim
@@ -924,9 +941,10 @@ async def test_a_job_that_waits_for_its_last_pod_can_be_cancelled(
     await sweep(w)
     [creation] = await restore_reservations(db, w)
     assert (creation["phase"], creation["result_kind"]) == ("aborted", "aborted")
-    left = {"pvc": there} if claim == "replaced" else {}
-    assert {k: r.metadata.uid for k, r in w.cluster.resources.items()} == left
+    assert {k: r.metadata.uid for k, r in w.cluster.resources.items()} == {"pvc": there}
     assert (await delete(db, w, controls))["status"] == "deleted"
+    # The job's own volume goes with it, another one stays.
+    assert ("pvc" in w.cluster.resources) is (claim == "replaced")
 
 
 @pytest.mark.asyncio
@@ -1151,6 +1169,6 @@ async def test_approval_on_the_stateless_lane_with_completion_commands(
     await past_the_snapshot_hold(db, w)
     await sweep(w)
     controls = await end_controls(db, w, commands_on=True)
-    assert w.cluster.resources == {}
+    assert_only_its_volume_is_left(w, await context_of(db, w))
     assert (await delete(db, w, controls))["status"] == "deleted"
-    assert await db.get_job(str(w.job_id)) is None
+    assert await db.get_job(str(w.job_id)) is None and w.cluster.resources == {}

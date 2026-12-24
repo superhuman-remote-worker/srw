@@ -736,13 +736,6 @@ async def job_kind(db, monkeypatch, tmp_path, *, lane, volume, commands_on=False
     return JobKind(w, db, monkeypatch, tmp_path, lane=lane, commands_on=commands_on)
 
 
-# The clean-up of an ended job deletes its volume whether or not its files were
-# saved. Asleep, there is no Pod to save them from.
-ENDED_JOBS_LOSE_THEIR_VOLUME = {
-    "end_while_asleep": "Slice 3, task 5: a volume is deleted before its files are saved"
-}
-
-
 class TestPinnedJobWithoutVolume(SleepContract):
     @pytest_asyncio.fixture
     async def kind(self, db, monkeypatch, tmp_path):
@@ -760,8 +753,6 @@ class TestStatelessJobWithoutVolume(SleepContract):
 
 
 class TestPinnedJobOnAVolume(SleepContract):
-    gaps = ENDED_JOBS_LOSE_THEIR_VOLUME
-
     @pytest_asyncio.fixture
     async def kind(self, db, monkeypatch, tmp_path):
         yield await job_kind(db, monkeypatch, tmp_path, lane="pinned", volume=True)
@@ -769,8 +760,6 @@ class TestPinnedJobOnAVolume(SleepContract):
 
 
 class TestStatelessJobOnAVolume(SleepContract):
-    gaps = ENDED_JOBS_LOSE_THEIR_VOLUME
-
     @pytest_asyncio.fixture
     async def kind(self, db, monkeypatch, tmp_path):
         yield await job_kind(

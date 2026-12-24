@@ -259,6 +259,9 @@ class JobControlDependencies:
         Callable[[CancelledContainerCompletionReplay], Awaitable[bool]] | None
     ) = None
     reclaim_job_workspace_history: Callable[[str], Awaitable[bool]] | None = None
+    #: ``ContainerProvisioner.reclaim_kept_job_volume`` without a save: False
+    #: while the volume that an ended Job kept is still there.
+    reclaim_kept_job_volume: Callable[[str], Awaitable[bool]] | None = None
 
 
 class JobControlOperations:
@@ -624,10 +627,15 @@ class JobControlOperations:
             # guard's question, while the snapshot, the log archives, the
             # repository and the vector scope are all still there.
             history_complete = True
+            # A volume that the job's end kept for its save goes first: its
+            # files are given up here, with the job.
+            reclaim_volume = getattr(d, "reclaim_kept_job_volume", None)
             reclaim_history = getattr(d, "reclaim_job_workspace_history", None)
-            if reclaim_history is not None:
+            for reclaim in (reclaim_volume, reclaim_history):
+                if reclaim is None or not history_complete:
+                    continue
                 try:
-                    history_complete = await reclaim_history(job_id)
+                    history_complete = await reclaim(job_id)
                 except asyncio.TimeoutError:
                     # Its workspace lock is held elsewhere; nothing is deleted.
                     d.logger.warning(

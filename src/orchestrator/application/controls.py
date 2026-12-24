@@ -102,6 +102,7 @@ from orchestrator.services.pinned_retirement import (
     PinnedRetirementDependencies,
     PinnedRetirementOperations,
 )
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.runtime.core import loader as loader_module
 
 logger = logging.getLogger(__name__)
@@ -539,6 +540,11 @@ def job_mutation_operations(
                     resources.postgres_db,
                     container_provisioner_module.container_provisioner,
                     job_id,
+                )
+            ),
+            reclaim_kept_job_volume=lambda job_id: (
+                container_provisioner_module.container_provisioner.reclaim_kept_job_volume(
+                    WorkspaceOwner.job(job_id), without_save=True
                 )
             ),
         )

@@ -638,6 +638,8 @@ async def test_a_new_workspace_is_not_made_on_a_claim_that_came_since(
     takes none that is not the job's, so its next end deletes none."""
     w = await job_asleep(db, monkeypatch, lane=lane, volume=True)
     controls = await end_controls(db, w, commands_on=lane == "stateless")
+    # Without a snapshot store the job's own volume goes at its end.
+    w.snapshots.is_available = False
     await cancel(db, w, controls)
     await sweep(w)
     assert w.cluster.resources == {}
@@ -760,6 +762,7 @@ async def test_a_new_workspace_takes_the_claim_its_job_already_has(
     it: the next one goes on with that claim."""
     w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
     controls = await end_controls(db, w, commands_on=False)
+    w.snapshots.is_available = False  # its own volume goes at its end
     await cancel(db, w, controls)
     await sweep(w)
     await resume_for_a_new_workspace(db, tmp_path, w)
@@ -804,13 +807,15 @@ async def test_a_claim_that_cannot_be_checked_does_not_stop_a_new_workspace(
 
 async def job_without_a_volume(db, monkeypatch, tmp_path, *, lane, state):
     """A job whose Pod has no volume: ``never`` had one and sleeps, or was
-    ended, lost its own with that, and was resumed while volumes were off. It
-    is ``awake`` or ``asleep`` then."""
+    ended, lost its own with that (there is no snapshot store), and was resumed
+    while volumes were off. It is ``awake`` or ``asleep`` then."""
     w = await job_asleep(db, monkeypatch, lane=lane, volume=state != "never")
     if state != "never":
         controls = await end_controls(db, w, commands_on=lane == "stateless")
+        w.snapshots.is_available = False
         await cancel(db, w, controls)
         await sweep(w)
+        w.snapshots.is_available = True
         assert w.cluster.resources == {}
         w.provisioner._pvc_enabled = False
         await resume_for_a_new_workspace(db, tmp_path, w)
@@ -889,12 +894,14 @@ async def a_claim_made_without_a_record(db, w):
 async def test_a_claim_the_job_made_without_a_record_is_its_own(
     db, monkeypatch, tmp_path, when
 ):
-    """The end deletes it, and a Delete does not leave it behind."""
+    """The end deletes it, and a Delete takes it with the job."""
     w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
     await given_back(db, w, monkeypatch, tmp_path, "created-vanished")
     controls = await end_controls(db, w, commands_on=False)
     if when == "before_the_end":
         made = await a_claim_made_without_a_record(db, w)
+    else:
+        w.snapshots.is_available = False  # its own volume goes at its end
     await cancel(db, w, controls)
     await sweep(w)
     assert w.cluster.resources == {}
@@ -904,10 +911,8 @@ async def test_a_claim_the_job_made_without_a_record_is_its_own(
         assert (await delete(db, w, controls))["status"] == "deleted"
         return
     made = await a_claim_made_without_a_record(db, w)
-    with pytest.raises(HTTPException) as refused:
-        await delete(db, w, controls)
-    assert refused.value.status_code == 503
-    assert await db.get_job(str(w.job_id)) is not None and the_claim(w) == made
+    assert (await delete(db, w, controls))["status"] == "deleted"
+    assert w.removed[-1] == ("pvc", made) and w.cluster.resources == {}
 
 
 @pytest.mark.asyncio

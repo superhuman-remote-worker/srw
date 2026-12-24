@@ -21,6 +21,7 @@ from orchestrator.services.container_idle_release_store import (
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
+from orchestrator.services.job_final_save import CONTAINER_SNAPSHOT_KEY, FINAL_SAVE_KEY
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
     RESTORE_KEY,
@@ -296,7 +297,8 @@ def redact_job_config_override(
         # key; the restore record is shown as workspace_lifecycle. The IDE's
         # record names its Pod, its host key and its address, and the IDE's
         # own restore record is internal: the IDE status
-        # (GET /api/jobs/{id}/ide) says what the IDE is doing.
+        # (GET /api/jobs/{id}/ide) says what the IDE is doing. The records of
+        # the last save name the volume claim and an object in the store.
         public_context = dict(context)
         for key in (
             "vm",
@@ -314,6 +316,8 @@ def redact_job_config_override(
             RESTORE_KEY,
             "ide_session",
             IDE_RESTORE_KEY,
+            FINAL_SAVE_KEY,
+            CONTAINER_SNAPSHOT_KEY,
         ):
             public_context.pop(key, None)
         if "snapshot" in public_context:

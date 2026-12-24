@@ -40,6 +40,7 @@ from orchestrator.services.container_idle_settings import (
 from orchestrator.services.container_idle_source_events import (
     reconcile_container_job_wait_on_conn,
 )
+from orchestrator.services.job_final_save import final_save_from_context
 from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import WakeState, wake_job_workspace
 from orchestrator.services.lifecycle.types import Instance
@@ -2116,6 +2117,14 @@ class WorkspaceInstanceManager:
                     job_id,
                     name,
                 )
+                continue
+            save = final_save_from_context(row["context"])
+            if (
+                save is not None
+                and save.state == "due"
+                and save.pvc_uid == str(pvc.metadata.uid)
+            ):
+                # Its clean-up is finished. Who saves its files deletes it.
                 continue
             reconciled = None
             if self._completion_lifecycle is None:
