@@ -226,6 +226,20 @@ def test_resource_profile_refuses_unprojected_readiness_probe(probe):
         inspect(doc)
 
 
+@pytest.mark.parametrize("grace", [0, -1, True, "180", None, "${GRACE}"])
+def test_resource_profile_refuses_a_shutdown_time_that_is_none(grace):
+    doc = template()
+    doc["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = grace
+    with pytest.raises(ResourceAdmissionError, match="unsupported_resource_template"):
+        inspect(doc)
+
+
+def test_the_shutdown_time_changes_no_resource_profile():
+    doc = template()
+    assert doc["spec"]["template"]["spec"].pop("terminationGracePeriodSeconds") == 180
+    assert inspect(doc) == inspect()
+
+
 def test_absent_readiness_probe_does_not_add_unprojected_probe_overhead():
     doc = template()
     del doc["spec"]["template"]["spec"]["readinessProbe"]

@@ -324,7 +324,9 @@ async def test_reconstructed_release_reuses_completed_permit_without_second_dele
     provisioner.release_vm_captured = AsyncMock(
         side_effect=AssertionError("must not repeat completed physical delete")
     )
-    provisioner.attest_vm_idle_stop = AsyncMock(return_value=evidence)
+    provisioner.attest_vm_idle_stop = AsyncMock(
+        return_value={**evidence, "guest_stop": "killed"}
+    )
     provisioner.vm_takes_its_disk = AsyncMock(return_value=False)
     service = VMIdleLifecycleService(db, provisioner, VMWorkspaceRecoveryStore(db))
     claimed = await service.store.claim(str(operation["id"]), claimant=service.claimant)
@@ -338,8 +340,10 @@ async def test_reconstructed_release_reuses_completed_permit_without_second_dele
         "SELECT state,release_evidence FROM vm_resource_reservations WHERE request_id=$1",
         retry["request_id"],
     )
+    assert json.loads(receipt["stop_evidence"])["guest_stop"] == "killed"
+    # The controller was restarted since: it does not know any more.
     assert await VMIdleLifecycleStore(db).complete_release(
-        str(operation["id"]), evidence=evidence
+        str(operation["id"]), evidence={**evidence, "guest_stop": "unknown"}
     )
     assert dict(
         await db.fetchrow(

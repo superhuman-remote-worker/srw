@@ -2041,7 +2041,10 @@ class VMIdleLifecycleStore:
         if retry is None and configured_enforcement_policy() is not None:
             return False
         if operation["phase"] == "suspended":
-            if _object(operation["stop_evidence"]) != dict(evidence):
+            # How the guest ended is a record that a restarted controller does
+            # not have any more. The first one stays.
+            stored = _object(operation["stop_evidence"])
+            if {**stored, "guest_stop": None} != {**evidence, "guest_stop": None}:
                 return False
             if retry is not None:
                 resource = await _idle_resource_binding_on_conn(

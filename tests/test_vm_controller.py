@@ -1523,21 +1523,18 @@ class TestHandleCreate:
     @pytest.mark.asyncio
     async def test_create_vm_conflict_exhausted_retries(self, controller):
         """409 Conflict persisting after all retries publishes 'failed'."""
-
-        def make_conflict():
-            return _FakeApiException(
-                status=409, body="vm agent-vm-test is being deleted"
-            )
-
-        # 13 calls = initial + 12 retries
-        controller.k8s_client.create_namespaced_custom_object.side_effect = [
-            make_conflict() for _ in range(14)
-        ]
+        controller.k8s_client.create_namespaced_custom_object.side_effect = (
+            _FakeApiException(status=409, body="vm agent-vm-test is being deleted")
+        )
 
         msg = make_nats_msg(SAMPLE_JOB_CONFIG)
-        with patch("asyncio.sleep", new_callable=AsyncMock):
+        with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
             await controller.handle_create(msg)
 
+        # The VM before it may take 180 s to shut down. KubeVirt gives its
+        # launcher 30 s more, and the VM object goes after that.
+        waited = sum(call.args[0] for call in sleep.await_args_list)
+        assert waited == 180 + 60
         payload = json.loads(controller.nc.publish.call_args[0][1].decode())
         assert payload["status"] == "failed"
 
@@ -5014,6 +5011,130 @@ class TestLifecycleIdentityGeneration:
             job_id, PROVISION_GENERATION, exact_absence=True
         )
         assert status["runtime_absence_known"] is False
+
+    @pytest.mark.asyncio
+    async def test_exact_absence_reports_how_the_guest_stopped(self, controller):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        # The phase of the machine. None: it is gone, and the VM with it.
+        machine = {"phase": "Running"}
+
+        def read(**kwargs):
+            if machine["phase"] is None:
+                raise _FakeApiException(404)
+            if kwargs["plural"] == "virtualmachineinstances":
+                return {"metadata": {"uid": "vmi-uid"}, "status": dict(machine)}
+            return {
+                "metadata": {
+                    "name": f"agent-vm-{job_id}",
+                    "uid": "admitted-vm-uid-001",
+                    "annotations": {
+                        "srw.io/provision-generation": PROVISION_GENERATION
+                    },
+                }
+            }
+
+        async def said(ctrl, generation=PROVISION_GENERATION):
+            answer = await ctrl._do_status(job_id, generation, exact_absence=True)
+            assert answer["status"] == "not_found"
+            return answer["guest_stop"]
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.k8s_client.delete_namespaced_custom_object.side_effect = (
+            lambda **_kwargs: machine.update(phase="Failed")
+        )
+        await controller._do_delete(job_id, provision_generation=PROVISION_GENERATION)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        machine["phase"] = None
+
+        assert await said(controller) == "killed"
+        other = "99999999-9999-4999-8999-999999999999"
+        assert await said(controller, other) == "unknown"
+        # A controller that was restarted has seen nothing.
+        controller._guest_stop_observer = None
+        assert await said(controller) == "unknown"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spec", "grace_s"),
+        [({"terminationGracePeriodSeconds": 180}, 180), ({}, 30)],
+        ids=["180", "made_before"],
+    )
+    async def test_delete_starts_the_watch_before_the_delete_call(
+        self, controller, spec, grace_s
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        name = f"agent-vm-{job_id}"
+        calls = []
+
+        def read(**kwargs):
+            if kwargs["plural"] == "virtualmachineinstances":
+                return {"metadata": {"name": name, "uid": "vmi-uid"}, "spec": spec}
+            return {
+                "metadata": {
+                    "name": name,
+                    "uid": "admitted-vm-uid-001",
+                    "annotations": {
+                        "srw.io/provision-generation": PROVISION_GENERATION
+                    },
+                }
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.k8s_client.delete_namespaced_custom_object.side_effect = (
+            lambda **_kwargs: calls.append("delete")
+        )
+        controller._guest_stop_observer = MagicMock()
+        controller._guest_stop_observer.watch.side_effect = lambda **watched: (
+            calls.append(watched)
+        )
+
+        deleted = await controller._do_delete(
+            job_id, provision_generation=PROVISION_GENERATION
+        )
+
+        assert deleted["status"] == "deleted"
+        assert calls == [
+            {
+                "name": name,
+                "generation": PROVISION_GENERATION,
+                "vmi_uid": "vmi-uid",
+                "grace_s": grace_s,
+            },
+            "delete",
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [404, 500])
+    async def test_delete_goes_on_when_the_machine_cannot_be_read(
+        self, controller, status
+    ):
+        """It is a record. Nothing may wait for it or fail with it."""
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+
+        def read(**kwargs):
+            if kwargs["plural"] == "virtualmachineinstances":
+                raise _FakeApiException(status)
+            return {
+                "metadata": {
+                    "name": f"agent-vm-{job_id}",
+                    "uid": "admitted-vm-uid-001",
+                    "annotations": {
+                        "srw.io/provision-generation": PROVISION_GENERATION
+                    },
+                }
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller._guest_stop_observer = MagicMock()
+
+        deleted = await controller._do_delete(
+            job_id, provision_generation=PROVISION_GENERATION
+        )
+
+        assert deleted["status"] == "deleted"
+        controller.k8s_client.delete_namespaced_custom_object.assert_called_once()
+        controller._guest_stop_observer.watch.assert_not_called()
 
     @staticmethod
     def _node(uid="node-uid-a", ready="True", since=None):

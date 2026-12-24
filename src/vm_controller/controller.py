@@ -52,6 +52,7 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
+from vm_controller.guest_stop import GuestStopObserver
 from vm_controller.headscale_client import HeadscaleClient
 
 from vm_controller.lifecycle_auth import (
@@ -991,6 +992,8 @@ def _admitted_pvc_uid(
 
 class VMController:
     """Manages KubeVirt VM lifecycle via NATS commands."""
+
+    _guest_stop_observer: GuestStopObserver | None = None
 
     def __init__(self):
         self.nc = None  # NATS client (when transport includes nats)
@@ -2727,7 +2730,9 @@ class VMController:
                 host_key_fingerprint=fingerprint,
             )
 
-        max_retries = 12  # ~60s total
+        # A deleted VM keeps its name until its guest has shut down: up to 180 s,
+        # and KubeVirt gives the launcher 30 s more.
+        max_retries = 48  # ~240s total
         admitted_vm: object | None = None
         try:
             if rootdisk_reservation is not None:
@@ -3293,6 +3298,8 @@ class VMController:
                 allowed_runtime=allowed_runtime,
             )
 
+        if generation is not None and not vm_already_absent:
+            await self._watch_guest_stop(vm_name, generation)
         try:
             if vm_already_absent:
                 raise ApiException(status=404)
@@ -3556,6 +3563,9 @@ class VMController:
                 "vmi_absent": vmi_absent,
                 "launcher_absent": launcher_absent,
                 "runtime_absence_known": vmi_absent and launcher_absent,
+                "guest_stop": self._guest_stops().outcome(
+                    name=vm_name, generation=provision_generation
+                ),
                 **{k: v for k, v in machine.items() if v is not None},
                 **launcher,
                 **(
@@ -3855,12 +3865,12 @@ class VMController:
             found["launcher_node"] = {"name": name, "uid": uid}
         return found
 
-    async def _machine_of(self, vm_name: str) -> dict:
-        """The UIDs of this VM's machine and of its one launcher Pod, if any."""
+    async def _read_vmi(self, vm_name: str) -> Mapping | None:
+        """This VM's machine, or None when there is none."""
         from kubernetes.client.exceptions import ApiException
 
         try:
-            vmi = await asyncio.to_thread(
+            return await asyncio.to_thread(
                 self.k8s_client.get_namespaced_custom_object,
                 group=KUBEVIRT_GROUP,
                 version=KUBEVIRT_VERSION,
@@ -3871,6 +3881,37 @@ class VMController:
         except ApiException as exc:
             if exc.status != 404:
                 raise
+            return None
+
+    def _guest_stops(self) -> GuestStopObserver:
+        if self._guest_stop_observer is None:
+            self._guest_stop_observer = GuestStopObserver(self._read_vmi)
+        return self._guest_stop_observer
+
+    async def _watch_guest_stop(self, vm_name: str, generation: str) -> None:
+        """Note from now on how this VM's guest ends. No delete fails with it."""
+        try:
+            vmi = await self._read_vmi(vm_name)
+            vmi_uid = None if vmi is None else _safe_uid(_metadata_value(vmi, "uid"))
+            if vmi_uid is None:
+                return
+            grace = _object_value(
+                _object_value(vmi, "spec", {}), "terminationGracePeriodSeconds"
+            )
+            self._guest_stops().watch(
+                name=vm_name,
+                generation=generation,
+                vmi_uid=vmi_uid,
+                # What KubeVirt gives a machine that does not say it.
+                grace_s=grace if type(grace) is int and grace > 0 else 30,
+            )
+        except Exception as exc:
+            log.debug("How %s stops is not recorded: %s", vm_name, exc)
+
+    async def _machine_of(self, vm_name: str) -> dict:
+        """The UIDs of this VM's machine and of its one launcher Pod, if any."""
+        vmi = await self._read_vmi(vm_name)
+        if vmi is None:
             return {}
         pods = await asyncio.to_thread(
             self.core_api.list_namespaced_pod,

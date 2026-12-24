@@ -622,6 +622,57 @@ async def test_idle_stop_receipt_needs_authenticated_vm_vmi_launcher_absence(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("said", "recorded"),
+    [
+        ({"guest_stop": "clean"}, "clean"),
+        ({"guest_stop": "killed"}, "killed"),
+        ({"guest_stop": "unknown"}, "unknown"),
+        # An older controller, and an answer nobody knows. The stop is proven
+        # without either.
+        ({}, "unknown"),
+        ({"guest_stop": ["clean"]}, "unknown"),
+    ],
+)
+async def test_idle_stop_evidence_carries_guest_stop(
+    provisioner_with_nats, mock_nats_bridge, mock_db, said, recorded
+):
+    from uuid import uuid4
+
+    operation = {
+        key: str(uuid4())
+        for key in (
+            "id",
+            "owner_id",
+            "provision_generation",
+            "vm_uid",
+            "vmi_uid",
+            "launcher_uid",
+            "pvc_uid",
+        )
+    } | {"owner_kind": "job"}
+    mock_db.get_job.return_value = {
+        "context": {"vm": {"provision_generation": operation["provision_generation"]}}
+    }
+    mock_nats_bridge.query_vm_status.side_effect = None
+    mock_nats_bridge.query_vm_status.return_value = {
+        "_identity_authenticated": True,
+        "status": "not_found",
+        "provision_generation": operation["provision_generation"],
+        "rootdisk_identity_known": True,
+        "rootdisk_pvc_uid": operation["pvc_uid"],
+        "vmi_absent": True,
+        "launcher_absent": True,
+        "runtime_absence_known": True,
+        **said,
+    }
+
+    evidence = await provisioner_with_nats.attest_vm_idle_stop(operation)
+
+    assert evidence["guest_stop"] == recorded
+
+
+@pytest.mark.asyncio
 async def test_authenticated_status_retains_exact_vmi_uid_for_idle_release(
     provisioner_with_db, mock_db
 ):

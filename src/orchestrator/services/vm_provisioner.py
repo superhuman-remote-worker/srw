@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -41,6 +41,9 @@ from orchestrator.services.vm_lifecycle_auth import (
 )
 
 logger = logging.getLogger(__name__)
+
+# As the controller says it (vm_controller/guest_stop.py).
+GuestStop = Literal["clean", "killed", "unknown"]
 
 _VALID_VM_MODES = frozenset({"off", "same-cluster", "external"})
 _EXTERNAL_VM_PROVISIONING_UNAVAILABLE = (
@@ -129,6 +132,8 @@ class _VMTeardownProbe:
     vmi_uid: str | None = None
     machine_started: str | None = None
     launcher_unscheduled: bool = False
+    # How the guest ended, as far as the controller saw it. Never a proof.
+    guest_stop: GuestStop = "unknown"
 
     @property
     def machine_absent(self) -> bool:
@@ -175,6 +180,10 @@ def _launcher_node(value: object) -> dict[str, str] | None:
         return None
     name, uid = _safe_vm_uid(value.get("name")), _safe_vm_uid(value.get("uid"))
     return None if name is None or uid is None else {"name": name, "uid": uid}
+
+
+def _guest_stop(value: object) -> GuestStop:
+    return value if value in ("clean", "killed") else "unknown"
 
 
 def _whole_seconds(value: object) -> int:
@@ -1763,6 +1772,7 @@ class VMProvisioner:
                 launcher_absent=result.get("launcher_absent") is True,
                 retained_rootdisk=result.get("retained_rootdisk"),
                 launcher_node_ready_for_s=launcher_node_ready_for_s,
+                guest_stop=_guest_stop(result.get("guest_stop")),
                 **machine,
             )
         if status in {"query_failed", "delete_failed"} or identity.vm_uid is None:
@@ -1843,6 +1853,7 @@ class VMProvisioner:
             "same_generation_replacement": False,
             "retained_pvc": True,
             "controller_authenticated": True,
+            "guest_stop": probe.guest_stop,
         }
 
     async def qualify_retained_ready_stop(

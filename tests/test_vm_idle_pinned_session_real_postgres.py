@@ -999,6 +999,13 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
     await _exercise_thread_wake_and_pause_clock(db, monkeypatch, second_execution)
 
 
+@pytest.mark.asyncio
+async def test_replay_accepts_the_same_stop_with_another_guest_stop(db, monkeypatch):
+    await _exercise_thread_wake_and_pause_clock(
+        db, monkeypatch, guest_stop_changes=True
+    )
+
+
 async def _exercise_thread_wake_and_pause_clock(
     db,
     monkeypatch,
@@ -1008,6 +1015,7 @@ async def _exercise_thread_wake_and_pause_clock(
     delayed_access=False,
     late_join_access=False,
     upgrade_after_access=False,
+    guest_stop_changes=False,
 ):
     assert not (delayed_access and late_join_access)
     assert not upgrade_after_access or (second_execution is True and delayed_access)
@@ -1159,7 +1167,19 @@ async def _exercise_thread_wake_and_pause_clock(
         str(operation["id"]),
         evidence=pod_absent,
     )
-    assert await idle.complete_release(str(operation["id"]), evidence=evidence)
+    first = {**evidence, "guest_stop": "clean"} if guest_stop_changes else evidence
+    assert await idle.complete_release(str(operation["id"]), evidence=first)
+    if guest_stop_changes:
+        # The controller was restarted in between, or is an older one.
+        for replay in ({**evidence, "guest_stop": "unknown"}, evidence):
+            assert await idle.complete_release(str(operation["id"]), evidence=replay)
+        # The charge of the VM holds the digest of the first one.
+        stored = await db.fetchval(
+            "SELECT stop_evidence FROM vm_idle_operations WHERE id=$1",
+            operation["id"],
+        )
+        assert json.loads(stored) == first
+        return
     assert await idle.complete_release(str(operation["id"]), evidence=evidence)
     assert not await idle.complete_release(
         str(operation["id"]),
