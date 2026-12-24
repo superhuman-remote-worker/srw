@@ -130,14 +130,6 @@ def failed_vm_generation(vm) -> str | None:
     return canonical if canonical == generation else None
 
 
-def is_durable_creation(vm) -> bool:
-    """Whether the creation of this VM has records of its own. They decide on it."""
-    return (
-        vm.get("creation_preflight") is not None
-        or vm.get("creation_request") is not None
-    )
-
-
 def vm_was_only_wanted(vm) -> bool:
     """Whether this record says that a VM is to be made, and none was ever begun.
 

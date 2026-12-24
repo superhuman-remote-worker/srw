@@ -21,10 +21,7 @@ from orchestrator.services.vm_creation_retry_store import (
     _json,
 )
 from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
-from shared.pinned_vm_creation_retirement import (
-    failed_vm_generation,
-    is_durable_creation,
-)
+from shared.pinned_vm_creation_retirement import failed_vm_generation
 from shared.vm_creation_retry import canonical_request_digest, retry_delay_seconds
 
 
@@ -371,15 +368,12 @@ class VMCreationPreflightStore:
             return {"expected_pvc_uid": None}
         if await disk_is_gone(conn, job["id"], old):
             return {"expected_pvc_uid": None}
-        if (
-            not is_durable_creation(old)
-            and failed_vm_generation(old) is not None
-            and await conn.fetchval(
-                "SELECT public.managed_repository_process_zero_receipt_exists("
-                "'job',$1,'vm','vm',$2)",
-                job["id"],
-                old["provision_generation"],
-            )
+        if failed_vm_generation(old) is not None and await conn.fetchval(
+            "SELECT public.managed_repository_process_zero_receipt_exists("
+            "'job',$1,'vm','vm',$2) AND NOT EXISTS(SELECT 1 FROM vm_creation_retries "
+            "WHERE job_id=$1 AND provision_generation::text=$2)",
+            job["id"],
+            old["provision_generation"],
         ):
             # A creation without a durable record that is proven to have left neither
             # a VM nor a disk (``vm_thread_legacy_absence``).

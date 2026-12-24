@@ -24,6 +24,7 @@ import pytest
 from orchestrator.services import job_dispatcher, job_workspace_runtime
 from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services import vm_thread_legacy_absence as legacy
+from orchestrator.services.vm_creation_retry_store import VMCreationRetryConflict
 from orchestrator.services.workspace_lifecycle import WorkspaceNetworkUnavailable
 from shared.vm_lifecycle_auth import AUTH_FIELD, sign_payload, unsigned_payload
 from shared.vm_provisioning_phases import observe_provisioning
@@ -257,6 +258,17 @@ async def test_after_the_proof_that_the_last_one_was_never_made(
     _started(job, vm, failed, disk or job.disk_uid)
 
 
+async def _has_an_execution(db, owner):
+    """A durable creation is one of the Job's execution."""
+    await db.execute(
+        "INSERT INTO srw_execution_specs(id,work_kind,work_id,document,resolved,"
+        "revision,harness_adapter) VALUES($1,'Job',$2,'{}',$3::jsonb,'1','srw/v1')",
+        uuid4(),
+        UUID(str(owner)),
+        json.dumps({"spec": {"timeoutSeconds": 3600}}),
+    )
+
+
 @pytest.mark.asyncio
 @lanes
 @pytest.mark.parametrize("left", ["nothing", "a_new_disk", "the_disk_before"])
@@ -278,17 +290,59 @@ async def test_after_a_failed_one_where_creations_are_durable_by_now(
     assert await job.resume(tmp_path) == (200, "queued")
     assert job.disk_uid == before
 
-    await db.execute(
-        "INSERT INTO srw_execution_specs(id,work_kind,work_id,document,resolved,"
-        "revision,harness_adapter) VALUES($1,'Job',$2,'{}',$3::jsonb,'1','srw/v1')",
-        uuid4(),
-        UUID(job.owner),
-        json.dumps({"spec": {"timeoutSeconds": 3600}}),
-    )
+    await _has_an_execution(db, job.owner)
     answer = await job.start()
     assert answer["status"] == "creation_pending"
     asked = (await job.record())["creation_preflight"]
     assert asked["expected_pvc_uid"] == before
+
+
+async def _never_made(db, monkeypatch, lane):
+    job = await _job(db, monkeypatch, "nothing", lane)
+    repaired = job.breaks("never_sent")
+    assert not await job.start()
+    repaired()
+    return job
+
+
+@pytest.mark.asyncio
+@lanes
+async def test_a_generation_with_its_receipt_is_not_used_again(db, monkeypatch, lane):
+    """Also where an older version left it as the record of now, without a VM."""
+    job = await _never_made(db, monkeypatch, lane)
+    assert await legacy.job_without_failed_vm(
+        await job.row(), store=db, vm_provisioner=job.provisioner
+    )
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=(context-'last_vm')||"
+        "jsonb_build_object('vm',context->'last_vm') WHERE id=$1",
+        UUID(job.owner),
+    )
+    proven = await job.record()
+    assert proven["status"] == "deleted"
+
+    vm = await Dispatcher(monkeypatch, job).passes(2)
+
+    _started(job, vm, proven, job.disk_uid)
+
+
+@pytest.mark.asyncio
+@lanes
+async def test_a_durable_creation_wants_the_receipt(db, monkeypatch, lane):
+    """The VM of a failed creation may still come up."""
+    job = await _never_made(db, monkeypatch, lane)
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=(context-'vm')||"
+        "jsonb_build_object('last_vm',context->'vm') WHERE id=$1",
+        UUID(job.owner),
+    )
+    await _has_an_execution(db, job.owner)
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
+
+    with pytest.raises(VMCreationRetryConflict):
+        await job.start()
 
 
 # --- a try that was cut off --------------------------------------------------
@@ -305,6 +359,8 @@ def _cut_off(job, monkeypatch, where):
                 WorkspaceNetworkUnavailable("no network"),
             ),
             "begun": (job.provisioner, "_create_http", Killed()),
+            # The request is written down, and not sent.
+            "captured": (job.provisioner, "_set_context_if_generation", Killed()),
             "asked": (job.provisioner._http_client, "post", Killed()),
             "answered": (job.provisioner._http_client, "post", Killed()),
         }[where]
@@ -333,7 +389,7 @@ async def _is_cut_off(job, monkeypatch, where):
 @pytest.mark.asyncio
 @lanes
 @befores
-@pytest.mark.parametrize("where", ["network", "begun"])
+@pytest.mark.parametrize("where", ["network", "begun", "captured"])
 async def test_a_try_that_asked_nobody_goes_on(db, monkeypatch, before, where, lane):
     job = await _job(db, monkeypatch, before, lane)
     disk = job.disk_uid

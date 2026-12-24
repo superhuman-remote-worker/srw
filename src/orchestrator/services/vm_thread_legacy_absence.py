@@ -69,7 +69,6 @@ from shared.pinned_vm_creation_retirement import (
     RESERVATION_ABANDONED,
     UNFINISHED_CREATION,
     failed_vm_generation,
-    is_durable_creation,
     legacy_failed_vm_generation,
 )
 from shared.vm_lifecycle_auth import MAX_FUTURE_SKEW_SECONDS, MAX_MESSAGE_AGE_SECONDS
@@ -232,15 +231,20 @@ async def never_asked_for(db: Any, job_id: str, vm: Mapping[str, Any]) -> str | 
     The next try goes on with it: PostgreSQL lets a generation go only with the
     receipt that nothing of it runs. Older versions left such a record
     ``deleted``, as it was for the VM before. That one has its receipt.
+    A durable creation has records of its own, which decide on it.
     """
-    if vm.get("status") not in (None, "deleted") or is_durable_creation(vm):
+    if (
+        vm.get("status") not in (None, "deleted")
+        or vm.get("creation_preflight") is not None
+    ):
         return None
     generation = failed_vm_generation({**vm, "status": "failed"})
     if generation is not None and vm.get("status") == "deleted":
         async with db.acquire() as conn:
             if await conn.fetchval(
                 "SELECT public.managed_repository_process_zero_receipt_exists("
-                "'job',$1,'vm','vm',$2)",
+                "'job',$1,'vm','vm',$2) OR EXISTS(SELECT 1 FROM vm_creation_retries "
+                "WHERE job_id=$1 AND provision_generation::text=$2)",
                 UUID(job_id),
                 generation,
             ):

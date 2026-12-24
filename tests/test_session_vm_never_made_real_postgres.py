@@ -30,6 +30,7 @@ from orchestrator.services import thread_uploads
 from orchestrator.services import vm_thread_legacy_absence as legacy
 from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from orchestrator.services.vm_provisioner import VMProvisioner
+from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
 )
@@ -639,7 +640,11 @@ async def test_a_disk_with_work_on_it_never_goes_this_way(db, monkeypatch, work)
     if failed:
         # The next VM starts on this disk, and an End or a Delete knows it.
         after = _metadata(await db.get_thread(thread_id))["vm"]
-        assert after == {**before, "rootdisk": "kept"}
+        assert after == {
+            key: value
+            for key, value in {**before, "rootdisk": "kept"}.items()
+            if key != ROOTDISK_FOUND_KEY
+        }
 
 
 @pytest.mark.asyncio
