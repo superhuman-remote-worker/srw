@@ -854,7 +854,6 @@ async def _vm_cleanup_resource_scope(conn, recovery_store, permit):
     try:
         owner_id = UUID(intent["owner_id"])
         generation = UUID(intent["provision_generation"])
-        pvc_uid = UUID(intent["pvc_uid"])
     except (KeyError, TypeError, ValueError, AttributeError):
         raise ResourceAdmissionError("resource_cleanup_identity_unproven") from None
     preliminary = await conn.fetchrow(
@@ -868,6 +867,11 @@ async def _vm_cleanup_resource_scope(conn, recovery_store, permit):
     configuration = _json(preliminary["controller_configuration"])
     if not isinstance(configuration, dict) or configuration.get("version") != 3:
         return None
+    try:
+        # A clean-up that kept no disk, or found none, names none.
+        pvc_uid = UUID(intent["pvc_uid"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ResourceAdmissionError("resource_cleanup_identity_unproven") from None
     from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
     from orchestrator.services.vm_resource_job_runtime import (
         installed_job_resource_store,

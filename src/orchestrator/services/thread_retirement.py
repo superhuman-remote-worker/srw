@@ -75,6 +75,7 @@ from orchestrator.services.job_vm_final_save import (
     free_ended_job_vm,
     only_the_archive_has_the_vm,
     purge_job_vm_disk,
+    say_that_a_disk_is_left,
 )
 from orchestrator.services.job_delete_check import (
     has_no_charge,
@@ -82,6 +83,7 @@ from orchestrator.services.job_delete_check import (
     vm_was_never_sent_for,
 )
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
+from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
     WAITING_JOB_STATUSES,
     acquire_vm_cleanup_permit,
@@ -3791,6 +3793,14 @@ async def _release_job_vm(
             raw_context = json.loads(raw_context)
 
     vm_ctx = _get_vm_context(job)
+    if (
+        not by_person
+        and vm_ctx
+        and vm_ctx.get("status") == "deleted"
+        and was_only_found(vm_ctx)
+    ):
+        # Its VM was never made. A Cancel may have settled that a moment ago.
+        say_that_a_disk_is_left(entity_id, vm_ctx["rootdisk_pvc_uid"])
     terminal_marker = (
         raw_context.get("_job_terminal_vm_cleanup")
         if isinstance(raw_context, dict)

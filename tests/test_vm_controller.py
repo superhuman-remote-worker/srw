@@ -1680,14 +1680,16 @@ class TestHandleCreate:
         assert payload["vm_name"] == f"agent-vm-{SAMPLE_JOB_CONFIG['job_id']}"
         assert payload["vm_uid"] == "existing-vm-uid-002"
         # Once before anything is made, and once for the VM that is there.
-        assert controller.k8s_client.get_namespaced_custom_object.call_count == 2
-        controller.k8s_client.get_namespaced_custom_object.assert_called_with(
-            group=KUBEVIRT_GROUP,
-            version=KUBEVIRT_VERSION,
-            namespace=VM_NAMESPACE,
-            plural=KUBEVIRT_PLURAL,
-            name=f"agent-vm-{SAMPLE_JOB_CONFIG['job_id']}",
-        )
+        reads = controller.k8s_client.get_namespaced_custom_object.call_args_list
+        asked = [read for read in reads if read.kwargs["plural"] == KUBEVIRT_PLURAL]
+        assert len(asked) == 2
+        assert asked[-1].kwargs == {
+            "group": KUBEVIRT_GROUP,
+            "version": KUBEVIRT_VERSION,
+            "namespace": VM_NAMESPACE,
+            "plural": KUBEVIRT_PLURAL,
+            "name": f"agent-vm-{SAMPLE_JOB_CONFIG['job_id']}",
+        }
 
     @pytest.mark.asyncio
     async def test_create_vm_without_admitted_uid_fails_closed(self, controller):
@@ -2154,7 +2156,7 @@ class TestHandleStatusQuery:
 
     @pytest.mark.asyncio
     async def test_status_query_uses_correct_k8s_coordinates(self, controller):
-        """Status query uses KubeVirt group/version/plural."""
+        """Status query uses KubeVirt and CDI group/version/plural."""
         job_id = "coords-test"
         controller.k8s_client.get_namespaced_custom_object.return_value = {
             "status": {"conditions": [], "printableStatus": "Running"},
@@ -2171,8 +2173,12 @@ class TestHandleStatusQuery:
         assert coordinates == {
             ("kubevirt.io", "v1", "virtualmachines"),
             ("kubevirt.io", "v1", "virtualmachineinstances"),
+            ("cdi.kubevirt.io", "v1beta1", "datavolumes"),
         }
-        assert {call.kwargs["name"] for call in calls} == {f"agent-vm-{job_id}"}
+        assert {call.kwargs["name"] for call in calls} == {
+            f"agent-vm-{job_id}",
+            f"agent-vm-{job_id}-rootdisk",
+        }
 
     @pytest.mark.asyncio
     async def test_status_query_with_extra_fields(self, controller):

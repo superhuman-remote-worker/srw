@@ -31,6 +31,7 @@ from orchestrator.services.job_delete_check import (
     JobDeleteRefused,
     as_object,
     has_no_charge,
+    job_running,
     refuse_a_delete_that_cannot_finish,
     vm_in_use,
     vm_records,
@@ -39,6 +40,7 @@ from orchestrator.services.job_delete_check import (
 )
 from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY, names_the_disk
 from orchestrator.services.vm_thread_legacy_absence import (
+    VM_TAKES_DISK_ALONG_MESSAGE,
     is_the_owners_disk,
     never_asked_for,
 )
@@ -75,6 +77,20 @@ def _unknown(job_id: str, why: str) -> JobDeleteRefused:
         "disk are gone. Delete it again in a few minutes.",
         status=503,
     )
+
+
+def _would_go_along(job_id: str, disk: str) -> JobDeleteRefused:
+    logger.warning(
+        "Job %s cannot be deleted: its VM agent-vm-%s is on the volume claim "
+        "agent-vm-%s-rootdisk (UID %s), and no record says that this disk is of the "
+        "job. It would be deleted with the VM, so neither is. Copy the files out and "
+        "delete the VM",
+        job_id,
+        job_id,
+        job_id,
+        disk,
+    )
+    return JobDeleteRefused("vm_stop_needs_help", VM_TAKES_DISK_ALONG_MESSAGE)
 
 
 def _uuid(value: Any) -> str | None:
@@ -122,6 +138,16 @@ def _given_up(generation: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
         return {**context, "vm": as_object(context.get("vm")) | gone}
 
     return change
+
+
+def _was_resumed(before: Mapping[str, Any], now: Mapping[str, Any]) -> bool:
+    """Whether somebody has asked the Job to go on since the Delete read it."""
+    if now["status"] in _ENDED_JOB_STATUSES:
+        return False
+    text = "queued_feedback"
+    return now["status"] != before["status"] or as_object(now["context"]).get(
+        text
+    ) != as_object(before.get("context")).get(text)
 
 
 def _put_back(disk: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
@@ -236,7 +262,8 @@ class JobVMWithoutCharge:
         if seen is None:
             raise _unknown(job_id, "the VM controller does not say what is left of it")
         disk = seen["pvc_uid"]
-        if disk is None:
+        if disk is None or seen["going"]:
+            # What Kubernetes deletes already cannot be left.
             return {**seen, "ours": True}
         async with self.db.acquire() as conn:
             ours = await is_the_owners_disk(
@@ -290,8 +317,16 @@ class JobVMWithoutCharge:
             raise _unknown(
                 job_id, "its VM is gone, and something of its machine is still there"
             )
+        if seen["going"] and not seen["machine"]:
+            raise _unknown(job_id, "its disk is being deleted and is still there")
         if disk and not seen["ours"] and not (seen["machine"] and never_made):
             # With a late VM on it, the proof that comes next decides.
+            if not seen["maker_known"]:
+                raise _unknown(
+                    job_id, "the VM controller does not say who made its disk"
+                )
+            if seen["takes_disk"]:
+                raise _would_go_along(job_id, disk)
             raise self._not_ours(
                 job_id, "PersistentVolumeClaim", f"agent-vm-{job_id}-rootdisk", disk
             )
@@ -378,20 +413,23 @@ class JobVMWithoutCharge:
 
         On the shared pool that is one step with the admission of its clean-up,
         and this is what the caller needs for it. The clean-up of a pinned Job
-        ends the Job itself, and one that has no VM left is ended here.
+        ends the Job itself, and one that has no VM left is ended here. A Job that
+        was resumed since the Delete began is refused: what comes next would take it
+        for the one that waited.
         """
         vm = as_object(as_object(job.get("context")).get("vm"))
         running = vm_needs_release(vm)
         cleans_up = running or vm.get("rootdisk") == "kept"
         pinned = job.get("execution_lane") != "stateless"
         ended_elsewhere = cleans_up if pinned else not cleans_up
-        if (
-            job.get("status") in _ENDED_JOB_STATUSES
-            or ended_elsewhere
-            or not await self._is_one(job)
-        ):
+        if not await self._is_one(job):
             return None
         job_id = str(job["id"])
+        now = await self.db.get_job(job_id)
+        if now is not None and _was_resumed(job, now):
+            raise job_running()
+        if job.get("status") in _ENDED_JOB_STATUSES or ended_elsewhere:
+            return None
         if pinned:
             if not await self.db.cancel_job(
                 job_id, prune_checkpoints=False, for_delete=True

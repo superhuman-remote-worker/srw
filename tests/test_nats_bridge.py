@@ -1157,6 +1157,7 @@ class TestOnDaemonRegister:
         assert updates["daemon_pid"] == 12345
         assert updates["recovering"] is False
         assert updates["registered_at"]
+        assert updates["rootdisk_found"] is None
         assert updates["ssh_registration_id"]
         assert updates["ssh_ready_source"] == "daemon"
         assert updates["ssh_verified_at"]

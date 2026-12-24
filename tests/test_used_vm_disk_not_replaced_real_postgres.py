@@ -539,7 +539,6 @@ async def test_files_put_back_under_a_failed_disk_stay(db, monkeypatch, kind):
 async def test_a_claim_that_was_put_back_is_no_new_disk(db, monkeypatch, kind):
     """Its DataVolume is new, and names the creation of today."""
     hosting = await _owner(db, monkeypatch, kind)
-    lost = hosting.disk_uid
     del hosting.cluster.objects["datavolumes", f"agent-vm-{hosting.owner}-rootdisk"]
     hosting.cluster.put_claim_back(hosting.owner)
     files = hosting.disk_uid
@@ -548,7 +547,9 @@ async def test_a_claim_that_was_put_back_is_no_new_disk(db, monkeypatch, kind):
 
     vm = await hosting.record()
     assert vm["rootdisk_pvc_uid"] == hosting.disk_uid == files
-    assert vm["previous_rootdisk"] == {"pvc_uid": lost, "used": True}
+    # Somebody put it there, so it is never made anew, and it is not the owner's.
+    known = {"pvc_uid": files, "used": True, "found": True}
+    assert vm["previous_rootdisk"] == known
 
 
 @pytest.mark.asyncio

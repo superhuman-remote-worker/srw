@@ -7,8 +7,9 @@ import pytest
 from orchestrator.services.vm_rootdisk_use import (
     ROOTDISK_FOUND_KEY,
     names_the_disk,
-    of_a_new_disk,
+    of_its_maker,
     of_the_vm_before,
+    was_only_found,
 )
 
 X, Y = "disk-x", "disk-y"
@@ -28,9 +29,18 @@ def _kept(disk, **more):
 FOUND = _kept(X, **{ROOTDISK_FOUND_KEY: True})
 
 
-def _next(*before, **more):
-    """The record of the VM after these."""
-    return {"rootdisk_pvc_uid": X, **NOT_YET, **of_the_vm_before(*before), **more}
+def _next(*before, made_by=None, **more):
+    """The record of the VM after these. ``made_by``: what the controller says of its
+    disk."""
+    vm = {
+        "provision_generation": "g",
+        "rootdisk_pvc_uid": X,
+        ROOTDISK_FOUND_KEY: None,
+        **NOT_YET,
+        **of_the_vm_before(*before),
+        **more,
+    }
+    return vm | of_its_maker(vm, X, made_by)
 
 
 @pytest.mark.parametrize(
@@ -53,7 +63,17 @@ def _next(*before, **more):
         ([_next(_kept(Y))], False),
         ([_next(_kept(Y), ssh_verified_at=1.0)], True),
         # Its own creation made it.
-        ([_next(_kept(Y)) | of_a_new_disk("g", "g")], True),
+        ([_next(_kept(Y), made_by="g")], True),
+        # Another one did, or nobody.
+        ([_next(_kept(X), made_by="f")], True),
+        ([_next(_kept(X, rootdisk_pvc_uid=None), made_by="f")], True),
+        ([_next(_kept(Y), made_by="f")], False),
+        ([_next(made_by="unmarked")], False),
+        ([_next(made_by="unmarked", ssh_verified_at=1.0)], True),
+        ([_next(_next(made_by="unmarked"))], False),
+        ([_next(_next(made_by="unmarked", ssh_verified_at=1.0))], True),
+        # A durable creation knows its disk itself.
+        ([_next(made_by="unmarked", creation_request_id="r")], True),
         # The first VM of its owner.
         ([_next()], True),
         ([], None),
@@ -62,3 +82,28 @@ def _next(*before, **more):
 )
 def test_a_disk_that_was_only_found_is_the_owners_once_a_vm_ran_on_it(records, own):
     assert names_the_disk(records, X) is own
+
+
+@pytest.mark.parametrize(
+    ("record", "found"),
+    [
+        (FOUND, True),
+        (_kept(X), False),
+        (_next(made_by="unmarked"), True),
+        (_next(made_by="unmarked", ssh_verified_at=1.0), False),
+        (_next(_kept(Y), made_by="f"), True),
+        (_next(_next(made_by="unmarked")), True),
+        (_next(made_by="g"), False),
+        # Nobody has said yet who made it.
+        (_next(_kept(Y)), False),
+        ({}, False),
+    ],
+)
+def test_what_a_cancel_leaves(record, found):
+    assert was_only_found(record) is found
+
+
+def test_the_record_of_an_older_version_is_not_marked():
+    """It does not say which disks there were before."""
+    vm = {"provision_generation": "g", "rootdisk_pvc_uid": X, **NOT_YET}
+    assert of_its_maker(vm, X, "unmarked") == {}

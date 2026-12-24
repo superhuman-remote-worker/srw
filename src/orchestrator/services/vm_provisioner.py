@@ -45,7 +45,7 @@ from orchestrator.services.vm_lifecycle_auth import (
 from orchestrator.services.vm_rootdisk_use import (
     ROOTDISK_FOUND_KEY,
     DiskThatStays,
-    of_a_new_disk,
+    of_its_maker,
     of_the_disk_before,
     of_the_vm_before,
     start_was_refused,
@@ -158,6 +158,10 @@ class _VMTeardownProbe:
     # controller did not say.
     rootdisk_made_by: str | None = None
     rootdisk_made_at: str | None = None
+    # Whether the answer can be trusted to name the maker. An older controller
+    # does not say it.
+    rootdisk_maker_known: bool = False
+    rootdisk_going: bool = False
     # What has the name of the VM or of its disk and is not of this creation:
     # ``kind``, ``name`` and ``uid``, for the person who has to look for it.
     stranger: Mapping[str, Any] | None = None
@@ -724,6 +728,20 @@ class VMProvisioner:
             require_status_not_ready=require_status_not_ready,
         )
 
+    async def _of_its_maker(
+        self,
+        entity_type: str,
+        entity_id: str,
+        generation: str,
+        data: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """What the record of this VM learns from who made the disk it names."""
+        made_by = data.get("rootdisk_made_by")
+        record: Mapping[str, Any] = {"provision_generation": generation}
+        if made_by and made_by != generation:
+            record = await self._current_vm_context(entity_type, entity_id)
+        return of_its_maker(record, str(data["rootdisk_pvc_uid"]), made_by)
+
     async def _persist_status_identity(
         self,
         entity_type: str,
@@ -754,6 +772,9 @@ class VMProvisioner:
             )
         if (root_uid := _safe_vm_uid(data.get("rootdisk_pvc_uid"))) is not None:
             updates["rootdisk_pvc_uid"] = root_uid
+            updates |= await self._of_its_maker(
+                entity_type, entity_id, generation, data
+            )
         if (vmi_uid := _provision_generation(data.get("vmi_uid"))) is not None:
             updates["vmi_uid"] = vmi_uid
         if (
@@ -1862,6 +1883,8 @@ class VMProvisioner:
         maker = {
             "rootdisk_made_by": made_by if isinstance(made_by, str) else None,
             "rootdisk_made_at": _kubernetes_time(result.get("rootdisk_made_at")),
+            "rootdisk_maker_known": result.get("rootdisk_maker_known") is True,
+            "rootdisk_going": result.get("rootdisk_going") is True,
         }
         if status == "not_found":
             return _VMTeardownProbe(
@@ -2800,24 +2823,26 @@ class VMProvisioner:
         """Correct the VM's record when this clean-up is done and its disk gone.
 
         A purge ends what an earlier clean-up of the same Job kept. A keep that
-        finds no disk had a VM that owned it.
+        finds no disk had a VM that owned it. The disk goes only after the VM's
+        machine, so mostly a later pass finds it gone, and the delete that would
+        have recorded it was never answered.
         """
-        if (
-            probe.identity is None
-            or probe.identity.rootdisk_pvc_uid is not None
-            or identity.rootdisk_pvc_uid is None
-        ):
+        if probe.identity is None or probe.identity.rootdisk_pvc_uid is not None:
             return
         if not purge_disk:
-            await self._note_owned_disk(entity_type, job_id, identity)
-        elif (
-            entity_type == "job"
-            and (await self._current_vm_context(entity_type, job_id)).get("rootdisk")
-            == "kept"
-        ):
-            await self._set_context_if_generation(
-                entity_type, job_id, identity.provision_generation, {"rootdisk": None}
-            )
+            if identity.rootdisk_pvc_uid is not None:
+                await self._note_owned_disk(entity_type, job_id, identity)
+        elif entity_type == "job":
+            vm = await self._current_vm_context(entity_type, job_id)
+            gone = {}
+            if vm.get("status") == "retiring_process_zero":
+                gone["status"] = "deleted"
+            if vm.get("rootdisk") == "kept":
+                gone["rootdisk"] = None
+            if gone:
+                await self._set_context_if_generation(
+                    entity_type, job_id, identity.provision_generation, gone
+                )
 
     async def _note_owned_disk(
         self, entity_type: str, job_id: str, identity: VMTeardownIdentity
@@ -4444,6 +4469,8 @@ class VMProvisioner:
         ``stranger``: a VM of another creation, a claim with the label of somebody
         else, or a DataVolume without a claim. ``pvc_uid`` None: there is no disk.
         ``made_by``, ``made_at``: the creation that is written on it, and its time.
+        ``maker_known`` False: nobody says that now, so ask again.
+        ``going``: Kubernetes deletes the disk already.
         ``takes_disk``: a VM is there and its delete deletes the disk too. None: it is
         not known whether.
         """
@@ -4458,6 +4485,8 @@ class VMProvisioner:
             "pvc_uid": seen.identity and seen.identity.rootdisk_pvc_uid,
             "made_by": seen.rootdisk_made_by,
             "made_at": seen.rootdisk_made_at,
+            "maker_known": seen.rootdisk_maker_known,
+            "going": seen.rootdisk_going,
             "takes_disk": seen.disposition == "present" and self._owns_disk(seen),
         }
         if left["machine"] or left["stranger"]:
@@ -5086,8 +5115,8 @@ class VMProvisioner:
                     rootdisk_pvc_uid := _safe_vm_uid(data.get("rootdisk_pvc_uid"))
                 ) is not None:
                     identity_updates["rootdisk_pvc_uid"] = rootdisk_pvc_uid
-                    identity_updates |= of_a_new_disk(
-                        data.get("rootdisk_made_by"), response_generation
+                    identity_updates |= await self._of_its_maker(
+                        entity_type, job_id, response_generation, data
                     )
                 if (
                     host_key_fingerprint := _safe_ssh_host_key_fingerprint(

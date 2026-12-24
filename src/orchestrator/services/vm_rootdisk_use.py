@@ -27,6 +27,10 @@ _PREVIOUS = "previous_rootdisk"
 ROOTDISK_FOUND_KEY = "rootdisk_found"
 
 
+#: What only the record of a durable creation names.
+_DURABLE = ("creation_request_id", "creation_preflight")
+
+
 class DiskThatStays(NamedTuple):
     """A disk that a creation which failed did not make, as the controller says it.
     ``made_by``: the creation that is written on it. ``made_at``: when it was made."""
@@ -82,10 +86,30 @@ def _means(known: Mapping[str, Any] | None, pvc_uid: str) -> bool:
     return bool(known and known["used"] and known["pvc_uid"] in (None, pvc_uid))
 
 
-def of_a_new_disk(made_by: object, generation: str) -> dict[str, Any]:
-    """What a VM's record forgets once its creation has made the disk itself:
-    what is older cannot mean this one."""
-    return {_PREVIOUS: None} if made_by == generation else {}
+def of_its_maker(
+    record: Mapping[str, Any], pvc_uid: str, made_by: object
+) -> dict[str, Any]:
+    """What a VM's record learns once the controller says who made its disk.
+
+    Its own creation did: what is older cannot mean this disk. Another one did, or
+    nobody, and no record knew this disk before: somebody put it there. That is kept
+    as a disk before this VM, so it ends when a VM of the owner has run on it.
+    """
+    if made_by and made_by == record.get("provision_generation"):
+        return {_PREVIOUS: None}
+    before = record.get(_PREVIOUS)
+    if (
+        not made_by
+        or _ran(record)
+        or before
+        and before["pvc_uid"] in (None, pvc_uid)
+        # An older version did not write down which disks there were before, and a
+        # durable creation has a record of its own.
+        or ROOTDISK_FOUND_KEY not in record
+        or any(record.get(key) for key in _DURABLE)
+    ):
+        return {}
+    return {_PREVIOUS: {"pvc_uid": pvc_uid, "used": True, "found": True}}
 
 
 def names_the_disk(records: Iterable[Mapping[str, Any]], pvc_uid: str) -> bool | None:
@@ -97,6 +121,19 @@ def names_the_disk(records: Iterable[Mapping[str, Any]], pvc_uid: str) -> bool |
         if (known := _known(record)) and known["pvc_uid"] == pvc_uid:
             return not known.get("found")
     return None
+
+
+def was_only_found(record: Mapping[str, Any]) -> bool:
+    """Whether the disk of this record is known to be somebody else's. Unlike above
+    not when nobody has said yet who made it."""
+    disk, before = record.get("rootdisk_pvc_uid"), record.get(_PREVIOUS)
+    return bool(disk) and bool(
+        record.get(ROOTDISK_FOUND_KEY)
+        or not _ran(record)
+        and before
+        and before.get("found")
+        and before["pvc_uid"] == disk
+    )
 
 
 def _is_new(record: Mapping[str, Any], pvc_uid: str) -> bool:

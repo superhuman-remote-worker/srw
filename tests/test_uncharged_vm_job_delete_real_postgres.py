@@ -407,6 +407,8 @@ def made(db, monkeypatch):
 
     async def make(before="nothing", lane="pinned"):
         job = await never_made._job(db, monkeypatch, before, lane)
+        # Of one mind with the controller of this installation.
+        monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
         await prepare_checkpoint_rows(db, UUID(job.owner), checkpoint_count=2)
         return job
 

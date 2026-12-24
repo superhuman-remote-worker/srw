@@ -724,6 +724,14 @@ def _rootdisk_was_used(pvc: object, volume: object) -> str | None:
     return None
 
 
+def _is_going(value: object) -> bool:
+    """Whether Kubernetes deletes this object already. Nothing takes that back."""
+    return bool(
+        _metadata_value(value, "deletionTimestamp")
+        or _metadata_value(value, "deletion_timestamp")
+    )
+
+
 def _owner_references(value: object) -> list[object]:
     references = _metadata_value(value, "ownerReferences")
     if references is None:
@@ -3145,9 +3153,11 @@ class VMController:
             result["ssh_host_key_fingerprint"] = ssh_host_key_fingerprint
         if rootdisk_pvc_uid is not None:
             result["rootdisk_pvc_uid"] = rootdisk_pvc_uid
-        if VM_PERSISTENT_ROOTDISK and workspace_storage is None:
+        if workspace_storage is None:
             result.update(
-                await self._rootdisk_made_by(_rootdisk_name(job_id), rootdisk_pvc_uid)
+                await self._rootdisk_made_by(
+                    _rootdisk_name(job_id), rootdisk_pvc_uid, admitted_vm
+                )
             )
         if workspace_storage is not None:
             result["workspace_storage"] = {
@@ -3879,6 +3889,11 @@ class VMController:
                 owner_kind=None,
                 wait=False,
             )
+            if workspace_storage is None:
+                # Nobody can say it any more once a VM that owns its disk is gone.
+                result.update(
+                    await self._rootdisk_made_by(rootdisk, rootdisk_pvc_uid, vm)
+                )
         if rootdisk_pvc_uid is not None:
             result["rootdisk_pvc_uid"] = rootdisk_pvc_uid
         if not exact_absence:
@@ -5768,15 +5783,17 @@ class VMController:
 
     async def _rootdisk_made_by(
         self, name: str, pvc_uid: str | None, vm: Mapping[str, object] | None = None
-    ) -> dict[str, str]:
+    ) -> dict[str, str | bool]:
         """Which creation made this disk, for whoever may delete it only then.
 
-        Empty when it is not known now: no DataVolume, or it or the claim cannot
-        be read. ``unmarked`` without a time when the claim, and so the files on
-        it, was not made for this DataVolume.
+        ``rootdisk_maker_known`` False: it or its DataVolume cannot be read now.
+        ``unmarked`` without a time when the claim, and so the files on it, was not
+        made for this DataVolume, or has none.
+        ``rootdisk_going``: Kubernetes deletes it already.
         KubeVirt makes a disk from the template of ``vm`` without our mark. It is
         of the creation of that VM, unless KubeVirt found it and took it over.
         """
+        unknown = {"rootdisk_maker_known": False}
         if pvc_uid is None:
             return {}
         try:
@@ -5784,12 +5801,19 @@ class VMController:
             claim = await self._cleanup_carrier_pvc(name)
         except Exception as exc:
             log.warning("It is not known who made disk %s: %s", name, exc)
-            return {}
-        if volume is None or claim is None or _metadata_value(claim, "uid") != pvc_uid:
-            return {}
+            return unknown
+        if claim is None or _metadata_value(claim, "uid") != pvc_uid:
+            return unknown
+        said = {"rootdisk_maker_known": True}
+        if _is_going(claim) or volume is not None and _is_going(volume):
+            said["rootdisk_going"] = True
+        if volume is None:
+            # One that names an owner goes after that. Else somebody put it there.
+            mine = said.get("rootdisk_going") or _owner_references(claim)
+            return said if mine else {**said, "rootdisk_made_by": "unmarked"}
         if not _claim_made_for(claim, volume):
             self._name_foreign_claim(name, claim, volume)
-            return {"rootdisk_made_by": "unmarked"}
+            return {**said, "rootdisk_made_by": "unmarked"}
         metadata = volume.get("metadata") or {}
         made_by = (metadata.get("annotations") or {}).get(
             _PROVISION_GENERATION_ANNOTATION
@@ -5799,6 +5823,7 @@ class VMController:
         if not made_by and maker and maker == _metadata_value(vm, "uid"):
             made_by = _admitted_provision_generation(vm)
         return {
+            **said,
             "rootdisk_made_by": made_by or "unmarked",
             **({"rootdisk_made_at": made_at} if made_at is not None else {}),
         }
@@ -5819,10 +5844,7 @@ class VMController:
             ("PersistentVolumeClaim", claim),
             ("DataVolume", volume),
         ):
-            if item is not None and not (
-                _metadata_value(item, "deletionTimestamp")
-                or _metadata_value(item, "deletion_timestamp")
-            ):
+            if item is not None and not _is_going(item):
                 uid = _metadata_value(item, "uid")
                 return {"rootdisk_stranger": {"kind": kind, "name": name, "uid": uid}}
         return {}

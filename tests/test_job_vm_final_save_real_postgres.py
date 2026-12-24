@@ -2326,8 +2326,10 @@ async def _delete_after_an_old_recovery(db, monkeypatch, lane, then, *, charged)
     click = _clicks(db, monkeypatch, controller, owner, charged=charged)
 
     if then == "delete":
-        # No pass looks at the VM of a Job that waits: each click does.
-        for _ in range(2):
+        # No pass looks at the VM of a Job that waits: each click does. One of the
+        # shared pool is cancelled by the first, and without a charge the pass over
+        # ended Jobs sees that its machine is gone.
+        for _ in range(2 if charged or lane == "pinned" else 1):
             assert (await click())[0] == 503
             await _background(db, controller, owner, reconciler)
     assert await click() == ("deleted", "")

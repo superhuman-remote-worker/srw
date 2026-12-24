@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from orchestrator.security.vm_guest import VmGuestIdentity
 from orchestrator.services.ssh_helpers import is_tailnet_addr
+from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY
 from orchestrator.services.workspace_binding import CANVAS_WORKSPACE_GENERATION_KEY
 
 logger = logging.getLogger(__name__)
@@ -122,6 +123,8 @@ async def record_register(
                 "daemon_pid": payload.get("pid"),
                 "reported_ip": payload.get("ip"),
                 "registered_at": registered_at,
+                # A VM of the owner runs on it now.
+                ROOTDISK_FOUND_KEY: None,
             },
         )
         return RegisterResult(None, ssh_host, ssh_port, None, merged)
@@ -162,6 +165,7 @@ async def record_register(
         "daemon_pid": payload.get("pid"),
         "recovering": False,
         "registered_at": registered_at,
+        ROOTDISK_FOUND_KEY: None,
         "ssh_registration_id": uuid4().hex,
         "ssh_ready_source": ready_source,
         "ssh_verified_at": registered_at if vm_status == "ready" else None,

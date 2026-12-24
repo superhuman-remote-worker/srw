@@ -7656,7 +7656,8 @@ class PostgresDB:
                 "AND unit_kind='worker_batch'",
                 owner_id,
             )
-            if queue is None or queue["state"] != "done":
+            # Without a row no worker ever had it: its first VM did not come up.
+            if queue is not None and queue["state"] != "done":
                 return False
             row = await conn.fetchrow(
                 "SELECT status::text AS status, execution_lane, parent_job_id, "

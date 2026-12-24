@@ -30,6 +30,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from orchestrator.services.ssh_helpers import orchestrator_can_reach
+from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
     _REAPABLE_JOB_STATUSES,
     AGENT_USES_VM,
@@ -196,6 +197,8 @@ def job_disk_decision(
     context: Mapping[str, Any], *, store_configured: bool, others: Any = None
 ) -> str:
     """``purge`` when the disk of this ended Job may go, else ``save``."""
+    if was_only_found(_object(context.get("vm"))):
+        return "save"
     if not store_configured or job_vm_is_saved(context, others):
         return "purge"
     seen = _object(others)
@@ -629,6 +632,18 @@ class FreedJobVM:
     disk_kept: bool = False
 
 
+def say_that_a_disk_is_left(job_id: str, disk: Any) -> None:
+    """One WARNING at the end of a Job with a disk that was only found."""
+    logger.warning(
+        "Job %s has ended and leaves the volume claim agent-vm-%s-rootdisk (UID %s): it "
+        "has the name of its disk, and no record says that it is of this job. Delete it "
+        "by hand if nobody needs it",
+        job_id,
+        job_id,
+        disk,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _End:
     """One end of a Job: the VM that is left, and who acts on it."""
@@ -695,6 +710,13 @@ class _End:
                 f"the store does not say whether it has the save: {exc!r}"
             ) from exc
 
+    def found_disk(self, context: Mapping[str, Any]) -> str | None:
+        """The disk of this VM, if it was only found (``vm_rootdisk_use``)."""
+        vm = _object(context.get("vm"))
+        if vm.get("provision_generation") != self.identity.provision_generation:
+            return None
+        return vm["rootdisk_pvc_uid"] if was_only_found(vm) else None
+
     async def disk_can_stay(self, context: Mapping[str, Any]) -> bool:
         """Whether this VM can go without its disk.
 
@@ -714,17 +736,23 @@ class _End:
             return True
         if not unsaved_was_reported(context):
             # The reaper says the same of a pinned Job.
-            logger.warning(
-                "VM of ended job %s stays: its files could not be saved and "
-                + (
-                    "its disk would go with it. It is tried again; delete the Job "
-                    "to free the VM"
-                    if takes
-                    else "nobody says whether its disk would go with it. It is "
-                    "tried again"
-                ),
-                self.job_id,
-            )
+            if takes and (found := self.found_disk(context)):
+                why = (
+                    f"it is on the disk {found}, and no record says that this disk is "
+                    "of the job. It would be deleted with the VM. Copy the files out "
+                    "and delete the VM"
+                )
+            elif takes:
+                why = (
+                    "its files could not be saved and its disk would go with it. It "
+                    "is tried again; delete the Job to free the VM"
+                )
+            else:
+                why = (
+                    "its files could not be saved and nobody says whether its disk "
+                    "would go with it. It is tried again"
+                )
+            logger.warning("VM of ended job %s stays: %s", self.job_id, why)
             await self.note(unsaved_reported(claim_digest(context)))
         return False
 
@@ -803,6 +831,9 @@ async def free_ended_job_vm(
 
     ``keep_disk``: another workspace of the Job is still to be saved. Its archive
     will replace the one of this VM, so the disk stays whatever was saved.
+
+    A disk that was only found stays too. No VM of the Job has run on it, so there is
+    nothing to save.
     """
     end = _End(db, recovery_store, provisioner, job_id, identity)
     context = await end.context()
@@ -822,7 +853,8 @@ async def free_ended_job_vm(
     # A keep that was left open is finished as a keep, whatever a purge would be
     # allowed: both have one request ID.
     keep = await recovery_store.open_job_terminal_keep(job_id, identity) is True
-    keep_disk = keep_disk and store_is_configured(end.snapshots)
+    found = None if by_person else end.found_disk(context)
+    keep_disk = bool(found or keep_disk and store_is_configured(end.snapshots))
     if not keep and not by_person:
         await recovery_store.withdraw_unsent_job_terminal_purge(
             job_id,
@@ -834,7 +866,11 @@ async def free_ended_job_vm(
             if vm.get("provision_generation") != identity.provision_generation:
                 return FreedJobVM("identity_superseded")
             if keep_disk and not await end.disk_can_stay(context):
-                raise JobVMSaveDue("another workspace of the job is to be saved first")
+                raise JobVMSaveDue(
+                    "its disk is not of the job and would go with it"
+                    if found
+                    else "another workspace of the job is to be saved first"
+                )
             keep = keep_disk
             if not keep:
                 await end.save_is_there()
@@ -915,11 +951,14 @@ async def _release_admitted_vm(
             ):
                 raise RuntimeError("kept Job VM rootdisk was not recorded")
             if kept and not unsaved_was_reported(context):
-                logger.warning(
-                    "Rootdisk of ended job %s is kept: it is not proven that its "
-                    "files were saved. Delete the Job to free it",
-                    end.job_id,
-                )
+                if end.found_disk(context):
+                    say_that_a_disk_is_left(end.job_id, end.identity.rootdisk_pvc_uid)
+                else:
+                    logger.warning(
+                        "Rootdisk of ended job %s is kept: it is not proven that its "
+                        "files were saved. Delete the Job to free it",
+                        end.job_id,
+                    )
     if disposition == "completed" or (
         outcome is not None and disposition == "identity_superseded"
     ):
