@@ -2360,7 +2360,9 @@ async def test_a_recycle_is_closed_when_the_job_goes_on_after_a_crash(
     with pytest.raises(Killed):
         await manager.settle_open_deletes()
     manager._complete_destructive_cleanup = complete
-    assert await db.queue_job_for_resume(str(owner), {"queued_feedback": "go on"})
+    # A Resume waits for the reaper now. Of an older version, it went on.
+    assert not await db.queue_job_for_resume(str(owner), {"queued_feedback": "go on"})
+    await _set_status(db, owner, "paused")
     assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", None)]
 
     # The dispatcher makes the next VM now, which an open clean-up would refuse.
