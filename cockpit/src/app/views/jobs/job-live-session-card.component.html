@@ -13,6 +13,9 @@
         @if (session().voice?.name; as voice) {
           <p class="session-voice">{{ 'jobs.liveSessions.voice' | transloco: { name: voice } }}</p>
         }
+        @if (backup(); as line) {
+          <p class="session-backup">{{ line.key | transloco: line.params }}</p>
+        }
         <p class="session-route">
           <span class="direction-label">{{
             'jobs.liveSessions.direction.' + (session().place ? 'page' : session().direction) | transloco

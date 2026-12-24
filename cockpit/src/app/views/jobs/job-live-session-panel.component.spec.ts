@@ -249,6 +249,26 @@ describe('JobLiveSessionPanelComponent / JobLiveSessionCardComponent', () => {
     expect(root.querySelector('.session-voice')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(words);
   });
 
+  it.each([
+    [undefined, null],
+    [
+      'The backup voice Spare desk spoke from the start, because the first one failed: its model is switched off',
+      { since: null, stage: null, reason: 'its model is switched off', voice: { id: null, name: 'Spare desk' } },
+    ],
+    [
+      'The backup voice Spare desk spoke from 14:03, because the first one failed: talking model: 401',
+      {
+        since: new Date(2026, 11, 24, 14, 3, 20).toISOString(),
+        stage: 'llm',
+        reason: 'talking model: 401',
+        voice: { id: 'v2', name: 'Spare desk' },
+      },
+    ],
+  ])('says that the backup voice had to speak, since when and why: %s', (words, backup) => {
+    const { root } = mount([], session({ voice: { id: 'v1', name: 'Night desk' }, backup }));
+    expect(root.querySelector('.session-backup')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(words);
+  });
+
   it('has a heading without a number and without a place', () => {
     const { root } = mount([], session({ from_number: null, to_number: null }));
     expect(root.querySelector('h3')?.textContent).toBe(en.jobs.liveSessions.title);

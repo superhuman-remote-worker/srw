@@ -68,9 +68,10 @@ export interface Automation {
   voice_if_none?: VoiceIfNone | null;
 }
 
-/** Either a name and a model, or the problem: why the expert's voice cannot speak. */
+/** Either a name and a model, or the problem: why the expert's voice cannot speak.
+ *  `default` is the installation's primary voice (Admin → Defaults). */
 export interface VoiceIfNone {
-  from: 'expert' | 'line';
+  from: 'expert' | 'default' | 'line';
   name: string | null;
   model: string | null;
   problem: string | null;
