@@ -296,7 +296,11 @@ class TestStart:
         }
         session = await desk.store.get(answer["session_id"])
         assert session["origin"] == "api" and session["transport"] == "websocket"
-        assert session["metadata"] == {"place": PLACE, "started_by": desk.owner}
+        assert session["metadata"] == {
+            "place": PLACE,
+            "started_by": desk.owner,
+            "voice": {"id": None, "name": VOICE},
+        }
         assert session["status"] == "active"
         assert session["provider_session_id"] == provider_id
         assert str(session["job_id"]) == answer["job_id"]

@@ -184,13 +184,15 @@ async def room(desk, monkeypatch):  # noqa: F811
             )[0],
         )
 
-    async def refused(status: int = 422, **body) -> str:
-        """Why it was refused; no job was made."""
+    async def refused(status: int = 422, field: str = "voice", **body) -> str:
+        """Why it was refused, and about which field; no job was made."""
         before = (await desk.made()).jobs
         response = await ask(**body)
         assert response.status_code == status, response.text
         assert (await desk.made()).jobs == before
-        return response.json()["detail"]
+        detail = response.json()["detail"]
+        assert (detail["code"], detail["field"]) == ("voice_refused", field)
+        return detail["message"]
 
     async def automation(**shape) -> httpx.Response:
         connector = shape.pop("connector", None) or await desk.line()
@@ -426,7 +428,9 @@ class TestAVoiceThatCannotSpeakHere:
     @pytest.mark.asyncio
     async def test_texts_that_cannot_fit_are_refused(self, room):
         text = await room.refused(
-            voice=_inline(_voice()), voice_prompt="F" * MAX_INSTRUCTION_CHARS
+            field="voice_prompt",
+            voice=_inline(_voice()),
+            voice_prompt="F" * MAX_INSTRUCTION_CHARS,
         )
         assert "characters too long" in text
 
@@ -462,9 +466,12 @@ class TestTheVoiceOfAnAutomation:
         wrong_line = await room.automation(voice=_inline(_voice(model=GPT)))
         assert wrong_line.status_code == 422
         assert "needs a line at OpenAI" in wrong_line.text
+        assert wrong_line.json()["detail"]["field"] == "voice"
         too_long = await room.automation(voice_prompt="F" * MAX_INSTRUCTION_CHARS)
         assert too_long.status_code == 422
-        assert "characters too long" in too_long.text
+        detail = too_long.json()["detail"]
+        assert "characters too long" in detail["message"]
+        assert (detail["code"], detail["field"]) == ("voice_refused", "voice_prompt")
 
     @pytest.mark.asyncio
     async def test_an_edit_is_checked_too(self, room):
@@ -558,6 +565,89 @@ async def _notes(room, started: httpx.Response) -> list[str]:
     context = (await room.db.get_job(started.json()["job_id"]))["context"]
     context = json.loads(context) if isinstance(context, str) else context
     return context["live_session"].get("notes") or []
+
+
+class TestWhatAFormIsTold:
+    """The computed fields of a live automation and of a talk."""
+
+    async def _if_none(self, room, automation: dict) -> dict | None:
+        read = await room.desk.client.get(
+            f"/api/automations/{automation['id']}", headers=room.owner
+        )
+        assert read.status_code == 200, read.text
+        return read.json()["voice_if_none"]
+
+    @pytest.mark.asyncio
+    async def test_which_voice_speaks_when_none_is_chosen_and_why(self, room):
+        chosen = (await room.automation(voice=_inline(_voice()))).json()
+        # Not the chosen one: what would speak without it.
+        line = {
+            "from": "line",
+            "name": VOICE,
+            "model": VOICE,
+            "problem": None,
+        }
+        assert chosen["voice_if_none"] == line
+        assert await self._if_none(room, chosen) == line
+
+        gpt = await room.automation(connector=await room.desk.line(GPT))
+        assert await self._if_none(room, gpt.json()) == {
+            "from": "line",
+            "name": "marin",
+            "model": GPT,
+            "problem": None,
+        }
+        engine = {"model": SECOND, "voice": "de-7", "voice_label": "Anna, warm"}
+        clerk = await room.stored(
+            {"phases": True, **_receptionist_like("Pool: 9", engine=engine)}
+        )
+        own = await room.automation(expert="worker_base", expert_id=str(clerk["id"]))
+        assert await self._if_none(room, own.json()) == {
+            "from": "expert",
+            "name": "Anna, warm",
+            "model": SECOND,
+            "problem": None,
+        }
+        await _catalog(room.desk, SECOND, enabled=False)
+        broken = await self._if_none(room, own.json())
+        assert (broken["from"], broken["name"]) == ("expert", None)
+        assert f"{SECOND!r} is switched off" in broken["problem"]
+
+    @pytest.mark.asyncio
+    async def test_the_list_does_not_render_a_job_per_row(self, room):
+        made = (await room.automation()).json()
+        listed = await room.desk.client.get("/api/automations", headers=room.owner)
+        [row] = [row for row in listed.json() if row["id"] == made["id"]]
+        assert "live_start" in row and "voice_if_none" not in row
+
+    @pytest.mark.asyncio
+    async def test_a_talk_says_who_spoke_as_it_was_called_then(self, room):
+        row = await room.stored(_voice(), display_name="Calm 3W")
+
+        async def spoke(**body) -> dict:
+            job = (await room.talk(**body)).id
+            answer = await room.desk.client.get(
+                f"/api/jobs/{job}/live-sessions", headers=room.owner
+            )
+            [session] = answer.json()["sessions"]
+            assert "handoff" not in session
+            return session["voice"]
+
+        stored = await room.talk(voice=str(row["id"]))
+        await room.db.update_expert(
+            str(row["id"]), updated_by=room.desk.owner, display_name="Renamed"
+        )
+        answer = await room.desk.client.get(
+            f"/api/jobs/{stored.id}/live-sessions", headers=room.owner
+        )
+        [session] = answer.json()["sessions"]
+        assert session["voice"] == {"id": str(row["id"]), "name": "Calm 3W"}
+        labelled = _voice(voice="de-7", voice_label="Anna, warm")
+        assert await spoke(voice=_inline(labelled)) == {
+            "id": None,
+            "name": "Anna, warm",
+        }
+        assert await spoke() == {"id": None, "name": VOICE}
 
 
 class TestAPageStartsATalk:
@@ -1004,6 +1094,10 @@ class TestTheLists:
         rows = await self._names(room, "/api/experts?driver=live")
         assert {row["driver"] for row in rows.values()} == {"live"}
         assert rows[voice["name"]]["engine"] == {"model": SECOND}
+        stored = await room.db.get_expert_by_id(str(voice["id"]))
+        scope = stored["manifest"]["metadata"]["scope"]
+        assert rows[voice["name"]]["scope"] == scope and scope["kind"] == "Account"
+        assert "scope" not in (await self._names(room, "/api/experts"))[other["name"]]
         refused = await room.desk.client.get(
             "/api/experts?driver=banana", headers=room.owner
         )
@@ -1038,6 +1132,22 @@ class TestWhatUsesAVoice:
             {"type": "automation", "id": automation["id"], "label": automation["name"]},
             {"type": "expert", "id": str(reception["id"]), "label": "Front desk 5J"},
         ]
+        # The same is said before somebody tries, to those who may delete it.
+        blockers = refused.json()["detail"]["blockers"]
+        shown = await room.desk.client.get(path, headers=room.owner)
+        assert shown.json()["uses"] == blockers
+        await room.db.execute(
+            "UPDATE experts SET owner_id = $1, is_global = true WHERE id = $2",
+            UUID(await room.desk.person()),
+            voice["id"],
+        )
+        shown = await room.desk.client.get(path, headers=room.owner)
+        assert shown.status_code == 200 and "uses" not in shown.json()
+        await room.db.execute(
+            "UPDATE experts SET owner_id = $1, is_global = false WHERE id = $2",
+            UUID(room.desk.owner),
+            voice["id"],
+        )
         # Nor may it turn into an ordinary expert under them.
         refused = await room.desk.client.put(
             path, json={"config": {"phases": True}}, headers=room.owner

@@ -1116,6 +1116,7 @@ class TestHandOff:
             project_id=UUID(PROJECT),
             model="gpt-live-1",
             handoff=body,
+            voice={"id": None, "name": live.voice.voice},
         )
         sessions.transition.assert_awaited_once_with(SESSION, SessionStatus.ACTIVE)
 

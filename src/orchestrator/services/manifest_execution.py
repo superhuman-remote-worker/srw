@@ -471,7 +471,7 @@ class ManifestExecutionService:
                 called(name) if name else INLINE_VOICE,
             )
         except VoiceRefused as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise exc.answer() from None
 
     async def _live_session(
         self,

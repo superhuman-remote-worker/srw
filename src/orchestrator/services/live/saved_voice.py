@@ -14,6 +14,7 @@ Design: knowledge-base/knowledge/features/browser_live_talk.md §4.11 step 2.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Mapping
 from uuid import uuid4
 
@@ -32,9 +33,16 @@ from orchestrator.services.live.admission import (
     too_long,
     usable_voice,
 )
-from orchestrator.services.live.instructions import LiveVoice, LiveVoiceError
+from orchestrator.services.live.instructions import (
+    LiveVoice,
+    LiveVoiceError,
+    spoken_name,
+    talk_model,
+)
 from orchestrator.services.live.voices import NamedVoice, VoiceRefused
 from shared.job_phases import PHASES_KEY
+
+logger = logging.getLogger(__name__)
 
 #: The keys of ``job_shape`` a live automation's voice stands in.
 VOICE = "voice"
@@ -142,14 +150,18 @@ async def automation_voice(
 
 
 async def voice_of(
-    db: Any, automation: Mapping[str, Any], connector: Mapping[str, Any]
+    db: Any,
+    automation: Mapping[str, Any],
+    connector: Mapping[str, Any],
+    *,
+    shape: Mapping[str, Any] | None = None,
 ) -> LiveVoice | None:
     """The voice a talk on this stored automation speaks with, as
-    :func:`automation_voice` says it."""
+    :func:`automation_voice` says it; ``shape`` instead of its own."""
     owner_id = str(automation["owner_id"])
     voice, _named = await automation_voice(
         db,
-        automation.get("job_shape") or {},
+        (automation.get("job_shape") or {}) if shape is None else shape,
         owner_id=owner_id,
         project_id=live_jobs_project(
             await db.get_user(owner_id), automation.get("project_id")
@@ -162,6 +174,38 @@ async def voice_of(
         config_override=automation.get("config_override"),
     )
     return voice
+
+
+async def voice_if_none(
+    db: Any, automation: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Who speaks when this automation names no voice, and why: ``from``
+    ``expert`` (the voice its expert brings) or ``line`` (the line's model).
+    ``problem`` says why that one cannot speak, and then it has no name. ``None``
+    when its job would be refused for another reason (its expert has no live
+    entry) or the line is gone."""
+    connector = await db.get_datasource(str(automation.get("trigger_connector_id")))
+    if connector is None:
+        return None
+    try:
+        voice = await voice_of(db, automation, connector, shape={})
+    except VoiceRefused as exc:
+        return {"from": "expert", "name": None, "model": None, "problem": str(exc)}
+    except Exception:
+        # Reading an automation never fails for this line of its form.
+        logger.warning(
+            "The voice of automation %s was not read", automation["id"], exc_info=True
+        )
+        return None
+    if voice is None:
+        return None
+    model = talk_model(line_model_of(connector), voice)
+    return {
+        "from": "line" if voice.model is None else "expert",
+        "name": spoken_name(voice, model),
+        "model": model,
+        "problem": None,
+    }
 
 
 async def checked_live_shape(
@@ -190,9 +234,9 @@ async def checked_live_shape(
             config_override=config_override,
         )
         if voice is not None and voice.cut and (named or shape.get(VOICE_PROMPT)):
-            raise VoiceRefused(too_long(voice))
+            raise too_long(voice, shape.get(VOICE_PROMPT))
     except VoiceRefused as exc:
-        raise HTTPException(422, str(exc)) from None
+        raise exc.answer() from None
     if named is not None:
         checked[VOICE] = named.expert_id or shape[VOICE]
     return checked
@@ -250,5 +294,6 @@ __all__ = [
     "checked_live_shape",
     "live_jobs_project",
     "refuse_voice_outside_live",
+    "voice_if_none",
     "voice_of",
 ]

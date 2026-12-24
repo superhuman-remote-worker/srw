@@ -71,6 +71,7 @@ from orchestrator.services.live.saved_voice import (
     checked_live_shape,
     live_jobs_project,
     refuse_voice_outside_live,
+    voice_if_none,
 )
 from orchestrator.services.live.start import (
     MAX_PLACE_CHARS,
@@ -578,10 +579,11 @@ def public_automation(row: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _read(
-    dependencies: AutomationsDependencies, row: dict[str, Any]
+    dependencies: AutomationsDependencies, row: dict[str, Any], *, listed: bool = False
 ) -> dict[str, Any]:
     """An automation as these routes answer it: a live one also says whether a
-    page can start a talk on it (``live_start``)."""
+    page can start a talk on it (``live_start``) and, outside a list, which voice
+    speaks when it names none (``voice_if_none``: its job is rendered for it)."""
     view = public_automation(row)
     if not row or row.get("trigger_type") != "live" or dependencies.live is None:
         return view
@@ -591,6 +593,11 @@ async def _read(
             row,
             dependencies.store,
             audio_socket_enabled=dependencies.live().audio_socket_enabled,
+        ),
+        **(
+            {}
+            if listed
+            else {"voice_if_none": await voice_if_none(dependencies.store, row)}
         ),
     }
 
@@ -790,7 +797,7 @@ async def list_automations(
         rows = await dependencies.store.list_automations(project_id=project_id)
     else:
         rows = await dependencies.store.list_automations(owner_id=str(caller["id"]))
-    return [await _read(dependencies, row) for row in rows]
+    return [await _read(dependencies, row, listed=True) for row in rows]
 
 
 @router.get("/{automation_id}")

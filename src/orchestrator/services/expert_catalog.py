@@ -331,6 +331,7 @@ def _voice_detail(row: dict[str, Any]) -> dict[str, Any]:
         "expert_type": row["expert_type"],
         "driver": LIVE_DRIVER,
         "source": "global" if row.get("is_global") else "user",
+        "scope": _scope_of(row),
         "storage_kind": "db",
         "owner_id": str(row["owner_id"]) if row.get("owner_id") else None,
         "manifest": redact_public_config_override(row.get("manifest")),
@@ -345,11 +346,17 @@ def _voice_detail(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _driver_of(row: dict[str, Any]) -> dict[str, Any]:
-    """The computed ``driver`` of a list row, and a voice's ``engine``."""
+    """The computed ``driver`` of a list row, and for a voice its ``engine`` and
+    the ``scope`` its manifest stands in."""
     if not is_voice_expert(row):
         return {"driver": None}
     engine = (voice_config(row).get("live") or {}).get("engine")
-    return {"driver": LIVE_DRIVER, "engine": engine}
+    return {"driver": LIVE_DRIVER, "engine": engine, "scope": _scope_of(row)}
+
+
+def _scope_of(row: dict[str, Any]) -> dict[str, Any] | None:
+    """``{kind, name}`` as in its manifest: Account, Project or Catalog."""
+    return ((row.get("manifest") or {}).get("metadata") or {}).get("scope")
 
 
 class ExpertCatalogService:
@@ -1068,6 +1075,13 @@ class ExpertCatalogService:
                 raise HTTPException(
                     status_code=404, detail=f"Expert not found: {expert_id}"
                 )
+            if detail.get("driver") == LIVE_DRIVER and (
+                user.get("is_admin") or detail["owner_id"] == _uid
+            ):
+                # What a deletion would name, for those who may delete it.
+                from orchestrator.services.live.voice_uses import uses_of_voice
+
+                detail["uses"] = await uses_of_voice(self.store, expert_id)
             return detail
 
         if expert_id in {

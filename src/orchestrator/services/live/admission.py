@@ -50,6 +50,7 @@ from orchestrator.services.live.instructions import (
     idle_instruction,
     is_gpt_live,
     live_voice_of,
+    spoken_name,
     talk_model,
     with_briefing,
     with_call_time,
@@ -130,6 +131,15 @@ class LiveAdmission:
             inputs["voice_prompt"] = self.voice_prompt
         return inputs
 
+    def spoken_voice(self, model: str) -> dict[str, Any]:
+        """The voice of this talk for a person, as it is called now: a stored
+        one may be renamed or deleted later."""
+        named = self.named
+        return {
+            "id": named.expert_id if named else None,
+            "name": (named.name if named else None) or spoken_name(self.voice, model),
+        }
+
     @property
     def context_value(self) -> dict[str, Any]:
         return {
@@ -166,12 +176,12 @@ class LiveAdmission:
                     briefing=self.briefing,
                 )
             if self.voice.cut and self.job_inputs and not self.fired:
-                raise VoiceRefused(too_long(self.voice))
+                raise too_long(self.voice, self.voice_prompt)
         except LiveVoiceError as exc:
             raise HTTPException(422, str(exc)) from None
         except VoiceRefused as exc:
             if not self.unattended:
-                raise HTTPException(422, str(exc)) from None
+                raise exc.answer() from None
             self.failure = str(exc)
         if not await self.sessions.bind_job(conn, self.session["id"], job_id):
             raise HTTPException(
@@ -211,12 +221,13 @@ def _cut_note(voice: LiveVoice) -> str:
     )
 
 
-def too_long(voice: LiveVoice) -> str:
-    return (
+def too_long(voice: LiveVoice, voice_prompt: str | None) -> VoiceRefused:
+    return VoiceRefused(
         f"The texts for the voice are {voice.cut} characters too long. The expert's "
         "persona and facts, what the voice should know (voice_prompt) and how it "
         f"speaks share {MAX_INSTRUCTION_CHARS} characters with SRW's own rules: "
-        "shorten one of them."
+        "shorten one of them.",
+        field="voice_prompt" if voice_prompt else "voice",
     )
 
 
@@ -448,7 +459,7 @@ async def admit_session(
                 detail={
                     "code": "model.not_allowed",
                     "message": (
-                        f"The phone line's live voice model {line_model!r} is "
+                        f"The line's live voice model {line_model!r} is "
                         "not available to this job's user"
                     ),
                 },
@@ -466,7 +477,7 @@ async def admit_session(
             )
         except VoiceRefused as exc:
             if not unattended:
-                raise HTTPException(422, str(exc)) from None
+                raise exc.answer() from None
             failure = str(exc)
     line_voice = await line_default_voice(db, connector)
     sessions = LiveSessionStore(db)
@@ -622,6 +633,7 @@ async def hand_off(
         project_id=job.get("project_id"),
         model=body["model"] or None,
         handoff=body,
+        voice=admission.spoken_voice(body["model"]),
     )
     try:
         await pods.handoff(str(admission.connector["id"]), body)
