@@ -39,6 +39,7 @@ from orchestrator.services.capability_credentials import (
 )
 from orchestrator.services.family_matcher import detect_family
 from orchestrator.services.usage_ledger import UsageEvent, UsageLedger
+from shared.request_fields import with_request_fields
 from shared.tls_pinning import TlsPin, pin_failure_in, pinned_sdk_http_client
 
 logger = logging.getLogger(__name__)
@@ -255,12 +256,18 @@ def _aux_family_extra_body(model: str) -> dict:
     return dict(extra) if isinstance(extra, dict) else {}
 
 
-def _aux_extra_body(model: str, level: Optional[str] = None) -> dict:
+def _aux_extra_body(
+    model: str, level: Optional[str] = None, request_fields: Optional[dict] = None
+) -> dict:
     """Full ``extra_body`` for a TTS aux call: the family's static anti-leak
     ``settings.extra_body`` (e.g. ``reasoning_split``) merged with the reasoning
     on/off toggle. The reasoning toggle wins on any key overlap (they're
-    disjoint in practice: ``reasoning_split`` vs ``chat_template_kwargs``)."""
-    return {**_aux_family_extra_body(model), **_aux_reasoning_body(model, level)}
+    disjoint in practice: ``reasoning_split`` vs ``chat_template_kwargs``). The
+    catalog row's ``request_fields`` come last and win."""
+    return with_request_fields(
+        {**_aux_family_extra_body(model), **_aux_reasoning_body(model, level)},
+        request_fields,
+    )
 
 
 # Belt-and-suspenders think-tag stripping. Even with reasoning_split (above),
@@ -641,13 +648,16 @@ async def _formulate_for_speech(
     ref_id: Optional[str] = None,
     custom_prompt: Optional[str] = None,
     reasoning_level: Optional[str] = None,
+    request_fields: Optional[dict] = None,
+    catalog_model: Optional[str] = None,
 ) -> str:
     """Run the auxiliary LLM to rewrite ``text`` for natural speech.
 
     ``custom_prompt`` (the user's standing read-aloud instructions) and
     ``reasoning_level`` (off by default) come from the user's ``read_aloud``
     settings; both feed the cache key so a preference change doesn't replay a
-    stale rewrite."""
+    stale rewrite. ``catalog_model`` is the id the tokens are metered under when
+    the provider knows the model by another name (``model``)."""
     cache_key = _hash_key(
         model, _rewrite_variant_key(custom_prompt, reasoning_level), text
     )
@@ -687,7 +697,7 @@ async def _formulate_for_speech(
                 {"role": "user", "content": text},
             ],
             temperature=0.3,
-            extra_body=_aux_extra_body(model, reasoning_level),
+            extra_body=_aux_extra_body(model, reasoning_level, request_fields),
         )
         rewritten = _strip_think_tags(response.choices[0].message.content or "")
         if _metering_enabled(ledger):
@@ -695,7 +705,7 @@ async def _formulate_for_speech(
                 ledger,
                 _llm_token_events(
                     response,
-                    model=model,
+                    model=catalog_model or model,
                     stage="formulate",
                     user_id=user_id,
                     ref_id=ref_id,
@@ -1268,6 +1278,8 @@ async def generate_message_tts(
                 base_url=aux_creds.base_url,
                 api_key=aux_creds.api_key,
                 tls_pin=aux_creds.tls_pin,
+                request_fields=aux_creds.request_fields,
+                catalog_model=aux_creds.model,
                 ledger=ledger,
                 user_id=user_id,
                 ref_id=ref_id,
@@ -1672,6 +1684,7 @@ async def _resplit_oversized(
     api_key: Optional[str],
     tls_pin: Optional[TlsPin],
     timeout: float = 60.0,
+    request_fields: Optional[dict] = None,
 ) -> list[str]:
     """Re-prompt the LLM to split any chunk that exceeds the limit at a natural
     break (one pass, in order). Anything still over is left for the code gate."""
@@ -1700,7 +1713,7 @@ async def _resplit_oversized(
                         {"role": "user", "content": chunk},
                     ],
                     temperature=0.3,
-                    extra_body=_aux_extra_body(model),
+                    extra_body=_aux_extra_body(model, request_fields=request_fields),
                 )
                 sub = _parse_chunk_array(response.choices[0].message.content or "")
                 result.extend(sub if sub else [chunk])
@@ -1725,6 +1738,8 @@ async def _llm_clean_and_chunk(
     ref_id: Optional[str] = None,
     custom_prompt: Optional[str] = None,
     reasoning_level: Optional[str] = None,
+    request_fields: Optional[dict] = None,
+    catalog_model: Optional[str] = None,
 ) -> Optional[list[str]]:
     """LLM cleanup + natural chunking → ordered chunk list, or ``None`` to signal
     the caller should fall back to deterministic splitting.
@@ -1756,7 +1771,7 @@ async def _llm_clean_and_chunk(
                 {"role": "user", "content": text},
             ],
             temperature=0.3,
-            extra_body=_aux_extra_body(model, reasoning_level),
+            extra_body=_aux_extra_body(model, reasoning_level, request_fields),
         )
         if _metering_enabled(ledger):
             # Meter tokens even when the plan is truncated/unparseable below —
@@ -1765,7 +1780,7 @@ async def _llm_clean_and_chunk(
                 ledger,
                 _llm_token_events(
                     response,
-                    model=model,
+                    model=catalog_model or model,
                     stage="chunk-plan",
                     user_id=user_id,
                     ref_id=ref_id,
@@ -1803,6 +1818,7 @@ async def _llm_clean_and_chunk(
             base_url=base_url,
             api_key=api_key,
             tls_pin=tls_pin,
+            request_fields=request_fields,
         )
     return chunks
 
@@ -1887,6 +1903,8 @@ async def plan_tts_chunks(
                 base_url=aux_creds.base_url,
                 api_key=aux_creds.api_key,
                 tls_pin=aux_creds.tls_pin,
+                request_fields=aux_creds.request_fields,
+                catalog_model=aux_creds.model,
                 ledger=ledger,
                 user_id=user_id,
                 ref_id=ref_id,
@@ -2045,7 +2063,9 @@ async def stream_tts_chunks(
             temperature=0.3,
             stream=True,
             stream_options={"include_usage": True},
-            extra_body=_aux_extra_body(aux_model, reasoning_level),
+            extra_body=_aux_extra_body(
+                aux_model, reasoning_level, aux_creds.request_fields
+            ),
         )
         stream_iter = stream.__aiter__()
         while True:
@@ -2160,7 +2180,7 @@ async def stream_tts_chunks(
                 ledger,
                 _token_events_from_usage(
                     usage_obj,
-                    model=aux_model,
+                    model=aux_creds.model,
                     stage="chunk-stream",
                     user_id=user_id,
                     ref_id=ref_id,

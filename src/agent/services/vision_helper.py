@@ -20,6 +20,7 @@ import openai
 from openai import AsyncOpenAI
 
 from agent.services.image_content import make_image_content_block_from_b64
+from shared.request_fields import request_fields_from_env
 from shared.tls_pinning import TlsPin, pin_failure_in, pinned_sdk_http_client
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ _VISION_ENV_NAMES = (
     "VISION_TLS_PINNED_CERT",
     "VISION_MODEL",
     "VISION_SERVED_MODEL",
+    "VISION_REQUEST_FIELDS",
     "VISION_TIMEOUT",
     "VISION_MAX_EDGE",
     "OPENAI_API_KEY",
@@ -133,6 +135,7 @@ class VisionHelper:
     - VISION_API_KEY: API key for vision model (falls back to OPENAI_API_KEY)
     - VISION_BASE_URL: Base URL for vision API (defaults to OpenAI: https://api.openai.com/v1)
     - VISION_MODEL: Model to use (no default: without it nothing is described)
+    - VISION_REQUEST_FIELDS: The catalog row's own request fields, as JSON
     - VISION_TIMEOUT: Request timeout in seconds (default: 120)
 
     Example:
@@ -151,8 +154,12 @@ class VisionHelper:
     OPENAI_API_URL = "https://api.openai.com/v1"
     #: Overridden per instance from VISION_MAX_EDGE.
     max_edge = DEFAULT_VISION_MAX_EDGE
-    #: Why the configured pin can't be used (no client is built then).
+    #: Why the configured model can't be called (no client is built then).
     pin_error: Optional[str] = None
+    #: The model's catalog id: the name a call is recorded and priced under.
+    catalog_model: Optional[str] = None
+    #: The catalog row's request fields, added to every request.
+    request_fields: Optional[dict] = None
 
     def __init__(self):
         """Initialize the Vision Helper with configuration from environment."""
@@ -182,6 +189,7 @@ class VisionHelper:
         # VISION_MODEL is the catalog id; the request carries the upstream
         # string its catalog row names (VISION_SERVED_MODEL), when it names one.
         catalog_model = os.getenv("VISION_MODEL")
+        self.catalog_model = catalog_model
         served_model = served_model_from_env("VISION") if catalog_model else None
         # No VISION_MODEL means the run has no vision model: the dispatcher sends
         # none when nothing the job's user may use is configured (restricted
@@ -213,6 +221,9 @@ class VisionHelper:
             )
             if http_client is not None:
                 client_kwargs["http_client"] = http_client
+            # Unreadable request fields stop the calls the same way: without
+            # them the model would run at another price.
+            self.request_fields = request_fields_from_env("VISION")
         except ValueError as exc:
             self.pin_error = str(exc)
             self.api_key = ""
@@ -298,6 +309,7 @@ class VisionHelper:
                     }
                 ],
                 max_tokens=1000,
+                extra_body=self.request_fields,
             )
             latency_ms = int((_time.monotonic() - start) * 1000)
             content = response.choices[0].message.content
@@ -387,6 +399,7 @@ class VisionHelper:
                     }
                 ],
                 max_tokens=2000,
+                extra_body=self.request_fields,
             )
             latency_ms = int((_time.monotonic() - start) * 1000)
             content = response.choices[0].message.content
@@ -467,7 +480,7 @@ class VisionHelper:
                 agent_type="vision",
                 messages=messages,
                 response=response,
-                model=self.model,
+                model=self.catalog_model or self.model,
                 latency_ms=latency_ms,
                 call_type="vision",
                 auxiliary_metadata=aux_meta,

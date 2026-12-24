@@ -84,6 +84,21 @@ def test_the_served_model_is_the_name_sent_upstream():
     assert parse_job_start(START_BODY).model.upstream_model == "muse-spark-1.3"
 
 
+def test_a_row_with_request_fields_is_refused_by_name():
+    """This harness cannot send them, and without them the model would run at
+    another price (browser_live_talk.md §4.12): the refusal names the way out."""
+    body = copy.deepcopy(START_BODY)
+    body["resolved_config"]["agent"]["llm"] = {
+        **LLM,
+        "model": "claude-opus-5-5-fast",
+        "request_fields": '{"speed":"fast"}',
+    }
+    with pytest.raises(JobRejected, match="claude-opus-5-5-fast.*request fields"):
+        parse_job_start(body)
+    body["resolved_config"]["agent"]["llm"]["request_fields"] = None
+    assert parse_job_start(body).model.model == "claude-opus-5-5-fast"
+
+
 def test_parse_job_start_falls_back_to_config_override():
     body = copy.deepcopy(START_BODY)
     body["resolved_config"] = None
