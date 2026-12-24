@@ -872,7 +872,10 @@ kubectl get pv | grep <claim>
 ```
 
 A session that was ended while it was awake: try **Resume** first. It goes on with
-the claim that has the name now.
+the claim that has the name now. From then on that claim belongs to the session and
+is deleted with it. Follow steps 1 to 3 instead when the claim was restored from a
+volume snapshot (Resume answers `503`) or has another storage class than before (the
+workspace never starts).
 
 1. Copy the files out, and check the copy.
    - The claim has another UID: mount it in a pod of your own.

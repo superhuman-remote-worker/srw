@@ -9559,10 +9559,10 @@ class ContainerProvisioner:
                         pvc_name=pvc_name,
                         allow_any_storage_class=True,
                     )
-                    # A Resumed Session's PVC came from an earlier creation,
-                    # whose name its annotation carries; both creations
-                    # recorded its UID.
-                    if "retained" not in unpublished:
+                    # The annotation names the creation that made the PVC. One
+                    # that this creation only went on with, as after a Resume,
+                    # has another name there: its recorded UID says it is it.
+                    if storage["pvc_uid"] is None:
                         self._require_workspace_creation_reservation_annotation(
                             pvc, reservation_id=reservation_id
                         )
@@ -12475,6 +12475,9 @@ class ContainerProvisioner:
                     if getattr(error, "status", None) != 404:
                         return False
                     pvc = None
+                if pvc is not None and await self._claim_is_foreign(owner, pvc):
+                    self._log_other_claim_left(owner)
+                    pvc = None
                 if pvc is not None:
                     try:
                         observed_pvc_uid = self._require_stateless_pvc_identity(
@@ -12486,14 +12489,10 @@ class ContainerProvisioner:
                     except WorkspaceRuntimeAuthorityError:
                         return False
                     recorded_pvc = reservation.get("pvc_uid")
-                    if await self._claim_is_foreign(owner, pvc):
-                        self._log_other_claim_left(owner)
-                        pvc = None
-                    elif recorded_pvc is not None and str(recorded_pvc) != (
+                    if recorded_pvc is not None and str(recorded_pvc) != (
                         observed_pvc_uid
                     ):
                         return False
-                if pvc is not None:
                     if (
                         recorded_pvc is None
                         and not await self._record_cancelled_creation_resource(
@@ -13693,7 +13692,7 @@ class ContainerProvisioner:
                 except WorkspaceRuntimeAuthorityError:
                     # Another one than the owner's need not look like one of
                     # ours (a claim made from a snapshot has a data source).
-                    if not pod_absent or not await self._claim_is_foreign(owner, claim):
+                    if not await self._claim_is_foreign(owner, claim):
                         raise
                     pvc_uid = str(claim.metadata.uid)
                 annotations = getattr(claim.metadata, "annotations", None) or {}

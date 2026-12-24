@@ -14,10 +14,15 @@ import pytest
 from fastapi import HTTPException
 
 from orchestrator.services import account_retirement
+from orchestrator.services.container_provisioner import (
+    WORKSPACE_CREATION_RESERVATION_ANNOTATION,
+)
+from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_workspace_view import session_container_lifecycle
 from orchestrator.services.thread_retirement import end_thread_flow
 from orchestrator.services.workspace_lifecycle import EnsureOutcome, WorkspaceOwner
 from tests import test_job_workspace_wake_real_postgres as job_wake
+from tests import test_session_end_in_the_background_real_postgres as background
 from tests import test_session_end_snapshot_hold_real_postgres as snapshot_hold
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_failed_start_end_real_postgres as initial
@@ -530,6 +535,263 @@ async def test_a_claim_a_creation_made_without_a_record_is_the_sessions_own(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("by", ["person", "account", "sweep"])
+async def test_a_session_whose_pod_failed_ends_beside_a_claim_from_a_snapshot(
+    database, actor, monkeypatch, caplog, by
+):
+    """The failed Pod is still there as an object, and names the claim."""
+    case = await idle.idle_case(database, actor, monkeypatch, pvc_enabled=True)
+    idle_protocol.with_deletable_snapshots(case)
+    background.pod_stops(case)
+    claim = another_claim(case)
+    deletes = claim_deletes(case, monkeypatch)
+
+    if by == "account":
+        await retire_the_account(database, case, actor, caplog)
+        assert await database.get_thread(case.thread_id) is None
+        (warning,) = left_behind(caplog, case)
+        assert claim.metadata.name in warning
+        assert (case.cluster.objects, deletes) == ({"pvc": claim}, [])
+        return
+    await assert_refused(database, case, force=True)
+    assert "pod" in case.cluster.objects
+    if by == "sweep":
+
+        async def stopped_here(*_, **__):
+            raise ConnectionError("the process stopped here")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                case.provisioner, "reconcile_workspace_cleanup_intent", stopped_here
+            )
+            with pytest.raises(ConnectionError):
+                await end_resume.end(case, database)
+        await case.provisioner.reconcile_pending_workspace_cleanup_intents(limit=25)
+        assert "pod" not in case.cluster.objects
+    assert await end_resume.end(case, database) == ENDED
+    *_, of_the_end = await end_resume.cleanup_intents(database, case.thread_id)
+    assert str(of_the_end["pvc_uid"]) == case.pvc_uid
+    assert of_the_end["result_kind"] == "settled"
+    await assert_refused(database, case, force=True)
+    assert (case.cluster.objects, deletes) == ({"pvc": claim}, [])
+
+
+def the_kubelet_is_silent(case, patched):
+    """The cluster takes the Pod's delete, and nothing says that it stopped."""
+    wait = case.provisioner._wait_for_exact_workspace_pod_terminal
+
+    async def wait_shortly(*args, **kwargs):
+        return await wait(*args, **{**kwargs, "timeout": 0.01})
+
+    patched.setattr(
+        case.provisioner, "_wait_for_exact_workspace_pod_terminal", wait_shortly
+    )
+    patched.setattr(case.cluster, "delete_namespaced_pod", lambda **_: None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by", ["person", "account"])
+@pytest.mark.parametrize("named_by", ["records", "its_pod"])
+@pytest.mark.parametrize("pod", ["running", "lost"])
+async def test_the_own_claim_stays_until_its_pod_has_stopped(
+    database, actor, monkeypatch, caplog, pod, named_by, by
+):
+    """The Pod of a lost node is Failed as well, and its processes may still
+    write to the volume."""
+    case = await idle.idle_case(database, actor, monkeypatch, pvc_enabled=True)
+    idle_protocol.with_deletable_snapshots(case)
+    if pod == "lost":
+        background._lost_node(case, monkeypatch)
+    if named_by == "its_pod":
+        await without_the_record_of_its_claim(database, case)
+        case.cluster.objects["pvc"].metadata.annotations = {}
+    deletes = claim_deletes(case, monkeypatch)
+    delete = case.cluster.delete_namespaced_persistent_volume_claim
+
+    def after_its_pod(**kwargs):
+        assert "pod" not in case.cluster.objects
+        return delete(**kwargs)
+
+    monkeypatch.setattr(
+        case.cluster, "delete_namespaced_persistent_volume_claim", after_its_pod
+    )
+
+    async def delete_it():
+        if by == "account":
+            await retire_the_account(database, case, actor, caplog)
+        else:
+            await idle.end_or_delete(database, case, permanent=True, force=True)
+
+    with monkeypatch.context() as patched:
+        the_kubelet_is_silent(case, patched)
+        with pytest.raises((HTTPException, account_retirement.StepPending)):
+            await delete_it()
+        await case.provisioner.reconcile_pending_workspace_cleanup_intents(limit=25)
+    assert {"pod", "pvc"} <= set(case.cluster.objects)
+    assert deletes == []
+
+    if pod == "lost":
+        background.pod_stops(case)
+    await delete_it()
+
+    assert await database.get_thread(case.thread_id) is None
+    assert (case.cluster.objects, deletes) == ({}, [case.pvc_uid])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished_by", ["the_delete", "the_account", "the_sweep"])
+@pytest.mark.parametrize("creation", ["first", "of_a_resume"])
+async def test_a_refused_creation_ends_without_a_claim_that_came_after_the_look(
+    database, actor, monkeypatch, caplog, creation, finished_by
+):
+    """The Delete of a Session whose Pod the cluster refused has begun."""
+    if creation == "first":
+        case = await refused.refused_attempt(database, actor, monkeypatch)
+        case.dependencies = initial.retirement_dependencies(database, case)
+    else:
+        case = await refused.refused_resume_case(database, actor, monkeypatch)
+    claim = case.cluster.objects["pvc"]
+    deletes = claim_deletes(case, monkeypatch)
+    clean_up = case.provisioner._reconcile_claimed_workspace_creation_reservation
+
+    async def replaced_first(*args, **kwargs):
+        another_claim(case, claim)
+        if finished_by != "the_delete":
+            raise ConnectionError("the process stopped here")
+        return await clean_up(*args, **kwargs)
+
+    caplog.clear()
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            case.provisioner,
+            "_reconcile_claimed_workspace_creation_reservation",
+            replaced_first,
+        )
+        if finished_by == "the_delete":
+            assert await refused.resumed_end(database, case, permanent=True) == DELETED
+        else:
+            with pytest.raises(ConnectionError):
+                await refused.resumed_end(database, case, permanent=True)
+    if finished_by == "the_account":
+        await retire_the_account(database, case, actor, caplog)
+    elif finished_by == "the_sweep":
+        # The lease of the process that stopped has run out.
+        await database.execute(
+            "UPDATE managed_repository_workspace_creation_reservations "
+            "SET expires_at=GREATEST(now(), created_at + interval '1 ms'), "
+            "next_attempt_at=now() WHERE owner_id=$1::uuid AND settled_at IS NULL",
+            case.thread_id,
+        )
+        sweep = case.provisioner.reconcile_pending_workspace_creation_reservations
+        assert (await sweep(limit=25))["aborted"] == 1
+        assert (case.cluster.objects.pop("pvc"), deletes) == (claim, [])
+        assert await refused.resumed_end(database, case, permanent=True) == DELETED
+        case.cluster.objects["pvc"] = claim
+
+    assert await database.get_thread(case.thread_id) is None
+    assert (case.cluster.objects, deletes) == ({"pvc": claim}, [])
+    (warning,) = left_behind(caplog, case)
+    assert claim.metadata.name in warning
+
+
+async def cut_off_before_its_claim(database, actor, monkeypatch, *, says_who_made_it):
+    """A new Session whose first creation stopped before it made the claim, and
+    a claim with its name that this creation did not make. The cluster refuses
+    its Pod later on."""
+
+    cluster = refused.RefusingCluster()
+
+    def stopped_here(**_):
+        raise ConnectionError("the process stopped here")
+
+    async def its_case(database, thread_id, provisioner, cluster):
+        case = SimpleNamespace(
+            thread_id=thread_id,
+            provisioner=provisioner,
+            cluster=cluster,
+            suspension=SimpleNamespace(),
+        )
+        await ensure_session_workspace(
+            thread_id,
+            db=database,
+            provisioner=provisioner,
+            suspension=case.suspension,
+        )
+        case.dependencies = initial.retirement_dependencies(database, case)
+        return case
+
+    with monkeypatch.context() as patched:
+        patched.setattr(refused, "_refused_case", its_case)
+        patched.setattr(
+            cluster, "create_namespaced_persistent_volume_claim", stopped_here
+        )
+        case = await refused.refused_attempt(
+            database, actor, monkeypatch, cluster=cluster
+        )
+    assert case.cluster.objects == {}
+    claim = a_claim_with_its_name(case)
+    if says_who_made_it:
+        claim.metadata.annotations = {
+            WORKSPACE_CREATION_RESERVATION_ANNOTATION: str(uuid4())
+        }
+    return case, claim
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by", ["person", "account"])
+async def test_a_claim_a_creation_only_took_by_its_name_is_not_the_sessions_own(
+    database, actor, monkeypatch, caplog, by
+):
+    """An End finishes the creation first, and that goes on with the claim of
+    its name. No Pod of the Session was ever on it."""
+    case, claim = await cut_off_before_its_claim(
+        database, actor, monkeypatch, says_who_made_it=True
+    )
+    deletes = claim_deletes(case, monkeypatch)
+
+    if by == "account":
+        with pytest.raises(account_retirement.StepPending):
+            await retire_the_account(database, case, actor, caplog)
+        await retire_the_account(database, case, actor, caplog)
+        (warning,) = left_behind(caplog, case)
+        assert claim.metadata.name in warning
+    else:
+        await assert_refused(database, case, force=True)
+        with pytest.raises(HTTPException) as unfinished:
+            await end_resume.end(case, database)
+        assert unfinished.value.status_code == 503
+        await assert_refused(database, case, force=True)
+        assert await end_resume.end(case, database) == ENDED
+        await assert_refused(database, case, force=True)
+        assert (case.cluster.objects.pop("pvc"), deletes) == (claim, [])
+        assert await idle.end_or_delete(database, case, permanent=True) == DELETED
+        case.cluster.objects["pvc"] = claim
+
+    assert await database.get_thread(case.thread_id) is None
+    assert (case.cluster.objects, deletes) == ({"pvc": claim}, [])
+
+
+@pytest.mark.asyncio
+async def test_a_claim_nobody_says_who_made_goes_with_the_session_that_took_it(
+    database, actor, monkeypatch
+):
+    """As one from before creations were recorded. The Delete ended in 503
+    for good when an End had come first."""
+    case, claim = await cut_off_before_its_claim(
+        database, actor, monkeypatch, says_who_made_it=False
+    )
+    deletes = claim_deletes(case, monkeypatch)
+    with pytest.raises(HTTPException):
+        await end_resume.end(case, database)
+    assert await end_resume.end(case, database) == ENDED
+    assert case.cluster.objects == {"pvc": claim}
+
+    assert await idle.end_or_delete(database, case, permanent=True) == DELETED
+
+    assert (case.cluster.objects, deletes) == ({}, [claim.metadata.uid])
+
+
+@pytest.mark.asyncio
 async def test_a_deletion_by_name_asks_whose_claim_it_is(
     database, actor, monkeypatch, caplog
 ):
@@ -575,8 +837,12 @@ async def test_the_records_of_a_session_say_which_claim_is_its_own(
     assert await claim_of(case.thread_id, runtime_incarnation=str(uuid4())) is None
     assert await foreign(case.thread_id, pvc_uid=case.pvc_uid) is False
     assert await foreign(case.thread_id, pvc_uid=str(uuid4())) is True
-    # From before creations were recorded: the name and the labels decide.
+    # From before creations were recorded: the name and the labels decide. A
+    # claim that says who made it is not from then.
     assert await foreign(str(uuid4()), pvc_uid=str(uuid4())) is False
+    assert (
+        await foreign(str(uuid4()), pvc_uid=str(uuid4()), made_by=str(uuid4())) is True
+    )
 
     assert await case.provisioner.another_claim(owner) is None
     claim = another_claim(case)

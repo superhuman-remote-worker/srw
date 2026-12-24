@@ -24879,6 +24879,9 @@ class PostgresDB:
         before that, so the one that asks here does not count.
         ``made_by`` is the creation the claim itself says it was made by: a
         creation of this job that ended before it recorded its claim made it.
+        A claim that says a creation made it is always judged, and one that
+        the job's creation only took over by its name is the job's once a Pod
+        of the job was made on it.
         """
         return await self._workspace_claim_is_foreign("job", job_id, pvc_uid, made_by)
 
@@ -24905,16 +24908,19 @@ class PostgresDB:
             creation_uuid = None
         async with self.acquire() as conn:
             return await conn.fetchval(
-                "WITH creations AS (SELECT id, pvc_uid, external_effects "
+                "WITH creations AS (SELECT id, pvc_uid, external_effects, "
+                "runtime_incarnation "
                 "FROM managed_repository_workspace_creation_reservations "
                 "WHERE owner_kind = $4 AND owner_id = $1 "
                 "AND scope = 'workspace_container'), "
                 "recorded AS (SELECT pvc_uid FROM creations "
+                "WHERE $3::uuid IS NULL OR id = $3 "
+                "OR runtime_incarnation IS NOT NULL "
                 "UNION SELECT pvc_uid "
                 "FROM managed_repository_workspace_cleanup_intents "
                 "WHERE owner_kind = $4 AND owner_id = $1 "
                 "AND scope = 'workspace_container') "
-                "SELECT (EXISTS(SELECT 1 FROM creations "
+                "SELECT ($3::uuid IS NOT NULL OR EXISTS(SELECT 1 FROM creations "
                 "WHERE external_effects ? 'pod') "
                 "OR EXISTS(SELECT 1 FROM recorded WHERE pvc_uid IS NOT NULL)) "
                 "AND NOT EXISTS(SELECT 1 FROM recorded WHERE pvc_uid = $2) "
