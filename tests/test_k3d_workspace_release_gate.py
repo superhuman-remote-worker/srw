@@ -386,7 +386,7 @@ def test_the_plan_says_what_the_restarts_do_to_others(argv, no_cluster, capsys):
         for line in capsys.readouterr().out.splitlines()
         if line.lstrip().startswith("8r.")
     )
-    for words in ("for everybody on this cluster", "two to four times", "other people"):
+    for words in ("for everybody on this cluster", "two to six times", "other people"):
         assert words in line
 
 
@@ -969,22 +969,22 @@ def test_a_restart_that_cuts_no_sleep_is_no_pass(monkeypatch, no_cluster):
 def test_a_wake_that_was_over_is_tried_again_from_the_sleep(
     fast, monkeypatch, no_cluster
 ):
-    g, session = _session_gate(monkeypatch, volumes=True, wakes=(fast, fast, 5))
+    g, session = _session_gate(monkeypatch, volumes=True, wakes=(*[fast] * 4, 5))
 
-    assert "wake 3 was cut" in g.check_8r()
+    assert "wake 5 was cut" in g.check_8r()
     assert session.stops[-1] == "waking"
-    assert session.pod == 4
+    assert session.pod == 6
 
 
 @pytest.mark.parametrize("fast", [0.2, 2], ids=["never seen", "over while it stops"])
-def test_three_wakes_that_were_over_prove_nothing(fast, monkeypatch, no_cluster):
+def test_five_wakes_that_were_over_prove_nothing(fast, monkeypatch, no_cluster):
     g, session = _session_gate(monkeypatch, volumes=True, wakes=(fast,))
 
     with pytest.raises(gate.GateFailure, match="not proven, run it again"):
         g.check_8r()
-    assert session.pod == 4
+    assert session.pod == 6
     # Nobody's orchestrator is stopped for a wake that is known to be over.
-    assert session.stops == ["releasing", *(["waking"] * 3 if fast == 2 else [])]
+    assert session.stops == ["releasing", *(["waking"] * 5 if fast == 2 else [])]
 
 
 @_BOTH_MODES
@@ -1013,14 +1013,24 @@ def test_a_release_that_copied_a_volume_fails_the_restart_check(
         g.check_8r()
 
 
-def test_a_release_without_its_record_says_to_run_it_again(monkeypatch, no_cluster):
-    g, session = _session_gate(monkeypatch, volumes=True)
-    session.durations = {}
+@pytest.mark.parametrize(
+    ("volumes", "durations", "again"),
+    [
+        (True, {}, True),
+        (False, {"quiesce": 1700, "settle": 11200}, True),
+        # A step too many is no matter of passes.
+        (True, _DURATIONS, False),
+    ],
+)
+def test_a_release_with_steps_missing_says_to_run_it_again(
+    volumes, durations, again, monkeypatch, no_cluster
+):
+    g, session = _session_gate(monkeypatch, volumes=volumes)
+    session.durations = durations
 
-    with pytest.raises(
-        gate.GateFailure, match="a later pass finished it; run it again"
-    ):
+    with pytest.raises(gate.GateFailure) as failed:
         g.check_8()
+    assert ("a later pass finished it; run it again" in str(failed.value)) is again
 
 
 @pytest.mark.parametrize("check", ["8", "8r"])

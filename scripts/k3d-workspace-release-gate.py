@@ -31,7 +31,7 @@ Safety envelope, as for the other k3d gates (template: scripts/k3d-cli-gate.py):
   repository fixture, except the one job kept for manual step 11b;
 * the gate deploys no model, adds no ResourceQuota and no admission policy,
   and never opens the IDE of a job after its end;
-* check 8r stops the orchestrator two to four times, for everybody on this
+* check 8r stops the orchestrator two to six times, for everybody on this
   cluster, for about a minute each time. Other people's releases and wakes
   are cut with it: a Session's goes on by itself, a job's release within 15
   minutes.
@@ -186,9 +186,9 @@ PLAN: tuple[tuple[str, str, str], ...] = (
         "Session, restart: the orchestrator is stopped at once, as by a crash, and "
         "restarted while the Session's release is open: it falls asleep all the same. A "
         "message, and the same while its new Pod is being made: it answers and has its "
-        "file. A wake that was over before that is tried again, three times at most. "
+        "file. A wake that was over before that is tried again, five times at most. "
         "Pod, file and claim as in 8. This stops the orchestrator for everybody on this "
-        "cluster, two to four times for about a minute, and cuts other people's releases "
+        "cluster, two to six times for about a minute, and cuts other people's releases "
         "and wakes: a Session's goes on by itself, a job's release within 15 minutes.",
     ),
     (
@@ -243,7 +243,7 @@ AUTOMATED = tuple(
 )
 
 #: How often check 8r tries to stop the orchestrator during a wake.
-WAKES = 3
+WAKES = 5
 #: What ``--volumes`` runs.
 VOLUME_CHECKS = ("1", "8", "8r")
 
@@ -1690,18 +1690,19 @@ class Gate:
         try:
             self.first_turn(session)
             asleep, durations = self.sleep(session)
-            if not durations:
-                raise GateFailure(
-                    "no durations_ms: a later pass finished it; run it again"
-                )
             wanted = (
                 VOLUME_RELEASE_DURATIONS if self.args.volumes else RELEASE_DURATIONS
             )
             measured = " ".join(f"{key}={durations[key]}" for key in sorted(durations))
             if set(durations) != set(wanted):
                 raise GateFailure(
-                    f"durations_ms of the release has {measured}, "
+                    f"durations_ms of the release has {measured or 'nothing'}, "
                     f"not {', '.join(wanted)}"
+                    + (
+                        "; perhaps a later pass finished it; run it again"
+                        if set(durations) < set(wanted)
+                        else ""
+                    )
                 )
             self.session_turn(session.id, session.run, "one more")
             self.woken(session)

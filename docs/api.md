@@ -167,7 +167,13 @@ on, a container workspace reports `{"state": …, "since": …, "reason_code": �
 | `releasing` | The workspace is being saved and its pod released. |
 | `suspended` | The workspace is asleep. A resume or a reply brings it back. |
 | `waking` | The workspace is starting again from its saved files. |
-| `wake_held` | Bringing it back failed several times and waits for a resume. `reason_code` is `restore_failed`, `workspace_start_failed` or `snapshot_store_unavailable`. |
+| `wake_held` | Bringing it back failed several times, or its volume is not there, and it waits for a resume. `reason_code` is `restore_failed`, `workspace_start_failed`, `snapshot_store_unavailable`, `volume_missing` or `volume_replaced`. |
+
+With `volume_missing` the volume the job's files are on is gone. When a person
+resumes the job, it goes on from its Git repository, without the files that were
+never committed. With `volume_replaced` another volume claim has the name of the
+job's own, as after a restore from a backup. The files may be in it, so an
+administrator should look before the job is deleted; a resume answers `409`.
 
 The job keeps its own status in each of these states: a job in
 `pending_review` whose workspace is asleep is still in `pending_review`.
@@ -195,7 +201,10 @@ volume, and the pod is gone; a message or an SSH connection wakes it), `waking`
 `store_unreachable` (the release is held because the snapshot store cannot be
 reached), `start_timed_out` (the workspace's new pod did not become ready in
 time and is being replaced), `volume_missing` (the volume the session's files
-are on is gone; the session can only be ended or deleted) or `null`;
+are on is gone; the session can only be ended or deleted), `volume_replaced`
+(another volume claim has the name of the session's own, as after a restore from
+a backup; the files may be in it, so an administrator should look before the
+session is deleted) or `null`;
 `idle_expires_at` and `next_retry_at` are always `null`. It is `null` for every
 other session; a VM session reports `workspace_lifecycle` instead.
 
