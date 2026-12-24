@@ -624,6 +624,33 @@ class TestHandoffFailed:
         assert (await desk.start(who=who, key="tap")).json() == refused.json()
         assert (await desk.made()).jobs == 1
 
+    @pytest.mark.parametrize("on_the_job", [False, True])
+    @pytest.mark.asyncio
+    async def test_a_talk_that_was_turned_away_is_never_a_start(self, desk, on_the_job):
+        """The pod reports ``rejected``. A page that got 201 for it would wait
+        in front of a dead talk."""
+        reason = "The voice of the night desk was switched off"
+
+        async def report(session_id: str) -> None:
+            error = None if on_the_job else reason
+            await desk.store.transition(session_id, "rejected", error=error)
+            if on_the_job:
+                session = await desk.store.get(session_id)
+                async with desk.db.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE jobs SET error_message=$2 WHERE id=$1",
+                        session["job_id"],
+                        reason,
+                    )
+
+        desk.pod.busy = True
+        desk.pod.report = report
+        who = await desk.token(desk.owner)
+        refused = await desk.start(who=who, key="tap")
+        assert (refused.status_code, _code(refused)) == (502, "handoff_failed")
+        assert reason in refused.json()["detail"]["message"]
+        assert (await desk.start(who=who, key="tap")).json() == refused.json()
+
 
 class TestIdempotencyKey:
     @pytest.mark.asyncio

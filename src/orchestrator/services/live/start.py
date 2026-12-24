@@ -194,10 +194,19 @@ def _answer(job_id: Any, session_id: Any, opened: OpenedSession) -> dict[str, An
     }
 
 
-def _handoff_failed(session: Mapping[str, Any]) -> HTTPException:
+#: How a talk with a job ends that never began. Which of the two depends on who
+#: records it first: the handoff, or the pod's own report.
+_NOT_TAKEN = frozenset({SessionStatus.FAILED, SessionStatus.REJECTED})
+
+
+async def _not_taken(db: Any, session: Mapping[str, Any]) -> HTTPException:
     """The job exists, and the voice did not take the talk."""
     ids = {"job_id": str(session["job_id"]), "session_id": str(session["id"])}
     error = str(session.get("error") or "")
+    if not error:
+        # A talk SRW turned away itself: the reason is on its job.
+        job = await db.get_job(ids["job_id"]) or {}
+        error = str(job.get("error_message") or "")
     if refused_as_busy(error):
         # Another talk took the last place between the request and the accept.
         return _refusal(409, "busy", BUSY_MESSAGE, **ids)
@@ -235,8 +244,8 @@ async def _answer_again(
             + (f" ({reason})" if reason else "")
             + ". Send a new key to start one.",
         )
-    if session["status"] == SessionStatus.FAILED:
-        raise _handoff_failed(session)
+    if session["status"] in _NOT_TAKEN:
+        raise await _not_taken(dependencies.inbound.db, session)
     if session["status"] != SessionStatus.ACTIVE:
         raise _refusal(409, "live_session_over", "The talk with this key is over")
     try:
@@ -309,10 +318,11 @@ async def _start(
     if admitted.job is None:
         raise admitted.refusal or HTTPException(500, "The talk could not be started")
     handed = admitted.job.get("live_session") or {}
-    if handed.get("status") == SessionStatus.FAILED:
-        raise _handoff_failed(
+    if handed.get("status") in _NOT_TAKEN:
+        raise await _not_taken(
+            db,
             await sessions.get(session["id"])
-            or {**session, "job_id": admitted.job["id"]}
+            or {**session, "job_id": admitted.job["id"]},
         )
     return _answer(admitted.job["id"], session["id"], opened)
 
