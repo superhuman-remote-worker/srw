@@ -210,10 +210,14 @@ async def test_real_postgres_recovery_pause_loss_stops_completion_tail(
     monkeypatch.setattr(
         job_workspace_runtime_module, "job_needs_vm", lambda _: recovery == "vm"
     )
-    vm_capture = AsyncMock()
-    monkeypatch.setattr(
-        vm_provisioner_module.vm_provisioner, "capture_vm_teardown_identity", vm_capture
-    )
+    # A VM that would be replaced: its disk stays. That is only a question.
+    vm_release = AsyncMock()
+    for name, answer in (
+        ("capture_vm_teardown_identity", AsyncMock()),
+        ("vm_takes_its_disk", AsyncMock(return_value=False)),
+        ("release_vm_captured", vm_release),
+    ):
+        monkeypatch.setattr(vm_provisioner_module.vm_provisioner, name, answer)
     error = None
     freeze = None
     if recovery in {"infra", "vm", "pod"}:
@@ -244,7 +248,7 @@ async def test_real_postgres_recovery_pause_loss_stops_completion_tail(
     db.delete_checkpoint_thread.assert_not_awaited()
     terminal.assert_not_awaited()
     cleanup.assert_not_awaited()
-    vm_capture.assert_not_awaited()
+    vm_release.assert_not_awaited()
     job_dispatcher_module.trigger_dispatch.assert_not_called()
 
 

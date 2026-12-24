@@ -2145,6 +2145,11 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
     )
     monkeypatch.setattr(
         vm_provisioner_module.vm_provisioner,
+        "vm_takes_its_disk",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        vm_provisioner_module.vm_provisioner,
         "release_vm_captured",
         AsyncMock(side_effect=release),
     )

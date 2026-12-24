@@ -7978,6 +7978,7 @@ class PostgresDB:
         expected_agent_id: str | None = None,
         operator_hold: bool = False,
         paused_by: str | None = None,
+        hold_source: str = "public_pause",
     ) -> bool:
         """Pause a running job. Clears assigned_agent_id so the agent is freed.
 
@@ -7986,6 +7987,7 @@ class PostgresDB:
         release). ``operator_hold`` is the public pause: the same write stamps
         the durable operator pause hold, so the job stays paused until an
         explicit resume lifts it (see ``shared/operator_pause_hold.py``).
+        ``hold_source`` names another cause of the same hold.
 
         Args:
             job_id: Job UUID as string
@@ -8010,7 +8012,7 @@ class PostgresDB:
             values.append(expected_agent_uuid)
         hold_set = ""
         if operator_hold:
-            values.extend([str(uuid4()), "public_pause", paused_by])
+            values.extend([str(uuid4()), hold_source, paused_by])
             hold_set = (
                 "context = jsonb_set(COALESCE(context, '{}'::jsonb), "
                 f"'{{{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}}}', "

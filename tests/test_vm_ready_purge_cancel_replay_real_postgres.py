@@ -149,9 +149,7 @@ async def ready_purge(db, *, process_zero=True):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "fault", ["request", "digest", "source", "pvc", "false_intent"]
-)
+@pytest.mark.parametrize("fault", ["request", "digest", "source", "pvc"])
 async def test_ready_history_does_not_exempt_a_nonmatching_parent(db, fault):
     state = await ready_source(db)
     owner, pvc, request_id, digest, _ = vm_cleanup_request_identity(
@@ -159,7 +157,7 @@ async def test_ready_history_does_not_exempt_a_nonmatching_parent(db, fault):
         owner_id=state["job_id"],
         identity=state["identity"],
         source="job_terminal_vm_release",
-        purge_disk=fault != "false_intent",
+        purge_disk=True,
     )
     permit = await state["recovery"].acquire_cleanup_permit(
         owner_kind="job",

@@ -3385,6 +3385,48 @@ class TestPersistentRootdiskEnabled:
         assert "dataVolumeTemplates" not in body["spec"]
 
     @pytest.mark.asyncio
+    async def test_the_next_vm_waits_for_the_one_before_and_takes_its_disk(
+        self, controller
+    ):
+        """A Job whose VM does not answer: the new VM never starts beside the old
+        one, and it gets that disk, not a new one."""
+        disk, before = _dv_phase("Succeeded"), {"stops": True}
+
+        def read(**kwargs):
+            if kwargs["plural"] != KUBEVIRT_PLURAL:
+                return disk(**kwargs)
+            if before["stops"]:
+                asked = "2026-12-24T00:00:00Z"
+                return {"metadata": {"uid": "old-vm", "deletionTimestamp": asked}}
+            raise _FakeApiException(status=404)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        create = controller.k8s_client.create_namespaced_custom_object
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            waiting = await controller._do_create(SAMPLE_JOB_CONFIG)
+            assert waiting["status"] == "waiting_capacity"
+            assert waiting["waits_for_vm"] == f"agent-vm-{SAMPLE_JOB_CONFIG['job_id']}"
+            create.assert_not_called()
+            controller._acquire_workspace_cleanup_reservation.assert_not_awaited()
+
+            before["stops"] = False
+            made = await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        assert made["status"] == "created"
+        assert not _calls_for(create, CDI_PLURAL)
+        volumes = _vm_create_body(controller)["spec"]["template"]["spec"]["volumes"]
+        [root] = [v for v in volumes if v["name"] == "rootdisk"]
+        assert root["dataVolume"]["name"] == _rootdisk_name(SAMPLE_JOB_CONFIG["job_id"])
+        [taken] = controller._acquire_workspace_cleanup_reservation.await_args_list
+        assert taken.kwargs["source"] == "controller_rootdisk_adopt"
+        assert taken.kwargs["dv_uid"] == "rootdisk-dv-uid"
+        assert (
+            made["rootdisk_pvc_uid"]
+            == taken.kwargs["pvc_uid"]
+            == f"root-pvc-uid-{SAMPLE_JOB_CONFIG['job_id']}"
+        )
+
+    @pytest.mark.asyncio
     async def test_succeeded_rootdisk_adoption_refuses_active_recovery_pin(
         self, controller
     ):

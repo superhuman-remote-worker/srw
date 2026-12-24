@@ -1048,7 +1048,58 @@ async def complete_job_legacy(
                     "actions": ["vm recovery: duplicate skipped"],
                 }
 
+            async def _hold_with_its_vm(
+                takes_disk: bool | None, failure: Exception | None
+            ) -> dict[str, Any]:
+                """Pause the Job until a person resumes it, and delete nothing.
+
+                One write: paused without the hold it is started again at once,
+                on the VM that does not answer.
+                """
+                if not await postgres_db.pause_job(
+                    job_id,
+                    operator_hold=True,
+                    hold_source="workspace_recovery_unavailable",
+                    completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
+                ):
+                    await _raise_completion_control_race()
+                logger.warning(
+                    "Job %s is paused and its VM stays: the VM does not answer, and "
+                    + (
+                        "its disk would go with it. Resume tries it again; Delete "
+                        "gives the files up"
+                        if takes_disk
+                        else "nobody says whether its disk would go with it. Resume "
+                        "tries it again; Delete gives the files up. If this lasts, "
+                        "the VM controller may be older than this orchestrator"
+                    ),
+                    job_id,
+                    exc_info=failure,
+                )
+                return {
+                    "status": "handled",
+                    "job_id": job_id,
+                    "new_status": "paused",
+                    "actions": ["vm recovery: VM kept, job held until Resume"],
+                }
+
             async def _recover_vm_workspace() -> dict[str, Any]:
+                if vm_ctx:
+                    # Asked before the first write. Nothing has saved this VM, so
+                    # it is replaced only when its disk stays for the next one.
+                    takes_disk, failure = None, None
+                    try:
+                        identity = await vm_provisioner.capture_vm_teardown_identity(
+                            job_id,
+                            entity_type="job",
+                        )
+                        takes_disk = await vm_provisioner.vm_takes_its_disk(
+                            job_id, identity
+                        )
+                    except Exception as exc:
+                        failure = exc
+                    if takes_disk is not False:
+                        return await _hold_with_its_vm(takes_disk, failure)
                 logger.warning(
                     f"Job {job_id}: workspace unavailable — attempting VM recovery"
                 )
@@ -1073,10 +1124,6 @@ async def complete_job_legacy(
                 vm_deleted = True
                 if vm_ctx:
                     try:
-                        identity = await vm_provisioner.capture_vm_teardown_identity(
-                            job_id,
-                            entity_type="job",
-                        )
                         cleanup = await acquire_vm_cleanup_permit(
                             dependencies.workspace.recovery_store,
                             owner_kind="job",
