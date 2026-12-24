@@ -2821,9 +2821,7 @@ async def _end_thread_flow_owned(
         if (
             looked_at is not None
             and not already_authorized
-            and not is_what_was_looked_at(
-                looked_at, (retirement.get("context") or {}).get("vm")
-            )
+            and not is_what_was_looked_at(looked_at, retirement.get("context"))
         ):
             # Nobody has asked whose the disk of this VM is.
             if await _abort_hidden_preflight() == "authorized":

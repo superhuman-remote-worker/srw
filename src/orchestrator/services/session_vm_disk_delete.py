@@ -119,7 +119,7 @@ async def _found(
         _is_there(vm) and not (disk and names_the_disk([vm], disk) is False)
     ):
         # It never had a VM, or its VM is there and no record speaks against its disk.
-        # Begin waits until the record names a disk (``is_what_was_looked_at``).
+        # Begin itself refuses a VM whose record names no disk yet.
         return None
     thread_id, seen = str(thread["id"]), None
     if getattr(vm_provisioner, "mode", None) == "off":
@@ -281,9 +281,14 @@ async def leave_a_found_disk(
     return {**vm, **mark}
 
 
-def is_what_was_looked_at(looked_at: Mapping[str, Any], captured: Any) -> bool:
-    """Whether Begin has captured the VM and the disk that were asked about."""
-    captured = captured if isinstance(captured, Mapping) else {}
+def is_what_was_looked_at(looked_at: Mapping[str, Any], context: Any) -> bool:
+    """Whether Begin has captured the VM and the disk that were asked about.
+
+    ``context`` is that of the retirement. While a durable creation still makes the VM,
+    it keeps the VM's record with that creation."""
+    context = context if isinstance(context, Mapping) else {}
+    creation = context.get("vm_creation_source") or {}
+    captured = context.get("vm") or creation.get("captured_vm") or {}
     return all(looked_at.get(key) == captured.get(key) for key in _DECIDES)
 
 
