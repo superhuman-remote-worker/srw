@@ -41,6 +41,8 @@ from voice_gateway.engines.cascade.settings import (
     FAILED_TURN,
     HOLD_LONGER,
     HOLD_PHRASES,
+    PipelineDefaults,
+    pushed_settings,
 )
 from voice_gateway.engines.cascade.timings import Timings
 from voice_gateway.errors import ConfigError
@@ -282,6 +284,44 @@ class TestParseSettings:
         assert settings.hold_later_secs == 15.0
         assert settings.hold_phrases == HOLD_PHRASES["de"]
         assert settings.hold_longer == HOLD_LONGER["de"]
+
+    @pytest.mark.parametrize(
+        "server, own",
+        [
+            ("http://127.0.0.1:18451", True),
+            ("http://192.168.7.4:8000", True),
+            ("http://100.64.3.2:8000", True),  # a VPN's range
+            ("http://[fd00::7]:8000", True),
+            ("http://localhost:8000", True),
+            ("http://llm:8000", True),
+            ("http://llm.voice.svc:8000", True),
+            ("http://llm.voice.svc.cluster.local", True),
+            ("https://box.home.arpa", True),
+            ("https://api.openai.com", False),
+            ("https://llm.example", False),
+            ("http://203.0.114.9:8000", False),
+            ("http://[2a01::7]", False),
+        ],
+    )
+    def test_only_an_own_server_is_warmed_up_unless_it_is_set(self, server, own):
+        def warmed(**more) -> list[bool]:
+            stage = {"base_url": f"{server}/v1", "model": "m", **more}
+            pushed = {"model": "own:front-desk"} | {
+                name: {"api": api, "voice": "v", **stage}
+                for name, api in (
+                    ("stt", "openai-transcriptions"),
+                    ("llm", "openai-chat"),
+                    ("tts", "openai-speech"),
+                )
+            }
+            return [
+                parse_settings("p", profile(llm=stage)).llm.prewarm,
+                pushed_settings(pushed, PipelineDefaults()).llm.prewarm,
+            ]
+
+        assert warmed() == [own, own]
+        assert warmed(prewarm=True) == [True, True]
+        assert warmed(prewarm=False) == [False, False]
 
     def test_the_sentences_for_a_handover_follow_the_language_and_the_profile(self):
         german, english = (

@@ -434,7 +434,10 @@ class VoiceLLM(OpenAILLMService):
             self._counted(asked, answer.usage)
         except Exception as exc:  # noqa: BLE001 - a cold cache only costs latency
             failure = _llm_failure(exc, False)
-            if failure.permanent:  # no use to wait for the caller's first words
+            # A refused key: no use to wait for the caller's first words. What
+            # was wrong with this one request may be its one token or that it
+            # is no stream, so it says nothing about a turn.
+            if failure.permanent and failure.status not in (400, 422):
                 await self._on_failure(failure)
 
     def build_chat_completion_params(self, params_from_context) -> dict:

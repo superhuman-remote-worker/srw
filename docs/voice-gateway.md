@@ -376,6 +376,22 @@ The gateway's log has a line for each: "the model said it was checking and forgo
 hand the request on; done for it (2 in this call)". The list of turns at the end of a
 call marks them with `repaired`. When it happens often, try a larger model.
 
+### The warm-up of the talking model
+
+While the greeting plays, the gateway asks the talking model for one token, so that its
+server has read the instructions before the caller says something. A server of your own
+keeps them, and the first answer comes sooner.
+
+A server outside is not asked, because the request costs money and some models refuse an
+answer of one token. "Of your own" is told by the address alone: a private IP address, a
+name without a dot, or one that ends with `.svc`, `.local`, `.internal`, `.lan`,
+`.home.arpa` or `.localhost`. For a server of your own with a public name set
+`prewarm: true` on the talking model (in a voice from the catalog:
+`params_json.live_voice.prewarm`); `false` turns the warm-up off.
+
+A warm-up that is refused with 400 changes nothing: the voice talks on, and no backup
+takes over.
+
 ## Check a line
 
 ```bash
@@ -714,7 +730,7 @@ The fields of a stage:
 | `timeout_secs`, `max_talks` | all | As in a profile |
 | `context_window` | `llm` | [The model's window](#a-talk-longer-than-the-models-window) in tokens |
 | `note_role` | `llm` | The role of the gateway's notes in the conversation: `system` (default), or `user` or `developer` for a model that takes no system message there |
-| `prewarm` | `llm` | Lets the server read the instructions while the greeting plays; default `true` |
+| `prewarm` | `llm` | [Lets the server read the instructions](#the-warm-up-of-the-talking-model) while the greeting plays. Not set: only a server in a network of your own |
 | `voice` | `tts` | The voice's name, at ElevenLabs its id (required there) |
 | `response_format`, `sample_rate` | `tts` | As in a profile |
 

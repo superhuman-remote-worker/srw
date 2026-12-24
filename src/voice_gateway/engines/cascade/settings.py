@@ -15,26 +15,28 @@ This module imports nothing heavy, so a config check runs without Pipecat.
 
 from __future__ import annotations
 
+import ipaddress
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from shared.live_voice.push import ELEVENLABS_RATES
 from shared.live_voice.schema import (
     APIS,
     BACKCHANNELS,
     BARGE_IN,
+    CHECKING_PHRASES,
     FAILED_TALK,
     FAILED_TURN,
-    CHECKING_PHRASES,
     FILLERS,
     GERMAN_BACKCHANNELS,
     HOLD_LONGER,
     HOLD_MAX_CHARS,
     HOLD_PHRASES,
-    PERSON_PHRASES,
     LLM,
+    PERSON_PHRASES,
     SETTINGS,
     TALK,
     TURN,
@@ -93,8 +95,24 @@ class LlmSettings(Stage):
     #: a system message mid-conversation, else "user".
     note_role: str = "system"
     #: Prefill the fixed prompt prefix (rules, instructions, tool) while the
-    #: greeting plays, so the caller's first turn hits a warm cache.
+    #: greeting plays, so the caller's first turn hits a warm cache. Not set:
+    #: ``own_server``.
     prewarm: bool = True
+
+
+#: Names that only a network of one's own knows, beside those without a dot.
+_OWN_NAMES = (".local", ".localhost", ".internal", ".lan", ".home.arpa", ".svc")
+
+
+def own_server(base_url: str) -> bool:
+    """Whether a model server stands in a network of the operator's own, by its
+    address alone. Only there a warm-up is known to help: a provider outside
+    takes money for it, and some refuse an answer of one token."""
+    host = (urlsplit(base_url).hostname or "").rstrip(".")
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return "." not in host or host.endswith(_OWN_NAMES)
 
 
 def answer_tokens(llm: LlmSettings) -> int:
@@ -375,7 +393,7 @@ def _llm(raw, label: str, base: Path | None) -> LlmSettings:
         if raw.get("context_window") is None
         else _integer(raw, "context_window", label, 1024, 1024, 100_000_000),
         note_role=role,
-        prewarm=_boolean(raw, "prewarm", label, True),
+        prewarm=_boolean(raw, "prewarm", label, own_server(stage["base_url"])),
     )
 
 
@@ -657,7 +675,7 @@ def _pushed_llm(stage: Mapping) -> LlmSettings:
         extra_body=fields,
         context_window=stage.get("context_window"),
         note_role=stage.get("note_role", "system"),
-        prewarm=stage.get("prewarm", True),
+        prewarm=stage.get("prewarm", own_server(stage["base_url"])),
     )
 
 

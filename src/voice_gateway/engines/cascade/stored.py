@@ -18,9 +18,11 @@ from shared.live_voice.schema import LLM, NAME, SETTINGS, STAGES, TALK, Refused,
 from voice_gateway.engines.cascade.settings import (
     _VOICE_SETTINGS,
     CascadeSettings,
+    LlmSettings,
     PipelineDefaults,
     Stage,
     TtsSettings,
+    own_server,
 )
 
 #: The fields of a stage that ``stored`` reads itself.
@@ -157,6 +159,8 @@ def _of_the_server(name: str, stage: Stage) -> list[str]:
     usual = {}
     if stage.api == "elevenlabs" and isinstance(stage, TtsSettings):
         usual["sample_rate"] = 16_000
+    if isinstance(stage, LlmSettings):
+        usual["prewarm"] = own_server(stage.base_url)
     plain = type(stage)(base_url="", model="", api=stage.api, **usual)
     return [
         f"{name}.{field.name}"
