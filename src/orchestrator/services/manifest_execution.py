@@ -283,6 +283,17 @@ class ManifestExecutionService:
             "worker_base",
             {"workspace": {"backend": backend or "sandbox"}},
         )
+        # Before the snapshot, which freezes the voice the Job names.
+        live = None
+        if spec.get("liveSession"):
+            live = await self._live_session(
+                execution,
+                live_connector_id,
+                datasource_ids,
+                user_id=str(user["id"]),
+                project_id=project_id,
+                voice=self._named_voice(prepared),
+            )
         snapshot = {
             key: deepcopy(prepared[key])
             for key in ("document", "resolved", "revision", "dependencies")
@@ -347,6 +358,7 @@ class ManifestExecutionService:
                 description=spec.get("task", {}).get("text", ""),
                 datasource_ids=datasource_ids,
                 policy_revisions=policy_revisions,
+                **(live.job_inputs if live is not None else {}),
             )
             snapshot["resolved"]["spec"]["execution"]["expert"]["inline"]["runtime"][
                 "config"
@@ -381,15 +393,7 @@ class ManifestExecutionService:
         snapshot["revision"] = content_revision(snapshot["resolved"]["spec"])
         snapshot["resource"] = resource
         context = {"manifest_task_data": deepcopy(spec.get("task", {}).get("data"))}
-        live = None
-        if spec.get("liveSession"):
-            live = await self._live_session(
-                execution,
-                live_connector_id,
-                datasource_ids,
-                user_id=str(user["id"]),
-                project_id=project_id,
-            )
+        if live is not None:
             context["live_session"] = live.context_value
         # Domain authority and datasource locks stay in the common insertion
         # funnel. Private image config never passes through jobs.config_override.
@@ -437,8 +441,47 @@ class ManifestExecutionService:
             await hand_off(live, job, LivePodClient(self.db))
         return job["id"]
 
+    def _named_voice(self, prepared):
+        """The voice a live-session Job names (``execution.voice``), whose
+        reference the resolver followed with the author's rights."""
+        from orchestrator.services.inline_expert import srw_expert_row
+        from orchestrator.services.live.voices import (
+            INLINE_VOICE,
+            VoiceRefused,
+            called,
+            named_voice,
+        )
+        from orchestrator.services.manifest_runtime_ownership import (
+            require_srw_launch_configuration,
+        )
+
+        voice = prepared["resolved"]["spec"]["execution"].get("voice")
+        if voice is None:
+            return None
+        authored = prepared["document"]["spec"]["execution"].get("voice") or {}
+        name = (authored.get("ref") or {}).get("name")
+        private = require_srw_launch_configuration(
+            voice["inline"]["runtime"],
+            trusted_image=self.srw_image,
+            approved_images=self._approved_images,
+        )
+        try:
+            return named_voice(
+                srw_expert_row(private, expert_type="worker"),
+                called(name) if name else INLINE_VOICE,
+            )
+        except VoiceRefused as exc:
+            raise HTTPException(422, str(exc)) from None
+
     async def _live_session(
-        self, execution, connector_id, datasource_ids, *, user_id, project_id
+        self,
+        execution,
+        connector_id,
+        datasource_ids,
+        *,
+        user_id,
+        project_id,
+        voice=None,
     ):
         """A live-session Job's session (live_session_jobs §3.3): the same
         rules as REST admission, against the manifest's own connectors."""
@@ -458,6 +501,8 @@ class ManifestExecutionService:
             origin="manifest",
             user_id=user_id,
             project_id=project_id,
+            voice=voice,
+            voice_prompt=execution.get("voicePrompt") or "",
         )
 
     async def secret(self, ref, authority, *, materialize):

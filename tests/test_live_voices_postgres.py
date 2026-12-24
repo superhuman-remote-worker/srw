@@ -1,0 +1,633 @@
+"""The voice a live job names (browser_live_talk.md §4.11 step 2), on a real store.
+
+The whole application answers, as in ``test_live_start_postgres.py``: REST,
+manifests and automations look the voice up, refuse it by its name, freeze it
+with the job and give the joined text to the line's pod. A line, its gateway
+and the pod are fakes.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from orchestrator.application import catalogue as catalogue_composition
+from orchestrator.application.sessions import (
+    thread_datasource_authorization_dependencies,
+)
+from orchestrator.services.live import pods
+from orchestrator.services.live.instructions import (
+    GPT_LIVE_RULES,
+    LIVE_VOICE_RULES,
+    MAX_INSTRUCTION_CHARS,
+)
+from orchestrator.services.live.pods import LivePodClient
+from orchestrator.services.manifest_execution import ManifestExecutionService
+from orchestrator.services.manifest_execution_snapshot import (
+    read_execution,
+    srw_snapshot_config,
+)
+from orchestrator.services.thread_datasource_authorization import (
+    authorize_thread_datasource_selection,
+)
+from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
+    KEY,
+    VOICE,
+    _identity,
+    db,
+    desk,
+    pg,
+)
+
+GPT = "gpt-live-1"
+SECOND = "workshop-voice"
+#: Stand nowhere else.
+CALM = "Speak calmly and use the word 'indeed' 4T1."
+QUICK = "Speak quickly and in half sentences 9K2."
+KNOWS = "The sauna is closed until 18:35 today."
+MISSING = "does not exist or is not shared"
+
+
+async def _catalog(desk, model: str, *, endpoint=None, **over) -> dict:  # noqa: F811
+    previous = await desk.db.find_model_by_model_id(model)
+    if previous is not None:
+        await desk.db.delete_model(str(previous["id"]))
+    if endpoint is None:
+        row = await desk.db.find_model_by_model_id(VOICE)
+        endpoint = str(row["provider_ref"])
+    return await desk.db.create_model(
+        **{
+            "provider_kind": "endpoint",
+            "provider_ref": str(endpoint),
+            "model_id": model,
+            "display_label": model,
+            "capabilities": ["live_voice"],
+            "family": "default",
+            "params_json": {"adapter": "openai-live", "voice": f"{model}-default"},
+            "enabled": True,
+            **over,
+        }
+    )
+
+
+async def _elsewhere(desk) -> str:  # noqa: F811
+    row = await desk.db.create_system_llm_endpoint(
+        f"elsewhere-{uuid4().hex[:8]}", "https://voices.example.test/v1", KEY, "-key"
+    )
+    return str(row["id"])
+
+
+def _voice(prompt: str | None = CALM, model: str = SECOND, **engine) -> dict:
+    live: dict = {"engine": {"model": model, **engine}}
+    if prompt is not None:
+        live["prompt"] = prompt
+    return {"driver": "live", "live": live}
+
+
+def _inline(config: dict) -> dict:
+    return {"inline": {"runtime": {"adapter": "srw/v1", "config": {"config": config}}}}
+
+
+@pytest_asyncio.fixture
+async def room(desk, monkeypatch):  # noqa: F811
+    """The desk with a second installed voice, a GPT-Live line, and the ways to
+    ask for a live job."""
+    # A REST caller names a session the fake gateway never made.
+    monkeypatch.setattr(desk.pod, "_decide", AsyncMock())
+    monkeypatch.setenv("EXPERTS_DB_ENABLED", "true")
+    await _catalog(desk, SECOND)
+    await _catalog(desk, GPT, params_json={"adapter": "openai-live"})
+    owner = await desk.token(desk.owner)
+
+    async def stored(config: dict, *, by: str | None = None, **over) -> dict:
+        return await desk.db.create_expert(
+            **{
+                "name": f"voice-{uuid4().hex[:8]}",
+                "display_name": "A voice",
+                "expert_type": "worker",
+                "owner_id": by or desk.owner,
+                "config": config,
+                **over,
+            }
+        )
+
+    async def rename(row: dict, name: str) -> None:
+        await desk.db.update_expert(str(row["id"]), updated_by=desk.owner, name=name)
+
+    async def ask(*, connector=None, who=None, **body) -> httpx.Response:
+        return await desk.client.post(
+            "/api/jobs",
+            json={
+                "description": "Answer at the desk",
+                "project_id": desk.project,
+                "config_name": "receptionist",
+                "live_session": True,
+                "execution": {
+                    "connectors": {
+                        "line": {"ref": {"uid": connector or desk.connector}}
+                    },
+                    "session": {"connector": "line", "id": f"rtc_{uuid4().hex}"},
+                },
+                **body,
+            },
+            headers=who or owner,
+        )
+
+    async def execution(job_id: str) -> dict:
+        async with desk.db.acquire() as conn:
+            return await read_execution(conn, "Job", job_id)
+
+    async def talk(**body) -> SimpleNamespace:
+        """A live job that was made, with what it froze and what its pod got."""
+        response = await ask(**body)
+        assert response.status_code == 200, response.text
+        job_id = response.json()["id"]
+        blob, _policy = srw_snapshot_config(await execution(job_id))
+        return SimpleNamespace(
+            id=job_id,
+            blob=blob,
+            live=blob["agent"]["subagents"]["roster"]["voice"]["live"],
+            handoff=desk.pod.handoffs[-1],
+            text=desk.pod.handoffs[-1]["accept"]["instructions"].split(
+                "## Date and time"
+            )[0],
+        )
+
+    async def refused(status: int = 422, **body) -> str:
+        """Why it was refused; no job was made."""
+        before = (await desk.made()).jobs
+        response = await ask(**body)
+        assert response.status_code == status, response.text
+        assert (await desk.made()).jobs == before
+        return response.json()["detail"]
+
+    async def automation(**shape) -> httpx.Response:
+        connector = shape.pop("connector", None) or await desk.line()
+        return await desk.client.post(
+            "/api/automations",
+            json={
+                "name": f"desk-{uuid4().hex[:6]}",
+                "project_id": desk.project,
+                "trigger_type": "live",
+                "expert": shape.pop("expert", "receptionist"),
+                "prompt": "Answer at the desk",
+                "primary_connector": "line",
+                "job_shape": {
+                    "execution": {"connectors": {"line": {"ref": {"uid": connector}}}},
+                    "workspace": None,
+                    **shape,
+                },
+            },
+            headers=owner,
+        )
+
+    return SimpleNamespace(
+        desk=desk,
+        db=desk.db,
+        owner=owner,
+        stored=stored,
+        rename=rename,
+        ask=ask,
+        talk=talk,
+        refused=refused,
+        execution=execution,
+        automation=automation,
+    )
+
+
+class TestTheVoiceOfAJob:
+    @pytest.mark.asyncio
+    async def test_by_reference_by_name_and_inline_freeze_the_same(self, room):
+        voice = _voice(voice="de-7")
+        row = await room.stored(voice)
+        talks = [
+            await room.talk(voice=str(row["id"])),
+            await room.talk(voice=row["name"]),
+            await room.talk(voice=_inline(voice)),
+        ]
+        for talk in talks:
+            assert talk.blob.pop("resolved_at")
+        blobs = [json.dumps(talk.blob, sort_keys=True) for talk in talks]
+        assert blobs[0] == blobs[1] == blobs[2]
+        assert talks[0].live["engine"] == {"model": SECOND, "voice": "de-7"}
+        assert talks[0].live["prompt"] == CALM
+        assert talks[0].handoff["model"] == SECOND
+        assert talks[0].handoff["accept"]["voice"] == "de-7"
+        # The stored one is recorded with the job, the inline one has no id.
+        stored = await room.db.get_expert_by_id(str(row["id"]))
+        used = {"uid": stored["manifest_uid"], "revision": stored["manifest_revision"]}
+        recorded = [
+            [
+                {key: entry.get(key) for key in used}
+                for entry in (await room.execution(talk.id))["dependencies"]
+            ]
+            for talk in talks
+        ]
+        assert [used in entries for entries in recorded] == [True, True, False]
+
+    @pytest.mark.asyncio
+    async def test_an_engine_without_a_voice_name_takes_its_models_default(self, room):
+        talk = await room.talk(voice=_inline(_voice()))
+        assert talk.handoff["accept"]["voice"] == f"{SECOND}-default"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", [VOICE, GPT])
+    async def test_two_voices_differ_in_how_they_speak_and_nowhere_else(
+        self, room, model
+    ):
+        line = await room.desk.line(model)
+        calm, quick = [
+            await room.talk(connector=line, voice=_inline(_voice(prompt, model)))
+            for prompt in (CALM, QUICK)
+        ]
+        assert calm.text != quick.text
+        assert calm.text.replace(CALM, QUICK) == quick.text
+        assert f"## How you speak\n{CALM}\n\n{LIVE_VOICE_RULES}" in calm.text
+        assert (GPT_LIVE_RULES in calm.text) is (model == GPT)
+
+    @pytest.mark.asyncio
+    async def test_a_voice_without_a_prompt_does_not_inherit_the_one_before(self, room):
+        own = {
+            "subagents": {
+                "roster": {
+                    "voice": {"live": {"engine": {"model": VOICE}, "prompt": QUICK}}
+                }
+            }
+        }
+        assert QUICK in (await room.talk(config_override=own)).text
+        talk = await room.talk(config_override=own, voice=_inline(_voice(None)))
+        assert QUICK not in talk.text and "How you speak" not in talk.text
+        assert "prompt" not in talk.live
+        assert talk.live["engine"] == {"model": SECOND}
+
+    @pytest.mark.asyncio
+    async def test_what_the_voice_should_know_stands_in_the_jobs_part(self, room):
+        talk = await room.talk(voice=_inline(_voice()), voice_prompt=KNOWS)
+        assert talk.text.index(KNOWS) < talk.text.index("## How you speak")
+        # The back office reads it off the job's frozen entry.
+        assert talk.live["voice_prompt"] == KNOWS
+
+    @pytest.mark.asyncio
+    async def test_a_job_that_names_neither_freezes_no_new_key(self, room):
+        talk = await room.talk()
+        assert not {"engine", "prompt", "voice_prompt"} & set(talk.live)
+        assert "How you speak" not in talk.text
+        assert talk.handoff["model"] == VOICE
+
+    @pytest.mark.asyncio
+    async def test_speech_eagerness_reaches_gpt_live(self, room):
+        engine = _voice(model=GPT, speech_eagerness="low")
+        talk = await room.talk(
+            connector=await room.desk.line(GPT), voice=_inline(engine)
+        )
+        assert talk.handoff["accept"]["speech_eagerness"] == "low"
+
+
+class TestWhoseVoice:
+    @pytest.mark.asyncio
+    async def test_another_users_private_voice_is_not_used(self, room):
+        stranger = await room.desk.person()
+        row = await room.stored(_voice(), by=stranger)
+        for name in (str(row["id"]), row["name"]):
+            text = await room.refused(voice=name)
+            assert MISSING in text and name in text
+        # One answer for a voice that is there and one that is not.
+        gone = str(uuid4())
+        assert (await room.refused(voice=gone)).replace(gone, "x") == (
+            await room.refused(voice=str(row["id"]))
+        ).replace(str(row["id"]), "x")
+
+    @pytest.mark.asyncio
+    async def test_a_shared_voice_is_used(self, room):
+        stranger = await room.desk.person()
+        shared = await room.stored(_voice(), by=stranger, is_global=True)
+        in_project = await room.stored(_voice(QUICK), by=stranger)
+        await room.db.execute(
+            "INSERT INTO project_experts(project_id, expert_id) VALUES($1, $2)",
+            UUID(room.desk.project),
+            in_project["id"],
+        )
+        assert CALM in (await room.talk(voice=shared["name"])).text
+        assert QUICK in (await room.talk(voice=in_project["name"])).text
+
+    @pytest.mark.asyncio
+    async def test_the_nearest_of_two_with_one_name_counts(self, room):
+        stranger = await room.desk.person()
+        await room.stored(_voice(QUICK), by=stranger, name="hall", is_global=True)
+        await room.stored(_voice(CALM), name="hall")
+        assert CALM in (await room.talk(voice="hall")).text
+
+    @pytest.mark.asyncio
+    async def test_an_ordinary_expert_is_no_voice(self, room):
+        row = await room.stored({"phases": True})
+        text = await room.refused(voice=str(row["id"]))
+        assert row["name"] in text and "no voice" in text
+
+
+class TestAVoiceThatCannotSpeakHere:
+    @pytest.mark.asyncio
+    async def test_its_model_is_gone_off_or_no_voice(self, room):
+        row = await room.stored(_voice(model="nobody-has-it"))
+        text = await room.refused(voice=str(row["id"]))
+        assert row["name"] in text and "'nobody-has-it' does not exist" in text
+
+        row = await room.stored(_voice())
+        await _catalog(room.desk, SECOND, enabled=False)
+        text = await room.refused(voice=str(row["id"]))
+        assert row["name"] in text and f"{SECOND!r} is switched off" in text
+
+        await _catalog(room.desk, SECOND, capabilities=["chat"])
+        text = await room.refused(voice=str(row["id"]))
+        assert row["name"] in text and "is no live voice model" in text
+
+    @pytest.mark.asyncio
+    async def test_its_model_is_not_open_to_the_user(self, room):
+        row = await room.stored(_voice())
+        model = await room.db.find_model_by_model_id(SECOND)
+        await room.db.update_model(str(model["id"]), access="restricted")
+        text = await room.refused(voice=str(row["id"]))
+        assert row["name"] in text and "is not available to the user" in text
+        assert SECOND in text
+
+    @pytest.mark.asyncio
+    async def test_it_does_not_fit_the_line(self, room):
+        gpt = await room.stored(_voice(model=GPT))
+        installed = await room.stored(_voice())
+        text = await room.refused(voice=str(gpt["id"]))
+        assert gpt["name"] in text and "needs a line at OpenAI" in text
+        text = await room.refused(
+            voice=str(installed["id"]), connector=await room.desk.line(GPT)
+        )
+        assert installed["name"] in text and "needs a line of the gateway" in text
+
+    @pytest.mark.asyncio
+    async def test_it_stands_in_another_gateway(self, room):
+        await _catalog(room.desk, SECOND, endpoint=await _elsewhere(room.desk))
+        row = await room.stored(_voice())
+        text = await room.refused(voice=str(row["id"]))
+        assert row["name"] in text and "another voice gateway" in text
+
+    @pytest.mark.asyncio
+    async def test_facts_in_a_voice_are_refused_with_the_place_for_them(self, room):
+        voice = _voice()
+        voice["live"]["facts"] = "Breakfast at 7."
+        text = await room.refused(voice=_inline(voice))
+        assert "facts" in text and "voice_prompt" in text
+
+    @pytest.mark.asyncio
+    async def test_texts_that_cannot_fit_are_refused(self, room):
+        text = await room.refused(
+            voice=_inline(_voice()), voice_prompt="F" * MAX_INSTRUCTION_CHARS
+        )
+        assert "characters too long" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", [{"voice": "hall"}, {"voice_prompt": KNOWS}])
+    async def test_only_a_live_job_takes_the_fields(self, room, field):
+        response = await room.ask(live_session=False, execution=None, **field)
+        assert response.status_code == 422, response.text
+        assert "live_session: true" in response.text
+
+
+class TestTheVoiceOfAnAutomation:
+    @pytest.mark.asyncio
+    async def test_it_is_stored_by_its_id_and_speaks(self, room):
+        row = await room.stored(_voice())
+        made = await room.automation(voice=row["name"], voice_prompt=KNOWS)
+        assert made.status_code == 201, made.text
+        shape = made.json()["job_shape"]
+        assert shape["voice"] == str(row["id"]) and shape["voice_prompt"] == KNOWS
+        # A rename does not break it.
+        await room.rename(row, f"other-{uuid4().hex[:6]}")
+        started = await room.desk.start(made.json()["id"])
+        assert started.status_code == 201, started.text
+        text = room.desk.pod.handoffs[-1]["accept"]["instructions"]
+        assert CALM in text and KNOWS in text
+
+    @pytest.mark.asyncio
+    async def test_what_cannot_run_is_refused_when_saved(self, room):
+        stranger = await room.desk.person()
+        private = await room.stored(_voice(), by=stranger)
+        refused = await room.automation(voice=str(private["id"]))
+        assert refused.status_code == 422 and MISSING in refused.text
+        wrong_line = await room.automation(voice=_inline(_voice(model=GPT)))
+        assert wrong_line.status_code == 422
+        assert "needs a line at OpenAI" in wrong_line.text
+        too_long = await room.automation(voice_prompt="F" * MAX_INSTRUCTION_CHARS)
+        assert too_long.status_code == 422
+        assert "characters too long" in too_long.text
+
+    @pytest.mark.asyncio
+    async def test_an_edit_is_checked_too(self, room):
+        made = (await room.automation(voice=_inline(_voice()))).json()
+        shape = {**made["job_shape"], "voice": "nobody-7Z"}
+        shape.pop("primary_connector", None)
+        refused = await room.desk.client.patch(
+            f"/api/automations/{made['id']}",
+            json={"job_shape": shape, "primary_connector": "line"},
+            headers=room.owner,
+        )
+        assert refused.status_code == 422, refused.text
+        assert "nobody-7Z" in refused.text
+        kept = await room.db.get_automation(made["id"])
+        assert kept["job_shape"]["voice"] == made["job_shape"]["voice"]
+
+    @pytest.mark.asyncio
+    async def test_a_voice_that_broke_later_leaves_a_failed_job(self, room):
+        row = await room.stored(_voice())
+        made = (await room.automation(voice=str(row["id"]))).json()
+        await _catalog(room.desk, SECOND, enabled=False)
+        handoffs = len(room.desk.pod.handoffs)
+        response = await room.desk.start(made["id"])
+        assert response.status_code == 502, response.text
+        automation = await room.db.get_automation(made["id"])
+        job = await room.db.get_job(str(automation["last_job_id"]))
+        assert job["status"] == "failed"
+        assert row["name"] in job["error_message"]
+        assert f"{SECOND!r} is switched off" in job["error_message"]
+        assert automation["last_status"] == f"failed: {job['error_message']}"
+        async with room.db.acquire() as conn:
+            session = await conn.fetchrow(
+                "SELECT * FROM live_sessions WHERE job_id = $1", UUID(str(job["id"]))
+            )
+        assert session["status"] == "failed"
+        assert session["error"] == job["error_message"]
+        # The line was told to end the call and was never handed the talk.
+        assert [reject["provider_session_id"] for reject in room.desk.pod.rejects] == [
+            session["provider_session_id"]
+        ]
+        assert len(room.desk.pod.handoffs) == handoffs
+
+    @pytest.mark.asyncio
+    async def test_texts_that_grew_later_are_cut_and_the_job_says_so(self, room):
+        row = await room.stored({"phases": True, **_receptionist_like("Short.")})
+        made = await room.automation(
+            expert="worker_base", voice_prompt=KNOWS + "F" * 20_000
+        )
+        assert made.status_code == 422  # the default expert has no voice
+        made = await room.desk.client.post(
+            "/api/automations",
+            json={
+                "name": "desk-cut",
+                "project_id": room.desk.project,
+                "trigger_type": "live",
+                "expert": "worker_base",
+                "expert_id": str(row["id"]),
+                "prompt": "Answer",
+                "primary_connector": "line",
+                "job_shape": {
+                    "execution": {
+                        "connectors": {"line": {"ref": {"uid": await room.desk.line()}}}
+                    },
+                    "workspace": None,
+                    "voice": _inline(_voice()),
+                    "voice_prompt": KNOWS,
+                },
+            },
+            headers=room.owner,
+        )
+        assert made.status_code == 201, made.text
+        await room.db.update_expert(
+            str(row["id"]),
+            updated_by=room.desk.owner,
+            config={
+                "phases": True,
+                **_receptionist_like("F" * (MAX_INSTRUCTION_CHARS + 500)),
+            },
+        )
+        started = await room.desk.start(made.json()["id"])
+        assert started.status_code == 201, started.text
+        text = room.desk.pod.handoffs[-1]["accept"]["instructions"]
+        # How the voice speaks and SRW's rules are never what is cut.
+        assert CALM in text and LIVE_VOICE_RULES in text
+        assert len(text) <= MAX_INSTRUCTION_CHARS
+        context = (await room.db.get_job(started.json()["job_id"]))["context"]
+        context = json.loads(context) if isinstance(context, str) else context
+        [note] = context["live_session"]["notes"]
+        assert "left out" in note
+
+
+def _receptionist_like(facts: str) -> dict:
+    return {
+        "delegation": {"enabled": True},
+        "tools": {"delegation": ["delegate_agent"]},
+        "subagents": {
+            "roster": {
+                "voice": {
+                    "driver": "live",
+                    "live": {"persona": "Desk.", "facts": facts, "greeting": "Hello."},
+                }
+            }
+        },
+    }
+
+
+class TestTheVoiceOfAManifestJob:
+    @pytest.fixture(autouse=True)
+    def hosted(self, desk, monkeypatch):  # noqa: F811
+        """A manifest's Job runs on Kubernetes; nothing here starts one."""
+        monkeypatch.setattr(
+            catalogue_composition,
+            "manifest_execution_service",
+            lambda resources: ManifestExecutionService(
+                desk.db,
+                runtime=MagicMock(),
+                namespace="srw",
+                srw_image="ghcr.io/srw/agent:1",
+                connector_drivers=resources.connector_drivers,
+                authorize_datasources=catalogue_composition.bound(
+                    authorize_thread_datasource_selection,
+                    thread_datasource_authorization_dependencies,
+                    resources,
+                ),
+            ),
+        )
+        monkeypatch.setattr(
+            pods,
+            "LivePodClient",
+            lambda store: LivePodClient(store, transport=httpx.MockTransport(desk.pod)),
+        )
+
+    def _job(self, desk, voice: dict | None, **execution) -> dict:  # noqa: F811
+        return {
+            "apiVersion": "srw/v1alpha1",
+            "kind": "Job",
+            "metadata": {
+                "name": f"call-{uuid4().hex[:8]}",
+                "scope": {"kind": "Account", "name": desk.owner},
+            },
+            "spec": {
+                "liveSession": True,
+                "task": {"text": "Answer at the desk"},
+                "completion": {"mode": "Reported"},
+                "timeoutSeconds": 900,
+                "execution": {
+                    "expert": _inline(
+                        {"phases": True, **_receptionist_like("Pool: 9")}
+                    ),
+                    "connectors": {
+                        "line": {
+                            "inline": {
+                                "driver": "srw.datasource/v1",
+                                "config": {"datasourceId": desk.connector},
+                            }
+                        }
+                    },
+                    "session": {"connector": "line", "id": f"rtc_{uuid4().hex}"},
+                    **({"voice": voice} if voice else {}),
+                    **execution,
+                },
+            },
+        }
+
+    async def _apply(self, room, job: dict) -> httpx.Response:
+        return await room.desk.client.post(
+            "/api/manifests/apply",
+            json={"source": json.dumps(job), "format": "json"},
+            headers=room.owner,
+        )
+
+    @pytest.mark.asyncio
+    async def test_inline_and_by_reference_speak_the_same(self, room):
+        row = await room.stored(_voice(voice="de-7"))
+        texts = []
+        for voice in ({"ref": {"name": row["name"]}}, _inline(_voice(voice="de-7"))):
+            made = await self._apply(
+                room, self._job(room.desk, voice, voicePrompt=KNOWS)
+            )
+            assert made.status_code == 200, made.text
+            handoff = room.desk.pod.handoffs[-1]
+            assert handoff["model"] == SECOND
+            assert handoff["accept"]["voice"] == "de-7"
+            texts.append(handoff["accept"]["instructions"].split("## Date and time")[0])
+        assert texts[0] == texts[1]
+        assert KNOWS in texts[0] and CALM in texts[0]
+
+    @pytest.mark.asyncio
+    async def test_a_strangers_voice_is_refused_by_name(self, room):
+        row = await room.stored(_voice(), by=await room.desk.person())
+        refused = await self._apply(
+            room, self._job(room.desk, {"ref": {"name": row["name"]}})
+        )
+        assert refused.status_code == 422, refused.text
+        assert row["name"] in refused.text and MISSING in refused.text
+
+
+class TestAVoiceIsNoExpert:
+    @pytest.mark.asyncio
+    async def test_a_job_a_chat_and_a_default_refuse_it(self, room):
+        row = await room.stored(_voice())
+        expert_id = str(row["id"])
+        for path, body in (
+            ("/api/jobs", {"description": "x", "expert_id": expert_id}),
+            ("/api/persistent/threads", {"title": "x", "expert_id": expert_id}),
+        ):
+            refused = await room.desk.client.post(path, json=body, headers=room.owner)
+            assert refused.status_code in (400, 422), (path, refused.text)
+            assert "this is a voice; choose it under Voice" in refused.text, path

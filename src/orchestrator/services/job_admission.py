@@ -442,6 +442,7 @@ async def admit_job(
                 officer_preparation=officer.preparation,
                 ticket_ready_at=officer.ticket_ready_at,
                 on_created=live.on_created if live is not None else None,
+                live_voice=live.job_inputs if live is not None else None,
                 requested_network_tier=command.network_tier,
                 caller_is_admin=bool((scope.principal or {}).get("is_admin")),
                 create_key=create_key,

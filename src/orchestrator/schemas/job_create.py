@@ -233,6 +233,40 @@ class JobCreate(BaseModel):
             "execution.session; refused without one."
         ),
     )
+    voice: str | InlineExpertSelection | None = Field(
+        None,
+        description=(
+            "The voice a live job speaks with: the id or the name of a stored "
+            "voice (an expert with driver: live), or one written out here as "
+            '{"inline": ExpertSpec}. It takes the place of the engine and '
+            "the prompt in the live entry of the job's expert, both together; the "
+            "expert keeps its persona, facts and greeting. Omit it for the "
+            "expert's own voice, then the model of the line. Refused without "
+            "live_session, and by name when the caller may not use it, its "
+            "model is off or not open to them, or it does not fit the line."
+        ),
+    )
+    voice_prompt: str | None = Field(
+        None,
+        description=(
+            "What the voice should know for this live job, added after the persona "
+            "and the facts of the expert. The agent behind the voice reads it too. "
+            "Plain text. Refused without live_session."
+        ),
+    )
+
+    @field_validator("voice", "voice_prompt")
+    @classmethod
+    def _spoken_fields(cls, value: Any) -> Any:
+        """A form's empty field is no choice; the text is plain, like a persona."""
+        if not isinstance(value, str):
+            return value
+        # Not at the top: this module is imported without the runtime.
+        from shared.runtime.live.live_block import validate_voice_text
+
+        validate_voice_text(value, "voice_prompt")
+        return value.strip() or None
+
     phases: StrictBool | None = Field(
         None,
         description=(
@@ -332,6 +366,8 @@ PUBLIC_JOB_CREATE_FIELDS = (
     "workspace",
     "execution_lane",
     "live_session",
+    "voice",
+    "voice_prompt",
     "phases",
     "network_tier",
     "idempotency_key",

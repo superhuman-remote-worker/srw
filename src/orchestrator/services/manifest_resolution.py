@@ -239,6 +239,20 @@ class LiveManifestResolver:
             )
         }
 
+    async def voice(self, selection, scope, dependencies):
+        """The voice of a live-session Job; a reference that leads nowhere is
+        named, because the Job names an Expert beside it."""
+        try:
+            return await self.selection("Expert", selection, scope, dependencies)
+        except HTTPException as exc:
+            if "ref" not in selection or exc.status_code not in (403, 404, 422):
+                raise
+            from orchestrator.services.live.voices import missing_voice
+
+            raise HTTPException(
+                422, str(missing_voice(selection["ref"]["name"]))
+            ) from None
+
     async def secret_values(
         self, values, scope, *, connector=None, project_ids=(), edit=False
     ):
@@ -366,6 +380,10 @@ class LiveManifestResolver:
             execution["expert"] = await self.selection(
                 "Expert", execution["expert"], scope, dependencies
             )
+            if "voice" in execution:
+                execution["voice"] = await self.voice(
+                    execution["voice"], scope, dependencies
+                )
             workspace = execution.get("workspace")
             if workspace and "template" in workspace:
                 workspace["template"] = await self.selection(

@@ -243,10 +243,6 @@ def snapshot(monkeypatch):
     return prepare
 
 
-class _Stop(Exception):
-    pass
-
-
 class TestAdmit:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("value", VALUES)
@@ -341,12 +337,11 @@ class TestAdmit:
         self, snapshot, monkeypatch
     ):
         async def live_session(self, *args, **kwargs):
-            raise _Stop
+            return None
 
         monkeypatch.setattr(ManifestExecutionService, "_live_session", live_session)
         service, db, prepared, user = _srw_job_service(phases=True, live=True)
-        with pytest.raises(_Stop):
-            await service.admit(prepared, {}, user)
+        await service.admit(prepared, {}, user)
         assert snapshot.await_args.kwargs["config_override"][PHASES_KEY] is True
 
     @pytest.mark.asyncio
@@ -354,10 +349,9 @@ class TestAdmit:
         self, snapshot, monkeypatch
     ):
         async def live_session(self, *args, **kwargs):
-            raise _Stop
+            return None
 
         monkeypatch.setattr(ManifestExecutionService, "_live_session", live_session)
         service, db, prepared, user = _srw_job_service(live=True)
-        with pytest.raises(_Stop):
-            await service.admit(prepared, {}, user)
+        await service.admit(prepared, {}, user)
         assert snapshot.await_args.kwargs["config_override"].get(PHASES_KEY) is True

@@ -144,8 +144,13 @@ class JobAdmissionCreationInputs:
     # harness. The INSERT's snapshot re-derives it and refuses a mismatch.
     harness_image: str | None = None
     # Runs in the INSERT's transaction with the new job's id: a live job's
-    # session is bound with its job or neither is (live_session_jobs §4.2).
-    on_created: Callable[[Any, str], Awaitable[None]] | None = None
+    # session is bound with its job or neither is (live_session_jobs §4.2). The
+    # answer is what it changed on the row (a live job whose voice broke is
+    # failed from its first instant).
+    on_created: Callable[[Any, str], Awaitable[dict[str, Any] | None]] | None = None
+    # A live job's own voice and voice_prompt, for its configuration
+    # (LiveAdmission.job_inputs); empty for every other job.
+    live_voice: dict[str, Any] | None = None
     # The caller's own choice of network and its shadow-aware is_admin; the
     # INSERT's transaction decides the network (PostgresDB.create_job).
     requested_network_tier: str | None = None
@@ -239,6 +244,8 @@ async def create_admitted_job(
         create_kwargs["caller_is_admin"] = inputs.caller_is_admin
     if inputs.expert_row is not None:
         create_kwargs["expert_row"] = inputs.expert_row
+    if inputs.live_voice:
+        create_kwargs["live_voice"] = inputs.live_voice
     if inputs.harness_image is not None:
         create_kwargs["harness_image"] = inputs.harness_image
         # A custom image runs on a pod started for its job: the pinned lane,
@@ -264,7 +271,8 @@ async def create_admitted_job(
     elif inputs.on_created is not None:
         async with dependencies.store.acquire() as conn, conn.transaction():
             result = await dependencies.store.create_job(**create_kwargs, conn=conn)
-            await inputs.on_created(conn, str(result["id"]))
+            changed = await inputs.on_created(conn, str(result["id"]))
+        result.update(changed or {})
     else:
         result = await dependencies.store.create_job(**create_kwargs)
 
@@ -291,7 +299,12 @@ async def create_admitted_job(
     # Preserve best-effort scholar creation after provisioning, including the
     # fresh row lookup and its error suppression. Eligibility uses the command's
     # parent flag rather than the separate root-creation preparation value.
-    if not command.parent_job_id and officer_preflight_activated:
+    # A job that failed as it was made gets no research pass either.
+    if (
+        not command.parent_job_id
+        and officer_preflight_activated
+        and result.get("status") != "failed"
+    ):
         try:
             fresh_job = await dependencies.store.get_job(str(result["id"]))
             if fresh_job:

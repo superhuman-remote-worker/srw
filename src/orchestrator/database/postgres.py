@@ -5147,6 +5147,7 @@ class PostgresDB:
         officer_role: str | None = None,
         creator_grant_id: str | None = None,
         create_key: Any = None,
+        live_voice: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -5609,6 +5610,8 @@ class PostgresDB:
                 # custom-image Expert that job admission did not select.
                 harness_image=harness_image,
                 network_tier=network_choice.tier,
+                # A live job's own ``voice`` and ``voice_prompt``.
+                **(live_voice or {}),
             )
             return written
 
