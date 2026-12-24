@@ -463,8 +463,9 @@ class TestRights:
 
 
 class TestRefusedBeforeAJobExists:
-    async def _nothing_made(self, desk, *, fires: int = 0) -> None:
-        assert vars(await desk.made()) == {"jobs": 0, "sessions": 0, "fires": fires}
+    async def _nothing_made(self, desk) -> None:
+        """Not even one of the day's runs is used up."""
+        assert vars(await desk.made()) == {"jobs": 0, "sessions": 0, "fires": 0}
         assert desk.pod.handoffs == []
 
     @pytest.mark.asyncio
@@ -509,20 +510,39 @@ class TestRefusedBeforeAJobExists:
         desk.gateway.voices = {"another-voice"}
         refused = await desk.start()
         assert (refused.status_code, _code(refused)) == (409, "no_live_voice_model")
-        await self._nothing_made(desk, fires=1)
+        await self._nothing_made(desk)
 
     @pytest.mark.asyncio
-    async def test_the_daily_limit(self, desk):
+    async def test_the_daily_limit_counts_talks_and_not_attempts(self, desk):
+        """A display that tries again while the voice is in use does not use up
+        the day; a start above the limit leaves nothing behind."""
         automation = await desk.new_automation(await desk.line(), max_fires_per_day=1)
+        desk.gateway.mode = "busy"
+        assert _code(await desk.start(automation)) == "busy"
+        desk.gateway.mode = "socket"
         assert (await desk.start(automation)).status_code == 201
         refused = await desk.start(automation)
         assert (refused.status_code, _code(refused)) == (409, "fire_limit")
         assert "daily limit of 1 " in refused.json()["detail"]["message"]
-        assert len(desk.gateway.creates) == 1
+        assert desk.gateway.ringing() == []
         made = await desk.made()
         assert (made.jobs, made.sessions) == (1, 1)
         row = await desk.db.get_automation(automation)
+        assert row["fires_today_count"] == 1
         assert row["last_status"] == "refused: daily fire limit reached"
+
+    @pytest.mark.asyncio
+    async def test_the_daily_limit_with_two_starts_at_the_same_moment(self, desk):
+        automation = await desk.new_automation(await desk.line(), max_fires_per_day=1)
+        who = await desk.token(desk.owner)
+        answers = await asyncio.gather(
+            *(desk.start(automation, who=who, key=key) for key in ("a", "b", "c"))
+        )
+        assert sorted(answer.status_code for answer in answers) == [201, 409, 409]
+        assert {_code(a) for a in answers if a.status_code == 409} == {"fire_limit"}
+        assert desk.gateway.ringing() == []
+        made = await desk.made()
+        assert (made.jobs, made.sessions) == (1, 1)
 
     @pytest.mark.parametrize(
         "mode, status, code",
@@ -537,7 +557,7 @@ class TestRefusedBeforeAJobExists:
         desk.gateway.mode = mode
         refused = await desk.start()
         assert (refused.status_code, _code(refused)) == (status, code)
-        await self._nothing_made(desk, fires=1)
+        await self._nothing_made(desk)
         message = refused.json()["detail"]["message"]
         assert "tts" not in message
         row = await desk.db.get_automation(desk.automation)
@@ -552,7 +572,7 @@ class TestRefusedBeforeAJobExists:
         await desk.gateway.stop()
         refused = await desk.start()
         assert (refused.status_code, _code(refused)) == (503, "gateway_unreachable")
-        await self._nothing_made(desk, fires=2)
+        await self._nothing_made(desk)
 
     @pytest.mark.asyncio
     async def test_a_gpt_live_line_asks_for_an_offer_before_anything_is_made(
@@ -748,6 +768,38 @@ class TestTwoCopiesOfTheOrchestrator:
         assert again.json() == first.json()
         assert vars(await desk.made()) == {"jobs": 1, "sessions": 1, "fires": 1}
         assert len(desk.pod.handoffs) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_slower_one_does_not_end_the_last_talk_of_the_day(self, desk):
+        """Both copies got the same session from the gateway, and the day has
+        one run left. The slower one finds no run, and must not turn away the
+        session: it is the faster one's talk."""
+        automation = await desk.new_automation(await desk.line(), max_fires_per_day=1)
+        who = {**await desk.token(desk.owner), "Idempotency-Key": "tap"}
+        path = f"/api/automations/{automation}/live-sessions"
+        desk.gateway.together = asyncio.Barrier(2)
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=desk.orchestrator()),
+                base_url="http://srw.test",
+            ) as second,
+            asyncio.timeout(30),
+        ):
+            both = asyncio.gather(
+                desk.client.post(path, headers=who), second.post(path, headers=who)
+            )
+            while len(desk.gateway.creates) < 2:
+                await asyncio.sleep(0.01)
+            # The slower one asks again for the first one's answer.
+            desk.gateway.together = None
+            first, again = await both
+        assert first.status_code == again.status_code == 201, first.text + again.text
+        assert again.json() == first.json()
+        session = await desk.store.get(first.json()["session_id"])
+        assert session["status"] == "active"
+        [at_the_gateway] = desk.gateway.sessions.values()
+        assert at_the_gateway.status == "accepted"
+        assert vars(await desk.made()) == {"jobs": 1, "sessions": 1, "fires": 1}
 
 
 class TestADroppedRequest:

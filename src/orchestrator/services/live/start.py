@@ -8,8 +8,8 @@ session that rings, records it and admits the automation's job
 webhook). The page gets the address and the ticket it connects its sound with.
 
 Everything that can be known before a job exists is refused before one exists.
-From the counted fire to the handoff the work is a task of its own: a request
-that is dropped does not stop it between the job and the handoff.
+From the gateway's session to the handoff the work is a task of its own: a
+request that is dropped does not stop it between the job and the handoff.
 
 A line whose model is GPT-Live has no gateway: its page talks to OpenAI directly
 and must send its connection's ``offer`` (§4.15). That way is not built yet; the
@@ -257,6 +257,23 @@ async def _answer_again(
     return _answer(session["job_id"], session["id"], opened)
 
 
+class _DaySpent(Exception):
+    """``max_fires_per_day`` is reached: undoes the session's row."""
+
+
+async def _turn_away(
+    line: _Line, opened: OpenedSession, dependencies: LiveStartDependencies
+) -> None:
+    """Free the session's place at once. When that fails, the gateway ends it
+    itself: it lets nobody ring for long."""
+    try:
+        await dependencies.gateway.turn_away(line.engine, opened.session_id)
+    except GatewayRefused as exc:
+        logger.warning(
+            "Live session %s not turned away at its gateway: %s", opened.session_id, exc
+        )
+
+
 async def _start(
     automation: Mapping[str, Any],
     line: _Line,
@@ -274,17 +291,6 @@ async def _start(
             earlier = await sessions.find(conn, connector_id, wanted_id)
         if earlier is not None:
             return await _answer_again(earlier, line, dependencies)
-    if not await db.claim_live_automation_fire(automation_id):
-        await db.record_live_automation_fire(
-            automation_id, job_id=None, status="refused: daily fire limit reached"
-        )
-        raise _refusal(
-            409,
-            "fire_limit",
-            "The automation reached its daily limit of "
-            f"{int(automation.get('max_fires_per_day') or 0)} runs. Raise the limit "
-            "(max_fires_per_day) or try again tomorrow.",
-        )
     try:
         opened = await dependencies.gateway.open_session(
             line.engine, model=line.model, session_id=wanted_id
@@ -294,17 +300,36 @@ async def _start(
             automation_id, job_id=None, status=f"refused: {exc}"
         )
         raise _refusal(exc.status, exc.code, str(exc)) from None
-    async with db.acquire() as conn:
-        session = await sessions.create_session(
-            conn,
-            connector_id=connector_id,
-            provider_session_id=opened.session_id,
-            origin="api",
-            transport=TRANSPORT,
-            metadata={"place": start.place, "started_by": caller_id},
+    # After the gateway's answer: a start it refused is none of the day's runs.
+    # The row says who was first with this session, and only the first claims a
+    # run: both or neither, so a repeat never ends the talk of the request
+    # before it.
+    try:
+        async with db.transaction_scope() as conn:
+            session = await sessions.create_session(
+                conn,
+                connector_id=connector_id,
+                provider_session_id=opened.session_id,
+                origin="api",
+                transport=TRANSPORT,
+                metadata={"place": start.place, "started_by": caller_id},
+            )
+            if session is None:
+                earlier = await sessions.find(conn, connector_id, opened.session_id)
+            elif not await db.claim_live_automation_fire(automation_id):
+                raise _DaySpent
+    except _DaySpent:
+        await _turn_away(line, opened, dependencies)
+        await db.record_live_automation_fire(
+            automation_id, job_id=None, status="refused: daily fire limit reached"
         )
-        if session is None:
-            earlier = await sessions.find(conn, connector_id, opened.session_id)
+        raise _refusal(
+            409,
+            "fire_limit",
+            "The automation reached its daily limit of "
+            f"{int(automation.get('max_fires_per_day') or 0)} runs. Raise the limit "
+            "(max_fires_per_day) or try again tomorrow.",
+        ) from None
     if session is None:
         return await _answer_again(earlier, line, dependencies)
     if start.briefing:

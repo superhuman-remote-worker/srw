@@ -106,6 +106,19 @@ async def test_a_page_talks_until_its_job_is_deleted(desk, monkeypatch):  # noqa
     assert (await desk.start(who=who)).status_code == 201
 
 
+@pytest.mark.asyncio
+async def test_a_start_above_the_daily_limit_gives_its_place_back(desk):  # noqa: F811
+    await desk.db.update_automation(desk.automation, max_fires_per_day=1)
+    assert await desk.db.claim_live_automation_fire(desk.automation)
+    refused = await desk.start()
+    assert refused.json()["detail"]["code"] == "fire_limit"
+    [turned_away] = desk.gateway.sessions.values()
+    assert turned_away.state == "closed"
+    # The gateway has one place.
+    await desk.db.update_automation(desk.automation, max_fires_per_day=2)
+    assert (await desk.start()).status_code == 201
+
+
 class _Vectors:
     """The vector store has no part in this: its retirement is answered."""
 

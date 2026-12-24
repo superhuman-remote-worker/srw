@@ -45,6 +45,8 @@ TRANSPORT = "websocket"
 #: A session that rings is made without touching a model, so it is quick.
 OPEN_TIMEOUT_SECONDS = 10.0
 HANG_UP_TIMEOUT_SECONDS = 5.0
+#: "Temporarily unavailable", what a refused phone call gets too.
+TURNED_AWAY_STATUS = 480
 
 BUSY_MESSAGE = "This voice is in use: every line of it is taken. Try again in a moment."
 
@@ -151,6 +153,18 @@ class VoiceGatewayClient:
         if not response.is_success:
             raise _refused(response)
         return True
+
+    async def turn_away(self, engine: dict[str, Any], session_id: str) -> None:
+        """Refuse a session that still rings, so that it holds no place. An
+        engine hangs up only a talk that began (:meth:`hang_up`)."""
+        response = await self._post(
+            engine,
+            f"/live/sessions/{quote(session_id, safe='')}/reject",
+            {"status_code": TURNED_AWAY_STATUS},
+            timeout=HANG_UP_TIMEOUT_SECONDS,
+        )
+        if not response.is_success and response.status_code not in (404, 409, 410):
+            raise _refused(response)
 
     async def _post(
         self,
