@@ -31,6 +31,7 @@ from shared.runtime.core.transport_resolution import (
 )
 from shared.runtime.live.talking_model import (
     ANTHROPIC_BASE_URL,
+    SAMPLING,
     ChatRequest,
     cannot_talk,
     chat_request_fields,
@@ -160,13 +161,13 @@ async def own_voice(
     servers = {}
     for stage, row in rows.items():
         try:
-            servers[stage] = _server(stage, row)
+            servers[stage] = stage_server(stage, row)
         except _Unusable as exc:
             raise VoiceRefused(
                 f"{label} cannot speak: its {_CALLED[stage]} "
                 f"{engine[stage]['model']!r} {exc}"
             ) from None
-    engine = {**engine, "tts": {**_catalog_voice(rows["tts"]), **engine["tts"]}}
+    engine = {**engine, "tts": {**catalog_voice(rows["tts"]), **engine["tts"]}}
     if servers["tts"]["api"] == ELEVENLABS and not engine["tts"].get("voice"):
         raise VoiceRefused(
             f"{label} cannot speak: name its voice (engine.tts.voice). ElevenLabs "
@@ -192,7 +193,7 @@ class _Unusable(ValueError):
     """Why a catalog row cannot be a stage; the model's name stands before it."""
 
 
-def _server(stage: str, row: Mapping[str, Any]) -> dict[str, Any]:
+def stage_server(stage: str, row: Mapping[str, Any]) -> dict[str, Any]:
     """What a stage's catalog row says of its server: the part of the gateway's
     message that is not the voice's."""
     params = row.get("params_json") or {}
@@ -264,7 +265,7 @@ def _api(stage: str, params: Mapping[str, Any], served: str) -> str:
     return "openai-transcriptions" if stage == "stt" else "openai-speech"
 
 
-def _catalog_voice(row: Mapping[str, Any]) -> dict[str, str]:
+def catalog_voice(row: Mapping[str, Any]) -> dict[str, str]:
     """The voice the model's row names, for a voice that names none."""
     voice = (row.get("params_json") or {}).get("voice")
     named = isinstance(voice, str) and voice.strip()
@@ -310,10 +311,24 @@ def _asked(
     )
 
 
+def talking_settings(row: Mapping[str, Any], server: Mapping[str, Any]) -> ChatRequest:
+    """What a talking model is asked with when a voice sets nothing, and which
+    settings of the list never reach it. :class:`Refused` when it cannot talk."""
+    model = str(row["model_id"])
+    asked = _asked({"model": model}, row, server)
+    settings = {**asked.settings, **dict.fromkeys(SAMPLING, 0.5)}
+    tried = _asked({**settings, "top_k": 1}, row, server)
+    settings = {name: each for name, each in asked.settings.items() if name != "model"}
+    return ChatRequest(settings=settings, not_sent=tried.not_sent)
+
+
 __all__ = [
     "ELEVENLABS_KEY_ENV",
     "OwnVoice",
     "VoiceRefused",
+    "catalog_voice",
     "own_voice",
+    "stage_server",
+    "talking_settings",
     "usable_model",
 ]

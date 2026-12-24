@@ -40,7 +40,7 @@ ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 #: OpenAI's own models that take a tool in the chat format, and only with
 #: thinking off. The others with thinking take one in the Responses format only.
 _OPENAI_WITH_TOOLS = ("gpt-6-sol", "gpt-6-luna")
-_SAMPLING = ("temperature", "top_p", "top_k")
+SAMPLING = ("temperature", "top_p", "top_k")
 #: A family's own fields about thinking (GLM); ``server`` says nothing of it.
 _THINKING_FIELDS = ("thinking",)
 
@@ -185,7 +185,7 @@ def chat_request_fields(
     family = resolve_model_settings(model)
     settings = {"model": model}
     settings |= {k: v["default"] for k, v in LLM.items() if "default" in v}
-    settings |= {k: family[k] for k in _SAMPLING if family.get(k) is not None}
+    settings |= {k: family[k] for k in SAMPLING if family.get(k) is not None}
     settings |= {k: v for k, v in llm.items() if v is not None}
 
     served_by = _served_by(provider, base_url)
@@ -209,13 +209,13 @@ def chat_request_fields(
         if _is_openrouter_claude(LLMConfig(model=model), wire):
             sent.setdefault("cache_control", {"type": "ephemeral"})
 
-    not_sent = [name for name in _SAMPLING if name in llm and name not in sent]
+    not_sent = [name for name in SAMPLING if name in llm and name not in sent]
     if settings["thinking"] != "server" and not said:
         not_sent.insert(0, "thinking")
     settings = {
         name: value
         for name, value in settings.items()
-        if name not in _SAMPLING or name in sent or name in llm
+        if name not in SAMPLING or name in sent or name in llm
     }
     # As the factories' client: the newer name, except for a family whose
     # servers know only the older one.
@@ -229,6 +229,7 @@ def chat_request_fields(
 
 __all__ = [
     "ANTHROPIC_BASE_URL",
+    "SAMPLING",
     "ChatRequest",
     "cannot_talk",
     "chat_request_fields",

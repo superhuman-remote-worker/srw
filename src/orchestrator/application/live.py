@@ -73,7 +73,14 @@ def live_retire_dependencies(resources: ApplicationResources) -> LiveRetireDepen
 
 
 def live_dependencies(resources: ApplicationResources) -> LiveDependencies:
+    from orchestrator.application.catalogue import model_catalog_dependencies
+
+    # Who asks, and what they may use, as for the other pickers.
+    pickers = model_catalog_dependencies(resources)
     return LiveDependencies(
         store=LiveSessionStore(resources.postgres_db),
         inbound=live_inbound_dependencies(resources),
+        require_approved_user=pickers.require_approved_user,
+        resolve_picker_grants=pickers.resolve_picker_grants,
+        gateway=VoiceGatewayClient(),
     )

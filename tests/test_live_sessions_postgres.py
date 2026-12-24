@@ -1591,6 +1591,8 @@ async def http(db, store):
     app.state.live_dependencies_factory = lambda: LiveDependencies(
         store=store,
         inbound=inbound,
+        require_approved_user=AsyncMock(),
+        resolve_picker_grants=AsyncMock(),
         require_internal=access.internal,
         require_job_access=access.job,
     )
