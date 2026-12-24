@@ -6536,6 +6536,7 @@
     },
     "problem": {
       "stage_failed": "Ein Teil der Stimme ist ausgefallen. Das Gespräch geht weiter; sagen Sie es noch einmal, wenn keine Antwort kommt.",
+      "voice_switched": "Die Stimme wurde gewechselt, das Gespräch geht weiter.",
       "microphone_lost": "Ihr Mikrofon ist weg. Der Assistent hört Sie nicht mehr.",
       "unknown": "Etwas ist fehlgeschlagen. Das Gespräch geht weiter."
     },

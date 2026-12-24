@@ -6536,6 +6536,7 @@
     },
     "problem": {
       "stage_failed": "Part of the voice failed. The talk goes on; say it again if no answer comes.",
+      "voice_switched": "The voice was changed, the talk goes on.",
       "microphone_lost": "Your microphone is gone. The assistant cannot hear you any more.",
       "unknown": "Something failed. The talk goes on."
     },
