@@ -24,11 +24,13 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from shared.request_fields import (
     REQUEST_FIELDS_KEY,
     read_request_fields,
+    request_fields_problem,
+    request_fields_route_problem,
     request_fields_wire,
 )
 from shared.subscription_routing import (
@@ -501,6 +503,52 @@ def _without_routing_prefix(model_id: str) -> str:
         if model_id.lower().startswith(prefix):
             return model_id[len(prefix) :]
     return model_id
+
+
+def with_endpoint(
+    row: Mapping[str, Any], endpoint: Optional[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """``row`` with the ``endpoint_*`` columns the catalog read joins to it."""
+    joined = dict(row)
+    if row.get("provider_kind") == "endpoint":
+        endpoint = endpoint or {}
+        joined.update(
+            endpoint_id=row.get("provider_ref"),
+            endpoint_base_url=endpoint.get("base_url"),
+            endpoint_label=endpoint.get("label"),
+            endpoint_transport_kind=endpoint.get("transport_kind"),
+        )
+    return joined
+
+
+def request_fields_row_problem(
+    row: Mapping[str, Any], endpoint: Optional[Mapping[str, Any]] = None
+) -> Optional[str]:
+    """Why a catalog row can't be saved with its request fields, or ``None``.
+
+    Both writers ask here, Admin → Models and the Helm seed: what the fields
+    name, and whether the client this row runs on sends them
+    (``shared.request_fields``). ``endpoint`` is the row's endpoint, for a row
+    that has one.
+    """
+    params = row.get("params_json")
+    value = params.get(REQUEST_FIELDS_KEY) if isinstance(params, Mapping) else None
+    if value is None or value == {}:
+        return None
+    problem = request_fields_problem(value)
+    if problem is not None:
+        return problem
+    joined = with_endpoint(row, endpoint)
+    return request_fields_route_problem(
+        _catalog_row_to_meta(joined).provider,
+        via_subscription_proxy=bool(joined.get("endpoint_id"))
+        and is_subscription_endpoint(
+            transport_kind=joined.get("endpoint_transport_kind"),
+            label=joined.get("endpoint_label"),
+            base_url=joined.get("endpoint_base_url"),
+        ),
+        capabilities=row.get("capabilities") or (),
+    )
 
 
 def served_model_problem(
