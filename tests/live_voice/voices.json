@@ -305,7 +305,7 @@
         "header": ["Authorization", "Bearer stt-key-three"],
         "form": [
           ["model", "gpt-transcribe"],
-          ["language", "en"],
+          ["languages[]", "en"],
           ["response_format", "json"],
           ["temperature", "0.2"],
           ["prompt", "A call at a workshop."],

@@ -120,6 +120,48 @@ def _parsed(stage: str, **changes):
     return getattr(parse_settings("p", profile(**{stage: raw})), stage)
 
 
+class TestTheLanguageOfARecognition:
+    """OpenAI: for ``gpt-transcribe`` a list replaces the single field, and
+    both together are not allowed."""
+
+    def sent(self, model: str, **body) -> list[tuple[str, str]]:
+        stage = _parsed("stt", model=model, extra_body=body)
+        form = transcription_request(stage, language="de").form
+        return [field for field in form if field[0].startswith("language")]
+
+    def test_only_gpt_transcribe_gets_a_list(self):
+        for model in ("gpt-transcribe", "gpt-transcribe-2026-08-26"):
+            assert self.sent(model) == [("languages[]", "de")]
+        for model in ("whisper-1", "gpt-4o-transcribe", "Systran/faster-whisper-small"):
+            assert self.sent(model) == [("language", "de")]
+
+    def test_a_field_of_the_profile_takes_its_place(self):
+        model = "gpt-transcribe"
+        assert self.sent(model, languages=["de", "en"]) == [
+            ("languages[]", "de"),
+            ("languages[]", "en"),
+        ]
+        assert self.sent(model, language="en") == [("language", "en")]
+        assert self.sent(model, languages=None) == []
+        assert self.sent(model, language=None) == []
+        assert self.sent("whisper-1", language=None) == []
+
+    def test_a_model_that_takes_no_language_gets_neither(self):
+        push = {
+            "model": "own:front-desk",
+            "stt": {"api": "openai-transcriptions", "not_taken": ["language"]},
+            "llm": {"api": "openai-chat"},
+            "tts": {"api": "openai-speech"},
+        }
+        for stage in ("stt", "llm", "tts"):
+            push[stage] |= {"base_url": "http://voice:8000/v1", "model": "m"}
+        for model in ("gpt-transcribe", "whisper-1"):
+            push["stt"]["model"] = model
+            stt = pushed_settings(push, PipelineDefaults()).stt
+            form = dict(transcription_request(stt, language="de").form)
+            assert not {"language", "languages[]"} & form.keys()
+
+
 class TestFailures:
     """``failures``: what an answer means, without its text."""
 

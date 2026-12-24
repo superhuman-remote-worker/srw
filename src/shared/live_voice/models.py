@@ -32,6 +32,10 @@ NOT_TAKEN: dict[str, dict[str, tuple[str, ...]]] = {
     },
 }
 
+#: Models of OpenAI's format that are told the language as a list
+#: (``languages``) and must not get ``language`` beside it.
+LANGUAGE_LISTED = ("gpt-transcribe",)
+
 
 def not_taken(api: str, model: str, more: Iterable[str] = ()) -> tuple[str, ...]:
     """The settings ``model`` does not take, ``more`` from its catalog row."""

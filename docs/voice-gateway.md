@@ -750,9 +750,16 @@ is missing has the profile's default.
 
 A setting its model does not take is not refused: it is not sent, and the log
 says so once. SRW knows this for the ElevenLabs models, `gpt-transcribe` and
-`tts-1` (`src/shared/live_voice/models.py`). A JSON Schema of the whole message is
+`tts-1` (`src/shared/live_voice/models.py`). `gpt-transcribe` is sent the language as
+`languages`, every other model in this format as `language`. A JSON Schema of the whole message is
 `PUSH_SCHEMA` in `src/shared/live_voice/push.py`, and complete examples stand in
 `tests/live_voice/voices.json`.
+
+OpenAI [ends some of these models](https://developers.openai.com/api/docs/deprecations):
+`whisper-1`, `gpt-4o-transcribe` and `gpt-4o-mini-transcribe` on 26 February 2027 (use
+`gpt-transcribe`), and `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` on 6 January 2027. What
+it names in place of the three speech models does not speak this format: a voice then
+needs another provider or a server of your own.
 
 Errors have the body `{"error": {"code": "…", "message": "…"}}`. The message can
 be shown to a person and never repeats a value.
