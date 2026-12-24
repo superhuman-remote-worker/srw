@@ -189,11 +189,19 @@ class LostTurn(BaseUserTurnStopStrategy):
 
 
 class HeardAssistant(LLMAssistantAggregator):
-    """The assistant aggregator, plus the heard part of a cut sentence."""
+    """The assistant aggregator, plus the heard part of a cut sentence.
+    ``on_cut`` hears that an interruption is written down."""
 
-    def __init__(self, *args, heard_tail: Callable[[], str | None], **kwargs):
+    def __init__(
+        self,
+        *args,
+        heard_tail: Callable[[], str | None],
+        on_cut: Callable[[], None],
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self._heard_tail = heard_tail
+        self._on_cut = on_cut
 
     def _is_deferred(self, in_progress_frame) -> bool:
         """Pipecat settles an async call's result in place of its
@@ -231,3 +239,12 @@ class HeardAssistant(LLMAssistantAggregator):
                 TextPartForConcatenation(tail + " …", includes_inter_part_spaces=False)
             )
         await super()._handle_interruptions(frame)
+        self._on_cut()
+
+    def write_heard(self, tail: str | None) -> None:
+        """The same when no frame gets here any more."""
+        parts = (self.aggregation_string(), tail and tail + " …")
+        text = " ".join(part for part in parts if part)
+        self._aggregation = []
+        if text.strip():
+            self._context.add_message({"role": "assistant", "content": text})

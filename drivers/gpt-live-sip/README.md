@@ -29,7 +29,8 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
   Upstream REST messages can echo credentials or caller data. Transport failures
   have status `0`, code `transport_error`. Engine event messages remain in the
   specified journal/SSE shapes and never enter logs.
-- An omitted voice defaults to `marin`, as in the Python client. An empty greeting
+- An omitted voice defaults to `marin`, as in the Python client. A voice of one's
+  own is `{"id": …}`. An empty greeting
   or fallback suppresses that recorder append; the driver invents no call text.
 - GPT-Live does not speak first. An instructions append that arrives before the
   call's audio is running is taken as context, and the voice waits for the
@@ -79,6 +80,25 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
     starts with the first sign of life, because the new process does not know
     which questions are open.
   Log event: `idle_hangup`.
+- A page talk (`transport: "webrtc"` with `accepted_at`): a page has the talk
+  with the engine directly, the orchestrator created it, and the driver joins
+  one that is running. It attaches as to a phone call and does the same work,
+  except:
+  - There is no accept and no greeting; both are in the create. The handoff
+    leaves `accept.instructions` empty. A driver from before page talks needs
+    them for a phone call and answers `invalid_handoff`, so it never accepts a
+    page talk. A driver of today refuses a transport it does not know, and
+    `/readyz` lists those it takes (`transports`).
+  - It ends with `session.close` on the sideband, for the maximum duration, the
+    end after silence and the job's hang-up (409 `not_active` while there is no
+    sideband). A close without effect goes out again on the next sideband and
+    after 10 seconds, not at every tick.
+  - The end after silence is always on: 60 seconds when `idle_hangup_s` is 0.
+  - It cannot be transferred: 400 `missing_target`, whatever the line's target.
+  - The engine repeats a talk's settings, instructions included, in
+    `session.started`. The journal and the event stream keep only `id`, `model`
+    and `expires_at` of them.
+  Log event: `page_talk`.
 - The 8 MiB WebSocket limit and 1 MiB exchange limit conflict for oversized
   individual journal rows. Such a row becomes a `kind: error` row with code
   `journal_event_too_large`, original kind, serialized byte size, and SHA-256
