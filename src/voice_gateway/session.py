@@ -38,15 +38,17 @@ class Session:
 
     def __init__(
         self,
-        line: Line,
+        line: Line | None,
         headers: list[dict],
         source: CallSource,
         engine_factory: Mapping[str, Callable[[], Engine]],
         *,
         replay_window_s: float = 3.0,
         record: bool = False,
+        session_id: str | None = None,
     ):
-        self.id = "live_" + uuid.uuid4().hex
+        self.id = session_id or "live_" + uuid.uuid4().hex
+        #: None for a talk whose creator starts the job itself: no webhook.
         self.line, self.sip_headers, self.source = line, headers, source
         self.engine_factory = engine_factory
         self.engine: Engine | None = None
