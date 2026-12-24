@@ -173,6 +173,10 @@ async def test_the_ledger_prices_a_model_by_its_catalog_rows_rate():
     assert (
         await event("gpt-live-1", {"rate_usd_per_minute": 0.06})
     ).cost_usd == Decimal("0.12")
+    for model in ("gpt-live-1.1", "gpt-live-1.2"):
+        assert (await event(model, {})).cost_usd == Decimal("0.10"), model
+    # A model whose price nobody looked up stays unpriced: no guess by its name.
+    assert (await event("gpt-live-1.7", {})).cost_usd is None
     configured = await event("cascade-cpu", {"rate_usd_per_minute": 0}, Decimal("1"))
     assert configured.rate_usd is None and configured.cost_usd is None
     for unusable in (
