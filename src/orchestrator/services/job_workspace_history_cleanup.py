@@ -47,6 +47,20 @@ def _refused(job_id: str, reason: str) -> bool:
     return False
 
 
+def _names_another_place(record: Any, location: dict[str, str]) -> bool:
+    """Whether a cleanup record says that its Pod was not at ``location``.
+
+    One that names no place was written by an older version. It says nothing
+    against ``location``, and the caller's look at what is there under the
+    job's names is then the whole proof.
+    """
+
+    recorded = record["resource_location"]
+    if isinstance(recorded, str):
+        recorded = json.loads(recorded)
+    return recorded is not None and recorded != location
+
+
 async def _runtimes_without_terminal_reclaim(
     conn: Any, owner_id: UUID, scope: str
 ) -> list[str]:
@@ -180,7 +194,10 @@ async def reclaim_job_workspace_history(
     job's Pod, seed, PVC and Service are all absent (a claim that has the
     job's name but is not its own is left alone) and append a
     separate settled terminal intent for each let-go runtime. Keep every
-    original receipt, captured UID and the job's projection unchanged.
+    original receipt, captured UID and the job's projection unchanged. A
+    record that names another place refuses the job; one that names none
+    (:func:`_names_another_place`) needs the same absence, in the namespace
+    of today's settings.
 
     The job's own IDE Pods that expired or were stopped are covered the same
     way, and there the absent Pod alone is the proof: the IDE owns no volume
@@ -277,10 +294,7 @@ async def reclaim_job_workspace_history(
                 )
                 if current is None:
                     return _refused(job_id, TERMINAL_RECLAIM_NOT_SETTLED)
-                current_location = current["resource_location"]
-                if isinstance(current_location, str):
-                    current_location = json.loads(current_location)
-                if current_location != location:
+                if _names_another_place(current, location):
                     return _refused(job_id, TERMINAL_RECLAIM_LOCATION_DIFFERS)
                 preserved = []
                 for runtime in runtimes:
@@ -309,10 +323,7 @@ async def reclaim_job_workspace_history(
                             job_id,
                             NO_PRESERVE_RECORD.format(runtime=runtime),
                         )
-                    source_location = source["resource_location"]
-                    if isinstance(source_location, str):
-                        source_location = json.loads(source_location)
-                    if source_location != location:
+                    if _names_another_place(source, location):
                         return _refused(
                             job_id,
                             PRESERVE_LOCATION_DIFFERS.format(runtime=runtime),

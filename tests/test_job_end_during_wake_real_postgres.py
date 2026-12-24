@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -23,6 +24,9 @@ from fastapi import HTTPException
 from kubernetes.client.exceptions import ApiException
 
 from orchestrator.database.postgres import PostgresDB
+from orchestrator.services import container_provisioner as provisioner_module
+from orchestrator.services import workspace_suspension as suspension_module
+from orchestrator.services.container_provisioner import WorkspaceImagePullError
 from orchestrator.services.job_workspace_wake import WakeResult, WakeState
 from tests.test_container_idle_release_real_postgres import (
     _schema_applied,  # noqa: F401
@@ -36,6 +40,7 @@ from tests.test_container_idle_release_real_postgres import (
 )
 from tests.test_container_idle_wait_real_postgres import approve
 from tests.test_job_restore_creation_real_postgres import (
+    cleanup_intents_of,
     cut_creation,
     drain,
     pods_keep_their_finalizer,
@@ -61,6 +66,7 @@ from tests.test_job_workspace_wake_real_postgres import (
     resume_for_a_new_workspace,
     resume_refused,
     runs_again,
+    step_past_the_restore_backoff,
     suspension_for,
     terminates_when_deleted,
     volume_job,
@@ -625,3 +631,296 @@ async def test_a_pod_lost_before_its_publish_does_not_stop_the_next_wake(
     assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
     assert_awake(await context_of(db, w), w, source="volume")
     assert len(w.restore.created) == 2
+
+
+# =============================================================================
+# A wake that was given back does not stand in the way of a later end
+# =============================================================================
+
+
+async def wakes(db, w, service):
+    """The next wake finishes: the job works in a new Pod."""
+    await step_past_the_restore_backoff(db, w)
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    context = await context_of(db, w)
+    assert_awake(context, w, source=context["workspace_restore"]["source"])
+
+
+async def given_back(db, w, monkeypatch, tmp_path, how):
+    """The first wake of a job asleep gives its Pod back at ``how``."""
+    service = suspension_for(db, w, FakeExtract(db))
+    where, _, lost = how.partition("-")
+    if where == "image":
+        # The Pod waits for its image until the job is held.
+        monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+        running = pods_start_slowly(w, monkeypatch)
+        ready = w.provisioner._wait_for_ready
+
+        async def image_not_pulled(*_args, **_kwargs):
+            raise WorkspaceImagePullError("ErrImagePull (manifest unknown)")
+
+        monkeypatch.setattr(w.provisioner, "_wait_for_ready", image_not_pulled)
+        assert (await wake(db, w, service, inline=True)).state == WakeState.HELD
+        monkeypatch.setattr(w.provisioner, "_wait_for_ready", ready)
+        running()
+        await person_resumes(db, tmp_path, monkeypatch, w)
+        return service
+    await wake_stops(db, w, where)
+    if lost == "vanished":
+        vanishes(w, claim=False)
+    elif lost == "drained":
+        drain(w)
+    elif lost == "stopping":
+        monkeypatch.setattr(
+            suspension_module, "RESTORE_POD_RETIREMENT_TIMEOUT_SECONDS", 1
+        )
+        pod = w.cluster.resources["pod"]
+        pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
+    elif lost == "no-volume":
+        vanishes(w, claim=True)
+        assert (await wake(db, w, service, inline=True)).state == WakeState.HELD
+        await person_resumes(db, tmp_path, monkeypatch, w)
+        return service
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    if lost == "stopping":
+        stop_every_container(w.cluster.resources["pod"])
+        await past_the_open_call(db, w)
+        await sweep(w)
+    return service
+
+
+GIVEN_BACK = [
+    f"{where}-{lost}"
+    for where in ("bound", "created", "ready")
+    for lost in ("vanished", "drained", "stopping", "no-volume")
+] + ["image"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("end", "lane"),
+    [("cancelled", "stateless"), ("approved", "pinned")],
+    ids=["cancelled", "approved"],
+)
+@pytest.mark.parametrize("how", GIVEN_BACK)
+async def test_a_job_whose_first_wake_was_given_back_is_deleted_later(
+    db, monkeypatch, tmp_path, how, end, lane
+):
+    """The Pod of the first wake was lost, the job woke again and worked. Its
+    end and its Delete are those of any other job."""
+    w = await job_asleep(db, monkeypatch, lane=lane, volume=True)
+    service = await given_back(db, w, monkeypatch, tmp_path, how)
+    await wakes(db, w, service)
+    assert len(w.restore.created) == 2
+    controls = await end_controls(db, w, commands_on=False)
+
+    await ends(db, w, controls, end, monkeypatch, tmp_path)
+
+    assert w.cluster.resources == {}
+    assert (await delete(db, w, controls))["status"] == "deleted"
+    assert await db.get_job(str(w.job_id)) is None
+
+
+async def ends(db, w, controls, end, monkeypatch, tmp_path):
+    if end == "cancelled":
+        await cancel(db, w, controls)
+    else:
+        # Its agent, or the Resume, left it in another status.
+        await db.execute(
+            "UPDATE jobs SET status='pending_review' WHERE id=$1", w.job_id
+        )
+        await finishes(db, w, end, monkeypatch, tmp_path)
+        await past_the_snapshot_hold(db, w)
+    await sweep(w)
+
+
+def hands_over_without_a_place(monkeypatch):
+    """The hand-over of a creation as older versions of the orchestrator did
+    it: its clean-up record names no place."""
+    convert = PostgresDB.convert_cancelled_workspace_creation_to_cleanup_intent
+
+    async def older(self, *args, **kwargs):
+        kwargs.pop("resource_location", None)
+        return await convert(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        PostgresDB, "convert_cancelled_workspace_creation_to_cleanup_intent", older
+    )
+    return lambda: monkeypatch.setattr(
+        PostgresDB, "convert_cancelled_workspace_creation_to_cleanup_intent", convert
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left", ["nothing", "pod", "pvc", "service", "unclear"])
+async def test_a_record_without_a_place_needs_everything_of_the_job_gone(
+    db, monkeypatch, tmp_path, left
+):
+    """Written before the place was recorded. Delete looks at the names of
+    the job where the workspaces are today, and only an answer that nothing
+    is there counts."""
+    w = await job_asleep(db, monkeypatch, lane="stateless", volume=True)
+    todays_version = hands_over_without_a_place(monkeypatch)
+    service = await given_back(db, w, monkeypatch, tmp_path, "created-drained")
+    todays_version()
+    [record] = await cleanup_intents_of(db, w, w.restore.created[0])
+    assert (record["resource_location"], record["result_kind"]) == (None, "settled")
+    await wakes(db, w, service)
+    there = dict(w.cluster.resources)
+    controls = await end_controls(db, w, commands_on=False)
+    await ends(db, w, controls, "cancelled", monkeypatch, tmp_path)
+    assert w.cluster.resources == {}
+
+    if left == "unclear":
+        read = w.provisioner._core_api.read_namespaced_persistent_volume_claim
+        real = read.side_effect
+        read.side_effect = ApiException(status=500, reason="Internal Server Error")
+        await still_ending(db, w, controls)
+        read.side_effect = real
+    elif left != "nothing":
+        w.cluster.resources[left] = there[left]
+        await still_ending(db, w, controls)
+        del w.cluster.resources[left]
+
+    assert (await delete(db, w, controls))["status"] == "deleted"
+    assert await db.get_job(str(w.job_id)) is None
+
+
+# =============================================================================
+# Waiting for a Pod or a claim that is still going
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_a_vanished_pod_whose_claim_is_still_there_ends_with_its_claim(
+    db, monkeypatch, caplog
+):
+    """Bound, not in the job's record: the Pod object is gone, its volume is
+    not. The first pass takes the volume, and the creation waits for that."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    await wake_stops(db, w, "bound")
+    vanishes(w, claim=False)
+    going = w.provisioner._core_api.delete_namespaced_persistent_volume_claim
+    real = going.side_effect
+
+    def is_still_going(**_kwargs):
+        w.cluster.resources["pvc"].metadata.deletion_timestamp = datetime.now(
+            timezone.utc
+        )
+
+    going.side_effect = is_still_going
+    monkeypatch.setattr(provisioner_module, "_TERMINAL_PVC_ABSENCE_WAIT_SECONDS", 0.1)
+    controls = await end_controls(db, w, commands_on=False)
+
+    await cancel(db, w, controls)
+    await past_the_open_call(db, w)
+    await sweep(w)
+
+    await still_ending(db, w, controls)
+    assert "AttributeError" not in caplog.text
+    del w.cluster.resources["pvc"]
+    going.side_effect = real
+    await lease_has_passed(db, w)
+    await sweep(w)
+    await sweep(w)
+    await ended_and_deleted(db, w, controls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "answer"),
+    [
+        ("bound", WakeState.WAKING),
+        ("created", WakeState.RELEASING),
+        ("ready", WakeState.RELEASING),
+    ],
+)
+async def test_a_wake_waits_uncounted_for_a_pod_that_stops_slowly(
+    db, monkeypatch, state, answer
+):
+    """The lost Pod counts once, not again for each look while it stops."""
+    monkeypatch.setattr(suspension_module, "RESTORE_POD_RETIREMENT_TIMEOUT_SECONDS", 1)
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    await wake_stops(db, w, state)
+    pod = w.cluster.resources["pod"]
+    pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
+    service = suspension_for(db, w, FakeExtract(db))
+
+    for look in range(4):
+        await step_past_the_restore_backoff(db, w)
+        assert await wake(db, w, service, inline=True) == WakeResult(
+            answer if look else WakeState.WAKING
+        )
+        restore = (await context_of(db, w))["workspace_restore"]
+        assert (restore["attempts"], restore["held"]) == (1, False)
+        assert w.cluster.resources["pod"] is pod
+    [creation] = await restore_reservations(db, w)
+    assert creation["cancel_requested_at"] is not None
+
+    stop_every_container(pod)
+    await past_the_open_call(db, w)
+    await sweep(w)
+    await wakes(db, w, service)
+    assert len(w.restore.created) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["created", "ready"])
+async def test_a_receipt_for_a_pod_that_is_only_gone_is_logged_once(
+    db, monkeypatch, caplog, state
+):
+    """Nothing showed that its containers stopped, so an administrator can
+    find which Pod that was."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    await wake_stops(db, w, state)
+    vanishes(w, claim=False)
+    controls = await end_controls(db, w, commands_on=False)
+    caplog.set_level("INFO", logger=provisioner_module.__name__)
+
+    await cancel(db, w, controls)
+    await past_the_open_call(db, w)
+    await sweep(w)
+    await sweep(w)
+
+    [pod] = w.restore.created
+    told = [r for r in caplog.records if "is gone, and nothing showed" in r.message]
+    assert [
+        (r.levelname, pod in r.message, str(w.job_id) in r.message) for r in told
+    ] == [("INFO", True, True)]
+    await ended_and_deleted(db, w, controls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["refused", "created", "awake"])
+async def test_approval_on_the_stateless_lane_with_completion_commands(
+    db, monkeypatch, tmp_path, state
+):
+    """The approval closes the job's row in the worker queue first."""
+    w = await job_asleep(db, monkeypatch, lane="stateless", volume=True)
+    await db.execute(
+        "INSERT INTO run_queue (unit_id, unit_kind, state, lease_token, input_seq, "
+        "consumed_seq) VALUES ($1, 'worker_batch', 'done', 3, 1, 1) "
+        "ON CONFLICT (unit_id) DO NOTHING",
+        w.job_id,
+    )
+    if state == "awake":
+        await wakes(db, w, suspension_for(db, w, FakeExtract(db)))
+    else:
+        await wake_stops(db, w, state)
+    before = await db.fetchval(
+        "SELECT lease_token FROM run_queue WHERE unit_id=$1", w.job_id
+    )
+
+    await finishes(db, w, "approved-cmds", monkeypatch, tmp_path)
+
+    row = await db.fetchrow(
+        "SELECT state, lease_token FROM run_queue WHERE unit_id=$1", w.job_id
+    )
+    assert (row["state"], row["lease_token"]) == ("done", before + 1)
+    await past_the_open_call(db, w)
+    await past_the_snapshot_hold(db, w)
+    await sweep(w)
+    controls = await end_controls(db, w, commands_on=True)
+    assert w.cluster.resources == {}
+    assert (await delete(db, w, controls))["status"] == "deleted"
+    assert await db.get_job(str(w.job_id)) is None

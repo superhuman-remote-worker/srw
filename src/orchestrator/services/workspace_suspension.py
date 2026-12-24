@@ -956,6 +956,15 @@ class WorkspaceSuspensionService:
         ) as acquired:
             return not acquired
 
+    async def _given_up_creation_is_open(self, job_id: str) -> bool:
+        """Whether a creation of the job's workspace that somebody asked to
+        cancel has not ended: its Pod still stops, or one of its calls can
+        still be answered. The background clean-up finishes it."""
+        check = getattr(
+            type(self._db), "job_workspace_creation_is_being_cancelled", None
+        )
+        return callable(check) and await check(self._db, job_id) is True
+
     async def _restore_pod_failed_to_start(
         self,
         owner: WorkspaceOwner,
@@ -2135,6 +2144,18 @@ class WorkspaceSuspensionService:
                 elif not await self._volume_lets_the_restore_go_on(
                     owner, context=ctx, claim=claim, creation=creation
                 ):
+                    return False
+                if await self._given_up_creation_is_open(job_id):
+                    # Its Pod was counted when it was given up. No new one can
+                    # be made before it has ended: no failure of this wake.
+                    logger.info(
+                        "The earlier restore creation of job %s has not ended "
+                        "yet; its wake waits",
+                        job_id,
+                    )
+                    asleep = ws_ctx.get("status") == "suspended"
+                    if asleep and not await self._restore_creation_in_progress(job_id):
+                        await self._give_up_restore_creation(owner, ws_ctx)
                     return False
                 if operation_id is not None:
                     if await self._restore_creation_in_progress(job_id):

@@ -11266,9 +11266,9 @@ class ContainerProvisioner:
     ) -> Literal["handed_off", "aborted", "retryable"]:
         """Reconcile one freshly claimed cancellation, independent of sweeps.
 
-        The cleanup record a Session's given-back restore creation is handed
-        to carries the Pod's names from its creation, whichever path converts
-        it (:func:`_is_given_back_restore_creation`, ruling P2-R21).
+        The cleanup record that a Job's creation, or a Session's given-back
+        restore creation, is handed to carries the Pod's names, whichever path
+        converts it (:func:`_is_given_back_restore_creation`, ruling P2-R21).
         """
 
         if self._db is None:
@@ -11372,6 +11372,9 @@ class ContainerProvisioner:
         ):
             return "retryable"
         if await self._cancelled_pod_was_never_published(owner, reservation):
+            if pod is None:
+                # The Pod is gone; its volume, seed or Service is still going.
+                return "retryable"
             removed = await self._remove_unpublished_cancelled_pod(
                 owner, reservation, pod=pod, runtime_incarnation=runtime
             ) and await self._reconcile_cancelled_pre_pod_creation(owner, reservation)
@@ -11390,11 +11393,16 @@ class ContainerProvisioner:
         )
         if not callable(convert):
             return "retryable"
-        # B is not the Session's last runtime: a permanent Delete later proves
-        # its names absent by this location (reclaim_stateless_workspace_history).
+        # B may not be the owner's last runtime: a permanent Delete later
+        # proves its names absent by this location
+        # (reclaim_job_workspace_history, reclaim_stateless_workspace_history).
         resource_location = (
             self.workspace_cleanup_location(owner)
             if _is_given_back_restore_creation(reservation)
+            or (
+                owner.kind == "job"
+                and reservation.get("scope") == "workspace_container"
+            )
             else None
         )
         intent = await convert(
@@ -12806,28 +12814,46 @@ class ContainerProvisioner:
         """Record the end of a Job's wake Pod whose object is gone.
 
         Somebody removed its finalizer, so nothing can show any more that its
-        containers stopped. A wake that did not finish never handed its Pod
-        out: nobody worked in it, and its absence is enough. For every other
-        Pod it is not.
+        containers stopped: this process-zero receipt says only that the Pod
+        is gone, and on a node that is cut off they may still run. A wake that
+        did not finish never handed its Pod out: nobody worked in it, and its
+        absence is enough. For every other Pod it is not. The log names the
+        Pod once, when the receipt is written.
         """
 
         never_handed_out = getattr(
             type(self._db), "job_wake_pod_was_never_handed_out", None
         )
-        return bool(
-            owner.kind == "job"
-            and callable(never_handed_out)
-            and await never_handed_out(
+        if (
+            owner.kind != "job"
+            or not callable(never_handed_out)
+            or not await never_handed_out(
                 self._db, owner.id, runtime_incarnation=runtime_incarnation
             )
-            and await self._db.record_managed_repository_workspace_process_zero(
-                owner.id,
-                owner_kind="job",
-                scope="workspace_container",
-                provisioner="k8s",
-                runtime_incarnation=runtime_incarnation,
-            )
+        ):
+            return False
+        exact = {
+            "owner_kind": "job",
+            "scope": "workspace_container",
+            "provisioner": "k8s",
+            "runtime_incarnation": runtime_incarnation,
+        }
+        if await self._db.managed_repository_workspace_process_zero_is_current(
+            owner.id, **exact
+        ):
+            return True
+        if not await self._db.record_managed_repository_workspace_process_zero(
+            owner.id, **exact
+        ):
+            return False
+        logger.info(
+            "Pod %s of job %s is gone, and nothing showed that its containers "
+            "stopped. Its wake never finished and nobody was let into it, so it "
+            "counts as ended",
+            runtime_incarnation,
+            owner.id,
         )
+        return True
 
     async def _ensure_managed_repository_process_zero_before_delete(
         self,

@@ -19259,9 +19259,11 @@ class PostgresDB:
         deploy key. The provisioner records this receipt only after an exact
         endpoint retirement plus an independent zero scan, or authenticated
         cancellation evidence that preparation never issued a workspace source
-        together with exact runtime absence. A later ambiguous
-        delete response may replay only when the receipt still matches the
-        server-owned runtime generation in the same owner row.
+        together with exact runtime absence. One case rests on absence alone:
+        the vanished Pod of a Job's wake that never finished, which nobody was
+        let into (``ContainerProvisioner._close_vanished_wake_pod``). A later
+        ambiguous delete response may replay only when the receipt still
+        matches the server-owned runtime generation in the same owner row.
         """
 
         if owner_kind not in {"job", "thread"}:
@@ -20645,6 +20647,23 @@ class PostgresDB:
                 operation_kind,
             )
         return dict(row) if row is not None else None
+
+    async def job_workspace_creation_is_being_cancelled(self, job_id: str) -> bool:
+        """Whether a cancelled creation of the job's workspace is still open.
+
+        The cancellation claims the reservation for its own reconciler, so
+        :meth:`get_managed_repository_workspace_creation_result` does not find
+        it by the claimant that made it any more.
+        """
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM "
+                "managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind = 'job' AND owner_id = $1 "
+                "AND scope = 'workspace_container' "
+                "AND cancel_requested_at IS NOT NULL AND settled_at IS NULL)",
+                UUID(str(job_id)),
+            )
 
     async def get_current_managed_repository_workspace_creation_result(
         self,
@@ -23400,13 +23419,15 @@ class PostgresDB:
         was lost before UID publication. SQL verifies the complete old/new
         projection and current claim; ordinary creation authority stays revoked.
 
-        ``resource_location`` (a Session's ``workspace_container`` only: the
-        exact names ``ContainerProvisioner.workspace_cleanup_location`` gives)
-        is written into the new cleanup record as it is created, as a record
-        prepared directly for that Pod captures it, and only when the owner's
-        workspace record names the same namespace and no other Pod. Only the
-        give-back of a Session's restore Pod that did not start passes it;
-        without it the record is written exactly as before (no location).
+        ``resource_location`` (a ``workspace_container`` only: the exact names
+        ``ContainerProvisioner.workspace_cleanup_location`` gives) is written
+        into the new cleanup record as it is created, as a record prepared
+        directly for that Pod captures it, and only when the owner's workspace
+        record names the same namespace and no other Pod. A Job's record that
+        names no namespace yet is enough: its Pod was never published. Passed
+        for every Job, and for a Session for the give-back of a restore Pod
+        that did not start; without it the record names no location, and a
+        later Delete of the owner has nothing to compare.
         """
 
         if type(allow_existing_terminal_intent) is not bool:
@@ -23417,8 +23438,7 @@ class PostgresDB:
         }:
             return None
         if resource_location is not None and (
-            owner_kind != "thread"
-            or scope != "workspace_container"
+            scope != "workspace_container"
             or not isinstance(resource_location, dict)
             or set(resource_location)
             != {"namespace", "pod", "seedConfigMap", "pvc", "service"}
@@ -23694,8 +23714,12 @@ class PostgresDB:
                         raise RuntimeError("cancelled creation handoff was lost")
                     return dict(pending)
 
+                namespace = raw_runtime.get("namespace")
                 if resource_location is not None and (
-                    raw_runtime.get("namespace") != resource_location["namespace"]
+                    (
+                        namespace != resource_location["namespace"]
+                        and (owner_kind != "job" or namespace is not None)
+                    )
                     or raw_runtime.get("pod_name")
                     not in {None, resource_location["pod"]}
                 ):

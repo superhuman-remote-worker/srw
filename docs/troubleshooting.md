@@ -884,6 +884,15 @@ If the claim that SRW wants is there again, do not end the session: the next
 message or SSH connection starts its workspace. A message that was set aside in
 the meantime (**This message couldn't be processed**) needs **Retry**.
 
+A Job goes on itself, so step 3 is not needed. After steps 1 and 2 press **Resume**
+in the app: the Job goes on from its Git repository, without the files that were
+never committed. Only a signed-in person can accept that loss. Any other resume is
+refused with `409`, and the Job keeps waiting. Resume is also refused with `409`
+while another claim has the name of the Job's own, and with `503` while the claim
+is still being deleted. If the Job's own claim is there again, Resume brings the
+Job back with its files. Cancel and Delete of a Job leave another claim where it
+is.
+
 ## A Job shows "Workspace start needs attention"
 
 **Symptom.** A Job whose workspace was asleep was resumed, or its IDE was
