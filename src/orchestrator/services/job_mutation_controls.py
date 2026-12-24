@@ -504,8 +504,9 @@ class JobControlOperations:
                 "The VM of ended job %s is not released: %s. Make sure that nothing "
                 "works in the VM any more, then close that clean-up, and what is open "
                 "under it, in vm_workspace_cleanup_admissions (completed_at, outcome "
-                "'completed'): the VM is saved and released after that. Next try in "
-                "%d min",
+                "'completed'). A VM that runs is released after that like the VM of "
+                "any ended job; one that is stopped stays until the job is deleted. "
+                "Next try in %d min",
                 job_id,
                 stuck,
                 pause // 60,
@@ -981,8 +982,8 @@ class JobControlOperations:
             try:
                 await d.archive_and_cleanup_workspace(str(child["id"]))
                 return True
-            except JobVMSaveDue:
-                # The child does not run any more; its VM is saved later.
+            except (JobVMSaveDue, JobVMCleanupStuck):
+                # The child does not run any more; its VM goes later.
                 return True
             except Exception as exc:
                 d.logger.warning(
@@ -1056,7 +1057,11 @@ class JobControlOperations:
         stateless_results = await asyncio.gather(
             *(cancel_stateless(c) for c in stateless), return_exceptions=True
         )
-        stateless_settled = all(result is True for result in stateless_results)
+        stateless_settled = all(
+            # That child does not run any more either.
+            result is True or isinstance(result, JobVMCleanupStuck)
+            for result in stateless_results
+        )
         d.logger.info(
             "Cascade-cancelled %s descendant(s) of job %s", len(children), job_id
         )
@@ -1246,6 +1251,8 @@ class JobControlOperations:
                                     and not prior_completion_cleanup
                                 ):
                                     await self._archive_cancelled(job_id)
+                            except JobVMCleanupStuck:
+                                raise
                             except Exception as exc:
                                 d.logger.warning(
                                     "Workspace cleanup failed for cancelled stateless job %s: %s",
@@ -1261,6 +1268,8 @@ class JobControlOperations:
                                 settled = False
             except FailedVMNotSettled as due:
                 d.logger.info("Cancel of job %s is not settled: %s", job_id, due)
+            except JobVMCleanupStuck:
+                raise
             except Exception:
                 d.logger.warning(
                     "Stateless cancel settle check failed for job %s; retrying",
@@ -1405,6 +1414,16 @@ class JobControlOperations:
                         "cancel",
                         reason="Cancelled via cockpit",
                         timeout_seconds=5,
+                    )
+                if (
+                    job.get("completion_outcome_kind") == "blocked_undelivered"
+                    # Its end wrote ``cancelled``, so this Cancel left no marker
+                    # by which the pass could tell that a person wants it.
+                    and not await self.cascade_cancel_to_children(job_id)
+                ):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Descendant workspace authority retirement is incomplete",
                     )
                 job["status"] = "cancelled"
                 await self._finish_cancel(job_id, job)

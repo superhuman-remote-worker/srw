@@ -83,9 +83,18 @@ def routes_terminal_vm_to_archive(job):
     )
 
 
+def _was_cancelled(job):
+    """Whether the Job was cancelled, and the row names nobody who works on it."""
+    return (
+        job.get("status") == "cancelled"
+        and job.get("assigned_agent_id") is None
+        and not is_over(job)
+    )
+
+
 def _speaks_against_a_takeover(job):
     """What in the Job's row says that its old claim is more than a claim."""
-    if not is_over(job):
+    if not is_over(job) and not _was_cancelled(job):
         return "the job is not over"
     context = _document(job["context"])
     vm = context["vm"]
@@ -101,7 +110,7 @@ def _speaks_against_a_takeover(job):
             "_vm_job_retained_resume",
             "_vm_creation_pending",
             "_stateless_resume_pending",
-            "_stateless_cancel_cleanup_pending",
+            *(() if _was_cancelled(job) else ("_stateless_cancel_cleanup_pending",)),
         )
     ):
         return "a resume or a cancel of it is open"
@@ -335,6 +344,11 @@ async def supersede_unissued_legacy_completion(
         )
         charge_changed = "the charge of its VM is not that of its creation"
         require((charge is not None) == charged, charge_changed)
+        # What becomes of the disk of a cancelled Job stands on its charge then.
+        require(
+            not charged or not _was_cancelled(dict(job)),
+            "it was cancelled, and its VM has a charge",
+        )
         require(
             charge is None
             or charge["request_id"] == retry["request_id"]

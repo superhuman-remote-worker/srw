@@ -653,7 +653,6 @@ async def acquire_vm_cleanup_permit(
         _conn is None
         and owner_kind == "job"
         and source == "job_terminal_vm_release"
-        and (purge_disk is True or ended_owner_only)
         and not permit.allowed
         and permit.reason == "workspace_cleanup_already_admitted"
     ):

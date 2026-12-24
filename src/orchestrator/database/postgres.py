@@ -7241,7 +7241,8 @@ class PostgresDB:
         both lanes: that claim refuses the reaper too, and the end takes it over.
         While a completion command still runs, a claim like it can be that one's.
 
-        ``without``: Jobs that are left out for now.
+        ``without``: Jobs that are left out for now. One that a person cancelled
+        comes back while a child of it still works: the pass cancels them.
         """
         cursor = UUID(after_id) if after_id is not None else None
         async with self.acquire() as conn:
@@ -7252,7 +7253,21 @@ class PostgresDB:
                 FROM jobs j
                 WHERE j.status IN ('completed','failed','cancelled')
                   AND ($2::uuid IS NULL OR j.id > $2::uuid)
-                  AND j.id <> ALL($3::uuid[])
+                  AND (j.id <> ALL($3::uuid[]) OR (
+                    j.status='cancelled'
+                    AND (j.context ? '_stateless_cancel_cleanup_pending'
+                         OR j.context ? '_job_terminal_vm_cleanup')
+                    AND EXISTS (
+                      WITH RECURSIVE below AS (
+                        SELECT id,status FROM jobs WHERE parent_job_id=j.id
+                        UNION
+                        SELECT child.id,child.status FROM jobs child
+                        JOIN below ON child.parent_job_id=below.id
+                      )
+                      SELECT 1 FROM below
+                      WHERE status NOT IN ('completed','failed','cancelled')
+                    )
+                  ))
                   AND (j.parent_job_id IS NULL OR
                        j.context->>'inherits_parent_workspace' IS DISTINCT FROM 'true')
                   AND (
@@ -7556,6 +7571,9 @@ class PostgresDB:
             return False
 
         from types import SimpleNamespace
+        from orchestrator.services.completion_teardown_replay import (
+            legacy_completion_cleanup_identity,
+        )
         from orchestrator.services.vm_workspace_recovery_store import (
             _job_workspace_owner,
             vm_cleanup_request_identity,
@@ -7720,6 +7738,16 @@ class PostgresDB:
             ):
                 # Permanent Delete defers prune only for a linked retaining parent.
                 return False
+            if await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
+                "AND completed_at IS NULL)",
+                owner_id,
+                legacy_completion_cleanup_identity(owner_id)[0],
+            ):
+                # What an older version left open refuses the strict prune too.
+                # Archive takes it over, or says why it cannot.
+                return True
             # Its purge, or the keep of a disk whose files could not be saved.
             expected = [
                 vm_cleanup_request_identity(

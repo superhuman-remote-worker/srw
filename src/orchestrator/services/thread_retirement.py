@@ -62,6 +62,7 @@ from orchestrator.services.vm_thread_legacy_absence import (
     settle_legacy_failed_vm_absence,
 )
 from orchestrator.services.job_vm_final_save import (
+    JobVMCleanupStuck,
     JobVMSaveDue,
     admit_job_disk_purge,
     free_ended_job_vm,
@@ -3657,6 +3658,8 @@ async def _release_retained_job_vm(
             purge_disk=False,
         )
     if not cleanup.allowed:
+        if cleanup.held_by is not None:
+            raise JobVMCleanupStuck(cleanup.held_by)
         raise RuntimeError("job VM cleanup held for workspace recovery")
     if marked and not await postgres_db.bind_terminal_vm_cleanup_admission(
         job_id,
@@ -4194,7 +4197,10 @@ async def archive_and_cleanup_workspace(
     except Exception as exc:
         failures.append(exc)
     if len(failures) > 1:
-        raise RuntimeError("; ".join(map(str, failures))) from failures[-1]
+        stuck = any(isinstance(failure, JobVMCleanupStuck) for failure in failures)
+        raise (JobVMCleanupStuck if stuck else RuntimeError)(
+            "; ".join(map(str, failures))
+        ) from failures[-1]
     if failures:
         if isinstance(failures[0], JobVMSaveDue):
             failures[0].actions = actions

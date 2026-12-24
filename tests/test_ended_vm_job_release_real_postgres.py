@@ -655,7 +655,7 @@ async def test_a_person_deletes_a_stuck_child(db, monkeypatch, tmp_path, shape):
     assert await _open_admissions(db, job.owner) == []
 
 
-async def _children(db, parent):
+async def _children(db, parent, workspace='{"workspace_container":{"status":"ready"}}'):
     """One that works and one that waits for a person, on both lanes, each in a
     container of its own."""
     agent = await db.fetchval(
@@ -668,12 +668,12 @@ async def _children(db, parent):
         await _unchecked(
             db,
             "INSERT INTO jobs(description,status,execution_lane,parent_job_id,"
-            "assigned_agent_id,context) VALUES('child',$2,$3,$1,$4,"
-            '\'{"workspace_container":{"status":"ready"}}\')',
+            "assigned_agent_id,context) VALUES('child',$2,$3,$1,$4,$5::jsonb)",
             parent,
             status,
             lane,
             agent if (status, lane) == ("processing", "pinned") else None,
+            workspace,
         )
 
 
@@ -718,6 +718,8 @@ TOUCHED = {
     "goes_on": "UPDATE jobs SET status='processing' WHERE id=$1",
     "retires": "UPDATE jobs SET context=jsonb_set(context,'{vm,status}',"
     "'\"retiring_process_zero\"') WHERE id=$1",
+    "suspended": "UPDATE jobs SET context=jsonb_set(context,'{vm,status}',"
+    "'\"suspended\"') WHERE id=$1",
     "sent": "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,source,"
     "request_id,intent_digest,parent_admission_id) SELECT gen_random_uuid(),'job',$1,"
     "'child',gen_random_uuid(),'sha256:'||repeat('f',64),id FROM "
@@ -738,6 +740,7 @@ TOUCHED = {
 WHY = {
     "goes_on": "the job is not over",
     "retires": "its VM is not recorded as running",
+    "suspended": "its VM is not recorded as running",
     "sent": "a clean-up or a stop was begun under it",
     "stopped": "its VM was stopped",
     "slept": "its VM was stopped, slept",
@@ -781,7 +784,7 @@ class Clock:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("what", ["slept", "sent"])
+@pytest.mark.parametrize("what", ["slept", "sent", "suspended", "disk_kept_by_name"])
 async def test_a_job_that_stays_stuck_is_said_once(
     db, monkeypatch, tmp_path, caplog, what
 ):
@@ -791,6 +794,9 @@ async def test_a_job_that_stays_stuck_is_said_once(
     job = await _ending(db, monkeypatch, tmp_path, "pinned")
     await _stuck(job)
     await _unchecked(db, TOUCHED[what], job.owner)
+    if what == "disk_kept_by_name":
+        # The workspace that has it is there.
+        job.controller._storage_context = AsyncMock(return_value={})
     controls = job.controls()
     caplog.set_level("INFO")
     pauses = []
@@ -822,9 +828,43 @@ async def test_a_job_that_stays_stuck_is_said_once(
         "outcome='completed' WHERE owner_id=$1 AND completed_at IS NULL",
         job.owner,
     )
+    if what == "disk_kept_by_name":
+        # From here on it is the ordinary release of such a VM.
+        assert await _open_admissions(db, job.owner) == []
+        return
     await job.later()
 
-    assert (job.store.saves, job.controller.deletes) == (["strict"], [PURGE])
+    if what == "suspended":
+        # It has nothing left to save, and its disk stays until a Delete.
+        assert (job.store.saves, job.controller.deletes) == ([], [])
+        await job.delete()
+        assert (job.store.saves, job.controller.deletes) == ([], [PURGE])
+    else:
+        assert (job.store.saves, job.controller.deletes) == (["strict"], [PURGE])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["pinned_upgraded", "stateless_upgraded"])
+async def test_a_stuck_job_whose_container_fails_too_is_said_once(
+    db, monkeypatch, tmp_path, caplog, shape
+):
+    job = await _ending(db, monkeypatch, tmp_path, shape)
+    await _stuck(job, container="ready")
+    await _unchecked(db, TOUCHED["sent"], job.owner)
+    job.containers.works = False
+    controls = job.controls()
+
+    await controls.reconcile_terminal_vm_cleanups()
+    await controls.reconcile_terminal_vm_cleanups()
+
+    [record] = [
+        record
+        for record in caplog.records
+        if str(job.owner) in record.getMessage() and record.levelname != "INFO"
+    ]
+    assert record.levelname == "WARNING" and record.exc_info is None
+    assert WHY["sent"] in record.getMessage()
+    assert "Kubernetes workspace exact teardown is incomplete" in record.getMessage()
 
 
 @pytest.mark.asyncio
