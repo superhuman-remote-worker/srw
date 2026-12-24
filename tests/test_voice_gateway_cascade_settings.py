@@ -652,6 +652,7 @@ class TestTimings:
             "tts_first_audio_ms": 80,
             "first_audio_ms": 1200,
             "delegated": False,
+            "repaired": False,
         }
 
     def test_the_greeting_and_later_pieces_do_not_count(self):
