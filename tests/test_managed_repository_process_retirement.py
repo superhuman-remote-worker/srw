@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
+import socket
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -50,6 +53,115 @@ async def test_retirement_authenticates_host_before_sending_commands(
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guest", "silent"),
+    [
+        ("stops", None),
+        ("not listening", True),
+        ("lost during the command", True),
+        ("lost at login", True),
+        ("another key", False),
+        ("login refused", False),
+        ("stop failed", False),
+        ("our key is missing", False),
+    ],
+)
+async def test_only_a_guest_that_does_not_answer_is_silent(
+    monkeypatch, tmp_path, guest, silent
+):
+    asyncssh = pytest.importorskip("asyncssh")
+    server_key = asyncssh.generate_private_key("ssh-ed25519")
+    client_key = tmp_path / "client-key"
+    if guest != "our key is missing":
+        client_key.write_bytes(
+            asyncssh.generate_private_key("ssh-ed25519").export_private_key()
+        )
+    monkeypatch.setattr(subject, "resolve_ssh_key_path", lambda: str(client_key))
+
+    class Server(asyncssh.SSHServer):
+        def connection_made(self, connection):
+            self.connection = connection
+
+        def begin_auth(self, _username):
+            if guest == "lost at login":
+                self.connection.abort()
+            return guest == "login refused"
+
+    def run(process):
+        if guest == "lost during the command":
+            process.channel.get_connection().abort()
+        else:
+            process.exit(1 if guest == "stop failed" else 0)
+
+    server = await asyncssh.create_server(
+        Server, "127.0.0.1", 0, server_host_keys=[server_key], process_factory=run
+    )
+    port = server.get_port()
+    pin = (
+        asyncssh.generate_private_key("ssh-ed25519")
+        if guest == "another key"
+        else server_key
+    )
+    if guest == "not listening":
+        server.close()
+        await server.wait_closed()
+    endpoint = {
+        "host": "127.0.0.1",
+        "port": port,
+        "host_key_fingerprint": pin.get_fingerprint("sha256"),
+    }
+    try:
+        # Whoever does not ask for it hears the same as ever.
+        stopped = await subject.retire_managed_repository_processes(**endpoint)
+        assert stopped is (silent is None)
+        if silent:
+            with pytest.raises(subject.WorkspaceSilent):
+                await subject.retire_managed_repository_processes(
+                    **endpoint, silence_raises=True
+                )
+        else:
+            assert (
+                await subject.retire_managed_repository_processes(
+                    **endpoint, silence_raises=True
+                )
+                is stopped
+            )
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "silent"),
+    [
+        (TimeoutError(), True),
+        (OSError(errno.EHOSTUNREACH, "No route to host"), True),
+        (ConnectionResetError(), True),
+        # The fault is on our side: nobody was asked.
+        (OSError(errno.ENETUNREACH, "Network is unreachable"), False),
+        (OSError(errno.EMFILE, "Too many open files"), False),
+        (PermissionError(errno.EACCES, "key"), False),
+        (socket.gaierror(socket.EAI_AGAIN, "resolver"), False),
+    ],
+)
+async def test_a_fault_on_our_side_is_no_silence(monkeypatch, error, silent):
+    asyncssh = pytest.importorskip("asyncssh")
+    monkeypatch.setattr(subject, "resolve_ssh_key_path", lambda: "/test/key")
+    monkeypatch.setattr(asyncssh, "connect", AsyncMock(side_effect=error))
+    ask = subject.retire_managed_repository_processes(
+        host="192.0.2.1",
+        port=22,
+        host_key_fingerprint="SHA256:" + "a" * 43,
+        silence_raises=True,
+    )
+    if silent:
+        with pytest.raises(subject.WorkspaceSilent):
+            await ask
+    else:
+        assert await ask is False
 
 
 @pytest.mark.asyncio

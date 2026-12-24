@@ -224,7 +224,7 @@ async def test_an_answer_that_comes_late_counts(db, monkeypatch, lane):
     await _report(db, owner, lane)
 
     assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
-    assert (await db.get_job(str(owner)))["error_message"] is None
+    assert "is replacing it" in (await db.get_job(str(owner)))["error_message"]
 
 
 @pytest.mark.asyncio
@@ -352,13 +352,9 @@ async def test_a_vm_whose_disk_stays_is_replaced_as_before(db, monkeypatch, lane
 
     assert controller.deletes == [{"purge_disk": False}]
     assert controller.disk_present
-    assert await _vm(db, owner) == {
-        "requested": True,
-        "recovering": True,
-        "previous_error": "workspace_unavailable",
-        "rootdisk": "kept",
-    }
-    assert await _admissions(db, owner) == [("legacy_vm_recovery_release", "completed")]
+    vm = await _vm(db, owner)
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    assert await _admissions(db, owner) == [("dispatcher_vm_recycle", "completed")]
     assert result["new_status"] == "paused"
     assert str(owner) in await _offered(db)
     job_dispatcher.trigger_dispatch.assert_called_once()

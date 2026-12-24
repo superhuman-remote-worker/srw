@@ -63,7 +63,7 @@ class _AllowCleanupStore:
     _synthetic_legacy_only = True
 
     async def acquire_cleanup_permit(self, **_kwargs):
-        return SimpleNamespace(allowed=True)
+        return SimpleNamespace(allowed=True, reason=None)
 
     # Nothing was admitted for these owners before.
     cleanup_was_admitted = AsyncMock(return_value=False)
@@ -2074,7 +2074,7 @@ async def test_recovery_delete_without_runtime_identity_fails_closed(
         ("process_zero_unproven", False, False),
     ),
 )
-async def test_vm_recovery_retires_exact_runtime_before_context_reset(
+async def test_vm_recovery_pauses_then_retires_the_exact_vm(
     monkeypatch: pytest.MonkeyPatch,
     release_disposition: str,
     expected_reset: bool,
@@ -2100,8 +2100,23 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
         }
     }
     database = _RouteDB(job)
-    database.merge_job_context = AsyncMock(return_value=True)
-    database.pause_job = AsyncMock(return_value=True)
+    calls: list[str] = []
+
+    async def pause(_job_id, *, vm_generation, vm_updates, **_kwargs):
+        calls.append("pause")
+        assert vm_generation == generation
+        job["context"]["vm"] |= vm_updates
+        return True
+
+    async def merge(_job_id, expected, updates):
+        assert expected == generation
+        job["context"]["vm"] |= updates
+        return True
+
+    database.job = job
+    database.pause_job = AsyncMock(side_effect=pause)
+    database.merge_vm_context_if_provision_generation = merge
+    database.hold_paused_job = AsyncMock(return_value=True)
     _patch_normal_route_dependencies(
         monkeypatch,
         database=database,
@@ -2121,7 +2136,6 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
         ssh_port=22,
         ssh_host_key_fingerprint="SHA256:" + ("A" * 43),
     )
-    calls: list[str] = []
 
     async def capture(*_args, **_kwargs):
         calls.append("capture")
@@ -2133,10 +2147,6 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
             release_disposition,
             release_disposition == "completed",
         )
-
-    async def merge(*_args, **_kwargs):
-        calls.append("reset")
-        return True
 
     monkeypatch.setattr(
         vm_provisioner_module.vm_provisioner,
@@ -2158,7 +2168,6 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
         "rootdisk_went_with_vm",
         AsyncMock(return_value=vm_owned_its_disk),
     )
-    database.merge_job_context.side_effect = merge
 
     result = await b08_helpers.complete_job_legacy(
         MagicMock(),
@@ -2171,41 +2180,32 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
         _authorized=True,
     )
 
-    assert calls == (
-        ["capture", "release", "reset"] if expected_reset else ["capture", "release"]
-    )
-    vm_provisioner_module.vm_provisioner.capture_vm_teardown_identity.assert_awaited_once_with(
-        JOB_ID,
-        entity_type="job",
-    )
-    vm_provisioner_module.vm_provisioner.release_vm_captured.assert_awaited_once_with(
-        JOB_ID,
-        identity,
-        purge_disk=False,
-        entity_type="job",
-        capture_snapshot=False,
-    )
+    # The Job is paused before anything is stopped.
+    assert calls == ["capture", "pause", "capture", "release"]
+    release = vm_provisioner_module.vm_provisioner.release_vm_captured
+    release.assert_awaited_once()
+    assert release.await_args.args == (JOB_ID, identity)
+    asked = release.await_args.kwargs
+    assert asked["purge_disk"] is False and asked["capture_snapshot"] is False
+    # It worked in this VM: never stopped from outside without a question.
+    assert "stop_without_guest" not in asked and callable(asked["when_silent"])
+    vm = job["context"]["vm"]
+    # The files are lost with the disk: only a person goes on without them.
+    assert database.hold_paused_job.await_count == int(vm_owned_its_disk)
     if expected_reset:
-        database.merge_job_context.assert_awaited_once_with(
-            JOB_ID,
-            {
-                "vm": {
-                    "requested": True,
-                    "recovering": True,
-                    "previous_error": "workspace_unavailable",
-                    "rootdisk": None if vm_owned_its_disk else "kept",
-                }
-            },
-        )
+        assert vm["status"] == "deleted"
+        assert vm["rootdisk"] == (None if vm_owned_its_disk else "kept")
+        assert vm["retirement_cleanup_pending"] is False
         _assert_dispatch_triggered_once(job_dispatcher_module.trigger_dispatch)
     else:
-        database.merge_job_context.assert_not_awaited()
+        assert vm["status"] == "ready" and "rootdisk" not in vm
+        assert vm["retirement_cleanup_pending"] is True
         job_dispatcher_module.trigger_dispatch.assert_not_called()
     assert result["actions"] == [
         (
             "vm recovery: old VM deleted, new VM will be provisioned, job re-queued"
             if expected_reset
-            else "vm recovery: old VM delete REFUSED — recreate will likely fail on the stale cloud-init Secret"
+            else "vm recovery: old VM not stopped yet, it is tried again"
         )
     ]
 

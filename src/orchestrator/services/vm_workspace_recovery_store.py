@@ -8,7 +8,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 
@@ -736,6 +736,19 @@ def vm_cleanup_request_identity(
         request_id,
         cleanup_intent_digest(resource_intent),
         resource_intent,
+    )
+
+
+def _old_vm_recovery(
+    job_id: str, identity: Any
+) -> tuple[UUID, UUID | None, UUID, str, dict[str, Any]]:
+    """What an older version admitted to replace the silent VM of a Job."""
+    return vm_cleanup_request_identity(
+        owner_kind="job",
+        owner_id=job_id,
+        identity=identity,
+        source="legacy_vm_recovery_release",
+        purge_disk=False,
     )
 
 
@@ -1947,6 +1960,99 @@ class VMWorkspaceRecoveryStore:
                 "AND a.parent_admission_id IS NULL "
                 "AND COALESCE(j.id,t.id) IS NOT NULL "
                 "ORDER BY a.admitted_at LIMIT 100"
+            )
+
+    async def has_old_vm_recovery(self, job_id: str, identity: Any) -> bool:
+        """See :meth:`take_over_old_vm_recovery`."""
+        owner_id, _pvc_uid, request_id, _digest, _intent = _old_vm_recovery(
+            job_id, identity
+        )
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
+                "AND completed_at IS NULL)",
+                owner_id,
+                request_id,
+            )
+
+    async def take_over_old_vm_recovery(
+        self, job_id: str, identity: Any, *, vm_updates: Mapping[str, Any], reason: str
+    ) -> bool:
+        """Take back the recovery that an older version left open for this VM.
+
+        That version replaced the silent VM of a Job under a source that no pass
+        finishes, so the Job stood still. The caller goes on with it under its own
+        source; ``vm_updates`` and the ``reason`` on the Job's page are written in
+        the same transaction.
+
+        False when there is none, when the Job does not wait any more or has
+        another VM, or when a child or a proof refers to it.
+        """
+        owner_id, pvc_uid, request_id, intent_digest, _intent = _old_vm_recovery(
+            job_id, identity
+        )
+        try:
+            async with self.db.acquire() as conn, conn.transaction():
+                # The lock order of admission: owner, disk, owner row, admission.
+                for lock_key in (
+                    f"workspace-recovery:job:{owner_id}",
+                    f"workspace-recovery-pvc:{pvc_uid}",
+                ):
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        lock_key,
+                    )
+                if not await conn.fetchval(
+                    "SELECT TRUE FROM jobs WHERE id=$1 AND status='paused' "
+                    "AND context->'vm'->>'provision_generation'=$2 "
+                    "AND context->'vm'->>'vm_uid'=$3 FOR UPDATE",
+                    owner_id,
+                    identity.provision_generation,
+                    identity.vm_uid,
+                ) or not await conn.fetchval(
+                    "DELETE FROM vm_workspace_cleanup_admissions a "
+                    "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
+                    "AND intent_digest=$3 AND parent_admission_id IS NULL "
+                    "AND completed_at IS NULL AND NOT EXISTS(SELECT 1 "
+                    "FROM vm_workspace_cleanup_admissions WHERE parent_admission_id=a.id) "
+                    "RETURNING TRUE",
+                    owner_id,
+                    request_id,
+                    intent_digest,
+                ):
+                    return False
+                await conn.execute(
+                    "UPDATE jobs SET context=jsonb_set(context,'{vm}',"
+                    "context->'vm'||$2::jsonb),error_message=$3,"
+                    "updated_at=clock_timestamp() WHERE id=$1",
+                    owner_id,
+                    json.dumps(dict(vm_updates)),
+                    reason,
+                )
+                return True
+        except asyncpg.IntegrityConstraintViolationError:
+            return False
+
+    async def only_other_vms_are_silent(self, job_id: str, since: float) -> bool:
+        """Whether the VM of another Job is silent too, and none has answered.
+
+        Then the fault may be the network and not the VM. Only what is recorded
+        counts, all since ``since``: a silent try in the same recovery of another
+        Job, an answer in one, and a VM that became ready over SSH.
+        """
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id<>$1 AND status='paused' "
+                "AND (context->'vm'->'guest_silence'->>'last')::float8>=$2::float8) "
+                "AND NOT EXISTS(SELECT 1 FROM jobs WHERE id<>$1 "
+                "AND ((context->'vm'->>'guest_answered_at')::float8>$2::float8 "
+                "OR context->'vm'->>'ssh_verified_at' COLLATE \"C\">$3)) "
+                "AND NOT EXISTS(SELECT 1 FROM threads "
+                "WHERE metadata->'vm'->>'ssh_verified_at' COLLATE \"C\">$3)",
+                UUID(str(job_id)),
+                since,
+                datetime.fromtimestamp(since, timezone.utc).isoformat(),
             )
 
     async def withdraw_unsent_job_vm_delete(self, job_id: str, identity: Any) -> bool:

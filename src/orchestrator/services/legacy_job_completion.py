@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
+import time
 from typing import Any
 from uuid import UUID
 
@@ -29,10 +30,10 @@ from orchestrator.services.container_provisioner import (
     WorkspaceCleanupOutcome,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-from orchestrator.services.vm_workspace_recovery_store import (
-    acquire_vm_cleanup_permit,
-    completed_cleanup_outcome,
-    complete_vm_cleanup_permit,
+from orchestrator.services.vm_provisioning_cleanup import (
+    VM_IS_REPLACED,
+    recycle_provisioning_vm,
+    replace_vm_mark,
 )
 from shared.workspace_disk import (
     WORKSPACE_DISK_FULL_REASON,
@@ -1143,87 +1144,13 @@ async def complete_job_legacy(
                 logger.warning(
                     f"Job {job_id}: workspace unavailable — attempting VM recovery"
                 )
-                if COMPLETION_COMMANDS_ENABLED or legacy_pinned_completion:
-                    paused = await postgres_db.pause_job(
+                if not vm_ctx:
+                    # Nothing to stop: the next dispatch makes the first VM.
+                    if not await postgres_db.pause_job(
                         job_id,
-                        **(
-                            {"completion_commands_enabled": True}
-                            if COMPLETION_COMMANDS_ENABLED
-                            else {}
-                        ),
-                    )
-                    if not paused:
+                        completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
+                    ):
                         await _raise_completion_control_race()
-                # Retire the exact credential-capable runtime before replacing
-                # its authority-bearing VM context.  The old flow published a
-                # small ``recovering`` object first and thereby erased the UID,
-                # SSH host-key fingerprint, and endpoint that the process-zero
-                # protocol needs.  The retirement claim itself is the absorbing
-                # pre-I/O fence; only a completed captured release may publish
-                # the fresh-provision marker.
-                vm_deleted = True
-                if vm_ctx:
-                    try:
-                        cleanup = await acquire_vm_cleanup_permit(
-                            dependencies.workspace.recovery_store,
-                            owner_kind="job",
-                            owner_id=job_id,
-                            identity=identity,
-                            source="legacy_vm_recovery_release",
-                            purge_disk=False,
-                        )
-                        if not cleanup.allowed:
-                            raise RuntimeError(
-                                "legacy VM recovery held for workspace recovery"
-                            )
-                        disposition = completed_cleanup_outcome(cleanup)
-                        if disposition is None:
-                            release = await vm_provisioner.release_vm_captured(
-                                job_id,
-                                identity,
-                                purge_disk=False,
-                                entity_type="job",
-                                capture_snapshot=False,
-                            )
-                            disposition = release.disposition
-                            if disposition in {
-                                "completed",
-                                "identity_superseded",
-                            }:
-                                await complete_vm_cleanup_permit(
-                                    dependencies.workspace.recovery_store,
-                                    cleanup,
-                                    outcome=disposition,
-                                    provisioner=vm_provisioner,
-                                )
-                        elif disposition == "completed":
-                            await complete_vm_cleanup_permit(
-                                dependencies.workspace.recovery_store,
-                                cleanup,
-                                outcome=disposition,
-                                provisioner=vm_provisioner,
-                            )
-                        vm_deleted = disposition == "completed"
-                    except Exception:
-                        vm_deleted = False
-                        logger.exception(
-                            "VM recovery for job %s: exact retirement failed",
-                            job_id,
-                        )
-                    if not vm_deleted:
-                        logger.error(
-                            "VM recovery for job %s: delete was refused; the "
-                            "stale cloud-init Secret will fail the recreate",
-                            job_id,
-                        )
-                if vm_deleted:
-                    # Replace context.vm only after exact retirement.  The
-                    # controller keeps the deterministic rootdisk, unless the
-                    # VM owned it; the next dispatch mints a new provision
-                    # generation.
-                    disk_went = await vm_provisioner.rootdisk_went_with_vm(
-                        "job", job_id
-                    )
                     await postgres_db.merge_job_context(
                         job_id,
                         {
@@ -1231,28 +1158,46 @@ async def complete_job_legacy(
                                 "requested": True,
                                 "recovering": True,
                                 "previous_error": "workspace_unavailable",
-                                "rootdisk": None if disk_went is True else "kept",
+                                "rootdisk": "kept",
                             }
                         },
                     )
-                if not COMPLETION_COMMANDS_ENABLED and not legacy_pinned_completion:
-                    await postgres_db.pause_job(job_id)
-                if vm_deleted:
                     _trigger_dispatch()
+                    return _vm_recovered(True)
+                # One write, before anything is stopped: the Job never runs on
+                # beside a VM that may still work on the interrupted command. The
+                # dispatcher goes on from here if this process ends, or if the
+                # guest does not answer now.
+                if not await postgres_db.pause_job(
+                    job_id,
+                    reason=VM_IS_REPLACED,
+                    vm_generation=identity.provision_generation,
+                    vm_updates=replace_vm_mark(identity),
+                    completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
+                ):
+                    await _raise_completion_control_race()
+                disposition = await recycle_provisioning_vm(
+                    job_id,
+                    _get_vm_context(await postgres_db.get_job(job_id)),
+                    db=postgres_db,
+                    provisioner=vm_provisioner,
+                    recovery_store=dependencies.workspace.recovery_store,
+                    now=time.time(),
+                )
+                if disposition == "completed":
+                    _trigger_dispatch()
+                return _vm_recovered(disposition == "completed")
+
+            def _vm_recovered(vm_deleted: bool) -> dict[str, Any]:
                 return {
                     "status": "handled",
                     "job_id": job_id,
                     "new_status": "paused",
                     "actions": [
-                        (
-                            "vm recovery: old VM deleted, new VM will be "
-                            "provisioned, job re-queued"
-                        )
+                        "vm recovery: old VM deleted, new VM will be "
+                        "provisioned, job re-queued"
                         if vm_deleted
-                        else (
-                            "vm recovery: old VM delete REFUSED — recreate will "
-                            "likely fail on the stale cloud-init Secret"
-                        )
+                        else "vm recovery: old VM not stopped yet, it is tried again"
                     ],
                 }
 

@@ -14,6 +14,46 @@ from orchestrator.services.vm_workspace_recovery_store import (
 
 logger = logging.getLogger(__name__)
 
+#: In the record of a VM that its Job has worked in and that is to be replaced:
+#: since when its guest was silent in every try, and in how many. Such a VM may
+#: be healthy, so its silence must last before it is stopped from outside.
+GUEST_SILENCE_KEY = "guest_silence"
+SILENT_TRIES = 3
+SILENT_S = 180
+#: When other VMs are silent too and none answers, the fault may be the network.
+ALL_SILENT_S = 1800
+#: The proof of a stop from outside runs from when the VM was first seen gone.
+SETTLE_POLL_S = 60
+
+#: What the page of a Job says while its VM is replaced.
+VM_IS_REPLACED = (
+    "The VM of this job stopped answering. SRW is replacing it; the files stay on "
+    "its disk."
+)
+VM_CANNOT_BE_REPLACED = (
+    "The VM of this job stopped answering. Its files are only on that VM, so SRW "
+    "keeps it. Deleting the job gives the files up."
+)
+VM_AND_DISK_ARE_GONE = (
+    "The VM of this job is gone, and its disk with the files too. The job waits "
+    "for Resume."
+)
+
+
+def replace_vm_mark(identity: Any) -> dict[str, Any]:
+    """For the VM's record, in the write that pauses its Job.
+
+    From then on the Job is not started on this VM again: the interrupted command
+    may still run there. The passes of the dispatcher replace the VM.
+    """
+    return {
+        "retirement_cleanup_pending": True,
+        "retirement_attempts": 0,
+        "retirement_last_result": None,
+        "retirement_retry_after": None,
+        GUEST_SILENCE_KEY: {"vm_uid": identity.vm_uid},
+    }
+
 
 async def handle_provisioning_wait(
     decision: str,
@@ -71,10 +111,17 @@ async def recycle_provisioning_vm(
     Incomplete retirement does not spend a VM boot attempt or complete its
     admission. Persist a separate retry clock so a late guest can still recover
     after a restart, without attempting SSH on every dispatcher tick.
+
+    A VM that never got ready is stopped from outside when its guest does not
+    answer. One that its Job has worked in (``replace_vm_mark``) only after its
+    guest was silent for long enough.
     """
     generation = vm.get("provision_generation")
     if not generation:
         return "identity_invalid"
+    silence = vm.get(GUEST_SILENCE_KEY)
+    updates: dict[str, Any] = {}
+    wait_s = None
     try:
         identity = await provisioner.capture_vm_teardown_identity(
             job_id, entity_type="job"
@@ -100,7 +147,7 @@ async def recycle_provisioning_vm(
         # The delete transport can publish `deleted` before physical absence;
         # this marker keeps replacement fenced until admission completion.
         else:
-            if vm.get("status") == "ready":
+            if vm.get("status") == "ready" and silence is None:
                 # A deliberate recycle of a Ready VM must exclude a worker
                 # Resume that won the queue first. Ordinary provisioning
                 # cleanup retains its existing generation-only CAS.
@@ -116,17 +163,65 @@ async def recycle_provisioning_vm(
                 )
             if not admitted:
                 return "authority_changed"
+        old_recovery = None
         if not phase_timeout:
-            cleanup = await acquire_vm_cleanup_permit(
-                recovery_store,
+            admission = dict(
                 owner_kind="job",
                 owner_id=job_id,
                 identity=identity,
                 source="dispatcher_vm_recycle",
                 purge_disk=False,
             )
+            cleanup = await acquire_vm_cleanup_permit(recovery_store, **admission)
+            if cleanup.reason == "workspace_cleanup_already_admitted":
+                old_recovery = await _take_over_old_recovery(
+                    job_id,
+                    identity,
+                    db=db,
+                    provisioner=provisioner,
+                    recovery_store=recovery_store,
+                    said=vm.get("retirement_last_result"),
+                )
+            if old_recovery == "taken_over":
+                mark = replace_vm_mark(identity)
+                silence, vm = mark[GUEST_SILENCE_KEY], vm | mark
+                cleanup = await acquire_vm_cleanup_permit(recovery_store, **admission)
+
+        async def silent_for_long() -> bool:
+            """Count this silent try, and say whether the VM may be stopped now."""
+            nonlocal silence
+            same = (
+                silence.get("vm_uid") == identity.vm_uid
+                and silence.get("admission_id") == str(cleanup.admission_id)
+                and type(silence.get("tries")) is int
+            )
+            silence = {
+                "vm_uid": identity.vm_uid,
+                "admission_id": str(cleanup.admission_id),
+                "since": silence["since"] if same else now,
+                "last": now,
+                "tries": silence["tries"] + 1 if same else 1,
+            }
+            if not await db.merge_vm_context_if_provision_generation(
+                job_id, generation, {GUEST_SILENCE_KEY: silence}
+            ):
+                return False
+            silent_for_s = now - silence["since"]
+            if silence["tries"] < SILENT_TRIES or silent_for_s < SILENT_S:
+                return False
+            return (
+                silent_for_s >= ALL_SILENT_S
+                or not await recovery_store.only_other_vms_are_silent(
+                    job_id, silence["since"]
+                )
+            )
+
         if not cleanup.allowed:
-            disposition = "recovery_held"
+            disposition = (
+                old_recovery
+                if old_recovery not in {None, "taken_over"}
+                else "recovery_held"
+            )
         else:
             disposition = completed_cleanup_outcome(cleanup)
             if disposition is None:
@@ -136,10 +231,14 @@ async def recycle_provisioning_vm(
                     entity_type="job",
                     purge_disk=False,
                     capture_snapshot=False,
-                    stop_without_guest=True,
+                    **(
+                        {"stop_without_guest": True}
+                        if silence is None
+                        else {"when_silent": silent_for_long}
+                    ),
                     **vm_cleanup_kwargs(cleanup),
                 )
-                disposition = outcome.disposition
+                disposition, wait_s = outcome.disposition, outcome.wait_s
                 if disposition in {"completed", "identity_superseded"}:
                     await complete_vm_cleanup_permit(
                         recovery_store,
@@ -154,6 +253,30 @@ async def recycle_provisioning_vm(
                     outcome=disposition,
                     provisioner=provisioner,
                 )
+            if silence is not None:
+                if disposition == "completed":
+                    disk_went = (
+                        await provisioner.rootdisk_went_with_vm("job", job_id) is True
+                    )
+                    if disk_went:
+                        # Before the write that lets the next VM start: only a
+                        # person goes on without the files.
+                        await db.hold_paused_job(
+                            job_id,
+                            paused_by=None,
+                            hold_source="workspace_recovery_unavailable",
+                            reason=VM_AND_DISK_ARE_GONE,
+                        )
+                    updates = {"rootdisk": None if disk_went else "kept"}
+                stopped_outside = vm.get("stop_without_guest") or {}
+                if disposition == "guest_refused":
+                    updates = {GUEST_SILENCE_KEY: {"vm_uid": identity.vm_uid}}
+                if disposition == "guest_refused" or (
+                    disposition == "completed"
+                    and stopped_outside.get("generation") != generation
+                ):
+                    # For the other Jobs whose VMs are silent.
+                    updates["guest_answered_at"] = now
             if disposition in {"completed", "identity_superseded"}:
                 await db.merge_vm_context_if_provision_generation(
                     job_id,
@@ -163,6 +286,8 @@ async def recycle_provisioning_vm(
                         "retirement_last_result": None,
                         "retirement_retry_after": None,
                         **({"status": "deleted"} if disposition == "completed" else {}),
+                        **({GUEST_SILENCE_KEY: None} if silence is not None else {}),
+                        **updates,
                     },
                 )
                 return disposition
@@ -177,6 +302,8 @@ async def recycle_provisioning_vm(
     attempts = vm.get("retirement_attempts")
     attempts = attempts if type(attempts) is int and attempts >= 0 else 0
     delay = min(60 * 2 ** min(attempts, 3), 300)
+    if wait_s is not None:
+        delay = min(delay, wait_s, SETTLE_POLL_S)
     await db.merge_vm_context_if_provision_generation(
         job_id,
         generation,
@@ -184,12 +311,49 @@ async def recycle_provisioning_vm(
             "retirement_attempts": attempts + 1,
             "retirement_last_result": disposition,
             "retirement_retry_after": now + delay,
+            **updates,
         },
     )
-    logger.warning(
+    logger.log(
+        # Once for each result: a VM can stay like this for hours.
+        logging.INFO
+        if vm.get("retirement_last_result") == disposition
+        else logging.WARNING,
         "VM cleanup for job %s blocked (%s); disk retained, retry in %ss",
         job_id,
         disposition,
         delay,
     )
     return disposition
+
+
+async def _take_over_old_recovery(
+    job_id: str,
+    identity: Any,
+    *,
+    db: Any,
+    provisioner: Any,
+    recovery_store: Any,
+    said: Any,
+) -> str | None:
+    """Go on with a recovery that an older version left open.
+
+    That version did not ask whether the disk goes with the VM, so it is asked
+    here first. None: the open clean-up is something else. ``said`` is the result
+    of the last pass.
+    """
+    if not await recovery_store.has_old_vm_recovery(job_id, identity):
+        return None
+    takes_disk = await provisioner.vm_takes_its_disk(job_id, identity)
+    if takes_disk is None:
+        return "disk_unconfirmed"
+    if takes_disk:
+        if said != "disk_goes_with_vm":
+            await db.update_job_status(
+                job_id, error_message=VM_CANNOT_BE_REPLACED, expected_status="paused"
+            )
+        return "disk_goes_with_vm"
+    taken = await recovery_store.take_over_old_vm_recovery(
+        job_id, identity, vm_updates=replace_vm_mark(identity), reason=VM_IS_REPLACED
+    )
+    return "taken_over" if taken else None

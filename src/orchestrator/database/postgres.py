@@ -8010,6 +8010,8 @@ class PostgresDB:
         paused_by: str | None = None,
         hold_source: str = "public_pause",
         reason: str | None = None,
+        vm_generation: str | None = None,
+        vm_updates: Mapping[str, Any] | None = None,
     ) -> bool:
         """Pause a running job. Clears assigned_agent_id so the agent is freed.
 
@@ -8020,6 +8022,8 @@ class PostgresDB:
         explicit resume lifts it (see ``shared/operator_pause_hold.py``).
         ``hold_source`` names another cause of the same hold, and ``reason`` is
         what the Job's page says about it until the Job runs again.
+        ``vm_updates`` go into the record of the Job's VM in the same write, and
+        only while that is the VM of ``vm_generation``.
 
         Args:
             job_id: Job UUID as string
@@ -8058,6 +8062,18 @@ class PostgresDB:
         if reason is not None:
             values.append(reason)
             hold_set += f"error_message = ${len(values)}::text,"
+        vm_guard = ""
+        if vm_updates is not None:
+            if operator_hold:
+                raise ValueError("a hold and VM updates are two writes")
+            values.extend([json.dumps(dict(vm_updates)), vm_generation])
+            hold_set += (
+                "context = jsonb_set(context, '{vm}', "
+                f"context->'vm' || ${len(values) - 1}::jsonb),"
+            )
+            vm_guard = (
+                f" AND context->'vm'->>'provision_generation' = ${len(values)}::text"
+            )
 
         async with self.acquire() as conn:
             if not completion_commands_enabled:
@@ -8072,6 +8088,7 @@ class PostgresDB:
                       AND NOT EXISTS (SELECT 1 FROM srw_execution_specs execution
                           WHERE execution.work_kind='Job' AND execution.work_id=jobs.id
                             AND execution.harness_adapter <> 'srw/v1')
+                      {vm_guard}
                     """,
                     *values,
                 )
@@ -8094,6 +8111,7 @@ class PostgresDB:
                         AND execution.harness_adapter <> 'srw/v1')
                   AND execution_lane = 'pinned'
                   {owner_guard}
+                  {vm_guard}
                   AND NOT ({_completion_control_active_sql("context")})
                 """,
                     *values,
@@ -8101,7 +8119,14 @@ class PostgresDB:
 
         return result == "UPDATE 1"
 
-    async def hold_paused_job(self, job_id: str, *, paused_by: str | None) -> bool:
+    async def hold_paused_job(
+        self,
+        job_id: str,
+        *,
+        paused_by: str | None,
+        hold_source: str = "public_pause",
+        reason: str | None = None,
+    ) -> bool:
         """Stamp the operator pause hold on a job a system pause already parked.
 
         An agent shutdown release, lease recovery or preemption can win the
@@ -8109,7 +8134,8 @@ class PostgresDB:
         would be redispatched. The operator's pause still applies: hold it in
         place. Queue-first lock order; a stateless unit already re-admitted is
         closed in the same transaction. False when the row is not paused or is
-        already held (the caller re-reads).
+        already held (the caller re-reads). ``hold_source`` and ``reason``: see
+        :meth:`pause_job`.
         """
 
         try:
@@ -8136,6 +8162,7 @@ class PostgresDB:
                                {hold},
                                true
                            ),
+                           error_message = COALESCE($5::text, error_message),
                            updated_at = CURRENT_TIMESTAMP
                      WHERE id = $1::uuid
                        AND status = 'paused'
@@ -8147,8 +8174,9 @@ class PostgresDB:
                     """,
                     job_uuid,
                     str(uuid4()),
-                    "public_pause",
+                    hold_source,
                     paused_by,
+                    reason,
                 )
                 if row is None:
                     return False
@@ -33589,6 +33617,11 @@ class PostgresDB:
             claim_context = operator_pause_hold_lift_sql("context")
             hold_guard = "AND " + operator_pause_hold_matches_sql("context", "$4")
         hold_guard += " AND NOT " + worker_execution_held_sql("context")
+        # As for a Resume through the queue: a VM that is being replaced can still
+        # say ``ready``.
+        hold_guard += (
+            " AND COALESCE(context->'vm'->>'retirement_cleanup_pending','')<>'true'"
+        )
         async with self.acquire() as conn:
             query = f"""
                     UPDATE jobs

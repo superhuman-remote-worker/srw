@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import errno
 import logging
 import math
 import secrets
@@ -97,6 +98,23 @@ def whole_workspace_agent_retirement_command(home_path: str) -> str:
     )
 
 
+class WorkspaceSilent(Exception):
+    """Nothing answered at the endpoint: no connection, or no answer in time.
+
+    An endpoint that answers and refuses is not silent. Neither is one that we
+    could not ask, because our key cannot be read or we have no route.
+    """
+
+
+def _is_silence(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError | ConnectionError):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno in {errno.EHOSTUNREACH, errno.EHOSTDOWN}
+    lost = getattr(asyncssh, "ConnectionLost", None)
+    return isinstance(lost, type) and isinstance(exc, lost)
+
+
 async def retire_managed_repository_processes(
     *,
     host: str,
@@ -104,8 +122,13 @@ async def retire_managed_repository_processes(
     host_key_fingerprint: str,
     home_path: str = WORKSPACE_HOME,
     operation: str = "managed repository process retirement",
+    silence_raises: bool = False,
 ) -> bool:
-    """Retire and independently prove zero on one pinned runtime endpoint."""
+    """Retire and independently prove zero on one pinned runtime endpoint.
+
+    ``silence_raises``: raise :class:`WorkspaceSilent` for an endpoint that does
+    not answer, instead of the False that every failure gives.
+    """
 
     return await _run_pinned(
         host=host,
@@ -113,6 +136,7 @@ async def retire_managed_repository_processes(
         host_key_fingerprint=host_key_fingerprint,
         command=whole_workspace_agent_retirement_command(home_path),
         operation=operation,
+        **({"silence_raises": True} if silence_raises else {}),
     )
 
 
@@ -316,6 +340,7 @@ async def _run_pinned(
     host_key_fingerprint: str,
     command: str,
     operation: str,
+    silence_raises: bool = False,
 ) -> bool:
     """Run one credential-free command on an endpoint whose host key is pinned."""
 
@@ -326,6 +351,7 @@ async def _run_pinned(
             host_key_fingerprint=host_key_fingerprint,
             command=command,
             operation=operation,
+            silence_raises=silence_raises,
         )
         == 0
     )
@@ -340,6 +366,7 @@ async def run_pinned_workspace_command(
     operation: str,
     timeout_seconds: float = 20.0,
     success_statuses: frozenset[int] = frozenset({0}),
+    silence_raises: bool = False,
 ) -> int | None:
     """Run one credential-free command on an endpoint whose host key is pinned.
 
@@ -349,7 +376,7 @@ async def run_pinned_workspace_command(
     ``timeout_seconds``; connecting and running together get ten seconds
     more. ``success_statuses``: the statuses that are not failures (0 unless
     the command proves success otherwise). Any other status is logged as a
-    failure.
+    failure. ``silence_raises``: see :func:`retire_managed_repository_processes`.
     """
 
     key_path = resolve_ssh_key_path()
@@ -389,14 +416,18 @@ async def run_pinned_workspace_command(
                 login_timeout=15,
             )
             result = await connection.run(command, check=False, timeout=timeout_seconds)
+        if result.exit_status is None:
+            raise ConnectionError("the connection was lost during the command")
         if result.exit_status not in success_statuses:
             logger.warning("%s failed with rc=%s", operation, result.exit_status)
         return result.exit_status
-    except TimeoutError:
-        logger.warning("%s timed out", operation)
-        return None
-    except Exception:
-        logger.warning("%s failed", operation, exc_info=True)
+    except Exception as exc:
+        if isinstance(exc, TimeoutError):
+            logger.warning("%s timed out", operation)
+        else:
+            logger.warning("%s failed", operation, exc_info=True)
+        if silence_raises and _is_silence(exc):
+            raise WorkspaceSilent from None
         return None
     finally:
         if connection is not None:
@@ -406,6 +437,7 @@ async def run_pinned_workspace_command(
 
 
 __all__ = [
+    "WorkspaceSilent",
     "retire_managed_repository_processes",
     "run_pinned_workspace_command",
     "scrub_workspace_credentials",

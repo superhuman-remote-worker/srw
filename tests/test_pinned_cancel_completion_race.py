@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from tests import b08_completion_helpers as b08_helpers
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -198,7 +199,7 @@ async def test_real_postgres_recovery_pause_loss_stops_completion_tail(
     db = await _database(
         pg,
         context=(
-            {"vm": {"requested": True}}
+            {"vm": {"requested": True, "provision_generation": "generation"}}
             if recovery == "vm"
             else {"workspace_container": {}}
             if recovery == "pod"
@@ -213,7 +214,14 @@ async def test_real_postgres_recovery_pause_loss_stops_completion_tail(
     # A VM that would be replaced: its disk stays. That is only a question.
     vm_release = AsyncMock()
     for name, answer in (
-        ("capture_vm_teardown_identity", AsyncMock()),
+        (
+            "capture_vm_teardown_identity",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    provision_generation="generation", vm_uid="vm"
+                )
+            ),
+        ),
         ("vm_takes_its_disk", AsyncMock(return_value=False)),
         ("release_vm_captured", vm_release),
     ):

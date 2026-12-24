@@ -1,7 +1,7 @@
 """VM lifecycle management for explicit same-cluster and external modes."""
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import ipaddress
@@ -18,6 +18,7 @@ import httpx
 
 from orchestrator.services.workspace_binding import CANVAS_WORKSPACE_GENERATION_KEY
 from orchestrator.services.managed_repository_process_retirement import (
+    WorkspaceSilent,
     retire_managed_repository_processes,
 )
 
@@ -3150,6 +3151,7 @@ class VMProvisioner:
         parent_cleanup: Mapping[str, Any] | None = None,
         record_deleted_status: bool = True,
         stop_without_guest: bool = False,
+        when_silent: Callable[[], Awaitable[bool]] | None = None,
     ) -> VMTeardownResult:
         """Best-effort archive, then release only the captured VM incarnation.
 
@@ -3162,6 +3164,13 @@ class VMProvisioner:
         there. That delete keeps the disk, and a purge follows after the proof.
         A VM that owns its disk is deleted, together with it, only when a person
         deletes the owner for good. Only in this cluster.
+
+        ``when_silent``: in place of it, for a VM that its owner worked in. Its
+        guest may only be silent for a moment, so this is asked, right before the
+        stop from outside, whether it was silent for long enough. A guest that
+        answers and refuses, or that could not be asked, is never stopped that
+        way. The result says "guest_silent" or "guest_refused" then. Its owner
+        also learns when the disk is gone with a VM that is gone.
 
         The Delete of a Job by a person is remembered in the VM's record until
         its clean-up ends or the Job goes on. So a pass of the background that
@@ -3253,6 +3262,7 @@ class VMProvisioner:
                 probe,
                 purge_disk=purge_disk,
                 for_good=deleted_for_good,
+                disk_may_be_gone=when_silent is not None,
             )
             if stopped and not await self._is_still_kept(
                 entity_type, job_id, identity, record
@@ -3392,7 +3402,9 @@ class VMProvisioner:
             and policy1_retention == "other"
         )
         # Its machine can still be there then, which only that stop waits for.
-        if not known and not (deleted_by_hand and stop_without_guest):
+        if not known and not (
+            deleted_by_hand and (stop_without_guest or when_silent is not None)
+        ):
             return VMTeardownResult("identity_unknown", False)
         contained = bool(
             self._db
@@ -3422,8 +3434,18 @@ class VMProvisioner:
                 return VMTeardownResult("remote_operation_busy", False)
             return None if claimed else VMTeardownResult("process_zero_unproven", False)
 
-        async def guest_not_stopped() -> VMTeardownResult:
+        async def guest_not_stopped(*, silent: bool = False) -> VMTeardownResult:
             running_too = stop_without_guest or (kept and noted is not None)
+            if (
+                when_silent is not None
+                and same_cluster
+                and not (running_too or probe.machine_absent)
+            ):
+                if not silent:
+                    return VMTeardownResult("guest_refused", False)
+                if not await when_silent():
+                    return VMTeardownResult("guest_silent", False)
+                running_too = True
             if not same_cluster or not (running_too or probe.machine_absent):
                 return VMTeardownResult("process_zero_unproven", False)
             if entity_type == "job":
@@ -3449,7 +3471,7 @@ class VMProvisioner:
 
         # Where its disk is to go too, its guest is still asked first, further down.
         if deleted_by_hand and not contained and classification != "matched":
-            return await claim_refused() or await guest_not_stopped()
+            return await claim_refused() or await guest_not_stopped(silent=True)
         if not known:
             return VMTeardownResult("identity_unknown", False)
         if classification == "completed":
@@ -3645,12 +3667,17 @@ class VMProvisioner:
                 return await guest_not_stopped()
             # Never learn a new host key from the candidate endpoint. The SSH
             # actuator authenticates the captured, controller-admitted pin.
-            retired = await retire_managed_repository_processes(
-                host=effective_ssh_host,
-                port=int(effective_ssh_port),
-                host_key_fingerprint=identity.ssh_host_key_fingerprint,
-                operation="VM managed repository process retirement",
-            )
+            silent = False
+            try:
+                retired = await retire_managed_repository_processes(
+                    host=effective_ssh_host,
+                    port=int(effective_ssh_port),
+                    host_key_fingerprint=identity.ssh_host_key_fingerprint,
+                    operation="VM managed repository process retirement",
+                    **({"silence_raises": True} if when_silent is not None else {}),
+                )
+            except WorkspaceSilent:
+                retired, silent = False, True
             if not retired:
                 if initial_ready_stop and await self._attempt_pre_ssh_positive_stop(
                     job_id, identity, parent_cleanup
@@ -3670,7 +3697,7 @@ class VMProvisioner:
                                 else {"record_deleted_status": False}
                             ),
                         )
-                return await guest_not_stopped()
+                return await guest_not_stopped(silent=silent)
         reprobe = await self._probe_vm_teardown_identity(job_id, generation)
         if (
             self._classify_captured_probe(
@@ -3874,6 +3901,7 @@ class VMProvisioner:
         *,
         purge_disk: bool,
         for_good: bool,
+        disk_may_be_gone: bool = False,
     ) -> bool | None:
         """Whether a VM that was deleted from outside has stopped.
 
@@ -3888,6 +3916,8 @@ class VMProvisioner:
         ``for_good``: a person deletes the owner for good. Only then it counts
         too that the node was removed from the cluster, for as long: Kubernetes
         asks an operator to do that for a node that never comes back.
+
+        ``disk_may_be_gone``: the caller tells the owner when its disk is gone.
         """
         if probe.disposition not in {"present", "absent"} or probe.identity is None:
             return None
@@ -3911,7 +3941,7 @@ class VMProvisioner:
             return False
         if (
             identity.rootdisk_pvc_uid is None or disk != identity.rootdisk_pvc_uid
-        ) and not (purge_disk and disk is None):
+        ) and not ((purge_disk or disk_may_be_gone) and disk is None):
             self._report_outside_stop(
                 marker["generation"],
                 "disk",
