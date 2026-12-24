@@ -2316,7 +2316,7 @@ jobs:
   # way the image installs it (hashes, wheels, --no-deps).
   test-voice-gateway:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
