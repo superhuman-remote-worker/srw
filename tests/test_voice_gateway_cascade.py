@@ -20,7 +20,9 @@ import struct
 import pytest
 import pytest_asyncio
 
-pytest.importorskip("pipecat")
+from tests._voice_venv import need_pipecat
+
+need_pipecat()
 
 import audioop  # noqa: E402 - audioop-lts, a Pipecat dependency on 3.13+
 

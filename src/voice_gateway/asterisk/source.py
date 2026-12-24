@@ -25,7 +25,6 @@ Logs carry session ids, lines and outcomes; never numbers or SIP headers.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
 import re
 import time
@@ -50,8 +49,9 @@ from voice_gateway.asterisk import (
     TRANSFER_CONTEXT,
 )
 from voice_gateway.asterisk.ari import AriClient, AriError
-from voice_gateway.asterisk.media import MEDIA_FORMAT, MediaPort, MediaServer
+from voice_gateway.asterisk.media import MEDIA_FORMAT, AsteriskPort, MediaServer
 from voice_gateway.errors import ConfigError
+from voice_gateway.media import listen_address
 from voice_gateway.session import ProtocolError
 
 if TYPE_CHECKING:
@@ -144,7 +144,7 @@ class Call:
         self.session: Session | None = None
         self.pbx: str | None = None
         self.media = self.bridge = self.dial = None
-        self.port: MediaPort | None = None
+        self.port: AsteriskPort | None = None
         # ringing -> answered <-> transferring; answered -> handed_over (the
         # dialplan bridges caller and target; the source lets go) | ended
         self.state = "ringing"
@@ -344,7 +344,7 @@ class AsteriskCallSource:
             await self.hang_up(call.caller)
             return False
         try:
-            session = self.gateway.incoming_call(call.line, headers)
+            session = self.gateway.incoming_call(call.line, headers, self)
         except ProtocolError:
             logger.error("Asterisk sent a call for unknown line %s", call.line)
             await self.hang_up(call.caller, reject_cause(480))
@@ -401,7 +401,7 @@ class AsteriskCallSource:
 
     async def answer(self, session: Session) -> None:
         call = self.call(session)
-        port = MediaPort(call.media)
+        port = AsteriskPort(call.media)
         self.media.expect(port)
         self.channels[call.media] = call
         entered = call.started(call.media)
@@ -597,20 +597,6 @@ def _text(settings: dict, name: str, default: str | None = None) -> str:
     return value.strip()
 
 
-def _listen(value: str) -> str:
-    host, _, port = value.rpartition(":")
-    try:
-        if host != "localhost":
-            ipaddress.ip_address(host.strip("[]"))
-        if not 0 < int(port) < 65536:
-            raise ValueError
-    except ValueError:
-        raise ConfigError(
-            "source.media_listen must be an IP address (or localhost) and port"
-        ) from None
-    return value
-
-
 def asterisk_kind(settings: dict, base: Path) -> Callable[[], AsteriskCallSource]:
     """The ``asterisk`` source kind: checks its settings, reads its secret."""
     allowed = {
@@ -659,12 +645,14 @@ def asterisk_kind(settings: dict, base: Path) -> Callable[[], AsteriskCallSource
         if type(value) not in (int, float) or not low <= value <= high:
             raise ConfigError(f"source.{name} must be a number from {low} to {high}")
         timeouts[name] = value
+    media_listen = _text(settings, "media_listen", "127.0.0.1:18441")
+    listen_address(media_listen, "source.media_listen")
     parsed = AsteriskSettings(
         ari_url=ari_url,
         ari_user=_text(settings, "ari_user"),
         password=password,
         app=_text(settings, "app", DEFAULT_APP),
-        media_listen=_listen(_text(settings, "media_listen", "127.0.0.1:18441")),
+        media_listen=media_listen,
         media_connection=_text(settings, "media_connection", DEFAULT_MEDIA_CONNECTION),
         media_timeout_s=float(timeouts["media_timeout_s"]),
         dial_timeout_s=int(timeouts["dial_timeout_s"]),
