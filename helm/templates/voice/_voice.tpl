@@ -55,6 +55,73 @@ rendered configs and the checks both components share.
 {{- if and .Values.voiceGateway.enabled .Values.voiceGateway.catalog.seed -}}true{{- end -}}
 {{- end }}
 
+{{/*
+The model servers behind the cascade profiles as catalog endpoints, one per
+address and key, each with the models it serves there: a YAML mapping `servers`.
+So a user can put a voice together from the models an installed one speaks with.
+The rows are marked "only for voices" and carry the server's own facts; a stage's
+key is its profileSecrets mount, injected into the seed Job as `env`.
+*/}}
+{{- define "srw.voiceStageServers" -}}
+{{- $gateway := .Values.voiceGateway -}}
+{{- $mounts := dict -}}
+{{- range $gateway.profileSecrets -}}
+{{- $_ := set $mounts (printf "/run/srw-voice/profiles/%s" .name) . -}}
+{{- end -}}
+{{- $capabilities := dict "stt" "whisper" "llm" "chat" "tts" "tts" -}}
+{{- $facts := dict "stt" (list) "llm" (list "note_role" "prewarm") "tts" (list "response_format" "sample_rate") -}}
+{{- $servers := list -}}
+{{- $places := dict -}}
+{{- $taken := dict -}}
+{{- range $profile, $voice := $gateway.profiles -}}
+{{- if eq (toString $voice.engine) "cascade" -}}
+{{- range $stage := list "stt" "llm" "tts" -}}
+{{- $part := index $voice $stage | default dict -}}
+{{- $id := printf "%s-voice" (toString $part.model) -}}
+{{- if and $part.base_url $part.model (not (hasKey $taken $id)) -}}
+{{- $_ := set $taken $id true -}}
+{{- $own := dict "only" true -}}
+{{- range concat (list "timeout_secs" "max_talks") (index $facts $stage) -}}
+{{- if hasKey $part . -}}
+{{- $_ := set $own . (index $part .) -}}
+{{- end -}}
+{{- end -}}
+{{- $params := dict "live_voice" $own -}}
+{{- if eq (toString $part.api) "elevenlabs" -}}
+{{- $_ := set $params "provider" "elevenlabs" -}}
+{{- end -}}
+{{- if and (eq $stage "tts") $part.voice (not (contains "/" (toString $part.voice))) -}}
+{{- $_ := set $params "voice" (toString $part.voice) -}}
+{{- end -}}
+{{- if and (eq $stage "llm") $part.extra_body -}}
+{{- $_ := set $params "request_fields" $part.extra_body -}}
+{{- end -}}
+{{- $row := dict "id" $id "servedModelId" (toString $part.model) "displayName" (printf "%s (voice)" $part.model) "capabilities" (list (index $capabilities $stage)) "params" $params "enabled" true -}}
+{{- if and (eq $stage "llm") $part.context_window -}}
+{{- $_ := set $row "contextWindow" (int $part.context_window) -}}
+{{- end -}}
+{{- $address := trimSuffix "/" (toString $part.base_url) -}}
+{{- $file := toString ($part.api_key_file | default "") -}}
+{{- $place := printf "%s %s" $address $file -}}
+{{- if not (hasKey $places $place) -}}
+{{- $label := printf "Voice models at %s" (regexReplaceAll "^https?://" $address "") -}}
+{{- $server := dict "label" (ternary $label (printf "%s (%s)" $label (base $file)) (eq $file "")) "baseUrl" $address "models" (list) -}}
+{{- with index $mounts $file -}}
+{{- $_ := set $server "apiKeyEnv" (printf "SEED_VOICE_STAGE_%d_API_KEY" (len $servers)) -}}
+{{- $_ := set $server "secret" (dict "name" .secretName "key" .key) -}}
+{{- end -}}
+{{- $_ := set $places $place $server -}}
+{{- $servers = append $servers $server -}}
+{{- end -}}
+{{- $server := index $places $place -}}
+{{- $_ := set $server "models" (append $server.models $row) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- dict "servers" $servers | toYaml -}}
+{{- end }}
+
 {{/* The connector driver a phone line runs, as its pods' srw.io/driver label. */}}
 {{- define "srw.voiceDriverLabel" -}}
 srw.gpt-live-sip_v1

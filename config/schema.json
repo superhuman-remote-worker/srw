@@ -3009,7 +3009,8 @@
                 "server"
               ],
               "default": "off",
-              "description": "server: send nothing about it."
+              "description": "server: send nothing about it.",
+              "x-srw-group": "Advanced"
             },
             "temperature": {
               "type": "number",
@@ -3019,7 +3020,8 @@
             "top_p": {
               "type": "number",
               "minimum": 0.01,
-              "maximum": 1
+              "maximum": 1,
+              "x-srw-group": "Advanced"
             },
             "top_k": {
               "type": "integer",
@@ -3031,7 +3033,7 @@
               "minimum": 16,
               "maximum": 4096,
               "default": 300,
-              "x-srw-group": "Advanced"
+              "description": "The longest reply, in tokens."
             }
           },
           "additionalProperties": false,

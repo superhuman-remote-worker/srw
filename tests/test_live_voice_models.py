@@ -185,9 +185,7 @@ class TestSettings:
     async def test_elevenlabs_needs_a_voice(self):
         catalog = Catalog(ELEVEN["rows"])
         catalog.rows["tts"]["params_json"].pop("voice")
-        assert "name its voice (engine.tts.voice)" in await refusal(
-            ELEVEN, catalog=catalog
-        )
+        assert "name its voice. ElevenLabs" in await refusal(ELEVEN, catalog=catalog)
 
     @pytest.mark.asyncio
     async def test_the_voices_own_name_wins_over_the_rows(self):

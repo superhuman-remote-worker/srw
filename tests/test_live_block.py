@@ -12,7 +12,7 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator
 
-from shared.live_voice import engine_schema, finished_engine
+from shared.live_voice import check_engine, engine_schema, finished_engine
 from shared.manifests import parse_documents, validate_documents
 from shared.runtime.core.subagent_roster import LiveEntryError, validate_roster_fragment
 from shared.runtime.live.live_block import (
@@ -54,6 +54,32 @@ class TestTheDocumentedVoice:
         voice = validate_voice_expert(document["spec"]["runtime"]["config"]["config"])
         assert voice.engine == {"model": "gpt-live-1", "voice": "marin"}
         assert voice.prompt.startswith("Speak slowly")
+
+    def test_the_example_of_three_models_is_a_voice(self):
+        """With the settings its models' formats have, and the same as in the API
+        guide."""
+        root = Path(__file__).resolve().parents[1]
+        [document] = parse_documents(
+            (root / "examples/manifests/voice-of-three-models.yaml").read_text()
+        )
+        voice = validate_voice_expert(document["spec"]["runtime"]["config"]["config"])
+        formats = {
+            "stt": {"api": "openai-transcriptions"},
+            "llm": {"api": "openai-chat"},
+            "tts": {"api": "elevenlabs"},
+        }
+        assert check_engine(voice.engine, formats) == voice.engine
+        guide = (root / "docs/api.md").read_text()
+        [documented] = [
+            yaml.safe_load(block)
+            for block in re.findall(r"```yaml\n(.*?)```", guide, re.S)
+            if "stt:" in block
+        ]
+        short = validate_voice_expert(documented)
+        assert check_engine(short.engine, formats) == short.engine
+        assert list(engine_models({"engine": short.engine})) == list(
+            engine_models({"engine": voice.engine})
+        )
 
     def test_the_documented_live_job_names_it(self):
         """The fragment in the manifest guide, completed to a whole Job."""

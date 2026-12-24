@@ -116,10 +116,10 @@ SETTINGS: dict[str, dict[str, dict]] = {
         ),
         "elevenlabs": _object(
             {
-                "stability": _number(0, 1, **ADVANCED),
-                "similarity_boost": _number(0, 1, **ADVANCED),
+                "stability": _number(0, 1),
+                "similarity_boost": _number(0, 1),
                 "speed": _number(0.7, 1.2),
-                "style": _number(0, 1, **ADVANCED),
+                "style": _number(0, 1),
                 "use_speaker_boost": {"type": "boolean", **ADVANCED},
                 "clone_strength": _number(0, 1, **ADVANCED),
                 "apply_text_normalization": {

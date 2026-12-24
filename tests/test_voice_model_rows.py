@@ -92,7 +92,7 @@ class TestARow:
 def test_every_fact_is_a_field_of_the_message():
     """A fact with another name would be saved and then refused in every talk."""
     for stage, capability in (("stt", "whisper"), ("llm", "chat"), ("tts", "tts")):
-        for message in PUSH_SCHEMA["properties"][stage]["oneOf"]:
+        for message in PUSH_SCHEMA["oneOf"][0]["properties"][stage]["oneOf"]:
             facts = set(row_schema([capability])["properties"]) - {"only"}
             assert facts <= set(message["properties"])
 
