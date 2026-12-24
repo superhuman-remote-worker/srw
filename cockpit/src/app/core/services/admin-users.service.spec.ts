@@ -1,4 +1,4 @@
-import {beforeAll, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 import {
   CUSTOM_ELEMENTS_SCHEMA,
   Injector,
@@ -13,7 +13,7 @@ import {
 import {HttpClient} from '@angular/common/http';
 import {TestBed} from '@angular/core/testing';
 import {TranslocoPipe, TranslocoTestingModule} from '@jsverse/transloco';
-import {of, Subject, throwError} from 'rxjs';
+import {NEVER, of, Subject, throwError} from 'rxjs';
 import {AdminUsersService} from './admin-users.service';
 import {NotificationService} from './notification.service';
 import {McpServerQuestionsSetting, SnapshotRetentionSettings, User} from '../models/api.model';
@@ -342,6 +342,7 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
     // The ui components use external styleUrls.
     await ɵresolveComponentResources(() => Promise.resolve(''));
   });
+  afterEach(() => vi.useRealTimers());
 
   function render(stored: SnapshotRetentionSettings | null = RETENTION, lang: 'en' | 'de' = 'en') {
     let row = stored;
@@ -442,7 +443,9 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
 
   // '1.000' is a thousand to a person who writes German, and 1 to Number(). A
   // number field empties itself at '1.', and the rest, '000', is saved as 0.
-  it.each(['', ' ', '-1', '-120', '3651', '1.5', '1,5', '1.000', '2.500', '1 000', '1e2', 'abc', '30d'])(
+  it.each([
+    '', ' ', '-1', '-120', '3651', '1.5', '1,5', '1.000', '1,000', '2.500', '1 000', '1e2', '1e3', 'abc', '30d',
+  ])(
     'does not save %j, and leaves it in the field with the reason',
     (raw) => {
       const {enter, put, confirms, field, card} = render();
@@ -590,6 +593,33 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
     fixture.detectChanges();
     expect(field('job').readOnly).toBe(false);
     expect(field('job').value).toBe('120');
+  });
+
+  it('gives up on a request without an answer, and then sends the next one', () => {
+    vi.useFakeTimers();
+    const {fixture, enter, get, put, field, text} = render({...RETENTION, ended_session_days: 30});
+    const wait = (ms: number) => {
+      vi.advanceTimersByTime(ms);
+      fixture.detectChanges();
+    };
+    const answer = new Subject<SnapshotRetentionSettings>();
+    get.mockReturnValueOnce(NEVER as never);
+    put.mockReturnValueOnce(answer as never);
+    enter('job', '120');
+    enter('session', '0');
+    wait(14_999);
+    expect(put).not.toHaveBeenCalled();
+    wait(1);
+    expect(text()).toContain(en.admin.snapshotRetention.saveFailed);
+    expect(field('job').value).toBe('90');
+    expect(bodies(put)).toEqual([{ended_session_days: 0}]);
+    // Its own time began with its turn, not while it waited.
+    wait(14_000);
+    expect(field('session').readOnly).toBe(true);
+    answer.next(RETENTION);
+    answer.complete();
+    fixture.detectChanges();
+    expect([field('session').readOnly, field('session').value]).toEqual([false, '0']);
   });
 
   it('has every string in both languages', () => {

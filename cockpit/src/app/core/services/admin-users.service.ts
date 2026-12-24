@@ -1,6 +1,6 @@
 import {inject, Injectable, signal} from '@angular/core';
 import {HttpClient} from '@angular/common/http';
-import {catchError, concatMap, defer, EMPTY, Observable, of, Subject, tap} from 'rxjs';
+import {catchError, concatMap, defer, EMPTY, Observable, of, Subject, tap, timeout} from 'rxjs';
 import {
   McpServerQuestionsChoice,
   McpServerQuestionsSetting,
@@ -162,13 +162,15 @@ export class AdminUsersService {
 
   /** Send a request about the retention once the one before it has answered.
    *  Every answer holds both numbers, so an old one that arrives late would put
-   *  a replaced number back on the page. */
+   *  a replaced number back on the page. A request without an answer fails
+   *  after 15 s of its own turn: it must not hold back the saves behind it. */
   private retentionRequest(
     send: () => Observable<SnapshotRetentionSettings>,
   ): Observable<SnapshotRetentionSettings> {
     return new Observable((caller) => {
       this.retentionRequests.next(
         defer(send).pipe(
+          timeout(15_000),
           tap((row) => this.snapshotRetention.set(row)),
           tap(caller),
         ),

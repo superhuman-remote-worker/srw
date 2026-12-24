@@ -1350,7 +1350,7 @@
     },
     "snapshotRetention": {
       "title": "Wie lange gespeicherte Arbeitsbereiche aufbewahrt werden",
-      "hint": "Die Frist beginnt, wenn der Arbeitsbereich zuletzt gespeichert wurde oder die Arbeit endete, je nachdem, was später war. Bei 0 werden sie für immer aufbewahrt. Entfernte Dateien bleiben noch sieben Tage im Snapshot-Speicher.",
+      "hint": "Die Frist beginnt, wenn der Arbeitsbereich zuletzt gespeichert wurde oder die Arbeit endete, je nachdem, was später war. Bei 0 werden die Dateien für immer aufbewahrt. Entfernte Dateien bleiben noch sieben Tage im Snapshot-Speicher.",
       "endedJobDays": "Beendete Jobs (Tage)",
       "endedSessionDays": "Beendete Sitzungen (Tage)",
       "endedSessionDaysHint": "Eine beendete Sitzung ohne Volume braucht diese Dateien, um fortgesetzt zu werden.",
