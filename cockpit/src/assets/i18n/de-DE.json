@@ -1696,7 +1696,7 @@
           },
           "private": {
             "title": "Nicht freigegebene Stimmen: {{n}}",
-            "how": "Hier kann nur eine Stimme stehen, die alle verwenden dürfen. Öffnen Sie eine und schalten Sie „Für alle freigeben“ ein."
+            "how": "Hier kann nur eine Stimme stehen, die alle verwenden dürfen. Öffnen Sie eine und schalten Sie „Für alle freigeben“ ein. Private Stimmen anderer Personen stehen hier nicht."
           }
         },
         "kind": {
@@ -4186,7 +4186,7 @@
       "llm": {
         "thinking": {
           "label": "Nachdenken vor der Antwort",
-          "hint": "Mit Nachdenken kommt die Antwort später.",
+          "hint": "Mit Nachdenken kommt die Antwort später. „Wie der Server eingestellt ist“ sendet nichts dazu: richtig für einen Server, der das Nachdenken schon abgeschaltet hat, zum Beispiel llama.cpp mit --reasoning-budget 0.",
           "options": {
             "off": "Aus",
             "on": "An",

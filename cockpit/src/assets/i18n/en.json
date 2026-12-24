@@ -1696,7 +1696,7 @@
           },
           "private": {
             "title": "Voices that aren't shared: {{n}}",
-            "how": "Only a voice that everybody may use can stand here. Open one and switch on “Share with everybody”."
+            "how": "Only a voice that everybody may use can stand here. Open one and switch on “Share with everybody”. Other people's private voices aren't listed."
           }
         },
         "kind": {
@@ -4186,7 +4186,7 @@
       "llm": {
         "thinking": {
           "label": "Thinking before the answer",
-          "hint": "With thinking the answer comes later.",
+          "hint": "With thinking the answer comes later. “As its server is set” sends nothing about it: right for a server that already has thinking off, such as llama.cpp with --reasoning-budget 0.",
           "options": {
             "off": "Off",
             "on": "On",
