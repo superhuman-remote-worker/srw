@@ -62,6 +62,12 @@ JOURNAL_KINDS = frozenset(
 )
 
 
+#: The ``error`` code (and the engine's own close reason) of a talk that ended
+#: because its voice failed; browser_live_talk.md §4.11. Its message is
+#: ``<stage>: <status>``. Every other code is an error the talk outlived.
+VOICE_FAILED = "voice_failed"
+
+
 class Speaker(StrEnum):
     CALLER = "caller"
     ASSISTANT = "assistant"
@@ -90,6 +96,15 @@ class CloseReason(StrEnum):
     UNKNOWN = "unknown"
     # The pod could not re-attach the sideband for 30 s (404/409).
     RECORDER_LOST = "recorder_lost"
+    # The pod hung up after ``idle_hangup_s`` without a word.
+    IDLE = "idle"
+
+
+#: What an agent is told about :attr:`CloseReason.IDLE`.
+IDLE_END = (
+    "Nobody spoke any more, so the line ended the session. That is a normal end, "
+    "not a fault."
+)
 
 
 @dataclass(frozen=True)

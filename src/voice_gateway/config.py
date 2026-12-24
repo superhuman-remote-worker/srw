@@ -39,6 +39,9 @@ class Config:
     sources: tuple[dict, ...] = ({"kind": "scripted"},)
     # Relative secret files in ``sources`` resolve against the config file.
     base_dir: Path = Path(".")
+    # Talks at once in the whole gateway, beside each model server's own
+    # ``max_talks`` (places.py); None: no limit.
+    max_sessions: int | None = None
 
     @property
     def source(self) -> dict:
@@ -105,6 +108,7 @@ def load_config(path: str | Path) -> Config:
         "webhook_verify_ssl",
         "source",
         "sources",
+        "max_sessions",
     }
     if raw.keys() - allowed:
         raise ConfigError("config contains unknown fields")
@@ -203,6 +207,9 @@ def load_config(path: str | Path) -> Config:
     for name in profiles:
         _text(name, "profile name")
     build_engines(profiles, path.parent)
+    max_sessions = raw.get("max_sessions")
+    if max_sessions is not None and (type(max_sessions) is not int or max_sessions < 1):
+        raise ConfigError("max_sessions must be an integer from 1 (empty: no limit)")
     # Imported here: a source imports the session, which imports this module.
     from voice_gateway.sources import build_sources
 
@@ -218,4 +225,5 @@ def load_config(path: str | Path) -> Config:
         _boolean(raw, "webhook_verify_ssl", True),
         sources,
         path.parent.absolute(),
+        max_sessions,
     )

@@ -641,7 +641,13 @@ def test_an_address_and_further_origins_can_be_named(tmp_path):
     docs = _docs(tmp_path, _merge(PAGES_ONLY, {"voiceGateway": {"audioSocket": named}}))
     (pages,) = _config(docs)["sources"]
     assert pages["public_url"] == named["publicUrl"]
-    assert pages["allowed_origins"][1:] == named["allowedOrigins"]
+    own, *further = pages["allowed_origins"]
+    assert further == named["allowedOrigins"]
+    # The Cockpit's own origin named once more is still one entry.
+    named = {**named, "allowedOrigins": [own, *further]}
+    docs = _docs(tmp_path, _merge(PAGES_ONLY, {"voiceGateway": {"audioSocket": named}}))
+    (pages,) = _config(docs)["sources"]
+    assert pages["allowed_origins"] == [own, *further]
 
 
 def _line(**changes) -> dict:

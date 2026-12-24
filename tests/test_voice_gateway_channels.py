@@ -31,8 +31,10 @@ from voice_gateway.asterisk.source import AsteriskCallSource, AsteriskSettings
 from voice_gateway.audio_socket import SocketPort, SocketSettings, SocketSource
 from voice_gateway.config import Config, Line
 from voice_gateway.interfaces import FRAME_BYTES
+from voice_gateway.places import Places
 from voice_gateway.scripted import ScriptedCallSource
 from voice_gateway.server import Gateway
+from voice_gateway.session import ProtocolError
 
 KEY = "gateway-test-key"
 ACCEPT = {
@@ -102,6 +104,16 @@ class Talker:
         self.stopped.set()
 
 
+class Voice:
+    """A profile whose voice needs model servers with so many places."""
+
+    def __init__(self, channel: Channel, *servers):
+        self.channel, self.servers = channel, servers
+
+    def __call__(self) -> Talker:
+        return self.channel.talker()
+
+
 class Channel:
     """The far side of one source, and the gateway around it."""
 
@@ -167,6 +179,14 @@ class Channel:
     async def ready(self) -> None:
         pass
 
+    def voices(self, **servers) -> None:
+        """Give the gateway these profiles instead of the one without limits."""
+        gateway = self.gateway
+        gateway.engines.clear()
+        for name, needs in servers.items():
+            gateway.engines[name] = Voice(self, *needs)
+        gateway.places = Places(gateway.engines, gateway.sessions)
+
     async def post(self, session, action: str, body: dict | None = None):
         return await self.api.post(
             f"/v1/live/sessions/{session.id}/{action}", json=body or {}
@@ -197,6 +217,10 @@ class Channel:
         raise NotImplementedError
 
     async def ring(self, name: str = "a"):
+        raise NotImplementedError
+
+    async def busy(self) -> bool:
+        """Ring while no place is free: whether the far side is told so."""
         raise NotImplementedError
 
     async def connect(self, session) -> None:
@@ -260,6 +284,15 @@ class Phone(Channel):
         await until(lambda: len(self.webhooks) > before)
         return self.gateway.sessions[self.webhooks[-1]["data"]["session_id"]]
 
+    async def busy(self):
+        await self.asterisk.incoming("caller-late")
+        # Hangup cause 17 is the busy tone.
+        return await until(
+            lambda: self.asterisk.made(
+                "DELETE", "/channels/caller-late", reason_code=17
+            )
+        )
+
     async def connect(self, session):  # Asterisk connected during the accept
         self.listen(session, self.asterisk.media[f"{session.id}-media"])
 
@@ -303,6 +336,7 @@ class Page(Channel):
 
     def __init__(self, **settings):
         super().__init__()
+        self.tickets: dict[str, str] = {}
         self.settings = {
             "connect_timeout_s": 0.6,
             "silence_timeout_s": 30.0,
@@ -322,12 +356,18 @@ class Page(Channel):
         response = await self.api.post("/v1/live/sessions", json=self.body)
         assert response.status == 201, await response.text()
         self.offer = await response.json()
+        self.tickets[self.offer["session_id"]] = self.offer["ticket"]
         return self.gateway.sessions[self.offer["session_id"]]
+
+    async def busy(self):
+        response = await self.api.post("/v1/live/sessions", json=self.body)
+        error = (await response.json())["error"]
+        return (response.status, error["code"]) == (409, "busy")
 
     async def connect(self, session):
         port = self.pages.runner.addresses[0][1]
         ws = await self.http.ws_connect(f"ws://127.0.0.1:{port}/live-audio")
-        ticket = self.pages.ports[session.id].ticket
+        ticket = self.tickets[session.id]
         await ws.send_json({"type": "hello", "version": 1, "ticket": ticket})
         self.listen(session, ws)
         await until(lambda: self.told[session.id])
@@ -386,6 +426,11 @@ class Scripted(Channel):
 
     async def ring(self, name="a"):
         return self.gateway.incoming_call("bench", [])
+
+    async def busy(self):
+        with pytest.raises(ProtocolError) as refused:
+            self.gateway.incoming_call("bench", [])
+        return (refused.value.status, refused.value.code) == (409, "busy")
 
     async def leave(self, session):
         async with session.lock:
@@ -547,6 +592,32 @@ async def case_two_at_once_stay_apart(channel):
     assert b.state == "active"
     await channel.send(b, second)
     await until(lambda: len(channel.heard[b.id]) >= 2 * len(second))
+
+
+async def case_a_full_voice_is_busy_at_once(channel):
+    channel.voices(talker=[("http://gpu.example/v1", 1)])
+    first = await talk(channel)
+    told, open_ = len(channel.webhooks), set(channel.gateway.sessions)
+    assert await channel.busy()
+    # SRW starts no job for it, and the first talk is not disturbed.
+    await asyncio.sleep(0.1)
+    assert len(channel.webhooks) == told
+    assert set(channel.gateway.sessions) == open_ and first.state == "active"
+    # Whatever ends a talk gives its place back.
+    await channel.leave(first)
+    await asyncio.wait_for(first.closed.wait(), 1)
+    await talk(channel, "b")
+
+
+async def case_a_voice_named_by_the_accept_may_be_full(channel):
+    channel.voices(talker=[("http://gpu.example/v1", 1)], other=[])
+    first = await talk(channel, "a")
+    second = await channel.ring("b")  # it could still be the other voice
+    response = await channel.post(second, "accept", ACCEPT)
+    assert response.status == 409
+    assert (await response.json())["error"]["code"] == "busy"
+    assert second.state == "closed" and second.reject_status == 486
+    assert first.state == "active" and len(channel.talkers) == 1
 
 
 async def case_unknown_messages_change_nothing(channel):

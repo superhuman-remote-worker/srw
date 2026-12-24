@@ -1606,21 +1606,22 @@ class SubagentRuntime:
                 # The voice subagent failed: the job has lost its session.
                 ended = "the voice subagent failed"
             if ended is not None:
-                self._live_session_over(ended)
+                self._live_session_over(ended, getattr(driver, "failure", None))
         await self._notify_changed()
 
-    def _live_session_over(self, reason: str) -> None:
+    def _live_session_over(self, reason: str, failure: Optional[str] = None) -> None:
         """The job's own session ended: its phase ends for the strategic one.
 
         Before the wake-up of ``wait_agent``, so the ``check_todos`` after
         that tool call already finds the request. Only the primary session's
         voice subagent does this (a hang-up, the line's maximum duration,
         ``stop_agent``, a session that failed or never connected, a voice
-        subagent that failed); a detach never does.
+        subagent that failed); a detach never does. ``failure`` says why the
+        session failed instead of ending: the job then ends with it.
         """
         end = getattr(self.parent_context, "end_live_session", None)
         if callable(end):
-            end(reason)
+            end(reason, failure=failure)
             return
         replan = getattr(self.parent_context, "request_replan", None)
         if callable(replan):

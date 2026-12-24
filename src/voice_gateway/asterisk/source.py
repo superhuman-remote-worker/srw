@@ -345,7 +345,10 @@ class AsteriskCallSource:
             return False
         try:
             session = self.gateway.incoming_call(call.line, headers, self)
-        except ProtocolError:
+        except ProtocolError as exc:
+            if exc.code == "busy":
+                await self.hang_up(call.caller, reject_cause(486))
+                return False
             logger.error("Asterisk sent a call for unknown line %s", call.line)
             await self.hang_up(call.caller, reject_cause(480))
             return False

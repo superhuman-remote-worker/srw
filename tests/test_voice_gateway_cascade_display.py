@@ -7,6 +7,8 @@ whose fake servers and call it uses.
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 
 import pytest
 
@@ -17,10 +19,15 @@ need_pipecat()
 from tests.test_voice_gateway_cascade import (  # noqa: E402, F401
     FILLER,
     GREETING,
+    INSTRUCTIONS,
+    Call,
+    CascadeEngine,
+    EnergyVAD,
     call,
     fakes,
     tone,
 )
+from tests.test_voice_gateway_meeting import KEY, Meeting, MeetingPage, make_talk  # noqa: E402
 
 
 class Shown:
@@ -122,3 +129,126 @@ async def test_a_tap_in_silence_changes_nothing(call, fakes, shown):  # noqa: F8
     call.port.say(tone(1.0))
     await call.until(lambda: "Ja, bitte?" in call.transcripts("assistant"))
     assert call.session.state == "active"
+
+
+@pytest.mark.asyncio
+async def test_a_page_holds_a_talk_with_the_cascade(fakes):  # noqa: F811
+    """The whole way: the client written from the docs, the audio socket, the
+    pipeline and its three servers."""
+    settings = Call(fakes, fakes.base).settings
+    fakes.ms_per_char = 60
+    fakes.word_delay = 0.05
+    fakes.stt_texts = ["Wann gibt es Frühstück?", "Danke."]
+    fakes.llm_replies = [
+        "Das Frühstück gibt es von halb sieben bis halb elf im Wintergarten. "
+        "Am Wochenende gibt es das Frühstück sogar bis elf Uhr für alle Gäste.",
+        "Gern geschehen.",
+    ]
+    meeting = await Meeting().open()
+    meeting.gateway.engines["talker"] = lambda: CascadeEngine(settings, vad=EnergyVAD())
+    try:
+        talk = await make_talk(meeting.http, meeting.address, KEY)
+        session = meeting.gateway.sessions[talk["session_id"]]
+        accept = {
+            "type": "live",
+            "model": "talker",
+            "instructions": INSTRUCTIONS,
+            "audio": {"output": {"voice": "marin"}},
+            "delegation": {"type": "client"},
+        }
+
+        async def until(check):
+            while not check():
+                await asyncio.sleep(0.02)
+
+        async with asyncio.timeout(40), MeetingPage(meeting.http, talk) as page:
+            response = await meeting.post(session, "accept", {"session": accept})
+            assert response.status == 200
+            await page.ready.wait()
+            driver = await meeting.api.ws_connect(
+                f"/v1/live/sessions/{session.id}/attach"
+            )
+            await driver.send_json(
+                {
+                    "type": "session.instructions.append",
+                    "event_id": "greeting",
+                    "content": GREETING,
+                }
+            )
+            words = len("Guten Tag, hier ist das Hotel.") * fakes.ms_per_char
+            await until(lambda: page.played_ms >= words)
+            assert page.said == [("assistant", "Guten Tag, hier ist das Hotel.")]
+            await until(lambda: page.state == "listening")
+
+            page.speak("guest", tone(1.0))
+            await until(lambda: len(page.said) == 3)
+            assert page.said[1] == ("user", "Wann gibt es Frühstück?")
+            await until(lambda: page.state == "speaking")
+            assert page.states[-2:] == ["thinking", "speaking"]
+            await asyncio.sleep(1.5)
+            await page.tap()
+            await until(lambda: page.flushes)
+            await until(lambda: page.state == "listening")
+            heard = page.played_ms
+            await asyncio.sleep(0.5)
+            assert page.played_ms == heard
+
+            page.speak("guest", tone(1.0))
+            await until(lambda: ("assistant", "Gern geschehen.") in page.said)
+            # What the voice believes was heard is what the page has played.
+            said = [
+                m["content"]
+                for m in fakes.llm_requests[1]["messages"]
+                if m["role"] == "assistant" and m.get("content")
+            ]
+            assert said[-1].startswith("Das Frühstück gibt es")
+            assert said[-1].endswith(" …") and "Wochenende" not in said[-1]
+            await page.leave()
+            assert (page.reason, page.close_code) == ("remote_hangup", 1000)
+            assert page.errors == []
+    finally:
+        await meeting.close()
+
+
+STARTING = """
+import asyncio, sys, time
+from aiohttp import web
+from voice_gateway.config import Config
+from voice_gateway.engines import build_engines
+from voice_gateway.server import Gateway
+
+ENGINE = "voice_gateway.engines.cascade.engine"
+stage = {"base_url": "http://127.0.0.1:9/v1", "model": "m"}
+profiles = {
+    "local": {"engine": "cascade", "stt": stage, "llm": stage,
+              "tts": {**stage, "voice": "v"}}
+}
+
+async def main():
+    gateway = Gateway(Config("127.0.0.1", 1, (b"k",), "http://127.0.0.1:9", {}, profiles))
+    assert "pipecat" not in sys.modules  # a config check stays light
+    beats = 0
+
+    async def beat():
+        nonlocal beats
+        while True:
+            await asyncio.sleep(0.01)
+            beats += 1
+
+    task = asyncio.create_task(beat())
+    runner = web.AppRunner(gateway.app)
+    await runner.setup()
+    assert ENGINE in sys.modules
+    assert beats >= 5, beats
+    task.cancel()
+    await runner.cleanup()
+
+asyncio.run(main())
+"""
+
+
+def test_the_pipeline_is_loaded_when_the_gateway_starts():
+    done = subprocess.run(
+        [sys.executable, "-c", STARTING], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr

@@ -21,6 +21,7 @@ from voice_gateway.audio_socket import SocketSource, call_headers
 from voice_gateway.config import Config
 from voice_gateway.engines import build_engines
 from voice_gateway.interfaces import CallSource, Engine
+from voice_gateway.places import Places
 from voice_gateway.scripted import ScriptedCallSource
 from voice_gateway.session import ProtocolError, Session
 from voice_gateway.sources import build_sources
@@ -120,6 +121,7 @@ class Gateway:
         )
         self.usage_interval_s = usage_interval_s
         self.sessions: dict[str, Session] = {}
+        self.places = Places(self.engines, self.sessions, config.max_sessions)
         self.tasks: set[asyncio.Task] = set()
         self.sockets: set[web.WebSocketResponse] = set()
         self.http: aiohttp.ClientSession | None = None
@@ -157,6 +159,11 @@ class Gateway:
             timeout=aiohttp.ClientTimeout(total=5)
         ) as http:
             self.http = http
+            # Before the first call, and beside the event loop: importing an
+            # engine takes most of a second.
+            for engine in self.engines.values():
+                if (preload := getattr(engine, "preload", None)) is not None:
+                    await asyncio.to_thread(preload)
             # A source with connections of its own (Asterisk, the audio
             # socket) runs alongside the app; the scripted source has nothing
             # to start.
@@ -223,10 +230,12 @@ class Gateway:
         source: CallSource | None = None,
         *,
         session_id: str | None = None,
+        model: str | None = None,
     ) -> Session:
         """Source ingress: publish an incoming real or scripted call. SRW
         learns of it over its line's webhook; without a line whoever created
-        the call tells SRW."""
+        the call tells SRW. Without a free place at the voice's servers the
+        call is refused as ``busy`` and SRW never hears of it."""
         line = None
         if line_name is not None:
             line = self.config.lines.get(line_name)
@@ -240,7 +249,9 @@ class Gateway:
             replay_window_s=self.replay_window_s,
             record=self.config.test_control,
             session_id=session_id,
+            admit=self.places.take,
         )
+        self.places.take(session, model)
         self.sessions[session.id] = session
         logger.info(
             "call %s ringing on %s",
@@ -355,7 +366,8 @@ class Gateway:
         With ``line`` the session is a call on that line and its webhook goes
         out, so SRW starts the job by itself; without it the creator does. A
         creator that names the ``session_id`` may ask again: the talk and its
-        ticket stay the same until a page has used it."""
+        ticket stay the same until a page has used it. ``model``, the profile
+        the accept will name, makes sure of its place now instead of then."""
         if self.socket is None:
             raise ProtocolError(
                 404, "no_audio_socket", "This gateway has no audio socket."
@@ -396,12 +408,18 @@ class Gateway:
             raise ProtocolError(
                 400, "invalid_caller", f"caller must be 1 to {MAX_CALLER} characters"
             )
+        model = body.get("model")
+        if model is not None and (
+            not isinstance(model, str) or model not in self.engines
+        ):
+            raise ProtocolError(400, "model_not_found", "unknown model profile")
         return self.offer(
             self.incoming_call(
                 line,
                 [] if line is None else call_headers(line, caller),
                 self.socket,
                 session_id=session_id,
+                model=model,
             )
         )
 
