@@ -13,11 +13,12 @@ import logging
 import pytest
 import pytest_asyncio
 from aiohttp import web
-from loguru import logger as pipecat_logger
 
 from tests._voice_venv import need_pipecat
 
 need_pipecat()
+
+from loguru import logger as pipecat_logger  # noqa: E402
 
 from tests import test_voice_gateway_cascade as cascade  # noqa: E402
 from tests.test_voice_gateway_cascade import INSTRUCTIONS, Call, tone  # noqa: E402
