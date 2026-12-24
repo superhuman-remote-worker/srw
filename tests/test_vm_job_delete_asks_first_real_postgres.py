@@ -324,6 +324,29 @@ async def test_a_vm_that_was_never_made_does_not_hide_the_disk(charged_db, monke
     await db.refuse_a_delete_that_cannot_finish(str(owner))
 
 
+@pytest.mark.asyncio
+async def test_a_job_that_went_on_after_an_unfinished_delete_loses_nothing(
+    charged_db, monkeypatch, tmp_path
+):
+    """The Delete had purged the disk and died before the row. After the Resume
+    PostgreSQL does not say "no proof" but raises."""
+    db = charged_db
+    owner, controller, _reconciler = await _kept_by_the_dispatcher(
+        db, monkeypatch, "paused", charged=True
+    )
+    person = Person(db, controller, owner)
+    with monkeypatch.context() as killed:
+        killed.setattr(db, "delete_job", AsyncMock(side_effect=Killed))
+        with contextlib.suppress(Killed):
+            await person.click()
+    assert not controller.disk_present
+    assert await _resume(db, owner, tmp_path) == "queued"
+    await _has_talked(db, owner)
+    person.took.clear()
+
+    await person.is_refused(NEEDS_AN_UPDATE)
+
+
 # --- a Resume during the Delete ----------------------------------------------
 
 
@@ -413,6 +436,25 @@ async def test_a_job_that_is_resumed_when_its_vm_is_gone_keeps_the_rest(
     assert person.took == [] and await _conversation(db, owner) == 1
 
 
+@pytest.mark.asyncio
+async def test_a_job_that_is_resumed_after_its_conversation_went_keeps_the_rest(
+    charged_db, monkeypatch, tmp_path
+):
+    """The conversation cannot come back, but snapshot and repository are asked for
+    once more."""
+    db = charged_db
+    owner, controller, _reconciler = await _runs(db, monkeypatch, "failed")
+    person = Person(db, controller, owner)
+    seen = _resumed_before(
+        person, "delete_checkpoint_thread", monkeypatch, tmp_path, after=True
+    )
+
+    assert await person.click() == RUNNING
+
+    assert await person.sees() == seen[0]
+    assert person.took == []
+
+
 # --- a Job that is not cancelled ---------------------------------------------
 
 
@@ -480,6 +522,24 @@ async def test_a_job_that_is_being_put_to_sleep_is_not_cancelled(
     assert await _vm_admissions(db, owner) == [("lifecycle_vm_delete", "completed")]
     await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", owner, lane)
     await person.is_refused(NEEDS_AN_UPDATE)
+
+
+@pytest.mark.asyncio
+async def test_a_job_of_the_shared_pool_waits_for_the_reaper(charged_db, monkeypatch):
+    """It has only begun. The Delete would cancel the Job, and nobody went on."""
+    db = charged_db
+    owner, controller, reconciler, store = await _charged_job(
+        db, monkeypatch, status="waiting_for_reply"
+    )
+    store.works, store.strict = True, False
+    await _has_talked(db, owner)
+    controller.release_vm_captured = AsyncMock(side_effect=RuntimeError("killed"))
+    await _ticks(db, owner, reconciler, 1)
+    assert await _vm_admissions(db, owner) == [("lifecycle_vm_delete", None)]
+    assert controller.vm_present
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", owner)
+
+    await Person(db, controller, owner).is_refused(IN_USE)
 
 
 # --- "delete VM" of a Job ----------------------------------------------------
@@ -618,6 +678,24 @@ async def test_a_refused_delete_vm_holds_the_resume_and_not_the_delete(
 
     person = Person(db, controller, owner)
     await person.gets_through(reconciler, clicks=1)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_resumed_job_whose_vm_and_disk_went_goes_at_once(
+    charged_db, monkeypatch, tmp_path, lane
+):
+    """Its record is in ``last_vm``, and everything about it is proven."""
+    db = charged_db
+    owner, controller, _reconciler = await _runs(db, monkeypatch, "paused")
+    await _deletes_vm(db, controller, owner)
+    assert not controller.disk_present
+    await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", owner, lane)
+    assert await _resume(db, owner, tmp_path) == "queued"
+
+    person = Person(db, controller, owner)
+    assert await person.click() == "deleted"
+    assert await db.get_job(str(owner)) is None
 
 
 # --- a VM that was recorded and not charged ----------------------------------
