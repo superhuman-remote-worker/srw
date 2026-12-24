@@ -4312,6 +4312,12 @@ voiceGateway:
   #   echo:
   #     engine: echo        # plays the caller back: a line test without models
   profiles: {}
+  # -- The operator's part of a voice a user put together: SRW pushes it to the
+  # gateway for one talk (docs/voice-gateway.md, "A voice of its own for a
+  # talk"), and these settings belong to this machine, not to the voice.
+  pipelineDefaults:
+    turn:
+      vad_model_file: /opt/srw-voice/models/silero_vad-v6.2.3.onnx
   # -- Secret keys mounted as files for profiles (a hosted stage's API key):
   # each {name, secretName, key} lands at /run/srw-voice/profiles/<name>,
   # which the profile names as its api_key_file.

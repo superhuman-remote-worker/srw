@@ -25,7 +25,12 @@ import secrets
 import struct
 import time
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+)
 from contextlib import aclosing
 from dataclasses import dataclass, field, fields
 
@@ -198,7 +203,10 @@ class TranscriptionSTT(SegmentedSTTService):
             async with (
                 asyncio.timeout(self._stage.timeout_secs),
                 self._http.post(
-                    request.url, data=form, headers=request.headers
+                    request.url,
+                    data=form,
+                    headers=request.headers,
+                    allow_redirects=request.redirects,
                 ) as response,
             ):
                 answered = True
@@ -356,6 +364,10 @@ class VoiceLLM(OpenAILLMService):
         self.started = 0
         self._held = ""
         self._markup = 0
+
+    async def close(self) -> None:
+        """Its connections, and with them the key in their headers."""
+        await self._client.close()
 
     async def prewarm(self, context) -> None:
         """One 1-token completion over the call's fixed prefix; the server's
@@ -1044,4 +1056,5 @@ class SpeechTTS(TTSService):
             params=request.params,
             json=request.json,
             headers=request.headers,
+            allow_redirects=request.redirects,
         )

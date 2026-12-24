@@ -164,8 +164,9 @@ Settings of a stage:
 | `prompt` | `stt` | Words the recognition should prefer. ElevenLabs has `extra_body.keyterms` instead |
 | `temperature`, `max_tokens` | `llm` | Default 0.3 and 300 |
 | `max_tokens_field` | `llm` | `max_tokens` (default) or `max_completion_tokens` |
+| `context_window` | `llm` | The model's window in tokens. A talk whose instructions leave no room in it is refused (`400 instructions_too_long`) |
 | `voice` | `tts` | The voice's name, at ElevenLabs its id |
-| `speed` | `tts` | 0.5 to 2, at ElevenLabs 0.7 to 1.2. Not sent when it is not set |
+| `speed` | `tts` | 0.25 to 4, at ElevenLabs 0.7 to 1.2. Not sent when it is not set |
 | `sample_rate` | `tts` | The rate of the PCM sound. Default 24000, at ElevenLabs 16000 |
 | `response_format` | `tts` | `pcm` (default) or `wav`; ElevenLabs only `pcm` |
 
@@ -173,8 +174,9 @@ Settings of a stage:
   field in `extra_body`, also one the gateway sends by itself
   (`extra_body: {language_code: null}`).
 - **A list** in the `extra_body` of `stt` is sent as one form field per entry.
-- What a model is known not to take is not sent, and the log says so once. Today
-  that is the speed of `eleven_v4` models.
+- What a model is known not to take is not sent, and the log says so once: the
+  speed of `eleven_v4` models, for example. The list is
+  `src/shared/live_voice/models.py`.
 
 ### When a stage fails
 
@@ -364,10 +366,11 @@ Errors have the body `{"error": {"code": "…", "message": "…"}}`:
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `unsupported_transport`, `invalid_line`, `invalid_caller`, `invalid_session_id`, `model_not_found`, `invalid_body` | The request is wrong |
+| 400 | `unsupported_transport`, `invalid_line`, `invalid_caller`, `invalid_session_id`, `model_not_found`, `invalid_pipeline`, `invalid_body` | The request is wrong |
 | 401 | `invalid_api_key` | |
 | 404 | `line_not_found` | No such line |
 | 404 | `no_audio_socket` | The gateway has no socket source |
+| 404 | `no_pipeline` | `pipeline` was asked for, and this gateway cannot run a voice of its own |
 | 409 | `busy` | Every place at the voice is taken. Try again later |
 | 409 | `already_connected`, `session_over` | The `session_id` was used: a page has connected, or the talk has ended |
 | 409 | `session_mismatch` | The `session_id` belongs to a talk with another `line` or `transport` |
@@ -602,8 +605,9 @@ The fields of a stage:
 | `request_fields` | all | More fields for every request; `null` leaves one out. They win over `settings`. The talking model's settings stand here as its server calls them |
 | `not_taken` | all | Settings the model does not take, beside those SRW knows |
 | `timeout_secs`, `max_talks` | all | As in a profile |
-| `context_window` | `llm` | The model's window in tokens. Without it a long talk is never shortened |
-| `note_role`, `prewarm` | `llm` | As in a profile |
+| `context_window` | `llm` | The model's window in tokens |
+| `note_role` | `llm` | The role of the gateway's notes in the conversation: `system` (default), or `user` or `developer` for a model that takes no system message there |
+| `prewarm` | `llm` | Lets the server read the instructions while the greeting plays; default `true` |
 | `voice` | `tts` | The voice's name, at ElevenLabs its id (required there) |
 | `response_format`, `sample_rate` | `tts` | As in a profile |
 
@@ -641,9 +645,9 @@ be shown to a person and never repeats a value.
 | 409 | `busy` | A server of this voice takes no further talk. The talk rings on, so another voice can be pushed |
 | 413 | `pipeline_too_large` | More than 64 KiB |
 
-The accept then has one more refusal, `400 instructions_too_long`: the
-instructions leave no room for a talk in `context_window`. The caller is turned
-away.
+A phone call rings before anybody knows its voice. So while every installed
+voice is full, a caller hears the busy tone, even on a line whose own voice would
+use other servers.
 
 The operator's own part, the same for every pushed voice, is `pipeline_defaults`
 in the gateway's configuration: `turn.vad_model_file` and `playout_lead_ms`.

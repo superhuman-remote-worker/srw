@@ -69,6 +69,7 @@ import os
 import random
 import sys
 import time
+import traceback
 from collections import deque
 from dataclasses import dataclass
 
@@ -192,7 +193,9 @@ def quiet_pipecat() -> None:
         _quiet = True
         pipecat_logger.remove()
         pipecat_logger.add(
-            sys.stderr, level=os.environ.get("VOICE_GATEWAY_PIPECAT_LOG", "ERROR")
+            sys.stderr,
+            level=os.environ.get("VOICE_GATEWAY_PIPECAT_LOG", "ERROR"),
+            diagnose=False,  # it would print what variables hold, keys too
         )
 
 
@@ -355,19 +358,25 @@ class CascadeEngine:
             self._ending.cancel()
         if self._watch is not None:
             self._watch.cancel()
-        if self._runner is not None:
-            await self._runner.cancel()
-        elif self._task is not None:
-            self._task.cancel()  # still building the pipeline
-        if self._task is not None:
-            try:
+        try:
+            if self._runner is not None:
+                await self._runner.cancel()
+            elif self._task is not None:
+                self._task.cancel()  # still building the pipeline
+            if self._task is not None:
                 await asyncio.wait_for(asyncio.shield(self._task), 5)
-            except (TimeoutError, asyncio.CancelledError):
+        except (TimeoutError, asyncio.CancelledError):
+            pass
+        except Exception as exc:  # noqa: BLE001 - a failed pipeline must not block the close
+            logger.error("call %s cascade ended with %s", session.id, _crash(exc))
+        finally:  # nothing of it goes on, and its connections carry the keys
+            if self._task is not None and not self._task.done():
                 self._task.cancel()
-            except Exception:  # noqa: BLE001 - a failed pipeline must not block the close
-                logger.exception("call %s cascade ended with an error", session.id)
-        if self._http is not None:
-            await self._http.close()
+                await asyncio.wait({self._task}, timeout=2)
+            if self._http is not None:
+                await self._http.close()
+            if self._llm is not None:
+                await self._llm.close()
         turns = [t.as_dict() for t in self.timings.turns]
         logger.info("call %s cascade turns: %s", session.id, turns)
 
@@ -408,8 +417,8 @@ class CascadeEngine:
             await self._runner.run()
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("call %s cascade failed", session.id)
+        except Exception as exc:
+            logger.error("call %s cascade failed with %s", session.id, _crash(exc))
 
     async def _build(self, config: dict) -> Pipeline:
         settings, audio = self.settings, self._session.audio
@@ -955,6 +964,12 @@ class CascadeEngine:
             self._session.transcript(speaker, text)
         except ProtocolError:
             pass  # the call ended while the pipeline drained
+
+
+def _crash(exc: BaseException) -> str:
+    """An exception for the log: its kind and where it was raised. Its text
+    may repeat what it was about, and that can be a key."""
+    return f"{type(exc).__name__}\n" + "".join(traceback.format_tb(exc.__traceback__))
 
 
 def _plain(text: str) -> str:

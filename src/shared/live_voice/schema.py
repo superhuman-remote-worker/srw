@@ -309,13 +309,13 @@ def check(schema: Mapping[str, Any], value: Any, at: str) -> Any:
 def server_address(value: Any, at: str) -> str:
     """A model server's address without a slash at its end."""
     url = check(_text(2000, minLength=1), value, at).strip().rstrip("/")
+    # Looked at by hand first: ``urlsplit`` remembers what it was given, and
+    # these parts may be a password or a key.
+    host = (url.partition("//")[2] or url).partition("/")[0]
+    usable = not ("@" in host or "?" in url or "#" in url)
     try:
-        parts = urlsplit(url)
-        usable = (
-            parts.scheme in {"http", "https"}
-            and parts.hostname
-            and not (parts.username or parts.password or parts.query or parts.fragment)
-        )
+        parts = urlsplit(url if usable else "")
+        usable = parts.scheme in {"http", "https"} and bool(parts.hostname)
         _ = parts.port
     except ValueError:
         usable = False
