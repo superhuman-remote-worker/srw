@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import hashlib
 import hmac
 import json
@@ -11,15 +12,17 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
 
+from shared.live_voice.push import MAX_PUSH_BYTES, PIPELINE_VERSION, check_push
+from shared.live_voice.schema import Refused
 from voice_gateway.audio_socket import SocketSource, call_headers
 from voice_gateway.config import Config
-from voice_gateway.engines import build_engines
+from voice_gateway.engines import build_engines, cascade
 from voice_gateway.interfaces import CallSource, Engine
 from voice_gateway.places import Places
 from voice_gateway.scripted import ScriptedCallSource
@@ -46,16 +49,14 @@ async def errors(request: web.Request, handler):
     try:
         return await handler(request)
     except ProtocolError as exc:
-        return web.json_response(
-            {
-                "error": {
-                    "type": "invalid_request_error",
-                    "code": exc.code,
-                    "message": exc.message,
-                }
-            },
-            status=exc.status,
-        )
+        error = {
+            "type": "invalid_request_error",
+            "code": exc.code,
+            "message": exc.message,
+        }
+        if exc.param is not None:
+            error["param"] = exc.param
+        return web.json_response({"error": error}, status=exc.status)
     except web.HTTPException as exc:
         return web.json_response(
             {"error": {"code": "invalid_request", "message": exc.reason}},
@@ -70,6 +71,27 @@ async def object_body(request: web.Request) -> dict:
         body = await request.json()
     except (ValueError, UnicodeError):
         raise ProtocolError(400, "invalid_body", "body must be a JSON object") from None
+    if not isinstance(body, dict):
+        raise ProtocolError(400, "invalid_body", "body must be a JSON object")
+    return body
+
+
+async def pushed_body(request: web.Request) -> object:
+    """The JSON of a pushed voice. It holds keys, so no error tells more of it
+    than that it is not JSON."""
+    raw = bytearray()
+    async for piece in request.content.iter_chunked(16 * 1024):
+        raw += piece
+        if len(raw) > MAX_PUSH_BYTES:
+            raise ProtocolError(
+                413,
+                "pipeline_too_large",
+                f"A voice may be at most {MAX_PUSH_BYTES // 1024} KiB.",
+            )
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        body = None
     if not isinstance(body, dict):
         raise ProtocolError(400, "invalid_body", "body must be a JSON object")
     return body
@@ -122,6 +144,8 @@ class Gateway:
         self.usage_interval_s = usage_interval_s
         self.sessions: dict[str, Session] = {}
         self.places = Places(self.engines, self.sessions, config.max_sessions)
+        #: Whether a talk may bring a voice of its own (``push``).
+        self.own_voices = cascade.available()
         self.tasks: set[asyncio.Task] = set()
         self.sockets: set[web.WebSocketResponse] = set()
         self.http: aiohttp.ClientSession | None = None
@@ -130,6 +154,7 @@ class Gateway:
         )
         self.app.router.add_get("/v1/models", self.models)
         self.app.router.add_post("/v1/live/sessions", self.create)
+        self.app.router.add_post("/v1/live/sessions/{sid}/pipeline", self.push)
         self.app.router.add_post("/v1/live/sessions/{sid}/{action}", self.control)
         self.app.router.add_get("/v1/live/sessions/{sid}/attach", self.attach)
         if config.test_control:
@@ -164,6 +189,8 @@ class Gateway:
             for engine in self.engines.values():
                 if (preload := getattr(engine, "preload", None)) is not None:
                     await asyncio.to_thread(preload)
+            if self.own_voices:
+                await asyncio.to_thread(cascade.preload)
             # A source with connections of its own (Asterisk, the audio
             # socket) runs alongside the app; the scripted source has nothing
             # to start.
@@ -196,10 +223,13 @@ class Gateway:
     async def models(self, request: web.Request) -> web.Response:
         """The profiles as an OpenAI-style model list, each declaring
         ``live_voice``: SRW's Admin → Models tests the endpoint and imports
-        the profiles from it, whatever they are named."""
+        the profiles from it, whatever they are named. ``pipeline`` says that
+        a talk may bring a voice of its own, and which message (``push``)."""
+        ability = {"pipeline": PIPELINE_VERSION} if self.own_voices else {}
         return web.json_response(
             {
                 "object": "list",
+                **ability,
                 "data": [
                     {
                         "id": name,
@@ -231,11 +261,13 @@ class Gateway:
         *,
         session_id: str | None = None,
         model: str | None = None,
+        servers: Iterable[tuple[str, int | None]] | None = None,
     ) -> Session:
         """Source ingress: publish an incoming real or scripted call. SRW
         learns of it over its line's webhook; without a line whoever created
         the call tells SRW. Without a free place at the voice's servers the
-        call is refused as ``busy`` and SRW never hears of it."""
+        call is refused as ``busy`` and SRW never hears of it (``servers``:
+        see ``Places.take``)."""
         line = None
         if line_name is not None:
             line = self.config.lines.get(line_name)
@@ -251,7 +283,7 @@ class Gateway:
             session_id=session_id,
             admit=self.places.take,
         )
-        self.places.take(session, model)
+        self.places.take(session, model, servers)
         self.sessions[session.id] = session
         logger.info(
             "call %s ringing on %s",
@@ -266,7 +298,10 @@ class Gateway:
         return session
 
     async def retire(self, session: Session) -> None:
-        """Forget a closed call after a grace period; later requests get 404."""
+        """Forget a closed call after a grace period; later requests get 404.
+        Its voice goes at once, a pushed one with its keys: an engine is full
+        of cycles, which Python would leave for minutes (a collection takes
+        about 30 ms, less than the voice plays ahead)."""
         await session.closed.wait()
         logger.info(
             "call %s closed: %s after %.1f s",
@@ -274,6 +309,9 @@ class Gateway:
             session.close_reason,
             session.seconds,
         )
+        async with session.lock:  # until its engine has stopped
+            if session.forget():
+                gc.collect()
         await asyncio.sleep(self.retention_s)
         self.sessions.pop(session.id, None)
 
@@ -367,7 +405,8 @@ class Gateway:
         out, so SRW starts the job by itself; without it the creator does. A
         creator that names the ``session_id`` may ask again: the talk and its
         ticket stay the same until a page has used it. ``model``, the profile
-        the accept will name, makes sure of its place now instead of then."""
+        the accept will name, makes sure of its place now instead of then;
+        ``pipeline`` says that the talk gets a voice of its own."""
         if self.socket is None:
             raise ProtocolError(
                 404, "no_audio_socket", "This gateway has no audio socket."
@@ -413,6 +452,16 @@ class Gateway:
             not isinstance(model, str) or model not in self.engines
         ):
             raise ProtocolError(400, "model_not_found", "unknown model profile")
+        own = body.get("pipeline", False)
+        if not isinstance(own, bool) or (own and model is not None):
+            raise ProtocolError(
+                400,
+                "invalid_pipeline",
+                "pipeline must be true or false, and stands without model",
+                "pipeline",
+            )
+        if own:
+            self.require_own_voices()
         return self.offer(
             self.incoming_call(
                 line,
@@ -420,6 +469,7 @@ class Gateway:
                 self.socket,
                 session_id=session_id,
                 model=model,
+                servers=() if own else None,
             )
         )
 
@@ -429,6 +479,30 @@ class Gateway:
             status=201,
             headers={"Cache-Control": "no-store"},
         )
+
+    def require_own_voices(self) -> None:
+        if not self.own_voices:
+            raise ProtocolError(
+                404, "no_pipeline", "This gateway cannot run a voice of its own."
+            )
+
+    async def push(self, request: web.Request) -> web.Response:
+        """A voice for this ringing talk alone: three stages with their keys
+        (docs/voice-gateway.md, ``shared.live_voice.push``). Neither the log
+        nor an answer tells more of it than its fields' names."""
+        session = self.session(request)
+        self.require_own_voices()
+        body = await pushed_body(request)
+        try:
+            push = check_push(body)
+        except Refused as exc:
+            raise ProtocolError(
+                400, "invalid_pipeline", str(exc), exc.at or None
+            ) from None
+        voice = cascade.pushed_voice(push, self.config.pipeline_defaults)
+        await session.push(push["model"], voice)
+        logger.info("call %s has a voice of its own", session.id)
+        return web.Response(status=200)
 
     async def control(self, request: web.Request) -> web.Response:
         session = self.session(request)

@@ -26,6 +26,11 @@ allow_remote_test_control: true
 # Talks at once in the whole gateway. Omitted: no limit. A model server's own
 # limit is `max_talks` beside its stage in a cascade profile.
 # max_sessions: 10
+# SRW may push a voice for one talk (docs/voice-gateway.md). The operator's part
+# of it: files and timing of this machine.
+# pipeline_defaults:
+#   turn: {vad_model_file: /opt/srw-voice/models/silero_vad-v6.2.3.onnx}
+#   playout_lead_ms: 200
 # Where calls come from. Omitted = scripted (test control only). Asterisk
 # (the addon, local_voice_gateway.md §4.2) runs over ARI; render its config
 # with python -m voice_gateway.asterisk.render (asterisk/addon.example.yaml)

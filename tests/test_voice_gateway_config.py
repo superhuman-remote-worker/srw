@@ -13,6 +13,7 @@ import yaml
 from shared.runtime.live.webhook import sign_webhook as runtime_sign
 from shared.runtime.live.webhook import verify_webhook
 from voice_gateway.config import ConfigError, load_config
+from voice_gateway.engines.cascade.settings import PipelineDefaults
 from voice_gateway.server import Gateway, sign_webhook
 
 PYTHON = sys.executable
@@ -233,3 +234,24 @@ def test_gateway_does_not_import_application_runtime():
         assert "from shared.runtime" not in path.read_text()
         assert "from agent" not in path.read_text()
         assert "from orchestrator" not in path.read_text()
+
+
+def test_the_operators_part_of_a_pushed_voice(config_file):
+    path, raw = config_file
+    assert load_config(path).pipeline_defaults == PipelineDefaults(None, 200)
+    (path.parent / "vad.onnx").touch()
+    given = {"turn": {"vad_model_file": "vad.onnx"}, "playout_lead_ms": 320}
+    path.write_text(yaml.safe_dump({**raw, "pipeline_defaults": given}))
+    model = str(path.parent / "vad.onnx")
+    assert load_config(path).pipeline_defaults == PipelineDefaults(model, 320)
+    for wrong, message in (
+        ({"turn": {"vad_model_file": "missing.onnx"}}, "must be an existing file"),
+        ({"turn": {"smart_turn": False}}, "pipeline_defaults.turn"),
+        ({"filler": "Moment."}, "pipeline_defaults"),
+        ({"playout_lead_ms": 5}, "pipeline_defaults.playout_lead_ms"),
+        ([], "pipeline_defaults"),
+        ("x", "pipeline_defaults"),
+    ):
+        path.write_text(yaml.safe_dump({**raw, "pipeline_defaults": wrong}))
+        with pytest.raises(ConfigError, match=message):
+            load_config(path)

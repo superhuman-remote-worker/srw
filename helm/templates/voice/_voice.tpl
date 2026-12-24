@@ -170,6 +170,10 @@ lines:
   {{- end }}
 profiles:
   {{- toYaml $gateway.profiles | nindent 2 }}
+{{- with $gateway.pipelineDefaults }}
+pipeline_defaults:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
 {{- if include "srw.voiceAudioSocket" . }}
 sources:
   {{- if include "srw.voicePhone" . }}

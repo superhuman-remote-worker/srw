@@ -35,6 +35,7 @@ OWN = {
     "tests/test_voice_gateway_audio_socket.py",
     "tests/test_voice_gateway_places.py",
     "tests/test_voice_gateway_meeting.py",
+    "tests/test_voice_gateway_push.py",
 }
 
 
@@ -120,7 +121,9 @@ def test_what_the_voice_tests_read_starts_the_voice_job():
     named = set(re.findall(r"'([^']+)'", paths))
     assert {
         "src/voice_gateway/",
+        "src/shared/live_voice/",
         "src/shared/runtime/live/",
+        "tests/live_voice/",
         "docs/voice-gateway.md",
         "tests/test_voice_gateway_*",
     } <= named
@@ -130,3 +133,19 @@ def test_what_the_voice_tests_read_starts_the_voice_job():
         for module in re.findall(r"^from tests\.(_\w+) import", path.read_text(), re.M)
     }
     assert "tests/_fake_asterisk.py" in helpers and helpers <= named
+
+
+def test_the_image_has_every_shared_module_the_gateway_imports():
+    """The gateway's image has no installed project: what is not copied is a
+    crash at start. A change of such a module must also build the image."""
+    imported = set()
+    for path in (ROOT / "src/voice_gateway").rglob("*.py"):
+        imported |= set(
+            re.findall(r"^\s*(?:from|import) shared\.(\w+)", path.read_text(), re.M)
+        )
+    assert imported == {"live_voice"}
+    dockerfile = (ROOT / "docker/Dockerfile.voice-gateway").read_text()
+    copied = set(re.findall(r"^COPY src/(shared/\S+) /app/\1$", dockerfile, re.M))
+    assert copied == {"shared/__init__.py", "shared/live_voice/"}
+    (paths,) = re.findall(r"VOICE_GATEWAY_PATHS=\(([^)]*)\)", job("develop")[0])
+    assert {f"src/{path}" for path in copied} <= set(paths.split())
