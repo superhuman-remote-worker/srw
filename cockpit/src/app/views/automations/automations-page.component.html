@@ -436,6 +436,25 @@
                     {{ 'automations.list.runNow' | transloco }}
                   </app-button>
                 }
+                @if (row.trigger_type === 'live' && changeable && row.live_start?.available) {
+                  <app-button
+                    variant="ghost"
+                    size="sm"
+                    [disabled]="!row.enabled || liveTalk.active()"
+                    [appTooltip]="
+                      (!row.enabled
+                        ? 'liveTalk.refused.automation_paused'
+                        : liveTalk.active()
+                          ? 'liveTalk.oneAtATime'
+                          : 'liveTalk.callHint'
+                      ) | transloco
+                    "
+                    (clicked)="call(row)"
+                  >
+                    <app-icon size="inherit">call</app-icon>
+                    {{ 'liveTalk.call' | transloco }}
+                  </app-button>
+                }
                 @if (changeable) {
                   <app-button variant="ghost" size="sm" (clicked)="openEditor(row)">
                     <app-icon size="inherit">edit</app-icon>

@@ -20,6 +20,7 @@ import {AppInputComponent} from '../../ui/input';
 import {AppSelectComponent} from '../../ui/select';
 import {AppSwitchComponent} from '../../ui/switch';
 import {AppTextareaComponent} from '../../ui/textarea';
+import {AppTooltipDirective} from '../../ui/tooltip';
 import {AppBadgeComponent} from '../../ui/badge';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
@@ -31,6 +32,7 @@ interface SelectOption {
 
 import {ApiService} from '../../core/services/api.service';
 import {UserService} from '../../core/services/user.service';
+import {LiveTalkService} from '../../core/services/live-talk.service';
 import {ViewModeService} from '../../core/services/view-mode.service';
 import {
   Automation,
@@ -146,6 +148,7 @@ export function mayEditAutomation(
     AppSelectComponent,
     AppSwitchComponent,
     AppTextareaComponent,
+    AppTooltipDirective,
     AppBadgeComponent,
     AppSpinnerComponent,
     SidebarToggleComponent,
@@ -166,6 +169,7 @@ export class AutomationsPageComponent implements OnInit {
   private readonly projectNameOf = injectProjectName();
   private readonly users = inject(UserService);
   private readonly viewMode = inject(ViewModeService);
+  readonly liveTalk = inject(LiveTalkService);
 
   readonly automations = this.service.automations;
   readonly isLoading = this.service.isLoading;
@@ -748,6 +752,12 @@ export class AutomationsPageComponent implements OnInit {
       next: () => this.refreshList(),
       error: (err) => this.errorMessage.set(this._formatError(err)),
     });
+  }
+
+  /** Talks to a live automation from this page; the shell shows the talk. */
+  call(row: Automation): void {
+    if (!this.canChange(row)) return;
+    void this.liveTalk.call(row);
   }
 
   remove(row: Automation): void {
