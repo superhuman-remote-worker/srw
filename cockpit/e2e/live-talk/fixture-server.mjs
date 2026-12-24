@@ -86,6 +86,9 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
  * @property {boolean} [offerRequired]  the line's voice is reached directly, and direct-voice.ts answers the start
  * @property {boolean} [noVoices]   nobody has made a voice yet
  * @property {boolean} [noGateway]  no voice of the gateway is installed
+ * @property {boolean} [stages]     there is also a voice of three models of a person's choice
+ * @property {'no' | 'unknown' | 'none'} [ownVoices]  no gateway can speak with such a voice, none answers, or there is none
+ * @property {boolean} [voiceList]  false: the voices of the account cannot be read
  * @property {{status: number, detail: unknown}} [refuseSave]  the answer to saving a voice or an automation
  */
 const gateway = new FakeGateway();
@@ -94,7 +97,7 @@ let state = freshState();
 
 function freshState(scenario = {}) {
   gateway.reset({refuse: scenario.closeHelloWith ?? null});
-  voices = new FakeVoices({none: scenario.noVoices});
+  voices = new FakeVoices({...scenario, none: scenario.noVoices});
   return {
     scenario,
     /** Every start: its automation, body and Idempotency-Key. */
