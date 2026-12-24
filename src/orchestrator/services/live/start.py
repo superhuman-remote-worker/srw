@@ -140,7 +140,7 @@ async def _ready_line(
     try:
         voice = await voice_of(db, automation, connector)
     except VoiceRefused as refusal:
-        raise _refusal(409, "voice_refused", str(refusal)) from None
+        raise refusal.answer(409) from None
     # Without a voice the job's own admission says what is wrong with it.
     model = talk_model(line_model, voice) if voice is not None else line_model
     if is_gpt_live(model):

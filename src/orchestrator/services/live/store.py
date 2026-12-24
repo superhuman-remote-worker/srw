@@ -55,12 +55,13 @@ def record(row: Any) -> dict[str, Any] | None:
 def session_view(row: dict[str, Any]) -> dict[str, Any]:
     """What the cockpit and the agent see of a session: no handoff (the
     instructions), the caller's numbers from its metadata, or the place a page
-    gave itself."""
+    gave itself, and the voice that spoke (``{id, name}``)."""
     view = {key: row.get(key) for key in SESSION_FIELDS}
     metadata = row.get("metadata") or {}
     view["from_number"] = metadata.get("from_number")
     view["to_number"] = metadata.get("to_number")
     view["place"] = metadata.get("place")
+    view["voice"] = metadata.get("voice")
     return view
 
 
@@ -216,23 +217,27 @@ class LiveSessionStore:
         project_id: Any = None,
         model: str | None = None,
         handoff: dict[str, Any] | None = None,
+        voice: dict[str, Any] | None = None,
     ) -> None:
         """What admission decided: the automation that fired, the project,
-        the engine model and the handoff (the pod's adoption input; no
-        secrets)."""
+        the engine model, the handoff (the pod's adoption input; no secrets)
+        and what a person calls the voice (``{id, name}``)."""
         async with self.db.acquire() as conn:
             await conn.execute(
                 """UPDATE live_sessions SET
                     automation_id=COALESCE($2, automation_id),
                     project_id=COALESCE($3, project_id),
                     model=COALESCE($4, model),
-                    handoff=CASE WHEN $5::jsonb IS NULL THEN handoff ELSE $5::jsonb END
+                    handoff=CASE WHEN $5::jsonb IS NULL THEN handoff ELSE $5::jsonb END,
+                    metadata=CASE WHEN $6::jsonb IS NULL THEN metadata ELSE
+                        metadata || jsonb_build_object('voice', $6::jsonb) END
                 WHERE id=$1""",
                 UUID(str(session_id)),
                 _uuid(automation_id),
                 _uuid(project_id),
                 model,
                 json.dumps(handoff) if handoff is not None else None,
+                json.dumps(voice) if voice is not None else None,
             )
 
     async def transition(

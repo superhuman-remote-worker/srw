@@ -44,7 +44,23 @@ EXPERTS_VOICE = "The voice of this job's expert"
 
 
 class VoiceRefused(ValueError):
-    """The named voice cannot be used; the text says which one and why."""
+    """The named voice cannot be used; the text says which one and why.
+    ``field``: which field of the job or automation it is about."""
+
+    def __init__(self, message: str, field: str = "voice"):
+        super().__init__(message)
+        self.field = field
+
+    def answer(self, status: int = 422) -> HTTPException:
+        """What the caller of a route gets; a form shows it at the field."""
+        return HTTPException(
+            status,
+            detail={
+                "code": "voice_refused",
+                "field": self.field,
+                "message": str(self),
+            },
+        )
 
 
 @dataclass(frozen=True)
@@ -60,6 +76,8 @@ class NamedVoice:
     dependency: dict[str, Any] | None = None
     #: The voice name its model's catalog row offers (``params.voice``).
     default_voice: str | None = None
+    #: What a person calls a stored voice; an inline one has no such name.
+    name: str | None = None
 
 
 def called(name: str) -> str:
@@ -198,6 +216,7 @@ def named_voice(row: Mapping[str, Any], label: str) -> NamedVoice:
         label=label,
         expert_id=str(row["id"]) if row.get("id") else None,
         dependency=dependency,
+        name=row.get("display_name") or row.get("name"),
     )
 
 

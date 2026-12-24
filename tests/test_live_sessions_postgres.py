@@ -1232,7 +1232,8 @@ class TestAdmissionWrites:
                 )
                 await admission.on_created(conn, str(job["id"]))
         assert error.value.status_code == 422
-        assert str(stored["id"]) in error.value.detail
+        assert error.value.detail["code"] == "voice_refused"
+        assert str(stored["id"]) in error.value.detail["message"]
         assert await db.get_job(str(job["id"])) is None
         assert (await store.get(session["id"]))["job_id"] is None
 

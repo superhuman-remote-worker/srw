@@ -73,6 +73,7 @@ __all__ = [
     "live_voice_of",
     "live_timezone",
     "session_instructions",
+    "spoken_name",
     "talk_model",
     "with_briefing",
     "with_call_time",
@@ -197,6 +198,8 @@ class LiveVoice:
     model: str | None = None
     #: How soon GPT-Live answers in a pause; ``None`` leaves it to OpenAI.
     speech_eagerness: str | None = None
+    #: What a person calls the voice (the engine's ``voice_label``).
+    label: str | None = None
     #: Characters of the job's texts that did not fit and were cut.
     cut: int = 0
 
@@ -442,8 +445,19 @@ def build_live_voice(
         speech_eagerness=(
             engine.get("speech_eagerness") if engine is not None else None
         ),
+        label=engine.get("voice_label") if engine is not None else None,
         cut=cut,
     )
+
+
+def spoken_name(voice: LiveVoice, model: str) -> str:
+    """The voice in a word, for a person: its label, its name at the engine, or
+    the model. :data:`DEFAULT_VOICE` is GPT-Live's: the gateway takes a voice of
+    its own for it, unless the voice's own engine means it."""
+    meant = voice.voice_named and voice.model is not None
+    if voice.voice == DEFAULT_VOICE and not meant and not is_gpt_live(model):
+        return voice.label or model
+    return voice.label or voice.voice
 
 
 def talk_model(line_model: str, voice: LiveVoice) -> str:
