@@ -1334,7 +1334,11 @@ until a try works. A permanent Delete with force ends the Session.
   archive SRW stores; a home folder larger than that is not released. The
   bundled Garage keeps every snapshot on one volume of
   `garage.dataStorageSize` (20Gi by default): size it for the snapshots you
-  keep.
+  keep. Those of an ended Job are kept for `s3.snapshotRetentionDays` days (90
+  by default), those of an ended Session for ever, until an admin sets other
+  periods in the Cockpit. `0` keeps them for ever; in earlier versions it
+  removed them at the next clean-up. A Job's period starts at the last change
+  of its record, which can be later than its end.
 - The store's key must be allowed to read, write and delete objects and to
   list the bucket. On AWS S3 that is `s3:GetObject`, `s3:PutObject` and
   `s3:DeleteObject` on the bucket's objects and `s3:ListBucket` on the

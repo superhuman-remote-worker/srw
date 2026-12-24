@@ -796,6 +796,9 @@ the bucket of the snapshot store under `threads/<session>/history/`, as
 `env.tar.zst` with a `manifest.json` beside it. Archives of earlier Ends can be
 there too: compare `created_at` in the manifests with the time of the End. Copy
 the archive if somebody needs the files. **Deleting the session removes it.**
+If an admin set a period for ended Sessions, such an archive also goes with the
+session's other snapshots when the period is over, but never before its End is
+finished.
 
 If End answers `Required emptyDir snapshot could not be looked up in the store`,
 nothing is known about the files yet. Check that the store answers; the
@@ -847,8 +850,9 @@ what the Job's Git repository holds:
 - The snapshot at the Job's end failed, for example because the snapshot
   store did not answer or the home folder was larger than
   `s3.snapshotMaxSizeGb`.
-- The snapshot is older than `s3.snapshotRetentionDays` (90 by default) and
-  was removed.
+- The snapshot is older than the period an admin set for ended Jobs in the
+  Cockpit, or, without one, than `s3.snapshotRetentionDays` (90 by default;
+  `0` keeps snapshots for ever), and was removed.
 - The Job's volume was deleted or lost while the Job waited, and its workspace
   got a new, empty one.
 

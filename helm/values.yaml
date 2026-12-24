@@ -4800,6 +4800,11 @@ s3:
   # orchestrator uses at most 100. The orchestrator's snapshot temp volume is
   # sized from it unless orchestrator.snapshotTmp.sizeLimit is set.
   snapshotMaxSizeGb: "10"
+  # Days the archive of an ended Job is kept, as a whole number up to 3650. The
+  # default until an admin saves a number in the Cockpit, which then counts.
+  # "0" keeps the archives for ever; in earlier versions it removed them at the
+  # next clean-up. Archives of ended Sessions are kept for ever until an admin
+  # sets a period for them.
   snapshotRetentionDays: "90"
   # Fail-closed policy (opt-in). Default false = the orchestrator logs one loud
   # startup warning if either object-store seam is unconfigured, then runs

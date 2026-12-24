@@ -28,7 +28,7 @@ import shlex
 import tempfile
 import unicodedata
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -41,6 +41,10 @@ from orchestrator.services.blocking_effect import (
 )
 from orchestrator.services.managed_repository_process_retirement import (
     strip_checkout_tokens_command,
+)
+from orchestrator.services.snapshot_retention import (
+    SYSTEM_SETTING_KEY,
+    settings_from_row,
 )
 from orchestrator.services.subprocess_effect import (
     SubprocessOutputLimit,
@@ -2911,11 +2915,13 @@ class SnapshotService:
     async def run_gc(self) -> dict[str, int]:
         """Run snapshot garbage collection.
 
-        1. List all job snapshots in S3
-        2. Cross-reference with job records in PostgreSQL
-        3. Apply retention rules (age, pin status)
-        4. Move expired snapshots to gc/pending_delete/
+        1. Read for how many days an admin wants archives kept
+        2. List the archives of Jobs and of Sessions in S3
+        3. Claim each one that is older than its period in its owner's row
+        4. Move the claimed ones to gc/pending_delete/
         5. Purge items in pending_delete/ older than 7 days
+
+        Without a readable setting nothing is moved, only purged.
 
         Returns:
             Dict with counts: soft_deleted, purged, errors.
@@ -2923,14 +2929,25 @@ class SnapshotService:
         if not self._available or not self._db:
             return {"soft_deleted": 0, "purged": 0, "errors": 0}
 
-        retention_days = int(os.environ.get("SNAPSHOT_RETENTION_DAYS", "90"))
         grace_days = 7
         now = datetime.now(timezone.utc)
         stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
 
         try:
             # Phase 1: Soft-delete expired snapshots
-            await self._gc_soft_delete(now, retention_days, stats)
+            try:
+                retention = settings_from_row(
+                    await self._db.get_system_setting(SYSTEM_SETTING_KEY)
+                )
+            except Exception:
+                # Never the default instead: the admin may have said "for ever".
+                logger.exception(
+                    "Snapshot GC could not read how long snapshots are kept; "
+                    "nothing is removed in this pass"
+                )
+                stats["errors"] += 1
+            else:
+                await self._gc_soft_delete(now, retention, stats)
 
             # Phase 2: Purge items past the grace period
             await self._gc_purge(now, grace_days, stats)
@@ -2950,71 +2967,67 @@ class SnapshotService:
         return stats
 
     async def _gc_soft_delete(
-        self, now: datetime, retention_days: int, stats: dict[str, int]
+        self, now: datetime, retention: Mapping[str, int], stats: dict[str, int]
     ) -> None:
-        """Move expired snapshots to gc/pending_delete/."""
-        cutoff = now - timedelta(days=retention_days)
-
-        # List all job snapshot manifests
-        try:
-            paginator = self._s3.get_paginator("list_objects_v2")
-            pages = paginator.paginate(Bucket=self._bucket, Prefix="jobs/")
-
-            for page in await _joined_blocking_call(lambda: list(pages)):
-                for obj in page.get("Contents", []):
-                    key = obj["Key"]
-                    # Only check top-level manifests (not phase sub-manifests)
-                    if not key.endswith("/manifest.json") or "/phases/" in key:
-                        continue
-
-                    # Extract job_id from key: jobs/<uuid>/manifest.json
-                    parts = key.split("/")
-                    if len(parts) < 3:
-                        continue
-                    job_id = parts[1]
-
-                    try:
-                        # Check if pinned
-                        job = await self._db.get_job(job_id)
-                        if job:
-                            ctx = job.get("context") or {}
-                            if isinstance(ctx, str):
-                                ctx = json.loads(ctx)
-                            if ctx.get("snapshot", {}).get("pinned", False):
-                                continue
-                            # D5 (2026-12-01): an unfinished job's snapshot may be its
-                            # only copy. A real retention policy is a follow-up.
-                            if str(job.get("status") or "") not in (
-                                "completed",
-                                "failed",
-                                "cancelled",
-                            ):
-                                continue
-
-                        # Check age from manifest
-                        manifest = await self.get_manifest(job_id)
-                        if not manifest:
-                            continue
-
-                        created_at = manifest.get("created_at", "")
-                        if not created_at:
-                            continue
-
-                        created = datetime.fromisoformat(created_at)
-                        if created > cutoff:
-                            continue
-
-                        # Soft-delete: move to gc/pending_delete/
-                        await self._soft_delete_snapshot(job_id, now)
+        """Move expired snapshots to gc/pending_delete/ (0 days: keep them)."""
+        for entity_type, days in (
+            ("jobs", retention["ended_job_days"]),
+            ("threads", retention["ended_session_days"]),
+        ):
+            if days <= 0:
+                continue
+            try:
+                keys = await self._keys_under(f"{entity_type}/")
+            except ClientError as e:
+                logger.error("GC listing failed: %s", e)
+                stats["errors"] += 1
+                continue
+            cutoff = now - timedelta(days=days)
+            for key in keys:
+                # Only <kind>/<id>/manifest.json, not those of phases/ and
+                # history/
+                parts = key.split("/")
+                if len(parts) != 3 or parts[2] != "manifest.json":
+                    continue
+                try:
+                    if await self._gc_expire_snapshot(
+                        parts[1], entity_type=entity_type, now=now, cutoff=cutoff
+                    ):
                         stats["soft_deleted"] += 1
+                except Exception as e:
+                    logger.warning(
+                        "GC error for %s %s: %s", entity_type.rstrip("s"), parts[1], e
+                    )
+                    stats["errors"] += 1
 
-                    except Exception as e:
-                        logger.warning("GC error for job %s: %s", job_id, e)
-                        stats["errors"] += 1
+    async def _gc_expire_snapshot(
+        self, entity_id: str, *, entity_type: str, now: datetime, cutoff: datetime
+    ) -> bool:
+        """Move one snapshot to gc/pending_delete/ if it may go; True once it is
+        there. Its own age counts first: ended work whose last snapshot was
+        removed can have a new one."""
+        manifest = await self.get_manifest(entity_id, entity_type=entity_type)
+        created_at = (manifest or {}).get("created_at")
+        if not created_at or datetime.fromisoformat(created_at) > cutoff:
+            return False
 
-        except ClientError as e:
-            logger.error("GC listing failed: %s", e)
-            stats["errors"] += 1
+        async def claim() -> bool:
+            return await self._db.mark_snapshot_expired(
+                entity_id, entity_type=entity_type, cutoff=cutoff, expired_at=now
+            )
+
+        owner = await (
+            self._db.get_thread(entity_id)
+            if entity_type == "threads"
+            else self._db.get_job(entity_id)
+        )
+        if not owner:
+            return await self._soft_delete_snapshot(entity_id, entity_type=entity_type)
+        # The row says the snapshot is gone before the first object moves, and
+        # the row alone decides whether it may go.
+        return await claim() and await self._soft_delete_snapshot(
+            entity_id, entity_type=entity_type, still_expired=claim
+        )
 
     async def _gc_purge(
         self, now: datetime, grace_days: int, stats: dict[str, int]
@@ -3052,48 +3065,72 @@ class SnapshotService:
             logger.error("GC purge failed: %s", e)
             stats["errors"] += 1
 
-    async def _soft_delete_snapshot(self, job_id: str, now: datetime) -> None:
-        """Move a job's snapshots from jobs/ to gc/pending_delete/."""
-        src_prefix = f"jobs/{job_id}/"
-        dst_prefix = f"gc/pending_delete/{job_id}/"
+    async def _keys_under(self, prefix: str) -> list[str]:
+        paginator = self._s3.get_paginator("list_objects_v2")
+        pages = paginator.paginate(Bucket=self._bucket, Prefix=prefix)
+        return [
+            obj["Key"]
+            for page in await _joined_blocking_call(lambda: list(pages))
+            for obj in page.get("Contents", [])
+        ]
+
+    async def _soft_delete_snapshot(
+        self,
+        entity_id: str,
+        *,
+        entity_type: str = "jobs",
+        still_expired: Callable[[], Awaitable[bool]] | None = None,
+    ) -> bool:
+        """Move an entity's snapshots to gc/pending_delete/; True once all are
+        there. Its row is the caller's: nothing is written to it here.
+
+        ``still_expired`` is asked before each object is deleted. A move can
+        take minutes, and work that was resumed meanwhile may have stored a new
+        snapshot under the same names: then the rest stays.
+        """
+        src_prefix = f"{entity_type}/{entity_id}/"
+        # Those of Jobs were there first, without their kind in the name.
+        dst_prefix = "gc/pending_delete/" + (
+            f"{entity_id}/" if entity_type == "jobs" else src_prefix
+        )
+        manifest_key = f"{src_prefix}manifest.json"
 
         try:
-            paginator = self._s3.get_paginator("list_objects_v2")
-            pages = paginator.paginate(Bucket=self._bucket, Prefix=src_prefix)
-
-            for page in await _joined_blocking_call(lambda: list(pages)):
-                for obj in page.get("Contents", []):
-                    src_key = obj["Key"]
-                    dst_key = src_key.replace(src_prefix, dst_prefix, 1)
-
-                    # Copy to gc/
-                    await _joined_blocking_call(
-                        self._s3.copy_object,
-                        Bucket=self._bucket,
-                        CopySource={"Bucket": self._bucket, "Key": src_key},
-                        Key=dst_key,
+            keys = await self._keys_under(src_prefix)
+            # The manifest goes last: the next pass finds an interrupted move
+            # by it.
+            for src_key in sorted(keys, key=lambda key: key == manifest_key):
+                # The managed copy: copy_object fails above 5 GiB.
+                await _joined_blocking_call(
+                    self._s3.copy,
+                    {"Bucket": self._bucket, "Key": src_key},
+                    self._bucket,
+                    src_key.replace(src_prefix, dst_prefix, 1),
+                )
+                if still_expired is not None and not await still_expired():
+                    logger.info(
+                        "Soft-delete of %s %s stopped: its row does not allow it "
+                        "any more",
+                        entity_type.rstrip("s"),
+                        entity_id,
                     )
+                    return False
+                await _joined_blocking_call(
+                    self._s3.delete_object, Bucket=self._bucket, Key=src_key
+                )
 
-                    # Delete original
-                    await _joined_blocking_call(
-                        self._s3.delete_object,
-                        Bucket=self._bucket,
-                        Key=src_key,
-                    )
-
-            # Update job context
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "gc_deleted",
-                    "gc_deleted_at": now.isoformat(),
-                },
+            logger.info(
+                "Soft-deleted snapshot for %s %s", entity_type.rstrip("s"), entity_id
             )
-
-            logger.info("Soft-deleted snapshot for job %s", job_id)
+            return True
 
         except ClientError as e:
-            logger.error("Soft-delete failed for job %s: %s", job_id, e)
+            logger.error(
+                "Soft-delete failed for %s %s: %s",
+                entity_type.rstrip("s"),
+                entity_id,
+                e,
+            )
             raise
 
     # =========================================================================

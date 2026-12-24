@@ -15446,6 +15446,73 @@ class PostgresDB:
 
         return result == "UPDATE 1"
 
+    async def mark_snapshot_expired(
+        self,
+        entity_id: str,
+        *,
+        entity_type: str,
+        cutoff: datetime,
+        expired_at: datetime,
+    ) -> bool:
+        """Claim the snapshot of ended work for removal: its record becomes
+        ``gc_deleted``, everything else in it stays.
+
+        One statement, so the row is judged as it is when it changes: a Resume,
+        a pin or a new capture that commits first wins. Only a Job or a Session
+        (``entity_type`` "jobs" or "threads") that ended before ``cutoff`` and
+        is not pinned can be claimed, and no Session whose End is not finished
+        or that is being captured. A row that is ``gc_deleted`` already can be
+        claimed again, whenever it changed: the removal was interrupted, and a
+        trigger moves ``jobs.updated_at`` on every write.
+
+        ``threads.last_activity`` stays: nobody was active.
+
+        Returns:
+            True if claimed; False if the row does not allow it or is gone.
+        """
+        from shared.session_retirement import STATELESS_STOP_KEYS
+
+        try:
+            uuid_val = UUID(str(entity_id))
+        except ValueError:
+            return False
+        args: list[Any] = [
+            uuid_val,
+            cutoff,
+            json.dumps(
+                {"status": "gc_deleted", "gc_deleted_at": expired_at.isoformat()}
+            ),
+        ]
+        if entity_type == "jobs":
+            column = "context"
+            ended = (
+                "status IN ('completed', 'failed', 'cancelled') "
+                "AND (updated_at <= $2 OR context #>> '{snapshot,status}' = 'gc_deleted')"
+            )
+        elif entity_type == "threads":
+            column = "metadata"
+            ended = (
+                "status = 'ended' "
+                "AND (ended_at <= $2 OR metadata #>> '{snapshot,status}' = 'gc_deleted') "
+                "AND runtime_retirement_token IS NULL "
+                "AND NOT (metadata ?| $4::text[]) "
+                "AND metadata #>> '{snapshot,status}' IS DISTINCT FROM 'capturing'"
+            )
+            args.append(sorted(STATELESS_STOP_KEYS))
+        else:
+            raise ValueError(f"unknown snapshot owner: {entity_type}")
+        async with self.acquire() as conn:
+            claimed = await conn.fetchval(
+                f"UPDATE {entity_type} SET {column} = jsonb_set("
+                f"COALESCE({column}, '{{}}'::jsonb), '{{snapshot}}', "
+                f"COALESCE({column}->'snapshot', '{{}}'::jsonb) || $3::jsonb) "
+                f"WHERE id = $1 AND {ended} "
+                f"AND {column} #> '{{snapshot,pinned}}' IS DISTINCT FROM 'true'::jsonb "
+                "RETURNING id",
+                *args,
+            )
+        return claimed is not None
+
     async def finish_snapshot_capture(
         self,
         job_id: str,
@@ -53888,7 +53955,11 @@ class PostgresDB:
         return True
 
     async def resume_thread(self, thread_id: str) -> bool:
-        """Resume a thread and revive only its durably pending session work."""
+        """Resume a thread and revive only its durably pending session work.
+
+        Raises ``SessionArchiveExpired`` for a stateless Session whose files
+        were only in an archive the retention clean-up has removed.
+        """
         async with self.acquire() as conn:
             async with conn.transaction():
                 from orchestrator.services.manifest_execution_retirement import (
@@ -53965,6 +54036,21 @@ class PostgresDB:
                     ):
                         return False
                     settled_backing = settled.get("backing_id")
+                    snapshot = metadata.get("snapshot")
+                    if (
+                        settled["snapshot_restore_required"] is True
+                        and str(settled_backing or "").startswith("k8s-pod:")
+                        and isinstance(snapshot, dict)
+                        and snapshot.get("status") == "gc_deleted"
+                    ):
+                        # The clean-up claims an archive under this row lock
+                        # (mark_snapshot_expired), so it cannot go after this
+                        # check. A Session on a volume needs no archive.
+                        from orchestrator.services.snapshot_retention import (
+                            SessionArchiveExpired,
+                        )
+
+                        raise SessionArchiveExpired(thread_id)
                     workspace = metadata.get("workspace_container")
                     physical_workspace = bool(
                         isinstance(workspace, dict)

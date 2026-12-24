@@ -50,6 +50,7 @@ from orchestrator.services.session_runtime_admission import (
     thread_runtime_authority,
     thread_runtime_refusal_detail,
 )
+from orchestrator.services.snapshot_retention import SessionArchiveExpired
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.thread_retirement import ThreadRetirementOperations
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
@@ -605,7 +606,21 @@ async def resume_thread(
                                 "Try again."
                             ),
                         )
-                if not await postgres_db.resume_thread(thread_id):
+                try:
+                    resumed = await postgres_db.resume_thread(thread_id)
+                except SessionArchiveExpired as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "session_archive_expired",
+                            "message": (
+                                "This Session's saved files were deleted after "
+                                "the retention period, so it can't be resumed; "
+                                "start a new Session"
+                            ),
+                        },
+                    ) from exc
+                if not resumed:
                     raise HTTPException(
                         status_code=409,
                         detail=(
