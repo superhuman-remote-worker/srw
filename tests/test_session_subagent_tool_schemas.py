@@ -236,6 +236,9 @@ class TestBoundRequestFields:
             for key in ("reasoning_effort", "reasoning", "thinking", "thinking_level")
             if key in kwargs
         }
+        if "thinking_level" in recorded:
+            # langchain-google-genai 4.5 shows the level under both names.
+            assert reasoning.pop("reasoning_effort", "low") == "low"
         assert reasoning == recorded
 
     def test_a_stand_in_adds_nothing(self):
