@@ -987,6 +987,11 @@ disk that this creation did not make. Mostly somebody put a claim back under the
 name of the disk at that moment. The log of the VM controller then names the claim:
 `was not made for its DataVolume`. The disk belongs to the VM and is deleted with it.
 
+Delete of a session answers the same when its VM is on such a claim and has never been
+reached, and `vmController.persistentRootdisk` is off. The deletion of an account waits
+for that too: once a day the log of the orchestrator names the VM and the claim (`its VM
+… is on the volume claim`), and the account goes on after the VM was deleted.
+
 **Fix.** Stop the VM, copy the files out in a pod of your own that mounts the claim,
 and check the copy. Then delete the VM. This deletes the disk too:
 
@@ -1018,9 +1023,16 @@ kubectl -n srw get datavolume,pvc agent-vm-<id>-rootdisk
 kubectl -n srw delete datavolume,pvc agent-vm-<id>-rootdisk --ignore-not-found
 ```
 
-After that the Delete finishes. **End** of a session leaves such a disk where it is.
+After that the Delete finishes. **End** of a session leaves such a disk where it is,
+unless a VM is on it that takes it along (`persistentRootdisk` off).
 When an account is deleted, its sessions go and such a disk stays: the log of the
-orchestrator names it (`is deleted and leaves`).
+orchestrator names it (`is deleted and leaves`). With
+`vmController.persistentRootdisk.gc.enabled` the VM controller deletes a disk without a
+session after `orphanHours` (72): copy the files out before that, or switch it off.
+
+**503 `vm_check_failed`** is another answer of the same Delete: the VM controller did not
+say what is left of the VM. Nothing was deleted. Try again once the controller runs. With
+`VM_MODE=off` nobody can ask it: switch VMs on, and delete the session then.
 
 ## A Job shows "Workspace start needs attention"
 

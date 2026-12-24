@@ -192,6 +192,19 @@ describe('RailSessionMenuComponent', () => {
   });
 
   describe('Delete', () => {
+    it('says why a Delete has not begun, and not that the session is shutting down', async () => {
+      const message = 'The session was not deleted: it could not be checked whether its VM and its disk are gone.';
+      const {component, http, toast} = create();
+      http.delete.mockReturnValueOnce(
+        throwError(() => ({status: 503, error: {detail: {code: 'vm_check_failed', message}}})),
+      );
+      component.target.set(thread());
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(toast.warning).toHaveBeenCalledExactlyOnceWith(message);
+      expect(toast.danger).not.toHaveBeenCalled();
+    });
+
     it('deletes only after the confirmation', async () => {
       const {component, http, sessions} = create();
       component.target.set(thread());

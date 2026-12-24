@@ -5,6 +5,9 @@ creation of the Session made it, and no VM of the Session ran on it. The Delete 
 refused before it changes anything, and names the claim. Once a VM of the Session
 has run on the disk, it is the Session's own.
 
+Here disks outlive their VMs (``persistentRootdisk`` on). The installation as the
+chart makes it is in ``test_session_delete_default_installation_real_postgres``.
+
 Real: PostgreSQL, the End flow that the route calls, the orchestrator and the
 controller, signed answers included. Faked: the Kubernetes API.
 """
@@ -25,9 +28,10 @@ from fastapi import HTTPException
 
 from orchestrator import main
 from orchestrator.application import controls
-from orchestrator.services import account_retirement
+from orchestrator.services import account_retirement, session_vm_disk_delete
 from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services import vm_thread_legacy_absence as legacy
+from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from tests.test_kept_disk_survives_failed_creation_real_postgres import (
     Session,
     _failed,
@@ -65,13 +69,13 @@ class Home(Session):
             **{"permanent": True, "force": True, **options},
         )
 
-    async def refused(self, status, code):
+    async def refused(self, status, code, **options):
         """A Delete that is refused leaves everything as it was."""
         before = dict(await self.db.get_thread(self.owner))
         objects = copy.deepcopy(self.cluster.objects)
         clean_ups = await self.clean_ups(self.owner)
         with pytest.raises(HTTPException) as answer:
-            await self.flow()
+            await self.flow(**options)
         assert (answer.value.status_code, answer.value.detail["code"]) == (status, code)
         assert dict(await self.db.get_thread(self.owner)) == before
         assert self.cluster.objects == objects
@@ -352,3 +356,51 @@ async def test_its_own_disk_goes_with_it(db, monkeypatch, how):
 
     assert session.disk_uid is None
     assert await db.get_thread(session.owner) is None
+
+
+# --- a VM of the durable creation --------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_durable_disk_that_was_replaced_is_never_left(db, monkeypatch, caplog):
+    """The database lets such a Session go only once its disk is gone, so a Delete that
+    leaves the disk would never end. An account waits for an operator too."""
+    session, before = await _home(db, monkeypatch)
+    await session.writes({**before, "creation_request_id": str(uuid4())})
+    session.the_disk_vanishes()
+    session.cluster.make_disk(session.owner, str(uuid4()))
+    caplog.clear()
+
+    for _ in range(2):
+        await session.refused(409, "vm_disk_unknown", leave_another_claim=True)
+
+    (line,) = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == session_vm_disk_delete.__name__
+    ]
+    assert session.claim in line and session.disk_uid in line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retained", [None, "a-resume"])
+async def test_the_cancelled_start_of_a_durable_vm_does_not_take_a_marked_disk(
+    retained,
+):
+    """No Delete begins like that. If one did, it would keep the disk."""
+    nobody = AsyncMock()
+    operations = PinnedRetirementOperations(
+        SimpleNamespace(store=nobody, vm_provisioner=nobody, recovery_store=nobody)
+    )
+    source = {"request_id": str(uuid4()), "retained_resume_id": retained}
+    context = {
+        "thread_id": str(uuid4()),
+        "vm": {"rootdisk_found": True},
+        "vm_creation_source": source,
+    }
+
+    assert not await operations._settle_vm_creation_source(
+        {"permanent": True, "context": context}
+    )
+
+    assert nobody.mock_calls == []

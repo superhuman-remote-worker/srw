@@ -28,7 +28,10 @@ from orchestrator.services.pinned_agent_authority import (
     reconcile_legacy_pinned_agent_authority,
     release_pinned_warm_binding_protection,
 )
-from orchestrator.services.session_vm_disk_delete import takes_the_disk
+from orchestrator.services.session_vm_disk_delete import (
+    say_what_is_left,
+    takes_the_disk,
+)
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.vm_workspace_recovery_store import (
     acquire_pinned_thread_retirement_cleanup_permit,
@@ -285,15 +288,38 @@ class PinnedRetirementOperations:
                 provisioner=self.dependencies.vm_provisioner,
             )
 
-    async def _record_kept_disk(self, thread_id: str, vm: Any, outcome: str) -> None:
+    @staticmethod
+    def _delete_options(permanent: bool, purge_disk: bool) -> dict[str, bool]:
+        """A Delete also stops a VM that does not answer. A disk that it leaves is not
+        the Session's own, so nothing waits for it to be there."""
+        if not permanent:
+            return {}
+        return {
+            "stop_without_guest": True,
+            **({} if purge_disk else {"disk_may_be_gone": True}),
+        }
+
+    async def _record_kept_disk(
+        self,
+        thread_id: str,
+        vm: Any,
+        outcome: str,
+        permanent: bool = False,
+        purge_disk: bool = False,
+    ) -> None:
         """The VM is proven gone and its disk is not, as after the reaper.
 
         The next VM then starts on this disk, and nobody takes it for one
         without work. Written before the clean-up is closed: an open one is
         repeated after a crash. The durable creation has its own record of the
-        disk.
+        disk. A permanent Delete that leaves a disk only says so.
         """
-        if outcome != "completed" or not isinstance(vm, Mapping):
+        if purge_disk or outcome != "completed" or not isinstance(vm, Mapping):
+            return
+        if permanent:
+            await say_what_is_left(
+                thread_id, vm, vm_provisioner=self.dependencies.vm_provisioner
+            )
             return
         if vm.get("creation_request_id") is not None:
             return
@@ -2176,6 +2202,10 @@ class PinnedRetirementOperations:
         source = context.get("vm_creation_source")
         if not isinstance(source, Mapping) or not source.get("request_id"):
             return False
+        if retirement.get("permanent") and not takes_the_disk(context.get("vm")):
+            # Everything below takes the disk, and the database lets the Session go
+            # only after that. So no Delete begins like this (``leave_a_found_disk``).
+            return False
         identity = dict(
             runtime_generation=str(retirement.get("generation") or ""),
             retirement_token=str(retirement.get("token") or ""),
@@ -2601,15 +2631,14 @@ class PinnedRetirementOperations:
                             purge_disk=purge_disk,
                             entity_type="thread",
                             capture_snapshot=False,
-                            **({"stop_without_guest": True} if permanent else {}),
+                            **self._delete_options(permanent, purge_disk),
                             **vm_cleanup_kwargs(cleanup),
                         )
                     )
                     disposition = vm_result.disposition
-                if not permanent:
-                    await self._record_kept_disk(
-                        thread_id, context.get("vm"), disposition
-                    )
+                await self._record_kept_disk(
+                    thread_id, context.get("vm"), disposition, permanent, purge_disk
+                )
                 await self._complete_vm_cleanup(cleanup, disposition)
                 if disposition != "completed":
                     self.dependencies.logger.warning(
@@ -3046,12 +3075,13 @@ class PinnedRetirementOperations:
                     purge_disk=purge_disk,
                     entity_type="thread",
                     capture_snapshot=False,
-                    **({"stop_without_guest": True} if permanent else {}),
+                    **self._delete_options(permanent, purge_disk),
                     **vm_cleanup_kwargs(cleanup),
                 )
                 disposition = vm_result.disposition
-            if not permanent:
-                await self._record_kept_disk(thread_id, vm, disposition)
+            await self._record_kept_disk(
+                thread_id, vm, disposition, permanent, purge_disk
+            )
             await self._complete_vm_cleanup(cleanup, disposition)
             if disposition != "completed":
                 raise RuntimeError("exact VM cleanup is retryable")

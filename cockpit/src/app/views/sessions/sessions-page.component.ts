@@ -18,7 +18,7 @@ import {Thread} from '../../core/models/api.model';
 import {DEFAULT_PERMISSION_MODE} from '../../core/models/permission-mode';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
-import {waitingMessageQuestionKey, workspaceLifecycleReasonKey, workspaceStorageLost} from '../../core/util/vm-lifecycle';
+import {vmCheckFailedMessage, waitingMessageQuestionKey, workspaceLifecycleReasonKey, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppBadgeComponent} from '../../ui/badge';
@@ -1086,6 +1086,12 @@ export class SessionsPageComponent implements OnInit {
             if (e?.status !== 503) {
                 this.setDeleteRetry(thread.id, null);
                 this.toast.danger(this.errors.translate(e, 'errors.sessions.deleteFailed'));
+                return;
+            }
+            const notBegun = vmCheckFailedMessage(e);
+            if (notBegun) {
+                this.setDeleteRetry(thread.id, null);
+                this.toast.warning(notBegun);
                 return;
             }
             // The retirement fence: the delete may already have begun the

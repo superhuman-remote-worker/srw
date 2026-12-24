@@ -4441,6 +4441,8 @@ class VMProvisioner:
         ``stranger``: a VM of another creation, a claim with the label of somebody
         else, or a DataVolume without a claim. ``pvc_uid`` None: there is no disk.
         ``made_by``, ``made_at``: the creation that is written on it, and its time.
+        ``takes_disk``: a VM is there and its delete deletes the disk too. None: it is
+        not known whether.
         """
         seen = await self._probe_vm_teardown_identity(
             job_id, generation, any_generation=True
@@ -4453,6 +4455,7 @@ class VMProvisioner:
             "pvc_uid": seen.identity and seen.identity.rootdisk_pvc_uid,
             "made_by": seen.rootdisk_made_by,
             "made_at": seen.rootdisk_made_at,
+            "takes_disk": seen.disposition == "present" and self._owns_disk(seen),
         }
         if left["machine"] or left["stranger"]:
             return left

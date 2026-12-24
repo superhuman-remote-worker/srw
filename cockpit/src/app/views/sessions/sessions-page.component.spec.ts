@@ -1342,6 +1342,28 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(deleteButton(host, 't-del').tooltip).toBe('sessions.tooltip.delete');
     });
 
+    it('says why a Delete has not begun, and leaves the card as it is', async () => {
+        const message = 'The session was not deleted: it could not be checked whether its VM and its disk are gone.';
+        const ended = makeThread({id: 't-vm', status: 'ended'});
+        serveThreadLists(mocks.mockHttp, [ended], [ended]);
+        mocks.mockHttp.delete.mockReturnValueOnce(throwError(() => new HttpErrorResponse({
+            status: 503,
+            error: {detail: {code: 'vm_check_failed', message}},
+        })));
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        const host = fixture.nativeElement as HTMLElement;
+        fixture.detectChanges();
+        await settle(fixture);
+
+        deleteButton(host, 't-vm').dispatchEvent(new CustomEvent('clicked'));
+        await fixture.componentInstance.confirmDelete();
+        await settle(fixture);
+
+        expect(mocks.mockToast.warning).toHaveBeenCalledExactlyOnceWith(message);
+        expect(deleteButton(host, 't-vm').disabled).toBe(false);
+        expect(deleteButton(host, 't-vm').tooltip).toBe('sessions.tooltip.delete');
+    });
+
     it('polls a settled permanent Delete after one 503 until the server removes the card', async () => {
         vi.useFakeTimers();
         let fixture: ComponentFixture<SessionsPageComponent> | undefined;

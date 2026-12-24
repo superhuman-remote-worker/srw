@@ -27,7 +27,7 @@ import {
 import {PersistentChatService, endRefusedForUploads} from '../../core/services/persistent-chat.service';
 import {classifyResumeError} from '../../core/services/resume-error';
 import {SessionListService} from '../../core/services/session-list.service';
-import {waitingMessageQuestionKey} from '../../core/util/vm-lifecycle';
+import {vmCheckFailedMessage, waitingMessageQuestionKey} from '../../core/util/vm-lifecycle';
 import {AppButtonComponent} from '../../ui/button';
 import {copyText} from '../../ui/copy-field/copy-text';
 import {AppDialogComponent} from '../../ui/dialog';
@@ -473,7 +473,9 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       if ((e as {status?: number})?.status === 503) {
         // The retirement fence: the Delete may have begun. /sessions keeps
         // the card, with Retry delete.
-        this.toast.warning(this.transloco.translate('nav.sessionMenu.deleteRetryable'));
+        this.toast.warning(
+          vmCheckFailedMessage(e) ?? this.transloco.translate('nav.sessionMenu.deleteRetryable'),
+        );
       } else {
         this.toast.danger(this.errors.translate(e, 'errors.sessions.deleteFailed'));
       }

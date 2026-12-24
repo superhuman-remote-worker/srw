@@ -45,6 +45,7 @@ from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_vm_disk_delete import (
     leave_a_found_disk,
     refuse_over_a_found_disk,
+    wait_for_the_vm_of_a_found_disk,
 )
 from orchestrator.services.session_workspace_view import (
     REASON_VOLUME_REPLACED,
@@ -2468,6 +2469,10 @@ async def _end_thread_flow_owned(
     if asks_for_the_disk and not leave_another_claim:
         # Before anything is written: nothing is stopped or discarded for it.
         await refuse_over_a_found_disk(
+            thread_id, store=postgres_db, vm_provisioner=vm_provisioner
+        )
+    if ahead_of_permanent_delete and not stateless:
+        await wait_for_the_vm_of_a_found_disk(
             thread_id, store=postgres_db, vm_provisioner=vm_provisioner
         )
     if not stateless and permanent:

@@ -59,6 +59,16 @@ export function waitingMessageQuestionKey(
 }
 
 /**
+ * The API's own sentence for a Delete that has not begun, because nobody could say
+ * what is left of the session's VM (`503 vm_check_failed`); null for any other
+ * answer. Nothing is shutting down then, and it says when to try again.
+ */
+export function vmCheckFailedMessage(err: unknown): string | null {
+  const detail = (err as {error?: {detail?: {code?: unknown; message?: unknown}}} | null)?.error?.detail;
+  return detail?.code === 'vm_check_failed' && typeof detail.message === 'string' ? detail.message : null;
+}
+
+/**
  * When the workspace entered its state, as a date the date pipe can format;
  * null when the view has no time or one that is not a date (the pipe throws
  * on such a string).
