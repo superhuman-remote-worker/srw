@@ -21,7 +21,9 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
-pytest.importorskip("pipecat")
+from tests._voice_venv import need_pipecat
+
+need_pipecat()
 
 from aiohttp import web  # noqa: E402
 

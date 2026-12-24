@@ -2333,14 +2333,20 @@ jobs:
             -r requirements/locks/voice-gateway-py312.txt
           .voice-venv/bin/python scripts/lock_dependencies.py check voice-gateway --installed
           .voice-venv/bin/python scripts/lock_dependencies.py pip-check voice-gateway
-          .voice-venv/bin/python -m pip install pytest pytest-asyncio
+          .voice-venv/bin/python -m pip install pytest==9.2.0 pytest-asyncio==1.4.1
+      # Every test file that needs Pipecat is named here
+      # (tests/test_voice_gateway_ci.py); without it such a file fails here
+      # and is skipped in the combined suite.
       - name: Run the voice gateway and pipeline tests
         env:
           PYTHONPATH: src
+          SRW_REQUIRE_PIPECAT: "1"
         run: >-
           .voice-venv/bin/python -m pytest --noconftest -q
           tests/test_voice_gateway_cascade.py tests/test_voice_gateway_cascade_settings.py
-          tests/test_voice_gateway_stages.py
+          tests/test_voice_gateway_cascade_display.py tests/test_voice_gateway_stages.py
+          tests/test_voice_gateway_channels.py tests/test_voice_gateway_audio_socket.py
+          tests/test_voice_gateway_places.py
           tests/test_voice_gateway_config.py tests/test_voice_gateway_asterisk_render.py
           tests/test_voice_gateway_asterisk_media.py tests/test_voice_gateway_asterisk_source.py
 
