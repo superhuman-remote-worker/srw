@@ -34,6 +34,11 @@ from voice_gateway.server import Gateway
 
 DATA = Path(__file__).parent / "live_voice"
 VOICES = json.loads((DATA / "voices.json").read_text())
+#: What SRW makes of the rows of its catalog (tests/test_live_voice_models.py).
+VOICES += [
+    {**voice, "push": {"model": "own:front-desk", **voice["push"]}}
+    for voice in json.loads((DATA / "catalog_voices.json").read_text())
+]
 NAMES = [voice["name"] for voice in VOICES]
 #: A voice and its backup, each put together or installed.
 PAIRS = json.loads((DATA / "two_voices.json").read_text())
@@ -99,7 +104,8 @@ def test_the_message_becomes_the_requests_of_the_contract(voice):
 
     unsent = [f"stt.settings.{name}" for name in left_out(settings.stt)]
     unsent += [f"tts.settings.{name}" for name in left_out(settings.tts)]
-    assert unsent == voice["not_sent"]
+    # Of the talking model SRW says it: the gateway gets finished fields.
+    assert unsent == [at for at in voice["not_sent"] if not at.startswith("llm.")]
 
 
 def test_the_talks_own_settings_arrive():

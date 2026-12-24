@@ -95,6 +95,7 @@ class TestTheCreateRequest:
 def live():
     """An admitted page's talk, its session store and the pod it goes to."""
     sessions = SimpleNamespace(
+        db=None,
         note_admission=AsyncMock(),
         name_at_engine=AsyncMock(return_value=True),
         transition=AsyncMock(return_value=(True, {"status": "settled"})),

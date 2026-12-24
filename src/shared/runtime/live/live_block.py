@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping
 
+from shared.live_voice import STAGES, Refused, check_engine
 from shared.runtime.core.expert_resolution import reserved_prompt_tokens
 
 #: The only ``driver`` an expert or a roster entry may name.
@@ -31,13 +32,17 @@ VOICE_KEYS = ("engine", "prompt")
 #: What the job's side writes, and the server's copy of the job's
 #: ``voice_prompt``: the resolver puts it on the frozen entry.
 VOICE_PROMPT_KEY = "voice_prompt"
+#: Written beside a frozen ``engine`` of three models: the settings its models do
+#: not take, as paths (``tts.settings.speed``). For people; nothing reads it.
+NOT_SENT_KEY = "engine_not_sent"
 LIVE_TEXT_KEYS = ("fallback", "follow_up", "goodbye")
 #: The fields of an engine that is one model: GPT-Live, or a voice that is
 #: installed in the voice gateway.
 ENGINE_MODEL_KEYS = ("model", "voice", "voice_label", "speech_eagerness")
 SPEECH_EAGERNESS = ("low", "medium", "high")
-#: The fields of an engine put together from three models.
-ENGINE_STAGES = ("stt", "llm", "tts")
+#: The parts of an engine put together from three models: recognition, talking
+#: model, voice. Their fields stand in ``shared.live_voice``.
+ENGINE_STAGES = STAGES
 #: Where a voice may be named by someone who picks it (a job, an automation).
 IS_A_VOICE = "this is a voice; choose it under Voice"
 
@@ -148,7 +153,7 @@ def set_voice(
     result = dict(entry)
     live = dict(entry.get("live") or {})
     if voice is not None:
-        for key in VOICE_KEYS:
+        for key in (*VOICE_KEYS, NOT_SENT_KEY):
             live.pop(key, None)
         live["engine"] = copy.deepcopy(dict(voice.engine))
         if voice.prompt:
@@ -157,6 +162,13 @@ def set_voice(
         live[VOICE_PROMPT_KEY] = voice_prompt
     result["live"] = live
     return result
+
+
+def has_stages(engine: Any) -> bool:
+    """Whether an engine is put together from three models of its own."""
+    return isinstance(engine, Mapping) and any(
+        stage in engine for stage in ENGINE_STAGES
+    )
 
 
 def engine_models(live: Any) -> Iterator[str]:
@@ -243,10 +255,15 @@ def validate_voice_text(text: Any, at: str) -> None:
         )
 
 
-def validate_engine(engine: Any, at: str) -> None:
-    """What a voice is made of: ``{model, voice, voice_label,
-    speech_eagerness}``, one model that hears and speaks (GPT-Live, or a voice
-    installed in the voice gateway).
+def validate_engine(engine: Any, at: str) -> dict[str, Any]:
+    """What a voice is made of, as it is kept. One of two forms, never both:
+
+    - ``{model, voice, voice_label, speech_eagerness}``: one model that hears
+      and speaks (GPT-Live, or a voice installed in the voice gateway)
+    - ``{stt, llm, tts, ...}``: three models of the catalog with their settings,
+      and those of the talk (:func:`shared.live_voice.check_engine`). Settings
+      that depend on a model's server are checked again where its catalog row is
+      known.
 
     An engine never holds an address or a key: those belong to the model's
     catalog row.
@@ -256,12 +273,16 @@ def validate_engine(engine: Any, at: str) -> None:
             f"{at}: expected a mapping such as {{model: gpt-live-1.1}}, got "
             f"{type(engine).__name__}"
         )
-    stages = [stage for stage in ENGINE_STAGES if stage in engine]
-    if stages:
-        raise LiveBlockError(
-            f"{at}: a voice put together from its own {', '.join(stages)} is not "
-            "possible yet; name one live voice model instead: {model: ...}"
-        )
+    if has_stages(engine):
+        if "model" in engine:
+            raise LiveBlockError(
+                f"{at}: give either one model that hears and speaks (model) or "
+                f"three of its own ({', '.join(ENGINE_STAGES)}), not both"
+            )
+        try:
+            return check_engine(engine, at=at)
+        except Refused as exc:
+            raise LiveBlockError(f"{exc.at}: {exc.reason}") from None
     for key in engine:
         if key not in ENGINE_MODEL_KEYS:
             raise LiveBlockError(
@@ -271,7 +292,8 @@ def validate_engine(engine: Any, at: str) -> None:
     model = engine.get("model")
     if not isinstance(model, str) or not model.strip():
         raise LiveBlockError(
-            f"{at}.model: name the live voice model the voice speaks with"
+            f"{at}.model: name the live voice model the voice speaks with, or its "
+            f"three own models ({', '.join(ENGINE_STAGES)})"
         )
     voice = engine.get("voice")
     if isinstance(voice, Mapping):
@@ -293,6 +315,7 @@ def validate_engine(engine: Any, at: str) -> None:
             f"{at}.speech_eagerness: one of {', '.join(SPEECH_EAGERNESS)}, got "
             f"{engine['speech_eagerness']!r}"
         )
+    return copy.deepcopy(dict(engine))
 
 
 def validate_voice_expert(config: Any, prompts: Any = None) -> Voice | None:
@@ -347,11 +370,11 @@ def validate_voice_expert(config: Any, prompts: Any = None) -> Voice | None:
     if live.get("engine") is None:
         raise LiveBlockError(
             "live.engine: say what the voice is made of, for example "
-            "{model: gpt-live-1.1}"
+            "{model: gpt-live-1.1} or its three own models "
+            f"({', '.join(ENGINE_STAGES)})"
         )
-    validate_engine(live["engine"], "live.engine")
     return Voice(
-        engine=copy.deepcopy(dict(live["engine"])),
+        engine=validate_engine(live["engine"], "live.engine"),
         prompt=(live.get("prompt") or "").strip(),
     )
 
@@ -363,12 +386,14 @@ __all__ = [
     "LIVE_DRIVER",
     "LIVE_TEXT_KEYS",
     "LiveBlockError",
+    "NOT_SENT_KEY",
     "SPEECH_EAGERNESS",
     "VOICE_KEYS",
     "VOICE_PROMPT_KEY",
     "Voice",
     "engine_models",
     "find_live_entry",
+    "has_stages",
     "is_live",
     "live_entries",
     "set_voice",

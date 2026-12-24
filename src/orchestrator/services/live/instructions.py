@@ -22,7 +22,8 @@ part replaces another (:func:`session_instructions` joins 1 to 3):
 GPT-Live and a voice of the gateway get the same text; only the engine's rules
 differ.
 
-The voice's name: the engine's; without an engine ``live.voice``; else the
+The voice's name: the engine's (of three own models: that of the speaking one);
+without an engine ``live.voice``; else the
 catalog row's ``params.voice`` (Admin → Models offers it for a ``live_voice``
 row; see :func:`with_default_voice`); else :data:`DEFAULT_VOICE`, a GPT-Live
 voice. An engine that does not know the name (SRW's voice gateway) maps it to
@@ -52,7 +53,11 @@ from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shared.runtime.live.contract import MAX_APPEND_CHARS
-from shared.runtime.live.live_block import VOICE_PROMPT_KEY, find_live_entry
+from shared.runtime.live.live_block import (
+    VOICE_PROMPT_KEY,
+    find_live_entry,
+    has_stages,
+)
 from shared.runtime.live.voice_entry import LiveVoiceError, live_entry_text
 
 logger = logging.getLogger(__name__)
@@ -72,6 +77,7 @@ __all__ = [
     "is_gpt_live",
     "live_voice_of",
     "live_timezone",
+    "own_voice_name",
     "session_instructions",
     "spoken_name",
     "talk_model",
@@ -121,6 +127,10 @@ _MONTHS = (
 #: GPT-Live's voice, when neither the expert nor the line's catalog row names
 #: one (the pod falls back to it for an empty voice too).
 DEFAULT_VOICE = "marin"
+#: What a voice of three own models is called in the gateway, on the talk and in
+#: its cost: no installed voice and no catalog row has such a name.
+OWN_VOICE_PREFIX = "own:"
+_MAX_OWN_NAME = 120
 #: SRW's own rules, after every text a person wrote. Who speaks with the voice
 #: must be able to learn that it is an AI (browser_live_talk.md §4.14).
 LIVE_VOICE_RULES = """## Rules for this conversation
@@ -196,6 +206,9 @@ class LiveVoice:
     #: The live voice model of the entry's ``engine``; ``None`` without one:
     #: the line's model speaks (:func:`talk_model`).
     model: str | None = None
+    #: The entry's ``engine`` when it names three models of its own. ``model`` is
+    #: then the name the voice gets for this talk (:func:`own_voice_name`).
+    own: Mapping[str, Any] | None = None
     #: How soon GPT-Live answers in a pause; ``None`` leaves it to OpenAI.
     speech_eagerness: str | None = None
     #: What a person calls the voice (the engine's ``voice_label``).
@@ -399,6 +412,12 @@ def _text(live: Mapping[str, Any], key: str) -> str:
     return value.strip()
 
 
+def own_voice_name(name: str) -> str:
+    """What the talk calls a voice of three own models: ``own:Front desk``."""
+    words = " ".join("".join(c if c.isprintable() else " " for c in name).split())
+    return OWN_VOICE_PREFIX + (words[:_MAX_OWN_NAME].strip() or "voice")
+
+
 def build_live_voice(
     name: str, entry: Mapping[str, Any], *, briefing: str = ""
 ) -> LiveVoice:
@@ -407,8 +426,10 @@ def build_live_voice(
         raise LiveVoiceError(f"The live voice entry {name!r} has no live block")
     greeting = _text(live, "greeting")
     engine = live.get("engine") if isinstance(live.get("engine"), Mapping) else None
+    own = engine if has_stages(engine) else None
     # The voice's name has one place: the engine's, when there is one.
-    named = (live if engine is None else engine).get("voice")
+    speaks = live if engine is None else own["tts"] if own is not None else engine
+    named = speaks.get("voice")
     voice = named or DEFAULT_VOICE
     if not isinstance(voice, str):
         raise LiveVoiceError("live.voice is a voice name")
@@ -425,6 +446,14 @@ def build_live_voice(
         briefing,
         name,
     )
+    label, model = None, None
+    if engine is not None:
+        label = speaks.get("voice_label")
+        model = (
+            engine.get("model")
+            if own is None
+            else own_voice_name(label or named or own["tts"]["model"])
+        )
     return LiveVoice(
         entry=name,
         instructions=session_instructions(
@@ -441,11 +470,12 @@ def build_live_voice(
         voice=voice,
         fallback=fallback.strip()[:MAX_APPEND_CHARS],
         voice_named=bool(named),
-        model=engine.get("model") if engine is not None else None,
+        model=model,
+        own=own,
         speech_eagerness=(
             engine.get("speech_eagerness") if engine is not None else None
         ),
-        label=engine.get("voice_label") if engine is not None else None,
+        label=label,
         cut=cut,
     )
 
@@ -454,6 +484,8 @@ def spoken_name(voice: LiveVoice, model: str) -> str:
     """The voice in a word, for a person: its label, its name at the engine, or
     the model. :data:`DEFAULT_VOICE` is GPT-Live's: the gateway takes a voice of
     its own for it, unless the voice's own engine means it."""
+    if voice.own is not None and not voice.voice_named:
+        return voice.label or str(voice.own["tts"]["model"])
     meant = voice.voice_named and voice.model is not None
     if voice.voice == DEFAULT_VOICE and not meant and not is_gpt_live(model):
         return voice.label or model
@@ -463,7 +495,8 @@ def spoken_name(voice: LiveVoice, model: str) -> str:
 def talk_model(line_model: str, voice: LiveVoice) -> str:
     """The live voice model a talk on this line runs on. A GPT-Live line keeps
     its own version (a call that arrives at OpenAI has it already); a line of
-    the voice gateway speaks with whichever installed voice the job has."""
+    the voice gateway speaks with whichever voice the job has, one installed there
+    or one of its own."""
     if is_gpt_live(line_model) or not voice.model:
         return line_model
     return voice.model

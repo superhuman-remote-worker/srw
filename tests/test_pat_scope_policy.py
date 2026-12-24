@@ -104,7 +104,7 @@ class TestEveryMountedRouteIsClassified:
 
     def test_live_session_webhook_refuses_pats(self, endpoints):
         # A live connector's webhook is signed by the provider; no token.
-        live = [e for e in endpoints if e.path.startswith("/api/live/")]
+        live = [e for e in endpoints if e.path.startswith("/api/live/webhooks/")]
         assert live
         assert all(classify_route(e.method, e.path) == REFUSED for e in live)
 

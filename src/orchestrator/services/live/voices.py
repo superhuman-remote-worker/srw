@@ -24,15 +24,24 @@ from fastapi import HTTPException
 from orchestrator.services.config_overrides import deep_merge_dicts
 from orchestrator.services.live.instructions import (
     MAX_INSTRUCTION_CHARS,
+    LiveVoice,
     catalog_voice,
     characters_too_long,
     is_gpt_live,
+    spoken_name,
+)
+from orchestrator.services.live.voice_models import (
+    OwnVoice,
+    VoiceRefused,
+    own_voice,
+    usable_model,
 )
 from shared.runtime.core.srw_manifest_config import SRW_HARNESS_ADAPTER
 from shared.runtime.live.live_block import (
     IS_A_VOICE,
     LiveBlockError,
     Voice,
+    has_stages,
     is_live,
     live_entries,
     validate_voice_expert,
@@ -41,26 +50,6 @@ from shared.runtime.live.live_block import (
 #: What a message calls a voice that has no name of its own.
 INLINE_VOICE = "The voice of this job"
 EXPERTS_VOICE = "The voice of this job's expert"
-
-
-class VoiceRefused(ValueError):
-    """The named voice cannot be used; the text says which one and why.
-    ``field``: which field of the job or automation it is about."""
-
-    def __init__(self, message: str, field: str = "voice"):
-        super().__init__(message)
-        self.field = field
-
-    def answer(self, status: int = 422) -> HTTPException:
-        """What the caller of a route gets; a form shows it at the field."""
-        return HTTPException(
-            status,
-            detail={
-                "code": "voice_refused",
-                "field": self.field,
-                "message": str(self),
-            },
-        )
 
 
 @dataclass(frozen=True)
@@ -90,10 +79,24 @@ def _object(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def missing_voice(name: str) -> VoiceRefused:
-    """One answer for a voice that is gone and one the user may not see."""
+def known_as(row: Mapping[str, Any]) -> str:
+    """What a person calls a stored expert. Its ``name`` may be made by SRW: the
+    page's and a manifest's have an id in it."""
+    return _known_as(row) or "without a name"
+
+
+def _known_as(row: Mapping[str, Any]) -> str | None:
+    metadata = (row.get("manifest") or {}).get("metadata") or {}
+    name = row.get("display_name") or metadata.get("name") or row.get("name")
+    return str(name) if name else None
+
+
+def missing_voice(name: str | None) -> VoiceRefused:
+    """One answer for a voice that is gone and one the user may not see.
+    ``None``: it was chosen by its id, which tells a person nothing."""
+    which = called(name) if name else "The chosen voice"
     return VoiceRefused(
-        f"{called(name)} does not exist or is not shared with the user this job runs as"
+        f"{which} does not exist or is not shared with the user this job runs as"
     )
 
 
@@ -118,8 +121,7 @@ def refuse_voice_as_expert(row: Mapping[str, Any] | None) -> None:
     """422 where a job, a chat, a project or a default names a voice as its
     expert: it would run as a worker with every tool, silently."""
     if is_voice_expert(row):
-        name = row.get("display_name") or row.get("name") or "The expert"
-        raise HTTPException(422, f"{name}: {IS_A_VOICE}")
+        raise HTTPException(422, f"{known_as(row)}: {IS_A_VOICE}")
 
 
 def refuse_unusable_voice(
@@ -159,39 +161,55 @@ def refuse_unusable_voice(
     return voice
 
 
-def voice_engines(
-    config: Any, *, name: str, layers: Any = ()
-) -> list[tuple[str, Mapping[str, Any]]]:
-    """``(what a message calls it, engine)`` of the voice an expert is and of
-    each its live entries bring. ``name`` is the expert's."""
+@dataclass(frozen=True)
+class VoiceBlock:
+    """A ``live`` block with an ``engine``, as an expert has it."""
+
+    #: What a message calls it.
+    label: str
+    #: Where it stands in the expert.
+    at: str
+    live: Mapping[str, Any]
+
+
+def voice_blocks(config: Any, *, name: str, layers: Any = ()) -> list[VoiceBlock]:
+    """The voice an expert is and each its live entries bring. ``name`` is the
+    expert's."""
     config = voice_config({"config": config, "harness_config_layers": layers})
-    blocks = [(called(name), config.get("live") if is_live(config) else None)]
-    blocks += [
-        (f"The voice of {name!r} (subagents.roster.{entry})", live)
-        for entry, live in live_entries(config)
-    ]
+    blocks = [(called(name), "live", config.get("live") if is_live(config) else None)]
+    for entry, live in live_entries(config):
+        at = f"subagents.roster.{entry}"
+        blocks.append((f"The voice of {name!r} ({at})", f"{at}.live", live))
     return [
-        (label, live["engine"])
-        for label, live in blocks
+        VoiceBlock(label, at, live)
+        for label, at, live in blocks
         if isinstance(live, Mapping) and isinstance(live.get("engine"), Mapping)
     ]
 
 
 async def refuse_missing_voice_models(
     db: Any,
-    engines: list[tuple[str, Mapping[str, Any]]],
+    blocks: list[VoiceBlock],
     *,
     grants: Mapping[str, Any] | None = None,
 ) -> None:
     """422 for a voice that is saved with a model that is unknown, off, no live
-    voice model or, with ``grants``, not open to its author."""
-    for label, engine in engines:
+    voice model or, with ``grants``, not open to its author, or with a setting
+    its model's format does not have. The message starts with the field, as
+    those of the other checks do, so that a form can show it there."""
+    for block in blocks:
         try:
             await check_engine(
-                db, engine, label=label, line_model=None, grants=grants, user="you"
+                db,
+                block.live["engine"],
+                label=block.label,
+                line_model=None,
+                grants=grants,
+                user="you",
             )
         except VoiceRefused as exc:
-            raise HTTPException(422, str(exc)) from None
+            told = f"{block.at}.{exc.at}: {exc.reason}" if exc.at else str(exc)
+            raise HTTPException(422, told) from None
 
 
 def named_voice(row: Mapping[str, Any], label: str) -> NamedVoice:
@@ -216,8 +234,18 @@ def named_voice(row: Mapping[str, Any], label: str) -> NamedVoice:
         label=label,
         expert_id=str(row["id"]) if row.get("id") else None,
         dependency=dependency,
-        name=row.get("display_name") or row.get("name"),
+        name=_known_as(row),
     )
+
+
+async def speaks_as(db: Any, voice: LiveVoice, model: str) -> str:
+    """:func:`~orchestrator.services.live.instructions.spoken_name`, with the
+    model's label (Admin → Models) where that names a voice by its model id."""
+    name = spoken_name(voice, model)
+    if name != model or is_gpt_live(model):
+        return name
+    row = await db.resolve_catalog_model(model, capability="live_voice")
+    return str((row or {}).get("display_label") or name)
 
 
 async def find_voice(
@@ -237,11 +265,11 @@ async def find_voice(
         return _inline_voice(db, selection)
     wanted = selection.strip()
     user = await db.get_user(str(user_id)) if user_id else None
-    missing = missing_voice(wanted)
     try:
         expert_id = str(UUID(wanted))
     except ValueError:
         expert_id = None
+    missing = missing_voice(None if expert_id else wanted)
     if user_id is None:
         raise missing
     if expert_id is not None:
@@ -253,7 +281,7 @@ async def find_voice(
         )
         if row is None:
             raise missing
-        return named_voice(row, called(str(row.get("name") or wanted)))
+        return named_voice(row, called(known_as(row)))
     rows = [
         row
         for row in await db.list_experts_visible(
@@ -267,14 +295,14 @@ async def find_voice(
         if shipped is None and not rows:
             raise missing
         # An ordinary expert is refused here, and said to be one.
-        return named_voice(shipped or rows[0], called(wanted))
+        return named_voice(shipped or rows[0], called(known_as(shipped or rows[0])))
     for nearest in (
         [row for row in voices if str(row.get("owner_id")) == str(user_id)],
         [row for row in voices if row.get("project_ids")],
         voices,
     ):
         if len(nearest) == 1:
-            return named_voice(nearest[0], called(wanted))
+            return named_voice(nearest[0], called(known_as(nearest[0])))
         if nearest:
             break
     raise VoiceRefused(
@@ -323,6 +351,16 @@ def _inline_voice(db: Any, selection: Any) -> NamedVoice:
     return named_voice(row, INLINE_VOICE)
 
 
+@dataclass(frozen=True)
+class UsableEngine:
+    """An engine whose models are there and stand where the line stands."""
+
+    #: The voice its model's catalog row offers, for an engine that names none.
+    default_voice: str | None = None
+    #: What a voice of three own models is made of; ``None`` for one model.
+    own: OwnVoice | None = None
+
+
 async def check_engine(
     db: Any,
     engine: Mapping[str, Any],
@@ -331,29 +369,24 @@ async def check_engine(
     line_model: str | None,
     grants: Mapping[str, Any] | None,
     user: str = "the user this job runs as",
-) -> str | None:
-    """Refuses (:class:`VoiceRefused`) an engine a talk on this line cannot run
-    on; answers the voice name its catalog row offers. The key and the network
-    target of a line belong to its own model, so the engine must stand where
-    the line stands: another voice of the same gateway, or GPT-Live on a
-    GPT-Live line."""
-    from shared.runtime.core.model_access import model_allowed
-
+) -> UsableEngine:
+    """The engine's models, or :class:`VoiceRefused` for one a talk on this line
+    cannot run on. The key and the network target of a line belong to its own
+    model, so the engine must stand where the line stands: another voice of the
+    same gateway, a voice of its own there, or GPT-Live on a GPT-Live line."""
+    if has_stages(engine):
+        own = await own_voice(db, engine, label=label, grants=grants, user=user)
+        if line_model and is_gpt_live(line_model):
+            raise VoiceRefused(
+                f"This line runs at OpenAI. {label} is made of three models of its "
+                "own and needs a line of the voice gateway; on this line only "
+                "GPT-Live can speak."
+            )
+        return UsableEngine(own=own)
     model = str(engine.get("model") or "")
-    row = await db.resolve_catalog_model(model, capability="live_voice")
-    if row is None:
-        states = await db.catalog_model_states(model)
-        if not states:
-            why = "does not exist in this installation (Admin → Models)"
-        elif any("live_voice" in state["capabilities"] for state in states):
-            why = "is switched off (Admin → Models)"
-        else:
-            why = "is no live voice model"
-        raise VoiceRefused(f"{label} cannot speak: its model {model!r} {why}")
-    if not model_allowed(model, grants):
-        raise VoiceRefused(
-            f"{label} cannot speak: its model {model!r} is not available to {user}"
-        )
+    row = await usable_model(
+        db, model, "live_voice", label=label, grants=grants, user=user
+    )
     if line_model and line_model != model:
         if is_gpt_live(line_model) != is_gpt_live(model):
             raise VoiceRefused(
@@ -370,7 +403,7 @@ async def check_engine(
                 f"its model {model!r} stands at {row.get('endpoint_label')!r}, the "
                 f"line's {line_model!r} at {line.get('endpoint_label')!r}"
             )
-    return catalog_voice(row)
+    return UsableEngine(default_voice=catalog_voice(row))
 
 
 def _place(row: Mapping[str, Any]) -> tuple[Any, Any]:
@@ -384,9 +417,13 @@ __all__ = [
     "EXPERTS_VOICE",
     "INLINE_VOICE",
     "NamedVoice",
+    "UsableEngine",
+    "VoiceBlock",
     "VoiceRefused",
     "called",
     "check_engine",
+    "known_as",
+    "speaks_as",
     "find_voice",
     "is_voice_expert",
     "missing_voice",
@@ -394,6 +431,6 @@ __all__ = [
     "refuse_missing_voice_models",
     "refuse_unusable_voice",
     "refuse_voice_as_expert",
+    "voice_blocks",
     "voice_config",
-    "voice_engines",
 ]

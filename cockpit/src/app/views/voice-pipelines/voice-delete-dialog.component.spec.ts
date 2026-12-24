@@ -71,11 +71,12 @@ describe('VoiceDeleteDialogComponent', () => {
     'leaves it to the server after %s, and shows its refusal', (_, uses) => {
       const {api, root, button, press, deleted} = mount(uses);
       expect(button()!.disabled).toBe(false);
-      const detail = 'Repoint active Expert references and defaults before deleting this resource.';
+      const message = 'Repoint active Expert references and defaults before deleting this resource.';
+      const detail = {message, blockers: USES};
       api.deleteResource.mockReturnValue(throwError(() => new HttpErrorResponse({status: 409, error: {detail}})));
       api.getVoiceUses.mockReturnValue(of(USES));
       press();
-      expect(root.querySelector('[role="alert"]')?.textContent).toBe(detail);
+      expect(root.querySelector('[role="alert"]')?.textContent).toBe(message);
       expect(root.querySelector('app-voice-uses')).not.toBeNull();
       expect(button()).toBeNull();
       expect(deleted).not.toHaveBeenCalled();

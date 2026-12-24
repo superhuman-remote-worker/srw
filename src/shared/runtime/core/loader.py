@@ -4625,6 +4625,138 @@ def resolve_reasoning_plan(config: "LLMConfig") -> Dict[str, Any]:
     return {"method": method, "value": None, "delivery": None, "cap": cap}
 
 
+@dataclass
+class ChatParameters:
+    """What a request to an OpenAI-shaped server says beside its model, messages
+    and tools. The model factories and a voice's talking model
+    (``shared.runtime.live.talking_model``) both build theirs here."""
+
+    #: Sampling by its named fields; ``None`` is not sent.
+    sampling: Dict[str, Any]
+    #: ``reasoning_effort`` as the family calls the asked level, ``None`` for no
+    #: field of that name.
+    effort: Optional[str]
+    #: Fields the OpenAI SDK has no parameter for.
+    extra_body: Dict[str, Any]
+    #: How the thinking was asked for, for the factory's log.
+    reasoning_mode: str = "none"
+
+
+def openai_chat_parameters(
+    config: "LLMConfig", *, responses_api: bool = False, thinking: bool = True
+) -> ChatParameters:
+    """The parameters for OpenAI and any OpenAI-compatible endpoint.
+
+    ``responses_api``: the request goes out in OpenAI's Responses format, whose
+    models reject custom sampling values (the matrix value for these families is
+    1.0, the provider default, so omitting it changes nothing for a family
+    default). ``thinking`` False: nothing is said about it.
+    """
+    # top_k is non-standard for the OpenAI Chat Completions API. Route it
+    # via extra_body so OpenAI-compatible endpoints (vLLM, Ollama, etc.)
+    # receive it in the request body; skip it for native api.openai.com
+    # since the SDK rejects unknown kwargs.
+    extra_body: Dict[str, Any] = {}
+    if config.top_k is not None and config.base_url and not responses_api:
+        extra_body["top_k"] = config.top_k
+    sampling = {
+        "temperature": None if responses_api else config.temperature,
+        "top_p": None if responses_api else config.top_p,
+    }
+
+    # Reasoning delivery is driven by the family's `reasoning` capability
+    # (model_config_matrix.yaml): effort_enum→reasoning_effort, binary_toggle→
+    # chat_template_kwargs (e.g. gemma's enable_thinking). Effort delivered by
+    # system prompt (gpt-oss), token_budget, always_on and none inject nothing
+    # here. See knowledge-base/knowledge/features/family_centered_reasoning.md.
+    effort = None
+    reasoning_mode = "none"
+    _rplan = resolve_reasoning_plan(config) if thinking else {"method": "none"}
+    if (
+        _rplan["method"] == "effort_enum"
+        and _rplan.get("delivery") == "native"
+        and _rplan.get("value")
+    ):
+        effort = _clamp_reasoning_level(
+            _rplan["value"], _supported_efforts(_rplan["cap"])
+        )
+        api = "responses_api" if responses_api else "chat_completions"
+        reasoning_mode = f"{api}(effort={effort})"
+    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
+        _cap = _rplan["cap"]
+        _param = _cap.get("toggle_param", "chat_template_kwargs.enable_thinking")
+        _tmap = _cap.get("toggle_map") or {"on": True, "off": False}
+        _tval = _tmap.get(_rplan["value"], _rplan["value"] == "on")
+        _set_nested(extra_body, _param, _tval)
+        reasoning_mode = f"chat_template({_param}={_tval})"
+
+    # Declared provider params (family settings-matrix `extra_body`, e.g.
+    # MiniMax `reasoning_split: true` so thinking arrives in reasoning_content/
+    # reasoning_details instead of `<think>` tags inside content). Merged last:
+    # declared values win over factory-computed entries.
+    if config.extra_body:
+        extra_body = deep_merge(extra_body, config.extra_body)
+    return ChatParameters(sampling, effort, extra_body, reasoning_mode)
+
+
+def openrouter_chat_parameters(
+    config: "LLMConfig", *, thinking: bool = True
+) -> ChatParameters:
+    """The parameters for OpenRouter, which has a thinking field of its own."""
+    # OpenRouter uses a nested reasoning object in the request body.
+    # Its gateway accepts a broad effort enum, but each model may accept only
+    # a subset (e.g. GLM-5.3: low/high/max). Apply the family ladder below.
+    # It must travel via extra_body: langchain-openai >= 1.x forwards a
+    # first-class ``reasoning`` field into the Chat Completions payload, and
+    # the OpenAI SDK's typed create() rejects it (TypeError: unexpected
+    # keyword argument 'reasoning'). extra_body merges into the JSON body
+    # without going through the typed signature.
+    extra_body: Dict[str, Any] = {}
+    _rplan = resolve_reasoning_plan(config) if thinking else {"method": "none"}
+    if _rplan["method"] == "effort_enum" and _rplan.get("value"):
+        level = _clamp_reasoning_level(
+            _rplan["value"], _supported_efforts(_rplan["cap"])
+        )
+        extra_body["reasoning"] = {"effort": level}
+    elif (
+        _rplan["method"] == "effort_enum"
+        and isinstance(config.reasoning_level, str)
+        and config.reasoning_level.lower() == "none"
+        and "none" in _supported_efforts(_rplan["cap"])
+    ):
+        # `none` sends nothing, and the provider's default effort applies. A
+        # family whose own ladder has a level of that name (DeepSeek, GLM-5.2)
+        # means OpenRouter's thinking-off by it. Measured 2026-12-06 on
+        # deepseek-v4.1-flash: 41 reasoning tokens with no field, 0 with
+        # effort `none`.
+        extra_body["reasoning"] = {"effort": "none"}
+    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
+        # A family's own toggle (gemma's vLLM chat-template kwarg, M3's
+        # `thinking.type`) does not reach an OpenRouter provider. A family
+        # whose OpenRouter providers take OpenRouter's switch names it in
+        # `openrouter_toggle_param`; without it nothing is sent.
+        _toggle = _rplan["cap"].get("openrouter_toggle_param")
+        if _toggle:
+            _set_nested(extra_body, _toggle, _rplan["value"] == "on")
+
+    # top_k is likewise non-standard for the typed Chat Completions signature.
+    responses_only = _is_responses_only(config.model)
+    if config.top_k is not None and not responses_only:
+        extra_body["top_k"] = config.top_k
+
+    # Declared provider params (family settings-matrix `extra_body`) — same
+    # merge as the openai factory. OpenRouter passes unknown params through to
+    # the underlying provider (verified harmless for e.g. MiniMax
+    # `reasoning_split`; OpenRouter normalizes reasoning either way).
+    if config.extra_body:
+        extra_body = deep_merge(extra_body, config.extra_body)
+    sampling = {
+        "temperature": None if responses_only else config.temperature,
+        "top_p": None if responses_only else config.top_p,
+    }
+    return ChatParameters(sampling, None, extra_body)
+
+
 def supports_parallel_tool_calls(provider: Optional[str], model: Optional[str]) -> bool:
     """Whether the bind-time ``parallel_tool_calls`` kwarg may be passed.
 
@@ -5142,11 +5274,6 @@ def _create_openai_llm(
 
     # Build model kwargs
     model_kwargs = {}
-    # top_k is non-standard for the OpenAI Chat Completions API. Route it
-    # via extra_body so OpenAI-compatible endpoints (vLLM, Ollama, etc.)
-    # receive it in the request body; skip it for native api.openai.com
-    # since the SDK rejects unknown kwargs.
-    extra_body: dict = {}
     wire_model = wire_model_name(config)
     # Which wire API this client speaks. Chat Completions everywhere except:
     #  - GPT-6.1 Sol, 6.2 and 6.3 (_RESPONSES_ONLY_FAMILIES), on any endpoint:
@@ -5173,59 +5300,24 @@ def _create_openai_llm(
         is_openai_default_endpoint(base_url)
         and _should_use_reasoning_summary(wire_model)
     )
-    if config.top_k is not None and base_url and not responses_api:
-        extra_body["top_k"] = config.top_k
+    parameters = openai_chat_parameters(config, responses_api=responses_api)
+    extra_body, reasoning_mode = parameters.extra_body, parameters.reasoning_mode
 
     # Build kwargs for ChatOpenAI. `use_responses_api` is always explicit:
     # LangChain would otherwise pick the API itself per request.
     llm_kwargs = {
         "model": wire_model,
-        # The Responses reasoning models reject custom sampling values. The
-        # matrix value for these families is 1.0, the provider default, so
-        # omitting it changes nothing for a family default.
-        "temperature": None if responses_api else config.temperature,
+        "temperature": parameters.sampling["temperature"],
         "api_key": api_key,
         "max_retries": config.max_retries,
         "use_responses_api": responses_api,
     }
-    if config.top_p is not None and not responses_api:
-        llm_kwargs["top_p"] = config.top_p
-
-    # Reasoning delivery is driven by the family's `reasoning` capability
-    # (model_config_matrix.yaml): effort_enum→reasoning_effort, binary_toggle→
-    # chat_template_kwargs (e.g. gemma's enable_thinking). Effort delivered by
-    # system prompt (gpt-oss), token_budget, always_on and none inject nothing
-    # here. See knowledge-base/knowledge/features/family_centered_reasoning.md.
-    reasoning_mode = "none"
-    _rplan = resolve_reasoning_plan(config)
-    if (
-        _rplan["method"] == "effort_enum"
-        and _rplan.get("delivery") == "native"
-        and _rplan.get("value")
-    ):
-        level = _clamp_reasoning_level(
-            _rplan["value"], _supported_efforts(_rplan["cap"])
-        )
-        if responses_api:
-            llm_kwargs["reasoning"] = {"effort": level, "summary": "auto"}
-            reasoning_mode = f"responses_api(effort={level})"
-        else:
-            model_kwargs["reasoning_effort"] = level
-            reasoning_mode = f"chat_completions(effort={level})"
-    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
-        _cap = _rplan["cap"]
-        _param = _cap.get("toggle_param", "chat_template_kwargs.enable_thinking")
-        _tmap = _cap.get("toggle_map") or {"on": True, "off": False}
-        _tval = _tmap.get(_rplan["value"], _rplan["value"] == "on")
-        _set_nested(extra_body, _param, _tval)
-        reasoning_mode = f"chat_template({_param}={_tval})"
-
-    # Declared provider params (family settings-matrix `extra_body`, e.g.
-    # MiniMax `reasoning_split: true` so thinking arrives in reasoning_content/
-    # reasoning_details instead of `<think>` tags inside content). Merged last:
-    # declared values win over factory-computed entries.
-    if config.extra_body:
-        extra_body = deep_merge(extra_body, config.extra_body)
+    if parameters.sampling["top_p"] is not None:
+        llm_kwargs["top_p"] = parameters.sampling["top_p"]
+    if parameters.effort and responses_api:
+        llm_kwargs["reasoning"] = {"effort": parameters.effort, "summary": "auto"}
+    elif parameters.effort:
+        model_kwargs["reasoning_effort"] = parameters.effort
 
     # Runtime cache-routing hint (see LLMConfig.prompt_cache_key). First-party
     # OpenAI only: an explicit base_url means an OpenAI-compatible endpoint,
@@ -5831,53 +5923,8 @@ def _create_openrouter_llm(
     # Build model kwargs
     model_kwargs = {}
 
-    # OpenRouter uses a nested reasoning object in the request body.
-    # Its gateway accepts a broad effort enum, but each model may accept only
-    # a subset (e.g. GLM-5.3: low/high/max). Apply the family ladder below.
-    # It must travel via extra_body: langchain-openai >= 1.x forwards a
-    # first-class ``reasoning`` field into the Chat Completions payload, and
-    # the OpenAI SDK's typed create() rejects it (TypeError: unexpected
-    # keyword argument 'reasoning'). extra_body merges into the JSON body
-    # without going through the typed signature.
-    extra_body = {}
-    _rplan = resolve_reasoning_plan(config)
-    if _rplan["method"] == "effort_enum" and _rplan.get("value"):
-        level = _clamp_reasoning_level(
-            _rplan["value"], _supported_efforts(_rplan["cap"])
-        )
-        extra_body["reasoning"] = {"effort": level}
-    elif (
-        _rplan["method"] == "effort_enum"
-        and isinstance(config.reasoning_level, str)
-        and config.reasoning_level.lower() == "none"
-        and "none" in _supported_efforts(_rplan["cap"])
-    ):
-        # `none` sends nothing, and the provider's default effort applies. A
-        # family whose own ladder has a level of that name (DeepSeek, GLM-5.2)
-        # means OpenRouter's thinking-off by it. Measured 2026-12-06 on
-        # deepseek-v4.1-flash: 41 reasoning tokens with no field, 0 with
-        # effort `none`.
-        extra_body["reasoning"] = {"effort": "none"}
-    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
-        # A family's own toggle (gemma's vLLM chat-template kwarg, M3's
-        # `thinking.type`) does not reach an OpenRouter provider. A family
-        # whose OpenRouter providers take OpenRouter's switch names it in
-        # `openrouter_toggle_param`; without it nothing is sent.
-        _toggle = _rplan["cap"].get("openrouter_toggle_param")
-        if _toggle:
-            _set_nested(extra_body, _toggle, _rplan["value"] == "on")
-
-    # top_k is likewise non-standard for the typed Chat Completions signature.
-    responses_only = _is_responses_only(config.model)
-    if config.top_k is not None and not responses_only:
-        extra_body["top_k"] = config.top_k
-
-    # Declared provider params (family settings-matrix `extra_body`) — same
-    # merge as the openai factory. OpenRouter passes unknown params through to
-    # the underlying provider (verified harmless for e.g. MiniMax
-    # `reasoning_split`; OpenRouter normalizes reasoning either way).
-    if config.extra_body:
-        extra_body = deep_merge(extra_body, config.extra_body)
+    parameters = openrouter_chat_parameters(config)
+    extra_body = parameters.extra_body
 
     # OpenRouter caches Claude only when the request asks; its other models
     # (OpenAI, DeepSeek, Kimi, Gemini, ...) are cached without a field. The
@@ -5899,7 +5946,7 @@ def _create_openrouter_llm(
     # Build kwargs for ReasoningChatOpenAI
     llm_kwargs = {
         "model": model,
-        "temperature": None if responses_only else config.temperature,
+        "temperature": parameters.sampling["temperature"],
         "api_key": api_key,
         "base_url": base_url,
         "max_retries": config.max_retries,
@@ -5908,8 +5955,8 @@ def _create_openrouter_llm(
         # which is not compatible with all OpenRouter-routed models.
         "use_responses_api": False,
     }
-    if config.top_p is not None and not responses_only:
-        llm_kwargs["top_p"] = config.top_p
+    if parameters.sampling["top_p"] is not None:
+        llm_kwargs["top_p"] = parameters.sampling["top_p"]
 
     # Add optional OpenRouter headers for leaderboard identification
     default_headers = {}

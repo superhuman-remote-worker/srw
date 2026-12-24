@@ -151,6 +151,23 @@ async def live_engine(db: Any, model: str) -> dict[str, Any] | None:
     }
 
 
+async def line_engine(
+    db: Any, line_model: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """``(the engine of a line's own model, why it has none)``. Every talk on the
+    line needs it, whichever voice speaks: its address and key are the line's."""
+    try:
+        engine = await live_engine(db, line_model) if line_model else None
+    except LivePinnedEndpoint as exc:
+        return None, str(exc)
+    if engine is None:
+        return None, (
+            f"The line's live voice model {line_model!r} is missing, switched off or "
+            "has no key (Admin → Models)."
+        )
+    return engine, None
+
+
 class LiveExchange:
     def __init__(
         self,

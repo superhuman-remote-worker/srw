@@ -116,10 +116,10 @@ SETTINGS: dict[str, dict[str, dict]] = {
         ),
         "elevenlabs": _object(
             {
-                "stability": _number(0, 1),
-                "similarity_boost": _number(0, 1),
+                "stability": _number(0, 1, **ADVANCED),
+                "similarity_boost": _number(0, 1, **ADVANCED),
                 "speed": _number(0.7, 1.2),
-                "style": _number(0, 1),
+                "style": _number(0, 1, **ADVANCED),
                 "use_speaker_boost": {"type": "boolean", **ADVANCED},
                 "clone_strength": _number(0, 1, **ADVANCED),
                 "apply_text_normalization": {
@@ -140,11 +140,14 @@ LLM = {
         "enum": ["off", "on", "server"],
         "default": "off",
         "description": "server: send nothing about it.",
+        **ADVANCED,
     },
     "temperature": _number(0, 2),
-    "top_p": _number(0.01, 1),
+    "top_p": _number(0.01, 1, **ADVANCED),
     "top_k": {"type": "integer", "minimum": 0, **ADVANCED},
-    "max_output_tokens": _integer(16, 4096, default=300, **ADVANCED),
+    "max_output_tokens": _integer(
+        16, 4096, default=300, description="The longest reply, in tokens."
+    ),
 }
 
 #: When the person's turn ends.

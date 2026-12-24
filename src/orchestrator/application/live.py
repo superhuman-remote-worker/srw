@@ -20,6 +20,7 @@ def live_admission_dependencies(
     *,
     session_origin: str = "api",
     briefing: str = "",
+    fired: bool = False,
     attended: bool = False,
     direct: DirectTalk | None = None,
 ) -> LiveAdmissionDependencies:
@@ -32,6 +33,7 @@ def live_admission_dependencies(
         pods=LivePodClient(resources.postgres_db),
         session_origin=session_origin,
         briefing=briefing,
+        fired=fired,
         attended=attended,
         direct=direct,
     )
@@ -48,7 +50,9 @@ def live_inbound_dependencies(
         db=resources.postgres_db,
         pods=LivePodClient(resources.postgres_db),
         tasks=resources.live_tasks,
-        admit_as_owner=functools.partial(jobs_composition.create_bench_job, resources),
+        admit_as_owner=functools.partial(
+            jobs_composition.create_bench_job, resources, fired=True
+        ),
     )
 
 
@@ -73,7 +77,14 @@ def live_retire_dependencies(resources: ApplicationResources) -> LiveRetireDepen
 
 
 def live_dependencies(resources: ApplicationResources) -> LiveDependencies:
+    from orchestrator.application.catalogue import model_catalog_dependencies
+
+    # Who asks, and what they may use, as for the other pickers.
+    pickers = model_catalog_dependencies(resources)
     return LiveDependencies(
         store=LiveSessionStore(resources.postgres_db),
         inbound=live_inbound_dependencies(resources),
+        require_approved_user=pickers.require_approved_user,
+        resolve_picker_grants=pickers.resolve_picker_grants,
+        gateway=VoiceGatewayClient(),
     )
