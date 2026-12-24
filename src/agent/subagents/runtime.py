@@ -1712,7 +1712,10 @@ class SubagentRuntime:
                 "answer_by; after that the caller is told it is noted and it "
                 "becomes a follow-up. Answering a question also settles the "
                 "open ones asked before it. then_wait returns the caller's "
-                "next question in the same step, under `next`."
+                "next question in the same step, under `next`. A caller who "
+                "wants a person is handed over only if this same message also "
+                'has call_action="transfer", where the line can transfer; '
+                "without it nobody is called, whatever the message says."
             ),
         }
 
@@ -2043,7 +2046,9 @@ class SubagentRuntime:
         if live_run is not None and is_live_entry(live_run.entry):
             outcome = await self._message_live(live_run, text, reply_to, call_action)
             if then_wait and outcome["result"] in _LIVE_DELIVERED:
-                outcome["next"] = await self._then_wait(live_run)
+                outcome["next"] = await self._then_wait(
+                    live_run, outcome.get("transfer")
+                )
             return outcome
         if reply_to or call_action or then_wait:
             return {
@@ -2164,16 +2169,25 @@ class SubagentRuntime:
         await self._notify_changed()
         return {"handle": run.handle, **outcome}
 
-    async def _then_wait(self, run: BackgroundRun) -> Dict[str, Any]:
+    async def _then_wait(
+        self, run: BackgroundRun, transfer: Optional[Mapping[str, Any]] = None
+    ) -> Dict[str, Any]:
         """The wait after a message, in the same step: what ``wait_agent``
         returns for ``run``. The model's step between an answer and that
         wait is one in which the next question lies unread.
 
         It never starts while a question the parent has read is unanswered:
         the person would sit out the wait (a holding line sent with
-        ``then_wait``).
+        ``then_wait``). Nor after a ``transfer`` that failed: the person has
+        just heard that somebody comes.
         """
 
+        if transfer is not None and transfer.get("result") != "transferring":
+            return {
+                "result": "not_waited",
+                "error": "nobody was called; tell the caller so and offer to "
+                "take a message",
+            }
         owed = next(
             (
                 q

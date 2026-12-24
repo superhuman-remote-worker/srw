@@ -1,5 +1,5 @@
 import {
-  CATALOG_SHARED, ResourceScope, TemplateRef, WorkspaceBackend, WorkspaceBinding, WorkspaceChoice,
+  CATALOG_SHARED, ResourceDocument, ResourceItem, ResourceScope, TemplateRef, WorkspaceBackend, WorkspaceBinding, WorkspaceChoice,
   WorkspaceStep, WorkspaceTemplateDocument, WorkspaceTemplateItem, WorkspaceTemplateSpec,
 } from '../../core/models/workspace-template.model';
 import {ProjectWorkspaceDefaults} from '../../core/models/api.model';
@@ -172,11 +172,11 @@ export function validateTemplateForm(v: TemplateFormValue): Partial<Record<FormF
   return e;
 }
 
-export function displayName(doc: WorkspaceTemplateDocument): string {
+export function displayName(doc: ResourceDocument): string {
   return doc.metadata.annotations?.[DISPLAY_NAME] || doc.metadata.name;
 }
 
-export function templateDescription(doc: WorkspaceTemplateDocument): string {
+export function templateDescription(doc: ResourceDocument): string {
   return doc.metadata.annotations?.[DESCRIPTION] ?? '';
 }
 
@@ -215,9 +215,9 @@ export function isSrwImage(image: string, images: string[]): boolean {
   return images.some((i) => imageRepository(i) === repo);
 }
 
-export function expectedVersionKey(doc: WorkspaceTemplateDocument): string {
+export function expectedVersionKey(doc: ResourceDocument): string {
   const s = doc.metadata.scope;
-  return `WorkspaceTemplate/${s.kind}/${s.name}/${doc.metadata.name}`;
+  return `${doc.kind}/${s.kind}/${s.name}/${doc.metadata.name}`;
 }
 
 export function itemKey(item: WorkspaceTemplateItem): string {
@@ -226,8 +226,8 @@ export function itemKey(item: WorkspaceTemplateItem): string {
 }
 
 /** UI hint only; the server decides. Project rows are left to the server's 403. */
-export function canEditItem(item: WorkspaceTemplateItem, user: {id?: string; is_admin?: boolean} | null): boolean {
-  if (item.installationManaged || !user) return false;
+export function canEditItem(item: ResourceItem, user: {id?: string; is_admin?: boolean} | null): boolean {
+  if (item.installationManaged || item.managedBy || !user) return false;
   const scope = item.resource.metadata.scope;
   if (scope.kind === 'Catalog') return !!user.is_admin;
   if (scope.kind === 'Account') return scope.name === user.id || scope.name === 'me';

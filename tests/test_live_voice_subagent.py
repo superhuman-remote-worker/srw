@@ -867,6 +867,67 @@ class TestStepsOfALookup:
         await runtime.close()
 
     @pytest.mark.asyncio
+    async def test_a_caller_is_handed_over_and_the_end_comes_back_in_the_same_step(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session(transfer_target="tel:+10000000000")
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "I want to speak to somebody.")
+        question = pod.delegate(sid)
+        asked = await runtime.wait_agent(handle, 10)
+        # Said with the question: an answer that only promises it calls nobody.
+        assert 'call_action="transfer"' in asked["how_to_answer"]
+        assert "nobody is called" in asked["how_to_answer"]
+
+        step = asyncio.create_task(
+            runtime.message_agent(
+                handle,
+                "I am putting you through.",
+                reply_to=question,
+                call_action="transfer",
+                then_wait=True,
+            )
+        )
+        await pod.wait_for(lambda: len(pod.session(sid).transfers) == 1)
+        pod.close(sid)
+        outcome = await asyncio.wait_for(step, 5)
+        assert outcome["transfer"] == {"result": "transferring"}
+        assert outcome["next"]["result"] == "ready"
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_refused_transfer_is_known_before_any_wait(self, tmp_path, pod):
+        """The caller has just heard that somebody comes."""
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "I want to speak to somebody.")
+        question = pod.delegate(sid)
+        await runtime.wait_agent(handle, 10)
+
+        outcome = await asyncio.wait_for(
+            runtime.message_agent(
+                handle,
+                "I am putting you through.",
+                reply_to=question,
+                call_action="transfer",
+                then_wait=True,
+            ),
+            2,
+        )
+
+        assert outcome["result"] == "answered"
+        assert outcome["transfer"]["result"] == "refused"
+        assert outcome["next"]["result"] == "not_waited"
+        assert "nobody was called" in outcome["next"]["error"]
+        await runtime.close()
+
+    @pytest.mark.asyncio
     async def test_the_wait_never_starts_while_a_person_waits_for_an_answer(
         self, tmp_path, pod
     ):

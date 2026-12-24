@@ -586,6 +586,7 @@
     "projects": "Projects",
     "datasources": "Connectors",
     "contacts": "Contacts",
+    "voicePipelines": "Voice pipelines",
     "experts": "Experts",
     "workspaces": "Workspaces",
     "skills": "Skills",
@@ -737,6 +738,7 @@
       "lastFired": "Last fired",
       "lastStatus": "Last status",
       "openProject": "Open project",
+      "moreActions": "More actions",
       "runNow": "Run now",
       "view": "View",
       "toggleAria": "Enable or pause this automation",
@@ -786,6 +788,16 @@
       "defaultConnectors": "Use default connectors",
       "model": "Model",
       "expertDefault": "Use the expert’s model",
+      "voice": "Voice",
+      "voiceNotChosen": "Not chosen",
+      "voiceIfNone": "Not chosen: {{name}}",
+      "voiceInline": "Written in this automation",
+      "voiceUnavailable": "A voice that is not available to you",
+      "voicesFailed": "The voices couldn't be loaded.",
+      "voicesNone": "No voices yet. You make them under Customize → Voice pipelines.",
+      "voiceKnows": "What the voice should know",
+      "voiceKnowsInfo": "What the voice should know: its role, facts, opening hours, prices. How it speaks belongs to the voice pipeline.",
+      "voiceKnowsPlaceholder": "For example: “You answer for a small hotel. Breakfast is from 7 to 10:30. The pool closes at 9 pm.”",
       "onDemandNote": "No schedule. It runs when you choose Run now, or when another system starts it through the API.",
       "incomingLive": "Incoming live session",
       "liveConnectors": "Live connectors",
@@ -931,9 +943,11 @@
       "backoffice": "Question for the back office",
       "steering": "Steering:",
       "followUps": "Follow-ups after the session",
+      "voice": "Voice: {{name}}",
       "direction": {
         "inbound": "Incoming",
-        "outbound": "Outgoing"
+        "outbound": "Outgoing",
+        "page": "Started from a page"
       },
       "status": {
         "ringing": "Ringing",
@@ -3921,6 +3935,88 @@
       "moreActions": "More actions"
     }
   },
+  "voicePipelines": {
+    "title": "Voice pipelines",
+    "subtitle": "How an assistant hears, answers and speaks in a live talk.",
+    "new": "New voice",
+    "list": {
+      "empty": "No voices yet. Make one, then choose it under “Voice” in a live automation.",
+      "failed": "The voices couldn't be loaded.",
+      "colName": "Name",
+      "colEngine": "Made of",
+      "colScope": "Saved to",
+      "colActions": "Actions"
+    },
+    "ask": "A voice pipeline, or a voice based on GPT-Live?",
+    "kind": {
+      "label": "What it is made of",
+      "pipeline": {
+        "title": "Voice pipeline",
+        "what": "One part recognises speech, one answers and one speaks, on servers you choose.",
+        "later": "Choosing the three parts yourself comes with a later version. For now you choose a voice that is installed in the voice gateway.",
+        "missing": "Not installed: no voice of a voice gateway is available to you. GPT-Live works without one."
+      },
+      "gpt-live": {
+        "title": "Voice based on GPT-Live",
+        "what": "One model of OpenAI hears, answers and speaks.",
+        "missing": "Not set up: no GPT-Live model is available to you. An admin adds one under Admin → Models."
+      }
+    },
+    "form": {
+      "name": "Name",
+      "description": "Description",
+      "optional": "optional",
+      "speaks": "How this voice speaks",
+      "speaksInfo": "How this voice speaks: tone, short or long sentences, how it says numbers. What it should know belongs to the live job. Then it stays when you change the voice.",
+      "speaksPlaceholder": "For example: “Speak warmly and in short sentences. Say times as words.”",
+      "installed": "Installed voice",
+      "model": "Model",
+      "choose": "Choose…",
+      "voice": "Voice",
+      "voiceHint": "The name of one of OpenAI's voices. Leave it empty for the model's default.",
+      "voiceLabel": "Voice label",
+      "voiceLabelHint": "What people read instead of the voice's name.",
+      "voiceLabelPlaceholder": "For example: Marin, calm",
+      "eagerness": "How soon it answers in a pause",
+      "eagernessOption": {
+        "default": "Not set: OpenAI decides",
+        "low": "Late: it lets people think",
+        "medium": "In between",
+        "high": "Soon"
+      }
+    },
+    "text": {
+      "about": "About “{{field}}”",
+      "count": "{{count}} of {{max}} characters. All texts of a talk share them.",
+      "tooLong": "{{count}} of {{max}} characters: {{over}} too many. All texts of a talk share them."
+    },
+    "uses": {
+      "title": "Used by",
+      "none": "Nothing uses this voice yet.",
+      "type": {
+        "automation": "Automation",
+        "expert": "Expert"
+      }
+    },
+    "editor": {
+      "notEditable": "You can't edit this voice. Duplicate it to make your own.",
+      "copyName": "{{name}} (copy)"
+    },
+    "delete": {
+      "title": "Delete voice",
+      "body": "Delete “{{name}}”? Talks that already started keep it.",
+      "inUse": "“{{name}}” is still used. Choose another voice there first, then you can delete it."
+    },
+    "errors": {
+      "name": "A name is required.",
+      "model": "Choose one.",
+      "nameTaken": "A voice or an expert with this name already exists here. Choose another name.",
+      "versionConflict": "This voice changed since you opened it.",
+      "loadFailed": "This voice couldn't be loaded.",
+      "saveFailed": "This voice couldn't be saved.",
+      "deleteFailed": "This voice couldn't be deleted."
+    }
+  },
   "cloudRoot": {
     "description": "Your own files in the main cloud: everything you see in Files, project folders you belong to included. Sessions in your personal project mount it at cloud/my_cloud with full access.",
     "state": {
@@ -6467,6 +6563,7 @@
     },
     "problem": {
       "stage_failed": "Part of the voice failed. The talk goes on; say it again if no answer comes.",
+      "voice_switched": "The voice was changed, the talk goes on.",
       "microphone_lost": "Your microphone is gone. The assistant cannot hear you any more.",
       "unknown": "Something failed. The talk goes on."
     },
