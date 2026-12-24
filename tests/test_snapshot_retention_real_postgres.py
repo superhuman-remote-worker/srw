@@ -515,6 +515,30 @@ async def test_a_store_that_refuses_the_move_leaves_the_record_as_it_was(
     assert await owner.state() == before
 
 
+async def test_the_copies_of_the_volumes_go_with_the_archive_of_the_job(
+    db, setting, clean_up
+):
+    await setting.save(ended_job_days=30)
+    owner = await Owner(db, "jobs").create("completed")
+    put_archive(clean_up, owner)
+    kept = f"jobs/{owner.id}/history/volume-a"
+    clean_up._s3.store |= {
+        f"{kept}/env.tar.zst": b"files",
+        f"{kept}/manifest.json": b"{}",
+    }
+
+    assert (await clean_up.run_gc())["soft_deleted"] == 1
+
+    moved = [key.split("/", 4)[-1] for key in clean_up._s3.store]
+    assert sorted(moved) == [
+        "env.tar.zst",
+        "history/volume-a/env.tar.zst",
+        "history/volume-a/manifest.json",
+        "manifest.json",
+    ]
+    assert all(key.startswith("gc/pending_delete/") for key in clean_up._s3.store)
+
+
 @pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
 async def test_an_archive_an_operator_copied_back_counts_again(
     db, setting, clean_up, entity_type, status

@@ -1143,6 +1143,7 @@ saved` means that somebody deleted the claim: nothing is left to save.
 |---|---|
 | `the snapshot store does not answer`, `the snapshot store takes no files`, `the snapshot store cannot be read: …`, `no snapshot store is configured` | Check the store, its free space and its key. The saves of all Jobs pause for ten minutes and then go on. |
 | `the archive could not be read back` | The same when the log also says `The saves of ended jobs pause for 10 minutes`. Without that line the store refuses only the files of this Job, as in the next row. |
+| `the archive could not be copied inside the store` | The store took the files, but not the copy that stays when the Job runs again. Check its free space, and that its key may read and write `jobs/<the Job's id>/history/`. |
 | `its last snapshot cannot be read: the store answered …` | The store works and refuses what it has of this one Job, under `jobs/<the Job's id>/` in the bucket. Make that readable, or delete the Job. The other Jobs are saved. |
 | `its files of … GiB do not fit into a snapshot of at most … GiB` | Raise `s3.snapshotMaxSizeGb`; the save is then tried at once. |
 | `its files could not be copied to the snapshot store: The snapshot did not finish in time.` | Packing the home folder took longer than 300 seconds. Every try has the same time, so set `STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S`, an environment variable of the orchestrator, to more seconds. |
@@ -1153,6 +1154,11 @@ saved` means that somebody deleted the claim: nothing is left to save.
 `The files of ended job … are saved, but its volume … is still there` means that only
 the deletion of the volume failed; the line names the reason. SRW tries it again every
 minute. The files are in the store, so this claim is not the only copy.
+
+The files of each deleted volume, and of each deleted disk of a VM, stay in the bucket
+under `jobs/<the Job's id>/history/volume-<UID of the claim>/env.tar.zst`. A Job that is
+resumed and ends again does not replace them. They go with the Job's snapshot: when you
+delete the Job, or after `s3.snapshotRetentionDays`.
 
 **Fix.** Remove the cause. SRW tries again by itself, after 1, 2, 4 minutes and so on,
 at most every 6 hours, and at most every 24 hours when the files are too large or the

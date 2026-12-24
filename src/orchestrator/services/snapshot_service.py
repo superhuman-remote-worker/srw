@@ -2844,14 +2844,16 @@ class SnapshotService:
     ) -> bool:
         """Copy the Job's own archive to ``history/volume-<pvc_uid>/``, inside
         the store, for a caller that has read it back as ``checksum_sha256`` and
-        gives up the volume. The next end of the Job replaces its own archive,
-        and only this copy still has the files that were on that volume. Each
-        volume has one, and no number of later archives pushes it out. False:
-        it is not there. Never raises."""
+        gives up the volume, or the disk of a VM. The next end of the Job
+        replaces its own archive, and only this copy still has the files that
+        were on that volume. Each volume has one, and no number of later archives
+        pushes it out. It is made once, however often it is asked for. False: it
+        is not there. Never raises."""
         if not self._available:
             return False
         prefix = f"jobs/{job_id}"
-        kept = f"{prefix}/history/volume-{pvc_uid}"
+        generation = f"volume-{pvc_uid}"
+        kept = f"{prefix}/history/{generation}"
         try:
             manifest_bytes = await self.get_blob(
                 f"{prefix}/manifest.json", max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES
@@ -2862,6 +2864,20 @@ class SnapshotService:
                 or manifest.get("checksum_sha256") != checksum_sha256
             ):
                 return False
+
+            async def is_stored() -> bool:
+                return await self.snapshot_is_stored(
+                    job_id,
+                    size=manifest.get("size_compressed_bytes"),
+                    generation=generation,
+                )
+
+            # The manifest is written last: with it the archive is complete.
+            there = await self.get_blob(
+                f"{kept}/manifest.json", max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES
+            )
+            if there == manifest_bytes and await is_stored():
+                return True
             # As in upload_snapshot: the managed copy, for more than 5 GB.
             await _joined_blocking_call(
                 self._s3.copy,
@@ -2876,14 +2892,10 @@ class SnapshotService:
                 Body=manifest_bytes,
                 ContentType="application/json",
             )
-            stored = await _joined_blocking_call(
-                self._s3.head_object, Bucket=self._bucket, Key=f"{kept}/env.tar.zst"
-            )
+            return await is_stored()
         except Exception as e:
             logger.info("The archive %s could not be kept: %s", kept, e)
             return False
-        size = manifest.get("size_compressed_bytes")
-        return not size or stored["ContentLength"] == size
 
     async def verified_history_checksum(
         self, owner_id: str, generation: str, *, entity_type: str = "jobs"

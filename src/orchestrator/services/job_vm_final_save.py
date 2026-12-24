@@ -466,8 +466,9 @@ async def save_job_vm(
 async def save_is_there(
     db: Any, snapshots: Any, *, job_id: str, generation: str
 ) -> bool:
-    """Whether the store still has the archive that the mark of the save names.
-    If not, the mark goes: the VM is not saved. If so, no try counts any more.
+    """Whether the store still has the archive that the mark of the save names,
+    and a copy of it that no later end of the Job replaces. If not, the mark
+    goes: the VM is not saved. If so, no try counts any more.
 
     For whoever is about to delete the disk, because afterwards that archive is
     all there is. Raises when the store gives no clear answer.
@@ -477,19 +478,28 @@ async def save_is_there(
     vm = _object(context.get("vm"))
     if not _object(vm.get(FINAL_SAVE_KEY)).get("saved_at"):
         return False
-    size = _object(context.get("snapshot")).get("size_compressed_bytes")
+    snapshot = _object(context.get("snapshot"))
     try:
-        stored = await snapshots.snapshot_is_stored(job_id, size=size)
+        stored = await snapshots.snapshot_is_stored(
+            job_id, size=snapshot.get("size_compressed_bytes")
+        )
     except Exception:
         await _report_silent_store(db, job_id, generation, context)
         raise
-    if stored:
+    if stored and await snapshots.keep_archive_of_volume(
+        job_id,
+        str(vm.get("rootdisk_pvc_uid") or generation),
+        checksum_sha256=str(snapshot.get("checksum_sha256")),
+    ):
         if vm.get("snapshot_attempts"):
             await db.merge_vm_context_if_provision_generation(
                 job_id, generation, SAVE_CONFIRMED
             )
         return True
-    logger.info("The store does not have the save of the VM of job %s", job_id)
+    logger.info(
+        "The store does not have the save of the VM of job %s, or no copy that stays",
+        job_id,
+    )
     if not await db.merge_vm_context_if_provision_generation(
         job_id, generation, {FINAL_SAVE_KEY: None}
     ):

@@ -353,6 +353,7 @@ def _build(db, controller, *, commands=False, during_save=None):
             is_available=True,
             capture_vm_snapshot=capture,
             snapshot_is_stored=AsyncMock(return_value=True),
+            keep_archive_of_volume=AsyncMock(return_value=True),
         ),
         db,
         completion_commands_enabled=commands,
