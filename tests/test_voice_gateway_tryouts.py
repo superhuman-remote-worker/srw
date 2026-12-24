@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import aiohttp
 import pytest
 import pytest_asyncio
+from aiohttp import web
 
 from tests._fake_asterisk import until
 from tests.test_voice_gateway_audio_socket import SID, create
@@ -25,6 +26,7 @@ from tests.test_voice_gateway_channels import ACCEPT, KEY, Page, Talker, Voice
 from tests.test_voice_gateway_push import PUSH
 from voice_gateway.engines.cascade.failures import StageFailure
 from voice_gateway.judge import Reply
+from voice_gateway.server import Gateway
 
 GPU, CLOUD, EAR = (f"http://{name}.example/v1" for name in ("gpu", "cloud", "ear"))
 ROOM = {
@@ -299,11 +301,32 @@ async def test_one_test_at_a_time(house):
         assert await refused(house, message()) == (409, "test_running", None)
         status, answer = await create(house, test={"session": ACCEPT["session"]})
         assert (status, answer["error"]["code"]) == (409, "test_running")
-    # The reader left, so the test is over and the next one may start.
     await until(lambda: house.gateway.tryouts.running is None)
-    await until(lambda: house.voice.made[0].closed)
     house.voice.rule = lambda said: Reply("Fine.")
     assert (await trial(house, message()))[-1]["reason"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_test_ends_when_its_reader_leaves(house):
+    """At a server as the gateway starts it: aiohttp's test server would cancel
+    the request by itself."""
+    house.voice.rule = lambda said: hangs()
+    gateway = Gateway(house.gateway.config, engines={"talker": house.voice})
+    runner = web.AppRunner(gateway.app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        url = f"http://127.0.0.1:{runner.addresses[0][1]}/v1/live/tests"
+        async with house.http.post(
+            url, json=message(), headers={"Authorization": f"Bearer {KEY}"}
+        ) as response:
+            assert json.loads(await response.content.readline())["type"] == "started"
+            assert gateway.tryouts.running is not None
+            response.close()
+        await until(lambda: gateway.tryouts.running is None)
+        await until(lambda: house.voice.made[0].closed)
+    finally:
+        await asyncio.wait_for(runner.cleanup(), 10)
 
 
 @pytest.mark.asyncio
