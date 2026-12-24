@@ -253,6 +253,12 @@
   opacity: 0.7;
 }
 
+/* Under the workspace: what it costs a live talk. */
+.workspace-wait {
+  margin: 0.25rem 0 0;
+  font-size: 0.85rem;
+}
+
 .field-error {
   font-size: 0.8rem;
   color: var(--danger);

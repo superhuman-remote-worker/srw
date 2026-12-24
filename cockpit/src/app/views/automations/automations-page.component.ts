@@ -45,12 +45,14 @@ import {
   CreateAutomationRequest,
   VoiceIfNone,
 } from '../../core/services/automations.service';
+import {WorkspacePreview} from '../../core/models/workspace.model';
 import {WorkspaceChoice, WorkspaceBinding} from '../../core/models/workspace-template.model';
 import {WorkspacePickerComponent} from '../agent-settings/workspace-picker.component';
 import {DatasourcesGroupComponent} from '../agent-settings/datasources-group.component';
 import {choiceRequestFields} from '../workspaces/workspace-template-utils';
 import {
   Expert,
+  ExpertDetail,
   Project,
   EligibleDatasource,
   NetworkDefaults,
@@ -114,6 +116,8 @@ interface EditorState {
   projectId: string | null;
   showAdvanced: boolean;
 }
+
+type RecommendedBackend = NonNullable<ExpertDetail['workspace_preference']>['backend'];
 
 const SOFT_CAP = 20;
 const INLINE_VOICE = 'inline';
@@ -208,7 +212,10 @@ export class AutomationsPageComponent implements OnInit {
    *  from the job form's preview. With a project the picker reads that
    *  project's own, so this stays unused there. */
   readonly networkPreview = signal<NetworkDefaults | null>(null);
+  /** The installation's default workspace, from the same preview. */
+  readonly workspacePreview = signal<WorkspacePreview | null>(null);
   private networkPreviewFor = -1;
+  readonly workspacePicker = viewChild(WorkspacePickerComponent);
   readonly livePicker = viewChild<DatasourcesGroupComponent>('livePicker');
   readonly additionalPicker = viewChild<DatasourcesGroupComponent>('additionalPicker');
   readonly liveConnectors = computed(() => this.connectors().filter((c) => c.type === 'gpt_live_sip'));
@@ -245,6 +252,35 @@ export class AutomationsPageComponent implements OnInit {
         : voices ? chosen : '…';
     return [{value: chosen, label}, ...options];
   });
+
+  /** What an expert recommends as its workspace (`spec.workspacePreference`). */
+  private readonly expertWorkspace = signal<{expert: string; backend: RecommendedBackend | null} | null>(null);
+  /** The recommendation the picker preselects, as New Job does: for a new live
+   *  automation only. A stored one keeps what it has. */
+  readonly workspaceRecommendation = computed(() => {
+    const read = this.expertWorkspace();
+    return this.asksRecommendation() && read?.expert === this.editor()?.expert ? read?.backend ?? null : null;
+  });
+  readonly recommendedBy = computed(() => this.experts().find((e) => e.id === this.editor()?.expert)?.display_name ?? '');
+  private readonly asksRecommendation = computed(() => {
+    const editor = this.editor();
+    return editor?.mode === 'create' && editor.triggerType === 'live';
+  });
+  /** Whether a talk has to wait for the agent until a workspace has started. */
+  readonly workspaceKeepsTalkWaiting = computed(() => {
+    const mode = this.editor()?.triggerType === 'live' ? this.workspacePicker()?.effectiveMode?.() : null;
+    return mode === 'container' || mode === 'vm';
+  });
+
+  private loadExpertWorkspace(): void {
+    const expert = this.editor()?.expert;
+    if (!expert || !this.asksRecommendation() || this.expertWorkspace()?.expert === expert) return;
+    this.api.getExpertDetail(expert, {role: 'worker'}).subscribe((detail) => {
+      if (detail && this.editor()?.expert === expert) {
+        this.expertWorkspace.set({expert, backend: detail.workspace_preference?.backend ?? null});
+      }
+    });
+  }
 
   private loadVoices(): void {
     if (this.editor()?.triggerType !== 'live' || this.voicesLoading || Array.isArray(this.voices())) return;
@@ -327,7 +363,7 @@ export class AutomationsPageComponent implements OnInit {
     );
   }
 
-  /** The workspace picker reads its own project. Fetch the installation default once otherwise. */
+  /** The workspace picker reads its own project. Fetch the installation defaults once otherwise. */
   private loadNetworkPreview(): void {
     const current = this.editor();
     if (!current || current.projectId) return;
@@ -335,8 +371,11 @@ export class AutomationsPageComponent implements OnInit {
     if (this.networkPreviewFor === generation) return;
     this.networkPreviewFor = generation;
     this.networkPreview.set(null);
+    this.workspacePreview.set(null);
     this.api.previewToolGroups({expert_type: 'worker', project_id: null}).subscribe((preview) => {
-      if (generation === this.editorGeneration) this.networkPreview.set(preview?.network ?? null);
+      if (generation !== this.editorGeneration) return;
+      this.networkPreview.set(preview?.network ?? null);
+      this.workspacePreview.set(preview?.workspace ?? null);
     });
   }
 
@@ -707,10 +746,13 @@ export class AutomationsPageComponent implements OnInit {
       && (current.original?.trigger_type === 'live' || value === 'live' || current.original?.officer_role === 'wake')) return;
     this.editor.set({...current, [field]: value,
       connectorsChanged: current.connectorsChanged || field === 'useDefaultConnectors',
-      workspaceChanged: current.workspaceChanged || field === 'workspaceChoice',
+      // A new automation has nothing stored that its default would replace.
+      workspaceChanged: field !== 'workspaceChoice' ? current.workspaceChanged
+        : current.mode === 'edit' || (value as WorkspaceChoice).kind !== 'default',
     });
     if (field === 'voice') this.voiceErrors.update(({voice_prompt}) => (voice_prompt ? {voice_prompt} : {}));
     if (field === 'voicePrompt') this.voiceErrors.update(({voice}) => (voice ? {voice} : {}));
+    if (field === 'triggerType' || field === 'expert') this.loadExpertWorkspace();
     if (field === 'triggerType') {
       this.loadVoices();
       this.loadNetworkPreview();
