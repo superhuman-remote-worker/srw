@@ -26,6 +26,7 @@ from tests.test_live_voices_postgres import (  # noqa: F401 (fixtures)
     CALM,
     GPT,
     KNOWS,
+    OTHER_GPT,
     QUICK,
     SECOND,
     _catalog,
@@ -189,6 +190,25 @@ class TestWhoMayStandThere:
         assert other["openai"] == ("start", None)
         assert other["gateway"][0] == "never"
         assert "needs a line at OpenAI" in other["gateway"][1]
+
+        # Another version of the line's voice: a call keeps the line's, a talk from
+        # a page does not, if the key is right for it.
+        line = await place.db.find_model_by_model_id(GPT)
+        plain = {"params_json": {"adapter": "openai-live"}}
+        await _catalog(place, OTHER_GPT, endpoint=line["provider_ref"], **plain)
+        assert (await helps(model=OTHER_GPT))["openai"] == (
+            "start",
+            "Only in a talk from a page: a phone call keeps the line's model, so the "
+            "backup would be the same voice.",
+        )
+        await _catalog(place, OTHER_GPT, endpoint=await _elsewhere(place), **plain)
+        nowhere = (await helps(model=OTHER_GPT))["openai"]
+        assert nowhere[0] == "never" and "'elsewhere-" in nowhere[1]
+        gpt = await office.shared(_voice(model=OTHER_GPT, voice="cedar"))
+        elsewhere = (await helps(expert=str(gpt["id"])))["openai"]
+        assert elsewhere[0] == "start"
+        assert elsewhere[1].startswith("Only in a phone call. ")
+        assert "'elsewhere-" in elsewhere[1]
 
         # What the line speaks with anyway, by itself or as the primary voice.
         same = "Talks on this line speak with it already"

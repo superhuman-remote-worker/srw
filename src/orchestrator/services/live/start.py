@@ -164,13 +164,14 @@ async def _ready_line(
     line_model = line_model_of(connector)
     broken: VoiceRefused | None = None
     voice = None
+    asked = {"gateway": dependencies.gateway, "from_page": True}
     try:
-        voice = await voice_of(db, automation, connector, gateway=dependencies.gateway)
+        voice = await voice_of(db, automation, connector, **asked)
     except VoiceRefused as refusal:
         broken = refusal
     except EXPERT_UNAVAILABLE as reason:
         raise _refusal(409, "expert_unavailable", str(reason)) from None
-    backup = await backup_of(db, automation, connector, gateway=dependencies.gateway)
+    backup = await backup_of(db, automation, connector, **asked)
     if broken is not None and backup is None:
         raise broken.answer(409)
     # A GPT-Live line has no other voices.

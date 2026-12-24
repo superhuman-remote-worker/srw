@@ -61,10 +61,12 @@ async def usable_voice(
     line_model: str,
     grants: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> NamedVoice:
     """The voice a job names, if this user's job can speak with it on this
     line; :class:`VoiceRefused` otherwise. With ``gateway`` a voice of its own
-    is refused too when the line's gateway cannot take one now."""
+    is refused too when the line's gateway cannot take one now. ``from_page``:
+    SRW makes the talk itself (``voices.check_engine``)."""
     named = await find_voice(
         db, voice, user_id=user_id, project_ids=[project_id] if project_id else []
     )
@@ -74,6 +76,7 @@ async def usable_voice(
         label=named.label,
         line_model=line_model,
         grants=grants,
+        from_page=from_page,
     )
     if usable.own is not None and gateway is not None:
         await ready_gateway(db, gateway, line_model=line_model, label=named.label)
@@ -138,6 +141,7 @@ async def line_default(
     line_model: str,
     grants: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> NamedVoice | None:
     """The default voice of this kind for a job on this line. ``None``: there is
     none. :class:`VoiceRefused`: there is one, and it cannot speak here."""
@@ -152,6 +156,7 @@ async def line_default(
         line_model=line_model,
         grants=grants,
         gateway=gateway,
+        from_page=from_page,
     )
     return replace(usable, default=True)
 
@@ -162,11 +167,17 @@ async def primary_voice(
     line_model: str,
     grants: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> NamedVoice | None:
     """The voice for a job that has none, or ``None``: the line's model speaks."""
     try:
         primary = await line_default(
-            db, PRIMARY, line_model=line_model, grants=grants, gateway=gateway
+            db,
+            PRIMARY,
+            line_model=line_model,
+            grants=grants,
+            gateway=gateway,
+            from_page=from_page,
         )
     except VoiceRefused as exc:
         logger.info("The primary voice is passed over on this line: %s", exc)
@@ -175,10 +186,11 @@ async def primary_voice(
         return None
     model = primary.voice.engine.get("model")
     if primary.voice == Voice({"model": model}) and (
-        model == line_model or (is_gpt_live(model) and is_gpt_live(line_model))
+        model == line_model
+        or (not from_page and is_gpt_live(model) and is_gpt_live(line_model))
     ):
-        # The line's own model, which every GPT-Live line keeps: nothing would
-        # change but the voice's name that an expert may have for it.
+        # The line's own model, which every call on a GPT-Live line keeps: nothing
+        # would change but the voice's name that an expert may have for it.
         return None
     return replace(primary, voice=replace(primary.voice, primary=True))
 
@@ -189,12 +201,18 @@ async def backup_voice(
     line_model: str,
     grants: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> tuple[NamedVoice | None, str | None]:
     """``(the voice that goes on when another one fails, why it cannot)``; both
     are ``None`` in an installation without one."""
     try:
         backup = await line_default(
-            db, BACKUP, line_model=line_model, grants=grants, gateway=gateway
+            db,
+            BACKUP,
+            line_model=line_model,
+            grants=grants,
+            gateway=gateway,
+            from_page=from_page,
         )
         if backup is not None and has_stages(backup.voice.engine):
             # With every default, as the job freezes the voice it has.
@@ -208,11 +226,14 @@ async def backup_voice(
     return backup, None
 
 
-def _sound(engine: Mapping[str, Any], default_voice: str | None) -> Any:
-    """What two voices on one line are compared by."""
+def _sound(engine: Mapping[str, Any], default_voice: str | None, page: bool) -> Any:
+    """What two voices on one line are compared by. A phone call has the line's
+    GPT-Live, whichever they name (``instructions.talk_model``)."""
     if has_stages(engine):
         return engine
-    model = "GPT-Live" if is_gpt_live(engine["model"]) else engine["model"]
+    model = engine["model"]
+    if is_gpt_live(model) and not page:
+        model = "GPT-Live"
     return model, engine.get("voice") or default_voice or DEFAULT_VOICE
 
 
@@ -222,27 +243,42 @@ async def _lines_it_helps(db: Any, backup: NamedVoice) -> list[dict[str, Any]]:
     expert has is not looked at, nor is a gateway asked what it can do."""
     answers: dict[str, tuple[str, str | None]] = {}
 
-    async def answer(line_model: str) -> tuple[str, str | None]:
-        line = {"line_model": line_model, "grants": None}
+    async def problem_with(line_model: str, page: bool) -> str | None:
+        line = {"line_model": line_model, "grants": None, "from_page": page}
         try:
             usable = await usable_voice(
                 db, backup, user_id=None, project_id=None, **line
             )
         except VoiceRefused as exc:
-            return "never", str(exc)
+            return str(exc)
         speaks = await primary_voice(db, **line)
         if speaks is not None:
             engine, default = speaks.voice.engine, speaks.default_voice
         else:
             row = await db.resolve_catalog_model(line_model, capability="live_voice")
             engine, default = {"model": line_model}, catalog_voice(row)
-        if _sound(engine, default) == _sound(usable.voice.engine, usable.default_voice):
-            return "never", (
-                "Talks on this line speak with it already. It only helps a job that "
-                "has another voice."
-            )
+        backs = _sound(usable.voice.engine, usable.default_voice, page)
+        if _sound(engine, default, page) != backs:
+            return None
+        return (
+            "Talks on this line speak with it already. It only helps a job that "
+            "has another voice."
+        )
+
+    async def answer(line_model: str) -> tuple[str, str | None]:
+        call = await problem_with(line_model, False)
+        if not is_gpt_live(line_model):
+            return ("always", None) if call is None else ("never", call)
         # OpenAI holds the sound of its talks: nobody can take over there.
-        return ("start" if is_gpt_live(line_model) else "always"), None
+        page = await problem_with(line_model, True)
+        if page is None and call is not None:
+            return "start", (
+                "Only in a talk from a page: a phone call keeps the line's model, so "
+                "the backup would be the same voice."
+            )
+        if page is not None and call is None:
+            return "start", f"Only in a phone call. {page}"
+        return ("start", None) if page is None else ("never", page)
 
     found = []
     rows = await db.list_datasources(ds_type=GPT_LIVE_SIP_SPEC.legacy_type, limit=500)

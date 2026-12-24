@@ -416,6 +416,20 @@ describe('every end of a direct talk', () => {
   });
 });
 
+it('a connection that is not there after six seconds does not come any more', async () => {
+  vi.useFakeTimers();
+  const { talk } = client();
+  let failed = '';
+  void talk.start().catch(({ code }) => (failed = code));
+  await vi.advanceTimersByTimeAsync(1);
+  FakePeer.all[0].gathered();
+  await vi.advanceTimersByTimeAsync(5_900);
+  expect(failed).toBe('');
+  await vi.advanceTimersByTimeAsync(200);
+  expect(failed).toBe('connection_failed');
+  expect(audio.microphone.open).toBe(false);
+});
+
 describe('how long an answer takes', () => {
   /** The audio thread and the page's clock go on together. */
   async function timed() {

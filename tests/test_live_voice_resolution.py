@@ -236,6 +236,23 @@ class TestTheHandoff:
         assert (body["model"], body["accept"]["voice"]) == ("gpt-live-1", "ash")
         assert body["accept"]["speech_eagerness"] == "low"
 
+    @pytest.mark.parametrize(
+        ("line", "engine", "speaks"),
+        [
+            ("gpt-live-1", {"model": "gpt-live-1.1"}, "gpt-live-1.1"),
+            ("gpt-live-1", None, "gpt-live-1"),
+            # Refused before; a talk never leaves OpenAI for a gateway's voice.
+            ("gpt-live-1", {"model": "cascade-en"}, "gpt-live-1"),
+            ("cascade-de", {"model": "cascade-en"}, "cascade-en"),
+        ],
+    )
+    def test_a_talk_that_srw_makes_itself_has_the_voices_version(
+        self, line, engine, speaks
+    ):
+        live = {"engine": engine} if engine else {}
+        voice = build_live_voice("voice", {"live": live})
+        assert talk_model(line, voice, from_page=True) == speaks
+
     def test_a_gateway_voice_is_sent_no_eagerness(self):
         engine = {"model": "cascade-en", "speech_eagerness": "low"}
         assert (

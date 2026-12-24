@@ -79,7 +79,7 @@ export default defineConfig({
       name: `layout-${size.name}`,
       testMatch: [
         'live-talk-layout.spec.ts', 'voice-defaults.spec.ts', 'voice-models.spec.ts', 'voice-pipelines.spec.ts', 'voice-stages.spec.ts',
-        'voice-tests.spec.ts',
+        'voice-talk.spec.ts', 'voice-tests.spec.ts',
       ],
       use: {
         ...devices['touch' in size ? 'Pixel 5' : 'Desktop Chrome'],

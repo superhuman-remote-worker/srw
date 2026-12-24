@@ -99,6 +99,8 @@ class FakeGptLive:
         self.create_refusal: Optional[tuple] = None
         #: The voices it does not have: a create with one is refused.
         self.unknown_voices: set[str] = set()
+        #: The same of its models.
+        self.unknown_models: set[str] = set()
         #: Holds the answer to such a create until it is set.
         self.create_gate: Optional[asyncio.Event] = None
         self._ids = itertools.count(1)
@@ -192,6 +194,8 @@ class FakeGptLive:
         voice = ((config.get("audio") or {}).get("output") or {}).get("voice")
         if voice in self.unknown_voices:
             return self._error(400, "invalid_voice", f"No voice {voice!r}")
+        if config.get("model") in self.unknown_models:
+            return self._error(404, "model_not_found", f"No {config['model']!r}")
         for name in config:
             if name not in CREATE_FIELDS:
                 return self._error(
