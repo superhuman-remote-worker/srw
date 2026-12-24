@@ -40,6 +40,7 @@ from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
     desk,
     pg,
 )
+from tests.test_live_voices_postgres import host_manifests, manifest_job
 from voice_gateway import server
 from voice_gateway.audio_socket import SocketSettings, SocketSource
 from voice_gateway.config import Config
@@ -431,6 +432,27 @@ class TestATalkWithItsOwnModels:
         assert response.json()["live_session"]["status"] == "active", response.text
         [push] = house.pushes()
         assert push["model"] == "own:Alma" == house.desk.pod.handoffs[0]["model"]
+
+    @pytest.mark.asyncio
+    async def test_a_manifests_job_speaks_with_it_too(self, house, monkeypatch):
+        host_manifests(house.desk, monkeypatch)
+        session = house.gateway.real.incoming_call(None, []).id
+        job = manifest_job(house.desk, _inline(engine()), session)
+        made = await house.desk.client.post(
+            "/api/manifests/apply",
+            json={"source": json.dumps(job), "format": "json"},
+            headers=house.owner,
+        )
+        assert made.status_code == 200, made.text
+        [push] = house.pushes()
+        assert push["tts"]["voice"] == "alma-7"
+        assert push["llm"]["api_key"] == KEYS["llm"]
+        assert house.desk.pod.handoffs[-1]["model"] == push["model"]
+        # The manifest's own answer and its stored form have no key in them.
+        stored = await house.db.fetch("SELECT to_jsonb(j)::text AS row FROM jobs j")
+        for key in KEYS.values():
+            assert key not in made.text
+            assert not any(key in row["row"] for row in stored)
 
     @pytest.mark.asyncio
     async def test_the_entrys_other_model_is_no_part_of_it(self, house):
