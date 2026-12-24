@@ -87,6 +87,8 @@ POST   /api/admin/system-settings/main_cloud/repair-thread-mounts               
 POST   /api/admin/system-settings/main_cloud/test                                       pat=admin           admin:_require_admin
 GET    /api/admin/system-settings/mcp_server_questions                                  pat=admin           admin:_require_admin
 PUT    /api/admin/system-settings/mcp_server_questions                                  pat=admin           admin:_require_admin
+GET    /api/admin/system-settings/snapshot_retention                                    pat=admin           admin:_require_admin
+PUT    /api/admin/system-settings/snapshot_retention                                    pat=admin           admin:_require_admin
 GET    /api/admin/system-settings/tts_library                                           pat=admin           admin:_require_admin
 PUT    /api/admin/system-settings/tts_library                                           pat=admin           admin:_require_admin
 GET    /api/admin/system-settings/user_experts                                          pat=admin           admin:_require_admin
