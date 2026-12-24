@@ -32,7 +32,9 @@ class TestOpen:
     async def test_the_request_and_the_answer(self):
         seen: list[httpx.Request] = []
         client = _client(201, OPENED, seen)
-        opened = await client.open_session(ENGINE, session_id="live_7")
+        opened = await client.open_session(
+            ENGINE, model="desk-voice", session_id="live_7"
+        )
         assert (opened.session_id, opened.url, opened.ticket, opened.version) == (
             "live_7",
             "wss://desk.example/live-audio",
@@ -40,15 +42,19 @@ class TestOpen:
             1,
         )
         assert "ticket-88" not in repr(opened)
-        await client.open_session(ENGINE)
+        await client.open_session(ENGINE, model="desk-voice")
         named, plain = seen
         assert str(named.url) == "https://voice.example/v1/live/sessions"
         assert named.headers["Authorization"] == "Bearer sk-engine-31"
         assert json.loads(named.content) == {
             "transport": {"type": "websocket"},
+            "model": "desk-voice",
             "session_id": "live_7",
         }
-        assert json.loads(plain.content) == {"transport": {"type": "websocket"}}
+        assert json.loads(plain.content) == {
+            "transport": {"type": "websocket"},
+            "model": "desk-voice",
+        }
 
     @pytest.mark.parametrize(
         "change",
@@ -65,7 +71,7 @@ class TestOpen:
     async def test_an_answer_a_page_could_not_use_is_refused(self, change):
         with pytest.raises(GatewayRefused) as refused:
             await _client(201, {**OPENED, **change}).open_session(
-                ENGINE, session_id="live_7"
+                ENGINE, model="desk-voice", session_id="live_7"
             )
         assert (refused.value.status, refused.value.code) == (502, "gateway_failed")
 
@@ -73,7 +79,7 @@ class TestOpen:
     async def test_the_gateways_own_reason_reaches_the_page(self):
         body = {"error": {"code": "session_over", "message": "This talk is over"}}
         with pytest.raises(GatewayRefused) as refused:
-            await _client(409, body).open_session(ENGINE)
+            await _client(409, body).open_session(ENGINE, model="desk-voice")
         assert (refused.value.status, refused.value.code, str(refused.value)) == (
             409,
             "session_over",

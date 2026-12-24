@@ -475,7 +475,9 @@ curl -sS -X POST "https://api.example.com/api/automations/$AUTOMATION_ID/live-se
   Without one, every request starts a talk.
 
 A start that is refused answers with `detail.code` and a sentence in
-`detail.message`. No job exists then, except after `handoff_failed`.
+`detail.message`. No job exists then, unless `detail` also has a `job_id`: that
+job was created, its voice did not take the talk, and the job ends as failed.
+To try again after such an answer, use a new `Idempotency-Key`.
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -486,7 +488,7 @@ A start that is refused answers with `detail.code` and a sentence in
 | `409` | `offer_required` | The line's voice is GPT-Live and the request had no `offer`. |
 | `409` | `live_start_running`, `idempotency_key_used`, `live_session_over`, `already_connected` | The request repeats an `Idempotency-Key` whose talk is still starting, never started, is over, or has its page connected. |
 | `501` | `webrtc_unavailable` | A GPT-Live line cannot be talked to from a page in this version. |
-| `502` | `handoff_failed` | The job was created and the voice could not take the talk. `detail` also has `job_id` and `session_id`. |
+| `502` | `handoff_failed` | The job was created and the voice could not take the talk. `detail` has its `job_id` and `session_id`. |
 | `502`, `503` | `gateway_refused`, `gateway_failed`, `gateway_unreachable`, `line_not_ready`, `stopping` | The voice gateway or the line's connector did not answer as it should, or SRW is restarting. |
 
 ## Project officers

@@ -3,7 +3,8 @@
 :class:`FakeGptLive` is the gateway's session API already; this adds the one
 request a page's talk begins with (browser_live_talk.md §4.1, §4.2):
 ``POST /v1/live/sessions`` with ``{"transport": {"type": "websocket"}}`` answers
-201 with ``{session_id, url, ticket, version}``. A ``session_id`` in the request
+201 with ``{session_id, url, ticket, version}``. A ``model`` that is not in
+``voices`` (when set) is refused. A ``session_id`` in the request
 names the session: the same one again gets the same ticket, until a page has
 connected (:meth:`connect_page`).
 
@@ -27,6 +28,8 @@ class FakeAudioGateway(FakeGptLive):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.mode = "socket"
+        #: The profiles this gateway has; ``None``: whatever is asked for.
+        self.voices: set[str] | None = None
         #: Every create request's body, in order.
         self.creates: list[dict[str, Any]] = []
         self.tickets: dict[str, str] = {}
@@ -46,6 +49,8 @@ class FakeAudioGateway(FakeGptLive):
         if self.mode == "broken":
             return web.json_response({"ok": True}, status=201)
         body = self.creates[-1]
+        if self.voices is not None and body.get("model") not in self.voices:
+            return self._error(400, "model_not_found", "unknown model profile")
         assert body["transport"] == {"type": "websocket"}
         sid = body.get("session_id") or f"live_{uuid.uuid4().hex}"
         if sid in self.connected:

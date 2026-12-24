@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Mapping
@@ -30,6 +31,7 @@ from fastapi import HTTPException
 
 from orchestrator.services.live.exchange import LivePinnedEndpoint, live_engine
 from orchestrator.services.live.gateway import (
+    BUSY_MESSAGE,
     TRANSPORT,
     GatewayRefused,
     OpenedSession,
@@ -42,7 +44,7 @@ from orchestrator.services.live.inbound import (
 )
 from orchestrator.services.live.instructions import is_gpt_live
 from orchestrator.services.live.pods import pod_endpoint
-from shared.runtime.live.contract import SessionStatus
+from shared.runtime.live.contract import SessionStatus, refused_as_busy
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,8 @@ class PageStart:
 @dataclass(frozen=True)
 class _Line:
     connector: dict[str, Any]
+    #: The model the pod's accept will name (``admission.handoff_body``).
+    model: str
     engine: dict[str, Any] = field(repr=False)
 
 
@@ -165,7 +169,7 @@ async def _ready_line(
             f"The line's live voice model {model!r} is missing, switched off or has "
             "no key (Admin → Models).",
         )
-    return _Line(connector=connector, engine=engine)
+    return _Line(connector=connector, model=model, engine=engine)
 
 
 def _session_id_for(automation_id: str, caller_id: str, key: str) -> str:
@@ -191,12 +195,18 @@ def _answer(job_id: Any, session_id: Any, opened: OpenedSession) -> dict[str, An
 
 
 def _handoff_failed(session: Mapping[str, Any]) -> HTTPException:
+    """The job exists, and the voice did not take the talk."""
+    ids = {"job_id": str(session["job_id"]), "session_id": str(session["id"])}
+    error = str(session.get("error") or "")
+    if refused_as_busy(error):
+        # Another talk took the last place between the request and the accept.
+        return _refusal(409, "busy", BUSY_MESSAGE, **ids)
+    reason = re.sub(r"^(?:handoff|accept) failed:\s*", "", error)
     return _refusal(
         502,
         "handoff_failed",
-        f"The talk could not start: {session.get('error') or 'its handoff failed'}",
-        job_id=str(session["job_id"]),
-        session_id=str(session["id"]),
+        f"The talk could not start: {reason or 'its line did not take it'}",
+        **ids,
     )
 
 
@@ -231,7 +241,7 @@ async def _answer_again(
         raise _refusal(409, "live_session_over", "The talk with this key is over")
     try:
         opened = await dependencies.gateway.open_session(
-            line.engine, session_id=session["provider_session_id"]
+            line.engine, model=line.model, session_id=session["provider_session_id"]
         )
     except GatewayRefused as exc:
         raise _refusal(exc.status, exc.code, str(exc)) from None
@@ -268,7 +278,7 @@ async def _start(
         )
     try:
         opened = await dependencies.gateway.open_session(
-            line.engine, session_id=wanted_id
+            line.engine, model=line.model, session_id=wanted_id
         )
     except GatewayRefused as exc:
         await db.record_live_automation_fire(

@@ -28,6 +28,7 @@ from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
     VOICE,
     db,
     desk,
+    gateway,
     pg,
 )
 

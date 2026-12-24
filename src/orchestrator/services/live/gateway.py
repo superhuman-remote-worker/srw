@@ -7,14 +7,20 @@ the same session to the job, its driver and the gateway.
 
 ``POST {api_base}/live/sessions``, with the line's own engine key:
 
-- request ``{"transport": {"type": "websocket"}}``, and ``"session_id"`` when the
-  caller sent an ``Idempotency-Key``: the id the session must get. The same id
-  again gets the same answer (the same ticket) while no page has connected, and
-  409 afterwards;
+- request ``{"transport": {"type": "websocket"}, "model"}``: the model the accept
+  will name, so that the session's place at that voice is taken now, before a job
+  exists. ``"session_id"`` when the caller sent an ``Idempotency-Key``: the id the
+  session must get. The same id again gets the same answer (the same ticket)
+  while no page has connected, and 409 afterwards;
 - answer 201 ``{"session_id", "url", "ticket", "version"}``;
 - 404: a gateway from before pages could talk, or one without the entry;
+- 400 ``model_not_found``: the gateway has no such voice;
 - 409: refused with a reason (``busy``: no free place at one of the voice's
   servers).
+
+A gateway without pages answers 404 whatever the request holds, and a field it
+does not know changes nothing at one that has them. OpenAI's own endpoint never
+gets this request: a GPT-Live line is refused before (``services/live/start.py``).
 
 The ticket opens the talk's sound to whoever has it: it goes to the page and
 nowhere else, no log, no row.
@@ -77,6 +83,13 @@ def _refused(response: httpx.Response) -> GatewayRefused:
             "Update the gateway, or turn its entry on "
             "(voiceGateway.audioSocket.enabled).",
         )
+    if response.status_code == 400 and code == "model_not_found":
+        return GatewayRefused(
+            409,
+            "no_live_voice_model",
+            "The voice gateway does not have the line's voice (Admin → Models "
+            "names one its configuration does not).",
+        )
     if response.status_code == 409:
         code = code if isinstance(code, str) and code else "busy"
         if code == "busy":
@@ -102,11 +115,11 @@ class VoiceGatewayClient:
         self._transport = transport
 
     async def open_session(
-        self, engine: dict[str, Any], *, session_id: str | None = None
+        self, engine: dict[str, Any], *, model: str, session_id: str | None = None
     ) -> OpenedSession:
         """A ringing session at the line's gateway (``engine`` is what
-        ``exchange.live_engine`` says of its model), or :class:`GatewayRefused`."""
-        body: dict[str, Any] = {"transport": {"type": TRANSPORT}}
+        ``exchange.live_engine`` says of ``model``), or :class:`GatewayRefused`."""
+        body: dict[str, Any] = {"transport": {"type": TRANSPORT}, "model": model}
         if session_id is not None:
             body["session_id"] = session_id
         response = await self._post(

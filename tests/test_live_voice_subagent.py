@@ -1000,6 +1000,14 @@ class TestVoiceFailed:
                 "engine request refused, HTTP 401 invalid_api_key",
             ),
             ("accept failed: HTTP 500 server_error", "HTTP 500 server_error"),
+            (
+                "accept failed: HTTP 409 busy",
+                "every place at its voice was taken, try again later",
+            ),
+            (
+                "handoff failed: engine request refused, HTTP 409 busy",
+                "every place at its voice was taken, try again later",
+            ),
             (None, "no reason was recorded"),
         ],
     )
