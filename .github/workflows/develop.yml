@@ -3109,6 +3109,7 @@ jobs:
         run: >-
           .voice-venv/bin/python -m pytest --noconftest -q
           tests/test_voice_gateway_cascade.py tests/test_voice_gateway_cascade_settings.py
+          tests/test_voice_gateway_stages.py
           tests/test_voice_gateway_config.py tests/test_voice_gateway_asterisk_render.py
           tests/test_voice_gateway_asterisk_media.py tests/test_voice_gateway_asterisk_source.py
 

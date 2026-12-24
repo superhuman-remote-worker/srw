@@ -4284,7 +4284,8 @@ voiceGateway:
   # -- The engines a line's catalog model can name, passed to the gateway as
   # they are (keys as the gateway reads them; src/voice_gateway). Each
   # profile is one live_voice catalog row (its name is the model id). The
-  # cascade engine names OpenAI-compatible STT, LLM and TTS stages; the image
+  # cascade engine names OpenAI-compatible STT, LLM and TTS stages (a tts with
+  # `api: elevenlabs` speaks ElevenLabs' API); the image
   # carries Silero VAD v6.2.3 at /opt/srw-voice/models/silero_vad-v6.2.3.onnx.
   # A stage's key is a file: mount it with profileSecrets.
   #   cascade-cpu:
