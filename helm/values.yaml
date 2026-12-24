@@ -637,10 +637,14 @@ orchestrator:
   # volumes that jobs which ended earlier still have. A save takes one or two
   # minutes, so 1000 of them take about half a day to a day (estimated, not
   # measured); a job that has just ended does not wait for them. The store
-  # needs room for the archives of all of them.
+  # needs room for the archives of all of them, and it keeps each only for
+  # s3.snapshotRetentionDays days ("0": for ever): after that the files are
+  # gone.
   #
-  # Off: nothing is saved later, and nothing is deleted unsaved. The volumes
-  # stay until this is on again or the job is deleted.
+  # Off: nothing is saved later. A job that ends while its Pod runs is still
+  # saved and its volume deleted; the volumes of the others stay until this is
+  # on again or the job is deleted. Volumes that stay count against
+  # workspace.resourceQuota.
   jobFinalSave:
     enabled: true
   # -- Health probes of the orchestrator. Each probe calls GET /api/health.

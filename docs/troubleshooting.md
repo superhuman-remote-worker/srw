@@ -1108,18 +1108,20 @@ is still there.
 
 **Cause.** SRW deletes the volume only after the Job's files are in the snapshot
 store. For a minute or so that is normal, and longer while other Jobs are saved: two
-at a time. After an upgrade from a version before 0.6.2 the volumes of all Jobs that
-ended earlier are saved too, which can take a day. If a save failed, the
+at a time. After the upgrade to the first version that does this, the volumes of all
+Jobs that ended earlier are saved too, which can take a day. If a save failed, the
 orchestrator says why:
 
 ```bash
 kubectl -n srw logs -l app.kubernetes.io/component=orchestrator --prefix --tail=-1 \
-  | grep -E "ended, but its files|ended jobs? |JOB_FINAL_SAVE_ENABLED"
+  | grep -E "ended, but its files|gone before its files|ended jobs? |JOB_FINAL_SAVE_ENABLED"
 ```
 
 `Job … ended, but its files could not be saved (<reason>). Its volume … is kept and the
 save is tried again.` names one Job, as a warning at most once a day. Another warning,
-once a day, counts the Jobs that wait and names the oldest.
+once a day, counts the Jobs that wait, and names the one that has waited longest of
+those whose save failed. `Job … ended, and its volume … is gone before its files were
+saved` means that somebody deleted the claim: nothing is left to save.
 
 | Reason | Do |
 |---|---|
@@ -1128,19 +1130,23 @@ once a day, counts the Jobs that wait and names the oldest.
 | `its files could not be copied to the snapshot store: The snapshot did not finish in time.` | Packing the home folder took longer than 300 seconds. Every try has the same time, so set `STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S`, an environment variable of the orchestrator, to more seconds. |
 | `it was not finished after … minutes` | The store is slow, or the node cannot start the pod of the save. Look at the pod named in the next row. |
 | `its Pod did not become ready or was removed`, or an image that cannot be pulled | The save runs in a pod of its own, `workspace-save-<first 12 characters of the Job's id>`, on the Job's volume. Look at the events of the workspace namespace. |
-| `its volume could not be read` | The Kubernetes API did not answer. The save is tried again. |
+| `its volume could not be read`, `the cluster answered …`, `its workspace is still in use` | With `The saves of ended jobs pause for 10 minutes` beside it, the Kubernetes API does not answer, and all saves wait for it. Without that line it is only this Job: look at its claim and at what uses it. |
 
 `The files of ended job … are saved, but its volume … is still there` means that only
-the deletion of the volume failed; the line names the reason.
+the deletion of the volume failed; the line names the reason. SRW tries it again every
+minute. The files are in the store, so this claim is not the only copy.
 
 **Fix.** Remove the cause. SRW tries again by itself, after 1, 2, 4 minutes and so on,
 at most every 6 hours, and at most every 24 hours when the files are too large or the
-image cannot be pulled. With `orchestrator.jobFinalSave.enabled: false` nothing is
-saved and the volumes stay until you turn it on again.
+installation's workspace image cannot be pulled. With
+`orchestrator.jobFinalSave.enabled: false` these saves are off, and the volumes stay
+until you turn it on again; only a Job that ends while its pod runs is still saved.
+Volumes that stay count against `workspace.resourceQuota`. When it is used up, new
+workspaces cannot start.
 
-Do not delete the claim by hand: it can hold the only copy of files that were never
-committed. If nobody needs them, delete the Job; that deletes the volume without a
-save.
+Do not delete the claim of a Job whose files are not saved: it can hold the only copy of
+files that were never committed. If nobody needs them, delete the Job; that deletes the
+volume without a save.
 
 ## Still stuck
 

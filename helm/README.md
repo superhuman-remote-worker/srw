@@ -1306,8 +1306,11 @@ the volume stays and the save is tried again; see
 [The volume of an ended Job stays](../docs/troubleshooting.md#the-volume-of-an-ended-job-stays).
 Deleting the Job deletes the volume without a save. Without a configured
 snapshot store there is nowhere to save to, and the volume is deleted when the
-Job ends. `orchestrator.jobFinalSave.enabled: false` turns the later saves off:
-the volumes then stay.
+Job ends. `orchestrator.jobFinalSave.enabled: false` turns only the later saves
+off: a Job that ends while its Pod runs is still saved and its volume deleted, and
+the other volumes stay. Volumes that wait for a save count against
+`workspace.resourceQuota`, so while the saves are off or the store is down they can
+use it up, and new workspaces cannot start.
 
 **When a workspace comes from Git instead.** Resume of a Job that failed or
 was cancelled does not use that snapshot: the Job gets a new workspace from
@@ -2430,7 +2433,7 @@ After the upgrade:
 - **The orchestrator mounts a scratch volume for snapshot archives**
   (`orchestrator.snapshotTmp.sizeLimit`), an `emptyDir` on the node's disk.
   Its limit is the larger of 32Gi and three times `s3.snapshotMaxSizeGb`
-  (since 0.6.2 five times).
+  (five times now, see below).
   Every capture and restore that runs at the same time shares it, and the
   kubelet evicts the orchestrator Pod when the volume grows past the limit.
   Raise the limit if you raised `s3.snapshotMaxSizeGb` and many Jobs end
@@ -2460,8 +2463,18 @@ After the upgrade:
   them.
 - **The snapshot store needs room for all these archives.** The bundled Garage has
   one volume of `garage.dataStorageSize` (20Gi by default). If there is not
-  enough room, set `orchestrator.jobFinalSave.enabled: false` with the upgrade: the
-  volumes stay, and the saves begin when you turn it on.
+  enough room, set `orchestrator.jobFinalSave.enabled: false` with the upgrade: these
+  volumes stay, and their saves begin when you turn it on.
+- **The saved files are deleted after the retention time.** The archive of an ended
+  Job is kept for `s3.snapshotRetentionDays` days (90 by default) from the save on, and
+  is gone for good seven days later. Files on a volume that an earlier version left
+  behind were kept without a limit; with the defaults they are gone about 97 days after
+  the upgrade. To keep them for ever, set `s3.snapshotRetentionDays: "0"` before the
+  period ends. If an admin saved a number under **Admin → Users → How long saved
+  workspaces are kept** in the Cockpit, only that number counts: set it to 0 there.
+- **Resume of a Job that failed or was cancelled earlier starts from Git after the
+  save,** and does not put the saved files back. Take what you need out of the store
+  first: the archive is `jobs/<Job's id>/env.tar.zst` in the bucket.
 - **The scratch volume for snapshot archives may grow larger.** Its limit is the
   larger of 32Gi and five times `s3.snapshotMaxSizeGb` (50Gi by default, before:
   32Gi), unless `orchestrator.snapshotTmp.sizeLimit` is set. The limit reserves
