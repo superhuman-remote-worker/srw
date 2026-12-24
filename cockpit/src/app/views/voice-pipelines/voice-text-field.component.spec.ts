@@ -10,7 +10,7 @@ describe('VoiceTextFieldComponent', () => {
   beforeAll(() => ɵresolveComponentResources(() => Promise.resolve('')));
   afterEach(() => TestBed.resetTestingModule());
 
-  function mount(value: string, {error = '', locale = 'en'} = {}) {
+  function mount(value: string, {error = '', locale = 'en', disabled = false} = {}) {
     TestBed.configureTestingModule({imports: [VoiceTextFieldComponent, TranslocoTestingModule.forRoot({
       langs: {en, 'de-DE': de}, translocoConfig: {availableLangs: ['en', 'de-DE'], defaultLang: locale}})]});
     TestBed.overrideComponent(VoiceTextFieldComponent, {set: {imports: [TranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]}});
@@ -19,7 +19,7 @@ describe('VoiceTextFieldComponent', () => {
     transloco.setTranslation(de, 'de-DE');
     transloco.setActiveLang(locale);
     const fixture = TestBed.createComponent(VoiceTextFieldComponent);
-    const inputs = {label: 'How it speaks', info: 'Tone and length.', value, error};
+    const inputs = {label: 'How it speaks', info: 'Tone and length.', placeholder: 'For example: calm', value, error, disabled};
     for (const [name, given] of Object.entries(inputs)) Object.defineProperty(fixture.componentInstance, name, {value: signal(given)});
     const edited = vi.fn();
     fixture.componentInstance.edited.subscribe(edited);
@@ -28,7 +28,7 @@ describe('VoiceTextFieldComponent', () => {
     return {
       fixture, root, edited,
       field: root.querySelector('app-form-field') as unknown as {hint: string; error: string},
-      area: root.querySelector('app-textarea') as HTMLElement & {invalid: boolean},
+      area: root.querySelector('app-textarea') as HTMLElement & {invalid: boolean; placeholder: string},
     };
   }
 
@@ -47,6 +47,12 @@ describe('VoiceTextFieldComponent', () => {
     expect(mount('x'.repeat(48_012), {error: '700 characters too long.'}).field.error).toBe('700 characters too long.');
     TestBed.resetTestingModule();
     expect(mount('x'.repeat(48_000)).area.invalid).toBe(false);
+  });
+
+  it('gives an example only to somebody who can write one', () => {
+    expect(mount('').area.placeholder).toBe('For example: calm');
+    TestBed.resetTestingModule();
+    expect(mount('', {disabled: true}).area.placeholder).toBe('');
   });
 
   it('opens what belongs here with the info button, and hands every key stroke on', () => {

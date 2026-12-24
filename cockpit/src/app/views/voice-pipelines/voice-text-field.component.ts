@@ -26,7 +26,7 @@ let nextId = 0;
       </button>
       <p class="info" [id]="id + '-info'" [hidden]="!open()">{{ info() }}</p>
       <app-textarea [inputId]="id" [value]="value()" [rows]="rows()" [disabled]="disabled()"
-        [placeholder]="placeholder()" [invalid]="!!error() || over() > 0" (valueChange)="edited.emit($event)" />
+        [placeholder]="disabled() ? '' : placeholder()" [invalid]="!!error() || over() > 0" (valueChange)="edited.emit($event)" />
     </app-form-field>
   `,
   styles: [`

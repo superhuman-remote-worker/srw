@@ -55,14 +55,14 @@ let nextId = 0;
           <app-form-field [forId]="id('voice')" [label]="'voicePipelines.form.voice' | transloco"
             [optional]="'voicePipelines.form.optional' | transloco" [hint]="'voicePipelines.form.voiceHint' | transloco"
             [error]="errors().voice ?? ''">
-            <app-input [inputId]="id('voice')" [value]="engine().voice ?? ''" placeholder="marin" [invalid]="!!errors().voice" [disabled]="readOnly()"
+            <app-input [inputId]="id('voice')" [value]="engine().voice ?? ''" [placeholder]="readOnly() ? '' : 'marin'" [invalid]="!!errors().voice" [disabled]="readOnly()"
               (valueChange)="set({voice: $event})" />
           </app-form-field>
           <app-form-field [forId]="id('label')" [label]="'voicePipelines.form.voiceLabel' | transloco"
             [optional]="'voicePipelines.form.optional' | transloco" [hint]="'voicePipelines.form.voiceLabelHint' | transloco"
             [error]="errors().voice_label ?? ''">
             <app-input [inputId]="id('label')" [value]="engine().voice_label ?? ''" [invalid]="!!errors().voice_label" [disabled]="readOnly()"
-              [placeholder]="'voicePipelines.form.voiceLabelPlaceholder' | transloco" (valueChange)="set({voice_label: $event})" />
+              [placeholder]="readOnly() ? '' : ('voicePipelines.form.voiceLabelPlaceholder' | transloco)" (valueChange)="set({voice_label: $event})" />
           </app-form-field>
         </div>
         <app-form-field [forId]="id('eagerness')" [label]="'voicePipelines.form.eagerness' | transloco"

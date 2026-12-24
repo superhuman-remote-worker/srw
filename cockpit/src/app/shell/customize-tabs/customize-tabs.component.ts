@@ -1,4 +1,4 @@
-import {Component} from '@angular/core';
+import {Component, DestroyRef, inject} from '@angular/core';
 import {RouterLink, RouterLinkActive} from '@angular/router';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {SidebarToggleComponent} from '../sidebar-toggle/sidebar-toggle.component';
@@ -96,6 +96,7 @@ import {SidebarToggleComponent} from '../sidebar-toggle/sidebar-toggle.component
   `],
 })
 export class CustomizeTabsComponent {
+  private readonly destroyRef = inject(DestroyRef);
   protected readonly tabs = [
     {path: '/experts', labelKey: 'nav.experts'},
     {path: '/workspaces', labelKey: 'nav.workspaces'},
@@ -107,8 +108,15 @@ export class CustomizeTabsComponent {
 
   /** On a bar too narrow for all six tabs, the one the user is on must not
    *  be the one scrolled out of sight. `nearest` leaves a tab that is already
-   *  visible — and the page's vertical scroll — where they are. */
+   *  visible — and the page's vertical scroll — where they are. Again when
+   *  the tab grows: its font arrives after it is drawn. */
   protected revealIfActive(active: boolean, link: HTMLElement): void {
-    if (active) link.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    if (!active) return;
+    const reveal = () => link.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    reveal();
+    if (typeof ResizeObserver === 'undefined') return;
+    const grown = new ResizeObserver(reveal);
+    grown.observe(link);
+    this.destroyRef.onDestroy(() => grown.disconnect());
   }
 }
