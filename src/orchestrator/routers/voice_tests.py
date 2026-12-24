@@ -1,0 +1,84 @@
+"""HTTP adapters for trying a voice out; browser_live_talk.md §4.11 step 3.
+
+They stand beside the voices they are for: a voice is an expert
+(``routers/expert_catalog.py``), and saving one asks for the same rights.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from orchestrator.services.live.tryout import (
+    VoiceTestDependencies,
+    examples,
+    start_test,
+)
+from shared.live_voice.tryout import MAX_RUNS, RUNS
+
+router = APIRouter()
+
+
+@dataclass(frozen=True)
+class VoiceTestRouteDependencies:
+    tests: VoiceTestDependencies
+    require_approved_user: Callable[[Request], Awaitable[dict[str, Any]]]
+
+
+def get_dependencies(request: Request) -> VoiceTestRouteDependencies:
+    return request.app.state.voice_test_dependencies_factory()
+
+
+Deps = Annotated[VoiceTestRouteDependencies, Depends(get_dependencies)]
+
+
+class VoiceTestStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    #: The ``live`` block as it stands in the form, whether it is stored or not.
+    live: dict[str, Any]
+    runs: int = Field(RUNS, ge=1, le=MAX_RUNS)
+
+
+@router.get("/api/experts/voice-tests")
+async def list_voice_test_examples(request: Request, *, deps: Deps) -> dict[str, Any]:
+    """What SRW ships to try a voice out with: ``examples``, each with a
+    ``name`` (``live.test.knows.example``), a ``title``, its ``language`` and the
+    whole ``test`` block, for a person to read and to change."""
+    await deps.require_approved_user(request)
+    return {"examples": examples(), "runs": RUNS, "max_runs": MAX_RUNS}
+
+
+@router.post("/api/experts/voice-tests")
+async def start_voice_test(
+    request: Request, body: VoiceTestStart, *, deps: Deps
+) -> StreamingResponse:
+    """Try a voice out in writing: the sentences of ``live.test`` go through its
+    talking model, ``runs`` times each, and are judged by rules. Nothing is
+    stored and no job starts; the caller pays for its use.
+
+    Wire (``text/event-stream``), as the voice gateway says it
+    (``docs/voice-gateway.md``, "Trying a voice out"):
+        ``event: started``  → how many situations and runs, and ``not_tested``
+        ``event: run``      → one sentence once: what the voice did, and whether
+            that was ``right``
+        ``event: finished`` → ``{reason, message, …}`` (terminal)
+    Closing the connection ends the test.
+
+    ``422`` for a voice that cannot be used, with the ``field``; ``409`` for one
+    that takes no text (GPT-Live) or a gateway that is busy with calls or with
+    another test.
+    """
+    user = await deps.require_approved_user(request)
+    test = await start_test(
+        deps.tests, body.live, runs=body.runs, user_id=str(user["id"])
+    )
+    return StreamingResponse(
+        test.events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

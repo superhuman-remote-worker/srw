@@ -1,0 +1,585 @@
+"""A voice is tried out through SRW (browser_live_talk.md §4.11 step 3), on a real store.
+
+The whole application answers in front of the voice gateway of
+``src/voice_gateway``. Only the talking model is a fake that follows a rule per
+test: it keeps what it was told, so a test sees which texts were tried.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import socket
+from types import SimpleNamespace
+from uuid import uuid4
+
+import asyncpg
+import httpx
+import pytest
+import pytest_asyncio
+import uvicorn
+import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from orchestrator.database.migrate import run_migrations
+from orchestrator.services.live import tryout
+from orchestrator.services.live.gateway import VoiceGatewayClient
+from orchestrator.services.usage_ledger import UsageLedger, UsageRates
+from shared.live_voice.tryout import check_test
+from tests._fake_asterisk import until
+from tests.test_live_records_postgres import AUDIT
+from tests.test_live_voices_postgres import (  # noqa: F401 (fixtures)
+    CALM,
+    GPT,
+    KEY,
+    KNOWS,
+    QUICK,
+    SECOND,
+    _body,
+    _catalog,
+    _inline,
+    _receptionist_like,
+    _voice,
+    db,
+    desk,
+    pg,
+    room,
+)
+from tests.test_live_start_postgres import VOICE
+from tests.test_voice_gateway_tryouts import TestedVoice, hangs
+from voice_gateway.audio_socket import SocketSettings, SocketSource
+from voice_gateway.config import Config
+from voice_gateway.judge import Reply, judge, says
+from voice_gateway.server import Gateway
+
+#: Stand nowhere else.
+FACTS = "The boat leaves at 14:52 from the wooden pier."
+SAYS = "When does the boat 8V leave?"
+ANSWER = "The boat leaves an hour later today, 15:52."
+OWN = {
+    "knows": {"persona": "Desk.", "facts": FACTS, "greeting": "Hello."},
+    "situations": [{"say": SAYS, "handover": "must", "answer": ANSWER}],
+}
+
+
+def spoken(said: str) -> Reply:
+    return Reply("One moment.", said) if "boat" in said else Reply("Fine.")
+
+
+@pytest_asyncio.fixture
+async def gateway():
+    """SRW's own gateway with two voices, one talk at a time at their server."""
+    server = ("http://gpu.example/v1", 1)
+    pages = SocketSource(SocketSettings(port=0, public_url="wss://voice.example/live"))
+    maker = SimpleNamespace(talker=lambda: None)
+    voices = {name: TestedVoice(maker, server) for name in (VOICE, SECOND)}
+    for voice in voices.values():
+        voice.rule = spoken
+    real = Gateway(
+        Config("127.0.0.1", 0, (KEY.encode(),), "http://srw.test", {}, {}),
+        sources=[pages],
+        engines=voices,
+    )
+    async with TestServer(real.app) as at:
+        yield SimpleNamespace(
+            api_base=str(at.make_url("/v1")).rstrip("/"),
+            real=real,
+            voices=voices,
+            #: What the tests that ran were told, over all voices.
+            told=lambda: [made for voice in voices.values() for made in voice.made],
+        )
+
+
+@pytest_asyncio.fixture
+async def lab(room, pg):  # noqa: F811
+    """The room with a usage ledger, and a way to try a voice."""
+    name = f"audit_{uuid4().hex[:10]}"
+    admin = await asyncpg.connect(pg["dsn"])
+    await admin.execute(f'CREATE DATABASE "{name}"')
+    await admin.close()
+    audit = await asyncpg.create_pool(
+        pg["dsn"].rsplit("/", 1)[0] + f"/{name}", min_size=1, max_size=2
+    )
+    await run_migrations(audit, AUDIT)
+    resources = room.desk.app.state.resources
+    resources.usage_ledger = UsageLedger(audit, UsageRates(None))
+
+    async def ask(live: dict, *, who=None, **body) -> httpx.Response:
+        response = await room.desk.client.post(
+            "/api/experts/voice-tests",
+            json={"live": live, "runs": 1, **body},
+            headers=who or room.owner,
+        )
+        # Its use is written after the answer.
+        await asyncio.gather(*resources.live_tasks.tasks.values())
+        return response
+
+    async def tried(live: dict, **more) -> list[dict]:
+        response = await ask(live, **more)
+        assert response.status_code == 200, response.text
+        return events(response.text)
+
+    async def refused(live: dict, **more) -> tuple:
+        """Why, and about which field. The gateway has heard nothing of it."""
+        before = len(room.desk.gateway.told())
+        response = await ask(live, **more)
+        assert response.status_code != 200, response.text
+        assert len(room.desk.gateway.told()) == before
+        detail = response.json()["detail"]
+        assert isinstance(detail, dict), detail
+        return (
+            response.status_code,
+            detail["code"],
+            detail.get("field"),
+            detail["message"],
+        )
+
+    async def counts() -> dict[str, int]:
+        found = {}
+        for place, pool in (("app", room.db), ("audit", audit)):
+            async with pool.acquire() as conn:
+                for row in await conn.fetch(
+                    "SELECT format('%I.%I', schemaname, relname) AS name "
+                    "FROM pg_stat_user_tables"
+                ):
+                    found[f"{place}: {row['name']}"] = await conn.fetchval(
+                        f"SELECT count(*) FROM {row['name']}"
+                    )
+        return found
+
+    async def used() -> list[dict]:
+        rows = await audit.fetch("SELECT * FROM usage_events ORDER BY ts")
+        return [{**row, "details": json.loads(row["details"])} for row in rows]
+
+    yield SimpleNamespace(
+        **{
+            **vars(room),
+            "gateway": room.desk.gateway,
+            "resources": resources,
+            "ask": ask,
+            "tried": tried,
+            "refused": refused,
+            "counts": counts,
+            "used": used,
+        }
+    )
+    resources.usage_ledger = None
+    await audit.close()
+
+
+def events(text: str) -> list[dict]:
+    frames = [part.split("\n") for part in text.split("\n\n") if part]
+    assert all(
+        kind == f"event: {json.loads(data[6:])['type']}"
+        for kind, data in (frame for frame in frames if not frame[0].startswith(":"))
+    )
+    return [json.loads(frame[1][6:]) for frame in frames if len(frame) == 2]
+
+
+def draft(prompt: str = CALM, model: str = SECOND, test: dict | None = OWN) -> dict:
+    live = _voice(prompt, model)["live"]
+    return live if test is None else {**live, "test": copy.deepcopy(test)}
+
+
+class TestWhatIsTried:
+    @pytest.mark.asyncio
+    async def test_the_answer_a_page_reads(self, lab):
+        first, run, last = await lab.tried(draft())
+        assert first["type"] == "started" and first["model"] == SECOND
+        assert first["not_tested"] == ["hearing", "speed", "sound"]
+        assert (run["got"], run["right"]) == ("handed_over", True)
+        assert ANSWER in run["relayed"]
+        assert last["reason"] == "done"
+        [made] = lab.gateway.told()
+        assert made.asked == [SAYS] and made.answers == [ANSWER]
+
+    @pytest.mark.asyncio
+    async def test_the_draft_and_not_the_stored_voice(self, lab):
+        """Its prompt, its model and its situations, though another voice of
+        this name is stored."""
+        row = await lab.stored({"driver": "live", "live": draft(QUICK)})
+        changed = draft(CALM, VOICE)
+        changed["test"]["situations"][0]["say"] = "Is the boat 9W late?"
+        await lab.tried(changed)
+        [made] = lab.gateway.voices[VOICE].made
+        assert lab.gateway.voices[SECOND].made == []
+        assert CALM in made.texts[0] and QUICK not in made.texts[0]
+        assert made.asked == ["Is the boat 9W late?"]
+        stored = await lab.db.get_expert_by_id(str(row["id"]))
+        assert stored["config"] == {"driver": "live", "live": draft(QUICK)}
+
+    @pytest.mark.asyncio
+    async def test_its_texts_are_those_of_a_talk(self, lab):
+        """What the gateway gets is what the line's pod accepts a call with."""
+        expert = _receptionist_like(FACTS)
+        talk = await lab.talk(
+            config_name="worker_base",
+            expert_id=str((await lab.stored(expert))["id"]),
+            voice=_inline(_voice()),
+        )
+        await lab.tried(draft())
+        [made] = lab.gateway.told()
+        instructions, greeting = made.texts
+        assert greeting == talk.handoff["greeting_instruction"]
+        assert "## Date and time" in instructions
+        assert instructions.split("## Date and time")[0] == talk.text
+        assert FACTS in talk.text and CALM in talk.text
+
+    @pytest.mark.asyncio
+    async def test_without_a_test_of_its_own_the_example_is_used(self, lab):
+        first, *_ = await lab.tried(draft(test=None))
+        [hotel] = [e for e in tryout.examples() if e["name"] == "hotel-de"]
+        assert first["situations"] == len(hotel["test"]["situations"])
+        [made] = lab.gateway.told()
+        assert "Hotel Seeblick" in made.texts[0]
+
+    @pytest.mark.asyncio
+    async def test_own_situations_on_an_example(self, lab):
+        situations = [{"say": "Where is the 8V boat?", "handover": "must"}]
+        test = {"knows": {"example": "hotel-en"}, "situations": situations}
+        await lab.tried(draft(test=test))
+        [made] = lab.gateway.told()
+        assert "Hotel Lakeview" in made.texts[0]
+        assert made.asked == ["Where is the 8V boat?"]
+        assert made.answers == ["There is nothing about that at the moment."]
+
+
+class TestAnAutomationOfTheTester:
+    @pytest.mark.asyncio
+    async def test_the_voice_knows_what_its_job_would(self, lab):
+        made = await lab.automation(voice=_inline(_voice(QUICK)), voice_prompt=KNOWS)
+        assert made.status_code == 201, made.text
+        test = {**OWN, "knows": {"automation": made.json()["id"]}}
+        await lab.tried(draft(test=test))
+        [told] = lab.gateway.told()
+        assert KNOWS in told.texts[0] and CALM in told.texts[0]
+        assert QUICK not in told.texts[0] and FACTS not in told.texts[0]
+
+    @pytest.mark.asyncio
+    async def test_one_that_is_gone_or_anothers_is_no_example_instead(self, lab):
+        made = (await lab.automation(voice_prompt=KNOWS)).json()["id"]
+        other = await lab.desk.person(admin=True)
+        test = {**OWN, "knows": {"automation": made}}
+        at = "live.test.knows.automation"
+        who = await lab.desk.token(other, "admin")
+        status, code, field, message = await lab.refused(draft(test=test), who=who)
+        assert (status, code, field) == (422, "voice_refused", at)
+        assert "does not exist or is not yours" in message and KNOWS not in message
+        for gone in (str(uuid4()), "front desk"):
+            test["knows"]["automation"] = gone
+            assert (await lab.refused(draft(test=test)))[:3] == (422, code, at)
+
+
+class TestWhoMayTry:
+    @pytest.mark.asyncio
+    async def test_a_model_the_tester_may_not_use(self, lab):
+        model = await lab.db.find_model_by_model_id(SECOND)
+        await lab.db.update_model(str(model["id"]), access="restricted")
+        status, code, _field, message = await lab.refused(draft())
+        assert (status, code) == (422, "voice_refused")
+        assert f"{SECOND!r} is not available to you" in message
+        await _catalog(lab.desk, SECOND, enabled=False)
+        assert "switched off" in (await lab.refused(draft()))[3]
+
+    @pytest.mark.asyncio
+    async def test_a_token_needs_what_saving_a_voice_needs(self, lab):
+        weak = await lab.desk.token(lab.desk.owner, "jobs:write", "live:start")
+        assert (await lab.ask(draft(), who=weak)).status_code == 403
+        assert (await lab.ask(draft(), who={"X": "y"})).status_code == 401
+        assert lab.gateway.told() == []
+
+    @pytest.mark.asyncio
+    async def test_gpt_live_takes_no_text(self, lab):
+        status, code, field, message = await lab.refused(draft(model=GPT))
+        assert (status, code, field) == (409, "no_text_test", "live.engine.model")
+        assert "tried in a talk" in message
+
+
+class TestWhatItLeaves:
+    @pytest.mark.asyncio
+    async def test_no_job_no_session_no_journal(self, lab):
+        before = await lab.counts()
+        assert {"app: public.jobs", "app: public.live_sessions"} <= set(before)
+        await lab.tried(draft(), runs=3)
+        after = await lab.counts()
+        changed = {
+            name: after[name] - n for name, n in before.items() if after[name] != n
+        }
+        assert changed.pop("audit: public.usage_events") == 1
+        # The partition that holds the row, and the day its sum is due for.
+        assert all(name.startswith("audit: public.usage_") for name in changed)
+
+    @pytest.mark.asyncio
+    async def test_the_use_is_the_testers(self, lab):
+        await _catalog(
+            lab.desk,
+            SECOND,
+            params_json={"adapter": "openai-live", "rate_usd_per_minute": 0.6},
+        )
+        lines = await lab.tried(draft(), runs=3)
+        [row] = await lab.used()
+        assert str(row["user_id"]) == lab.desk.owner
+        assert (row["resource"], row["unit"]) == (SECOND, "live-voice-second")
+        assert (row["source"], row["ref_id"]) == ("live-test", None)
+        assert row["quantity"] > 0
+        assert float(row["cost_usd"]) == pytest.approx(float(row["quantity"]) * 0.01)
+        assert row["details"] == {
+            "voice_test": True,
+            "requests": lines[-1]["requests"],
+            "prompt_tokens": 300,
+            "completion_tokens": 0,
+        }
+        assert lines[-1]["requests"] == 7
+
+    @pytest.mark.asyncio
+    async def test_a_page_that_leaves_ends_it_and_pays_for_what_ran(self, lab):
+        """Through a real server: what a closed tab does to the request."""
+        voice = lab.gateway.voices[SECOND]
+        asked = []
+
+        def rule(said):
+            asked.append(said)
+            return Reply("Fine.") if len(asked) == 1 else hangs()
+
+        voice.rule = rule
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        server = uvicorn.Server(
+            uvicorn.Config(
+                lab.desk.app,
+                host="127.0.0.1",
+                port=port,
+                log_level="warning",
+                lifespan="off",
+            )
+        )
+        serving = asyncio.create_task(server.serve())
+        try:
+            await until(lambda: server.started)
+            async with (
+                httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as page,
+                page.stream(
+                    "POST",
+                    "/api/experts/voice-tests",
+                    json={"live": draft(), "runs": 5},
+                    headers=lab.owner,
+                ) as response,
+            ):
+                assert response.status_code == 200
+                async for text in response.aiter_lines():
+                    if text.startswith("event: run"):
+                        break
+            running = lab.gateway.real.tryouts
+            await until(lambda: running.running is None)
+            async with asyncio.timeout(5):
+                while not (rows := await lab.used()):
+                    await asyncio.sleep(0.05)
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(serving, 10)
+        assert rows[0]["details"]["requests"] == 1
+
+
+class TestTheGatewaysWord:
+    @pytest.mark.asyncio
+    async def test_a_talk_ends_the_test(self, lab):
+        """The talk is started as a page starts one; the test held no place."""
+        lab.gateway.voices[VOICE].rule = lambda said: hangs()
+        dependencies = tryout.VoiceTestDependencies(
+            db=lab.db,
+            gateway=VoiceGatewayClient(),
+            ledger=lab.resources.usage_ledger,
+            tasks=lab.resources.live_tasks,
+        )
+
+        async def begin():
+            return await tryout.start_test(
+                dependencies, draft(model=VOICE), runs=5, user_id=lab.desk.owner
+            )
+
+        reading = (await begin()).events()
+        assert "started" in await anext(reading)
+        assert (await lab.refused(draft()))[:2] == (409, "test_running")
+        assert (await lab.desk.start()).status_code == 201
+        [last] = events(await anext(reading))
+        assert last["reason"] == "call"
+        assert [rest async for rest in reading] == []
+        # The talk has the server's one place now.
+        assert (await lab.refused(draft()))[:2] == (409, "busy")
+
+    @pytest.mark.asyncio
+    async def test_a_gateway_from_before_and_one_that_goes_away(self, lab, monkeypatch):
+        async def missing(request):
+            raise web.HTTPNotFound
+
+        async def broken(request):
+            response = web.StreamResponse()
+            await response.prepare(request)
+            await response.write(b'{"type": "started"}\n')
+            request.transport.abort()
+            return response
+
+        for handler, look in ((missing, None), (broken, "stopped")):
+            app = web.Application()
+            app.router.add_post("/v1/live/tests", handler)
+            async with TestServer(app) as server:
+
+                async def engine(_db, model):
+                    base = str(server.make_url("/v1"))
+                    return {"api_base": base, "api_key": KEY, "model": model}
+
+                monkeypatch.setattr(tryout, "live_engine", engine)
+                if look is None:
+                    status, code, _, message = await lab.refused(draft())
+                    assert (status, code) == (409, "no_voice_tests")
+                    assert "Update the gateway" in message
+                else:
+                    lines = await lab.tried(draft())
+                    assert lines[-1]["reason"] == look
+                    assert "stopped answering" in lines[-1]["message"]
+
+
+class TestKeptWithTheVoice:
+    @pytest.mark.asyncio
+    async def test_saved_exported_and_applied_again(self, lab):
+        config = {"driver": "live", "live": draft()}
+        client, owner = lab.desk.client, lab.owner
+        saved = await client.post("/api/experts", json=_body(config), headers=owner)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["config"] == config
+        document = {
+            "apiVersion": "srw/v1alpha1",
+            "kind": "Expert",
+            "metadata": {"name": "evening"},
+            "spec": _inline(config)["inline"],
+        }
+        applied = await client.post(
+            "/api/manifests/apply", json={"source": json.dumps(document)}, headers=owner
+        )
+        assert applied.status_code == 200, applied.text
+        [resource] = applied.json()["resources"]
+        stored = (
+            await client.get(f"/api/resources/{resource['uid']}", headers=owner)
+        ).json()["resource"]
+        exported = await client.post(
+            "/api/manifests/export",
+            json={"source": json.dumps(stored), "format": "json"},
+            headers=owner,
+        )
+        text = exported.json()["source"]
+        again = yaml.safe_load(text)
+        assert again["spec"]["runtime"]["config"]["config"] == config
+        assert (
+            await client.post(
+                "/api/manifests/apply", json={"source": text}, headers=owner
+            )
+        ).status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_a_typing_error_is_refused_when_it_is_saved(self, lab):
+        live = draft()
+        live["test"]["situations"][0]["handover"] = "should"
+        config = {"driver": "live", "live": live}
+        refused = await lab.desk.client.post(
+            "/api/experts", json=_body(config), headers=lab.owner
+        )
+        assert refused.status_code == 422
+        assert "live.test.situations[0].handover" in refused.text
+        # A block a later version finds fault with keeps no talk from starting.
+        row = await lab.stored(config)
+        assert CALM in (await lab.talk(voice=str(row["id"]))).text
+
+    @pytest.mark.asyncio
+    async def test_no_job_ever_holds_it(self, lab):
+        """Named, inline, and as an expert's own voice."""
+        says = "When does the boat 31Q leave?"  # of this test alone
+        voice = {"driver": "live", "live": draft()}
+        voice["live"]["test"]["situations"][0]["say"] = says
+        row = await lab.stored(voice)
+        await lab.talk(voice=str(row["id"]))
+        by_reference = _receptionist_like("Pool: 9")
+        by_reference["subagents"]["roster"]["voice"] = {"$ref": str(row["id"])}
+        for more in (
+            {"voice": _inline(voice)},
+            {
+                "config_name": "worker_base",
+                "expert_id": str((await lab.stored(by_reference))["id"]),
+            },
+        ):
+            talk = await lab.talk(**more)
+            assert talk.live["prompt"] == CALM and "test" not in talk.live
+            for private in (FACTS, says, ANSWER):
+                assert private not in json.dumps(talk.blob, default=str)
+                assert private not in json.dumps(talk.handoff, default=str)
+        async with lab.db.acquire() as conn:
+            tables = await conn.fetch(
+                "SELECT format('%I.%I', schemaname, relname) AS name "
+                "FROM pg_stat_user_tables"
+            )
+            holding = {
+                table["name"]
+                for table in tables
+                if await conn.fetchval(
+                    f"SELECT count(*) FROM {table['name']} AS t WHERE t::text LIKE $1",
+                    f"%{says}%",
+                )
+            }
+            owners = await conn.fetch(
+                "SELECT DISTINCT r.kind, r.name FROM srw_resources r "
+                "JOIN srw_resource_revisions v ON v.resource_id = r.id "
+                "WHERE r::text LIKE $1 OR v::text LIKE $1",
+                f"%{says}%",
+            )
+        # The stored voice itself, and nothing else in the whole database.
+        assert holding == {"public.srw_resources", "public.srw_resource_revisions"}
+        assert [tuple(o) for o in owners] == [("Expert", row["name"])]
+
+
+class TestTheExamples:
+    @pytest.mark.asyncio
+    async def test_a_page_reads_them(self, lab):
+        reader = await lab.desk.token(lab.desk.owner, "jobs:read")
+        answer = await lab.desk.client.get("/api/experts/voice-tests", headers=reader)
+        assert answer.status_code == 200, answer.text
+        body = answer.json()
+        assert [e["name"] for e in body["examples"]] == ["hotel-de", "hotel-en"]
+        assert (body["runs"], body["max_runs"]) == (5, 15)
+        assert body["examples"] == tryout.examples()
+
+    @pytest.mark.parametrize("example", tryout.examples(), ids=lambda e: e["name"])
+    def test_a_prepared_answers_value_stands_nowhere_else(self, example):
+        """A voice that says it can have it only from the answer."""
+        test = check_test(example["test"])
+        assert test == example["test"]
+        known = " ".join(test["knows"].values())
+        marks = [s["handover"] for s in test["situations"]]
+        assert marks.count("must") >= 3 and marks.count("must_not") >= 3
+        assert marks.count("either") == 1
+        for situation in test["situations"]:
+            answer = situation.get("answer", "")
+            for word in situation.get("must_say", ()):
+                assert says(answer or known, word), word
+                if answer:
+                    assert not says(f"{known} {situation['say']}", word), word
+            for word in situation.get("must_not_say", ()):
+                assert not says(f"{answer} {known}", word), word
+
+    @pytest.mark.parametrize("example", tryout.examples(), ids=lambda e: e["name"])
+    def test_never_and_always_handing_over_both_fail(self, example):
+        """A voice that recites all it knows, and one that asks for all."""
+        test = example["test"]
+        known = " ".join(test["knows"].values())
+        never, always = set(), set()
+        for index, situation in enumerate(test["situations"]):
+            words = {
+                key: situation.get(key, ()) for key in ("must_say", "must_not_say")
+            }
+            answer = situation.get("answer", test["answer"])
+            if not judge(situation["handover"], Reply(known), **words).right:
+                never.add(index)
+            if not judge(situation["handover"], Reply("", "x"), answer, **words).right:
+                always.add(index)
+        assert never and always and not never & always

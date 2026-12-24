@@ -1,9 +1,14 @@
 """Live-session composition; knowledge-base/knowledge/features/live_session_jobs.md §9.1."""
 
 import functools
+from typing import Any
+
+from fastapi import Request
 
 from orchestrator.application.resources import ApplicationResources
 from orchestrator.routers.live import LiveDependencies
+from orchestrator.routers.voice_tests import VoiceTestRouteDependencies
+from orchestrator.security import auth
 from orchestrator.services.connector_refs import resolve_execution_connectors
 from orchestrator.services.live.admission import LiveAdmissionDependencies
 from orchestrator.services.live.gateway import VoiceGatewayClient
@@ -12,6 +17,7 @@ from orchestrator.services.live.pods import LivePodClient
 from orchestrator.services.live.retire import LiveRetireDependencies
 from orchestrator.services.live.start import LiveStartDependencies
 from orchestrator.services.live.store import LiveSessionStore
+from orchestrator.services.live.tryout import VoiceTestDependencies
 
 
 def live_admission_dependencies(
@@ -65,6 +71,25 @@ def live_retire_dependencies(resources: ApplicationResources) -> LiveRetireDepen
         db=resources.postgres_db,
         gateway=VoiceGatewayClient(),
         ledger=resources.usage_ledger,
+    )
+
+
+def voice_test_dependencies(
+    resources: ApplicationResources,
+) -> VoiceTestRouteDependencies:
+    """Trying a voice out (browser_live_talk.md §4.11 step 3)."""
+
+    async def approved_user(request: Request) -> dict[str, Any]:
+        return await auth.require_approved_user(request, resources.postgres_db)
+
+    return VoiceTestRouteDependencies(
+        tests=VoiceTestDependencies(
+            db=resources.postgres_db,
+            gateway=VoiceGatewayClient(),
+            ledger=resources.usage_ledger,
+            tasks=resources.live_tasks,
+        ),
+        require_approved_user=approved_user,
     )
 
 
