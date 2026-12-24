@@ -657,7 +657,9 @@ clears the setting. A voice that not everybody can use is refused: it must be sh
 with everybody, and none of its models may be restricted.
 `GET /api/admin/providers/defaults/live-voices` says who the two are, in `problem` why
 one of them cannot speak now, and in `backup_helped_7_days` how many talks the backup
-had to help.
+had to help. The backup also has `lines`, every line of the installation with `helps`:
+`always`, `start` (before the greeting only, at OpenAI) or `never`, with the reason in
+`problem`.
 
 The backup speaks with its own `prompt` and with the same persona, facts, greeting and
 `voice_prompt` of the job. It takes over
