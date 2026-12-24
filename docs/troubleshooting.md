@@ -882,9 +882,9 @@ kubectl get pv | grep <claim>
    in it.
 3. End or delete the session, and go on in a new one with the copied files.
 
-In another order files can be lost: Delete of a session that was asleep can remove
-the other claim. While that claim is there, Delete of an ended session is refused
-with 409.
+While another claim is there, Delete of the session is refused with 409, and End
+leaves that claim where it is. The deletion of an account leaves it too; the
+orchestrator's log then names it (`leaves volume claim`).
 
 If the claim that SRW wants is there again, do not end the session: the next
 message or SSH connection starts its workspace. A message that was set aside in

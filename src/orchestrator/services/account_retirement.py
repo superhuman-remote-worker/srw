@@ -62,8 +62,8 @@ class StepPending(Exception):
 class RetirementDependencies:
     store: Any
     forge: Any
-    #: ``(thread_id, thread, *, permanent, force, ahead_of_permanent_delete)``:
-    #: the thread End flow.
+    #: ``(thread_id, thread, *, permanent, force, ahead_of_permanent_delete,
+    #: leave_another_claim)``: the thread End flow.
     end_thread_flow: Callable[..., Awaitable[Any]]
     #: ``(job_id, *, job)``: the job cancel operation.
     cancel_job: Callable[..., Awaitable[Any]]
@@ -178,7 +178,13 @@ async def _delete_sessions(row: dict[str, Any], deps: RetirementDependencies) ->
         if thread is None:
             continue
         try:
-            await deps.end_thread_flow(thread_id, thread, permanent=True, force=True)
+            await deps.end_thread_flow(
+                thread_id,
+                thread,
+                permanent=True,
+                force=True,
+                leave_another_claim=True,
+            )
         except Exception as exc:  # noqa: BLE001 - checked again below
             deps.log.info("retirement: deleting session %s: %s", thread_id, exc)
     left = await store.retiring_user_thread_ids(user_id, live_only=False)

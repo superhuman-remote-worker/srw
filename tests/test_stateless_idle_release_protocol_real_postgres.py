@@ -1392,7 +1392,7 @@ async def test_an_account_deletion_gets_past_an_end_that_did_not_finish(
     assert flows == []
     await account_retirement._delete_sessions(row, retirement)
 
-    assert flows == [{"permanent": True, "force": True}]
+    assert flows == [{"permanent": True, "force": True, "leave_another_claim": True}]
     assert required == ([True, False] if left_at == "upload" else [])
     assert await database.get_thread(case.thread_id) is None
 

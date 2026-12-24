@@ -4123,19 +4123,20 @@ async def test_a_replaced_claim_counts_as_missing(
         assert await end_or_delete(database, case, permanent=False, force=True) == {
             "status": "ended"
         }
-    assert await end_or_delete(database, case, permanent=True, force=True) == {
-        "status": "deleted"
-    }
-    assert case.cluster.objects == {}
+    # That claim is not the Session's: no Delete takes it away.
+    with pytest.raises(HTTPException) as kept:
+        await end_or_delete(database, case, permanent=True, force=True)
+    assert (kept.value.status_code, kept.value.detail) == DELETE_REFUSED
+    assert "pvc" in case.cluster.objects
 
 
 def assert_says_another_claim_is_there(warning, case):
-    """After a restore from a backup the files may be in it: a Delete would
-    remove it, so nothing advises one."""
+    """After a restore from a backup the files may be in it."""
     assert case.pvc_uid in warning
     assert case.cluster.objects["pvc"].metadata.uid in warning
     assert "restore from a backup" in warning
-    assert "do not delete the Session" in warning
+    assert "copy them out" in warning
+    assert "cannot be deleted" in warning
     assert "End or delete" not in warning
 
 
@@ -4177,7 +4178,7 @@ async def test_a_delete_after_a_resume_takes_away_no_claim_that_is_not_the_sessi
     database, actor, monkeypatch, then
 ):
     """As after an End: it waits until somebody took that claim away, and
-    leaves the Session ended, not deleted."""
+    leaves the Session as it was."""
     case = await asleep_session(database, actor, monkeypatch, pvc_enabled=True)
     idle_protocol.with_deletable_snapshots(case)
     assert await end_resume.end(case, database) == {"status": "ended"}
@@ -4190,9 +4191,9 @@ async def test_a_delete_after_a_resume_takes_away_no_claim_that_is_not_the_sessi
 
     assert (kept.value.status_code, kept.value.detail) == DELETE_REFUSED
     assert "pvc" in case.cluster.objects
+    assert (await database.get_thread(case.thread_id))["status"] == "created"
     if then == "own_claim_back":
         case.cluster.objects["pvc"].metadata.uid = case.pvc_uid
-        await resume(database, case, actor)
         await assert_wakes_on_its_volume(database, case)
         return
     del case.cluster.objects["pvc"]
@@ -4640,15 +4641,15 @@ async def test_an_unreachable_api_leaves_an_armed_wake_waiting(
 async def test_a_claim_missing_at_the_end_and_back_afterwards_is_the_sessions(
     database, actor, monkeypatch, then
 ):
-    """End's deletion of the released Pod names no claim then; its suspension
-    does, and it is the claim the Session is bound to."""
+    """End's deletion of the released Pod names the claim that Pod was made on,
+    as its suspension does, although it is not there."""
     case = await asleep_session(database, actor, monkeypatch, pvc_enabled=True)
     idle_protocol.with_deletable_snapshots(case)
     claim = case.cluster.objects["pvc"]
     lose_the_claim(case, "gone")
     assert await end_resume.end(case, database) == {"status": "ended"}
     _, end_cleanup = await end_resume.cleanup_intents(database, case.thread_id)
-    assert end_cleanup["pvc_uid"] is None
+    assert str(end_cleanup["pvc_uid"]) == case.pvc_uid
 
     case.cluster.objects["pvc"] = claim
     if then == "resume":
@@ -4664,13 +4665,15 @@ async def test_a_claim_missing_at_the_end_and_back_afterwards_is_the_sessions(
 async def test_a_resume_that_could_never_finish_is_refused(
     database, actor, monkeypatch
 ):
-    """End saw another claim than the one that is there again: no record
-    proves which files the Session would get."""
+    """An End of an earlier version recorded the other claim that had the name
+    then: no record proves which files the Session would get."""
     case = await asleep_session(database, actor, monkeypatch, pvc_enabled=True)
     idle_protocol.with_deletable_snapshots(case)
     own = case.pvc_uid
     lose_the_claim(case, "replaced")
-    assert await end_resume.end(case, database) == {"status": "ended"}
+    with monkeypatch.context() as earlier:
+        earlier.setattr(type(database), "get_thread_workspace_claim", None)
+        assert await end_resume.end(case, database) == {"status": "ended"}
     case.cluster.objects["pvc"].metadata.uid = own
     _, end_cleanup = await end_resume.cleanup_intents(database, case.thread_id)
     assert str(end_cleanup["pvc_uid"]) != own

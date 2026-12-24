@@ -2439,7 +2439,35 @@ async def test_initial_end_rejects_stale_captured_authority(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", ["terminal", "pod", "pvc"])
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_an_admitted_end_leaves_a_claim_that_was_replaced(
+    database, actor, monkeypatch, permanent
+):
+    """The claim says nothing about the Pod, which is stopped as admitted."""
+    from uuid import uuid4
+
+    case = await workspace_attempt(database, actor, monkeypatch)
+    begin = type(database).begin_stateless_thread_workspace_retirement
+    other = case.cluster.objects["pvc"]
+
+    async def replaced_after_begin(store, *args, **kwargs):
+        closure = await begin(store, *args, **kwargs)
+        other.metadata.uid = str(uuid4())
+        return closure
+
+    monkeypatch.setattr(
+        type(database),
+        "begin_stateless_thread_workspace_retirement",
+        replaced_after_begin,
+    )
+    assert await end_case(database, case, permanent=permanent) == {
+        "status": "deleted" if permanent else "ended"
+    }
+    assert case.cluster.objects == {"pvc": other}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["terminal", "pod"])
 async def test_admitted_end_preserves_resources_without_exact_stop_authority(
     database, actor, monkeypatch, missing
 ):
@@ -2451,8 +2479,8 @@ async def test_admitted_end_preserves_resources_without_exact_stop_authority(
 
     async def drift_after_begin(store, *args, **kwargs):
         closure = await begin(store, *args, **kwargs)
-        if missing in {"pod", "pvc"}:
-            case.cluster.objects[missing].metadata.uid = str(uuid4())
+        if missing == "pod":
+            case.cluster.objects["pod"].metadata.uid = str(uuid4())
         return closure
 
     monkeypatch.setattr(
@@ -2629,7 +2657,7 @@ async def test_background_scan_advances_past_held_batch_and_wraps(
     )
     ordered = sorted(cases)
     for thread_id in ordered[:25]:
-        cases[thread_id].cluster.objects["pvc"].metadata.uid = str(uuid4())
+        cases[thread_id].cluster.objects["service"].metadata.uid = str(uuid4())
 
     class ImmediateCadence(asyncio.Event):
         async def wait(self):

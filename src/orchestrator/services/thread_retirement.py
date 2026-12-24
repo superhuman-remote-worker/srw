@@ -42,7 +42,10 @@ from orchestrator.services.managed_repository_authority import (
 from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from orchestrator.services.pinned_k8s_effect import PINNED_AUTHORITY_FINALIZER
 from orchestrator.services.session_provisioner import ensure_session_workspace
-from orchestrator.services.session_workspace_view import REASON_VOLUME_REPLACED
+from orchestrator.services.session_workspace_view import (
+    REASON_VOLUME_REPLACED,
+    released_pod_of_a_wake,
+)
 from orchestrator.services.snapshot_service import snapshot_limit_seconds
 from orchestrator.services.stateless_workspace_gate import (
     declared_thread_workspace_backend,
@@ -586,38 +589,22 @@ async def _refused_restore_ended_without_its_volume(
 
 
 async def _refuse_a_delete_over_another_claim(
-    thread_id: str,
-    *,
-    backing_id: Any,
-    runtime: Any,
-    postgres_db: Any,
-    container_provisioner: Any,
+    thread_id: str, metadata: Mapping[str, Any], *, container_provisioner: Any
 ) -> None:
-    """Refuse while a claim that its End did not keep has the Session's name.
+    """Refuse while a claim that is not the Session's own has its name.
 
-    A Delete does not take it away (after a restore from a backup the files
-    may be in it), and must not capture it either: the captured UID stays, and
-    the Delete could not finish once that claim is gone. 409, not a retryable
-    503: only an operator who takes that claim away helps.
+    No Delete takes it away: after a restore from a backup the files may be in
+    it. 409, not a retryable 503: only an operator who takes that claim away
+    helps. A wake that stopped because its claim was gone says from now on
+    that it was replaced, as the refusal does.
     """
 
-    volume = volume_from_backing(backing_id)
-    if volume is None or not runtime:
+    owner = WorkspaceOwner.session(thread_id)
+    if await container_provisioner.another_claim(owner) is None:
         return
-    namespace, pvc_uid = volume
-    _, other_claim = await container_provisioner.read_saved_volume(
-        WorkspaceOwner.session(thread_id), pvc_uid=pvc_uid, namespace=namespace
-    )
-    if other_claim is None:
-        return
-    retired = await postgres_db.get_managed_repository_workspace_cleanup_intent(
-        thread_id,
-        owner_kind="thread",
-        scope="workspace_container",
-        runtime_incarnation=str(runtime),
-    )
-    if isinstance(retired, Mapping) and str(retired.get("pvc_uid")) == other_claim:
-        return
+    released = released_pod_of_a_wake(metadata.get("workspace_container") or {})
+    if released is not None:
+        await container_provisioner.restore_volume_is_present(owner, str(released))
     raise HTTPException(
         status_code=409,
         detail={
@@ -670,6 +657,7 @@ async def reconcile_stateless_thread_retirement(
     permanent: bool,
     dependencies: ThreadRetirementDependencies,
     ahead_of_permanent_delete: bool = False,
+    leave_another_claim: bool = False,
     disposition: Literal["ended", "suspended"] = "ended",
     store_answers: Callable[[], Awaitable[bool]] | None = None,
     pod_attests: Callable[[], Awaitable[bool]] | None = None,
@@ -775,6 +763,11 @@ async def reconcile_stateless_thread_retirement(
     if preflight_thread is None:
         return {"state": "missing"}
     preflight_metadata = thread_metadata_object(preflight_thread)
+    if permanent and not leave_another_claim:
+        # Before anything is written: nothing is stopped or discarded for it.
+        await _refuse_a_delete_over_another_claim(
+            thread_id, preflight_metadata, container_provisioner=container_provisioner
+        )
     if permanent and _ends_a_refused_restore(preflight_metadata):
         # A soft End already ended the refused restore without a Pod. The Pod
         # it replaced cannot yet be retired for a permanent Delete (its
@@ -1050,20 +1043,6 @@ async def reconcile_stateless_thread_retirement(
             await postgres_db.get_thread(thread_id) or {}
         )
 
-    if permanent:
-        # Begin makes a finished End the Delete's, and no Resume is left then.
-        ended = preflight_metadata.get("_stateless_workspace_retirement_settled")
-        if isinstance(ended, Mapping) and (
-            volume_missing_for is not None or "unpublished_creation" not in ended
-        ):
-            await _refuse_a_delete_over_another_claim(
-                thread_id,
-                backing_id=ended.get("backing_id"),
-                runtime=volume_missing_for or ended.get("runtime_incarnation"),
-                postgres_db=postgres_db,
-                container_provisioner=container_provisioner,
-            )
-
     if retained_startup_attention is not None and permanent:
         raise HTTPException(
             status_code=409,
@@ -1172,14 +1151,6 @@ async def reconcile_stateless_thread_retirement(
                         status_code=503,
                         detail=("Settled workspace runtime authority is unavailable"),
                     )
-                # Again: Begin itself may have finished a pending End.
-                await _refuse_a_delete_over_another_claim(
-                    thread_id,
-                    backing_id=backing_id,
-                    runtime=runtime_incarnation,
-                    postgres_db=postgres_db,
-                    container_provisioner=container_provisioner,
-                )
                 cleanup_intent = (
                     await container_provisioner.prepare_workspace_cleanup_intent(
                         WorkspaceOwner.session(thread_id),
@@ -2247,6 +2218,7 @@ async def end_thread_flow(
     retiring_agent_response_pending: bool = False,
     require_physical_agent_stop: bool = False,
     ahead_of_permanent_delete: bool = False,
+    leave_another_claim: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> dict[str, Any]:
     """Join an active Session creator before admitting a fresh physical End.
@@ -2254,6 +2226,10 @@ async def end_thread_flow(
     ``ahead_of_permanent_delete`` marks a soft End a permanent Delete will
     follow (account retirement): it never ends a refused restore through the
     refusal (see :func:`reconcile_stateless_thread_retirement`).
+    ``leave_another_claim`` is for a Delete whose refusal nobody would read
+    (account retirement, the detector's retry of one that has begun): a volume
+    claim that has the Session's name but is not its own does not stop it. The
+    claim stays either way.
     """
     options = dict(
         permanent=permanent,
@@ -2273,6 +2249,7 @@ async def end_thread_flow(
         retiring_agent_response_pending=retiring_agent_response_pending,
         require_physical_agent_stop=require_physical_agent_stop,
         ahead_of_permanent_delete=ahead_of_permanent_delete,
+        leave_another_claim=leave_another_claim,
         dependencies=dependencies,
     )
     store = dependencies.store
@@ -2383,6 +2360,7 @@ async def _end_thread_flow_owned(
     retiring_agent_response_pending: bool = False,
     require_physical_agent_stop: bool = False,
     ahead_of_permanent_delete: bool = False,
+    leave_another_claim: bool = False,
     dependencies: ThreadRetirementDependencies,
     _workspace_lock_held: bool = False,
 ) -> dict[str, Any]:
@@ -3472,6 +3450,7 @@ async def _end_thread_flow_owned(
                 force=force,
                 permanent=permanent,
                 ahead_of_permanent_delete=ahead_of_permanent_delete,
+                leave_another_claim=leave_another_claim,
             )
             if result.get("state") == "missing":
                 return {"status": "deleted"}

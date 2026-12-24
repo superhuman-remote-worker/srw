@@ -236,21 +236,25 @@ def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
     return None
 
 
+def released_pod_of_a_wake(workspace: Mapping[str, Any]) -> Any:
+    """The Pod a wake of this workspace replaces: the one an armed restore
+    names, or the one the asleep record still names."""
+    creation = workspace.get(_RUNTIME_CREATION_KEY)
+    if isinstance(creation, Mapping):
+        return creation.get("replaces_uid")
+    return workspace.get("_runtime_incarnation")
+
+
 def wake_volume_reason(workspace: Mapping[str, Any]) -> str | None:
     """The reason when the last wake of this workspace did not find its volume:
     ``volume_replaced`` when another claim has its name, else
     ``volume_missing``.
 
-    The record counts only for the Pod that is released now: the one an armed
-    restore replaces, or the one the asleep record still names. Read by the
-    view and by the SSH admit (``session_workspace_access``).
+    The record counts only for the Pod that is released now
+    (:func:`released_pod_of_a_wake`). Read by the view and by the SSH admit
+    (``session_workspace_access``).
     """
-    creation = workspace.get(_RUNTIME_CREATION_KEY)
-    released = (
-        creation.get("replaces_uid")
-        if isinstance(creation, Mapping)
-        else workspace.get("_runtime_incarnation")
-    )
+    released = released_pod_of_a_wake(workspace)
     missing = workspace.get(RESTORE_VOLUME_MISSING_KEY)
     if (
         not isinstance(missing, Mapping)

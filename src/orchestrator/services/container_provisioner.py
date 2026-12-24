@@ -6562,9 +6562,9 @@ class ContainerProvisioner:
         create its Pod. A missing claim is recorded on the woken Session's
         record and logged, once for the released Pod; End and Delete need no
         restore then. Another claim under that name is logged by itself: after
-        a restore from a backup it holds the files, and a Delete may remove
-        it. An API that does not answer is not a missing claim: nothing is
-        written, and a later pass asks again.
+        a restore from a backup it holds the files, and Delete is refused
+        while it is there. An API that does not answer is not a missing claim:
+        nothing is written, and a later pass asks again.
         """
 
         metadata = thread_metadata_object(await self._db.get_thread(owner.id))
@@ -6587,8 +6587,9 @@ class ContainerProvisioner:
                 logger.warning(
                     "Session %s cannot wake on claim %s (UID %s): a claim with "
                     "this name but another UID (%s) is there; after a restore "
-                    "from a backup the files may be in it: do not delete the "
-                    "Session before they are copied out.",
+                    "from a backup the files may be in it: copy them out before "
+                    "that claim is deleted. Until then the Session cannot be "
+                    "deleted.",
                     owner.id,
                     _pvc_name_for(owner),
                     pvc_uid,
@@ -6687,7 +6688,12 @@ class ContainerProvisioner:
             if (
                 observed
                 and pvc_uid not in (None, observed)
-                and await self._claim_is_foreign(owner, claim)
+                # Only a job makes a new claim in the place of a lost one, and
+                # its records name it. A Session wakes on exactly its claim.
+                and (
+                    owner.kind == "session"
+                    or await self._claim_is_foreign(owner, claim)
+                )
             ):
                 return "replaced", observed
             if observed and claim.metadata.deletion_timestamp is not None:
@@ -6711,18 +6717,78 @@ class ContainerProvisioner:
         return "present", observed
 
     async def _claim_is_foreign(self, owner: WorkspaceOwner, claim: Any) -> bool:
-        """Whether a volume claim that has the owner's name, but not the UID
-        that was looked for, is another one than the owner's. Only a job makes
-        a new claim in the place of a lost one, and its records name it."""
-        check = getattr(type(self._db), "job_workspace_claim_is_foreign", None)
-        if owner.kind != "job" or not callable(check):
-            return True
+        """Whether a volume claim that has the owner's name is another one than
+        the owner's: the records of its workspace name others only."""
+        kind = "thread" if owner.kind == "session" else "job"
+        check = getattr(type(self._db), f"{kind}_workspace_claim_is_foreign", None)
+        if not callable(check):
+            return owner.kind == "job"
         annotations = getattr(claim.metadata, "annotations", None) or {}
         return await check(
             self._db,
             owner.id,
             pvc_uid=str(claim.metadata.uid),
             made_by=annotations.get(WORKSPACE_CREATION_RESERVATION_ANNOTATION),
+        )
+
+    async def another_claim(self, owner: WorkspaceOwner) -> str | None:
+        """The UID of the claim that has the owner's name but is not its own,
+        as after a restore from a backup. None without one, and when the
+        cluster does not say."""
+
+        if not self._k8s_available:
+            return None
+        try:
+            claim_uid, foreign = await self._claim_by_name(owner)
+        except Exception as error:
+            logger.info(
+                "The claim of %s %s could not be read: %s",
+                owner.kind,
+                owner.id,
+                type(error).__name__,
+            )
+            return None
+        return claim_uid if foreign else None
+
+    async def _claim_by_name(self, owner: WorkspaceOwner) -> tuple[str | None, bool]:
+        """The UID of the volume claim that has the owner's name, and whether
+        it is another one than the owner's (:meth:`_claim_is_foreign`). It is
+        the owner's as well when no record names the claim of the owner's Pod,
+        and that Pod is there and mounts it. Raises when the cluster does not
+        say."""
+
+        name = _pvc_name_for(owner)
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=name,
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                raise
+            return None, False
+        claim_uid = str(claim.metadata.uid)
+        if not await self._claim_is_foreign(owner, claim):
+            return claim_uid, False
+        try:
+            pod = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                raise
+            return claim_uid, True
+        pod_uid = self._require_workspace_pod_owner(
+            pod, owner=owner, allow_owner_unlabeled=False, allow_terminating=True
+        )
+        kind = "thread" if owner.kind == "session" else "job"
+        read_claim = getattr(self._db, f"get_{kind}_workspace_claim")
+        return claim_uid, (
+            self._workspace_pvc_name_from_pod(pod, owner=owner) != name
+            or await read_claim(owner.id, runtime_incarnation=pod_uid) is not None
         )
 
     async def _arm_stateless_creation(
@@ -9062,6 +9128,31 @@ class ContainerProvisioner:
                 )
             except (WorkspaceRuntimeAuthorityError, ValueError):
                 return claimed
+        kind = "thread" if owner.kind == "session" else "job"
+        read_claim = getattr(type(self._db), f"get_{kind}_workspace_claim", None)
+        if callable(read_claim):
+            # The capture reads the claim by its name. What the job or Session
+            # sleeps on, or what its end deletes, is the claim this Pod was
+            # made on. When no record names that one, the Pod itself does
+            # while it is there.
+            recorded_claim = await read_claim(
+                self._db, owner.id, runtime_incarnation=runtime
+            )
+            is_foreign = getattr(self._db, f"{kind}_workspace_claim_is_foreign")
+            named_by_pod = recorded_claim is None and identity.pvc_on_pod
+            if (
+                recorded_claim != identity.pvc_uid
+                and not named_by_pod
+                and (
+                    identity.pvc_uid is None
+                    or await is_foreign(
+                        owner.id,
+                        pvc_uid=identity.pvc_uid,
+                        made_by=identity.pvc_made_by,
+                    )
+                )
+            ):
+                identity = replace(identity, pvc_uid=recorded_claim)
         if owner.kind == "session":
             read_initial = getattr(
                 type(self._db), "get_stateless_initial_creation_retirement", None
@@ -9107,28 +9198,6 @@ class ContainerProvisioner:
                 return claimed
         if identity.pod_uid not in {None, runtime}:
             return claimed
-        read_claim = getattr(type(self._db), "get_job_workspace_claim", None)
-        if owner.kind == "job" and callable(read_claim):
-            # The capture reads the claim by its name. What the job sleeps on,
-            # or what its end deletes, is the claim this Pod was made on. When
-            # no record names that one, the Pod itself does while it is there.
-            recorded_claim = await read_claim(
-                self._db, owner.id, runtime_incarnation=runtime
-            )
-            named_by_pod = recorded_claim is None and identity.pvc_on_pod
-            if (
-                recorded_claim != identity.pvc_uid
-                and not named_by_pod
-                and (
-                    identity.pvc_uid is None
-                    or await self._db.job_workspace_claim_is_foreign(
-                        owner.id,
-                        pvc_uid=identity.pvc_uid,
-                        made_by=identity.pvc_made_by,
-                    )
-                )
-            ):
-                identity = replace(identity, pvc_uid=recorded_claim)
         captured = await record_resources(
             self._db,
             str(prepared["id"]),
@@ -9426,6 +9495,9 @@ class ContainerProvisioner:
             except Exception as error:
                 if getattr(error, "status", None) != 404:
                     return False
+                pvc = None
+            if pvc is not None and await self._claim_is_foreign(owner, pvc):
+                self._log_other_claim_left(owner)
                 pvc = None
             if pvc is not None:
                 try:
@@ -10109,13 +10181,16 @@ class ContainerProvisioner:
 
     @staticmethod
     def _log_other_claim_left(owner: WorkspaceOwner) -> None:
-        """The job's own claim is gone, and another one has its name."""
+        """The owner's own claim is gone, and another one has its name."""
         logger.warning(
-            "The clean-up of job %s leaves volume claim %s: it is not the one "
-            "this job used. After a restore from a backup the job's files may "
+            "The clean-up of %s %s leaves volume claim %s: it is not the one "
+            "this %s used. After a restore from a backup the %s's files may "
             "be in it; delete it by hand when nobody needs them.",
+            owner.kind,
             owner.id,
             _pvc_name_for(owner),
+            owner.kind,
+            owner.kind,
         )
 
     async def _earlier_runtime_claim_is_absent(self, owner: WorkspaceOwner) -> bool:
@@ -10127,8 +10202,8 @@ class ContainerProvisioner:
         claim is deleted here, by its UID, only when a settled ``preserve``
         intent of an earlier Pod of this workspace recorded it
         (``get_preserved_workspace_pvc_uids``); any other claim is kept, and
-        the reclaim stays retryable. A claim that is not the job's, by the
-        job's records, stays as well, but the reclaim goes on.
+        the reclaim stays retryable. A claim that is not the owner's, by its
+        records, stays as well, but the reclaim goes on.
         """
 
         name = _pvc_name_for(owner)
@@ -10140,7 +10215,7 @@ class ContainerProvisioner:
             )
         except Exception as error:
             return getattr(error, "status", None) == 404
-        if owner.kind == "job" and await self._claim_is_foreign(owner, claim):
+        if await self._claim_is_foreign(owner, claim):
             self._log_other_claim_left(owner)
             return True
         try:
@@ -10719,7 +10794,7 @@ class ContainerProvisioner:
                     wait_for_absence_seconds=_TERMINAL_PVC_ABSENCE_WAIT_SECONDS,
                 )
                 pvc_absent = pvc_outcome.captured_absent
-                if owner.kind == "job" and pvc_outcome.replacement_present:
+                if pvc_outcome.replacement_present:
                     self._log_other_claim_left(owner)
                     pvc_absent = True
             if not pvc_absent or not await self._cleanup_claim_is_current(
@@ -11937,7 +12012,7 @@ class ContainerProvisioner:
                     except WorkspaceRuntimeAuthorityError:
                         return False
                     recorded_pvc = reservation.get("pvc_uid")
-                    if owner.kind == "job" and await self._claim_is_foreign(owner, pvc):
+                    if await self._claim_is_foreign(owner, pvc):
                         self._log_other_claim_left(owner)
                         pvc = None
                     elif recorded_pvc is not None and str(recorded_pvc) != (
@@ -12099,13 +12174,11 @@ class ContainerProvisioner:
                         # The creation recorded this exact claim before it
                         # made the Pod. Somebody deletes it now, and it goes
                         # only once the Pod is gone: nothing more to record.
-                        # So is a job's when another claim has its name.
+                        # So is it when another claim has its name.
                         recorded = reservation.get("pvc_uid")
                         same = str(pvc.metadata.uid) == str(recorded)
-                        if (
-                            recorded is None
-                            or (not same and owner.kind != "job")
-                            or (same and pvc.metadata.deletion_timestamp is None)
+                        if recorded is None or (
+                            same and pvc.metadata.deletion_timestamp is None
                         ):
                             pvc_uid = self._require_stateless_pvc_identity(
                                 pvc,
@@ -12999,8 +13072,25 @@ class ContainerProvisioner:
 
         Destructive and irreversible: call it only when the owning work is
         genuinely finished. An emptyDir workspace has no PVC, and a PVC already
-        gone is a 404 — both are idempotent successes.
+        gone is a 404 — both are idempotent successes. So is a claim that has
+        the name but is not the owner's (:meth:`another_claim`): it stays.
         """
+        if expected_uid is None and self._k8s_available:
+            try:
+                own_uid, foreign = await self._claim_by_name(owner)
+            except Exception:
+                logger.exception("The claim of %s %s is unknown", owner.kind, owner.id)
+                return False
+            if foreign:
+                self._log_other_claim_left(owner)
+                return True
+            outcome = await self._delete_pvc_outcome(
+                _pvc_name_for(owner),
+                expected_owner=owner if require_exact_owner else None,
+                expected_uid=own_uid,
+            )
+            # Replaced since: the next try asks again whose it is.
+            return outcome.captured_absent
         delete_kwargs: dict[str, Any] = {
             "expected_owner": owner if require_exact_owner else None,
         }
@@ -13109,12 +13199,19 @@ class ContainerProvisioner:
                         "workspace PVC identity capture failed"
                     ) from exc
             else:
-                pvc_uid = self._require_stateless_pvc_identity(
-                    claim,
-                    owner=owner,
-                    pvc_name=pvc_name,
-                    allow_any_storage_class=True,
-                )
+                try:
+                    pvc_uid = self._require_stateless_pvc_identity(
+                        claim,
+                        owner=owner,
+                        pvc_name=pvc_name,
+                        allow_any_storage_class=True,
+                    )
+                except WorkspaceRuntimeAuthorityError:
+                    # Another one than the owner's need not look like one of
+                    # ours (a claim made from a snapshot has a data source).
+                    if not pod_absent or not await self._claim_is_foreign(owner, claim):
+                        raise
+                    pvc_uid = str(claim.metadata.uid)
                 annotations = getattr(claim.metadata, "annotations", None) or {}
                 pvc_made_by = annotations.get(WORKSPACE_CREATION_RESERVATION_ANNOTATION)
 
@@ -17184,19 +17281,27 @@ class ContainerProvisioner:
                     name=pvc_name,
                     namespace=self._namespace,
                 )
+                observed = getattr(claim, "metadata", None)
+                observed_uid = getattr(observed, "uid", None)
+                if (
+                    expected_uid is not None
+                    and observed_uid not in (None, expected_uid)
+                    and getattr(observed, "deletion_timestamp", None) is None
+                ):
+                    # Whatever else it is: one from a backup need not look like
+                    # the claims this provisioner makes.
+                    logger.info(
+                        "Captured workspace PVC %s is already gone; refusing "
+                        "same-name replacement UID %s",
+                        expected_uid,
+                        observed_uid,
+                    )
+                    return _SHARED_RESOURCE_REPLACED
                 claim_uid = self._require_stateless_pvc_identity(
                     claim,
                     owner=expected_owner,
                     pvc_name=pvc_name,
                 )
-                if expected_uid is not None and claim_uid != expected_uid:
-                    logger.info(
-                        "Captured workspace PVC %s is already gone; refusing "
-                        "same-name replacement UID %s",
-                        expected_uid,
-                        claim_uid,
-                    )
-                    return _SHARED_RESOURCE_REPLACED
             except Exception as error:
                 if getattr(error, "status", None) == 404:
                     return _SHARED_RESOURCE_ABSENT

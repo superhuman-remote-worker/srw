@@ -288,6 +288,7 @@ def _settled_cleanup_provisioner(**extra):
         }
 
     return SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         prepare_workspace_cleanup_intent=AsyncMock(side_effect=_prepare),
         reconcile_workspace_cleanup_intent=AsyncMock(
             return_value=outcome_type("settled", 1)
@@ -393,6 +394,7 @@ async def test_permanent_end_retry_accepts_exact_process_zero_authority() -> Non
         force=True,
         permanent=True,
         ahead_of_permanent_delete=False,
+        leave_another_claim=False,
     )
 
 
@@ -482,6 +484,7 @@ async def test_process_zero_retry_retires_exact_live_residents_and_shell(
         ssh_host_key_fingerprint=FINGERPRINT,
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value="exact_live"),
         capture_terminal_workspace_identity=AsyncMock(return_value=teardown_identity),
         prepare_workspace_cleanup_intent=AsyncMock(
@@ -647,6 +650,7 @@ def _refused_creation_thread() -> dict:
 
 def _refused_creation_provisioner(*, captured, outcomes=("aborted",)):
     class RefusedCreationProvisioner:
+        another_claim = AsyncMock(return_value=None)
         capture_initial_stateless_creation_retirement = AsyncMock(return_value=None)
         capture_unpublished_stateless_creation_retirement = AsyncMock(
             return_value=captured
@@ -990,6 +994,7 @@ async def test_delete_acceptance_cannot_finish_until_exact_old_uid_is_404() -> N
         ssh_host_key_fingerprint=FINGERPRINT,
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(side_effect=["exact_live", "exact_absent"]),
         capture_terminal_workspace_identity=AsyncMock(return_value=teardown_identity),
         prepare_workspace_cleanup_intent=AsyncMock(
@@ -1620,6 +1625,7 @@ async def test_missing_runtime_absence_matrix(
         finish_stateless_thread_workspace_retirement=AsyncMock(return_value=True),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value="exact_absent"),
         release_absent_workspace=AsyncMock(return_value=True),
     )
@@ -1666,6 +1672,7 @@ async def test_missing_runtime_nonabsence_refuses_before_queue_close(authority) 
         begin_stateless_thread_workspace_retirement=AsyncMock(),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value=authority),
         release_absent_workspace=AsyncMock(),
     )
@@ -1716,6 +1723,7 @@ async def test_unsupported_absence_settled_proof_cannot_upgrade_to_permanent() -
         ),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         release_absent_workspace=AsyncMock(return_value=True),
     )
 
@@ -2018,6 +2026,7 @@ async def test_release_never_starts_while_resident_proof_is_incomplete() -> None
         get_thread=AsyncMock(return_value=current),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         release_workspace=AsyncMock(),
         release_absent_workspace=AsyncMock(),
     )
@@ -2175,6 +2184,7 @@ async def test_absent_runtime_without_its_exact_receipt_stays_fail_closed() -> N
         acknowledge_stateless_thread_shell_absent=AsyncMock(),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value="exact_absent"),
         release_workspace=AsyncMock(),
         release_absent_workspace=AsyncMock(),
@@ -2217,6 +2227,7 @@ async def test_a_replacement_or_unknown_runtime_never_consults_the_receipt(
         acknowledge_stateless_thread_runtime_process_zero=AsyncMock(return_value=True),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value=authority),
         release_workspace=AsyncMock(),
     )
@@ -2315,6 +2326,7 @@ def ending_session(monkeypatch):
     )
     proof = SimpleNamespace(authority=authority, as_dict=lambda: {})
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value="exact_live"),
         capture_terminal_workspace_identity=AsyncMock(
             return_value=container_provisioner_module.WorkspaceTeardownIdentity(

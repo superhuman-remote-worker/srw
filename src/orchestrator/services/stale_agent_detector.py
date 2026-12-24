@@ -461,6 +461,8 @@ async def retry_initial_creation_retirement(
             thread_id,
             dict(thread),
             permanent=marker["permanent"],
+            # A Delete that has begun: a refusal would have no reader here.
+            leave_another_claim=True,
             force=retained is None,
             expected_runtime_generation=generation,
             expected_stateless_retirement_token=marker["terminal_token"],
@@ -545,6 +547,8 @@ async def _finish_stateless_end(
         thread_id,
         dict(thread),
         permanent=marker["permanent"],
+        # A Delete that has begun: a refusal would have no reader here.
+        leave_another_claim=True,
         force=True,
         expected_runtime_generation=generation,
         expected_stateless_retirement_token=marker["terminal_token"],

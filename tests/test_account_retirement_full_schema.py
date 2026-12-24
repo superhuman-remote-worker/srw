@@ -108,10 +108,18 @@ def _deps(database, monkeypatch, forge, calls):
     outside = Outside(monkeypatch)
 
     async def end_thread_flow(
-        thread_id, thread, *, permanent, force, ahead_of_permanent_delete=False
+        thread_id,
+        thread,
+        *,
+        permanent,
+        force,
+        ahead_of_permanent_delete=False,
+        leave_another_claim=False,
     ):
         # The soft End is always on its way to the permanent Delete.
         assert ahead_of_permanent_delete is not permanent
+        # Nobody would read a refusal of these deletes.
+        assert leave_another_claim is permanent
         calls.append(("end", thread_id, permanent))
         if permanent:
             await database.execute("DELETE FROM threads WHERE id=$1", UUID(thread_id))
