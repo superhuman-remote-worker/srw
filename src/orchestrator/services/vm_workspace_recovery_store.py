@@ -630,7 +630,6 @@ async def acquire_vm_cleanup_permit(
         and permit.reason == "workspace_cleanup_already_admitted"
     ):
         from orchestrator.services.vm_legacy_completion_cleanup import (
-            SAVE_FIRST_REASONS,
             supersede_unissued_legacy_completion,
         )
 
@@ -644,9 +643,7 @@ async def acquire_vm_cleanup_permit(
                 purges_job_disk=purges_job_disk,
                 store_configured=store_configured,
             )
-        except (ResourceAdmissionError, ValueError, TypeError) as exc:
-            if str(exc) in SAVE_FIRST_REASONS:
-                return CleanupPermit(allowed=False, reason=str(exc))
+        except (ResourceAdmissionError, ValueError, TypeError):
             return permit
     bound = bind_vm_cleanup_permit(
         permit,

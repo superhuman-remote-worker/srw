@@ -68,12 +68,15 @@ def _operations(
     )
 
 
-async def _waiting_job(db, *, lane="stateless"):
-    """A Job that ran in its container and now waits for the VM decision."""
+async def _waiting_job(db, *, lane="stateless", let_go=True):
+    """A Job that ran in its container and now waits for the VM decision.
+
+    ``let_go=False``: its executor has reported and still holds it.
+    """
 
     job_id, _ = await retention.recovery_job(db, attempts=0, lane=lane)
     async with db.acquire() as conn:
-        if lane == "stateless":
+        if lane == "stateless" and let_go:
             queue = await conn.fetchrow(
                 "SELECT lease_token,input_seq FROM run_queue WHERE unit_id=$1", job_id
             )
@@ -87,7 +90,8 @@ async def _waiting_job(db, *, lane="stateless"):
                 == "done"
             )
         await conn.execute(
-            "UPDATE jobs SET status='pending_review', assigned_agent_id=NULL, "
+            "UPDATE jobs SET status='pending_review', assigned_agent_id="
+            "CASE WHEN $4::boolean THEN NULL ELSE assigned_agent_id END, "
             "freeze_data=$2::jsonb, context=context || $3::jsonb WHERE id=$1",
             job_id,
             json.dumps(
@@ -97,6 +101,7 @@ async def _waiting_job(db, *, lane="stateless"):
                 }
             ),
             json.dumps({"worker_resume_id": OLD_RESUME_ID}),
+            let_go,
         )
     return job_id
 
@@ -257,3 +262,42 @@ async def test_a_pinned_job_stays_pinned_when_it_is_upgraded(db, tmp_path):
     assert job["status"] == "paused"
     assert job["context"]["_workspace_contract"]["assigned_backend"] == "vm"
     assert await _queue(db, job_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_worker_that_still_holds_the_job_is_shut_out(db, tmp_path):
+    """Commands off: nothing but the token of the queue row fences it."""
+    job_id = await _waiting_job(db, let_go=False)
+    before = await _queue(db, job_id)
+    assert before["state"] == "leased"
+
+    await _operations(db, tmp_path, commands_enabled=False).upgrade_job_to_vm_internal(
+        str(job_id)
+    )
+
+    after = await _queue(db, job_id)
+    assert after["state"] == "done"
+    assert after["lease_token"] == before["lease_token"] + 1
+    async with db.acquire() as conn:
+        assert (
+            await complete_unit(
+                conn, unit_id=job_id, lease_token=before["lease_token"], consumed_seq=0
+            )
+            is None
+        )
+    assert await _queue(db, job_id) == after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands_enabled", [True, False])
+async def test_the_agent_of_a_pinned_job_is_let_go(db, tmp_path, commands_enabled):
+    job_id = await _waiting_job(db, lane="pinned", let_go=False)
+    assert (await retention.current_job(db, job_id))["assigned_agent_id"]
+
+    await _operations(
+        db, tmp_path, commands_enabled=commands_enabled
+    ).upgrade_job_to_vm_internal(str(job_id))
+
+    job = await retention.current_job(db, job_id)
+    assert (job["execution_lane"], job["status"]) == ("pinned", "paused")
+    assert job["assigned_agent_id"] is None

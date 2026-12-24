@@ -2722,7 +2722,6 @@ PURGES = {
     "vm_legacy_completion_cleanup.supersede_unissued_legacy_completion": CARRIES_OUT,
     "vm_legacy_completion_cleanup.supersede_unissued_legacy_completion"
     ".admit_successor": CARRIES_OUT,
-    "vm_legacy_completion_cleanup.superseded_legacy_completion_matches": REPEATS,
     "vm_manager.VMInstanceManager._admit_destructive_cleanup": ASKED,
     "vm_manager.VMInstanceManager._delete_in_scope": ASKED,
     "vm_manager.VMInstanceManager._delete_owned": ASKED,

@@ -5,35 +5,66 @@ from __future__ import annotations
 import json
 from uuid import UUID
 
+from orchestrator.services.vm_workspace_recovery_store import (
+    acquire_vm_cleanup_permit,
+    vm_cleanup_request_identity,
+)
 from shared.vm_resource_admission import ResourceAdmissionError
 from shared.vm_creation_retry import canonical_request_digest
 from shared.vm_creation_issuance import canonical_configuration_digest
-
-
-#: The clean-up may not go on yet; saving the VM first can change that.
-SAVE_FIRST_REASONS = frozenset({"disk_not_saved", "job_not_ended"})
 
 
 def _document(value):
     return json.loads(value) if isinstance(value, str) else value
 
 
-def routes_terminal_vm_to_archive(job):
-    """Select the VM backend only; archive retains every mutation guard."""
-    if not job:
-        return False
-    context = _document(job.get("context")) or {}
+def has_vm_record(job):
+    """Whether the end of this Job is about a VM."""
+    context = (_document(job.get("context")) or {}) if job else None
     vm = context.get("vm") if isinstance(context, dict) else None
+    return isinstance(vm, dict) and bool(vm)
+
+
+def borrows_its_workspace(job):
+    """Whether this child works in its parent's VM: the archive route leaves it."""
+    context = _document(job["context"])
     return bool(
-        job.get("status") in {"failed", "completed"}
-        and job.get("execution_lane") == "stateless"
-        and job.get("assigned_agent_id") is None
+        job.get("parent_job_id") and context.get("inherits_parent_workspace") is True
+    )
+
+
+def routes_terminal_vm_to_archive(job):
+    """Whether this Job with a VM is over, so that its workspace may go.
+
+    On both lanes, and with the container an upgraded Job began in. The archive
+    route retains every mutation guard. A pinned Job keeps the agent that
+    reported its end on the row; on the shared pool nobody has the Job then.
+    """
+    if not has_vm_record(job):
+        return False
+    context = _document(job["context"])
+    ide = context.get("ide_session")
+    return bool(
+        (
+            job.get("status") in {"failed", "completed"}
+            or (
+                job.get("status") == "cancelled"
+                and job.get("completion_outcome_kind") == "blocked_undelivered"
+            )
+        )
+        and (
+            job.get("execution_lane") == "pinned"
+            or (
+                job.get("execution_lane") == "stateless"
+                and job.get("assigned_agent_id") is None
+            )
+        )
         and job.get("parent_job_id") is None
-        and isinstance(vm, dict)
-        and vm
         and context.get("inherits_parent_workspace") in (None, False)
-        and context.get("workspace_container") in (None, {})
-        and context.get("ide_session") in (None, {})
+        and not (
+            isinstance(ide, dict)
+            and ide.get("status") in {"active", "idle", "restoring"}
+        )
     )
 
 
@@ -54,7 +85,6 @@ def pure_terminal_vm(job):
                 "_vm_creation_pending",
                 "_stateless_resume_pending",
                 "_stateless_cancel_cleanup_pending",
-                "last_vm",
             )
         )
     )
@@ -77,14 +107,18 @@ async def supersede_unissued_legacy_completion(
     rolls back the supersession; no database lock spans external I/O.
 
     The successor keeps or purges the disk as the caller asks, under the caller's
-    questions. When only these refuse it, the error names their reason.
+    questions. When only the missing save refuses it, the claim is closed without
+    a successor and the refused permit is returned. Nothing holds the Job then, as
+    after any other end whose save is due.
+
+    What proves that nothing was issued: no clean-up, receipt or stop names the
+    claim, the VM's own record says that it runs, and nobody recorded a stop of
+    it. A VM of the durable creation must also be the one that was created, with
+    its charge untouched. Without that creation, which is the chart's default,
+    there is no such record, and none may exist.
     """
     from orchestrator.services.completion_teardown_replay import (
         legacy_completion_cleanup_identity,
-    )
-    from orchestrator.services.vm_workspace_recovery_store import (
-        acquire_vm_cleanup_permit,
-        vm_cleanup_request_identity,
     )
 
     owner = UUID(str(owner_id))
@@ -117,9 +151,8 @@ async def supersede_unissued_legacy_completion(
             store_configured=store_configured,
             _conn=conn,
         )
-        if permit.reason in SAVE_FIRST_REASONS:
-            raise ResourceAdmissionError(permit.reason)
-        require(permit.allowed)
+        # The save comes first then, and it needs no claim.
+        require(permit.allowed or permit.reason == "disk_not_saved")
         return permit
 
     async with recovery_store.db.acquire() as conn, conn.transaction():
@@ -138,12 +171,18 @@ async def supersede_unissued_legacy_completion(
         job = await conn.fetchrow("SELECT * FROM jobs WHERE id=$1 FOR UPDATE", owner)
         require(job is not None and pure_terminal_vm(dict(job)))
         require(
-            job["lease_expires_at"] is None
-            and queue is not None
-            and queue["state"] == "done"
-            and queue["leased_by"] is None
-            and queue["leased_until"] is None
-            and queue["lease_token"] > 0
+            queue is None
+            or (
+                queue["state"] == "done"
+                and queue["leased_by"] is None
+                and queue["leased_until"] is None
+                and queue["lease_token"] > 0
+            )
+        )
+        # A pinned Job has no queue, and keeps the lease of its agent.
+        require(
+            job["execution_lane"] == "pinned"
+            or (queue is not None and job["lease_expires_at"] is None)
         )
         context = _document(job["context"])
         vm = context["vm"]
@@ -173,38 +212,40 @@ async def supersede_unissued_legacy_completion(
             owner,
             generation,
         )
-        require(
-            retry is not None
-            and retry["state"] == "succeeded"
-            and retry["reason"] == "creation_adopted"
-            and retry["ready_at"] is not None
-            and retry["ready_at"] <= parent["admitted_at"]
-            and retry["observed_vm_uid"] == vm_uid
-            and retry["observed_pvc_uid"] == pvc_uid
-            and vm.get("creation_request_id") == str(retry["request_id"])
-            and retry["origin"] == "initial"
-            and retry["expected_pvc_uid"] is None
-            and retry["predecessor_cleanup_admission_id"] is None
-        )
-        configuration = _document(retry["controller_configuration"])
-        request = _document(retry["canonical_request"])
-        require(
-            isinstance(configuration, dict)
-            and configuration.get("version") == 3
-            and isinstance(request, dict)
-            and request.get("entity_type") == "job"
-            and request.get("job_id") == str(owner)
-            and request.get("provision_generation") == str(generation)
-            and canonical_request_digest(request) == retry["request_digest"]
-            and canonical_configuration_digest(configuration)
-            == retry["controller_configuration_digest"]
-        )
+        charged = False
+        if retry is not None:
+            configuration = _document(retry["controller_configuration"])
+            request = _document(retry["canonical_request"])
+            require(isinstance(configuration, dict))
+            charged = configuration.get("version") == 3
+            require(
+                "last_vm" not in context
+                and retry["state"] == "succeeded"
+                and retry["reason"] == "creation_adopted"
+                and retry["ready_at"] is not None
+                and retry["ready_at"] <= parent["admitted_at"]
+                and retry["observed_vm_uid"] == vm_uid
+                and retry["observed_pvc_uid"] == pvc_uid
+                and vm.get("creation_request_id") == str(retry["request_id"])
+                and retry["origin"] == "initial"
+                and retry["expected_pvc_uid"] is None
+                and retry["predecessor_cleanup_admission_id"] is None
+            )
+            require(
+                isinstance(request, dict)
+                and request.get("entity_type") == "job"
+                and request.get("job_id") == str(owner)
+                and request.get("provision_generation") == str(generation)
+                and canonical_request_digest(request) == retry["request_digest"]
+                and canonical_configuration_digest(configuration)
+                == retry["controller_configuration_digest"]
+            )
         require(
             not await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM vm_creation_retries WHERE job_id=$1 AND request_id<>$2) "
-                "OR EXISTS(SELECT 1 FROM jobs WHERE parent_job_id=$1)",
+                "SELECT EXISTS(SELECT 1 FROM vm_creation_retries WHERE job_id=$1 "
+                "AND request_id IS DISTINCT FROM $2)",
                 owner,
-                retry["request_id"],
+                retry["request_id"] if retry is not None else None,
             )
         )
         require(
@@ -248,11 +289,15 @@ async def supersede_unissued_legacy_completion(
             )
         )
         charge = await conn.fetchrow(
-            "SELECT * FROM vm_resource_reservations WHERE request_id=$1 AND state<>'released'",
-            retry["request_id"],
+            "SELECT * FROM vm_resource_reservations "
+            "WHERE (request_id=$1 OR vm_uid=$2) AND state<>'released'",
+            retry["request_id"] if retry is not None else None,
+            vm_uid,
         )
+        require((charge is not None) == charged)
         require(
-            charge is not None
+            charge is None
+            or charge["request_id"] == retry["request_id"]
             and charge["resource_version"] == 2
             and charge["state"] == "active"
             and charge["vm_uid"] == vm_uid
@@ -270,38 +315,3 @@ async def supersede_unissued_legacy_completion(
         # prepare_vm_cleanup_resource in there rechecks identity and current policy,
         # charges teardown and rejects all access/recovery/retained authority.
         return await admit_successor(conn)
-
-
-def superseded_legacy_completion_matches(permit, *, job_id, vm):
-    """Recognize the exact nonphysical audit link, never a stop outcome."""
-    from types import SimpleNamespace
-    from orchestrator.services.completion_teardown_replay import (
-        legacy_completion_cleanup_identity,
-    )
-    from orchestrator.services.vm_workspace_recovery_store import (
-        vm_cleanup_request_identity,
-    )
-
-    try:
-        owner = UUID(str(job_id))
-        old_request, old_digest = legacy_completion_cleanup_identity(owner)
-        proof = permit.parent_cleanup
-        if not isinstance(proof, dict) or (
-            proof.get("request_id") != str(old_request)
-            or proof.get("intent_digest") != old_digest
-        ):
-            return False
-        _, _, request, _, _ = vm_cleanup_request_identity(
-            owner_kind="job",
-            owner_id=owner,
-            source="job_terminal_vm_release",
-            purge_disk=True,
-            identity=SimpleNamespace(
-                provision_generation=vm["provision_generation"],
-                vm_uid=vm["vm_uid"],
-                rootdisk_pvc_uid=vm["rootdisk_pvc_uid"],
-            ),
-        )
-        return permit.completed_outcome == "superseded_before_issue:" + str(request)
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return False

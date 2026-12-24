@@ -7128,6 +7128,9 @@ class PostgresDB:
         of these: its end was cut off, or the save of the VM failed and is due
         again. Its worker and its completion are done, so they need no files any
         more. The VM of a pinned one belongs to the reaper.
+
+        One whose end an older version left with a broad claim is nominated on
+        both lanes: that claim refuses the reaper too, and the end takes it over.
         """
         cursor = UUID(after_id) if after_id is not None else None
         async with self.acquire() as conn:
@@ -7152,7 +7155,8 @@ class PostgresDB:
                         j.context ? '_job_terminal_vm_cleanup'
                         OR j.context ? '_stateless_cancel_cleanup_pending'
                         OR (
-                            j.status IN ('failed','completed') AND j.execution_lane='stateless'
+                            (j.status IN ('failed','completed')
+                             OR j.completion_outcome_kind='blocked_undelivered')
                             AND EXISTS (
                                 SELECT 1 FROM vm_workspace_cleanup_admissions legacy
                                 WHERE legacy.owner_kind='job' AND legacy.owner_id=j.id
@@ -7939,10 +7943,11 @@ class PostgresDB:
         jobs lock order, retain the jobs row as a non-runnable cleanup anchor,
         then require all canonical checkpoint rows to be gone. The caller may
         tear down external resources and delete the jobs row only after this
-        method succeeds. A linked typed VM retention parent, and an open clean-up
-        of the Job's VM that blocks it, defer strict prune until that workspace
-        cleanup settles; the Delete service completes that prune before removing
-        the jobs row.
+        method succeeds. A linked typed VM retention parent, an open clean-up of
+        the Job's VM that blocks it, or the broad claim an older version left in
+        front of that clean-up defer strict prune until that workspace cleanup
+        settles; the Delete service completes that prune before removing the jobs
+        row.
 
         Returns ``False`` if the row no longer exists on the stateless lane.
         Strict checkpoint failures raise and deliberately leave a cancelled,
@@ -7953,6 +7958,9 @@ class PostgresDB:
         except ValueError:
             return False
 
+        from orchestrator.services.completion_teardown_replay import (
+            legacy_completion_cleanup_identity,
+        )
         from shared.worker_queue import hold_worker_batch_for_preflight
 
         class _DeleteCASLostError(Exception):
@@ -7982,16 +7990,21 @@ class PostgresDB:
                             SELECT 1 FROM vm_workspace_cleanup_admissions a
                             WHERE a.owner_kind = 'job' AND a.owner_id = jobs.id
                               AND a.completed_at IS NULL
-                              AND a.source IN (
+                              AND (a.source IN (
                                   'job_terminal_vm_release',
                                   'lifecycle_vm_delete',
                                   'public_vm_delete',
                                   'dispatcher_vm_recycle',
                                   'legacy_vm_recovery_release'
-                              )
+                              ) OR (
+                                  a.request_id = $2
+                                  AND jsonb_typeof(jobs.context->'vm') = 'object'
+                                  AND jobs.context->'vm' <> '{}'::jsonb
+                              ))
                         ) AS vm_cleanup_open
                         """,
                         job_uuid,
+                        legacy_completion_cleanup_identity(job_uuid)[0],
                     )
                     if row is None:
                         raise _DeleteCASLostError

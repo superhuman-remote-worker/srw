@@ -765,15 +765,22 @@ async def run_completion_workspace_teardown(
                 use_identity_fenced_vm_teardown or use_uid_fenced_kubernetes_teardown
             ):
                 from orchestrator.services.vm_legacy_completion_cleanup import (
+                    borrows_its_workspace,
+                    has_vm_record,
                     routes_terminal_vm_to_archive,
                 )
 
                 legacy_job = (
                     await postgres_db.get_job(job_id) if effect_runner is None else None
                 )
-                if effect_runner is None and routes_terminal_vm_to_archive(legacy_job):
-                    # Archive already admits exact VM authority. A broad legacy
-                    # owner claim here would block that normal admission.
+                if has_vm_record(legacy_job):
+                    # The archive route admits the exact clean-up of the VM. A
+                    # broad claim of the owner would refuse it, for good.
+                    if not (
+                        borrows_its_workspace(legacy_job)
+                        or routes_terminal_vm_to_archive(legacy_job)
+                    ):
+                        raise RuntimeError("the VM of the job is still in use")
                     cleanup_actions = await _archive_workspace()
                     return {
                         "actions": list(cleanup_actions),
@@ -788,24 +795,10 @@ async def run_completion_workspace_teardown(
                 if replayed is not None and replayed.startswith(
                     "superseded_before_issue:"
                 ):
-                    from orchestrator.services.vm_legacy_completion_cleanup import (
-                        superseded_legacy_completion_matches,
-                    )
-
-                    current_job = await postgres_db.get_job(job_id)
-                    if (
-                        effect_runner is not None
-                        or not superseded_legacy_completion_matches(
-                            cleanup,
-                            job_id=job_id,
-                            vm=_get_vm_context(current_job),
-                        )
-                    ):
-                        raise RuntimeError("legacy VM cleanup supersession changed")
-                    # Logical supersession never proves physical completion.
-                    # The ordinary exact parent still owns archive/stop/release.
-                    cleanup_actions = await _archive_workspace()
-                elif replayed is None:
+                    # The clean-up of a VM took this claim over, and that VM is
+                    # not the Job's any more.
+                    raise RuntimeError("legacy VM cleanup supersession changed")
+                if replayed is None:
                     cleanup_actions = await _archive_workspace()
                     await _complete_destructive_cleanup(cleanup, "completed")
         except Exception as exc:

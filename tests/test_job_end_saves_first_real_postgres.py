@@ -1159,10 +1159,8 @@ async def test_commands_off_the_container_goes_and_the_vm_waits_for_the_child(db
         "actions": ["k8s workspace released", "vm kept, save is due"],
         "teardown_disposition": "completed",
     }
-    # Its clean-up of the whole workspace would hold everything after it.
-    assert await _admissions(db, owner) == [
-        ("completion_workspace_teardown", "completed")
-    ]
+    # A clean-up of the whole workspace would hold everything after it.
+    assert await _admissions(db, owner) == []
     await db.execute("UPDATE jobs SET status='completed' WHERE id=$1", critic)
     for _ in range(2):
         await _again(db, owner, controller, reconciler)

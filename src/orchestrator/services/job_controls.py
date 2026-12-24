@@ -3231,8 +3231,10 @@ class JobControlOperations:
         The job keeps its execution lane. A stateless job becomes pinned only when
         the shared worker pool cannot serve the VM.
 
-        The original workspace container is NOT deleted immediately — it is cleaned up
-        when the job eventually completes or is cancelled (existing cleanup logic).
+        The original workspace container is NOT deleted here. It goes when the job
+        ends or is cancelled, on both lanes and in the same call as the VM: the
+        container first and the VM last, each after its files were saved
+        (``thread_retirement.archive_and_cleanup_workspace``).
         """
         try:
             # 1. Validate job
