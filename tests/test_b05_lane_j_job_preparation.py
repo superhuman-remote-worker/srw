@@ -2374,6 +2374,7 @@ class TestDispatchCredentialComposition:
             transport_kind=None,
             subscription_sources=None,
             served_model_id=None,
+            request_fields_wire=None,
             client_protocol=None,
         )
         resolve = AsyncMock(return_value=meta)

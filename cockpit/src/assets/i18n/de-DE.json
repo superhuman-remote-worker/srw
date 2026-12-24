@@ -1695,6 +1695,33 @@
         "modelMaximum": "Modell-Maximum"
       },
       "deleteConfirm": "„{{label}}“ aus dem Katalog löschen?",
+      "requestFields": {
+        "label": "Anfragefelder (JSON, optional)",
+        "hint": "Gehen mit jeder Anfrage an dieses Modell, zusätzlich zu dem, was SRW sendet, z. B. {\"service_tier\": \"ultrafast\"}. Sie gehen den Einstellungen eines Experten oder Jobs vor. Geben Sie dem Modell auch einen eigenen Preis.",
+        "notAnObject": "Die Anfragefelder müssen ein JSON-Objekt sein, zum Beispiel {\"service_tier\": \"ultrafast\"}.",
+        "mark": "Anfragefelder",
+        "openLabel": "Anfragefelder von {{label}}: {{fields}}. Bearbeiten.",
+        "added": "{{label}} wurde hinzugefügt. Gut zu wissen:",
+        "savedWithWarnings": "Gespeichert. Bitte lesen Sie die Hinweise unter den Anfragefeldern.",
+        "warning": {
+          "overrides_temperature": "„{{field}}“ setzt die Temperatur. Was ein Experte, ein Job oder eine Stimme dafür festlegt, wirkt bei diesem Modell nicht.",
+          "overrides_top_p": "„{{field}}“ setzt top_p. Was ein Experte, ein Job oder eine Stimme dafür festlegt, wirkt bei diesem Modell nicht.",
+          "overrides_length": "„{{field}}“ setzt die größte Antwortlänge. Was ein Experte, ein Job oder eine Stimme dafür festlegt, wirkt bei diesem Modell nicht.",
+          "overrides_thinking": "„{{field}}“ setzt, wie viel das Modell nachdenkt. Was ein Experte, ein Job oder eine Stimme dafür festlegt, wirkt bei diesem Modell nicht.",
+          "no_price": "Das Modell hat keinen eigenen Preis, deshalb erscheinen seine Aufrufe ohne Preis. Legen Sie einen in der Spalte „Pricing“ fest."
+        }
+      },
+      "ownPrice": {
+        "option": "Eigener Preis",
+        "input": "Eingabe, USD pro Million Token",
+        "output": "Ausgabe, USD pro Million Token",
+        "cachedInput": "Eingabe aus dem Cache (optional)",
+        "cacheWrite": "Schreiben in den Cache (optional)",
+        "hint": "Alle vier in USD pro Million Token. Ohne Preis für Eingabe aus dem Cache oder Schreiben in den Cache kosten diese Token so viel wie die Eingabe.",
+        "invalid": "Geben Sie den Preis für Eingabe und Ausgabe als Zahl mit Dezimalpunkt ein, z. B. 0.3.",
+        "cellHint": "Der für dieses Modell festgelegte Preis in USD pro Million Token: Eingabe / Ausgabe.",
+        "notFromId": "Dieses Modell hat Anfragefelder, die den Preis eines Aufrufs ändern können. Deshalb wird er nicht aus der Modell-ID bestimmt: Seine Aufrufe erscheinen ohne Preis, bis Sie einen festlegen."
+      },
       "edit": {
         "title": "Modell bearbeiten",
         "openLabel": "{{label}} bearbeiten",

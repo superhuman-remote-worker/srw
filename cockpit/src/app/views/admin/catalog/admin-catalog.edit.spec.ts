@@ -58,6 +58,7 @@ function draftOf(m: CatalogModel, overrides: Partial<CatalogEditDraft> = {}): Ca
     family: m.family,
     contextWindow: m.context_window,
     voice: typeof m.params_json?.['voice'] === 'string' ? (m.params_json['voice'] as string) : '',
+    requestFields: '',
     ...overrides,
   };
 }
