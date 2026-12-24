@@ -738,6 +738,7 @@ async def configuration_fails(db, owner, reason, *, minutes=0):
     "stage,refusal,shown",
     [
         ("creation", "retained_disk_changed", "disk_missing"),
+        ("creation", "disk_unusable", "disk_unusable"),
         ("creation", "creation_evidence_unproven", "restore_failed"),
         ("configuration", "creation_configuration_unproven", "restore_failed"),
         ("configuration", "execution_manifest_changed", "execution_manifest_changed"),
@@ -790,7 +791,7 @@ async def test_a_wake_that_cannot_go_on_says_what_stopped_it(
     assert await job.answer("Again, please.")
     await job.tick()
     row = await job.operation()
-    if shown != "restore_failed":
+    if shown not in {"restore_failed", "disk_unusable"}:
         assert (row["phase"], row["reason"]) == ("wake_held", shown)
         return
     assert (row["phase"], row["reason"]) == ("waking", "vm_start_pending")
@@ -798,7 +799,7 @@ async def test_a_wake_that_cannot_go_on_says_what_stopped_it(
     for _ in range(2):
         await job.tick()
     row = await job.operation()
-    assert (row["phase"], row["reason"]) == ("wake_held", "restore_failed")
+    assert (row["phase"], row["reason"]) == ("wake_held", shown)
     assert row["wake_requested"] is False and row["wake_attempt"] == 0
 
 
@@ -1579,6 +1580,7 @@ async def test_a_late_session_is_held_at_its_deadline(
     "refusal,shown",
     [
         ("retained_disk_changed", "disk_missing"),
+        ("disk_unusable", "disk_unusable"),
         ("vm_creation_retry_blocked", "restore_failed"),
     ],
 )
@@ -1606,7 +1608,7 @@ async def test_a_session_whose_vm_cannot_be_made_says_what_stopped_it(
     row = await session.operation()
     assert (row["phase"], row["reason"]) == (
         ("waking", "vm_start_pending")
-        if shown == "restore_failed"
+        if shown in {"restore_failed", "disk_unusable"}
         else ("wake_held", shown)
     )
     assert len(session.made) == 1
@@ -2302,6 +2304,13 @@ async def test_every_refusal_has_a_reason_while_a_job_wakes(db, monkeypatch, cap
                     "phase": "wake_held",
                 },
             ),
+            "its volume is gone": (
+                "disk_unusable",
+                {
+                    "sql": creation("state='attention',reason='disk_unusable'"),
+                    "phase": "wake_held",
+                },
+            ),
             "its disk went at the last moment": (
                 "disk_missing",
                 {
@@ -2767,6 +2776,15 @@ async def test_every_refusal_has_a_reason_while_a_session_wakes(
                 {
                     "sql": creation.format(
                         unmade + "state='attention',reason='retained_disk_changed'"
+                    ),
+                    "phase": "wake_held",
+                },
+            ),
+            "its volume is gone": (
+                "disk_unusable",
+                {
+                    "sql": creation.format(
+                        unmade + "state='attention',reason='disk_unusable'"
                     ),
                     "phase": "wake_held",
                 },

@@ -355,7 +355,10 @@ async def cleaned_retirement(db, current, *, permanent):
     await operations.cleanup_pinned_thread_retirement(
         retirement, cleanup_agent_pod=True
     )
-    if not permanent:
+    # The End of a VM that was never made leaves no record of one.
+    if not permanent and await db.fetchval(
+        "SELECT metadata ? 'vm' FROM threads WHERE id=$1", current["id"]
+    ):
         assert await db.merge_thread_vm_context_if_provision_generation(
             thread_id, vm["provision_generation"], {"status": "deleted"}
         )

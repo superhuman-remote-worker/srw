@@ -117,6 +117,7 @@ def replay_fixture(
         ("creation_pending", "creation_observation_pending", "observation_wait"),
         ("creation_attention", "creation_evidence_unproven", "blocked"),
         ("creation_attention", "retained_disk_changed", "blocked"),
+        ("creation_attention", "disk_unusable", "blocked"),
         ("creation_attention", "something-private", "blocked"),
         ("created", None, "adopted"),
     ],
@@ -133,7 +134,7 @@ async def test_frozen_replay_uses_dedicated_route_and_bounded_outcomes(
     if outcome == "blocked":
         assert result["reason"] == (
             reason
-            if reason == "retained_disk_changed"
+            if reason in {"retained_disk_changed", "disk_unusable"}
             else "creation_evidence_unproven"
         )
     # Response identity is never an instruction to merge context or release queue.

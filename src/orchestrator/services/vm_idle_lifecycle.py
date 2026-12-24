@@ -60,6 +60,7 @@ from shared.workspace_idle_policy import (
     read_episode,
 )
 from shared.vm_creation_retry import RETAINED_DISK_GONE
+from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.vm_resource_admission import ResourceAdmissionError
 
 logger = logging.getLogger(__name__)
@@ -91,12 +92,15 @@ _GIVEN_UP = [
     START_TIMED_OUT,
     START_FAILED,
     RESTORE_FAILED,
+    DISK_UNUSABLE,
     *_FINAL_REFUSALS.values(),
 ]
 # A creation stops for the first by itself after 15 minutes of an outage; the
 # others are asked again when a person asks for the workspace again.
 _CONTROLLER_UNAVAILABLE = "controller_unavailable"
 _ASKED_AGAIN_BY_A_PERSON = [
+    # Once an operator has brought the disk back.
+    DISK_UNUSABLE,
     "vm_creation_retry_blocked",
     "creation_configuration_unproven",
 ]
@@ -4408,6 +4412,8 @@ class VMIdleLifecycleStore:
         if state == "attention" and why == _CONTROLLER_UNAVAILABLE:
             return WakeProgress("no_controller", START_TIMED_OUT)
         if state in {"attention", "cancel_requested", "settled"}:
+            if why == DISK_UNUSABLE:
+                return WakeProgress("blocked", DISK_UNUSABLE)
             if row["effect_reason"] == RETAINED_DISK_GONE:
                 why = RETAINED_DISK_GONE
             return WakeProgress("blocked", _FINAL_REFUSALS.get(why, RESTORE_FAILED))
@@ -5507,11 +5513,11 @@ class VMIdleLifecycleService:
                     operation, reasons=[_CONTROLLER_UNAVAILABLE]
                 )
                 return await self._held(operation, START_TIMED_OUT, attention=False)
-            # Its text says that asking for the workspace tries again: a wish
-            # that came after it was given up does so, once.
+            # Asking for the workspace tries again: a wish that came after it
+            # was given up does so, once.
             if (
-                progress.reason == RESTORE_FAILED
-                and operation["reason"] == RESTORE_FAILED
+                progress.reason in {RESTORE_FAILED, DISK_UNUSABLE}
+                and operation["reason"] == progress.reason
                 and operation["phase"] == "wake_held"
                 and operation["wake_requested"]
                 and await self.store.ask_for_vm_again(

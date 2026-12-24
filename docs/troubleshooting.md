@@ -908,6 +908,40 @@ is still being deleted. If the Job's own claim is there again, Resume brings the
 Job back with its files. Cancel and Delete of a Job leave another claim where it
 is.
 
+## A VM does not start: its disk can't be used
+
+**Symptom.** A Job or a session shows **The disk of this VM can't be used. It may
+still hold files, so it was not replaced. An operator has to look at it before the
+VM can start.**
+
+**Cause.** Mostly the volume under the disk is gone: the disk's claim is there and
+reads `Lost`. Otherwise making the disk failed, and it cannot be ruled out that
+files are on it. SRW neither starts a VM on such a disk nor deletes it.
+
+**Fix.** Look at the disk, its claim and its volume. Disk and claim are both named
+`agent-vm-<id of the Job or session>-rootdisk`. The disk of a kept workspace is
+named `srw-ws-` with the workspace's UID without its dashes:
+
+```bash
+kubectl -n srw get datavolume,pvc agent-vm-<id>-rootdisk
+kubectl -n srw get pvc agent-vm-<id>-rootdisk -o jsonpath='{.spec.volumeName}'
+kubectl get pv <volume>
+```
+
+1. The claim reads `Lost`: bring the volume back under the name that the second
+   command prints, on the same storage. Leave its `claimRef` out, or give it the
+   UID of this claim. The claim then reads `Bound` again. Do not replace the claim:
+   SRW takes only the one it knows.
+2. Then press **Resume** for a Job. For a session press **End** and then **Resume**,
+   or send a message if it was asleep. The VM starts on the same disk.
+
+If the claim reads `Bound` and the disk `Failed`, starting again does not help. Copy
+the files out in a pod of your own that mounts the claim, and go on in a new Job or
+session.
+
+Put a claim or a disk back only while no VM of this Job or session is being made, for
+example after **End**. Otherwise the VM can start on it before its files are complete.
+
 ## A Job shows "Workspace start needs attention"
 
 **Symptom.** A Job whose workspace was asleep was resumed, or its IDE was

@@ -21,8 +21,8 @@ from orchestrator.services.vm_workspace_recovery_store import (
     cleanup_intent_digest,
 )
 from shared.vm_creation_retry import (
+    DISK_REFUSALS,
     PREVIOUS_VM_WAIT,
-    RETAINED_DISK_GONE,
     canonical_request_digest,
     retry_delay_seconds,
 )
@@ -1327,11 +1327,8 @@ class VMCreationRetryStore:
                     "observation_wait": "creation_observation_pending",
                     "blocked": "vm_creation_retry_blocked",
                 }[outcome]
-                if (
-                    outcome == "blocked"
-                    and observation.get("reason") == RETAINED_DISK_GONE
-                ):
-                    reason = RETAINED_DISK_GONE
+                if outcome == "blocked" and observation.get("reason") in DISK_REFUSALS:
+                    reason = observation["reason"]
                 if outcome == "capacity_wait":
                     # This producer sees the signed controller result or the
                     # local resource admission result. Keep only the bounded

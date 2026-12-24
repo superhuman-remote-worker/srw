@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from kubernetes.client.exceptions import ApiException
 
@@ -43,6 +44,24 @@ async def poll_until_terminal(create, payload, *, limit=4):
         if result["status"] != "creation_pending":
             return result
     return result
+
+
+def signed_client(ctrl):
+    """The orchestrator's HTTP client, with this controller behind it."""
+    ctrl._verify_lifecycle_request = AsyncMock(return_value=True)
+
+    async def post(path, *, json, timeout):
+        assert path == "/vm-creation/create"
+        reply = await ctrl.http_creation_retry(
+            SimpleNamespace(json=AsyncMock(return_value=json))
+        )
+        return httpx.Response(
+            reply.status,
+            text=reply.text,
+            request=httpx.Request("POST", "http://controller.test" + path),
+        )
+
+    return SimpleNamespace(post=post)
 
 
 class API:
@@ -1068,14 +1087,16 @@ async def test_creation_attention_logs_only_allowlisted_reason_code(
     assert result["reason"] == "creation_evidence_unproven"
     assert "creation_network_profile_unproven" in caplog.text
 
-    # A disk that is gone is the one refusal the owner has to know.
-    async def gone(_payload):
-        raise CreationUnproven("retained_disk_changed")
+    # What is wrong with the disk is what the owner has to know.
+    for code in ("retained_disk_changed", "disk_unusable"):
 
-    monkeypatch.setattr(actuator, "_run", gone)
-    result = await actuator.run(payload)
-    assert result["status"] == "creation_attention"
-    assert result["reason"] == "retained_disk_changed"
+        async def refused(_payload, code=code):
+            raise CreationUnproven(code)
+
+        monkeypatch.setattr(actuator, "_run", refused)
+        result = await actuator.run(payload)
+        assert result["status"] == "creation_attention"
+        assert result["reason"] == code
 
     caplog.clear()
 
@@ -1571,21 +1592,11 @@ async def test_protocol_objects_retain_a2_disk_observation_associations(setup):
     assert observed["rootdisk_pvc_uid"] is not None
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("bound", [False, True])
-@pytest.mark.parametrize("golden_enabled", [False, True])
-async def test_retained_exact_disk_reuses_same_permit_without_dv_write(
-    setup, bound, golden_enabled, monkeypatch
-):
+def on_a_kept_disk(setup, *, bound):
+    """The creation is for a disk that is there; ``bound``: one of a workspace."""
     from shared.vm_workspace_storage import storage_labels, storage_name
 
     ctrl, api, authority, payload = setup
-    monkeypatch.setattr(settings, "VM_GOLDEN_IMAGE_ENABLED", golden_enabled)
-    resolved = resolve_creation_configuration(ctrl, authority.row["request"])
-    authority.row.update(resolved)
-    payload["creation_retry"]["controller_configuration_digest"] = resolved[
-        "controller_configuration_digest"
-    ]
     job = payload["job_id"]
     name = "agent-vm-" + job + "-rootdisk"
     pvc_uid = str(uuid4())
@@ -1660,11 +1671,138 @@ async def test_retained_exact_disk_reuses_same_permit_without_dv_write(
         },
     }
     authority.row["expected_pvc_uid"] = pvc_uid
+    return name, dv_uid, pvc_uid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("golden_enabled", [False, True])
+async def test_retained_exact_disk_reuses_same_permit_without_dv_write(
+    setup, bound, golden_enabled, monkeypatch
+):
+    ctrl, api, authority, payload = setup
+    monkeypatch.setattr(settings, "VM_GOLDEN_IMAGE_ENABLED", golden_enabled)
+    resolved = resolve_creation_configuration(ctrl, authority.row["request"])
+    authority.row.update(resolved)
+    payload["creation_retry"]["controller_configuration_digest"] = resolved[
+        "controller_configuration_digest"
+    ]
+    _, dv_uid, pvc_uid = on_a_kept_disk(setup, bound=bound)
     result = await poll_until_terminal(ctrl._do_create_serialized, payload)
     assert result["status"] == "created"
     assert "DataVolume" not in api.writes
     assert result["rootdisk_pvc_uid"] == pvc_uid
     assert authority.row["effects"][1 if bound else 0]["evidence"]["uid"] == dv_uid
+
+
+def volume_is(api, name, state, *, source="import"):
+    """What Kubernetes and CDI write when a volume is gone, and back again.
+
+    The DataVolume of an imported disk stays ``Succeeded``; that of a clone
+    follows its claim (CDI, ``ReconcilerBase.updateStatus``).
+    """
+    lost = state == "Lost"
+    api.objects["PersistentVolumeClaim", name]["status"] = {"phase": state}
+    api.objects["DataVolume", name]["status"] = {
+        "phase": "Failed" if lost and source == "clone" else "Succeeded"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [False, True], ids=["own disk", "workspace"])
+@pytest.mark.parametrize("source", ["import", "clone"])
+async def test_a_lost_volume_refuses_the_creation_until_it_is_back(
+    setup, caplog, bound, source
+):
+    from vm_controller.creation_actuation import CreationActuator
+
+    ctrl, api, authority, payload = setup
+    name, dv_uid, pvc_uid = on_a_kept_disk(setup, bound=bound)
+    volume_is(api, name, "Lost", source=source)
+    before = deepcopy(api.objects)
+    authorized = []
+    call = ctrl._workspace_cleanup_authority_request
+
+    async def authority_call(path, body, *, operation):
+        authorized.append(path.rsplit("/", 1)[1])
+        return await call(path, body, operation=operation)
+
+    ctrl._workspace_cleanup_authority_request = authority_call
+    for _ in range(2):
+        result = await CreationActuator(ctrl).run(payload)
+        assert (result["status"], result["reason"]) == (
+            "creation_attention",
+            "disk_unusable",
+        )
+    # Not even a permission was asked for.
+    assert set(authorized) == {"inspect"}
+    assert (api.writes, api.objects, authority.row["effects"]) == ([], before, [])
+    assert "code=disk_unusable" in caplog.text
+
+    # The operator brought the volume back.
+    volume_is(api, name, "Bound", source=source)
+    result = await poll_until_terminal(CreationActuator(ctrl).run, payload)
+    assert result["status"] == "created", result
+    assert result["rootdisk_pvc_uid"] == pvc_uid
+    assert "DataVolume" not in api.writes
+    assert api.read("DataVolume", name)["metadata"]["uid"] == dv_uid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["Bound", "Pending", "", None])
+async def test_a_claim_that_is_not_lost_is_taken_over(setup, phase):
+    ctrl, api, _, payload = setup
+    name, _, pvc_uid = on_a_kept_disk(setup, bound=False)
+    volume_is(api, name, phase)
+    result = await poll_until_terminal(ctrl._do_create_serialized, payload)
+    assert (result["status"], result["rootdisk_pvc_uid"]) == ("created", pvc_uid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["import", "clone"])
+async def test_a_volume_lost_between_two_steps_stops_the_next_one(setup, source):
+    ctrl, api, authority, payload = setup
+    name = "agent-vm-" + payload["job_id"] + "-rootdisk"
+    for _ in range(2):
+        result = await ctrl._do_create_serialized(payload)
+        assert result["status"] == "creation_pending"
+    assert api.writes == ["Lease", "DataVolume", "Secret"]
+    volume_is(api, name, "Lost", source=source)
+    result = await ctrl._do_create_serialized(payload)
+    assert result["reason"] == "disk_unusable"
+    assert "VirtualMachine" not in api.writes
+    volume_is(api, name, "Bound", source=source)
+    result = await poll_until_terminal(ctrl._do_create_serialized, payload)
+    assert result["status"] == "created"
+    assert api.writes.count("DataVolume") == api.writes.count("Secret") == 1
+
+
+@pytest.mark.asyncio
+async def test_another_claim_is_not_named_as_the_lost_disk(setup):
+    """An operator who brings this volume back does not bring back the disk."""
+    ctrl, api, _, payload = setup
+    name, _, _ = on_a_kept_disk(setup, bound=False)
+    volume_is(api, name, "Lost")
+    api.objects["PersistentVolumeClaim", name]["metadata"]["uid"] = str(uuid4())
+    result = await ctrl._do_create_serialized(payload)
+    assert result["reason"] == "retained_disk_changed"
+    assert api.writes == []
+
+
+@pytest.mark.asyncio
+async def test_the_cancel_of_a_creation_reads_a_lost_disk(setup):
+    """``DispositionResources.check`` reads the disk that a cancel keeps so."""
+    from vm_controller.creation_actuation import CreationActuator
+
+    ctrl, api, authority, _ = setup
+    name, dv_uid, pvc_uid = on_a_kept_disk(setup, bound=False)
+    volume_is(api, name, "Lost")
+    _, dv, pvc = await CreationActuator(ctrl).disk(
+        authority.row,
+        expected={"uid": dv_uid, "pvc_uid": pvc_uid},
+        require_attachment=False,
+    )
+    assert (dv["metadata"]["uid"], pvc["metadata"]["uid"]) == (dv_uid, pvc_uid)
 
 
 @pytest.mark.asyncio

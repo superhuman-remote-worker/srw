@@ -15,8 +15,9 @@ from uuid import UUID, uuid4, uuid5
 from kubernetes.client import ApiClient
 from kubernetes.client.exceptions import ApiException
 
-from shared.vm_creation_retry import RETAINED_DISK_GONE, canonical_request_digest
+from shared.vm_creation_retry import DISK_REFUSALS, canonical_request_digest
 from shared.vm_creation_unused_grant import NOT_ATTEMPTED_REASONS
+from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.vm_creation_issuance import (
     canonical_configuration_digest,
     CREATION_INTENT_ANNOTATION,
@@ -68,6 +69,7 @@ _SAFE_CREATION_REASON_CODES = frozenset(
         "creation_carrier_deleting",
         "creation_carrier_changed",
         "retained_disk_changed",
+        DISK_UNUSABLE,
         "workspace_recovery_held",
         "workspace_attachment_unproven",
         "creation_observed_object_missing",
@@ -101,6 +103,7 @@ _SAFE_CREATION_STAGES = frozenset(
         "protocol",
         "inspect",
         "carrier_read",
+        "lost_volume",
         "prior_effects",
         "source_release",
         "effect_observation",
@@ -210,6 +213,19 @@ _SAFE_CREATION_LOCATIONS = {
 def _mark_creation_stage(stage):
     _CREATION_DIAGNOSTIC_STAGE.set(
         stage if stage in _SAFE_CREATION_STAGES else "unknown"
+    )
+
+
+def _needs_another_step(latest):
+    """Whether the creation goes on with a new effect after its latest one.
+
+    One that was sent is only observed, and a VM that is there is the last one.
+    """
+    if latest is None or latest["state"] == "rejected":
+        return True
+    return (
+        latest["state"] == "observed"
+        and latest["carrier_intent"]["effect_kind"] != "vm"
     )
 
 
@@ -497,17 +513,38 @@ class CreationActuator:
             raise CreationUnproven("creation_carrier_changed")
         return result
 
+    @staticmethod
+    def disk_name(row):
+        binding = row["request"].get("workspace_storage")
+        return (
+            storage_name(binding)
+            if binding
+            else "agent-vm-" + row["job_id"] + "-rootdisk"
+        )
+
+    async def refuse_lost_volume(self, row):
+        """No VM starts on a disk whose volume is gone; an operator may bring it back.
+
+        Not in ``disk()``: a cancel reads the disk too, and needs no volume. And
+        before its first call: CDI makes the DataVolume of a clone ``Failed``
+        then, which reads there like a disk that is not the right one any more.
+        """
+        from vm_controller.controller import _rootdisk_is_lost
+
+        pvc = await self.read("pvc", self.disk_name(row))
+        if _rootdisk_is_lost(pvc) and row["expected_pvc_uid"] in (
+            None,
+            pvc["metadata"]["uid"],
+        ):
+            raise CreationUnproven(DISK_UNUSABLE)
+
     async def disk(self, row, *, expected=None, require_attachment=True):
         request = row["request"]
         binding = request.get("workspace_storage")
         from shared.vm_creation_lineage import disk_owner
 
         owner = disk_owner(request)
-        name = (
-            storage_name(binding)
-            if binding
-            else "agent-vm-" + row["job_id"] + "-rootdisk"
-        )
+        name = self.disk_name(row)
         dv, pvc = await self.read("rootdisk", name), await self.read("pvc", name)
         for obj in (dv, pvc):
             if obj is None:
@@ -938,7 +975,7 @@ class CreationActuator:
                 **base,
                 "status": "creation_attention",
                 "reason": code
-                if code == RETAINED_DISK_GONE
+                if code in DISK_REFUSALS
                 else "creation_evidence_unproven",
             }
         except Exception:
@@ -1015,6 +1052,9 @@ class CreationActuator:
             latest = effects[-1] if effects else None
             if not vm_effect_marked:
                 vm_effect_marked = _creation_vm_effect_marker("create", latest)
+            if row["state"] == "reconciling" and _needs_another_step(latest):
+                _mark_creation_stage("lost_volume")
+                await self.refuse_lost_volume(row)
             lease = None
             if row.get("creation_carrier_uid"):
                 _mark_creation_stage("carrier_read")

@@ -36,6 +36,7 @@ _SAFE_REASONS = {
     "workspace_start_failed",
     "restore_failed",
     "disk_missing",
+    DISK_UNUSABLE,
     "disk_goes_with_vm",
     "execution_manifest_changed",
     "job_admission_expired",
@@ -80,7 +81,11 @@ def project_vm_idle_state(
         return {"state": "unsupported", "reason_code": "unsupported_lane"}
     if row["status"] in {"completed", "failed", "cancelled", "ended"}:
         return None
-    if vm.get("status") == "failed" and vm.get("error_code") == DISK_UNUSABLE:
+    if (
+        vm.get("status") == "failed"
+        and vm.get("error_code") == DISK_UNUSABLE
+        or row.get("vm_creation_stopped") == DISK_UNUSABLE
+    ):
         return {"state": "wake_held", "reason_code": DISK_UNUSABLE}
 
     document = _object(row.get("workspace_idle_episode"))
@@ -295,6 +300,11 @@ async def read_vm_idle_states(
             f"SELECT owner.id,owner.status,owner.execution_lane,owner.{document},"
             f"{retirement_fields}owner.workspace_idle_episode,owner.workspace_idle_revision,"
             f"{retained_prior_episode_proof}"
+            # Why the durable creation of the current VM stopped.
+            "(SELECT retry.reason FROM vm_creation_retries retry "
+            f"WHERE retry.owner_kind=$1 AND retry.{owner_kind}_id=owner.id "
+            "AND retry.state='attention' AND retry.provision_generation::text="
+            f"owner.{document}->'vm'->>'provision_generation') AS vm_creation_stopped,"
             "op.id AS idle_operation_id,op.phase AS idle_phase,op.episode_id AS idle_episode_id,"
             "op.reason AS idle_reason,op.retry_after AS idle_retry_after "
             f"FROM {table} owner LEFT JOIN LATERAL ("

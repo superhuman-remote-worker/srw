@@ -79,15 +79,20 @@ def _vm(record: Mapping[str, Any]) -> dict[str, Any] | None:
     return {key: value for key, value in record.items() if key != REPLACED_VM_KEY}
 
 
-def of_the_vm_before(*records: Mapping[str, Any] | None) -> dict[str, Any]:
-    """What the record of the next VM says about the ones before, newest first."""
+def of_the_disk_before(*records: Mapping[str, Any] | None) -> dict[str, Any]:
+    """What the record of the next VM says about the disk of the ones before."""
     told = [record for record in records if record]
     known = next((known for r in told if (known := _known(r))), None)
     if known and known["pvc_uid"]:
         known["used"] = _used(told, known["pvc_uid"])
-    last = next((last for r in told if (last := _vm(r))), None)
+    return {_PREVIOUS: known} if known else {}
+
+
+def of_the_vm_before(*records: Mapping[str, Any] | None) -> dict[str, Any]:
+    """What the record of the next VM says about the ones before, newest first."""
+    last = next((last for r in records if r and (last := _vm(r))), None)
     return {
-        **({_PREVIOUS: known} if known else {}),
+        **of_the_disk_before(*records),
         **({REPLACED_VM_KEY: last} if last else {}),
     }
 

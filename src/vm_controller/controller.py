@@ -333,10 +333,10 @@ MAX_DESCRIPTION_LEN = 200
 _OWNER_KINDS = frozenset({"job", "thread"})
 _PROVISION_GENERATION_ANNOTATION = "srw.io/provision-generation"
 #: On every claim that CDI makes: the UID of the DataVolume it is for (v1.59 to
-#: v1.66). CDI itself tells by it a claim that it only found and took over.
+#: v1.67). CDI itself tells by it a claim that it only found and took over.
 _CLAIM_MADE_FOR = "cdi.kubevirt.io/createdForDataVolume"
 #: On every DataVolume that KubeVirt makes from a template: the UID of the VM
-#: (v1.6 to v1.8). One that it only found gets the owner, and not this label.
+#: (v1.6 to v1.10). One that it only found gets the owner, and not this label.
 _VOLUME_MADE_BY = "kubevirt.io/created-by"
 _SSH_HOST_KEY_FINGERPRINT_ANNOTATION = "srw.io/ssh-host-key-fingerprint"
 _NETWORK_TIER_PATTERN = re.compile(r"^[a-z0-9-]{1,63}$")

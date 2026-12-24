@@ -44,6 +44,7 @@ from orchestrator.services.vm_lifecycle_auth import (
 )
 from orchestrator.services.vm_rootdisk_use import (
     of_a_new_disk,
+    of_the_disk_before,
     of_the_vm_before,
     start_was_refused,
 )
@@ -5922,6 +5923,8 @@ class VMProvisioner:
                 }
             except (CreationConfigurationUnavailable, ValueError, TypeError, KeyError):
                 return False
+            # The VM before stays in the creations of this Session.
+            fresh_context.update(of_the_disk_before(expected_vm_context))
         else:
             fresh_context.update(of_the_vm_before(expected_vm_context))
         try:

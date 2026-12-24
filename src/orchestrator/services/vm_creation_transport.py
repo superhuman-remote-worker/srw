@@ -7,8 +7,8 @@ import httpx
 
 from shared.vm_creation_issuance import canonical_configuration_digest
 from shared.vm_creation_retry import (
+    DISK_REFUSALS,
     PREVIOUS_VM_WAIT,
-    RETAINED_DISK_GONE,
     canonical_request_digest,
 )
 from shared.vm_disk_size import quantity_bytes, resolved_disk_size
@@ -207,7 +207,7 @@ async def replay_vm_creation(client, row: Mapping, *, secret: bytes) -> dict:
             return {
                 "outcome": "blocked",
                 "reason": reason
-                if reason == RETAINED_DISK_GONE
+                if reason in DISK_REFUSALS
                 else "creation_evidence_unproven",
             }
         if status == "creation_pending":

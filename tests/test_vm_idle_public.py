@@ -94,6 +94,7 @@ def test_owner_projection_covers_warm_release_wake_and_safe_holds():
         ("workspace_start_failed", "workspace_start_failed"),
         ("restore_failed", "restore_failed"),
         ("disk_missing", "disk_missing"),
+        ("disk_unusable", "disk_unusable"),
         ("execution_manifest_changed", "execution_manifest_changed"),
         ("job_admission_expired", "job_admission_expired"),
         # Held, SRW waits for this one VM: it does not promise another start.
@@ -119,6 +120,15 @@ def test_a_start_that_was_refused_because_of_its_disk_says_so(owner_kind):
 
     # Not after a later start, whatever became of it.
     vm["status"] = "provisioning"
+    assert project_vm_idle_state(row)["reason_code"] != "disk_unusable"
+
+    # A durable creation keeps its record: its request is what stopped.
+    row["vm_creation_stopped"] = "disk_unusable"
+    assert project_vm_idle_state(row) == {
+        "state": "wake_held",
+        "reason_code": "disk_unusable",
+    }
+    row["vm_creation_stopped"] = "vm_creation_retry_blocked"
     assert project_vm_idle_state(row)["reason_code"] != "disk_unusable"
 
 

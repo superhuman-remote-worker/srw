@@ -7,6 +7,7 @@ import os
 from uuid import UUID
 
 from shared.vm_creation_retry import PREVIOUS_VM_WAIT, RETAINED_DISK_GONE
+from shared.vm_disk_unusable import DISK_UNUSABLE, DISK_UNUSABLE_TEXT
 
 
 _MESSAGES = {
@@ -27,6 +28,7 @@ _MESSAGES = {
     "vm_creation_retry_pending": "VM creation is queued for reconciliation.",
     "vm_creation_retry_blocked": "VM creation paused because its result could not be verified.",
     RETAINED_DISK_GONE: "VM creation stopped because the workspace disk cannot be found.",
+    DISK_UNUSABLE: DISK_UNUSABLE_TEXT,
     "creation_evidence_unproven": "VM creation needs attention because its history could not be verified.",
     "job_admission_expired": "VM creation stopped because the original job deadline elapsed.",
     "execution_manifest_changed": "VM creation paused because the admitted execution changed.",
@@ -42,6 +44,8 @@ _STATES = {
     "cancel_requested",
 }
 _RETRYABLE = {
+    # An operator may have brought the disk back.
+    DISK_UNUSABLE,
     "controller_unavailable",
     "creation_configuration_unproven",
     "vm_creation_retry_blocked",

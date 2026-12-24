@@ -793,3 +793,126 @@ async def test_nonquota_uncreated_end_refuses_changed_predecessor_or_current_wor
         )
         == source
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["import", "clone"])
+async def test_a_session_on_a_lost_volume_says_so_and_ends_and_resumes_on_the_same_disk(
+    db,  # noqa: F811
+    setup,  # noqa: F811
+    monkeypatch,
+    source,
+):
+    from uuid import uuid4
+
+    from orchestrator.services.vm_creation_retry import VMCreationRetryService
+    from orchestrator.services.vm_idle_public import read_vm_idle_states
+    from orchestrator.services.vm_provisioner import VMProvisioner
+    from orchestrator.services.vm_thread_retained_resume import (
+        ensure_retained_thread_vm,
+    )
+    from tests.test_pinned_vm_initial_binding_real_postgres import _bind_cold_agent
+    from tests.test_vm_creation_actuation import SECRET, signed_client, volume_is
+    from vm_controller.creation_configuration import resolve_creation_configuration
+
+    controller, api, _, _ = setup
+    ended, original = await ended_nonquota(db, setup, monkeypatch)
+    thread_id = str(ended["id"])
+    # A person worked on that VM.
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set("
+        "metadata,'{vm,ssh_verified_at}','\"2026-12-24T08:00:00+00:00\"') WHERE id=$1",
+        ended["id"],
+    )
+    # The old End is over: its VM is gone, its disk is there.
+    for key in list(api.objects):
+        if key[0] not in {"DataVolume", "PersistentVolumeClaim", "Lease"}:
+            del api.objects[key]
+    disk = f"agent-vm-{thread_id}-rootdisk"
+    disks = {
+        kind: api.read(kind, disk)["metadata"]["uid"]
+        for kind in ("DataVolume", "PersistentVolumeClaim")
+    }
+
+    async def resolve(_client, request, *, secret):
+        return resolve_creation_configuration(controller, request)
+
+    monkeypatch.setattr(
+        "orchestrator.services.vm_creation_transport.resolve_vm_creation_configuration",
+        resolve,
+    )
+    monkeypatch.setenv("VM_MODE", "same-cluster")
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
+    provisioner = VMProvisioner()
+    provisioner._db = db
+    provisioner._controller_url = "http://controller.test"
+    provisioner._http_client = signed_client(controller)
+    provisioner._lifecycle_hmac_secret = SECRET
+    service = VMCreationRetryService(db, provisioner)
+
+    async def authority(path, body, *, operation):
+        method = path.rsplit("/", 1)[1].replace("-", "_")
+        return await getattr(
+            service.store, "authorize_controller" if method == "authorize" else method
+        )(**body)
+
+    controller._workspace_cleanup_authority_request = authority
+
+    async def resumes():
+        """The Session is resumed: its agent comes, and its VM is asked for."""
+        assert await db.resume_thread(thread_id)
+        current = await _bind_cold_agent(
+            db, ended["id"], pod_name="srw-agent-s-" + uuid4().hex[:8]
+        )
+        assert await ensure_retained_thread_vm(
+            current, store=db, provisioner=provisioner
+        )
+        thread = await db.get_thread(thread_id)
+        vm = json.loads(thread["metadata"])["vm"]
+        # A later start on the other path must not take this for a new disk.
+        assert vm["previous_rootdisk"] == {
+            "pvc_uid": disks["PersistentVolumeClaim"],
+            "used": True,
+        }
+        return thread, vm["creation_request_id"]
+
+    async def goes_on(request_id):
+        await db.execute(
+            "UPDATE vm_creation_retries SET next_probe_at=clock_timestamp()"
+            "-interval '1 second' WHERE request_id=$1::uuid AND state<>'settled'",
+            request_id,
+        )
+        await service.reconcile_once()
+        return await db.fetchrow(
+            "SELECT * FROM vm_creation_retries WHERE request_id=$1::uuid", request_id
+        )
+
+    current, request_id = await resumes()
+    volume_is(api, disk, "Lost", source=source)
+    written = list(api.writes)
+    row = await goes_on(request_id)
+    assert (row["state"], row["reason"]) == ("attention", "disk_unusable")
+    assert await read_vm_idle_states(
+        db, owner_kind="thread", owner_ids=[thread_id]
+    ) == {thread_id: {"state": "wake_held", "reason_code": "disk_unusable"}}
+    assert api.writes == written
+
+    # An End needs no volume. Whoever resumes when it is back has the old disk.
+    retirement = await cleaned_retirement(db, current, permanent=False)
+    assert await db.settle_pinned_thread_retirement(
+        thread_id,
+        token=retirement["token"],
+        generation=retirement["generation"],
+        final_status="ended",
+    )
+    volume_is(api, disk, "Bound", source=source)
+    _, again = await resumes()
+    assert again != request_id
+    for _ in range(4):
+        row = await goes_on(again)
+        if row["state"] == "succeeded":
+            break
+    assert row["state"] == "succeeded", dict(row)
+    assert row["observed_pvc_uid"] == original["observed_pvc_uid"]
+    assert disks == {kind: api.read(kind, disk)["metadata"]["uid"] for kind in disks}
+    assert api.writes.count("DataVolume") == written.count("DataVolume")

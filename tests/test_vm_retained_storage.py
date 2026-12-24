@@ -11,7 +11,14 @@ from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 import pytest
 
-from shared.vm_workspace_storage import storage_binding, storage_labels, storage_name
+from shared.vm_workspace_storage import (
+    GENERATION_LABEL,
+    WORKSPACE_LABEL,
+    storage_binding,
+    storage_labels,
+    storage_name,
+)
+from vm_controller.controller import RootdiskUnusable
 from vm_controller.retained_storage import RetainedStorage
 
 
@@ -126,6 +133,93 @@ async def test_handoff_requires_a_durable_fence_and_keeps_the_same_pvc():
     with pytest.raises(RuntimeError):
         await service.delete(first)
     service.controller._delete_captured_rootdisk.assert_not_awaited()
+
+
+def vm_on(value):
+    """A rendered VM that still brings its own rootdisk."""
+    return {
+        "metadata": {"name": "agent-vm"},
+        "spec": {
+            "dataVolumeTemplates": [{"metadata": {"name": "rootdisk"}, "spec": {}}],
+            "template": {"spec": {"volumes": [{"dataVolume": {"name": "rootdisk"}}]}},
+        },
+    }
+
+
+def volume_is(service, value, pvc, phase, *, source="import"):
+    """As Kubernetes and CDI write it: only a clone's DataVolume says ``Failed``."""
+    pvc.status = client.V1PersistentVolumeClaimStatus(phase=phase)
+    failed = phase == "Lost" and source == "clone"
+    service.controller._get_dv.return_value = {
+        "metadata": {"labels": {WORKSPACE_LABEL: value["uid"]}},
+        "status": {"phase": "Failed" if failed else "Succeeded"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["import", "clone"])
+@pytest.mark.parametrize("handed_over", [False, True], ids=["same job", "next job"])
+async def test_a_lost_volume_is_refused_and_leaves_the_disk_free(source, handed_over):
+    value = binding()
+    service, pvc = runtime(value)
+    job = value["owner_id"]
+    await service.claim(value, job)
+    value = {**value, "pvc_uid": pvc.metadata.uid}
+    if handed_over:
+        assert await service.detach(value)
+        value, job = {**value, "generation": 2}, str(uuid4())
+    leases = service.controller.coordination_api
+    before, writes = leases.lease, leases.version
+    volume_is(service, value, pvc, "Lost", source=source)
+    for owner in (job, job, str(uuid4())) if handed_over else (job, job):
+        with pytest.raises(RootdiskUnusable):
+            await service.ensure(vm_on(value), value, owner)
+    # Nobody has taken the disk, so whoever starts first later gets it.
+    assert (leases.lease, leases.version) == (before, writes)
+    service.controller.k8s_client.create_namespaced_custom_object.assert_not_called()
+
+    # The operator brought the volume back.
+    volume_is(service, value, pvc, "Bound", source=source)
+    manifest = vm_on(value)
+    assert await service.ensure(manifest, value, job) == storage_name(value)
+    assert leases.lease.metadata.labels[GENERATION_LABEL] == str(value["generation"])
+    volumes = manifest["spec"]["template"]["spec"]["volumes"]
+    assert volumes == [{"dataVolume": {"name": storage_name(value)}}]
+    service.controller.k8s_client.create_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["Bound", "Pending", "", None])
+async def test_a_claim_that_is_not_lost_is_taken_over(phase):
+    value = binding()
+    service, pvc = runtime(value)
+    volume_is(service, value, pvc, phase)
+    assert await service.ensure(vm_on(value), value, value["owner_id"])
+
+
+@pytest.mark.asyncio
+async def test_a_lost_volume_does_not_stop_a_clean_up():
+    value = binding()
+    service, pvc = runtime(value)
+    await service.claim(value, value["owner_id"])
+    value = {**value, "pvc_uid": pvc.metadata.uid}
+    volume_is(service, value, pvc, "Lost")
+    assert await service.probe(value) == pvc.metadata.uid
+    assert await service.detach(value)
+    assert await service.delete(value) is False
+    service.controller._delete_captured_rootdisk.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_another_claim_is_not_named_as_the_lost_disk():
+    value = binding()
+    service, pvc = runtime(value)
+    await service.claim(value, value["owner_id"])
+    volume_is(service, value, pvc, "Lost")
+    with pytest.raises(RuntimeError, match="PVC identity changed"):
+        await service.ensure(
+            vm_on(value), {**value, "pvc_uid": str(uuid4())}, value["owner_id"]
+        )
 
 
 @pytest.mark.asyncio
