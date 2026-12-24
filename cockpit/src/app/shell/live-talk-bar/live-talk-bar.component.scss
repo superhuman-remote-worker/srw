@@ -172,6 +172,14 @@ p {
     display: none;
   }
 
+  // Without its word a button is as wide as its icon, too narrow for a finger.
+  .mute app-icon,
+  .interrupt app-icon {
+    justify-content: center;
+    width: 24px;
+    font-size: 20px;
+  }
+
   .end,
   .close {
     margin-left: auto;

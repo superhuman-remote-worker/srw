@@ -392,6 +392,7 @@ npm run build
 npm run test:e2e:canvas:no-build
 npm run test:e2e:cloud-review:no-build
 npm run test:e2e:legion:no-build
+npm run test:e2e:live-talk:no-build
 ```
 
 CI runs unit tests alongside a single production build, then runs the browser
