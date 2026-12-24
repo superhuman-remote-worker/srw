@@ -578,15 +578,15 @@ async def _refused_restore_ended_without_its_volume(
     return settled["unpublished_creation"]["restored"]["replaces_uid"]
 
 
-async def _another_claim_has_the_name(
+async def _refuse_a_delete_over_another_claim(
     thread_id: str,
     *,
     backing_id: Any,
-    runtime: str,
+    runtime: Any,
     postgres_db: Any,
     container_provisioner: Any,
-) -> bool:
-    """A claim under the ended Session's name that its End did not keep.
+) -> None:
+    """Refuse while a claim that its End did not keep has the Session's name.
 
     A Delete does not take it away (after a restore from a backup the files
     may be in it), and must not capture it either: the captured UID stays, and
@@ -594,22 +594,25 @@ async def _another_claim_has_the_name(
     """
 
     volume = volume_from_backing(backing_id)
-    if volume is None:
-        return False
+    if volume is None or not runtime:
+        return
     namespace, pvc_uid = volume
     _, other_claim = await container_provisioner.read_saved_volume(
         WorkspaceOwner.session(thread_id), pvc_uid=pvc_uid, namespace=namespace
     )
     if other_claim is None:
-        return False
+        return
     retired = await postgres_db.get_managed_repository_workspace_cleanup_intent(
         thread_id,
         owner_kind="thread",
         scope="workspace_container",
-        runtime_incarnation=runtime,
+        runtime_incarnation=str(runtime),
     )
-    return not isinstance(retired, Mapping) or (
-        str(retired.get("pvc_uid")) != other_claim
+    if isinstance(retired, Mapping) and str(retired.get("pvc_uid")) == other_claim:
+        return
+    raise HTTPException(
+        status_code=503,
+        detail="Settled workspace permanent cleanup is incomplete",
     )
 
 
@@ -1030,6 +1033,23 @@ async def reconcile_stateless_thread_retirement(
             ahead_of_permanent_delete=True,
         )
         volume_missing_for = None
+        preflight_metadata = thread_metadata_object(
+            await postgres_db.get_thread(thread_id) or {}
+        )
+
+    if permanent:
+        # Begin makes a finished End the Delete's, and no Resume is left then.
+        ended = preflight_metadata.get("_stateless_workspace_retirement_settled")
+        if isinstance(ended, Mapping) and (
+            volume_missing_for is not None or "unpublished_creation" not in ended
+        ):
+            await _refuse_a_delete_over_another_claim(
+                thread_id,
+                backing_id=ended.get("backing_id"),
+                runtime=volume_missing_for or ended.get("runtime_incarnation"),
+                postgres_db=postgres_db,
+                container_provisioner=container_provisioner,
+            )
 
     if retained_startup_attention is not None and permanent:
         raise HTTPException(
@@ -1139,17 +1159,14 @@ async def reconcile_stateless_thread_retirement(
                         status_code=503,
                         detail=("Settled workspace runtime authority is unavailable"),
                     )
-                if await _another_claim_has_the_name(
+                # Again: Begin itself may have finished a pending End.
+                await _refuse_a_delete_over_another_claim(
                     thread_id,
                     backing_id=backing_id,
-                    runtime=str(runtime_incarnation),
+                    runtime=runtime_incarnation,
                     postgres_db=postgres_db,
                     container_provisioner=container_provisioner,
-                ):
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Settled workspace permanent cleanup is incomplete",
-                    )
+                )
                 cleanup_intent = (
                     await container_provisioner.prepare_workspace_cleanup_intent(
                         WorkspaceOwner.session(thread_id),

@@ -270,6 +270,7 @@ from shared.operator_pause_hold import (
 )
 from shared.workspace_disk import (
     RESUME_REQUIRED,
+    SavedVolumeUnproven,
     WorkspaceDiskFullReport,
     WorkspaceMemoryKill,
     WorkspaceTermination,
@@ -54223,10 +54224,8 @@ class PostgresDB:
                             )
                             is None
                         ):
-                            # No record proves that this Pod's files are on the
-                            # claim the Session is bound to: a restore armed
-                            # now could never create its Pod.
-                            return False
+                            # A restore armed now could never create its Pod.
+                            raise SavedVolumeUnproven(thread_id)
                         resume_creation_mode = (
                             "restore" if restore_required else "create"
                         )

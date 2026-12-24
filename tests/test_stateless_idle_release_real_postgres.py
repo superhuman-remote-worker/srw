@@ -3962,6 +3962,14 @@ async def test_a_predecessor_with_another_claim_is_refused(
 STORAGE_GONE = (
     "The storage of this Session is gone, so it can't be resumed; start a new Session"
 )
+STORAGE_REPLACED = (
+    "The storage of this Session was replaced, so it can't be resumed. "
+    "Ask an administrator before you delete it."
+)
+STORAGE_UNPROVEN = (
+    "SRW can't confirm that the files of this Session are on its storage, so it "
+    "can't be resumed. Ask an administrator before you delete it."
+)
 STORAGE_UNCHECKED = "The storage of this Session could not be checked. Try again."
 
 
@@ -3986,7 +3994,7 @@ def warnings_about(caplog, case):
     ]
 
 
-async def assert_wake_stopped(database, case):
+async def assert_wake_stopped(database, case, *, reason="volume_missing"):
     """Still asleep, nothing armed, nothing created; the view says why.
     Returns the record of the missing volume."""
     thread = await database.get_thread(case.thread_id)
@@ -3998,10 +4006,7 @@ async def assert_wake_stopped(database, case):
     assert "pod" not in case.cluster.objects
     assert case.cluster.pod_create_calls == 1
     lifecycle = session_container_lifecycle(thread)
-    assert (lifecycle["state"], lifecycle["reason_code"]) == (
-        "waking",
-        "volume_missing",
-    )
+    assert (lifecycle["state"], lifecycle["reason_code"]) == ("waking", reason)
     missing = workspace["restore_volume_missing"]
     assert set(missing) - {"other_claim_uid"} == {"replaces_uid", "at"}
     assert missing["replaces_uid"] == case.pod_uid
@@ -4051,7 +4056,7 @@ async def test_a_replaced_claim_counts_as_missing(
 
     await end_resume.ensure_passes(case, database, limit=3)
 
-    await assert_wake_stopped(database, case)
+    await assert_wake_stopped(database, case, reason="volume_replaced")
     if ended_first:
         assert await end_or_delete(database, case, permanent=False, force=True) == {
             "status": "ended"
@@ -4099,16 +4104,18 @@ async def test_the_warning_names_a_claim_of_the_same_name_with_another_uid(
     lifecycle = session_container_lifecycle(await database.get_thread(case.thread_id))
     assert (lifecycle["state"], lifecycle["reason_code"]) == (
         "waking",
-        "volume_missing",
+        "volume_replaced",
     )
     assert case.cluster.objects["pvc"] is claim
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["taken_away", "own_claim_back"])
 async def test_a_delete_after_a_resume_takes_away_no_claim_that_is_not_the_sessions(
-    database, actor, monkeypatch
+    database, actor, monkeypatch, then
 ):
-    """As after an End: it waits until somebody took that claim away."""
+    """As after an End: it waits until somebody took that claim away, and
+    leaves the Session ended, not deleted."""
     case = await asleep_session(database, actor, monkeypatch, pvc_enabled=True)
     idle_protocol.with_deletable_snapshots(case)
     assert await end_resume.end(case, database) == {"status": "ended"}
@@ -4121,6 +4128,11 @@ async def test_a_delete_after_a_resume_takes_away_no_claim_that_is_not_the_sessi
 
     assert kept.value.status_code == 503
     assert "pvc" in case.cluster.objects
+    if then == "own_claim_back":
+        case.cluster.objects["pvc"].metadata.uid = case.pvc_uid
+        await resume(database, case, actor)
+        await assert_wakes_on_its_volume(database, case)
+        return
     del case.cluster.objects["pvc"]
     assert await end_or_delete(database, case, permanent=True, force=True) == {
         "status": "deleted"
@@ -4227,9 +4239,10 @@ async def test_resume_of_an_ended_session_without_its_claim_answers_409(
         with pytest.raises(HTTPException) as refused:
             await initial.resume_case(database, case, actor)
 
-    assert (refused.value.status_code, refused.value.detail) == (
-        (503, STORAGE_UNCHECKED) if how == "unanswered" else (409, STORAGE_GONE)
-    )
+    assert (refused.value.status_code, refused.value.detail) == {
+        "unanswered": (503, STORAGE_UNCHECKED),
+        "replaced": (409, STORAGE_REPLACED),
+    }.get(how, (409, STORAGE_GONE))
     assert await idle_protocol.rows(database, case) == before
     assert before[0]["status"] == "ended"
     if how == "replaced":
@@ -4238,6 +4251,11 @@ async def test_resume_of_an_ended_session_without_its_claim_answers_409(
             await end_or_delete(database, case, permanent=True)
         assert kept.value.status_code == 503
         assert "pvc" in case.cluster.objects
+        # Refused before anything was written: Resume is still open.
+        assert await idle_protocol.rows(database, case) == before
+        case.cluster.objects["pvc"].metadata.uid = case.pvc_uid
+        await resume(database, case, actor)
+        await assert_wakes_on_its_volume(database, case)
         return
     if how == "deleting":
         # Nothing mounts it: the cluster takes it away.
@@ -4245,6 +4263,28 @@ async def test_resume_of_an_ended_session_without_its_claim_answers_409(
     assert await end_or_delete(database, case, permanent=True) == {"status": "deleted"}
     assert await database.get_thread(case.thread_id) is None
     assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_a_refused_delete_leaves_the_resume_on_a_claim_from_a_backup(
+    database, actor, monkeypatch
+):
+    """Ended while awake: its Resume takes the claim of its name."""
+    case = await end_resume.ready_session(
+        database, actor, monkeypatch, pvc_enabled=True
+    )
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    from_the_backup = str(uuid4())
+    case.cluster.objects["pvc"].metadata.uid = from_the_backup
+    before = await database.get_thread(case.thread_id)
+
+    with pytest.raises(HTTPException) as kept:
+        await end_or_delete(database, case, permanent=True)
+
+    assert kept.value.status_code == 503
+    assert await database.get_thread(case.thread_id) == before
+    await end_resume.resume_until_ready(case, database, actor)
+    assert case.cluster.objects["pvc"].metadata.uid == from_the_backup
 
 
 # The claim goes after the restore was armed, and before a Pod was asked for.
@@ -4550,7 +4590,7 @@ async def test_a_resume_that_could_never_finish_is_refused(
     with pytest.raises(HTTPException) as refused:
         await initial.resume_case(database, case, actor)
 
-    assert refused.value.status_code == 409
+    assert (refused.value.status_code, refused.value.detail) == (409, STORAGE_UNPROVEN)
     assert await idle_protocol.rows(database, case) == before
 
 

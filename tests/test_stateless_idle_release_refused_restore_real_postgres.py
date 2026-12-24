@@ -1223,8 +1223,9 @@ async def test_a_session_ended_through_a_refusal_whose_claim_is_gone_is_deleted(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["taken_away", "own_claim_back"])
 async def test_a_delete_after_a_refusal_takes_away_no_claim_that_is_not_the_sessions(
-    database, actor, monkeypatch
+    database, actor, monkeypatch, then
 ):
     """After a restore from a backup the files may be in that claim."""
     case = await restore_pod_refused(database, actor, monkeypatch, pvc_enabled=True)
@@ -1234,13 +1235,25 @@ async def test_a_delete_after_a_refusal_takes_away_no_claim_that_is_not_the_sess
     }
     idle.lose_the_claim(case, "replaced")
     claim = case.cluster.objects["pvc"]
+    before = await database.get_thread(case.thread_id)
 
     for _ in range(2):
         with pytest.raises(HTTPException) as kept:
             await idle.end_or_delete(database, case, permanent=True)
         assert kept.value.status_code == 503
         assert case.cluster.objects["pvc"] is claim
+        # Refused before anything was written: Resume is still open.
+        assert await database.get_thread(case.thread_id) == before
 
+    if then == "own_claim_back":
+        claim.metadata.uid = case.pvc_uid
+        accept_again(case, monkeypatch)
+        await idle.resume(database, case, actor)
+        passes = await end_resume.ensure_passes(case, database)
+        assert passes[-1].outcome == EnsureOutcome.READY
+        assert case.cluster.objects["pvc"] is claim
+        case.suspension._extract_snapshot.assert_not_awaited()
+        return
     del case.cluster.objects["pvc"]
     assert await idle.end_or_delete(database, case, permanent=True) == {
         "status": "deleted"

@@ -30,9 +30,11 @@ REASON_CLUSTER_REFUSED = "cluster_refused"
 #: A wake whose restore Pod did not start in time (or stopped before it was
 #: ready) was given back and waits for its new Pod.
 REASON_START_TIMED_OUT = "start_timed_out"
-#: A wake stopped before its restore was armed: the volume the files are on
-#: is gone.
+#: A wake asks for no Pod: the volume the files are on is gone.
 REASON_VOLUME_MISSING = "volume_missing"
+#: The same, and another claim has the name of that volume, as after a restore
+#: from a backup: the files may be in it.
+REASON_VOLUME_REPLACED = "volume_replaced"
 #: An idle release held after failing past its point of no return.
 REASON_RELEASE_FAILED = "release_failed"
 #: The same, when its last failure was the snapshot store's.
@@ -116,8 +118,9 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
        released Pod (it did not start in time) is counted and its successor
        has not been accepted yet; when both are counted, the later one; an
        awake Session whose record is still asleep (woken, its restore not
-       armed yet): ``waking``, with the reason ``volume_missing`` once a wake
-       found the volume of that released Pod gone.
+       armed yet): ``waking``. Once a wake found the volume of the released
+       Pod gone, the reason of both is ``volume_missing``, or
+       ``volume_replaced`` when another claim has its name.
     5. None for everything else: a ``ready`` record (also with a leftover
        restore marker), a ``deleted`` one without a restore, ``failed``, a
        first creation.
@@ -180,12 +183,8 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
         if asleep:
             return _view(
                 "waking",
-                reason_code=(
-                    REASON_VOLUME_MISSING
-                    if _volume_is_missing(
-                        workspace, workspace.get("_runtime_incarnation")
-                    )
-                    else None
+                reason_code=_volume_reason(
+                    workspace, workspace.get("_runtime_incarnation")
                 ),
             )
     return None
@@ -210,7 +209,7 @@ def _held_release(record: Any) -> dict[str, Any] | None:
 
 def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
     """Why a restore that is on its way waits: its volume is gone
-    (``volume_missing``), else the later of a counted refusal
+    (:func:`_volume_reason`), else the later of a counted refusal
     (``cluster_refused``) and a counted give-back of a restore Pod that did
     not start in time (``start_timed_out``), or None.
 
@@ -219,10 +218,10 @@ def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
     refusal first.
     """
     creation = workspace.get(_RUNTIME_CREATION_KEY)
-    if isinstance(creation, Mapping) and _volume_is_missing(
-        workspace, creation.get("replaces_uid")
-    ):
-        return REASON_VOLUME_MISSING
+    if isinstance(creation, Mapping):
+        volume_reason = _volume_reason(workspace, creation.get("replaces_uid"))
+        if volume_reason is not None:
+            return volume_reason
     refused = _restore_count(workspace, _RESTORE_REFUSALS_KEY)
     timed_out = _restore_count(workspace, _RESTORE_START_TIMEOUTS_KEY)
     if refused is not None and timed_out is not None:
@@ -243,15 +242,22 @@ def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _volume_is_missing(workspace: Mapping[str, Any], released: Any) -> bool:
-    """A wake of the released Pod ``released`` did not find its volume."""
+def _volume_reason(workspace: Mapping[str, Any], released: Any) -> str | None:
+    """The reason when a wake of the released Pod ``released`` did not find its
+    volume: ``volume_replaced`` when another claim has its name, else
+    ``volume_missing``."""
     missing = workspace.get(_RESTORE_VOLUME_MISSING_KEY)
-    return (
-        isinstance(missing, Mapping)
-        and isinstance(released, str)
-        and bool(released)
-        and missing.get("replaces_uid") == released
-    )
+    if (
+        not isinstance(missing, Mapping)
+        or not isinstance(released, str)
+        or not released
+        or missing.get("replaces_uid") != released
+    ):
+        return None
+    other_claim = missing.get("other_claim_uid")
+    if isinstance(other_claim, str) and other_claim:
+        return REASON_VOLUME_REPLACED
+    return REASON_VOLUME_MISSING
 
 
 def _restore_count(workspace: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
@@ -316,6 +322,7 @@ __all__ = [
     "REASON_START_TIMED_OUT",
     "REASON_STORE_UNREACHABLE",
     "REASON_VOLUME_MISSING",
+    "REASON_VOLUME_REPLACED",
     "projected_idle_release",
     "session_container_lifecycle",
 ]

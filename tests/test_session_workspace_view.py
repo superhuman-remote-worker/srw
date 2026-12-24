@@ -16,6 +16,7 @@ import pytest
 from orchestrator.services.session_workspace_view import (
     REASON_START_TIMED_OUT,
     REASON_VOLUME_MISSING,
+    REASON_VOLUME_REPLACED,
     projected_idle_release,
     session_container_lifecycle,
 )
@@ -279,6 +280,18 @@ def test_a_wake_whose_volume_is_gone_is_waking_with_the_reason(status):
     )
 
 
+def test_another_claim_with_the_name_of_the_volume_has_its_own_reason():
+    assert REASON_VOLUME_REPLACED == "volume_replaced"
+    replaced = _without_its_volume(other_claim_uid=POD_B)
+    assert session_container_lifecycle(replaced) == _view(
+        "waking", reason_code="volume_replaced"
+    )
+    for unreadable in (None, "", 7):
+        assert session_container_lifecycle(
+            _without_its_volume(other_claim_uid=unreadable)
+        ) == _view("waking", reason_code="volume_missing")
+
+
 def test_a_missing_volume_is_not_shown_for_another_pod_or_another_state():
     assert session_container_lifecycle(
         _without_its_volume(replaces_uid=POD_B)
@@ -299,15 +312,21 @@ def test_a_missing_volume_is_not_shown_for_another_pod_or_another_state():
 
 
 @pytest.mark.parametrize("cleared", [False, True])
-def test_an_armed_restore_whose_volume_is_gone_says_so_before_a_refusal(cleared):
-    armed = json.loads(_without_its_volume()["metadata"])["workspace_container"]
+@pytest.mark.parametrize(
+    ("other", "reason"),
+    [({}, "volume_missing"), ({"other_claim_uid": POD_B}, "volume_replaced")],
+)
+def test_an_armed_restore_whose_volume_is_gone_says_so_before_a_refusal(
+    cleared, other, reason
+):
+    armed = json.loads(_without_its_volume(**other)["metadata"])["workspace_container"]
     armed["_runtime_creation"] = _restore_creation(replaces_uid=POD_A)
     armed["restore_refusals"] = {"count": 2, "replaces_uid": POD_A, "last_at": T1}
     if cleared:
         armed.update(status="deleted", _runtime_incarnation=None)
 
     assert session_container_lifecycle(_row("active", armed)) == _view(
-        "waking", reason_code="volume_missing"
+        "waking", reason_code=reason
     )
 
 

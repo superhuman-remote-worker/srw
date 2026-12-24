@@ -3759,12 +3759,14 @@ workspace:
   #     storage class. If that claim is gone or was replaced (a claim restored
   #     from a backup has a new UID and counts as replaced), the workspace
   #     does not come back and no new claim is made: a wake stays waiting and
-  #     the Session says that its volume is gone, Resume of an ended Session
-  #     and of a held job answers 409, and Resume of a Session ended during
-  #     its first start answers 503. To clear it, cancel the job, or end or
-  #     delete the Session and start a new one; after a restore from a backup
-  #     copy the files out of the restored claim first, because deleting a
-  #     sleeping Session may remove it.
+  #     the Session says that its storage is gone or was replaced, Resume of
+  #     an ended Session and of a held job answers 409, and Resume of a
+  #     Session ended during its first start answers 503. To clear it, cancel
+  #     the job, or end or delete the Session and start a new one; after a
+  #     restore from a backup copy the files out of the restored claim first,
+  #     because deleting a sleeping Session may remove it. While another claim
+  #     has the name, deleting an ended Session answers 503: an operator
+  #     removes that claim first.
   # Pinned Sessions (Sessions with their own agent Pod instead of the
   # stateless executors, see agent.stateless) are the exception for now:
   # this value decides for them each time a Pod is made. While it is false,

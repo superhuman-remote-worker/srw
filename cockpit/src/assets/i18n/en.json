@@ -1182,6 +1182,7 @@
         "storeUnavailable": "The snapshot store cannot be reached.",
         "startFailed": "The workspace could not be started. Continue, or send a message, to try again.",
         "volumeMissing": "The storage of this workspace is gone.",
+        "volumeReplaced": "The storage of this workspace was replaced. Ask an administrator before you delete it.",
         "clusterRefused": "The cluster did not accept the workspace; SRW tries again by itself.",
         "releaseFailed": "Saving the workspace failed several times. An administrator may have to look at it; messages you send wait until it works.",
         "storeUnreachable": "The workspace could not be saved because the snapshot store cannot be reached. Please contact your administrator. Messages you send wait until the store is back.",

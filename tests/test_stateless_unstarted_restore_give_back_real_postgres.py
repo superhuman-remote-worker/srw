@@ -493,6 +493,32 @@ async def test_a_claim_that_goes_with_the_pod_given_back_does_not_trap_the_sessi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("out", ["end", "delete"])
+async def test_a_claim_being_deleted_under_an_overdue_pod_does_not_trap_the_session(
+    database, actor, monkeypatch, out
+):
+    """Somebody deletes the claim while the wake's Pod still names it: the
+    cluster keeps it until that Pod is gone."""
+    case = await restore_pod_published(database, actor, monkeypatch, pvc_enabled=True)
+    idle_protocol.with_deletable_snapshots(case)
+    creates = case.cluster.pod_create_calls
+    await past_the_restore_start_deadline(database, case)
+    case.start()
+    claim = case.cluster.objects["pvc"]
+    idle.lose_the_claim(case, "deleting")
+
+    await end_resume.ensure_passes(case, database, limit=3)
+
+    # The Pod was given back, and none was asked for on that claim.
+    await idle.assert_armed_wake_stopped(database, case, creates=creates)
+    assert await idle.unsettled_creations(database, case) == 0
+    del case.cluster.objects["pvc"]
+    await idle.assert_a_way_out(
+        database, case, actor, claim=claim, out=out, creates=creates
+    )
+
+
+@pytest.mark.asyncio
 async def test_polls_before_the_deadline_create_nothing(
     database, actor, monkeypatch, caplog
 ):

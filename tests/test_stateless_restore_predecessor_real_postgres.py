@@ -104,7 +104,9 @@ async def ensure(case, database):
     )
 
 
-async def assert_stopped_without_its_volume(case, database, before):
+async def assert_stopped_without_its_volume(
+    case, database, before, *, reason="volume_missing"
+):
     """The armed restore waits: only the missing volume was recorded."""
     assert await cleanup_rows(database, case.thread_id) == [case.source]
     thread = await database.get_thread(case.thread_id)
@@ -114,7 +116,7 @@ async def assert_stopped_without_its_volume(case, database, before):
     assert metadata == continuation.metadata(before)
     marker = metadata["workspace_container"]["_runtime_creation"]
     assert (marker["mode"], marker["attempted"]) == ("restore", False)
-    assert session_container_lifecycle(thread)["reason_code"] == "volume_missing"
+    assert session_container_lifecycle(thread)["reason_code"] == reason
 
 
 async def assert_cleared(case, database):
@@ -319,7 +321,9 @@ async def test_restore_refuses_lost_retained_pvc_before_any_create(
         monkeypatch.setattr(case.cluster, name, forbidden, raising=False)
     before = await database.get_thread(case.thread_id)
     assert (await ensure(case, database)).outcome == EnsureOutcome.PENDING
-    await assert_stopped_without_its_volume(case, database, before)
+    await assert_stopped_without_its_volume(
+        case, database, before, reason=f"volume_{storage}"
+    )
     assert creates == []
     assert case.cluster.pod_create_calls == 1
     assert "pod" not in case.cluster.objects

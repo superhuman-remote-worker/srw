@@ -56,7 +56,7 @@ from orchestrator.services.thread_retirement import ThreadRetirementOperations
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.runtime.core.loader import canonical_config_name
 from shared.thread_rewind import UnsafeRewind
-from shared.workspace_disk import volume_from_backing
+from shared.workspace_disk import SavedVolumeUnproven, volume_from_backing
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,7 +581,10 @@ async def resume_thread(
                     # from a backup gives that a new UID. Ended from its
                     # sleep, only the same claim proves which files it gets.
                     namespace, saved_volume_uid = saved_volume
-                    saved_volume_state = await container_provisioner.saved_volume_state(
+                    (
+                        saved_volume_state,
+                        other_claim,
+                    ) = await container_provisioner.read_saved_volume(
                         WorkspaceOwner.session(thread_id),
                         pvc_uid=(
                             saved_volume_uid
@@ -590,6 +593,15 @@ async def resume_thread(
                         ),
                         namespace=namespace,
                     )
+                    if other_claim is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "The storage of this Session was replaced, so it "
+                                "can't be resumed. Ask an administrator before "
+                                "you delete it."
+                            ),
+                        )
                     if saved_volume_state == "missing":
                         raise HTTPException(
                             status_code=409,
@@ -629,6 +641,15 @@ async def resume_thread(
                     )
                 thread = await postgres_db.get_thread(thread_id) or locked_thread
                 metadata = thread_metadata_object(thread)
+        except SavedVolumeUnproven as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "SRW can't confirm that the files of this Session are on its "
+                    "storage, so it can't be resumed. Ask an administrator before "
+                    "you delete it."
+                ),
+            ) from exc
         except asyncio.TimeoutError as exc:
             raise HTTPException(
                 status_code=503,

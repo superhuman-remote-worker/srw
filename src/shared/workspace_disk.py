@@ -295,6 +295,13 @@ def volume_from_backing(backing_id: Any) -> tuple[str, str] | None:
         return None
 
 
+class SavedVolumeUnproven(Exception):
+    """No record proves that a Session's files are on the claim it is bound to.
+
+    Raised by the orchestrator's ``PostgresDB.resume_thread``.
+    """
+
+
 def volume_uid_from_backing(backing_id: Any) -> str | None:
     """The UID of that claim (:func:`volume_from_backing`), or None."""
     volume = volume_from_backing(backing_id)
