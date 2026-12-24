@@ -41,6 +41,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     RESTORE_VOLUME_HOLDS,
     RESTORE_VOLUME_REPLACED,
+    VOLUME_REPLACED_MESSAGE,
     arm_git_rebuild_notice,
     bound_namespace,
     hold_restore_for_volume,
@@ -106,14 +107,18 @@ WORKSPACE_VOLUME_GIVEN_UP_MESSAGE = (
 
 
 def _volume_refusal(state: str) -> HTTPException:
-    """The answer of a Resume that cannot go on because of the job's volume
-    (``ContainerProvisioner.read_volume_claim``)."""
+    """The answer of a Resume that cannot go on because of the job's volume:
+    a state of ``ContainerProvisioner.read_volume_claim``, or ``unnamed`` when
+    the job's suspension names no claim to look for."""
     if state == "replaced":
+        return HTTPException(status_code=409, detail=VOLUME_REPLACED_MESSAGE)
+    if state == "unnamed":
         return HTTPException(
             status_code=409,
             detail=(
-                "The storage of this job was replaced, so it can't go on by "
-                "itself. Ask an administrator before you delete it."
+                "The records of this job do not say which storage its files are "
+                "on, so it can't go on by itself. Ask an administrator before "
+                "you delete it."
             ),
         )
     return HTTPException(
@@ -1230,8 +1235,10 @@ class JobControlOperations:
         wake starts from, or, while the Pod of an earlier try is still being
         put back to sleep, of that Pod's creation. Another claim with its
         name (409) may have the files, as after a restore from a backup, and
-        the job is then held for that. One that is being deleted, or that
-        cannot be checked, is a 503. Without a person the job stays held (409).
+        the job is then held for that. A suspension that names no claim (409)
+        never will: only an administrator can find the files. A claim that is
+        being deleted, or that cannot be checked, is a 503. Without a person
+        the job stays held (409).
         """
 
         from orchestrator.services.workspace_lifecycle import WorkspaceOwner
@@ -1243,13 +1250,19 @@ class JobControlOperations:
             owner = WorkspaceOwner.job(job_id)
             context = _job_context(job)
             workspace = context.get("workspace_container") or {}
-            saved = await provisioner.get_settled_workspace_suspension(
+            suspension = await provisioner.get_settled_workspace_suspension(
                 owner,
                 expected_runtime_incarnation=workspace.get("_runtime_incarnation"),
-            ) or await provisioner.get_current_workspace_creation_result(
-                owner, operation_kind="restore"
             )
-            if saved and saved.get("pvc_uid") is not None:
+            saved = (
+                suspension
+                or await provisioner.get_current_workspace_creation_result(
+                    owner, operation_kind="restore"
+                )
+            )
+            if suspension and suspension.get("pvc_uid") is None:
+                state = "unnamed"
+            elif saved and saved.get("pvc_uid") is not None:
                 claim = str(saved["pvc_uid"])
                 state, _ = await provisioner.read_volume_claim(
                     owner, pvc_uid=claim, namespace=bound_namespace(context, claim)
@@ -1275,25 +1288,28 @@ class JobControlOperations:
     async def _refuse_beside_another_volume(
         self, job_id: str, job: Mapping[str, Any]
     ) -> None:
-        """A job that was held for its volume and then cancelled gets a new
-        workspace, but not on another claim that has the name of its own: the
-        end of the job left that one alone."""
+        """A job without a workspace gets a new one, but not on another claim
+        that has the name of its own: the job's end left that one alone, or it
+        came from a backup since.
+
+        Only for the answer: the creation asks again, and takes no such claim
+        (``ContainerProvisioner``). So a claim that cannot be checked here
+        stops nothing.
+        """
 
         from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
         provisioner = self.dependencies.container_provisioner
-        workspace = _job_context(job)["workspace_container"]
+        workspace = _job_context(job).get("workspace_container") or {}
         claim = await self.dependencies.store.get_job_workspace_claim(
             job_id, runtime_incarnation=workspace.get("_runtime_incarnation")
         )
-        if claim is None:
+        if claim is None or provisioner is None:
             return
-        state = "unknown"
-        if provisioner is not None:
-            state, _ = await provisioner.read_volume_claim(
-                WorkspaceOwner.job(job_id), pvc_uid=claim
-            )
-        if state in ("replaced", "unknown"):
+        state, _ = await provisioner.read_volume_claim(
+            WorkspaceOwner.job(job_id), pvc_uid=claim
+        )
+        if state == "replaced":
             raise _volume_refusal(state)
 
     async def _retire_unstarted_workspace(self, job_id: str, runtime: str) -> None:
@@ -2054,13 +2070,7 @@ class JobControlOperations:
             held_on_a_deleted_workspace = _held_restore_of_a_deleted_workspace(
                 job_id, job
             ) and bool(self.dependencies.resume_missing_workspace(job))
-            if held_on_a_deleted_workspace:
-                if (
-                    _job_context(job)[RESTORE_KEY].get("last_error")
-                    in RESTORE_VOLUME_HOLDS
-                ):
-                    await self._refuse_beside_another_volume(job_id, job)
-            else:
+            if not held_on_a_deleted_workspace:
                 wake_queue = await self._queue_for_workspace_wake(
                     job_id,
                     job,
@@ -2087,6 +2097,8 @@ class JobControlOperations:
                 workspace_context_key = self.dependencies.workspace_context_keys[
                     missing_workspace
                 ]
+                if workspace_context_key == "workspace_container":
+                    await self._refuse_beside_another_volume(job_id, job)
                 # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
                 # Git. The S3 snapshot is the primary way a workspace is saved and
                 # restored; this path stays until Git restore is reviewed again. See

@@ -12,6 +12,7 @@ nothing here runs the real one.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,14 +20,20 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from kubernetes.client.rest import ApiException
 
 from orchestrator.services import workspace_suspension as suspension_module
+from orchestrator.services.container_provisioner import (
+    WORKSPACE_CREATION_RESERVATION_ANNOTATION,
+)
+from orchestrator.services.job_assignment import JobAssignmentOperations
 from orchestrator.services.job_workspace_restore_record import reset_restore_hold
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
     WakeResult,
     WakeState,
 )
+from tests import test_b11_job_dispatcher as dispatch_tests
 from tests.test_container_idle_release_real_postgres import (
     _schema_applied,  # noqa: F401
     db as _db_fixture,
@@ -45,11 +52,13 @@ from tests.test_job_end_during_wake_real_postgres import (
     cancel,
     delete,
     end_controls,
+    given_back,
     job_asleep,
     past_the_open_call,
     sweep,
     vanishes,
     wake_stops,
+    wakes,
 )
 from tests.test_job_restore_creation_real_postgres import cleanup_intents_of
 from tests.test_job_workspace_wake_real_postgres import (
@@ -65,8 +74,11 @@ from tests.test_job_workspace_wake_real_postgres import (
     assert_awake,
     assert_held_for_its_volume,
     context_of,
+    creation_reservations,
+    dispatcher_for,
     lose_the_claim,
     person_resumes,
+    restorable,
     restore_reservations,
     resume_for_a_new_workspace,
     step_past_the_restore_backoff,
@@ -80,6 +92,11 @@ from tests.test_job_workspace_wake_real_postgres import (
 db = _db_fixture
 
 HELD_REPLACED = WakeResult(WakeState.HELD, VOLUME_REPLACED)
+STORAGE_NOT_NAMED = (
+    "The records of this job do not say which storage its files are on, so it "
+    "can't go on by itself. Ask an administrator before you delete it."
+)
+LANES = pytest.mark.parametrize("lane", ["pinned", "stateless"])
 WHO = pytest.mark.parametrize("person", [True, False], ids=["person", "nobody"])
 
 
@@ -460,7 +477,12 @@ async def test_a_suspension_that_names_no_claim_of_a_job_on_a_volume_is_held(
     [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert w.claim in warning.getMessage()
     assert "does not name" in warning.getMessage()
-    assert (await refused_resume(db, tmp_path, monkeypatch, w))[0] == 503
+    for person in (True, False):  # asked again, nothing is different
+        assert await refused_resume(db, tmp_path, monkeypatch, w, person=person) == (
+            409,
+            STORAGE_NOT_NAMED,
+        )
+    await assert_held_for_its_volume(db, w)
 
 
 @pytest.mark.asyncio
@@ -520,6 +542,224 @@ async def test_a_cancelled_job_does_not_start_anew_on_the_other_claim(
 
     lose_the_claim(w, "gone")
     assert (await resume_for_a_new_workspace(db, tmp_path, w))["status"] == "queued"
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("ended", ["asleep", "awake"])
+async def test_a_job_that_ended_never_starts_anew_on_another_claim(
+    db, monkeypatch, tmp_path, lane, ended
+):
+    """No wake ever found the other claim: the job was cancelled first, or its
+    own claim went with its end and the other one came from a backup since."""
+    w = await job_asleep(db, monkeypatch, lane=lane, volume=True)
+    controls = await end_controls(db, w, commands_on=lane == "stateless")
+    if ended == "asleep":
+        other = another_claim(w)
+    else:
+        await wakes(db, w, suspension_for(db, w, FakeExtract(db)))
+    await cancel(db, w, controls)
+    await sweep(w)
+    if ended == "awake":
+        assert w.cluster.resources == {}
+        other = str(uuid4())
+        w.cluster.resources["pvc"] = a_claim(w, other)
+
+    for _ in range(2):
+        with pytest.raises(HTTPException) as refused:
+            await resume_for_a_new_workspace(db, tmp_path, w)
+        assert (refused.value.status_code, refused.value.detail) == (
+            409,
+            STORAGE_REPLACED,
+        )
+        await sweep(w)
+
+    assert (await job_row(db, w.job_id))["status"] == "cancelled"
+    assert (await delete(db, w, controls))["status"] == "deleted"
+    assert set(w.cluster.resources) == {"pvc"} and the_claim(w) == other
+
+
+async def assign(db, w):
+    """An administrator gives the job to an agent; it has no workspace."""
+    never = AsyncMock(side_effect=AssertionError("no agent gets this job"))
+    operations = JobAssignmentOperations(
+        SimpleNamespace(
+            store=db,
+            logger=logging.getLogger("assign"),
+            vm_mode=lambda: "external",
+            completion_commands_enabled=lambda: False,
+            guard_completion_control=AsyncMock(),
+            completion_resume_guard_kwargs=lambda: {},
+            prepare_job_workspace_runtime=AsyncMock(
+                return_value=("proceed", await db.get_job(str(w.job_id)), None)
+            ),
+            resume_missing_workspace=lambda job: "sandbox",
+            dispatch_job_to_agent=never,
+            resume_job_on_agent=never,
+            trigger_dispatch=lambda: None,
+        )
+    )
+    return await operations.assign(str(w.job_id), str(uuid4()))
+
+
+async def dispatched(db, w, monkeypatch):
+    """One pass of the real dispatcher, for the job's lane, on a cluster that
+    creates Pods again."""
+    w.restore = restorable(w, monkeypatch)
+    terminates_when_deleted(w)
+    monkeypatch.setattr(w.provisioner, "_in_cluster", True)
+    service = suspension_for(db, w, FakeExtract(db))
+    deps = (await dispatcher_for(db, w, service, monkeypatch)).deps
+    if (await job_row(db, w.job_id))["execution_lane"] == "stateless":
+        deps = dataclasses.replace(
+            deps, auto_assign_enabled=False, stateless_worker_enabled=True
+        )
+    try:
+        await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+    finally:
+        await deps.state.drain()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queued_by", "lane"),
+    [("resume", "pinned"), ("resume", "stateless"), ("assign", "pinned")],
+)
+async def test_a_new_workspace_is_not_made_on_a_claim_that_came_since(
+    db, monkeypatch, tmp_path, caplog, queued_by, lane
+):
+    """What queued the job saw no other claim, or did not look. The creation
+    takes none that is not the job's, so its next end deletes none."""
+    w = await job_asleep(db, monkeypatch, lane=lane, volume=True)
+    controls = await end_controls(db, w, commands_on=lane == "stateless")
+    await cancel(db, w, controls)
+    await sweep(w)
+    assert w.cluster.resources == {}
+    other = str(uuid4())
+    if queued_by == "resume":
+        answer = await resume_for_a_new_workspace(db, tmp_path, w)
+        w.cluster.resources["pvc"] = a_claim(w, other)
+    else:
+        await db.execute("UPDATE jobs SET status='failed' WHERE id=$1", w.job_id)
+        w.cluster.resources["pvc"] = a_claim(w, other)
+        answer = await assign(db, w)
+    assert answer["status"] == "queued"
+
+    with caplog.at_level(logging.WARNING):
+        await dispatched(db, w, monkeypatch)
+
+    assert w.restore.created == [] and the_claim(w) == other
+    row = await job_row(db, w.job_id)
+    assert (row["status"], row["error_message"]) == (
+        "failed",
+        f"Workspace container failed: {STORAGE_REPLACED}",
+    )
+    [warning] = [r for r in caplog.records if "is not made on" in r.getMessage()]
+    assert str(w.job_id) in warning.getMessage()
+
+    await past_the_open_call(db, w)
+    for _ in range(2):
+        await sweep(w)
+    with pytest.raises(HTTPException) as refused:
+        await resume_for_a_new_workspace(db, tmp_path, w)
+    assert (refused.value.status_code, refused.value.detail) == (409, STORAGE_REPLACED)
+    assert (await delete(db, w, controls))["status"] == "deleted"
+    assert set(w.cluster.resources) == {"pvc"} and the_claim(w) == other
+
+
+@pytest.mark.asyncio
+async def test_a_new_workspace_takes_the_claim_its_job_already_has(
+    db, monkeypatch, tmp_path
+):
+    """A creation that was cut off after it made the claim, before it recorded
+    it: the next one goes on with that claim."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    controls = await end_controls(db, w, commands_on=False)
+    await cancel(db, w, controls)
+    await sweep(w)
+    await resume_for_a_new_workspace(db, tmp_path, w)
+    before = await creation_reservations(db, w)
+    api = w.provisioner._core_api
+    create = api.create_namespaced_persistent_volume_claim.side_effect
+
+    def made_and_no_answer(**kwargs):
+        create(**kwargs)
+        api.create_namespaced_persistent_volume_claim.side_effect = create
+        raise ApiException(status=409, reason="AlreadyExists")
+
+    api.create_namespaced_persistent_volume_claim.side_effect = made_and_no_answer
+    await dispatched(db, w, monkeypatch)
+
+    assert [the_claim(w)] == w.new_claims
+    [made] = [r for r in await creation_reservations(db, w) if r not in before]
+    assert w.restore.created == [made[2]]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_that_cannot_be_checked_does_not_stop_a_new_workspace(
+    db, monkeypatch, tmp_path
+):
+    """The creation asks for itself, and still takes no other claim."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    other = another_claim(w)
+    controls = await end_controls(db, w, commands_on=False)
+    await cancel(db, w, controls)
+    await sweep(w)
+    api = w.provisioner._core_api
+    read = api.read_namespaced_persistent_volume_claim.side_effect
+    api.read_namespaced_persistent_volume_claim.side_effect = ApiException(status=500)
+    assert (await resume_for_a_new_workspace(db, tmp_path, w))["status"] == "queued"
+    api.read_namespaced_persistent_volume_claim.side_effect = read
+
+    await dispatched(db, w, monkeypatch)
+
+    assert w.restore.created == [] and the_claim(w) == other
+    assert (await job_row(db, w.job_id))["status"] == "failed"
+
+
+async def a_claim_made_without_a_record(db, w):
+    """A settled creation of the job made the claim that is there now, and was
+    cut off before it recorded that claim. Returns its UID."""
+    [creation] = await restore_reservations(db, w)
+    assert creation["settled_at"] is not None
+    await write_past_the_guards(
+        db,
+        "UPDATE managed_repository_workspace_creation_reservations SET pvc_uid=NULL "
+        "WHERE id=$1",
+        creation["id"],
+    )
+    claim = a_claim(w, str(uuid4()))
+    claim.metadata.annotations = {
+        WORKSPACE_CREATION_RESERVATION_ANNOTATION: str(creation["id"])
+    }
+    w.cluster.resources["pvc"] = claim
+    return claim.metadata.uid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_the_end", "after_the_end"])
+async def test_a_claim_the_job_made_without_a_record_is_its_own(
+    db, monkeypatch, tmp_path, when
+):
+    """The end deletes it, and a Delete does not leave it behind."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    await given_back(db, w, monkeypatch, tmp_path, "created-vanished")
+    controls = await end_controls(db, w, commands_on=False)
+    if when == "before_the_end":
+        made = await a_claim_made_without_a_record(db, w)
+    await cancel(db, w, controls)
+    await sweep(w)
+    assert w.cluster.resources == {}
+
+    if when == "before_the_end":
+        assert w.removed[-1] == ("pvc", made)
+        assert (await delete(db, w, controls))["status"] == "deleted"
+        return
+    made = await a_claim_made_without_a_record(db, w)
+    with pytest.raises(HTTPException) as refused:
+        await delete(db, w, controls)
+    assert refused.value.status_code == 503
+    assert await db.get_job(str(w.job_id)) is not None and the_claim(w) == made
 
 
 @pytest.mark.asyncio

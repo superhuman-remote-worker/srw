@@ -23,7 +23,7 @@ import socket
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal
 from uuid import UUID
 
 import asyncpg
@@ -1798,15 +1798,19 @@ class WorkspaceInstanceManager:
         row: Any,
         *,
         permit: LifecycleActionPermit | None = None,
-    ) -> bool:
-        """Reclaim a terminal job's exact PVC/Service through S36 only."""
+    ) -> Literal["settled", "settled_before"] | None:
+        """Reclaim a terminal job's exact PVC/Service through S36 only.
+
+        ``settled_before``: an earlier call did it, so there was nothing to do,
+        although a claim still has the name. None: not settled yet.
+        """
 
         raw_context = row.get("context") if row is not None else None
         if isinstance(raw_context, str):
             try:
                 raw_context = json.loads(raw_context)
             except (TypeError, ValueError):
-                return False
+                return None
         workspace = (
             raw_context.get("workspace_container")
             if isinstance(raw_context, dict)
@@ -1818,14 +1822,14 @@ class WorkspaceInstanceManager:
             else None
         )
         if not isinstance(runtime, str):
-            return False
+            return None
         try:
             from uuid import UUID
 
             if str(UUID(runtime)) != runtime:
-                return False
+                return None
         except (TypeError, ValueError):
-            return False
+            return None
 
         owner = WorkspaceOwner.job(job_id)
         try:
@@ -1841,9 +1845,11 @@ class WorkspaceInstanceManager:
                 or intent.get("resources_captured_at") is None
                 or intent.get("reclaim_shared_resources") is not True
             ):
-                return False
+                return None
+            if intent.get("result_kind") == "settled":
+                return "settled_before"
             if permit is not None and not await self._permit_external(permit):
-                return False
+                return None
             cleanup = await self._provisioner.reconcile_workspace_cleanup_intent(
                 owner,
                 expected_runtime_incarnation=runtime,
@@ -1851,7 +1857,7 @@ class WorkspaceInstanceManager:
                 respect_end_snapshot_hold=True,
             )
             if permit is not None and not await self._permit_external(permit):
-                return False
+                return None
         except Exception:
             # A committed intent or settlement survives this process. The next
             # sweep must replay it; never fall back to raw Kubernetes deletion.
@@ -1859,8 +1865,10 @@ class WorkspaceInstanceManager:
                 "Terminal workspace cleanup reconciliation failed for job %s",
                 job_id,
             )
-            return False
-        return isinstance(cleanup, WorkspaceCleanupOutcome) and cleanup.settled
+            return None
+        if isinstance(cleanup, WorkspaceCleanupOutcome) and cleanup.settled:
+            return "settled"
+        return None
 
     async def reap_orphans(self) -> int:
         """Backstop reconciliation for already-authorized workspace cleanup.
@@ -2022,7 +2030,7 @@ class WorkspaceInstanceManager:
                     name,
                 )
                 continue
-            reconciled = False
+            reconciled = None
             if self._completion_lifecycle is None:
                 reconciled = await self._reconcile_terminal_job_workspace_resources(
                     job_id, row
@@ -2063,9 +2071,9 @@ class WorkspaceInstanceManager:
                                 job_id, row, permit=permit
                             )
                         )
-                        if reconciled:
+                        if reconciled is not None:
                             permit.complete()
-            if reconciled:
+            if reconciled == "settled":
                 reaped += 1
                 logger.info(
                     "Terminal workspace resources reconciled: %s (job=%s status=%s)",

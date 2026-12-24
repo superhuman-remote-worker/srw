@@ -340,7 +340,7 @@ async def reclaim_job_workspace_history(
                     return _refused(job_id, NO_WORKSPACE_IDENTITY)
                 pvc_uid = absence.pvc_uid
                 if pvc_uid is not None and await db.job_workspace_claim_is_foreign(
-                    job_id, pvc_uid=pvc_uid
+                    job_id, pvc_uid=pvc_uid, made_by=absence.pvc_made_by
                 ):
                     # The job's own claim is gone: the end of the job left
                     # another one that has its name.

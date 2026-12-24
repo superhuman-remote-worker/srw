@@ -135,6 +135,7 @@ from orchestrator.services.managed_repository_process_retirement import (
 from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
 from orchestrator.services.job_workspace_restore_record import (
+    VOLUME_REPLACED_MESSAGE,
     accepted_volume_loss,
     arm_git_rebuild_notice,
     claim_restored_from,
@@ -475,6 +476,9 @@ class WorkspaceTeardownIdentity:
     Pod, PVC, or Service with the same name after a finalizer crash.  S36 keeps
     this fixed-cardinality record in the completion effect intent and every
     destructive call later carries the corresponding UID precondition.
+
+    ``pvc_made_by`` is no identity: the creation the volume claim says it was
+    made by, for ``job_workspace_claim_is_foreign``.
     """
 
     pod_uid: str | None
@@ -484,6 +488,7 @@ class WorkspaceTeardownIdentity:
     pod_ip: str | None = None
     ssh_host_key_fingerprint: str | None = None
     ssh_port: int = 30022
+    pvc_made_by: str | None = field(default=None, compare=False)
 
 
 def _canonical_runtime_uuid(value: Any, *, label: str) -> str:
@@ -4248,6 +4253,26 @@ class ContainerProvisioner:
                     expected_retained_pvc_uid is not None
                     and reservation_pvc_uid != expected_retained_pvc_uid
                 ):
+                    return False
+                if (
+                    owner.kind == "job"
+                    and pvc_status == "reused"
+                    and expected_retained_pvc_uid is None
+                    and await self._claim_is_foreign(owner, reservation_claim)
+                ):
+                    # Taken by its name only. Recorded, it would count as the
+                    # job's own, and go with the job's next end.
+                    logger.warning(
+                        "The workspace of job %s is not made on volume claim "
+                        "%s: it is not the one this job used. After a restore "
+                        "from a backup the job's files may be in it.",
+                        owner.id,
+                        pvc_name,
+                    )
+                    if _creation_reservation.get("operation_kind") == "create":
+                        await self._set_context(
+                            owner, {"error": VOLUME_REPLACED_MESSAGE}
+                        )
                     return False
                 if not await self._record_workspace_creation_resource(
                     owner=owner,
@@ -9078,7 +9103,9 @@ class ContainerProvisioner:
             if recorded_claim not in (None, identity.pvc_uid) and (
                 identity.pvc_uid is None
                 or await self._db.job_workspace_claim_is_foreign(
-                    owner.id, pvc_uid=identity.pvc_uid
+                    owner.id,
+                    pvc_uid=identity.pvc_uid,
+                    made_by=identity.pvc_made_by,
                 )
             ):
                 identity = replace(identity, pvc_uid=recorded_claim)
@@ -13044,6 +13071,7 @@ class ContainerProvisioner:
             )
 
         pvc_uid: str | None = None
+        pvc_made_by: str | None = None
         if pvc_name is not None:
             try:
                 claim = await self._bounded_kubernetes_call(
@@ -13063,6 +13091,8 @@ class ContainerProvisioner:
                     pvc_name=pvc_name,
                     allow_any_storage_class=True,
                 )
+                annotations = getattr(claim.metadata, "annotations", None) or {}
+                pvc_made_by = annotations.get(WORKSPACE_CREATION_RESERVATION_ANNOTATION)
 
         service_uid: str | None
         try:
@@ -13130,6 +13160,7 @@ class ContainerProvisioner:
             pvc_uid=pvc_uid,
             service_uid=service_uid,
             seed_configmap_uid=seed_configmap_uid,
+            pvc_made_by=pvc_made_by,
         )
 
     async def capture_terminal_workspace_identity(

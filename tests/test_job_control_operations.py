@@ -1312,6 +1312,7 @@ async def test_resume_maps_a_workspace_authority_race_to_409_without_db_text(
             "managed_repository_workspace_authority_envelope_immutable"
         )
     )
+    store.get_job_workspace_claim = AsyncMock(return_value=None)
     operations = _operations(tmp_path, store=store)
     operations.dependencies.resume_missing_workspace.return_value = "container"
 
@@ -1339,6 +1340,7 @@ async def test_resume_leaves_other_check_violations_to_the_app_handlers(
     store.prepare_stateless_job_for_workspace_resume = AsyncMock(
         side_effect=_authority_violation("project_deletion_in_progress")
     )
+    store.get_job_workspace_claim = AsyncMock(return_value=None)
     operations = _operations(tmp_path, store=store)
     operations.dependencies.resume_missing_workspace.return_value = "container"
 
@@ -1518,6 +1520,7 @@ def _job_whose_workspace_is_gone(
 
 def _resume_of_a_missing_workspace(tmp_path: Path, missing: str = "container"):
     store = MagicMock()
+    store.get_job_workspace_claim = AsyncMock(return_value=None)
     store.shed_workspace_context = AsyncMock(return_value=True)
     store.queue_job_for_resume = AsyncMock(return_value=True)
     operations = _operations(tmp_path, store=store)

@@ -100,6 +100,12 @@ RESTORE_VOLUME_MISSING = "workspace volume is gone"
 #: of the job's own, as after a restore from a backup. The files may be in it:
 #: nobody goes on without them by a Resume.
 RESTORE_VOLUME_REPLACED = "workspace volume was replaced"
+#: What a person is told of such a claim: by a Resume, or as the error of the
+#: job whose new workspace was not made on it.
+VOLUME_REPLACED_MESSAGE = (
+    "The storage of this job was replaced, so it can't go on by itself. "
+    "Ask an administrator before you delete it."
+)
 #: The holds that ask where the job's volume is, before anything goes on.
 RESTORE_VOLUME_HOLDS = frozenset({RESTORE_VOLUME_MISSING, RESTORE_VOLUME_REPLACED})
 #: ``last_error`` of a restore whose new Pod was not created.
@@ -647,6 +653,7 @@ __all__ = [
     "RESTORE_VOLUME_HOLDS",
     "RESTORE_VOLUME_MISSING",
     "RESTORE_VOLUME_REPLACED",
+    "VOLUME_REPLACED_MESSAGE",
     "WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY",
     "accepted_volume_loss",
     "arm_git_rebuild_notice",

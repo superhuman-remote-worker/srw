@@ -2900,6 +2900,59 @@ class TestReapOrphans:
         container._delete_service.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("commands", [False, True])
+    async def test_a_cleanup_that_was_settled_before_is_not_counted_again(
+        self, caplog, commands
+    ):
+        """A finished job's claim name can stay in use: another claim, put
+        back from a backup, has it. Every tick lists that claim."""
+        mgr, container, _, _, db = _make_manager(
+            pods=[],
+            job_rows={"jdone": _terminal_job_row()},
+            completion_commands_enabled=commands,
+        )
+        self._wire_pvcs(container, [_make_pvc("pvc-workspace-jdone", "jdone")])
+        prepare = container.prepare_workspace_cleanup_intent.side_effect
+        results = iter([None, "settled", "settled"])
+
+        async def prepared(*args, **kwargs):
+            intent = await prepare(*args, **kwargs)
+            return {**intent, "result_kind": next(results)}
+
+        container.prepare_workspace_cleanup_intent.side_effect = prepared
+        conn = db.acquire.return_value.__aenter__.return_value
+        fetchrow = conn.fetchrow.side_effect
+
+        async def claiming(sql, *args):
+            if "UPDATE jobs" in sql and "RETURNING" in sql:
+                return {"id": args[0], "context": {}}
+            return await fetchrow(sql, *args)
+
+        conn.fetchrow.side_effect = claiming
+
+        with (
+            patch(
+                "orchestrator.services.lifecycle.workspace_manager.asyncio.to_thread",
+                side_effect=_fake_to_thread,
+            ),
+            patch.object(
+                LifecycleActionPermit,
+                "complete",
+                autospec=True,
+                side_effect=LifecycleActionPermit.complete,
+            ) as complete,
+            caplog.at_level(logging.INFO),
+        ):
+            counted = [await mgr.reap_orphans() for _ in range(3)]
+
+        assert counted == [1, 0, 0]
+        # Every pass gives the job's controls free again.
+        assert complete.call_count == (3 if commands else 0)
+        lines = [r.getMessage() for r in caplog.records]
+        assert len([m for m in lines if "resources reconciled" in m]) == 1
+        assert len([m for m in lines if "cleanup reconciler settled" in m]) == 1
+
+    @pytest.mark.asyncio
     async def test_terminal_row_without_runtime_receipt_is_retained(self):
         mgr, container, _, _, _ = _make_manager(
             pods=[],

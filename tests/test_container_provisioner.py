@@ -2697,6 +2697,9 @@ class _CreationReservationDBDouble:
     def _init_creation_reservation(self):
         self._creation_reservation = None
 
+    async def job_workspace_claim_is_foreign(self, job_id, *, pvc_uid, made_by=None):
+        return False  # no record of the job names another claim
+
     async def reserve_managed_repository_workspace_creation(self, owner_id, **kwargs):
         claimant = kwargs["claimant"]
         if self._creation_reservation is None:
