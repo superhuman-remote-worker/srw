@@ -58,6 +58,8 @@ class CascadeFactory:
             (stage.base_url, stage.max_talks)
             for stage in (settings.stt, settings.llm, settings.tts)
         )
+        #: The one a test in text asks.
+        self.talking = (settings.llm.base_url, settings.llm.max_talks)
 
     @property
     def name(self) -> str:
@@ -88,6 +90,18 @@ class CascadeFactory:
         return instructions_fit(
             prompt + instructions, llm.context_window, answer_tokens(llm)
         )
+
+    def written(self, instructions: str, greeting: str = ""):
+        """This voice for a test in text (``tryouts.py``)."""
+        from voice_gateway.engines.cascade.written import WrittenTalk
+
+        return WrittenTalk(self.settings, instructions=instructions, greeting=greeting)
+
+    def quick(self, instructions: str, voice: str = ""):
+        """One look at each of its servers (``tryouts.py``)."""
+        from voice_gateway.engines.cascade.quick import QuickCheck
+
+        return QuickCheck(self.settings, instructions=instructions, voice=voice)
 
     def __call__(self):
         from voice_gateway.engines.cascade.engine import CascadeEngine

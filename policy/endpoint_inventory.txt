@@ -230,6 +230,8 @@ GET    /api/experts                                                             
 POST   /api/experts                                                                     pat=admin           gated:require_approved_user
 POST   /api/experts/import                                                              pat=admin           gated:require_approved_user
 POST   /api/experts/reload                                                              pat=admin           admin:_require_admin
+GET    /api/experts/voice-tests                                                         pat=jobs:read       gated:require_approved_user
+POST   /api/experts/voice-tests                                                         pat=admin           gated:require_approved_user
 DELETE /api/experts/{expert_id}                                                         pat=admin           gated:require_approved_user
 GET    /api/experts/{expert_id}                                                         pat=jobs:read       gated:require_approved_user
 PUT    /api/experts/{expert_id}                                                         pat=admin           gated:require_approved_user
