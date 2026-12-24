@@ -187,15 +187,17 @@ describe('standingErrors', () => {
 });
 
 describe('what the server says too', () => {
-  const python = readFileSync('../src/orchestrator/services/live/instructions.py', 'utf8');
+  const server = (file: string) => readFileSync(`../src/${file}`, 'utf8');
 
   it('counts to the same number', () => {
-    const [, tokens, each] = /^MAX_INSTRUCTION_CHARS = ([\d_]+) \* (\d+)$/m.exec(python)!;
+    const [, tokens, each] = /^MAX_INSTRUCTION_CHARS = ([\d_]+) \* (\d+)$/m.exec(
+      server('orchestrator/services/live/instructions.py'),
+    )!;
     expect(MAX_VOICE_TEXT).toBe(Number(tokens.replace(/_/g, '')) * Number(each));
   });
 
   it('knows GPT-Live by the same beginning of a name', () => {
-    const [, prefix] = /^GPT_LIVE_MODEL_PREFIX = "([^"]+)"$/m.exec(python)!;
+    const [, prefix] = /^GPT_LIVE_MODEL_PREFIX = "([^"]+)"$/m.exec(server('shared/runtime/live/say_now.py'))!;
     expect(isGptLive(` ${prefix.toUpperCase()}-9`)).toBe(true);
     expect(isGptLive(`my-${prefix}`)).toBe(false);
     expect(isGptLive(null)).toBe(false);

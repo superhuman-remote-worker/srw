@@ -482,7 +482,7 @@ connectors:
     # GPT-Live answers the SIP call; the pod accepts it when SRW hands the
     # session over, holds the session's sideband, journals it and serves the
     # job's voice subagent. Needs servicePods.enabled and a live_voice
-    # catalog model (llm.seed: an OpenAI endpoint plus a gpt-live-1 row with
+    # catalog model (llm.seed: an OpenAI endpoint plus a gpt-live-1.2 row with
     # capabilities [live_voice], or a profile of SRW's own voice gateway on
     # the customer's phone system: voiceGateway). CI stamps tag and digest.
     gptLiveSip:

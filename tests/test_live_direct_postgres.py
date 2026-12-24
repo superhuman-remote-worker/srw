@@ -25,11 +25,12 @@ from orchestrator.services.live import direct as direct_talk
 from orchestrator.services.live import retire
 from orchestrator.services.live.ledger import usage_event
 from orchestrator.services.live.instructions import (
-    GPT_LIVE_IDLE_INSTRUCTION,
     WAITING_INSTRUCTION,
     GPT_LIVE_RULES,
+    IDLE_INSTRUCTION,
     LIVE_VOICE_RULES,
 )
+from shared.runtime.live.say_now import say_now
 from tests._fake_gpt_live import FakeGptLive
 from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
     BRIEFING,
@@ -193,7 +194,10 @@ class TestStart:
         assert (greeting["type"], greeting["role"]) == ("message", "developer")
         [part] = greeting["content"]
         assert part["type"] == "input_text"
-        assert part["text"].startswith("Greet the caller now with exactly these words")
+        assert part["text"].startswith("Begin immediately and say exactly: ")
+        assert part["text"].endswith(" Then pause and listen.")
+        [handoff] = direct.pod.handoffs
+        assert handoff["greeting_instruction"] == part["text"]
 
     @pytest.mark.asyncio
     async def test_the_pod_gets_a_talk_that_runs_already(self, direct):
@@ -211,9 +215,9 @@ class TestStart:
             "model": MODEL,
             "transport": "webrtc",
             "accept": {"instructions": "", "voice": None},
-            "greeting_instruction": "",
-            "idle_instruction": GPT_LIVE_IDLE_INSTRUCTION,
-            "waiting_instruction": WAITING_INSTRUCTION,
+            "greeting_instruction": handoff["greeting_instruction"],
+            "idle_instruction": say_now(IDLE_INSTRUCTION, MODEL),
+            "waiting_instruction": say_now(WAITING_INSTRUCTION, MODEL),
             "texts": handoff["texts"],
             "limits": {"max_duration_s": 900, "no_job_fallback_s": 8},
             "transfer_target": None,
@@ -225,8 +229,9 @@ class TestStart:
         kept = row["handoff"]
         assert "pool heating" in kept["accept"].pop("instructions")
         assert datetime.fromisoformat(kept["accepted_at"]) == accepted_at
-        for key in ("provider_session_id", "transport", "greeting_instruction"):
+        for key in ("provider_session_id", "transport"):
             assert kept[key] == handoff[key]
+        assert handoff["greeting_instruction"] and kept["greeting_instruction"] == ""
         assert kept["transfer_target"] is None
 
     @pytest.mark.asyncio

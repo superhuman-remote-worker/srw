@@ -451,10 +451,13 @@ async def test_the_sql_reads_what_the_gate_needs(databases):  # noqa: F811
 
     talk = str(talks[own])
     ((row,),) = await _rows(app, gate.session_sql(talk))
-    assert json.loads(row) == {
+    session = json.loads(row)
+    assert session.pop("attached_at") > 1_700_000_000, "seconds since 1970"
+    assert session == {
         "status": "active",
         "job_id": str(own),
         "attached": True,
+        "accepted_at": None,
         "close_reason": None,
         "error": None,
         "seconds": 12.5,

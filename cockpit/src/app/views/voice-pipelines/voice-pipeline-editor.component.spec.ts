@@ -8,6 +8,7 @@ import fixture from '../../core/models/fixtures/voice-models.json';
 import {OwnVoiceEngine, VoiceChoices, VoiceDocument, VoiceItem} from '../../core/models/voice.model';
 import {ApiService} from '../../core/services/api.service';
 import {ModelService} from '../../core/services/model.service';
+import {ViewModeService} from '../../core/services/view-mode.service';
 import {UserService} from '../../core/services/user.service';
 import {VoicePipelineEditorComponent} from './voice-pipeline-editor.component';
 
@@ -25,7 +26,7 @@ const OWN: OwnVoiceEngine = {
 };
 const OWN_ITEM = {resource: {...STORED, spec: {runtime: {adapter: 'srw/v1', config: {config: {driver: 'live' as const, live: {engine: OWN}}}}}}};
 
-function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: VoiceDocument; models?: string[]; loading?: boolean; choices?: VoiceChoices | null; warnings?: string[]; shared?: boolean; admin?: boolean; owner?: string} = {}) {
+function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: VoiceDocument; models?: string[]; loading?: boolean; choices?: VoiceChoices | null; warnings?: string[]; shared?: boolean; admin?: boolean; asUser?: boolean; owner?: string} = {}) {
   const api = {
     getProjects: vi.fn().mockReturnValue(of([{id: 'p-1', name: 'Hotel', user_role: 'editor'}])),
     getResource: vi.fn().mockReturnValue(of({...ITEM, ...opts.item})),
@@ -47,6 +48,7 @@ function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: Vo
     {provide: Router, useValue: router},
     {provide: ActivatedRoute, useValue: {snapshot: {paramMap: convertToParamMap(opts.uid ? {uid: opts.uid} : {})}}},
     {provide: UserService, useValue: {currentUser: signal({id: USER, is_admin: !!opts.admin}), currentUserId: signal(USER)}},
+    {provide: ViewModeService, useValue: {effectiveMode: signal(opts.asUser ? 'me' : 'all')}},
     {provide: TranslocoService, useValue: {
       getActiveLang: () => 'en',
       translate: (key: string, args?: object) => key + (args ? `:${Object.values(args).join('/')}` : ''),
@@ -291,6 +293,8 @@ describe('VoicePipelineEditorComponent', () => {
     ['an admin shares it', {admin: true}, 'x-1', false],
     ['an admin changes a shared one of somebody else', {admin: true, shared: true, owner: 'somebody', item: OTHERS}, 'x-1', false],
     ["an admin shares somebody else's private one without changing it", {admin: true, owner: 'somebody', item: OTHERS}, 'x-1', true],
+    ['an admin who views SRW as a user is a user', {admin: true, asUser: true}, null, false],
+    ['… and may take back their own', {admin: true, asUser: true, shared: true}, 'x-1', true],
     ['somebody who only uses it', {shared: true, owner: 'somebody', item: OTHERS}, null, true],
     ['one in the shared place says it by its place', {admin: true, shared: true, item: {resource: {...STORED, metadata: {...STORED.metadata, scope: {kind: 'Catalog' as const, name: 'shared'}}}}}, null, false],
     ['one that a project definition keeps', {admin: true, shared: true, item: {managedBy: 'm-1'}}, null, true],

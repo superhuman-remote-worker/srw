@@ -21,7 +21,11 @@ from typing import Any
 
 from agent.subagents.live import live_entry_name, voice_briefing
 from orchestrator.services.config_resolver import resolve_config
-from orchestrator.services.live.instructions import LIVE_VOICE_RULES, live_voice_of
+from orchestrator.services.live.instructions import (
+    LIVE_VOICE_RULES,
+    greeting_instruction,
+    live_voice_of,
+)
 from shared.runtime.core.loader import (
     deep_merge,
     get_project_root,
@@ -293,7 +297,7 @@ def record(name: str) -> dict[str, Any]:
             "entry": voice.entry,
             "voice": voice.voice,
             "voice_named": voice.voice_named,
-            "greeting_instruction": voice.greeting_instruction,
+            "greeting_instruction": greeting_instruction(voice.greeting, None),
             "fallback": voice.fallback,
             "instructions": voice.instructions.replace(
                 LIVE_VOICE_RULES, "<SRW's rules>"

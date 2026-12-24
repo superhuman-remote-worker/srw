@@ -40,6 +40,8 @@ async def live_session_config(db: Any, job: dict[str, Any]) -> dict[str, Any] | 
         "session_id": str(session["id"]),
         "connector_id": connector_id,
         "provider_session_id": session["provider_session_id"],
+        # Which engine speaks: it decides how a text to say at once is worded.
+        "model": session.get("model") or "",
         "endpoint_url": endpoint or "",
     }
     async with db.acquire() as conn:

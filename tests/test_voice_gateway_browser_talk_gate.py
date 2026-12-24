@@ -107,6 +107,9 @@ class Stand:
     }
 
     async def call(self, method: str, path: str, body=None, headers=None):
+        if path == "/api/admin/providers/defaults/live-voices":
+            backup = {"name": "Spare 7741"} if self.fault == "has-a-backup" else None
+            return 200, {"live_voice": None, "live_voice_fallback": backup}
         if path == "/api/auth/me":
             return 200, {"user": {"id": str(uuid.uuid4())}}
         if path.endswith("/live-sessions"):
@@ -466,6 +469,25 @@ async def test_every_phase_passes_against_the_real_gateway(monkeypatch):
     assert set(gate.PHASES) - here == {"gateway-gone", "phone", "real"}
     runs = await asyncio.gather(*(finished(monkeypatch, group) for group in groups))
     assert [run.failed for run in runs] == [[]] * len(groups)
+
+
+@pytest.mark.asyncio
+async def test_an_installation_with_a_backup_voice(monkeypatch, capsys):
+    """It goes on when the gate's voice fails, so ``stage`` cannot see the failure."""
+    run = await finished(monkeypatch, "stage", "has-a-backup")
+    assert run.failed == ["the run got through"] and run.talks == []
+    assert "Spare 7741" in capsys.readouterr().out
+    # A whole run says so and goes on without the phase.
+    options = ("--only", "", "--advertise-host", "192.168.1.20")
+    async with stand_in(monkeypatch, *options, fault="has-a-backup") as (run, _):
+        await run.start()
+        try:
+            await run.preflight()
+        finally:
+            await run.stop()
+    assert "stage" not in run.chosen_phases() and "greeting" in run.chosen_phases()
+    assert "left out: stage" in (said := capsys.readouterr().out)
+    assert "Spare 7741" in said and run.failed == []
 
 
 FAULTS = {

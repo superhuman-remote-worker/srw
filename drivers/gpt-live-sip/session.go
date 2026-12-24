@@ -68,8 +68,9 @@ type handoff struct {
 	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
 	Accept     acceptance `json:"accept"`
 	// What the call is accepted with when the engine refuses Accept.
-	Backup   *backupVoice `json:"backup,omitempty"`
-	Greeting string       `json:"greeting_instruction"`
+	Backup *backupVoice `json:"backup,omitempty"`
+	// A page's voice got it with the create; here it is for greetingAgainDue.
+	Greeting string `json:"greeting_instruction"`
 	// What the quiet-line watch sends (empty: no nudge).
 	Idle string `json:"idle_instruction"`
 	// What is said about a question while the job is still on its way (empty,
@@ -119,7 +120,7 @@ func (h *handoff) normalize(cfg *config) bool {
 		return false
 	}
 	if h.page() {
-		h.TransferTarget, h.Greeting, h.Backup = "", "", nil
+		h.TransferTarget, h.Backup = "", nil
 		return true
 	}
 	if h.TransferTarget == "" {
@@ -186,7 +187,12 @@ type session struct {
 	// and a wake-up for a new sideband or the start.
 	started         bool
 	assistantSpeech int
-	greetWake       chan struct{}
+	// Whether anybody has spoken, and when and on which sideband the engine
+	// said that it has started (greetingAgainDue).
+	spoken    bool
+	startedAt time.Time
+	startedOn *websocket
+	greetWake chan struct{}
 	// The quiet-line watch's inputs: when the line last had speech, a
 	// delegation or an append (at first the accept); when the sideband that
 	// reports them was attached; the delegations the back office has answered;
@@ -424,14 +430,14 @@ func (s *session) markStarted() {
 // again, and a sideband change during the window cancels the re-prompt,
 // because speech in the gap may have gone unseen (duplicate greeting, I6).
 func (s *session) greet() {
-	greetID, retryID := "srw_greeting_"+s.h.SessionID, "srw_greeting_retry_"+s.h.SessionID
+	greetID, retryID := "srw_greeting_"+s.h.SessionID, s.greetingRetryID()
 	cfg := s.d.cfg
 	var greetedOn, failedOn *websocket
 	var greetedAt time.Time
 	spoken := 0
 	for {
 		s.mu.Lock()
-		if !s.active() || s.view.AcceptedAt == nil || strings.TrimSpace(s.h.Greeting) == "" {
+		if !s.active() || s.view.AcceptedAt == nil || strings.TrimSpace(s.h.Greeting) == "" || s.h.page() {
 			s.mu.Unlock()
 			return
 		}
@@ -574,6 +580,7 @@ func (s *session) handleEvent(raw map[string]any) {
 		s.markStarted()
 		s.lastActivity = s.d.clock.Now()
 		if strings.TrimSpace(str(e["text"])) != "" {
+			s.spoken = true
 			if e["speaker"] == "assistant" {
 				s.assistantSpeech++
 			} else {
@@ -582,6 +589,7 @@ func (s *session) handleEvent(raw map[string]any) {
 		}
 	case "other":
 		if e["wire_type"] == "session.started" {
+			s.startedAt, s.startedOn = s.d.clock.Now(), s.ws
 			s.markStarted()
 		}
 	case "usage":
@@ -705,6 +713,7 @@ func (s *session) monitor() {
 			nudgeID = "srw_idle_" + s.h.SessionID + "_" + strconv.Itoa(s.nudgeSeq+1)
 		}
 		early, coming := s.earlyQuestions(now)
+		silent := s.greetingAgainDue(now)
 		s.mu.Unlock()
 		if hangup {
 			s.hangUp(maxID, "max_duration", nil)
@@ -715,6 +724,13 @@ func (s *session) monitor() {
 		if again != "" {
 			s.closeTalk(again)
 		}
+		if silent {
+			if err := s.sendRecorder(w, "instructions", s.h.Greeting, "", s.greetingRetryID()); err == nil {
+				s.d.log("greeting_retry_sent", map[string]any{"session_id": s.h.SessionID})
+			} else if err != errUnavailable {
+				w.close()
+			}
+		}
 		if len(early) > 0 && s.speakOfEarlyQuestions(w, early, coming) != nil {
 			w.close()
 		}
@@ -722,6 +738,27 @@ func (s *session) monitor() {
 			s.nudge(w, nudgeID)
 		}
 	}
+}
+
+// pageGreetingRetry is how long after the engine's start a page's voice may be
+// silent before it is asked to greet once more. The first word came 1.1 to 2.8 s
+// after the start in our talks with GPT-Live; a page that connects slowly hears it
+// later.
+const pageGreetingRetry = 6 * time.Second
+
+func (s *session) greetingRetryID() string { return "srw_greeting_retry_" + s.h.SessionID }
+
+// greetingAgainDue reports, under s.mu, whether the voice of a page's talk has
+// left out the greeting it got with the create, which GPT-Live sometimes does. It
+// is asked once more, and never when anybody has spoken or words may have been
+// missed: a new sideband, or a talk taken over from another driver, whose
+// handoff has no greeting.
+func (s *session) greetingAgainDue(now time.Time) bool {
+	wait := s.d.cfg.greetingRetry
+	if !s.h.page() || wait <= 0 || strings.TrimSpace(s.h.Greeting) == "" || s.sent[s.greetingRetryID()] {
+		return false
+	}
+	return !s.spoken && s.startedOn != nil && s.startedOn == s.ws && now.Sub(s.startedAt) >= max(wait, pageGreetingRetry)
 }
 
 // jobWait is how long after the talk began the job may take to join before the
@@ -874,7 +911,7 @@ func (s *session) idleHangupDue(now time.Time) bool {
 	if limit <= 0 || s.ws == nil || s.lastActivity.IsZero() || s.sent[s.idleHangupID()] || s.sent["srw_max_duration_"+s.h.SessionID] {
 		return false
 	}
-	if strings.TrimSpace(s.h.Greeting) != "" && !s.sent["srw_greeting_"+s.h.SessionID] {
+	if strings.TrimSpace(s.h.Greeting) != "" && !s.h.page() && !s.sent["srw_greeting_"+s.h.SessionID] {
 		return false
 	}
 	if n := len(s.delegationOrder); n > 0 && !s.answered[s.delegationOrder[n-1]] {

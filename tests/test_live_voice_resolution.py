@@ -22,11 +22,12 @@ from orchestrator.services.live.admission import (
 )
 from orchestrator.services.live.instructions import (
     DEFAULT_GREETING_INSTRUCTION,
-    GPT_LIVE_RULES,
+    GPT_LIVE_1_RULES,
     LIVE_VOICE_RULES,
     MAX_INSTRUCTION_CHARS,
     LiveVoiceError,
     build_live_voice,
+    greeting_instruction,
     session_instructions,
     talk_model,
 )
@@ -144,7 +145,7 @@ class TestThePromptInTwoParts:
         assert f"\n\n## How you speak\n{CALM.prompt}\n\n" in calm
         assert calm.replace(CALM.prompt, BRISK.prompt) == brisk
         assert calm.replace(f"## How you speak\n{CALM.prompt}\n\n", "") == silent
-        assert (GPT_LIVE_RULES in calm) == (line == "gpt-live-1")
+        assert (GPT_LIVE_1_RULES in calm) == (line == "gpt-live-1")
 
     def test_a_voice_without_a_prompt_does_not_inherit_the_one_before(self):
         own = {**_HOTEL_VOICE["live"], "engine": CALM.engine, "prompt": CALM.prompt}
@@ -162,7 +163,7 @@ class TestThePromptInTwoParts:
             "Room 12 is closed.",
             f"## How you speak\n{CALM.prompt}",
             LIVE_VOICE_RULES,
-            GPT_LIVE_RULES,
+            GPT_LIVE_1_RULES,
             "The guest is in the lobby.",
             "## Date and time",
         ]
@@ -275,12 +276,15 @@ class TestTheHandoff:
 class TestTheDefaultGreeting:
     def test_it_says_that_an_ai_speaks(self):
         voice = build_live_voice("voice", {"live": {}})
-        assert voice.greeting_instruction == DEFAULT_GREETING_INSTRUCTION
+        assert voice.greeting == ""
+        assert greeting_instruction("", None) == DEFAULT_GREETING_INSTRUCTION
         assert "you are an AI assistant" in DEFAULT_GREETING_INSTRUCTION
         blank = build_live_voice("voice", {"live": {"greeting": " "}})
-        assert blank.greeting_instruction == DEFAULT_GREETING_INSTRUCTION
+        assert blank.greeting == ""
 
     def test_an_experts_own_greeting_stays(self):
         voice = build_live_voice("voice", {"live": {"greeting": "Workshop, hello."}})
-        assert "Workshop, hello." in voice.greeting_instruction
-        assert DEFAULT_GREETING_INSTRUCTION not in voice.greeting_instruction
+        assert voice.greeting == "Workshop, hello."
+        assert DEFAULT_GREETING_INSTRUCTION not in greeting_instruction(
+            voice.greeting, None
+        )

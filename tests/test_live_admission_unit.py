@@ -13,6 +13,7 @@ import contextlib
 import importlib.util
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,7 +49,8 @@ from orchestrator.services.live.instructions import (
     CALL_TIME_CHARS,
     DEFAULT_FALLBACK,
     DEFAULT_VOICE,
-    GPT_LIVE_IDLE_INSTRUCTION,
+    GPT_LIVE_1_IDLE_INSTRUCTION,
+    GPT_LIVE_1_RULES,
     GPT_LIVE_RULES,
     IDLE_INSTRUCTION,
     LIVE_VOICE_RULES,
@@ -75,11 +77,13 @@ from orchestrator.services.live.instructions import (
     with_engine_rules,
 )
 from orchestrator.services.live.pods import LivePodClient, LivePodError, pod_endpoint
+from orchestrator.services.live.tryout import _handoff as voice_test_handoff
 from orchestrator.services.manifest_execution_snapshot import (
     SNAPSHOT_FORMAT,
     SRW_ADAPTER,
 )
 from shared.runtime.core.subagent_roster import LiveEntryError
+from shared.runtime.live.say_now import say_now
 from shared.runtime.live.contract import MAX_APPEND_CHARS, SessionStatus
 
 # Predates restricted models: grants resolve as an admin's (checks nothing).
@@ -104,7 +108,7 @@ def _voice(**overrides: Any) -> LiveVoice:
     values = {
         "entry": "voice",
         "instructions": "INSTRUCTIONS",
-        "greeting_instruction": "GREET",
+        "greeting": "GREET",
         "voice": "cedar",
         "fallback": "FALLBACK",
     }
@@ -153,11 +157,14 @@ class TestSessionInstructions:
         ):
             text = session_instructions(persona, "F" * MAX_INSTRUCTION_CHARS, entry="v")
         # Room stays for the engine's rules and the date the handoff adds.
-        reserve = len("\n\n") + len(GPT_LIVE_RULES) + CALL_TIME_CHARS
+        # Which version of GPT-Live speaks is known later: the longer rules count.
+        longest = max(len(GPT_LIVE_1_RULES), len(GPT_LIVE_RULES))
+        reserve = len("\n\n") + longest + CALL_TIME_CHARS
         assert len(text) == MAX_INSTRUCTION_CHARS - reserve
         assert text.endswith(LIVE_VOICE_RULES)
-        full = with_call_time(with_engine_rules(text, "gpt-live-1"))
-        assert len(full) <= MAX_INSTRUCTION_CHARS
+        for model in ("gpt-live-1", "gpt-live-1.2"):
+            full = with_call_time(with_engine_rules(text, model))
+            assert len(full) <= MAX_INSTRUCTION_CHARS
         assert any("Truncating the facts" in r.getMessage() for r in caplog.records)
 
     def test_facts_within_the_budget_are_kept_whole(self, caplog):
@@ -212,8 +219,36 @@ class TestBriefing:
 
 
 class TestEngineRules:
-    """GPT-Live delegates only through ``<|SpawnThinking|>``; the gateway's
-    LLM would read the token as text (receptionist_expert T9/T10)."""
+    """How a voice hands a question over (receptionist_expert T9/T10): gpt-live-1
+    with a token, later versions of GPT-Live in plain words, as OpenAI's guide has
+    it. The gateway's LLM would read the token as text."""
+
+    #: The words are measured: a change needs new talks with the real voice.
+    WITH_THE_TOKEN = (
+        "## Delegating\n"
+        "You delegate by generating <|SpawnThinking|>. Saying that you are checking "
+        "does not\nstart the check: only <|SpawnThinking|> does.\n"
+        "Generate <|SpawnThinking|> before any answer that depends on the back "
+        "office, in the\nsame turn as your short sentence that you are checking. "
+        "Never say that you are\nchecking without it, and do not guess the result "
+        "while you wait.\n"
+    )
+    IN_PLAIN_WORDS = (
+        "## Delegating\n"
+        "Saying that you are checking does not start the check: only delegating to "
+        "the backend does.\n"
+        "Delegate to the backend before any answer that depends on the back office, "
+        "in the\nsame turn as your short sentence that you are checking. Never say "
+        "that you are\nchecking without delegating, and do not guess the result "
+        "while you wait.\n"
+    )
+    QUIET_WITH_THE_TOKEN = (
+        "Begin immediately: The line has been quiet for a while. If you told the "
+        "caller you would check something and have not generated <|SpawnThinking|> "
+        "for it yet, generate it now. Otherwise say one short sentence: ask whether "
+        "the caller is still there, or briefly repeat your last question. Then "
+        "pause and listen."
+    )
 
     @pytest.mark.parametrize(
         "model, gpt_live",
@@ -228,25 +263,68 @@ class TestEngineRules:
     def test_which_lines_are_gpt_live(self, model, gpt_live):
         assert is_gpt_live(model) is gpt_live
 
-    def test_a_gpt_live_line_gets_the_delegation_rules_after_srw_s(self):
-        text = with_engine_rules(f"P\n\n{LIVE_VOICE_RULES}", "gpt-live-1")
-        assert text.endswith(GPT_LIVE_RULES)
-        assert text.index("## Rules") < text.index("## Delegating")
-        assert "<|SpawnThinking|>" in GPT_LIVE_RULES
+    @pytest.mark.parametrize(
+        "model", ["gpt-live-1", " GPT-Live-1 ", "gpt-live-1-2026-10-07"]
+    )
+    def test_gpt_live_1_delegates_with_its_token(self, model):
+        text = with_engine_rules(f"P\n\n{LIVE_VOICE_RULES}", model)
+        assert text == f"P\n\n{LIVE_VOICE_RULES}\n\n{self.WITH_THE_TOKEN}"
+        assert idle_instruction(model) == self.QUIET_WITH_THE_TOKEN
+
+    @pytest.mark.parametrize(
+        "model",
+        ["gpt-live-1.1", " GPT-Live-1.2 ", "gpt-live-1.2-2026-12-09", "gpt-live-10"],
+    )
+    def test_every_other_version_is_told_in_plain_words(self, model):
+        text = with_engine_rules(f"P\n\n{LIVE_VOICE_RULES}", model)
+        assert text == f"P\n\n{LIVE_VOICE_RULES}\n\n{self.IN_PLAIN_WORDS}"
+        assert idle_instruction(model) == say_now(IDLE_INSTRUCTION, model)
+        assert idle_instruction(model).startswith("Begin immediately: The line has")
+
+    @pytest.mark.parametrize("line, voices", [("1", "1.2"), ("1.2", "1")])
+    def test_the_rules_are_those_of_the_version_that_speaks(self, line, voices):
+        """A page's talk has its voice's version, a phone call its line's, whoever
+        speaks or goes on as the backup; a voice's test has the voice's."""
+        engine = {"model": f"gpt-live-{voices}", "voice": "ash"}
+        voice = build_live_voice("voice", {"live": {"engine": engine}})
+        call = _admission_for(_connector(model=f"gpt-live-{line}"))
+        call.voice = call.spare = voice
+        page = replace(call, direct=MagicMock(), spare=None)
+        on_the_phone = handoff_body(call, JOB)
+        for body, version, told in (
+            (on_the_phone, line, on_the_phone["idle_instruction"]),
+            (on_the_phone["backup"], line, on_the_phone["idle_instruction"]),
+            *(
+                (body, voices, body["idle_instruction"])
+                for body in (
+                    handoff_body(page, JOB),
+                    voice_test_handoff(voice, engine["model"]),
+                )
+            ),
+        ):
+            assert body["model"] == f"gpt-live-{version}"
+            rules = self.WITH_THE_TOKEN if version == "1" else self.IN_PLAIN_WORDS
+            assert f"\n\n{rules}\n\n## Date" in body["accept"]["instructions"]
+            token = "<|SpawnThinking|>"
+            assert (token in told) == (version == "1")
+            assert (token in body["accept"]["instructions"]) == (version == "1")
 
     def test_another_engine_gets_none(self):
         assert with_engine_rules("P", "cascade-gpu-rocm") == "P"
         assert "SpawnThinking" not in IDLE_INSTRUCTION
 
     def test_the_idle_instruction_per_engine(self):
-        assert idle_instruction("gpt-live-1") == GPT_LIVE_IDLE_INSTRUCTION
+        assert GPT_LIVE_1_IDLE_INSTRUCTION in idle_instruction("gpt-live-1")
         assert idle_instruction("cascade-gpu-rocm") == IDLE_INSTRUCTION
-        assert "<|SpawnThinking|>" in GPT_LIVE_IDLE_INSTRUCTION
 
     def test_the_idle_instructions_are_steering_not_exact_words(self):
         # An append with "exactly" and quotes is spoken verbatim by the
         # gateway (prompt.exact_words); the pod clips appends.
-        for text in (IDLE_INSTRUCTION, GPT_LIVE_IDLE_INSTRUCTION, WAITING_INSTRUCTION):
+        for text in (
+            IDLE_INSTRUCTION,
+            GPT_LIVE_1_IDLE_INSTRUCTION,
+            WAITING_INSTRUCTION,
+        ):
             assert "exactly" not in text.lower()
             assert len(text) <= MAX_APPEND_CHARS
 
@@ -330,13 +408,22 @@ class TestCallTime:
 
 class TestGreeting:
     def test_exact_wording(self):
-        assert greeting_instruction("Hi there.") == (
+        assert greeting_instruction("Hi there.", "cascade-gpu-rocm") == (
             'Greet the caller now with exactly these words, then listen: "Hi there."'
+        )
+        assert greeting_instruction("Hi there.", "gpt-live-1.2") == (
+            'Begin immediately and say exactly: "Hi there." Then pause and listen.'
         )
 
     def test_a_greeting_over_the_append_budget_is_refused(self):
         with pytest.raises(LiveVoiceError, match="exact-wording budget"):
-            greeting_instruction("g" * MAX_GREETING_CHARS)
+            build_live_voice("voice", _entry(greeting="g" * MAX_GREETING_CHARS))
+
+    @pytest.mark.parametrize("model", ["cascade-gpu-rocm", "gpt-live-1.2"])
+    def test_the_longest_greeting_fits_an_append(self, model):
+        longest = "g" * (MAX_GREETING_CHARS - 62)
+        assert build_live_voice("voice", _entry(greeting=longest)).greeting == longest
+        assert len(greeting_instruction(longest, model)) <= MAX_APPEND_CHARS
 
     def test_the_budget_is_the_append_budget(self):
         assert MAX_GREETING_CHARS == MAX_APPEND_CHARS
@@ -351,13 +438,13 @@ class TestBuildLiveVoice:
         assert voice.instructions == session_instructions(
             "You are the desk.", "Open 9-5."
         )
-        assert voice.greeting_instruction == greeting_instruction(GREETING)
+        assert voice.greeting == GREETING
 
     def test_greeting_and_texts_are_stripped(self):
         voice = build_live_voice(
             "voice", _entry(greeting=f"  {GREETING}  ", persona="  P  ", facts=" F ")
         )
-        assert voice.greeting_instruction == greeting_instruction(GREETING)
+        assert voice.greeting == GREETING
         assert voice.instructions.startswith("P\n\n## Facts\nF\n\n")
 
     def test_voice_and_fallback_from_the_entry(self):
@@ -702,7 +789,7 @@ class TestFrozenLiveVoice:
             _frozen_agent({"subagents": {"roster": {"voice": {"live": live}}}})
         )
         assert voice.entry == "voice"
-        assert "Hello, this is Example's AI assistant." in voice.greeting_instruction
+        assert "Hello, this is Example's AI assistant." in voice.greeting
         assert "Example is open Monday to Friday." in voice.instructions
         assert "You are the receptionist" in voice.instructions
         assert voice.voice == "marin"
@@ -1048,10 +1135,12 @@ class TestHandoffBody:
                 ),
                 "voice": "cedar",
             },
-            "greeting_instruction": "GREET",
-            "idle_instruction": GPT_LIVE_IDLE_INSTRUCTION,
-            "waiting_instruction": WAITING_INSTRUCTION,
-            "texts": {"fallback": "FALLBACK"},
+            "greeting_instruction": greeting_instruction("GREET", "gpt-live-1"),
+            "idle_instruction": say_now(GPT_LIVE_1_IDLE_INSTRUCTION, "gpt-live-1"),
+            "waiting_instruction": say_now(WAITING_INSTRUCTION, "gpt-live-1"),
+            "texts": {
+                "fallback": "Begin immediately: FALLBACK. Then pause and listen."
+            },
             "limits": {"max_duration_s": 900, "no_job_fallback_s": 8},
             "transfer_target": None,
         }
@@ -1078,7 +1167,7 @@ class TestHandoffBody:
         body = handoff_body(_admission_for(), JOB)
         instructions = body["accept"]["instructions"]
         assert instructions.startswith(
-            f"INSTRUCTIONS\n\n{GPT_LIVE_RULES}\n\n## Date and time\n"
+            f"INSTRUCTIONS\n\n{GPT_LIVE_1_RULES}\n\n## Date and time\n"
         )
         assert "The next two weeks: " in instructions
 

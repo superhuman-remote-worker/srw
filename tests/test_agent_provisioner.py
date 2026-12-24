@@ -2646,8 +2646,8 @@ class TestProvisionImage:
 
         assert await p.busy_agent_count_for_image(CUSTOM) == 3
 
-        sql, image = conn.fetchval.await_args.args
-        assert image == CUSTOM
+        sql, image, reported_job = conn.fetchval.await_args.args
+        assert (image, reported_job) == (CUSTOM, "reported_job_id")
         assert "status = 'processing'" in sql
 
     @pytest.mark.asyncio

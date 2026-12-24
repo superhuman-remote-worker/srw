@@ -111,10 +111,15 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
   with the engine directly, the orchestrator created it, and the driver joins
   one that is running. It attaches as to a phone call and does the same work,
   except:
-  - There is no accept and no greeting; both are in the create. The handoff
-    leaves `accept.instructions` empty. A driver from before page talks needs
-    them for a phone call and answers `invalid_handoff`, so it never accepts a
-    page talk. A driver of today refuses a transport it does not know, and
+  - There is no accept, and the first greeting is in the create. The handoff has
+    it too (`greeting_instruction`): when neither side has a transcript 6 seconds
+    after `session.started` (or `greeting_retry_ms`, if that is longer; 0 turns it
+    off), the driver sends it once, as `srw_greeting_retry_{session}`, with the
+    log event `greeting_retry_sent`. It does not after a sideband reconnect or an
+    adoption, because words may have been missed.
+  - The handoff leaves `accept.instructions` empty. A driver from before page talks
+    needs them for a phone call and answers `invalid_handoff`, so it never accepts
+    a page talk. A driver of today refuses a transport it does not know, and
     `/readyz` lists those it takes (`transports`).
   - It ends with `session.close` on the sideband, for the maximum duration, the
     end after silence and the job's hang-up (409 `not_active` while there is no

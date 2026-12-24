@@ -26,7 +26,7 @@ from orchestrator.security import access
 from orchestrator.services.live import pods, start
 from orchestrator.services.live.inbound import start_inbound
 from orchestrator.services.live.instructions import (
-    GPT_LIVE_RULES,
+    GPT_LIVE_1_RULES,
     LIVE_VOICE_RULES,
     MAX_BRIEFING_CHARS,
     MAX_INSTRUCTION_CHARS,
@@ -303,7 +303,7 @@ class TestTheVoiceOfAJob:
         assert calm.text != quick.text
         assert calm.text.replace(CALM, QUICK) == quick.text
         assert f"## How you speak\n{CALM}\n\n{LIVE_VOICE_RULES}" in calm.text
-        assert (GPT_LIVE_RULES in calm.text) is (model == GPT)
+        assert (GPT_LIVE_1_RULES in calm.text) is (model == GPT)
 
     @pytest.mark.asyncio
     async def test_a_voice_without_a_prompt_does_not_inherit_the_one_before(self, room):

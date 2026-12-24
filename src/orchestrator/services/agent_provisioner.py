@@ -28,6 +28,7 @@ from shared.image_identity import ImageObservation
 from shared.runtime.core.loader import canonical_config_name
 from shared.tls_trust import TrustCaSource
 
+from orchestrator.database.postgres import REPORTED_JOB_METADATA_KEY
 from orchestrator.services.agent_pod_entrypoint import (
     agent_exec_command,
     validate_config_name,
@@ -2389,7 +2390,8 @@ class AgentProvisioner:
             return 0
 
     async def busy_agent_count_for_image(self, image: str) -> int:
-        """Count registered agents running ``image`` that hold a processing job.
+        """Count registered agents running ``image`` that hold a processing job
+        or still work on one that was deleted.
 
         Such a pod is live but cannot take another job, so dispatch subtracts
         it from :meth:`active_count_for_image` before deciding whether a
@@ -2401,9 +2403,13 @@ class AgentProvisioner:
             async with self._db.acquire() as conn:
                 count = await conn.fetchval(
                     "SELECT COUNT(DISTINCT a.id) FROM agents a "
-                    "JOIN jobs j ON j.assigned_agent_id = a.id "
-                    "WHERE a.image = $1 AND j.status = 'processing'",
+                    "LEFT JOIN jobs j ON j.assigned_agent_id = a.id "
+                    "AND j.status = 'processing' "
+                    "WHERE a.image = $1 AND (j.id IS NOT NULL OR ("
+                    "a.status = 'working' AND a.current_job_id IS NULL "
+                    "AND a.metadata->>$2::text IS NOT NULL))",
                     image,
+                    REPORTED_JOB_METADATA_KEY,
                 )
                 return int(count or 0)
         except Exception as e:
