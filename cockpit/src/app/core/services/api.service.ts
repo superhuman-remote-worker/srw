@@ -151,7 +151,7 @@ import {
   ManifestApplyResult, ResourceDocument, ResourceItem, WorkspaceBinding, WorkspaceTemplateItem,
   WorkspaceTemplateItems, WorkspaceTemplateSpec,
 } from '../models/workspace-template.model';
-import {Voice, VoiceChoices, VoiceUse} from '../models/voice.model';
+import {Voice, VoiceChoices, VoiceLive, VoiceTalkStart, VoiceUse} from '../models/voice.model';
 import {
   ConnectorDriverMatrix,
   RegisterConnectorDriverRequest,
@@ -2982,6 +2982,14 @@ export class ApiService {
   getVoiceChoices(projectIds: readonly string[] = []): Observable<VoiceChoices> {
     const params = new HttpParams({fromObject: {project_id: projectIds}});
     return this.http.get<VoiceChoices>(`${this.baseUrl}/live/voice-models`, {params});
+  }
+
+  /**
+   * Starts a talk with a voice as it stands in its form. `offer` is this page's
+   * WebRTC offer, for GPT-Live. A refusal names the `field` it is about.
+   */
+  startVoiceTalk(live: VoiceLive, offer?: string): Observable<VoiceTalkStart> {
+    return this.http.post<VoiceTalkStart>(`${this.baseUrl}/experts/voice-tests/talk`, {live, ...(offer ? {offer} : {})});
   }
 
   /** The automations and experts that name a voice; null from a server that

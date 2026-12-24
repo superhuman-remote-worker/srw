@@ -97,9 +97,12 @@ export function toVoice(value: VoiceFormValue, stored?: VoiceDocument): VoiceDoc
   else delete annotations[DESCRIPTION];
   doc.metadata.annotations = annotations;
   const prompt = value.prompt.trim();
+  const {test} = doc.spec.runtime.config.config.live;
   doc.spec.runtime.config.config.live = {
     ...(prompt ? {prompt} : {}),
     engine: storedEngine(value),
+    // The form does not show it yet.
+    ...(test ? {test} : {}),
   };
   return doc;
 }

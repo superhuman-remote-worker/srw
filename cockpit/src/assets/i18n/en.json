@@ -4287,6 +4287,47 @@
       "turns": "Pauses and interruptions",
       "sentences": "Fixed sentences",
       "sentencesInfo": "What the voice says word for word, without asking a model."
+    },
+    "talk": {
+      "title": "Talk with it",
+      "hint": "Talk with the voice as it stands in this form, saved or not. No job starts: when the voice asks the agent, a prepared answer comes back. The seconds go on your account like those of any talk.",
+      "name": "Test of this voice",
+      "start": "Start the talk",
+      "again": "Talk again",
+      "notice": "You are talking to an AI assistant. This is a test: no job starts, and nothing that is said is kept.",
+      "changed": "The form has changed since this talk began. Start a new one to hear it.",
+      "empty": "Say something. How long an answer took stands under it.",
+      "first": "First sound after {{time}} s",
+      "answer": "Answer after {{time}} s, {{wait}} s of it are the test's wait",
+      "asked": "Asked the agent",
+      "alone": "Answered by itself",
+      "why": "Why?",
+      "stage": {
+        "turn": "Until it was clear that you had finished",
+        "hearing": "of it, recognising the words",
+        "model": "Talking model, to its first words",
+        "voice": "Speech model, to its first sound",
+        "page": "On top: this page and your loudspeaker"
+      },
+      "seconds": "{{time}} s",
+      "measuredHere": "GPT-Live does not say what an answer waited for. This page took the times itself, right to about a tenth of a second.",
+      "ended": {
+        "expired": "The test has reached its longest time. Start a new one to go on.",
+        "close_requested": "SRW ended the test.",
+        "test_ended": "The test has ended because a call needed the voice."
+      },
+      "failed": {
+        "not_accepted": "The voice gateway did not take the talk. Try again in a moment.",
+        "transport_unknown": "This voice connects in a way this Cockpit does not know. Reload the page and try again."
+      },
+      "refused": {
+        "test_running": "This voice gateway already runs a test. Try again when it is over; it takes five minutes at most.",
+        "no_voice_tests": "This voice gateway cannot try a voice out yet. An administrator has to update it.",
+        "no_pipeline": "No voice gateway here can speak with three models of your choice. An administrator has to update it.",
+        "no_live_voice_model": "The voice's model is missing, switched off or has no key. An administrator can check it under Admin → Models.",
+        "offer_required": "This voice needs a newer Cockpit. Reload the page and try again.",
+        "webrtc_unavailable": "This voice cannot be talked to from a page: its provider would let the page change its instructions."
+      }
     }
   },
   "cloudRoot": {
@@ -6820,6 +6861,7 @@
     "interrupt": "Interrupt",
     "end": "End",
     "cancel": "Cancel",
+    "again": "Try again",
     "showTranscript": "Show transcript",
     "hideTranscript": "Hide transcript",
     "transcriptEmpty": "Nothing was said yet.",

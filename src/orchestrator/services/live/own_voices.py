@@ -16,11 +16,16 @@ from typing import Any, Iterable, Mapping
 
 from orchestrator.services.live.exchange import line_engine
 from orchestrator.services.live.gateway import GatewayRefused, VoiceGatewayClient
-from orchestrator.services.live.instructions import LIVE_VOICE_RULES, with_call_time
+from orchestrator.services.live.instructions import (
+    LIVE_VOICE_RULES,
+    is_gpt_live,
+    with_call_time,
+)
 from orchestrator.services.live.voice_models import OwnVoice, VoiceRefused, own_voice
 from orchestrator.services.live.voices import known_as, voice_blocks
 from shared.live_voice import Refused, build_push
 from shared.live_voice.engine import instructions_fit
+from shared.runtime.core.model_access import model_allowed
 from shared.runtime.live.live_block import NOT_SENT_KEY, find_live_entry, has_stages
 
 #: The ability (``pipeline`` in the gateway's answer) a voice of its own needs.
@@ -47,6 +52,48 @@ async def ready_gateway(
             "installed in it."
         )
     return engine
+
+
+async def gateways_here(
+    db: Any, grants: Mapping[str, Any] | None
+) -> list[list[dict[str, Any]]]:
+    """The voice gateways of this installation, each as the catalog rows of its
+    installed voices that the caller may use."""
+    found: dict[str, list[dict[str, Any]]] = {}
+    for row in await db.list_models(
+        capabilities=["live_voice"], provider_kind="endpoint", enabled_only=True
+    ):
+        if not is_gpt_live(row["model_id"]) and model_allowed(row["model_id"], grants):
+            found.setdefault(str(row["provider_ref"]), []).append(row)
+    return list(found.values())
+
+
+async def a_gateway_for_own_voices(
+    db: Any,
+    gateway: VoiceGatewayClient,
+    *,
+    label: str,
+    grants: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Any gateway here that takes a voice of its own, for a voice that is tried
+    out without a line, or :class:`VoiceRefused`."""
+    away = None
+    for installed in await gateways_here(db, grants):
+        engine, _problem = await line_engine(db, installed[0]["model_id"])
+        if engine is None:
+            continue
+        try:
+            if (await gateway.about(engine)).own_voices >= OWN_VOICE:
+                return engine
+        except GatewayRefused as exc:
+            away = _told(label, exc)
+    raise away or VoiceRefused(
+        f"{label} is made of three models of its own, and no voice gateway here can "
+        "take one (Admin → Models). Update the gateway, or choose a voice that is "
+        "installed in it.",
+        status=409,
+        code="no_pipeline",
+    )
 
 
 async def freeze_own_voice(db: Any, agent: dict[str, Any]) -> None:
@@ -169,8 +216,10 @@ def _too_long(label: str, own: OwnVoice) -> str:
 
 __all__ = [
     "OWN_VOICE",
+    "a_gateway_for_own_voices",
     "expert_voice_warnings",
     "freeze_own_voice",
+    "gateways_here",
     "give_own_voice",
     "no_room_for",
     "ready_gateway",

@@ -952,6 +952,7 @@ async def test_models_lists_the_profiles_as_live_voice(running):
     assert response.status == 200
     assert await response.json() == {
         "object": "list",
+        "tests": 1,
         "data": [
             {
                 "id": "scripted",

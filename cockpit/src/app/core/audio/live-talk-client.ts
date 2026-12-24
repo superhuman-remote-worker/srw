@@ -49,11 +49,15 @@ const READY_MS = 10_000;
 
 /** The direct way: how long the offer waits for the network's addresses. */
 const GATHER_MS = 1_500;
+/** The direct way: how long the connection may take, which is there within a second or not at all. */
+const CONNECT_MS = 6_000;
 /** The direct way: how long an end has to get across before the connection goes. */
 const LEAVE_MS = 15_000;
 /** The direct way: a voice as loud as this is heard, and quiet for this long it pauses. */
 const HEARD = 0.005;
 const PAUSE_MS = 600;
+/** The direct way: the person speaks when they are this much louder than their room. */
+const ABOVE_ROOM = 3;
 
 /** What the start answers: how the sound travels. */
 export type LiveTalkTransport =
@@ -161,7 +165,15 @@ export interface LiveTalkOptions {
   onLevel?: (level: { input: number; voice: number }) => void;
   /** Something failed and the talk goes on. */
   onProblem?: (problem: LiveTalkProblem) => void;
-  /** Every message this file does not know, as it came. */
+  /**
+   * The voice begins to sound. `waitedMs` is this page's part of the wait: from
+   * the first sound's arrival here until the loudspeaker plays it.
+   */
+  onVoice?: (began: { waitedMs: number }) => void;
+  /**
+   * Every message without a callback of its own, as it came: a gateway's `timing`,
+   * and on the direct way `session.delegation.created`, the voice asking the agent.
+   */
   onMessage?: (message: Record<string, unknown>) => void;
   onEnd?: (end: LiveTalkEnd) => void;
 }
@@ -175,7 +187,8 @@ export interface LiveTalkOptions {
  * In:  ArrayBuffer (the voice's PCM16), 'flush', 'stop', {mute}; {direct} when
  *      the voice comes in as sound, at the second input, and then {hush}.
  * Out: ArrayBuffer (20 ms of the microphone), {played, input, voice} every
- *      50 ms and when the voice's sound runs out, {flushed}. `played` and
+ *      50 ms and when the voice's sound runs out, {began} when it begins to
+ *      play, the ms its first sound has waited, {flushed}. `played` and
  *      `flushed` count samples of the voice's sound that went to the output.
  *      Directly: {input, voice, heard} every 50 ms, `heard` = also while hushed.
  */
@@ -295,6 +308,7 @@ class LiveTalk extends AudioWorkletProcessor {
     const down = this.down;
     if (!this.playing && down.got > down.at) {
       this.playing = (down.got - down.at) / WIRE >= this.gather || this.waited >= this.gather;
+      if (this.playing) this.port.postMessage({began: this.waited * 1000});
       this.waited += length / sampleRate;
     }
     let ranOut = false;
@@ -349,11 +363,23 @@ type WorkletMessage =
   | ArrayBuffer
   | { played: number; input: number; voice: number }
   | { input: number; voice: number; heard: number }
+  | { began: number }
   | { flushed: number };
 
 export class LiveTalkClient {
   /** The voice as a track, with `output: 'track'`. There from the start on. */
   voiceTrack: MediaStreamTrack | null = null;
+  /**
+   * The direct way: when the person was last heard while the voice was quiet, on
+   * the clock of `performance.now()`. With `onVoice` a page can tell how long an
+   * answer took, to about a tenth of a second.
+   */
+  heardAt: number | null = null;
+
+  /** How this talk's sound travels, once its start has said it. */
+  get transportType(): LiveTalkTransport['type'] | null {
+    return this.transport?.type ?? null;
+  }
 
   private phase: 'new' | 'starting' | 'talking' | 'over' = 'new';
   private context: AudioContext | null = null;
@@ -382,6 +408,8 @@ export class LiveTalkClient {
   private state: LiveTalkState | null = null;
   private sounding = false;
   private quietMs = 0;
+  /** How loud the person's room is by itself. */
+  private room = 1;
   private hushed = false;
   /** The voice asked the agent and has made no sound since. */
   private asked = false;
@@ -639,7 +667,7 @@ export class LiveTalkClient {
     });
     open.catch(() => undefined);
     await this.unlessCancelled(peer.setRemoteDescription({ type: 'answer', sdp: answer }));
-    await this.within(READY_MS, open, 'connection_failed');
+    await this.within(CONNECT_MS, open, 'connection_failed');
   }
 
   private async connect(transport: LiveTalkTransport & { type: 'websocket' }): Promise<void> {
@@ -727,6 +755,7 @@ export class LiveTalkClient {
       case 'session.delegation.created':
         this.asked = true;
         this.derive();
+        this.options.onMessage?.(event);
         break;
       case 'error': {
         const { code, message } = (event['error'] ?? {}) as Record<string, unknown>;
@@ -753,13 +782,19 @@ export class LiveTalkClient {
     this.options.onTranscript?.(this.said);
   }
 
-  /** The next 50 ms of the voice: whether it speaks, and whether it paused. */
-  private follow(heard: number): void {
+  /** The next 50 ms of both: whether the voice speaks, and whether it paused. */
+  private follow(heard: number, input: number): void {
     if (heard > HEARD) {
       this.quietMs = 0;
-      if (!this.sounding) this.asked = false;
-      this.sounding = true;
+      if (!this.sounding) {
+        this.asked = false;
+        this.sounding = true;
+        this.began(0);
+      }
     } else {
+      // The quietest moments are the room. It may get louder, but slowly.
+      this.room = Math.min(input, Math.max(this.room, 1e-4) * 1.01);
+      if (input > Math.max(HEARD, ABOVE_ROOM * this.room)) this.heardAt = performance.now();
       this.quietMs += 50;
       if (this.sounding && this.quietMs >= PAUSE_MS) {
         this.sounding = false;
@@ -777,6 +812,12 @@ export class LiveTalkClient {
     this.derive();
   }
 
+  private began(waitedMs: number): void {
+    const { baseLatency = 0, outputLatency = 0 } = this.context ?? {};
+    const outputMs = (baseLatency + outputLatency) * 1000;
+    this.options.onVoice?.({ waitedMs: Math.round(waitedMs + outputMs) });
+  }
+
   private derive(): void {
     if (this.phase !== 'talking') return;
     const audible = this.sounding && !this.hushed;
@@ -792,7 +833,9 @@ export class LiveTalkClient {
       if (this.phase === 'talking') this.sendSound(data);
     } else if ('heard' in data) {
       this.options.onLevel?.({ input: data.input, voice: data.voice });
-      this.follow(data.heard);
+      this.follow(data.heard, data.input);
+    } else if ('began' in data) {
+      this.began(data.began);
     } else if ('flushed' in data) {
       this.playedMs = toMs(data.flushed);
       this.send({ type: 'flushed', played_ms: this.playedMs });

@@ -415,3 +415,61 @@ describe('every end of a direct talk', () => {
     expect(heard.ends).toEqual([{ reason: 'connection_lost', problem: null }]);
   });
 });
+
+describe('how long an answer takes', () => {
+  /** The audio thread and the page's clock go on together. */
+  async function timed() {
+    let now = 5_000;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const began: { now: number; heardAt: number | null; waitedMs: number }[] = [];
+    const made = await talking({
+      onVoice: ({ waitedMs }) => began.push({ now, heardAt: made.talk.heardAt, waitedMs }),
+    });
+    const run = (ms: number, person: number, voice: number) => {
+      for (let done = 0; done < ms; done += 10, now += 10) audio.run(10, sine(300, person), sine(500, voice));
+    };
+    return { ...made, began, run, clock };
+  }
+
+  it('from the last word the person said to the first sound of the voice', async () => {
+    const { run, began, talk } = await timed();
+    run(1_000, 0.004, 0); // a room that is never quite silent
+    expect(talk.heardAt).toBeNull();
+    run(1_500, 0.2, 0);
+    run(700, 0.004, 0);
+    run(1_000, 0.004, 0.3);
+    expect(began).toHaveLength(1);
+    expect(Math.abs(began[0].now - began[0].heardAt! - 700)).toBeLessThanOrEqual(60);
+    expect(began[0].waitedMs).toBe(0); // this browser does not say how far the loudspeaker is
+  });
+
+  it('does not take the voice in the microphone for the person', async () => {
+    const { run, began, talk } = await timed();
+    run(500, 0.2, 0);
+    const spoke = talk.heardAt;
+    run(400, 0.002, 0);
+    run(1_000, 0.05, 0.3); // its echo
+    expect(talk.heardAt).toBe(spoke);
+    run(700, 0.002, 0);
+    run(300, 0.002, 0.3); // it goes on after a pause
+    expect(began.map(({ heardAt }) => heardAt)).toEqual([spoke, spoke]);
+  });
+
+  it('gets used to a room that has become loud', async () => {
+    const { run, talk } = await timed();
+    run(500, 0.001, 0);
+    run(20_000, 0.03, 0); // a fan
+    const used = talk.heardAt;
+    run(1_000, 0.03, 0);
+    expect(talk.heardAt).toBe(used);
+    run(300, 0.3, 0);
+    expect(talk.heardAt).toBeGreaterThan(used!);
+  });
+
+  it('hands on that the voice asks the agent', async () => {
+    const { peer, heard } = await timed();
+    const asks = { type: 'session.delegation.created', delegation: { id: 'item_3' } };
+    peer.say(asks);
+    expect(heard.messages).toEqual([asks]);
+  });
+});
