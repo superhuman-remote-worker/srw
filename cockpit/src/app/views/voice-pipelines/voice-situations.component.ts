@@ -186,9 +186,7 @@ export class VoiceSituationsComponent {
       if (!refusal?.field) return;
       this.refused.emit({field: refusal.field, message: refusal.message ?? ''});
       const situation = refusedAt(refusal.field)?.situation;
-      if (situation === undefined) return;
-      this.listed.set(true);
-      this.open.set(situation);
+      if (situation !== undefined) this.open.set(situation);
     });
     inject(DestroyRef).onDestroy(() => this.run()?.stop());
   }

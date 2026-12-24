@@ -66,13 +66,14 @@ describe('VoiceTestService', () => {
     await send(frame(STARTED), ': heartbeat\n\n');
     expect(test.phase()).toBe('running');
     expect(test.started()).toEqual(STARTED);
-    // A line comes in pieces, cut in the middle of a letter.
-    const bytes = new TextEncoder().encode(frame(RUN));
-    const cut = bytes.indexOf(0xc3) + 1;
+    // Lines come in pieces, cut in the middle of a letter.
+    const first = new TextEncoder().encode(frame(RUN));
+    const bytes = new TextEncoder().encode(frame(RUN) + frame({...RUN, run: 2}));
+    const cut = bytes.indexOf(0xc3, first.length) + 1;
     await send(bytes.slice(0, cut));
-    expect(test.answers()).toEqual([]);
-    await send(bytes.slice(cut));
     expect(test.answers()).toEqual([RUN]);
+    await send(bytes.slice(cut));
+    expect(test.answers()).toEqual([RUN, {...RUN, run: 2}]);
     await send(frame({type: 'later', situation: 0} as {type: string}));  // of a newer server
     await send(frame(FINISHED));
     body.close();
