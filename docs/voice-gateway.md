@@ -241,7 +241,10 @@ call) to Asterisk, so Asterisk needs an address on your LAN:
   the profile's name. Insert-only: rows you changed in Settings → Models stay as
   they are. Per profile you can set a display name, a price per minute for the
   usage ledger (`ratePerMinuteUsd`, default 0) and the voice an expert that
-  names none gets. The endpoint's URL is the gateway's in-cluster `http://`
+  names none gets. It also adds the models behind the `cascade` profiles, each at
+  its own server and with its profile's key, as `<model>-voice`: with them people
+  [put a voice together](api.md#a-voice-of-three-models). They are offered in
+  voices only; `voiceGateway.catalog.stages: false` leaves them out. The endpoint's URL is the gateway's in-cluster `http://`
   Service: editing it in Settings → Models needs "allow insecure".
 - The phone-line driver's pods reach the gateway's in-cluster Service: the
   Service admits `srw.gpt-live-sip/v1` (annotation `srw.io/driver-egress`) and
