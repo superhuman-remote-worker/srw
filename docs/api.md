@@ -677,6 +677,23 @@ its time or [what went wrong](voice-gateway.md#a-quick-look-at-each-server).
 What is tested with situations is whether the voice hands over, and what it says.
 Hearing, speed and sound are not part of it (`not_tested`).
 
+For those, talk with it: `POST /api/experts/voice-tests/talk` with the same `live`,
+and with `offer` if the voice is GPT-Live. No job starts here either: what the voice
+hands over gets one of the prepared answers of `test`, `delay_s` later. The answer
+(`201`) is
+
+```json
+{"transport": {"type": "websocket", "url": "wss://…", "version": 1, "ticket": "…"},
+ "delay_s": 7.0, "max_duration_s": 300}
+```
+
+`transport` is used as in
+[a talk with an automation](#talk-to-an-automation-from-a-page). Over the gateway's
+socket the page is also told how long each turn took
+([`timing`](voice-gateway.md#messages-from-the-gateway)). The talk ends when its page
+leaves, and after `max_duration_s` at the latest. The talk's seconds are on your
+account's use like those of a test in writing.
+
 | Status | `code` | When |
 |---|---|---|
 | 422 | `voice_refused` | You cannot use a model of the voice, a setting is wrong, or a part of `test.knows` cannot be used. `field` says which: an automation that is gone or not yours is never replaced by the example. |
@@ -686,6 +703,9 @@ Hearing, speed and sound are not part of it (`not_tested`).
 | 409 | `no_voice_tests` | The voice gateway is older than this. |
 | 409 | `no_pipeline` | No voice gateway here can take a voice of three models of its own. |
 | 409 | `busy`, `test_running` | Calls have every place, or another test runs. |
+| 409 | `offer_required` | A talk with GPT-Live needs the page's `offer`. |
+| 501 | `webrtc_unavailable` | The voice's provider would let the page change its instructions. |
+| 502 | `handoff_failed`, `talk_not_followed` | GPT-Live refused the talk, or SRW could not follow it and ended it. |
 
 A token needs the scope `admin`, the same as for saving a voice.
 `GET` needs `jobs:read`.

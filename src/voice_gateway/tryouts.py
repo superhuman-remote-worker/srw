@@ -289,6 +289,7 @@ class Tryouts:
             model=None if own else name,
             servers=voice.servers if own else None,
         )
+        session.timed = True
         running = Running(
             frozenset(session.places),
             lambda: self.gateway.spawn(_hang_up(session, running.reason)),

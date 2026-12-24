@@ -877,7 +877,8 @@ how it hears people, and whether it hands over what it must are not tested
 `pipeline` if the voice brings its own, makes a [talk](#make-a-talk) with the
 gateway itself as the far side. It accepts at once, lets the voice greet, and
 answers what is handed over from `script` after `delay_s`. For the page it is a talk
-like any other. It ends after `max_duration_s`, and it is the one test of the
+like any other, except that it is told how long each turn took (`timing`). It ends
+after `max_duration_s`, and it is the one test of the
 gateway: a call that needs its servers ends it with the error `test_ended`.
 
 ## Privacy

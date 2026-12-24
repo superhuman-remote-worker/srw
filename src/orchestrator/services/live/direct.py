@@ -63,6 +63,9 @@ CREATE_TIMEOUT_SECONDS = 10.0
 #: How long a page can still connect with an answer it asks for again.
 ANSWER_KEPT_SECONDS = 30.0
 
+#: The longest offer SRW reads.
+MAX_OFFER_CHARS = 65_536
+
 _CODE = re.compile(r"[\w.\-]{1,80}")
 
 
