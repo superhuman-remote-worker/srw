@@ -93,6 +93,17 @@ def is_live(config: Any) -> bool:
     return isinstance(config, Mapping) and config.get("driver") == LIVE_DRIVER
 
 
+def live_entries(config: Any) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """``(name, live block)`` of every roster entry that has one, as written:
+    a layer may set only the block of an entry it inherits."""
+    block = config.get("subagents") if isinstance(config, Mapping) else None
+    roster = block.get("roster") if isinstance(block, Mapping) else None
+    for name, entry in roster.items() if isinstance(roster, Mapping) else ():
+        live = entry.get("live") if isinstance(entry, Mapping) else None
+        if isinstance(live, Mapping):
+            yield str(name), live
+
+
 def find_live_entry(agent: Any) -> tuple[str, Mapping[str, Any]] | None:
     """The live entry ``(name, entry)`` of a resolved config's roster: the
     roster's default when it is live, else its first live entry. The
@@ -359,6 +370,7 @@ __all__ = [
     "engine_models",
     "find_live_entry",
     "is_live",
+    "live_entries",
     "set_voice",
     "validate_engine",
     "validate_live_block",

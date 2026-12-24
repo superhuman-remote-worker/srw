@@ -264,6 +264,12 @@ def _shortened(
     return facts, voice_prompt, cut
 
 
+def characters_too_long(persona: str = "", facts: str = "", prompt: str = "") -> int:
+    """How many characters texts written in an expert are over what a talk can
+    take, SRW's own rules counted; 0 when they fit."""
+    return max(_excess(persona, facts, "", prompt, ""), 0)
+
+
 def session_instructions(
     persona: str,
     facts: str,

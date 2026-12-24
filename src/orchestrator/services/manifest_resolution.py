@@ -239,6 +239,32 @@ class LiveManifestResolver:
             )
         }
 
+    async def refuse_missing_voice_models(self, doc):
+        """422 for a voice whose model is gone, off or not open to its author."""
+        from orchestrator.services.live.voices import (
+            refuse_missing_voice_models,
+            voice_engines,
+        )
+        from orchestrator.services.model_grants import save_scope_model_grants
+
+        runtime = doc["spec"].get("runtime") or {}
+        private = runtime.get("config")
+        if runtime.get("adapter") != "srw/v1" or not isinstance(private, dict):
+            return
+        engines = voice_engines(
+            private.get("config"),
+            name=doc["metadata"]["name"],
+            layers=private.get("layers") or (),
+        )
+        if engines:
+            await refuse_missing_voice_models(
+                self.store.db,
+                engines,
+                grants=await save_scope_model_grants(
+                    self.store.db, self.authority.user
+                ),
+            )
+
     async def voice(self, selection, scope, dependencies):
         """The voice of a live-session Job; a reference that leads nowhere is
         named, because the Job names an Expert beside it."""
@@ -442,6 +468,7 @@ class LiveManifestResolver:
                     "srw.io/expert-type"
                 ),
             )
+            await self.refuse_missing_voice_models(doc)
         dependencies = []
         project_id = (
             self.project_aliases.get(doc["metadata"]["name"])

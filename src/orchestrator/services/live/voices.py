@@ -22,13 +22,19 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from orchestrator.services.config_overrides import deep_merge_dicts
-from orchestrator.services.live.instructions import catalog_voice, is_gpt_live
+from orchestrator.services.live.instructions import (
+    MAX_INSTRUCTION_CHARS,
+    catalog_voice,
+    characters_too_long,
+    is_gpt_live,
+)
 from shared.runtime.core.srw_manifest_config import SRW_HARNESS_ADAPTER
 from shared.runtime.live.live_block import (
     IS_A_VOICE,
     LiveBlockError,
     Voice,
     is_live,
+    live_entries,
     validate_voice_expert,
 )
 
@@ -98,6 +104,78 @@ def refuse_voice_as_expert(row: Mapping[str, Any] | None) -> None:
         raise HTTPException(422, f"{name}: {IS_A_VOICE}")
 
 
+def refuse_unusable_voice(
+    config: Any, prompts: Any = None, *, layers: Any = ()
+) -> Voice | None:
+    """422 when an expert that is saved is a voice, or holds one, that cannot be
+    used as it is written: the one check of REST, manifests and inline experts.
+    Stored experts are not asked again when they run."""
+    config = voice_config({"config": config, "harness_config_layers": layers})
+    try:
+        voice = validate_voice_expert(config, _object(prompts))
+    except LiveBlockError as exc:
+        raise HTTPException(422, str(exc)) from None
+    texts = [("live.prompt", {"prompt": voice.prompt})] if voice is not None else []
+    # Of a live entry only one that says how it speaks: the facts of the others
+    # are cut to the room there is, as before.
+    texts += [
+        (
+            f"subagents.roster.{name}.live (persona, facts and prompt)",
+            {
+                key: live[key]
+                for key in ("persona", "facts", "prompt")
+                if isinstance(live.get(key), str)
+            },
+        )
+        for name, live in live_entries(config)
+        if live.get("prompt")
+    ]
+    for at, parts in texts:
+        over = characters_too_long(**parts)
+        if over:
+            raise HTTPException(
+                422,
+                f"{at}: {over} characters too long. All texts of a voice share "
+                f"{MAX_INSTRUCTION_CHARS} characters with SRW's own rules.",
+            )
+    return voice
+
+
+def voice_engines(
+    config: Any, *, name: str, layers: Any = ()
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """``(what a message calls it, engine)`` of the voice an expert is and of
+    each its live entries bring. ``name`` is the expert's."""
+    config = voice_config({"config": config, "harness_config_layers": layers})
+    blocks = [(called(name), config.get("live") if is_live(config) else None)]
+    blocks += [
+        (f"The voice of {name!r} (subagents.roster.{entry})", live)
+        for entry, live in live_entries(config)
+    ]
+    return [
+        (label, live["engine"])
+        for label, live in blocks
+        if isinstance(live, Mapping) and isinstance(live.get("engine"), Mapping)
+    ]
+
+
+async def refuse_missing_voice_models(
+    db: Any,
+    engines: list[tuple[str, Mapping[str, Any]]],
+    *,
+    grants: Mapping[str, Any] | None = None,
+) -> None:
+    """422 for a voice that is saved with a model that is unknown, off, no live
+    voice model or, with ``grants``, not open to its author."""
+    for label, engine in engines:
+        try:
+            await check_engine(
+                db, engine, label=label, line_model=None, grants=grants, user="you"
+            )
+        except VoiceRefused as exc:
+            raise HTTPException(422, str(exc)) from None
+
+
 def named_voice(row: Mapping[str, Any], label: str) -> NamedVoice:
     """The checked voice of an expert row, or :class:`VoiceRefused`."""
     if not is_voice_expert(row):
@@ -162,7 +240,7 @@ async def find_voice(
         for row in await db.list_experts_visible(
             user_id=str(user_id), project_ids=project_ids
         )
-        if row.get("name") == wanted
+        if wanted in _names(row)
     ]
     voices = [row for row in rows if is_voice_expert(row)]
     if not voices:
@@ -184,6 +262,13 @@ async def find_voice(
         f"There are {len(nearest)} voices named {wanted!r}; choose one by its id: "
         + ", ".join(sorted(str(row["id"]) for row in nearest))
     )
+
+
+def _names(row: Mapping[str, Any]) -> set[Any]:
+    """What a stored expert is called: its name, and for one that came in a
+    manifest the name written there (its own has the resource's id in it)."""
+    metadata = (row.get("manifest") or {}).get("metadata") or {}
+    return {row.get("name"), metadata.get("name")}
 
 
 async def _shipped_voice(db: Any, name: str) -> dict[str, Any] | None:
@@ -226,6 +311,7 @@ async def check_engine(
     label: str,
     line_model: str | None,
     grants: Mapping[str, Any] | None,
+    user: str = "the user this job runs as",
 ) -> str | None:
     """Refuses (:class:`VoiceRefused`) an engine a talk on this line cannot run
     on; answers the voice name its catalog row offers. The key and the network
@@ -247,8 +333,7 @@ async def check_engine(
         raise VoiceRefused(f"{label} cannot speak: its model {model!r} {why}")
     if not model_allowed(model, grants):
         raise VoiceRefused(
-            f"{label} cannot speak: its model {model!r} is not available to the user "
-            "this job runs as"
+            f"{label} cannot speak: its model {model!r} is not available to {user}"
         )
     if line_model and line_model != model:
         if is_gpt_live(line_model) != is_gpt_live(model):
@@ -287,6 +372,9 @@ __all__ = [
     "is_voice_expert",
     "missing_voice",
     "named_voice",
+    "refuse_missing_voice_models",
+    "refuse_unusable_voice",
     "refuse_voice_as_expert",
     "voice_config",
+    "voice_engines",
 ]

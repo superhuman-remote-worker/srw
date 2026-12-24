@@ -621,13 +621,320 @@ class TestTheVoiceOfAManifestJob:
 
 class TestAVoiceIsNoExpert:
     @pytest.mark.asyncio
-    async def test_a_job_a_chat_and_a_default_refuse_it(self, room):
-        row = await room.stored(_voice())
+    async def test_a_job_a_chat_an_automation_and_a_default_refuse_it(self, room):
+        row = await room.stored(_voice(), is_global=True)
         expert_id = str(row["id"])
-        for path, body in (
-            ("/api/jobs", {"description": "x", "expert_id": expert_id}),
-            ("/api/persistent/threads", {"title": "x", "expert_id": expert_id}),
+        client, owner = room.desk.client, room.owner
+        admin = await room.desk.token(await room.desk.person(admin=True), "admin")
+        scheduled = {
+            "name": "nightly",
+            "trigger_type": "manual",
+            "expert": "worker_base",
+            "expert_id": expert_id,
+            "prompt": "x",
+        }
+        default = {"expert_id": expert_id}
+        project = f"/api/projects/{room.desk.project}/expert-defaults/worker"
+        for method, path, body, who in (
+            ("POST", "/api/jobs", {"description": "x", "expert_id": expert_id}, owner),
+            ("POST", "/api/persistent/threads", {"title": "x", **default}, owner),
+            ("POST", "/api/automations", scheduled, owner),
+            ("PUT", "/api/expert-defaults/worker", default, owner),
+            ("PUT", project, default, owner),
+            ("PUT", "/api/admin/expert-defaults/worker", default, admin),
         ):
-            refused = await room.desk.client.post(path, json=body, headers=room.owner)
+            refused = await client.request(method, path, json=body, headers=who)
             assert refused.status_code in (400, 422), (path, refused.text)
             assert "this is a voice; choose it under Voice" in refused.text, path
+
+    @pytest.mark.asyncio
+    async def test_a_project_manifest_refuses_it_as_its_default(self, room):
+        project = {
+            "apiVersion": "srw/v1alpha1",
+            "kind": "Project",
+            "metadata": {"name": f"hall-{uuid4().hex[:8]}"},
+            "spec": {
+                "resources": {"experts": {"voice": _inline(_voice())}},
+                "defaults": {"expert": "voice"},
+            },
+        }
+        refused = await room.desk.client.post(
+            "/api/manifests/apply",
+            json={"source": json.dumps(project), "format": "json"},
+            headers=room.owner,
+        )
+        assert refused.status_code == 422, refused.text
+        assert "this is a voice; choose it under Voice" in refused.text
+
+
+def _body(config: dict, **over) -> dict:
+    return {
+        "name": f"saved-{uuid4().hex[:8]}",
+        "display_name": "Saved",
+        "expert_type": "worker",
+        "config": config,
+        **over,
+    }
+
+
+class TestAVoiceIsSaved:
+    async def _save(self, room, config: dict, **over) -> httpx.Response:
+        return await room.desk.client.post(
+            "/api/experts", json=_body(config, **over), headers=room.owner
+        )
+
+    async def _apply(self, room, config: dict, name: str = "hall") -> httpx.Response:
+        document = {
+            "apiVersion": "srw/v1alpha1",
+            "kind": "Expert",
+            "metadata": {"name": name},
+            "spec": _inline(config)["inline"],
+        }
+        return await room.desk.client.post(
+            "/api/manifests/apply",
+            json={"source": json.dumps(document), "format": "json"},
+            headers=room.owner,
+        )
+
+    @pytest.mark.asyncio
+    async def test_it_has_no_base_and_its_view_shows_no_tools(self, room):
+        saved = await self._save(room, _voice(voice="de-7", voice_label="Anna, warm"))
+        assert saved.status_code == 200, saved.text
+        expert_id = saved.json()["id"]
+        row = await room.db.get_expert_by_id(expert_id)
+        assert row["config"] == _voice(voice="de-7", voice_label="Anna, warm")
+        assert row["harness_config_name"] is None
+        detail = await room.desk.client.get(
+            f"/api/experts/{expert_id}", headers=room.owner
+        )
+        assert detail.json()["driver"] == "live"
+        assert detail.json()["config"] == row["config"]
+        assert detail.json()["effective_models"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("config", "words"),
+        [
+            ({"driver": "banana"}, "'banana' is not a driver"),
+            ({"driver": "live"}, "needs its live block"),
+            (
+                _voice() | {"tools": {"shell": ["run_command"]}},
+                "tools: a voice holds only",
+            ),
+            (_voice(prompt="P" * MAX_INSTRUCTION_CHARS), "characters too long"),
+            (_voice(model="nobody-has-it"), "'nobody-has-it' does not exist"),
+            (
+                {
+                    "driver": "live",
+                    "live": {"engine": {"stt": {}, "llm": {}, "tts": {}}},
+                },
+                "is not possible yet",
+            ),
+            (
+                {
+                    "driver": "live",
+                    "live": {"engine": {"model": SECOND}, "facts": "Pool: 9"},
+                },
+                "voice_prompt",
+            ),
+            (
+                {
+                    "subagents": {
+                        "roster": {
+                            "voice": {
+                                "driver": "live",
+                                "live": {
+                                    "facts": "F" * MAX_INSTRUCTION_CHARS,
+                                    "engine": {"model": SECOND},
+                                    "prompt": CALM,
+                                },
+                            }
+                        }
+                    }
+                },
+                "characters too long",
+            ),
+            (
+                {
+                    "subagents": {
+                        "roster": {
+                            "voice": {
+                                "driver": "live",
+                                "live": {"engine": {"model": "gone-7"}},
+                            }
+                        }
+                    }
+                },
+                "subagents.roster.voice",
+            ),
+        ],
+    )
+    async def test_rest_and_a_manifest_refuse_the_same(self, room, config, words):
+        for refused in (
+            await self._save(room, config),
+            await self._apply(room, config),
+        ):
+            assert refused.status_code == 422, refused.text
+            assert words in refused.text
+
+    @pytest.mark.asyncio
+    async def test_a_model_that_is_not_open_to_its_author(self, room):
+        model = await room.db.find_model_by_model_id(SECOND)
+        await room.db.update_model(str(model["id"]), access="restricted")
+        for refused in (
+            await self._save(room, _voice()),
+            await self._apply(room, _voice()),
+        ):
+            assert refused.status_code == 422, refused.text
+            assert SECOND in refused.text and "not available to you" in refused.text
+
+    @pytest.mark.asyncio
+    async def test_an_edit_and_a_copy_are_checked(self, room):
+        row = await room.stored(_voice())
+        path = f"/api/experts/{row['id']}"
+        owner, client = room.owner, room.desk.client
+        greeting = _voice()
+        greeting["live"]["greeting"] = "Hello."
+        refused = await client.put(path, json={"config": greeting}, headers=owner)
+        assert refused.status_code == 422 and "names who answers" in refused.text
+        refused = await client.put(
+            path, json={"prompts": {"persona": "You are a clerk."}}, headers=owner
+        )
+        assert refused.status_code == 422 and "a voice has no prompts" in refused.text
+        copied = await client.post(f"{path}/duplicate", headers=owner)
+        assert copied.status_code == 200, copied.text
+        assert copied.json()["config"] == _voice()
+        await _catalog(room.desk, SECOND, enabled=False)
+        refused = await client.post(f"{path}/duplicate", headers=owner)
+        assert refused.status_code == 422 and "switched off" in refused.text
+
+    @pytest.mark.asyncio
+    async def test_apply_export_and_apply_again(self, room):
+        config = _voice(voice="de-7")
+        applied = await self._apply(room, config, name="evening")
+        assert applied.status_code == 200, applied.text
+        [resource] = applied.json()["resources"]
+        stored = await room.desk.client.get(
+            f"/api/resources/{resource['uid']}", headers=room.owner
+        )
+        assert stored.status_code == 200, stored.text
+        exported = await room.desk.client.post(
+            "/api/manifests/export",
+            json={"source": json.dumps(stored.json()["resource"]), "format": "json"},
+            headers=room.owner,
+        )
+        assert exported.status_code == 200, exported.text
+        text = exported.json()["source"]
+        again = await room.desk.client.post(
+            "/api/manifests/apply", json={"source": text}, headers=room.owner
+        )
+        assert again.status_code == 200, again.text
+        assert "config_name" not in text and CALM in text
+        # The name in the manifest is the one a job says.
+        talk = await room.talk(voice="evening")
+        assert talk.live["engine"] == config["live"]["engine"]
+
+
+class TestTheLists:
+    async def _names(self, room, path: str) -> set[str]:
+        listed = await room.desk.client.get(path, headers=room.owner)
+        assert listed.status_code == 200, listed.text
+        return {row["name"]: row for row in listed.json()}
+
+    @pytest.mark.asyncio
+    async def test_a_voice_stands_only_in_the_list_of_voices(self, room):
+        voice = await room.stored(_voice(), tags=["worker", "session", "subagent"])
+        other = await room.stored({"phases": True})
+        for query in ("", "?type=worker", "?type=session", "?type=subagent"):
+            rows = await self._names(room, f"/api/experts{query}")
+            assert voice["name"] not in rows, query
+            assert {row["driver"] for row in rows.values()} <= {None}
+        rows = await self._names(room, "/api/experts")
+        assert other["name"] in rows
+        rows = await self._names(room, "/api/experts?driver=live")
+        assert {row["driver"] for row in rows.values()} == {"live"}
+        assert rows[voice["name"]]["engine"] == {"model": SECOND}
+        refused = await room.desk.client.get(
+            "/api/experts?driver=banana", headers=room.owner
+        )
+        assert refused.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_a_projects_list_too(self, room):
+        voice = await room.stored(_voice())
+        await room.db.execute(
+            "INSERT INTO project_experts(project_id, expert_id) VALUES($1, $2)",
+            UUID(room.desk.project),
+            voice["id"],
+        )
+        path = f"/api/projects/{room.desk.project}/experts"
+        assert await self._names(room, path) == {}
+        assert set(await self._names(room, f"{path}?driver=live")) == {voice["name"]}
+
+
+class TestWhatUsesAVoice:
+    @pytest.mark.asyncio
+    async def test_a_deletion_names_the_automations_and_the_experts(self, room):
+        voice = await room.stored(_voice())
+        path = f"/api/experts/{voice['id']}"
+        automation = (await room.automation(voice=str(voice["id"]))).json()
+        reception = await room.stored(
+            {"subagents": {"roster": {"voice": {"$ref": str(voice["id"])}}}},
+            display_name="Front desk 5J",
+        )
+        refused = await room.desk.client.delete(path, headers=room.owner)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["blockers"] == [
+            {"type": "automation", "id": automation["id"], "label": automation["name"]},
+            {"type": "expert", "id": str(reception["id"]), "label": "Front desk 5J"},
+        ]
+        # Nor may it turn into an ordinary expert under them.
+        refused = await room.desk.client.put(
+            path, json={"config": {"phases": True}}, headers=room.owner
+        )
+        assert refused.status_code == 409 and automation["name"] in refused.text
+        await room.db.delete_automation(automation["id"])
+        await room.db.delete_expert(str(reception["id"]))
+        gone = await room.desk.client.delete(path, headers=room.owner)
+        assert gone.status_code == 200, gone.text
+
+    @pytest.mark.asyncio
+    async def test_an_expert_in_use_does_not_become_a_voice(self, room):
+        row = await room.stored({"phases": True, **_receptionist_like("Pool: 9")})
+        made = await room.desk.client.post(
+            "/api/automations",
+            json={
+                "name": "nightly 8L",
+                "trigger_type": "manual",
+                "expert": "worker_base",
+                "expert_id": str(row["id"]),
+                "prompt": "x",
+            },
+            headers=room.owner,
+        )
+        assert made.status_code == 201, made.text
+        refused = await room.desk.client.put(
+            f"/api/experts/{row['id']}", json={"config": _voice()}, headers=room.owner
+        )
+        assert refused.status_code == 409 and "nightly 8L" in refused.text
+
+    @pytest.mark.asyncio
+    async def test_switching_a_model_off_or_deleting_it_names_what_speaks_with_it(
+        self, room
+    ):
+        admin = await room.desk.token(await room.desk.person(admin=True), "admin")
+        await room.stored(_voice(), display_name="Calm 3W")
+        await room.automation(voice=_inline(_voice()))
+        model = await room.db.find_model_by_model_id(SECOND)
+        path = f"/api/admin/providers/models/{model['id']}"
+        renamed = await room.desk.client.patch(
+            path, json={"display_label": "New"}, headers=admin
+        )
+        assert renamed.status_code == 200 and "warning" not in renamed.json()
+        for answer in (
+            await room.desk.client.patch(path, json={"enabled": False}, headers=admin),
+            await room.desk.client.delete(path, headers=admin),
+        ):
+            assert answer.status_code == 200, answer.text
+            assert "Calm 3W (voice)" in answer.json()["warning"]
+            assert "(automation)" in answer.json()["warning"]

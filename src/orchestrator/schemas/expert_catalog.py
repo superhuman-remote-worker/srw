@@ -16,6 +16,9 @@ class ExpertInfo(BaseModel):
     color: str = "#cba6f7"
     tags: list[str] = []
     expert_type: Literal["worker", "session"] = "worker"
+    #: ``live``: a voice for live jobs and nothing else. Computed from the
+    #: definition, never stored beside it.
+    driver: Literal["live"] | None = None
 
 
 _ALLOWED_EXPERT_PROMPT_KEYS = {

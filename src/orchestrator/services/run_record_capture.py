@@ -467,6 +467,7 @@ def _agent_config(facts: StartFacts) -> Mapping[str, Any] | None:
 def model_slot_names(facts: StartFacts) -> list[tuple[str, str]]:
     """``(slot, model)`` for every model slot the start delivered."""
     from orchestrator.services.model_availability import model_slots, slot_model
+    from shared.runtime.live.live_block import engine_models, live_entries
 
     config = _agent_config(facts)
     if config is None:
@@ -476,6 +477,11 @@ def model_slot_names(facts: StartFacts) -> list[tuple[str, str]]:
         model = slot_model(slot)
         if model:
             pairs.append((slot.label, model))
+    # What a live job's voice is made of: no slot the dispatch writes a key
+    # into, but a model the job uses.
+    for name, live in live_entries(config):
+        for model in engine_models(live):
+            pairs.append((f"subagents.roster.{name}.live.engine", model))
     return pairs
 
 

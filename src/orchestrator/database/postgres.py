@@ -61620,7 +61620,8 @@ class PostgresDB:
         """Live references that block deletion (decision 15).
 
         Active threads, pending/unstarted jobs, pinned automations, and default
-        pointers must be repointed first. Finished/running jobs never block
+        pointers must be repointed first, and for a voice the live automations
+        and the experts that speak with it. Finished/running jobs never block
         because their resolved config is already frozen.
         """
         blockers: List[Dict[str, Any]] = []
@@ -61697,7 +61698,10 @@ class PostgresDB:
             }
             for d in project_defaults
         ]
-        return blockers
+        from orchestrator.services.live.voice_uses import uses_of_voice
+
+        # A voice is named elsewhere: by live automations and by rosters.
+        return blockers + await uses_of_voice(self, str(expert_id))
 
     async def delete_expert(self, expert_id: str) -> bool:
         from orchestrator.services.manifest_store import ManifestStore
