@@ -4,7 +4,8 @@ import {ActivatedRoute, Router, convertToParamMap} from '@angular/router';
 import {TranslocoService} from '@jsverse/transloco';
 import {of, throwError} from 'rxjs';
 import {describe, expect, it, vi} from 'vitest';
-import {VoiceDocument, VoiceItem} from '../../core/models/voice.model';
+import fixture from '../../core/models/fixtures/voice-models.json';
+import {OwnVoiceEngine, VoiceChoices, VoiceDocument, VoiceItem} from '../../core/models/voice.model';
 import {ApiService} from '../../core/services/api.service';
 import {ModelService} from '../../core/services/model.service';
 import {UserService} from '../../core/services/user.service';
@@ -18,12 +19,18 @@ const STORED: VoiceDocument = {
 };
 const ITEM: VoiceItem = {resource: STORED, uid: 'u-1', resourceVersion: 7, installationManaged: false, linkedId: 'x-1'};
 const USES = [{type: 'automation', id: 'a-1', label: 'Reception'}];
+const CHOICES = fixture as unknown as VoiceChoices;
+const OWN: OwnVoiceEngine = {
+  language: 'en', stt: {model: 'scribe_v3'}, llm: {model: 'gemma-4-12b-it'}, tts: {model: 'kokoro-82m', voice: 'af_heart'},
+};
+const OWN_ITEM = {resource: {...STORED, spec: {runtime: {adapter: 'srw/v1', config: {config: {driver: 'live' as const, live: {engine: OWN}}}}}}};
 
-function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: VoiceDocument; models?: string[]; loading?: boolean} = {}) {
+function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: VoiceDocument; models?: string[]; loading?: boolean; choices?: VoiceChoices | null; warnings?: string[]} = {}) {
   const api = {
     getProjects: vi.fn().mockReturnValue(of([{id: 'p-1', name: 'Hotel', user_role: 'editor'}])),
     getResource: vi.fn().mockReturnValue(of({...ITEM, ...opts.item})),
-    getVoiceUses: vi.fn().mockReturnValue(of(USES)),
+    getVoiceDetails: vi.fn().mockReturnValue(of({uses: USES, warnings: opts.warnings ?? []})),
+    getVoiceChoices: vi.fn().mockReturnValue(opts.choices === null ? throwError(() => new Error('down')) : of(opts.choices ?? CHOICES)),
     applyManifest: vi.fn().mockReturnValue(of({resources: [{uid: 'u-1', resourceVersion: 8, changed: true}]})),
   };
   const router = {
@@ -40,13 +47,17 @@ function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: Vo
     {provide: Router, useValue: router},
     {provide: ActivatedRoute, useValue: {snapshot: {paramMap: convertToParamMap(opts.uid ? {uid: opts.uid} : {})}}},
     {provide: UserService, useValue: {currentUser: signal({id: USER, is_admin: false}), currentUserId: signal(USER)}},
-    {provide: TranslocoService, useValue: {translate: (key: string, args?: {name?: string}) => key + (args?.name ? `:${args.name}` : '')}},
+    {provide: TranslocoService, useValue: {
+      getActiveLang: () => 'en',
+      translate: (key: string, args?: object) => key + (args ? `:${Object.values(args).join('/')}` : ''),
+    }},
   ]});
   const c = runInInjectionContext(injector, () => new VoicePipelineEditorComponent());
   c.ngOnInit();
   const refuse = (status: number, detail: unknown) =>
     api.applyManifest.mockReturnValue(throwError(() => new HttpErrorResponse({status, error: {detail}})));
-  return {c, api, router, refuse, missing: (kind: 'pipeline' | 'gpt-live') => (c as unknown as {missing(k: string): boolean}).missing(kind)};
+  const inner = c as unknown as {missing(k: string): boolean; warnings(): string[]; room(): string; setScope(key: string): void};
+  return {c, api, router, refuse, inner, missing: (kind: 'pipeline' | 'gpt-live') => inner.missing(kind)};
 }
 
 describe('VoicePipelineEditorComponent', () => {
@@ -81,20 +92,96 @@ describe('VoicePipelineEditorComponent', () => {
 
   it('asks for a name and a model before it asks the server', () => {
     const {c, api} = create();
-    c.choose('pipeline');
+    c.patch({kind: 'installed'});
     c.save();
     expect(c.fieldErrors()).toEqual({name: 'voicePipelines.errors.name', model: 'voicePipelines.errors.model'});
     expect(api.applyManifest).not.toHaveBeenCalled();
-    c.patch({displayName: 'x'}, 'name');
+    c.patch({displayName: 'x'});
     expect(c.fieldErrors()).toEqual({model: 'voicePipelines.errors.model'});
+  });
+
+  it('starts a pipeline of three models, and says of each what is missing or wrong', () => {
+    const {c, api} = create();
+    c.choose('pipeline');
+    expect(c.value()).toMatchObject({kind: 'stages', engines: {stages: {language: 'en'}}});
+    c.patch({displayName: 'Desk'});
+    c.save();
+    expect(Object.keys(c.fieldErrors())).toEqual(['stt.model', 'llm.model', 'tts.model']);
+    c.patch({engines: {...c.value().engines, stages: {...OWN, tts: {...OWN.tts, settings: {speed: 9}}}}});
+    expect(c.fieldErrors()).toEqual({});
+    c.save();
+    expect(c.fieldErrors()).toEqual({'tts.settings.speed': 'voicePipelines.problem.out_of_range:0.25/4'});
+    expect(api.applyManifest).not.toHaveBeenCalled();
+    c.patch({engines: {...c.value().engines, stages: OWN}});
+    c.save();
+    expect(api.applyManifest.mock.calls[0][0].spec.runtime.config.config.live).toEqual({engine: OWN});
+  });
+
+  it('starts with an installed voice where the gateway cannot speak with models of one\'s own', () => {
+    const {c} = create({choices: {...CHOICES, gateways: [{...CHOICES.gateways[0], own_voices: false}]}});
+    c.choose('pipeline');
+    expect(c.value().kind).toBe('installed');
+  });
+
+  it('asks again for what there is to choose from, with the project the voice is for', () => {
+    const {c, api, inner} = create({choices: null});
+    expect(api.getVoiceChoices).toHaveBeenLastCalledWith([]);
+    expect([c.choicesFailed(), c.choices()]).toEqual([true, null]);
+    api.getVoiceChoices.mockReturnValue(of(CHOICES));
+    inner.setScope('Project/p-1');
+    expect(api.getVoiceChoices).toHaveBeenLastCalledWith(['p-1']);
+    expect([c.choicesFailed(), c.choices()]).toEqual([false, CHOICES]);
+  });
+
+  it('leaves the check of three models to the server when it could not read them', () => {
+    const {c, api} = create({uid: 'u-1', item: OWN_ITEM, choices: null});
+    c.save();
+    expect(api.applyManifest).toHaveBeenCalledOnce();
+  });
+
+  it('warns before saving that the texts leave no room for a talk', () => {
+    const {c, inner, api} = create({uid: 'u-1', item: OWN_ITEM});
+    expect(inner.warnings()).toEqual([]);
+    c.patch({prompt: 'x'.repeat(47_000)});
+    expect(inner.room()).toMatch(/^voicePipelines\.room:13,753\/12,288\//);
+    expect(inner.warnings()).toEqual([inner.room()]);
+    // A warning, no refusal.
+    c.save();
+    expect(api.applyManifest).toHaveBeenCalledOnce();
+    c.patch({engines: {...c.value().engines, stages: {...OWN, llm: {model: 'qwen-3.8-27b'}}}});
+    expect(inner.room()).toBe('');
+  });
+
+  it("shows what the server says is wrong with a stored voice, until it is changed", () => {
+    const {c, inner} = create({uid: 'u-1', warnings: ['no room for a talk']});
+    expect(inner.warnings()).toEqual(['no room for a talk']);
+    c.patch({prompt: 'x'});
+    expect(inner.warnings()).toEqual([]);
+    c.save();
+    expect(inner.warnings()).toEqual(['no room for a talk']);
+  });
+
+  it('shows a refusal of a setting at its field, one of a list with its line, and one it does not draw above the form', () => {
+    const {c, refuse} = create({uid: 'u-1', item: OWN_ITEM});
+    refuse(422, 'live.engine.tts.settings.speed: must be a number from 0.7 to 1.2');
+    c.save();
+    expect(c.fieldErrors()).toEqual({'tts.settings.speed': 'must be a number from 0.7 to 1.2'});
+    refuse(422, 'live.engine.hold_phrases[1]: at most 80 characters');
+    c.save();
+    expect(c.fieldErrors()).toEqual({hold_phrases: 'voicePipelines.problem.line:2/at most 80 characters'});
+    // Kokoro's server gets no such setting: there is no field.
+    refuse(422, 'live.engine.tts.settings.stability: is not a field');
+    c.save();
+    expect(c.fieldErrors()).toEqual({});
+    expect(c.error()).toBe('live.engine.tts.settings.stability: is not a field');
   });
 
   it('opens a stored voice with what uses it, and saves it with the version it read', () => {
     const {c, api, router} = create({uid: 'u-1'});
     expect(api.getResource).toHaveBeenCalledExactlyOnceWith('u-1');
-    expect(api.getVoiceUses).toHaveBeenCalledExactlyOnceWith('x-1');
+    expect(api.getVoiceDetails).toHaveBeenCalledExactlyOnceWith('x-1');
     expect(c.uses()).toEqual(USES);
-    c.patch({displayName: 'Evening desk'}, 'name');
+    c.patch({displayName: 'Evening desk'});
     c.save();
     expect(api.applyManifest.mock.calls[0][0].metadata).toEqual({...STORED.metadata, annotations: {'srw.io/display-name': 'Evening desk'}});
     expect(api.applyManifest.mock.calls[0][1]).toEqual({[`Expert/Account/${USER}/front-desk`]: 7});

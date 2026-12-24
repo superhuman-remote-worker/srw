@@ -151,7 +151,7 @@ import {
   ManifestApplyResult, ResourceDocument, ResourceItem, WorkspaceBinding, WorkspaceTemplateItem,
   WorkspaceTemplateItems, WorkspaceTemplateSpec,
 } from '../models/workspace-template.model';
-import {Voice, VoiceUse} from '../models/voice.model';
+import {Voice, VoiceChoices, VoiceUse} from '../models/voice.model';
 import {
   ConnectorDriverMatrix,
   RegisterConnectorDriverRequest,
@@ -1759,10 +1759,13 @@ export class ApiService {
    * previews); Kokoro/OpenAI return `[]` (the cockpit holds their static
    * catalogs locally). Never rejects — a failure degrades to
    * `{backend: null, voices: []}` so Settings still renders.
+   * With `model`, the voices of that model of the catalog instead, asked with
+   * the grants of these projects.
    */
-  listTtsVoices(): Observable<TtsVoicesResponse> {
+  listTtsVoices(model?: string, projectIds: readonly string[] = []): Observable<TtsVoicesResponse> {
+    const params = model ? new HttpParams({fromObject: {model, project_id: projectIds}}) : undefined;
     return this.http
-      .get<TtsVoicesResponse>(`${this.baseUrl}/settings/tts/voices`)
+      .get<TtsVoicesResponse>(`${this.baseUrl}/settings/tts/voices`, {params})
       .pipe(
         catchError((error) => {
           console.error('Failed to list TTS voices:', error);
@@ -2973,10 +2976,25 @@ export class ApiService {
     return this.http.get<Voice[]>(`${this.baseUrl}/experts`, {params: new HttpParams().set('driver', 'live')});
   }
 
+  /** What a voice pipeline can be made of: the models of each stage the caller
+   *  may use (with the grants of these projects), their settings, and the voice
+   *  gateways that could speak with them. */
+  getVoiceChoices(projectIds: readonly string[] = []): Observable<VoiceChoices> {
+    const params = new HttpParams({fromObject: {project_id: projectIds}});
+    return this.http.get<VoiceChoices>(`${this.baseUrl}/live/voice-models`, {params});
+  }
+
   /** The automations and experts that name a voice; null from a server that
    *  does not say. */
   getVoiceUses(id: string): Observable<VoiceUse[] | null> {
-    return this.http.get<{uses?: VoiceUse[]}>(`${this.baseUrl}/experts/${id}`).pipe(map((voice) => voice.uses ?? null));
+    return this.getVoiceDetails(id).pipe(map(({uses}) => uses));
+  }
+
+  /** What names a voice, null from a server that does not say, and what is
+   *  wrong with it as it is stored. */
+  getVoiceDetails(id: string): Observable<{uses: VoiceUse[] | null; warnings: string[]}> {
+    return this.http.get<{uses?: VoiceUse[]; voice_warnings?: string[]}>(`${this.baseUrl}/experts/${id}`)
+      .pipe(map((voice) => ({uses: voice.uses ?? null, warnings: voice.voice_warnings ?? []})));
   }
 
   /** Runs a recipe through the same selection admission uses (A1/A2b), so the
