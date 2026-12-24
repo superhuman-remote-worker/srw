@@ -53,6 +53,13 @@ from typing import Any, Literal
 from uuid import UUID
 
 from orchestrator.services.job_delete_check import vm_records
+from orchestrator.services.vm_creation_retry_store import (
+    BEGUN_BEFORE_ADMISSION,
+    DISK_OF_AN_UNKNOWN_VM,
+    ITS_DELETE_NEEDS_HELP,
+    ITS_DELETE_TAKES_THE_DISK,
+    ended_without_a_record,
+)
 from orchestrator.services.vm_rootdisk_use import (
     ROOTDISK_FOUND_KEY,
     DiskThatStays,
@@ -68,6 +75,7 @@ from shared.pinned_vm_creation_retirement import (
     REPLACED_VM_KEY,
     RESERVATION_ABANDONED,
     UNFINISHED_CREATION,
+    disk_without_a_vm,
     failed_vm_generation,
     legacy_failed_vm_generation,
 )
@@ -85,6 +93,7 @@ __all__ = [
     "complete_clean_up_of_absent_vm",
     "failed_job_vm_generation",
     "is_the_owners_disk",
+    "goes_on_without_a_record",
     "job_without_failed_vm",
     "legacy_failed_vm_marker_generation",
     "never_asked_for",
@@ -578,6 +587,36 @@ async def _put_back(
             json.dumps(context),
         )
         return True
+
+
+async def goes_on_without_a_record(
+    db: Any, job_id: str, context: Mapping[str, Any], *, fresh: bool
+) -> str | None:
+    """Why the next VM of this Job is not made by a durable creation, or None.
+
+    A creation that was begun without a record ends without one, also when the
+    administrator has turned durable creation on meanwhile. And an older version may
+    have noted only that there is a disk: a durable creation has to name the VM that
+    used it, and nobody can. The text says why there is no VM at all while resource
+    admission is enforced; the controller makes none without a record then.
+    """
+    vm = _object(context.get("vm"))
+    if "_vm_creation_pending" in context or vm.get("creation_request_id"):
+        return None
+    if not fresh:
+        return BEGUN_BEFORE_ADMISSION if vm.get("provision_generation") else None
+    if await never_asked_for(db, job_id, vm) is not None:
+        return BEGUN_BEFORE_ADMISSION
+    last = vm or _object(context.get("last_vm"))
+    if disk_without_a_vm(last):
+        async with db.acquire() as conn:
+            if await ended_without_a_record(conn, UUID(job_id), last):
+                return DISK_OF_AN_UNKNOWN_VM + (
+                    ITS_DELETE_NEEDS_HELP
+                    if last.get(ROOTDISK_FOUND_KEY)
+                    else ITS_DELETE_TAKES_THE_DISK
+                )
+    return None
 
 
 async def job_without_failed_vm(

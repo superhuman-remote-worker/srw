@@ -40,6 +40,46 @@ class VMCreationRetryConflict(RuntimeError):
         super().__init__(reason)
 
 
+class NoNextVM(VMCreationRetryConflict):
+    """No later pass of the dispatcher makes this VM either, so the Job fails.
+
+    The reason is a text for the page, and "Use Resume" follows it.
+    """
+
+
+#: Durable creation is off, and it made the last VM of the Job.
+DURABLE_CREATION_IS_OFF = (
+    "durable VM creation (creationRetryEnabled) was turned off after the last VM of "
+    "this job was made"
+)
+#: The next two only while resource admission is enforced.
+BEGUN_BEFORE_ADMISSION = (
+    "this VM was asked for before VM resource admission was enforced"
+)
+DISK_OF_AN_UNKNOWN_VM = (
+    "SRW does not know which VM used the disk of this job, and while VM resource "
+    "admission is enforced it starts none on such a disk. An administrator can turn "
+    "that off together with creationRetryEnabled. "
+)
+ITS_DELETE_TAKES_THE_DISK = "A Delete of the job also deletes its disk"
+#: The disk has the name of the Job's, and no Delete takes it: ROOTDISK_FOUND_KEY.
+ITS_DELETE_NEEDS_HELP = (
+    "It is not proven that the disk is of this job, so an administrator has to look "
+    "at it before the job can be deleted"
+)
+
+
+async def ended_without_a_record(conn, job_id, vm) -> bool:
+    """Whether nothing of this VM runs, and its creation was not a durable one."""
+    return await conn.fetchval(
+        "SELECT public.managed_repository_process_zero_receipt_exists("
+        "'job',$1,'vm','vm',$2) AND NOT EXISTS(SELECT 1 FROM vm_creation_retries "
+        "WHERE job_id=$1 AND provision_generation::text=$2)",
+        job_id,
+        vm["provision_generation"],
+    )
+
+
 def _json(value):
     return json.loads(value) if isinstance(value, str) else value
 

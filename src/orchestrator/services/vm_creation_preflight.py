@@ -16,12 +16,16 @@ from fastapi import HTTPException
 
 from orchestrator.services.vm_creation_retry_store import (
     disk_is_gone,
+    ended_without_a_record,
     VMCreationRetryConflict,
     VMCreationRetryStore,
     _json,
 )
 from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
-from shared.pinned_vm_creation_retirement import failed_vm_generation
+from shared.pinned_vm_creation_retirement import (
+    failed_vm_generation,
+    vm_was_only_wanted,
+)
 from shared.vm_creation_retry import canonical_request_digest, retry_delay_seconds
 
 
@@ -368,12 +372,8 @@ class VMCreationPreflightStore:
             return {"expected_pvc_uid": None}
         if await disk_is_gone(conn, job["id"], old):
             return {"expected_pvc_uid": None}
-        if failed_vm_generation(old) is not None and await conn.fetchval(
-            "SELECT public.managed_repository_process_zero_receipt_exists("
-            "'job',$1,'vm','vm',$2) AND NOT EXISTS(SELECT 1 FROM vm_creation_retries "
-            "WHERE job_id=$1 AND provision_generation::text=$2)",
-            job["id"],
-            old["provision_generation"],
+        if failed_vm_generation(old) is not None and await ended_without_a_record(
+            conn, job["id"], old
         ):
             # A creation without a durable record that is proven to have left neither
             # a VM nor a disk (``vm_thread_legacy_absence``).
@@ -714,6 +714,10 @@ class VMCreationPreflightStore:
                     job["assigned_agent_id"] is not None and not pinned_idle_owner
                 ):
                     raise VMCreationRetryConflict("job_changed")
+                wanted = {}
+                if vm_was_only_wanted(old_vm):
+                    # From an upgrade. It had no VM before, and the new record says so.
+                    wanted, old_vm = old_vm, {}
                 if old_vm and (
                     old_vm.get("status") != "deleted"
                     and not idle_first
@@ -761,6 +765,7 @@ class VMCreationPreflightStore:
                 ):
                     raise VMCreationRetryConflict("retained_disk_changed")
                 vm = {
+                    **{key: wanted[key] for key in wanted if key != "error"},
                     **deepcopy(fresh_context),
                     "status": "waiting_creation_configuration",
                     "initialization": request.get("initialization"),

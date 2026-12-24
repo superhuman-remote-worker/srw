@@ -78,6 +78,7 @@ from orchestrator.services.session_runtime_identity import (
     agent_sha_is_current as _agent_sha_is_current,
 )
 from orchestrator.services.vm_creation_dispatch import handle_creation_pending
+from orchestrator.services.vm_creation_retry_store import NoNextVM
 from orchestrator.services.vm_provisioning_cleanup import handle_provisioning_wait
 from orchestrator.services.vm_workspace_config import vm_provisioning_options
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -531,6 +532,17 @@ async def _run_preflight(
                 limit,
             )
             return
+        except NoNextVM as stopped:
+            logger.warning(
+                "Dispatcher: job %s gets no VM (%s), failing it", job_id, stopped.reason
+            )
+            await _give_up(
+                job_id,
+                _get_vm_context(await dependencies.store.get_job(job_id)),
+                stopped.reason,
+                dependencies=dependencies,
+            )
+            return
         if candidate is not None:
             state.completed[job_id] = _PreparedCandidate(
                 copy.deepcopy(candidate),
@@ -716,6 +728,22 @@ async def _dispatch_pass(
             logger.exception("Dispatcher error: scheduling pass failed")
         finally:
             state.tick_finished_at = time.monotonic()
+
+
+async def _give_up(
+    job_id: str,
+    vm_ctx: dict[str, Any],
+    error: str,
+    *,
+    dependencies: JobDispatchDependencies,
+) -> None:
+    """End a Job that gets no VM, and say why."""
+    if vm_ctx:
+        # The end of a VM that is gone is proven. PostgreSQL lets no other
+        # status follow, and the next VM starts from this one.
+        parked = {} if vm_ctx.get("status") == "deleted" else {"status": "failed"}
+        await dependencies.store.merge_vm_context(job_id, {**parked, "error": error})
+    await dependencies.fail_vm_parked_job(job_id, error)
 
 
 async def _preflight_job(
@@ -1035,14 +1063,7 @@ async def _preflight_job(
                 provision_attempts,
                 max_provision_attempts,
             )
-            # The end of a VM that is gone is proven. PostgreSQL lets no other
-            # status follow, and the next VM starts from this one.
-            parked = {} if vm_ctx.get("status") == "deleted" else {"status": "failed"}
-            await dependencies.store.merge_vm_context(
-                job_id,
-                {**parked, "error": park_error},
-            )
-            await dependencies.fail_vm_parked_job(job_id, park_error)
+            await _give_up(job_id, vm_ctx, park_error, dependencies=dependencies)
             return None
         if vm_decision == VM_PROVISION:
             # VM needed but absent — never provisioned, torn down while

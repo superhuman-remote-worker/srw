@@ -1390,11 +1390,17 @@ class VMProvisioner:
                 idle_wake_source_request,
             )
             from orchestrator.services.vm_creation_retry_store import (
+                DURABLE_CREATION_IS_OFF,
+                NoNextVM,
                 VMCreationRetryConflict,
             )
             from orchestrator.services.vm_creation_request import (
                 build_vm_creation_request,
             )
+            from orchestrator.services.vm_thread_legacy_absence import (
+                goes_on_without_a_record,
+            )
+            from shared.vm_resource_policy import configured_enforcement_required
 
             if self._db is None:
                 raise VMCreationRetryConflict("creation_request_unproven")
@@ -1488,6 +1494,8 @@ class VMProvisioner:
             if previous and (vm.get("status") != "deleted" or not protocol_enabled):
                 if vm.get("idle_wake_operation_id") is not None:
                     raise VMCreationRetryConflict("idle_wake_unproven")
+                if vm.get("status") == "deleted":
+                    raise NoNextVM(DURABLE_CREATION_IS_OFF)
                 # Existing operations keep their own authority even if admission
                 # was disabled or today's defaults differ. No queue mutation.
                 return creation_preflight_response(previous)
@@ -1495,6 +1503,13 @@ class VMProvisioner:
                 "_vm_creation_pending" in context or vm.get("creation_request_id")
             ):
                 raise VMCreationRetryConflict("retry_protocol_unavailable")
+            if protocol_enabled and previous is None:
+                why = await goes_on_without_a_record(
+                    self._db, job_id, context, fresh=fresh
+                )
+                if why is not None and configured_enforcement_required():
+                    raise NoNextVM(why)
+                protocol_enabled = why is None
             if protocol_enabled and not fresh:
                 raise VMCreationRetryConflict("creation_request_unproven")
         if preparation is not None:
