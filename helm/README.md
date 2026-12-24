@@ -1216,9 +1216,10 @@ workspace:
 
 A container workspace keeps its Pod for as long as its Job or Session lives,
 also while it only waits for a person. With idle release on, SRW saves such a
-workspace to the snapshot store, releases its Pod, and brings the workspace
-back when the work goes on. It is off by default and it is a preview: run it
-on a test installation before you turn it on where people work.
+workspace to the snapshot store, or leaves its files on its volume, releases
+its Pod, and brings the workspace back when the work goes on. It is off by
+default and it is a preview: run it on a test installation before you turn it
+on where people work.
 
 ```yaml
 orchestrator:
@@ -1245,11 +1246,15 @@ A change of these values replaces the orchestrator Pods.
 
 **What is never released.**
 
-- A Job's workspace with a volume (`workspace.pvcEnabled`), and a VM workspace.
+- A VM workspace.
+- A Job whose work is not finished: its last report is not finished or is
+  parked, an action on the Job still runs, or a worker still has the Job. This
+  holds with `orchestrator.completionCommandsEnabled` on or off.
 - A pinned Session, including a legacy commissioned officer or conference.
   A named officer's wake check and worker follow the ordinary Job rules.
 - A workspace with an open IDE or SSH connection, and a Job's workspace while
-  a sub-job that shares its Pod runs.
+  a sub-job that shares its Pod has not finished, also when that sub-job is
+  paused or waits itself.
 - A workspace without a volume whose home folder is larger than
   `s3.snapshotMaxSizeGb`, and a Session without a volume whose home folder
   holds an entry the snapshot cannot read.
@@ -1266,8 +1271,9 @@ only then removes the Pod. The archive holds the home folder and nothing
 else. Running processes are not kept, and neither are packages installed
 outside the home folder. The contents of `node_modules` folders and Python
 bytecode caches are left out, as are the credential files SRW manages itself.
-For a Session on a volume nothing is copied: only the Pod goes, and the volume
-stays.
+For a workspace on a volume (`workspace.pvcEnabled`) nothing is copied: only
+the Pod goes, and the volume stays with every file of the home folder. What was
+installed outside the home folder is lost there too.
 
 **What brings a workspace back.**
 
@@ -1280,19 +1286,33 @@ stays.
 
 Approve, Cancel and Delete work on a Job whose workspace is asleep, and End
 and Delete on such a Session, without starting the workspace first.
-The agent is told once that its workspace was restored, or that its processes
-were stopped while its files were kept.
+The agent is told once that its workspace was asleep or was restored, or that
+its processes were stopped while its files were kept.
 
 **The snapshot at the end of a Job.** SRW also saves a Job's home folder to
 the snapshot store when the Job completes, fails or is cancelled, with idle
 release on or off. The Job's IDE opens from that snapshot later. Approve of a
-Job on the default lane whose workspace still runs does not take one yet: its
-Pod is removed a few minutes later without a final snapshot. A Job that was
-asleep when it was approved keeps the snapshot of its release.
+Job on the default lane that has no volume and whose workspace still runs does
+not take one yet: its Pod is removed a few minutes later without a final
+snapshot. A Job without a volume that was asleep when it was approved keeps the
+snapshot of its release.
+
+**The volume at the end of a Job.** The volume of a Job is deleted only after
+its files are in the snapshot store, however the Job ends and whether it was
+asleep or not. Where that did not happen during the end, for example because
+the Job was asleep, the orchestrator does it a little later from a small Pod
+on the volume (`workspace-save-…`), for two Jobs at a time. When a save fails,
+the volume stays and the save is tried again; see
+[The volume of an ended Job stays](../docs/troubleshooting.md#the-volume-of-an-ended-job-stays).
+Deleting the Job deletes the volume without a save. Without a configured
+snapshot store there is nowhere to save to, and the volume is deleted when the
+Job ends. `orchestrator.jobFinalSave.enabled: false` turns the later saves off:
+the volumes then stay.
 
 **When a workspace comes from Git instead.** Resume of a Job that failed or
 was cancelled does not use that snapshot: the Job gets a new workspace from
-its Git repository. The IDE of an ended Job opens from the Git repository
+its Git repository, unless its volume has not been deleted yet: then it goes on
+with the files on it. The IDE of an ended Job opens from the Git repository
 when the Job has no snapshot that can be used. In both cases files that were
 never committed are missing, and SRW says so. The agent is told at the
 Resume, the Job's panel shows **Workspace rebuilt from Git on …**, the IDE
@@ -1357,27 +1377,37 @@ until a try works. A permanent Delete with force ends the Session.
   small object, `probes/idle-release-write-check`: on a bucket with
   versioning each check leaves a version and a delete marker, and a key that
   may not delete stops every release.
-- Leave `orchestrator.completionCommandsEnabled` off. A completion command
-  does not yet wait for, or wake, a workspace that is being released.
-- With `workspace.pvcEnabled: true` new workspaces get a volume. Idle release
-  releases those of Sessions, and never those of Jobs. A workspace released
-  without a volume comes back without one, also after `workspace.pvcEnabled`
-  was turned on.
+- With `orchestrator.completionCommandsEnabled` on, a report that is parked
+  keeps its Job awake until an administrator unparks or force-resolves it.
+  Both work only while the setting is on. If you turned it off with such a
+  report left over, turn it on again to resolve it.
+- With `workspace.pvcEnabled: true` new workspaces get a volume. A workspace
+  released without a volume comes back without one, also after
+  `workspace.pvcEnabled` was turned on.
+- `workspace.idlePodReleaseSeconds` (a day) leaves the waiting Jobs on a volume
+  to idle release while that is on. A Job whose release is refused again and
+  again therefore keeps its Pod, also after a day. See
+  [A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep)
+  for how to find it.
 - If you keep volumes on, also set
   `orchestrator.workspaceCleanupReconciliationEnabled: true`. With it off,
   nothing removes a workspace Pod that is being deleted, for example by a
   node drain or an eviction. A Job that waits for a review on such a Pod
-  fails when it is resumed, and its volume is deleted with the files on it.
+  fails when it is resumed.
 
-**Switching it off.** No new release begins. A release that has begun is
-finished, or cancelled if it had not stopped anything yet. Workspaces that
-are asleep still come back.
+**Switching it off.** No new release begins. A Session's release that has begun
+is finished, or cancelled if it had not stopped anything yet; a Job's is closed
+at the Job's next wake. Workspaces that are asleep still come back.
 
-**Before you go back to an earlier version** that does not put Sessions on a
-volume to sleep, switch idle release off and wake every Session that is asleep on
-a volume, with a message or an SSH connection. Do not end them instead: an
-earlier version cannot resume a Session that was ended while it slept on a
-volume.
+**Before you go back to an earlier version** that does not put workspaces on a
+volume to sleep, wake every one that is asleep on a volume: a Session with a
+message or an SSH connection, a Job by opening its IDE or with Resume. Then
+switch idle release off before they fall asleep again, look once more, and wake
+what is still shown as asleep or as pausing: that works with idle release off
+too. Do not end the Sessions instead: an earlier version cannot resume a Session
+that was ended while it slept on a volume. The volumes of ended Jobs that still
+wait for their save stay where they are: the earlier version neither saves nor
+deletes them.
 
 **When something looks wrong.** See
 [A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep),
@@ -2399,7 +2429,8 @@ After the upgrade:
   installed outside its home folder are not in it.
 - **The orchestrator mounts a scratch volume for snapshot archives**
   (`orchestrator.snapshotTmp.sizeLimit`), an `emptyDir` on the node's disk.
-  Its limit is the larger of 32Gi and three times `s3.snapshotMaxSizeGb`.
+  Its limit is the larger of 32Gi and three times `s3.snapshotMaxSizeGb`
+  (since 0.6.2 five times).
   Every capture and restore that runs at the same time shares it, and the
   kubelet evicts the orchestrator Pod when the volume grows past the limit.
   Raise the limit if you raised `s3.snapshotMaxSizeGb` and many Jobs end
@@ -2415,6 +2446,26 @@ After the upgrade:
   to the workspaces that exist.
 - **Idle release is off.** See
   [Idle release for container workspaces](#idle-release-for-container-workspaces-preview).
+
+### The volumes of ended Jobs are saved before they are deleted (0.6.2)
+
+The volume of an ended Job (`workspace.pvcEnabled`) is now deleted only after its
+files are in the snapshot store.
+
+After the upgrade:
+
+- **The volumes that ended Jobs still have are saved and then deleted,** two at a
+  time. A save takes one or two minutes, so 1,000 volumes take about half a day
+  to a day (estimated, not measured). A Job that has just ended does not wait for
+  them.
+- **The snapshot store needs room for all these archives.** The bundled Garage has
+  one volume of `garage.dataStorageSize` (20Gi by default). If there is not
+  enough room, set `orchestrator.jobFinalSave.enabled: false` with the upgrade: the
+  volumes stay, and the saves begin when you turn it on.
+- **The scratch volume for snapshot archives may grow larger.** Its limit is the
+  larger of 32Gi and five times `s3.snapshotMaxSizeGb` (50Gi by default, before:
+  32Gi), unless `orchestrator.snapshotTmp.sizeLimit` is set. The limit reserves
+  no space on the node.
 
 ### What an upgrade leaves alone in the bundled Keycloak realm
 

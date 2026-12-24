@@ -2171,7 +2171,8 @@ a word) fails the render: the orchestrator could not read it.
 {{/*
 Size limit of the orchestrator's snapshot temp volume (snapshot-tmp). An
 explicit orchestrator.snapshotTmp.sizeLimit is used as given. Empty or null,
-it is the larger of 32 and three times s3.snapshotMaxSizeGb, in Gi. The
+it is the larger of 32 and five times s3.snapshotMaxSizeGb, in Gi: two saves
+of ended jobs (orchestrator.jobFinalSave) run beside other snapshots. The
 value of s3.snapshotMaxSizeGb is checked (srw.snapshotMaxSizeGb) either way.
 */}}
 {{- define "srw.snapshotTmpSizeLimit" -}}
@@ -2180,6 +2181,6 @@ value of s3.snapshotMaxSizeGb is checked (srw.snapshotMaxSizeGb) either way.
 {{- if $explicit -}}
 {{- $explicit -}}
 {{- else -}}
-{{- printf "%dGi" (max 32 (mul 3 $maxGib)) -}}
+{{- printf "%dGi" (max 32 (mul 5 $maxGib)) -}}
 {{- end -}}
 {{- end }}

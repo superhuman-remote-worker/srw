@@ -694,7 +694,8 @@ The lines read `Idle release of job <id>: <result> (<reason>)` and
 | `access_lease` | An IDE or SSH connection to the workspace is open. |
 | `warm` | The wait is not over yet. It starts again when the last IDE or SSH connection ends. |
 | `backoff` | An earlier try failed; the next one comes a wait period later. |
-| `shared_child` | A sub-job that shares the Job's pod runs. |
+| `shared_child` | A sub-job that shares the Job's pod has not finished; it may be paused or waiting. If the sub-job was there before the wait was over, there is one line and not one for each try. |
+| `completion_open` | The Job's last report is not finished or is parked, an action on the Job is running, or a worker still has the Job. The same line or the one before it names which: `command`, `control_claim` or `worker_batch`. |
 | `too_large` | A Session's home folder is larger than `s3.snapshotMaxSizeGb`. A warning names both sizes. |
 | `store_unavailable` | The snapshot store is not configured, or has not answered since the orchestrator started. A workspace on a volume does not need it. |
 | `store_unreachable` | The snapshot store did not answer the check before the release, or answered with an error. For a Job the warning `Snapshot store did not answer for job …` names the error. |
@@ -711,6 +712,13 @@ has no workspace binding (pods of an older version), or the Job runs in a VM
 now. Their pod goes after `workspace.idlePodReleaseSeconds`, as without idle
 release, and the volume stays. The orchestrator warns once per pod
 `Idle release: job … waits with workspace Pod … that the release cannot take`.
+Every other waiting Job on a volume is left to idle release while that is on: if
+its release is refused again and again, it keeps its pod, also after
+`workspace.idlePodReleaseSeconds`. The lines above name such a Job and the reason.
+
+With `orchestrator.completionCommandsEnabled` on there is no line for a Job whose last
+report is not finished or is parked. When the report is parked, **Resume** and
+**Approve** are refused, and the answer names the report's id.
 
 **Fix.** For `store_unavailable` and `store_unreachable`, check the snapshot
 store and its key: the key must be allowed to read, write and delete objects
@@ -718,7 +726,12 @@ and to list the bucket (see **Before you turn it on** in the chart guide's
 section). For `too_large`, raise `s3.snapshotMaxSizeGb` or have the owner
 remove what the workspace does not need. For `uploads_pending`, wait for a
 large upload, or check that the cloud server answers and still accepts the
-folder's credential; the release is tried again on its own. For a failed
+folder's credential; the release is tried again on its own. For `completion_open`
+with `command`, an administrator has to unpark a parked report
+(`POST /api/admin/completion-commands/{id}/unpark`), which processes it again, or
+force-resolve it (`…/force-resolve`), which ends the Job. Both work only with
+`orchestrator.completionCommandsEnabled` on: if it is off, turn it on first.
+`control_claim` and `worker_batch` end by themselves. For a failed
 upload or check, read the warnings just before the line. If the
 orchestrator's log says
 `Repository token strip failed`, one clone under `workspace/repos` has a
@@ -1017,8 +1030,9 @@ opened. The Job's panel shows **Workspace start needs attention**, and
 
 **Cause.** Bringing the workspace back from its saved files failed several
 times in a row (five by default; `CONTAINER_RESTORE_MAX_ATTEMPTS` on the
-orchestrator), so SRW stopped trying. The Job did not fail, and its saved
-files are still in the snapshot store. `reason_code` names the kind of
+orchestrator), or the volume with its files is not there, so SRW stopped trying.
+The Job did not fail. Its saved files are still in the snapshot store or on its
+volume, unless the volume itself is gone. `reason_code` names the kind of
 failure:
 
 | `reason_code` | Means |
@@ -1026,14 +1040,18 @@ failure:
 | `snapshot_store_unavailable` | The snapshot store did not answer. |
 | `workspace_start_failed` | The new workspace pod did not start. |
 | `restore_failed` | The saved files could not be brought into the new pod, for example because the archive in the store is damaged or was changed. |
+| `volume_missing` | The volume claim that the Job's files are on is gone or is being deleted. |
+| `volume_replaced` | Another volume claim has the name of the Job's own, as after a restore from a backup. The files may be in it. |
 
 **Fix.** Remove the cause, then press **Resume**: it tries again. For
 `snapshot_store_unavailable`, check that the store answers from the
 orchestrator. For `workspace_start_failed`, after the attempt limit the Job's
 pod is gone, so look at the namespace's events, not at the pod:
 `kubectl -n srw get events --sort-by=.lastTimestamp` shows a full node, a
-quota, or an image that cannot be pulled. The Job can be cancelled while it is
-held.
+quota, or an image that cannot be pulled. For `volume_missing` and
+`volume_replaced`, look for the claim before anybody presses **Resume**: see
+[The storage of a workspace is gone or was replaced](#the-storage-of-a-workspace-is-gone-or-was-replaced).
+The Job can be cancelled while it is held.
 
 ## A Job stays on "Workspace asleep" after a Resume
 
@@ -1066,11 +1084,12 @@ what the Job's Git repository holds:
 
 - The Job failed or was cancelled and was then resumed. Such a Job gets a new
   workspace from its Git repository.
-- The Job was approved on the default lane while its workspace ran. Approve
-  does not take a final snapshot there yet.
+- The Job has no volume and was approved on the default lane while its workspace
+  ran. Approve does not take a final snapshot there yet.
 - The snapshot at the Job's end failed, for example because the snapshot
   store did not answer or the home folder was larger than
-  `s3.snapshotMaxSizeGb`.
+  `s3.snapshotMaxSizeGb`. For a Job on a volume it is tried again: see
+  [The volume of an ended Job stays](#the-volume-of-an-ended-job-stays).
 - The snapshot is older than the period an admin set for ended Jobs in the
   Cockpit, or, without one, than `s3.snapshotRetentionDays` (90 by default;
   `0` keeps snapshots for ever), and was removed.
@@ -1080,6 +1099,48 @@ what the Job's Git repository holds:
 **Fix.** What was committed is there. Files that were never committed cannot
 be brought back from Git. To look at a Job's uncommitted files, open its IDE
 while the Job still waits for its review, before you approve it.
+
+## The volume of an ended Job stays
+
+**Symptom.** A Job on a volume (`workspace.pvcEnabled`) has completed, failed or was
+cancelled, and its volume claim `pvc-workspace-<first 12 characters of the Job's id>`
+is still there.
+
+**Cause.** SRW deletes the volume only after the Job's files are in the snapshot
+store. For a minute or so that is normal, and longer while other Jobs are saved: two
+at a time. After an upgrade from a version before 0.6.2 the volumes of all Jobs that
+ended earlier are saved too, which can take a day. If a save failed, the
+orchestrator says why:
+
+```bash
+kubectl -n srw logs -l app.kubernetes.io/component=orchestrator --prefix --tail=-1 \
+  | grep -E "ended, but its files|ended jobs? |JOB_FINAL_SAVE_ENABLED"
+```
+
+`Job … ended, but its files could not be saved (<reason>). Its volume … is kept and the
+save is tried again.` names one Job, as a warning at most once a day. Another warning,
+once a day, counts the Jobs that wait and names the oldest.
+
+| Reason | Do |
+|---|---|
+| `the snapshot store does not answer`, `the snapshot store takes no files`, `the archive could not be read back`, `no snapshot store is configured` | Check the store, its free space and its key. The saves of all Jobs pause for ten minutes and then go on. |
+| `its files of … GiB do not fit into a snapshot of at most … GiB` | Raise `s3.snapshotMaxSizeGb`; the save is then tried at once. |
+| `its files could not be copied to the snapshot store: The snapshot did not finish in time.` | Packing the home folder took longer than 300 seconds. Every try has the same time, so set `STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S`, an environment variable of the orchestrator, to more seconds. |
+| `it was not finished after … minutes` | The store is slow, or the node cannot start the pod of the save. Look at the pod named in the next row. |
+| `its Pod did not become ready or was removed`, or an image that cannot be pulled | The save runs in a pod of its own, `workspace-save-<first 12 characters of the Job's id>`, on the Job's volume. Look at the events of the workspace namespace. |
+| `its volume could not be read` | The Kubernetes API did not answer. The save is tried again. |
+
+`The files of ended job … are saved, but its volume … is still there` means that only
+the deletion of the volume failed; the line names the reason.
+
+**Fix.** Remove the cause. SRW tries again by itself, after 1, 2, 4 minutes and so on,
+at most every 6 hours, and at most every 24 hours when the files are too large or the
+image cannot be pulled. With `orchestrator.jobFinalSave.enabled: false` nothing is
+saved and the volumes stay until you turn it on again.
+
+Do not delete the claim by hand: it can hold the only copy of files that were never
+committed. If nobody needs them, delete the Job; that deletes the volume without a
+save.
 
 ## Still stuck
 
