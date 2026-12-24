@@ -1,11 +1,24 @@
-import {describe, expect, it, vi} from 'vitest';
-import {Injector, runInInjectionContext, signal} from '@angular/core';
+import {beforeAll, describe, expect, it, vi} from 'vitest';
+import {
+  Component,
+  CUSTOM_ELEMENTS_SCHEMA,
+  ElementRef,
+  EventEmitter,
+  inject,
+  Injector,
+  Input,
+  Output,
+  runInInjectionContext,
+  signal,
+  ɵresolveComponentResources,
+} from '@angular/core';
 import {HttpClient} from '@angular/common/http';
 import {TestBed} from '@angular/core/testing';
-import {of, throwError} from 'rxjs';
+import {TranslocoPipe, TranslocoTestingModule} from '@jsverse/transloco';
+import {of, Subject, throwError} from 'rxjs';
 import {AdminUsersService} from './admin-users.service';
 import {NotificationService} from './notification.service';
-import {McpServerQuestionsSetting, User} from '../models/api.model';
+import {McpServerQuestionsSetting, SnapshotRetentionSettings, User} from '../models/api.model';
 import {AdminUsersComponent} from '../../views/admin/users/admin-users.component';
 import en from '../../../assets/i18n/en.json';
 import de from '../../../assets/i18n/de-DE.json';
@@ -151,6 +164,9 @@ describe('AdminUsersComponent — MCP server questions default', () => {
       loadVmWorkspaces: vi.fn(),
       loadMcpServerQuestions: vi.fn(),
       setMcpServerQuestionsDefault: put,
+      snapshotRetention: signal<SnapshotRetentionSettings | null>(null),
+      loadSnapshotRetention: vi.fn(),
+      saveSnapshotRetention: vi.fn(),
     };
     // TestBed's injector: the page's effect needs a change-detection scheduler.
     TestBed.resetTestingModule();
@@ -188,5 +204,313 @@ describe('AdminUsersComponent — MCP server questions default', () => {
     expect(Object.keys(de.admin.mcpQuestions).sort()).toEqual(
       Object.keys(en.admin.mcpQuestions).sort(),
     );
+  });
+});
+
+const RETENTION_PATH = '/admin/system-settings/snapshot_retention';
+const RETENTION: SnapshotRetentionSettings = {
+  ended_job_days: 90,
+  ended_session_days: 0,
+  updated_at: null,
+  updated_by: null,
+};
+
+describe('AdminUsersService — how long saved workspaces are kept', () => {
+  it('reads and saves the retention setting', () => {
+    const saved = {...RETENTION, ended_session_days: 30, updated_by: 'root'};
+    const http = {
+      get: vi.fn().mockReturnValue(of(RETENTION)),
+      put: vi.fn().mockReturnValue(of(saved)),
+    };
+    const {service} = createService(http);
+    expect(service.snapshotRetention()).toBeNull();
+    service.loadSnapshotRetention();
+    expect(http.get).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`${RETENTION_PATH}$`)));
+    expect(service.snapshotRetention()).toEqual(RETENTION);
+
+    let answered: SnapshotRetentionSettings | null = null;
+    service.saveSnapshotRetention({ended_session_days: 30}).subscribe((r) => (answered = r));
+    expect(http.put).toHaveBeenCalledWith(
+      expect.stringMatching(new RegExp(`${RETENTION_PATH}$`)),
+      {ended_session_days: 30},
+    );
+    expect(answered).toEqual(saved);
+    expect(service.snapshotRetention()).toEqual(saved);
+  });
+
+  it('leaves null when the first read fails, and what it knew when a later one does', () => {
+    const http = {get: vi.fn().mockReturnValue(throwError(() => ({status: 403}))), put: vi.fn()};
+    const {service} = createService(http);
+    service.loadSnapshotRetention();
+    expect(service.snapshotRetention()).toBeNull();
+    service.snapshotRetention.set(RETENTION);
+    service.loadSnapshotRetention();
+    expect(service.snapshotRetention()).toEqual(RETENTION);
+  });
+});
+
+/**
+ * The page on the real service with a store behind HttpClient. Signal inputs
+ * are not compiled in this pipeline (see ui/multi-select spec), so the field
+ * and the button are stand-ins with decorator inputs; the field keeps its own
+ * value while a person types, as app-input does.
+ */
+@Component({selector: 'app-form-field', standalone: true,
+  template: '<label [attr.for]="forId">{{ label }}</label><ng-content /><small>{{ hint }}</small>'})
+class StubFormField {
+  @Input() label = '';
+  @Input() forId = '';
+  @Input() hint = '';
+}
+
+@Component({selector: 'app-input', standalone: true,
+  template: `<input [attr.id]="inputId" [value]="value" [readonly]="readonly"
+    [attr.type]="type" [attr.min]="min" [attr.max]="max" [attr.step]="step"
+    [attr.aria-invalid]="invalid || null"
+    (input)="value = $any($event.target).value; valueChange.emit(value)"
+    (change)="changed.emit($any($event.target).value)" (blur)="blurred.emit($event)" />`})
+class StubInput {
+  @Input() value = '';
+  @Input() readonly = false;
+  @Input() invalid = false;
+  @Input() inputId = '';
+  @Input() type = 'text';
+  @Input() min: number | null = null;
+  @Input() max: number | null = null;
+  @Input() step: number | null = null;
+  @Output() valueChange = new EventEmitter<string>();
+  @Output() changed = new EventEmitter<string>();
+  @Output() blurred = new EventEmitter<Event>();
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
+  focus() {
+    this.host.nativeElement.querySelector('input')!.focus();
+  }
+}
+
+@Component({selector: 'app-button', standalone: true,
+  template: '<button type="button" (click)="clicked.emit($event)"><ng-content /></button>'})
+class StubButton {
+  @Input() variant = '';
+  @Input() size = '';
+  @Output() clicked = new EventEmitter<MouseEvent>();
+}
+
+describe('AdminUsersComponent — how long saved workspaces are kept', () => {
+  beforeAll(async () => {
+    // The real ui components (imported by the page before the override) use external styleUrls.
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  function render(stored: SnapshotRetentionSettings | null = RETENTION, lang: 'en' | 'de' = 'en') {
+    let row = stored;
+    const get = vi.fn((url: string) => {
+      if (url.endsWith(RETENTION_PATH)) return row ? of(row) : throwError(() => ({status: 500}));
+      return url.endsWith('/admin/users') ? of([]) : throwError(() => ({status: 404}));
+    });
+    const put = vi.fn((_url: string, body: Partial<SnapshotRetentionSettings>) => {
+      row = {...row!, ...body, updated_at: '2026-12-24T03:00:00Z', updated_by: 'root'};
+      return of(row);
+    });
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [
+        AdminUsersComponent,
+        TranslocoTestingModule.forRoot({
+          langs: {en, de},
+          translocoConfig: {availableLangs: ['en', 'de'], defaultLang: lang},
+          preloadLangs: true,
+        }),
+      ],
+      providers: [
+        {provide: HttpClient, useValue: {get, put}},
+        {provide: NotificationService, useValue: {adminUserRegistered: signal(null)}},
+      ],
+    });
+    TestBed.overrideComponent(AdminUsersComponent, {
+      set: {
+        imports: [TranslocoPipe, StubFormField, StubInput, StubButton],
+        schemas: [CUSTOM_ELEMENTS_SCHEMA],
+      },
+    });
+    const fixture = TestBed.createComponent(AdminUsersComponent);
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    const card = () => root.querySelector<HTMLElement>('[data-testid="snapshot-retention"]');
+    const text = () => card()!.textContent!.replace(/\s+/g, ' ');
+    const field = (key: 'job' | 'session') =>
+      root.querySelector<HTMLInputElement>(`#retention-ended-${key}`)!;
+    const fire = (key: 'job' | 'session', event: string) => {
+      field(key).dispatchEvent(new Event(event));
+      fixture.detectChanges();
+    };
+    /** Keystrokes only: the browser sends `change` when the field is left. */
+    const type = (key: 'job' | 'session', value: string) => {
+      field(key).value = value;
+      fire(key, 'input');
+    };
+    const enter = (key: 'job' | 'session', value: string) => {
+      type(key, value);
+      fire(key, 'change');
+      fire(key, 'blur');
+    };
+    const confirms = () =>
+      Array.from(root.querySelectorAll<HTMLElement>('[data-testid^="snapshot-retention-confirm"]'));
+    const press = (label: string) => {
+      const buttons = Array.from(card()!.querySelectorAll('button'));
+      buttons.find((b) => b.textContent!.trim() === label)!.click();
+      fixture.detectChanges();
+    };
+    const component = fixture.componentInstance;
+    return {fixture, component, get, put, card, text, field, fire, type, enter, confirms, press};
+  }
+
+  const bodies = (put: {mock: {calls: unknown[][]}}) => put.mock.calls.map((call) => call[1]);
+
+  it('loads the retention setting with the page', () => {
+    const {get, card, field, text} = render();
+    expect(get).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`${RETENTION_PATH}$`)));
+    expect(card()).not.toBeNull();
+    for (const [key, days] of [['job', '90'], ['session', '0']] as const) {
+      expect(field(key).value).toBe(days);
+      expect([field(key).type, field(key).min, field(key).max, field(key).step]).toEqual([
+        'number', '0', '3650', '1',
+      ]);
+      expect(card()!.querySelector(`label[for="${field(key).id}"]`)).not.toBeNull();
+    }
+    expect(text()).not.toContain('Last changed');
+  });
+
+  it('shows no card until the setting was read', () => {
+    expect(render(null).card()).toBeNull();
+  });
+
+  it('comes directly after the default for MCP server questions', () => {
+    const {card} = render();
+    expect(card()!.previousElementSibling?.getAttribute('data-testid')).toBe('mcp-questions-default');
+  });
+
+  it('does not save an empty or impossible number', () => {
+    // '1.000' is a thousand to a person who writes German, and 1 to Number().
+    for (const raw of ['', ' ', '-1', '3651', '1.5', 'abc', '1.000', '1e2']) {
+      const {component, put} = render();
+      component.saveSnapshotRetention('ended_job_days', raw);
+      expect(put, raw).not.toHaveBeenCalled();
+      expect(component.snapshotRetentionError(), raw).toBe('admin.snapshotRetention.invalid');
+    }
+  });
+
+  it('saves 0 as 0 and a longer period at once, each with its own key only', () => {
+    const {enter, put, confirms, field, text} = render({...RETENTION, ended_session_days: 30});
+    enter('job', '0');
+    enter('session', '365');
+    expect(bodies(put)).toEqual([{ended_job_days: 0}, {ended_session_days: 365}]);
+    expect(confirms()).toEqual([]);
+    expect([field('job').value, field('session').value]).toEqual(['0', '365']);
+    expect(text()).toContain('by root');
+  });
+
+  it('names the consequence of a shorter period and saves only after the confirm', () => {
+    const {enter, put, confirms, press, field} = render();
+    enter('job', '30');
+    expect(put).not.toHaveBeenCalled();
+    expect(confirms()).toHaveLength(1);
+    expect(confirms()[0].textContent).toContain(
+      'At the next clean-up, saved workspaces older than 30 days are deleted.',
+    );
+    press('Save');
+    expect(bodies(put)).toEqual([{ended_job_days: 30}]);
+    expect(confirms()).toEqual([]);
+    expect(field('job').value).toBe('30');
+    // The pressed button is gone; the keyboard goes on from the field.
+    expect(document.activeElement).toBe(field('job'));
+  });
+
+  it('asks before a period replaces "for ever", which is the number 0', () => {
+    const {enter, put, confirms} = render();
+    enter('session', '3650');
+    expect(put).not.toHaveBeenCalled();
+    expect(confirms()[0].textContent).toContain('older than 3650 days');
+    enter('session', '1');
+    expect(confirms()[0].textContent).toContain('older than 1 day are');
+  });
+
+  it('goes back to the saved number when the confirm is refused', () => {
+    const {enter, put, confirms, press, field} = render();
+    enter('job', '30');
+    press('Cancel');
+    expect(put).not.toHaveBeenCalled();
+    expect(confirms()).toEqual([]);
+    expect(field('job').value).toBe('90');
+    expect(document.activeElement).toBe(field('job'));
+  });
+
+  it('never confirms a number that is being edited, and asks again when the field is left', () => {
+    const {enter, type, fire, put, confirms, press} = render();
+    enter('job', '30');
+    type('job', '3');
+    expect(confirms()).toEqual([]);
+    // Back to the text of the last `change`: the browser sends no new one.
+    type('job', '30');
+    fire('job', 'blur');
+    expect(confirms()).toHaveLength(1);
+    press('Save');
+    expect(bodies(put)).toEqual([{ended_job_days: 30}]);
+  });
+
+  it('keeps the two fields apart', () => {
+    const {enter, put, confirms, field, text} = render();
+    enter('job', '30');
+    enter('session', '');
+    expect(confirms()).toHaveLength(1);
+    expect(field('session').getAttribute('aria-invalid')).toBe('true');
+    expect(field('job').getAttribute('aria-invalid')).toBeNull();
+    // The other field is saved; the empty one still says that it is not.
+    enter('job', '120');
+    expect(bodies(put)).toEqual([{ended_job_days: 120}]);
+    expect(text()).toContain(en.admin.snapshotRetention.invalid);
+    enter('session', '0');
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(text()).not.toContain(en.admin.snapshotRetention.invalid);
+  });
+
+  it('shows a failed save and reads the setting again', () => {
+    const {component, enter, get, put, field, text} = render();
+    put.mockReturnValueOnce(throwError(() => ({status: 500})) as never);
+    get.mockClear();
+    enter('job', '120');
+    expect(component.snapshotRetentionError()).toBe('admin.snapshotRetention.saveFailed');
+    expect(text()).toContain(en.admin.snapshotRetention.saveFailed);
+    expect(get).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`${RETENTION_PATH}$`)));
+    // What is not saved is not shown as if it were.
+    expect(field('job').value).toBe('90');
+    enter('job', '120');
+    expect(component.snapshotRetentionError()).toBeNull();
+    expect(field('job').value).toBe('120');
+  });
+
+  it('takes no new number for a field while one is being saved', () => {
+    const {fixture, enter, put, field} = render();
+    const answer = new Subject<SnapshotRetentionSettings>();
+    put.mockReturnValueOnce(answer as never);
+    enter('job', '120');
+    expect([field('job').readOnly, field('session').readOnly]).toEqual([true, false]);
+    answer.next({...RETENTION, ended_job_days: 120});
+    answer.complete();
+    fixture.detectChanges();
+    expect(field('job').readOnly).toBe(false);
+    expect(field('job').value).toBe('120');
+  });
+
+  it('has every string in both languages', () => {
+    expect(Object.keys(de.admin.snapshotRetention).sort()).toEqual(
+      Object.keys(en.admin.snapshotRetention).sort(),
+    );
+    for (const lang of ['en', 'de'] as const) {
+      const {enter, text} = render({...RETENTION, updated_at: '2026-12-24T03:00:00Z'}, lang);
+      enter('job', '1');
+      expect(text()).not.toContain('admin.snapshotRetention');
+      expect(text()).not.toContain('common.');
+      expect(text()).not.toContain('{{');
+    }
   });
 });

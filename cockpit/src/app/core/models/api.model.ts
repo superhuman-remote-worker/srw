@@ -814,6 +814,15 @@ export interface McpServerQuestionsSetting {
   updated_by: string | null;
 }
 
+/** For how many days the saved workspace of an ended Job and of an ended
+ *  Session is kept (system setting `snapshot_retention`). 0 = for ever. */
+export interface SnapshotRetentionSettings {
+  ended_job_days: number;
+  ended_session_days: number;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
 // =============================================================================
 // API Key Models
 // =============================================================================

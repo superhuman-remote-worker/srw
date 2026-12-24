@@ -4,6 +4,7 @@ import {catchError, Observable, of, tap} from 'rxjs';
 import {
   McpServerQuestionsChoice,
   McpServerQuestionsSetting,
+  SnapshotRetentionSettings,
   User,
   VmWorkspacesSetting,
 } from '../models/api.model';
@@ -42,6 +43,8 @@ export class AdminUsersService {
   /** The installation default for MCP server questions; null until read
    *  (or when the caller may not read it: the endpoint is admin-only). */
   readonly mcpServerQuestions = signal<McpServerQuestionsSetting | null>(null);
+  /** How long saved workspaces are kept; null until read. */
+  readonly snapshotRetention = signal<SnapshotRetentionSettings | null>(null);
 
   loadUsers(): void {
     this.http
@@ -120,5 +123,31 @@ export class AdminUsersService {
         {default: value},
       )
       .pipe(tap((row) => this.mcpServerQuestions.set(row)));
+  }
+
+  /** Read how long saved workspaces are kept. A failed read leaves what is
+   *  known (null at first), never a guess. */
+  loadSnapshotRetention(): void {
+    this.http
+      .get<SnapshotRetentionSettings>(
+        `${this.baseUrl}/admin/system-settings/snapshot_retention`,
+      )
+      .pipe(catchError(() => of(null)))
+      .subscribe((row) => {
+        if (row) this.snapshotRetention.set(row);
+      });
+  }
+
+  /** Save the numbers in `patch`. Send only the changed one: a number nobody
+   *  has set follows its default, until it is sent. */
+  saveSnapshotRetention(
+    patch: Partial<Pick<SnapshotRetentionSettings, 'ended_job_days' | 'ended_session_days'>>,
+  ): Observable<SnapshotRetentionSettings> {
+    return this.http
+      .put<SnapshotRetentionSettings>(
+        `${this.baseUrl}/admin/system-settings/snapshot_retention`,
+        patch,
+      )
+      .pipe(tap((row) => this.snapshotRetention.set(row)));
   }
 }

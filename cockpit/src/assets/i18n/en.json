@@ -1348,6 +1348,19 @@
       "lastChanged": "Last changed {{when}} by {{who}}",
       "unknownAdmin": "unknown"
     },
+    "snapshotRetention": {
+      "title": "How long saved workspaces are kept",
+      "hint": "The period starts when the workspace was last saved or the work ended, whichever is later. 0 keeps for ever. Removed files stay in the snapshot store for seven days.",
+      "endedJobDays": "Ended Jobs (days)",
+      "endedSessionDays": "Ended Sessions (days)",
+      "endedSessionDaysHint": "An ended Session without a volume needs these files to resume.",
+      "shorten": "At the next clean-up, saved workspaces older than {{days}} days are deleted.",
+      "shortenOne": "At the next clean-up, saved workspaces older than 1 day are deleted.",
+      "invalid": "Enter a whole number from 0 to 3650.",
+      "saveFailed": "The period could not be saved. Try again.",
+      "lastChanged": "Last changed {{when}} by {{who}}",
+      "unknownAdmin": "unknown"
+    },
     "helm": {
       "badge": "Helm",
       "badgeDrift": "Helm · overridden",
