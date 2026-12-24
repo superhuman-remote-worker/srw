@@ -46,8 +46,13 @@ class Session:
         replay_window_s: float = 3.0,
         record: bool = False,
         session_id: str | None = None,
+        admit: Callable[[Session, str], None] | None = None,
     ):
         self.id = session_id or "live_" + uuid.uuid4().hex
+        #: Refuses an accept whose voice has no place left (places.py).
+        self.admit = admit
+        #: The servers this session counts at until it is closed.
+        self.places: frozenset[str] = frozenset()
         #: None for a talk whose creator starts the job itself: no webhook.
         self.line, self.sip_headers, self.source = line, headers, source
         self.engine_factory = engine_factory
@@ -277,6 +282,13 @@ class Session:
                             "invalid_session",
                             "invalid instructions, audio or delegation",
                         )
+                    if self.admit is not None:
+                        try:
+                            self.admit(self, model)
+                        except ProtocolError:
+                            await self.refuse(486)
+                            self.notify()
+                            raise
                     self.engine = self.engine_factory[model]()
                     await self.source.answer(self)
                     self.started_at = time.monotonic()
@@ -291,9 +303,7 @@ class Session:
                         raise ProtocolError(
                             400, "invalid_status_code", "status_code must be 300..699"
                         )
-                    await self.source.reject(self, status)
-                    self.reject_status, self.decision = status, "reject"
-                    self.finish("close_requested")
+                    await self.refuse(status)
             elif action == "refer":
                 self.require_active()
                 target = body.get("target_uri")
@@ -310,6 +320,11 @@ class Session:
             else:
                 raise ProtocolError(404, "unknown_action", "unknown action")
             self.notify()
+
+    async def refuse(self, status: int) -> None:
+        await self.source.reject(self, status)
+        self.reject_status, self.decision = status, "reject"
+        self.finish("close_requested")
 
     def finish(self, reason: str) -> None:
         self.ended_at = time.monotonic()

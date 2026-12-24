@@ -81,6 +81,9 @@ class Stage:
     model: str
     api_key: str | None = field(default=None, repr=False)
     extra_body: dict = field(default_factory=dict)
+    #: Talks this server takes at once, over all profiles that name it
+    #: (places.py); None: no limit.
+    max_talks: int | None = None
 
 
 @dataclass(frozen=True)
@@ -287,7 +290,7 @@ def _extra_body(raw: dict, label: str) -> dict:
     return dict(value)
 
 
-_STAGE_KEYS = {"base_url", "model", "api_key_file", "extra_body"}
+_STAGE_KEYS = {"base_url", "model", "api_key_file", "extra_body", "max_talks"}
 
 
 def _stage(raw, label: str, extra: set[str], base: Path | None) -> dict:
@@ -297,6 +300,9 @@ def _stage(raw, label: str, extra: set[str], base: Path | None) -> dict:
         "model": _text(raw, "model", label),
         "api_key": _key(raw, label, base),
         "extra_body": _extra_body(raw, label),
+        "max_talks": None
+        if raw.get("max_talks") is None
+        else _integer(raw, "max_talks", label, 1, 1, 10_000),
     }
 
 

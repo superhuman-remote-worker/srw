@@ -7,6 +7,8 @@ whose fake servers and call it uses.
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 
 import pytest
 
@@ -122,3 +124,47 @@ async def test_a_tap_in_silence_changes_nothing(call, fakes, shown):  # noqa: F8
     call.port.say(tone(1.0))
     await call.until(lambda: "Ja, bitte?" in call.transcripts("assistant"))
     assert call.session.state == "active"
+
+
+STARTING = """
+import asyncio, sys, time
+from aiohttp import web
+from voice_gateway.config import Config
+from voice_gateway.engines import build_engines
+from voice_gateway.server import Gateway
+
+ENGINE = "voice_gateway.engines.cascade.engine"
+stage = {"base_url": "http://127.0.0.1:9/v1", "model": "m"}
+profiles = {
+    "local": {"engine": "cascade", "stt": stage, "llm": stage,
+              "tts": {**stage, "voice": "v"}}
+}
+
+async def main():
+    gateway = Gateway(Config("127.0.0.1", 1, (b"k",), "http://127.0.0.1:9", {}, profiles))
+    assert "pipecat" not in sys.modules  # a config check stays light
+    beats = 0
+
+    async def beat():
+        nonlocal beats
+        while True:
+            await asyncio.sleep(0.01)
+            beats += 1
+
+    task = asyncio.create_task(beat())
+    runner = web.AppRunner(gateway.app)
+    await runner.setup()
+    assert ENGINE in sys.modules
+    assert beats >= 5, beats
+    task.cancel()
+    await runner.cleanup()
+
+asyncio.run(main())
+"""
+
+
+def test_the_pipeline_is_loaded_when_the_gateway_starts():
+    done = subprocess.run(
+        [sys.executable, "-c", STARTING], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
