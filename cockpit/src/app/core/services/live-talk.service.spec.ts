@@ -179,11 +179,31 @@ describe('LiveTalkService', () => {
     expect(talks.problem()).toBe('Something failed. The talk goes on.');
   });
 
+  it('says that the voice was changed until the new one has said something', async () => {
+    const socket = await talking();
+    socket.say({ type: 'state', state: 'speaking' });
+    socket.say({ type: 'error', code: 'voice_switched', message: 'speech answered 503', fatal: false });
+    expect(talks.problem()).toBe('The voice was changed, the talk goes on.');
+    expect(talks.active()).toBe(true);
+    // The old voice's last state, then the new one's first sentence.
+    for (const state of ['listening', 'thinking', 'speaking']) {
+      socket.say({ type: 'state', state });
+      expect(talks.problem()).toBe('The voice was changed, the talk goes on.');
+    }
+    socket.say({ type: 'state', state: 'listening' });
+    expect(talks.problem()).toBe('');
+  });
+
   it('keeps saying that the microphone is gone', async () => {
     const socket = await talking();
     audio.microphone.tracks[0].onended!();
-    socket.say({ type: 'state', state: 'speaking' });
-    expect(talks.problem()).toContain('Your microphone is gone.');
+    for (const heard of [
+      { type: 'state', state: 'speaking' },
+      { type: 'error', code: 'voice_switched', message: 'speech answered 503', fatal: false },
+    ]) {
+      socket.say(heard);
+      expect(talks.problem()).toContain('Your microphone is gone.');
+    }
   });
 
   describe('a line whose voice is reached directly', () => {

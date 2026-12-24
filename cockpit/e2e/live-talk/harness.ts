@@ -11,6 +11,7 @@ import {fromPcm16, SPOKEN_HZ} from './sound';
 // Mirrors of fixture-server.mjs, which a spec cannot import.
 export const FRONT_DESK = 'aaaaaaaa-0000-4000-8000-000000000001';
 export const JOB_ID = 'bbbbbbbb-0000-4000-8000-000000000001';
+export const PIPELINE_MODEL = 'cascade-hotel-evening';
 
 export interface Scenario {
   name?: string;
@@ -18,6 +19,9 @@ export interface Scenario {
   closeHelloWith?: number;
   /** The line's voice is reached directly (direct-voice.ts). */
   offerRequired?: boolean;
+  noVoices?: boolean;
+  noGateway?: boolean;
+  refuseSave?: {status: number; detail: unknown};
 }
 
 export interface Talk {
@@ -34,6 +38,7 @@ export interface Talk {
 
 export interface FixtureState {
   starts: {automation: string; body: Record<string, unknown>; key: string | null}[];
+  saved: {request: string; body: Record<string, unknown>}[];
   unmatched: string[];
   talks: Talk[];
 }
@@ -172,4 +177,20 @@ export async function call(page: Page, options: OpenOptions = {}, words = {call:
   await open(page, options);
   await callButton(page, words.call).click();
   await expect(inBar(page, words.end)).toBeVisible();
+}
+
+/** With LIVE_TALK_CAPTURE=<directory>: a picture of the page, named after the size and the state. */
+export async function picture(page: Page, name: string): Promise<void> {
+  const directory = process.env['LIVE_TALK_CAPTURE'];
+  if (!directory) return;
+  // Not in the middle of a fade from one page or state to the next.
+  await page.evaluate(() =>
+    Promise.all(
+      document
+        .getAnimations()
+        .filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime))
+        .map((animation) => animation.finished.catch(() => null)),
+    ),
+  );
+  await page.screenshot({path: `${directory}/${test.info().project.name.replace('layout-', '')}-${name}.png`});
 }

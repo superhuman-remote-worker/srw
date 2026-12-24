@@ -586,6 +586,7 @@
     "projects": "Projekte",
     "datasources": "Konnektoren",
     "contacts": "Kontakte",
+    "voicePipelines": "Sprach-Pipelines",
     "experts": "Experten",
     "workspaces": "Workspaces",
     "skills": "Skills",
@@ -737,6 +738,7 @@
       "lastFired": "Zuletzt ausgelöst",
       "lastStatus": "Letzter Status",
       "openProject": "Projekt öffnen",
+      "moreActions": "Weitere Aktionen",
       "runNow": "Jetzt ausführen",
       "view": "Ansehen",
       "toggleAria": "Automation aktivieren oder pausieren",
@@ -786,6 +788,16 @@
       "defaultConnectors": "Standardkonnektoren verwenden",
       "model": "Modell",
       "expertDefault": "Modell des Experten verwenden",
+      "voice": "Stimme",
+      "voiceNotChosen": "Nicht gewählt",
+      "voiceIfNone": "Nicht gewählt: {{name}}",
+      "voiceInline": "In dieser Automation geschrieben",
+      "voiceUnavailable": "Eine Stimme, die für Sie nicht verfügbar ist",
+      "voicesFailed": "Die Stimmen konnten nicht geladen werden.",
+      "voicesNone": "Noch keine Stimmen. Sie legen sie unter Anpassen → Sprach-Pipelines an.",
+      "voiceKnows": "Was die Stimme wissen soll",
+      "voiceKnowsInfo": "Was die Stimme wissen soll: ihre Rolle, Fakten, Öffnungszeiten, Preise. Wie sie spricht, gehört zur Sprach-Pipeline.",
+      "voiceKnowsPlaceholder": "Zum Beispiel: „Du antwortest für ein kleines Hotel. Frühstück gibt es von 7 bis 10:30 Uhr. Das Schwimmbad schließt um 21 Uhr.“",
       "onDemandNote": "Kein Zeitplan. Die Automation läuft, wenn Sie „Jetzt ausführen“ wählen oder ein anderes System sie über die API startet.",
       "incomingLive": "Eingehende Live-Session",
       "liveConnectors": "Live-Connectors",
@@ -931,9 +943,11 @@
       "backoffice": "Rückfrage an das Backoffice",
       "steering": "Steuerung:",
       "followUps": "Follow-ups nach der Session",
+      "voice": "Stimme: {{name}}",
       "direction": {
         "inbound": "Eingehend",
-        "outbound": "Ausgehend"
+        "outbound": "Ausgehend",
+        "page": "Von einer Seite gestartet"
       },
       "status": {
         "ringing": "Klingelt",
@@ -957,9 +971,9 @@
       },
       "reason": {
         "remote_hangup": "Anrufer hat aufgelegt",
-        "close_requested": "Telefonat auf Wunsch beendet",
-        "expired": "Zeitlimit des Telefonats erreicht",
-        "content": "Telefonat nach dem Gespräch beendet",
+        "close_requested": "Gespräch auf Wunsch beendet",
+        "expired": "Zeitlimit des Gesprächs erreicht",
+        "content": "Nach dem Gespräch beendet",
         "connection_lost": "Verbindung verloren",
         "recorder_lost": "Gesprächsaufzeichnung getrennt",
         "idle": "Beendet, weil niemand mehr sprach",
@@ -1695,6 +1709,33 @@
         "modelMaximum": "Modell-Maximum"
       },
       "deleteConfirm": "„{{label}}“ aus dem Katalog löschen?",
+      "requestFields": {
+        "label": "Anfragefelder (JSON, optional)",
+        "hint": "Gehen mit jeder Anfrage an dieses Modell, zusätzlich zu dem, was SRW sendet, z. B. {\"service_tier\": \"ultrafast\"}. Sie gehen den Einstellungen eines Experten oder Jobs vor. Geben Sie dem Modell auch einen eigenen Preis.",
+        "notAnObject": "Die Anfragefelder müssen ein JSON-Objekt sein, zum Beispiel {\"service_tier\": \"ultrafast\"}.",
+        "mark": "Anfragefelder",
+        "openLabel": "Anfragefelder von {{label}}: {{fields}}. Bearbeiten.",
+        "added": "{{label}} wurde hinzugefügt. Gut zu wissen:",
+        "savedWithWarnings": "Gespeichert. Bitte lesen Sie die Hinweise unter den Anfragefeldern.",
+        "warning": {
+          "overrides_temperature": "„{{field}}“ setzt die Temperatur. Was ein Experte, ein Job oder eine Stimme dafür festlegt, wirkt bei diesem Modell nicht.",
+          "overrides_top_p": "„{{field}}“ setzt top_p. Was ein Experte, ein Job oder eine Stimme dafür festlegt, wirkt bei diesem Modell nicht.",
+          "overrides_length": "„{{field}}“ setzt die größte Antwortlänge. Was ein Experte, ein Job oder eine Stimme dafür festlegt, wirkt bei diesem Modell nicht.",
+          "overrides_thinking": "„{{field}}“ setzt, wie viel das Modell nachdenkt. Was ein Experte, ein Job oder eine Stimme dafür festlegt, wirkt bei diesem Modell nicht.",
+          "no_price": "Das Modell hat keinen eigenen Preis, deshalb erscheinen seine Aufrufe ohne Preis. Legen Sie einen in der Spalte „Pricing“ fest."
+        }
+      },
+      "ownPrice": {
+        "option": "Eigener Preis",
+        "input": "Eingabe, USD pro Million Token",
+        "output": "Ausgabe, USD pro Million Token",
+        "cachedInput": "Eingabe aus dem Cache (optional)",
+        "cacheWrite": "Schreiben in den Cache (optional)",
+        "hint": "Alle vier in USD pro Million Token. Ohne Preis für Eingabe aus dem Cache oder Schreiben in den Cache kosten diese Token so viel wie die Eingabe.",
+        "invalid": "Geben Sie den Preis für Eingabe und Ausgabe als Zahl mit Dezimalpunkt ein, z. B. 0.3.",
+        "cellHint": "Der für dieses Modell festgelegte Preis in USD pro Million Token: Eingabe / Ausgabe.",
+        "notFromId": "Dieses Modell hat Anfragefelder, die den Preis eines Aufrufs ändern können. Deshalb wird er nicht aus der Modell-ID bestimmt: Seine Aufrufe erscheinen ohne Preis, bis Sie einen festlegen."
+      },
       "edit": {
         "title": "Modell bearbeiten",
         "openLabel": "{{label}} bearbeiten",
@@ -3892,6 +3933,88 @@
       "colSize": "Größe",
       "colActions": "Aktionen",
       "moreActions": "Weitere Aktionen"
+    }
+  },
+  "voicePipelines": {
+    "title": "Sprach-Pipelines",
+    "subtitle": "Wie ein Assistent in einem Live-Gespräch hört, antwortet und spricht.",
+    "new": "Neue Stimme",
+    "list": {
+      "empty": "Noch keine Stimmen. Legen Sie eine an und wählen Sie sie in einer Live-Automation unter „Stimme“.",
+      "failed": "Die Stimmen konnten nicht geladen werden.",
+      "colName": "Name",
+      "colEngine": "Besteht aus",
+      "colScope": "Gespeichert unter",
+      "colActions": "Aktionen"
+    },
+    "ask": "Eine Sprach-Pipeline oder eine Stimme auf Basis von GPT-Live?",
+    "kind": {
+      "label": "Woraus sie besteht",
+      "pipeline": {
+        "title": "Sprach-Pipeline",
+        "what": "Ein Teil erkennt Sprache, einer antwortet und einer spricht, auf Servern Ihrer Wahl.",
+        "later": "Die drei Teile selbst zu wählen kommt mit einer späteren Version. Bis dahin wählen Sie eine Stimme, die im Voice-Gateway installiert ist.",
+        "missing": "Nicht installiert: Für Sie ist keine Stimme eines Voice-Gateways verfügbar. GPT-Live funktioniert auch ohne."
+      },
+      "gpt-live": {
+        "title": "Stimme auf Basis von GPT-Live",
+        "what": "Ein einziges Modell von OpenAI hört, antwortet und spricht.",
+        "missing": "Nicht eingerichtet: Für Sie ist kein GPT-Live-Modell verfügbar. Ein Administrator fügt eines unter Administration → Modelle hinzu."
+      }
+    },
+    "form": {
+      "name": "Name",
+      "description": "Beschreibung",
+      "optional": "optional",
+      "speaks": "Wie diese Stimme spricht",
+      "speaksInfo": "Wie diese Stimme spricht: Ton, kurze oder lange Sätze, wie sie Zahlen sagt. Was sie wissen soll, gehört zum Live-Job. Dann bleibt es, wenn Sie die Stimme wechseln.",
+      "speaksPlaceholder": "Zum Beispiel: „Sprich freundlich und in kurzen Sätzen. Sag Uhrzeiten in Worten.“",
+      "installed": "Installierte Stimme",
+      "model": "Modell",
+      "choose": "Wählen…",
+      "voice": "Stimme",
+      "voiceHint": "Der Name einer Stimme von OpenAI. Leer lassen für die Vorgabe des Modells.",
+      "voiceLabel": "Bezeichnung der Stimme",
+      "voiceLabelHint": "Was Menschen statt des Namens der Stimme lesen.",
+      "voiceLabelPlaceholder": "Zum Beispiel: Marin, ruhig",
+      "eagerness": "Wie bald sie in einer Pause antwortet",
+      "eagernessOption": {
+        "default": "Nicht gesetzt: OpenAI entscheidet",
+        "low": "Spät: sie lässt Zeit zum Nachdenken",
+        "medium": "Dazwischen",
+        "high": "Bald"
+      }
+    },
+    "text": {
+      "about": "Über „{{field}}“",
+      "count": "{{count}} von {{max}} Zeichen. Alle Texte eines Gesprächs teilen sie sich.",
+      "tooLong": "{{count}} von {{max}} Zeichen: {{over}} zu viel. Alle Texte eines Gesprächs teilen sie sich."
+    },
+    "uses": {
+      "title": "Verwendet von",
+      "none": "Noch verwendet nichts diese Stimme.",
+      "type": {
+        "automation": "Automation",
+        "expert": "Experte"
+      }
+    },
+    "editor": {
+      "notEditable": "Sie können diese Stimme nicht bearbeiten. Duplizieren Sie sie für eine eigene.",
+      "copyName": "{{name}} (Kopie)"
+    },
+    "delete": {
+      "title": "Stimme löschen",
+      "body": "„{{name}}“ löschen? Gespräche, die schon begonnen haben, behalten sie.",
+      "inUse": "„{{name}}“ wird noch verwendet. Wählen Sie dort zuerst eine andere Stimme, dann können Sie sie löschen."
+    },
+    "errors": {
+      "name": "Ein Name ist erforderlich.",
+      "model": "Bitte wählen.",
+      "nameTaken": "Eine Stimme oder einen Experten mit diesem Namen gibt es hier schon. Wählen Sie einen anderen Namen.",
+      "versionConflict": "Diese Stimme hat sich geändert, seit Sie sie geöffnet haben.",
+      "loadFailed": "Diese Stimme konnte nicht geladen werden.",
+      "saveFailed": "Diese Stimme konnte nicht gespeichert werden.",
+      "deleteFailed": "Diese Stimme konnte nicht gelöscht werden."
     }
   },
   "cloudRoot": {
@@ -6440,6 +6563,7 @@
     },
     "problem": {
       "stage_failed": "Ein Teil der Stimme ist ausgefallen. Das Gespräch geht weiter; sagen Sie es noch einmal, wenn keine Antwort kommt.",
+      "voice_switched": "Die Stimme wurde gewechselt, das Gespräch geht weiter.",
       "microphone_lost": "Ihr Mikrofon ist weg. Der Assistent hört Sie nicht mehr.",
       "unknown": "Etwas ist fehlgeschlagen. Das Gespräch geht weiter."
     },

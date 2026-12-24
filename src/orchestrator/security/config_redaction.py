@@ -22,6 +22,7 @@ from shared.hidden_credentials import (
     is_header_map,
     is_hidden_url,
 )
+from shared.request_fields import REQUEST_FIELDS_KEY, read_request_fields
 
 
 # Key names (case-insensitive) whose VALUE is always a credential. The suffix
@@ -47,9 +48,22 @@ _IN_FLIGHT_ONLY_KEY = "tls_pinned_cert"
 _IN_FLIGHT_ONLY_SUFFIX = "_tls_pinned_cert"
 
 
+def _is_request_fields_key(key: str) -> bool:
+    """A catalog row's request fields (``shared.request_fields``), in a model
+    section or a flat env block. In flight only for the same reason: a stored
+    copy would outlive a change of the row, and read as if the session's
+    owner had set it."""
+    k = key.lower()
+    return k == REQUEST_FIELDS_KEY or k.endswith(f"_{REQUEST_FIELDS_KEY}")
+
+
 def _is_in_flight_only_key(key: str) -> bool:
     k = key.lower()
-    return k == _IN_FLIGHT_ONLY_KEY or k.endswith(_IN_FLIGHT_ONLY_SUFFIX)
+    return (
+        k == _IN_FLIGHT_ONLY_KEY
+        or k.endswith(_IN_FLIGHT_ONLY_SUFFIX)
+        or _is_request_fields_key(k)
+    )
 
 
 def strip_in_flight_only_keys(value: Any) -> None:
@@ -57,7 +71,8 @@ def strip_in_flight_only_keys(value: Any) -> None:
 
     Run at the entry of every dispatch chain, before its injectors. A pin is a
     trust anchor, so the only pin that may reach an agent is one dispatch
-    writes from the endpoint row an admin trusted. Whatever the override
+    writes from the endpoint row an admin trusted, and the only request fields
+    are the catalog row's, whose price they decide. Whatever the override
     brought is dropped: a project or Expert default, a caller's fragment, or a
     copy stored before redaction stripped it. That holds wherever it sits: a
     model section with no model of its own, ``image``, ``env_keys`` or any
@@ -75,7 +90,7 @@ def strip_in_flight_only_keys(value: Any) -> None:
             strip_in_flight_only_keys(nested)
 
 
-def redact_config_override(co: Any) -> Any:
+def redact_config_override(co: Any, *, keep_request_fields: bool = False) -> Any:
     """Return a deep copy of a ``config_override`` with credential fields removed.
 
     Non-mutating and recursive (walks dicts and lists). Removes any key whose
@@ -84,7 +99,10 @@ def redact_config_override(co: Any) -> Any:
     ``llm.{strategic,tactical,summarization}.api_key``, ``auxiliary.api_key``,
     every ``env_keys.*_API_KEY``, and ``workspace.mounts[].rclone_spec``. Also
     removes the in-flight-only pin, ``tls_pinned_cert`` and ``*_tls_pinned_cert``
-    (``llm.tls_pinned_cert``, ``env_keys.EMBEDDING_TLS_PINNED_CERT``, ...).
+    (``llm.tls_pinned_cert``, ``env_keys.EMBEDDING_TLS_PINNED_CERT``, ...), and
+    a catalog row's request fields (``llm.request_fields``, ...). Only a job's
+    resolved configuration keeps those (``keep_request_fields``): it is the
+    record of what the job sent, and nothing is dispatched from it.
 
     Non-secret fields are preserved verbatim (``llm.model``/``provider``/
     ``base_url``/``temperature``, ``env_keys.*_MODEL``/``*_BASE_URL``/``*_PROVIDER``,
@@ -99,13 +117,52 @@ def redact_config_override(co: Any) -> Any:
     """
     if isinstance(co, dict):
         return {
-            k: redact_config_override(v)
+            k: redact_config_override(v, keep_request_fields=keep_request_fields)
             for k, v in co.items()
-            if not _is_secret_key(k) and not _is_in_flight_only_key(k)
+            if not _is_secret_key(k)
+            and (
+                not _is_in_flight_only_key(k)
+                or (keep_request_fields and _is_request_fields_key(k))
+            )
         }
     if isinstance(co, list):
-        return [redact_config_override(v) for v in co]
+        return [
+            redact_config_override(v, keep_request_fields=keep_request_fields)
+            for v in co
+        ]
     return co
+
+
+def with_sent_request_fields(stored: Any, delivered: Any) -> Any:
+    """``stored`` plus what the calls of this start carry of their catalog
+    rows: the request fields, as an object, and the model names they belong to.
+
+    A job's resolved configuration is rendered before dispatch writes the
+    fields, so without this nobody could see what the job really sends. Only
+    slots with request fields change: a model section gets its ``model``,
+    ``served_model`` and ``request_fields``, a flat env block the same under
+    its prefix. Never a key or an address.
+    """
+    if not isinstance(delivered, dict):
+        return stored
+    out = dict(stored) if isinstance(stored, dict) else {}
+    for key, value in delivered.items():
+        if isinstance(value, dict):
+            nested = with_sent_request_fields(out.get(key), value)
+            if nested:
+                out[key] = nested
+        elif value and isinstance(key, str) and _is_request_fields_key(key):
+            prefix = key[: -len(REQUEST_FIELDS_KEY)]
+            names = (
+                ("model", "served_model")
+                if key.islower()
+                else ("MODEL", "SERVED_MODEL")
+            )
+            for name in (prefix + name for name in names):
+                if delivered.get(name):
+                    out[name] = delivered[name]
+            out[key] = read_request_fields(value)
+    return out if out or isinstance(stored, dict) else stored
 
 
 def strip_url_userinfo(value: Any) -> Any:

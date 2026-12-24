@@ -42,7 +42,8 @@ them together with shared knowledge, connectors, and (optionally) a
 self-improving loop. Everything else hangs off that triangle.
 
 Where things live: **Customize → Workspaces**: workspace templates (the machine a job or
-session runs on).
+session runs on). **Customize → Voice pipelines**: the voices of live talks (how one
+hears, answers and speaks); a live automation chooses one under **Voice**.
 
 ## The answer
 

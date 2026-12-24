@@ -133,6 +133,10 @@ class MeetingPage:
             self.reason = message["reason"]
         # Anything else is newer than this client.
 
+    def tick(self, played: bytes) -> None:
+        """Called every 20 ms with what the loudspeaker plays (b"" for
+        silence), for a page that keeps the time."""
+
     async def sound(self) -> None:
         """The sound card: every 20 ms one frame in and one frame out."""
         size = FRAME_MS * BYTES_PER_MS
@@ -144,8 +148,10 @@ class MeetingPage:
                 voices.append(bytes(microphone[:size]))
                 del microphone[:size]
             await self.ws.send_bytes(mix(*voices))
-            self.heard += self.queue[:size]
+            played = bytes(self.queue[:size])
+            self.heard += played
             del self.queue[:size]
+            self.tick(played)
             frames += 1
             if frames % 25 == 0 and self.played_ms != reported:
                 reported = self.played_ms

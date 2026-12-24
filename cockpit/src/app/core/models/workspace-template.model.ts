@@ -35,9 +35,10 @@ export interface WorkspaceTemplateSpec {
   network?: {profileRef: Record<string, unknown>};
 }
 
-export interface WorkspaceTemplateDocument {
+/** Any stored resource as `/api/manifests/apply` takes it. */
+export interface ResourceDocument {
   apiVersion: 'srw/v1alpha1';
-  kind: 'WorkspaceTemplate';
+  kind: string;
   metadata: {
     name: string;
     scope: ResourceScope;
@@ -45,18 +46,29 @@ export interface WorkspaceTemplateDocument {
     annotations?: Record<string, string>;
     tags?: string[];
   };
+  spec: object;
+}
+
+export interface WorkspaceTemplateDocument extends ResourceDocument {
+  kind: 'WorkspaceTemplate';
   spec: WorkspaceTemplateSpec;
 }
 
 /** One row of `GET /api/resources` and `GET /api/resources/{uid}`. */
-export interface WorkspaceTemplateItem {
-  resource: WorkspaceTemplateDocument;
+export interface ResourceItem<Doc extends ResourceDocument = ResourceDocument> {
+  resource: Doc;
   uid: string;
   resourceVersion: number;
   revision?: string;
   activeRevision?: string | null;
   installationManaged: boolean;
+  /** The row this resource is (a voice's expert id, a project's id). */
+  linkedId?: string | null;
+  /** The Project resource that owns it: it is changed there. */
+  managedBy?: string | null;
 }
+
+export type WorkspaceTemplateItem = ResourceItem<WorkspaceTemplateDocument>;
 
 export interface WorkspaceTemplateItems {
   resources: WorkspaceTemplateItem[];

@@ -57,6 +57,8 @@ export class LiveTalkService {
 
   private client: LiveTalkClient | null = null;
   private microphoneLost = false;
+  /** Another voice took over: `new` until it speaks, `heard` while it says its first words. */
+  private switched: 'new' | 'heard' | null = null;
 
   /** Calls a live automation. Resolves when the talk is open, or came to nothing. */
   async call(automation: Pick<Automation, 'id' | 'name' | 'live_start'>): Promise<void> {
@@ -79,8 +81,7 @@ export class LiveTalkService {
       },
       onState: (state) => {
         this.state.set(state);
-        // It speaks again, so what had failed is over.
-        if (state === 'speaking' && !this.microphoneLost) this.problem.set('');
+        this.recovered(state);
       },
       onTranscript: (line) => this.lines.update((lines) => withLine(lines, line)),
       onLevel: (level) => this.level.set(level),
@@ -102,6 +103,7 @@ export class LiveTalkService {
     this.level.set({ input: 0, voice: 0 });
     this.problem.set('');
     this.microphoneLost = false;
+    this.switched = null;
     window.addEventListener('beforeunload', this.warn);
     window.addEventListener('pagehide', this.leave);
 
@@ -148,8 +150,23 @@ export class LiveTalkService {
     if (!this.active()) this.current.set(null);
   }
 
+  /** The voice speaks again, so what had failed is over. That it is another
+   *  voice now stays to be read until that one has said something. */
+  private recovered(state: LiveTalkState): void {
+    if (this.microphoneLost) return;
+    if (this.switched === 'new') {
+      if (state === 'speaking') this.switched = 'heard';
+    } else if (this.switched === 'heard' || state === 'speaking') {
+      this.switched = null;
+      this.problem.set('');
+    }
+  }
+
   private failed(problem: LiveTalkProblem): void {
-    this.microphoneLost ||= problem.code === 'microphone_lost';
+    // Nothing else matters to somebody who is no longer heard.
+    if (this.microphoneLost) return;
+    this.microphoneLost = problem.code === 'microphone_lost';
+    this.switched = problem.code === 'voice_switched' ? 'new' : null;
     this.problem.set(
       this.words(`liveTalk.problem.${problem.code}`) ??
         this.transloco.translate('liveTalk.problem.unknown'),

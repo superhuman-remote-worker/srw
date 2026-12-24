@@ -170,9 +170,10 @@ jobs start.
 ### Editing a model
 
 **Edit** on a row of the **Catalog** tab changes the model's display label,
-served model id, capabilities, family, context window, and the voice of a
-text-to-speech or live-voice model. It offers only the fields that apply: a
-search, fetch or live-voice model has no served model id, and a search, fetch,
+served model id, capabilities, family, context window, request fields, and the
+voice of a text-to-speech or live-voice model. It offers only the fields that
+apply: a search, fetch or live-voice model has no served model id, only a chat,
+auxiliary or vision model has request fields, and a search, fetch,
 live-voice or image-generation model has no family or context window. Save
 sends only the fields you changed, so an untouched dialog changes nothing.
 Through the API, the same change is `PATCH /api/admin/providers/models/{id}`
@@ -188,6 +189,73 @@ with those fields.
   own controls in the row.
 - On a row that Helm manages with `reconcile: true`, the Cockpit asks first: the
   next `helm upgrade` sets the row back to its Helm values.
+
+### The same model with its own request fields
+
+Some providers sell one model in several ways, chosen by a field in the request:
+a faster service tier, for example, at another price. Give such a variant a
+catalog row of its own, and everybody can pick it like any other model:
+
+| Setting | Example |
+| --- | --- |
+| Model ID | `gpt-6.2-sol-ultrafast` |
+| Served model id (the name the provider knows) | `gpt-6.2-sol` |
+| Request fields | `{"service_tier": "ultrafast"}` |
+| Pricing | its own price |
+
+SRW adds the request fields to every chat, auxiliary and vision request it sends
+to that model, in sessions, jobs, subagents and background work. Other examples:
+`{"speed": "fast"}` for a Claude model that offers fast mode, or
+`{"provider": {"only": ["deepinfra"], "allow_fallbacks": false}}` to keep an
+OpenRouter model on one provider.
+
+- **Order.** SRW starts with what it sends for the model's family, then applies
+  the settings of the expert or job, and the row's request fields last. The row
+  wins, because its price depends on them. A field is replaced as a whole, not
+  merged with one of the same name.
+- **Only this model.** The fields belong to the row. They do not follow a switch
+  to another model, and a separate summarizing or auxiliary model does not get
+  them. A session or job cannot set or keep them itself.
+- **Refused.** What SRW fills in cannot be a request field: `model`, `messages`,
+  `input`, `instructions`, `system`, `stream`, `stream_options`, `tools`,
+  `tool_choice`, `api_key`, `api_base` and `base_url`. The refusal gives the
+  reason. Do not put a key or another secret into a request field: a job's
+  configuration shows the fields it was sent with.
+- **Warned about.** Temperature, `top_p`, the reply length and thinking have
+  settings of their own. SRW saves a row that sets one of them and says that the
+  other setting has no effect with this model.
+- **Where it works.** OpenAI, Anthropic, OpenRouter, Cortecs and your own OpenAI-
+  or Anthropic-compatible endpoints. SRW refuses such a row for Google, Groq,
+  Mistral and a subscription proxy, and a job that runs in the Claude Code harness
+  image does not start with one.
+
+The provider can still refuse a field, or accept it and ignore it. **Test** on
+the row does not send the fields, so try the model in a session and check the
+provider's usage page.
+
+**Price.** SRW does not take the price of a row with request fields from its
+model ID, because that is the price of the plain model. Until you set one under
+**Pricing**, its calls are metered and shown without a price. **Its own price**
+takes USD per million tokens for input and output, and optionally for cached
+input and cache writes. Any model can have one. It applies to calls from about a
+minute later and does not change past ones.
+
+In Helm values, both go into the entry's `params`:
+
+```yaml
+llm:
+  seed:
+    systemModels:
+      - provider: openai
+        id: gpt-6.2-sol-ultrafast
+        servedModelId: gpt-6.2-sol
+        capabilities: [chat, auxiliary, vision]
+        params:
+          request_fields: {service_tier: ultrafast}
+          rate_usd_per_million_tokens: {input: 10, cached_input: 1, output: 60}   # your price
+```
+
+The seed Job skips a row that the Cockpit would refuse, and logs the reason.
 
 ## Changing the chat model
 

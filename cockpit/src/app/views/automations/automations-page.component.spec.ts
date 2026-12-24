@@ -22,7 +22,13 @@ import {LiveTalkService} from '../../core/services/live-talk.service';
 import {AutomationsService} from '../../core/services/automations.service';
 import {UserService} from '../../core/services/user.service';
 import {ViewModeService} from '../../core/services/view-mode.service';
+import {ViewportService} from '../../core/services/viewport.service';
 import type {ProjectMemberRole} from '../../core/models/api.model';
+
+const VOICES = [
+  {id: 'v-warm', name: 'warm-1', display_name: 'Warm and slow', engine: {model: 'gpt-live-1.1'}},
+  {id: 'v-brisk', name: 'brisk-1', display_name: 'Brisk', engine: {model: 'cascade-gpu'}},
+];
 
 /**
  * Construct the component in a minimal injection context with mocked
@@ -57,6 +63,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
     getProject: vi.fn().mockReturnValue(of(null)),
     getProjects: vi.fn().mockReturnValue(of([])),
     previewToolGroups: vi.fn().mockReturnValue(of(null)),
+    listVoices: vi.fn().mockReturnValue(of(VOICES)),
   };
 
   const userServiceMock = {
@@ -67,6 +74,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
   const viewModeMock = {effectiveMode: signal<'me' | 'all'>('all')};
 
   const liveTalkMock = {active: signal(false), call: vi.fn()};
+  const viewportMock = {isMobile: signal(false)};
   const routerMock = {navigate: vi.fn()};
   const routeMock = {
     snapshot: {queryParamMap: convertToParamMap(queryParams)},
@@ -89,6 +97,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
       {provide: UserService, useValue: userServiceMock},
       {provide: ViewModeService, useValue: viewModeMock},
       {provide: LiveTalkService, useValue: liveTalkMock},
+      {provide: ViewportService, useValue: viewportMock},
     ],
   });
 
@@ -97,7 +106,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
     () => new AutomationsPageComponent(),
   );
 
-  return {component, automationsServiceMock, apiServiceMock, routerMock, userServiceMock, viewModeMock, liveTalkMock};
+  return {component, automationsServiceMock, apiServiceMock, routerMock, userServiceMock, viewModeMock, liveTalkMock, viewportMock};
 }
 
 describe('derivePresetCron', () => {
@@ -509,6 +518,153 @@ describe('live automations', () => {
     expect(body.primary_connector).toBe(primary_connector);
   });
 
+  describe('the voice of a live automation', () => {
+    const stored = (shape: object = {}) => ({id: 'a-1', trigger_type: 'live', trigger_connector_id: 'phone-1', name: 'Front desk',
+      expert: 'scholar', prompt: 'Help', enabled: true, autonomy: 'review', priority: 5, max_fires_per_day: 100,
+      catchup_window_seconds: 0, project_id: null, job_shape: {
+        primary_connector: 'original', execution: {connectors: {original: {ref: {uid: 'phone-1'}}}}, ...shape,
+      }}) as unknown as Automation;
+    const sent = (service: ReturnType<typeof setup>['automationsServiceMock']) => service.update.mock.calls[0][1].job_shape;
+
+    it('is stored with what it should know', () => {
+      const {component, automationsServiceMock} = setup();
+      component.updateEditor('voice', 'v-warm');
+      component.updateEditor('voicePrompt', '  Breakfast ends at half past ten. ');
+      component.saveEditor();
+      expect(automationsServiceMock.create.mock.calls[0][0].job_shape)
+        .toMatchObject({voice: 'v-warm', voice_prompt: 'Breakfast ends at half past ten.'});
+    });
+
+    it('is not sent when none was chosen, and never with a schedule', () => {
+      const {component, automationsServiceMock} = setup();
+      component.saveEditor();
+      const shape = automationsServiceMock.create.mock.calls[0][0].job_shape;
+      expect(shape).not.toHaveProperty('voice');
+      expect(shape).not.toHaveProperty('voice_prompt');
+      component.openNewEditor();
+      for (const [field, value] of [['name', 'Nightly'], ['prompt', 'Tidy up'], ['voice', 'v-warm'], ['voicePrompt', 'x']] as const) {
+        component.updateEditor(field, value);
+      }
+      // A schedule that chooses its connectors has a shape too.
+      component.setConnectorIds(['kb-1']);
+      component.saveEditor();
+      expect(automationsServiceMock.create.mock.calls[1][0].job_shape)
+        .toEqual({execution: {connectors: {empfang: {ref: {uid: 'kb-1'}}}}});
+    });
+
+    it('is shown, changed and taken away again', () => {
+      const {component, automationsServiceMock} = setup();
+      component.openEditor(stored({voice: 'v-warm', voice_prompt: 'Pool: 9 to 5.'}));
+      expect(component.editor()).toMatchObject({voice: 'v-warm', voicePrompt: 'Pool: 9 to 5.'});
+      component.updateEditor('voice', '');
+      component.updateEditor('voicePrompt', ' ');
+      component.saveEditor();
+      expect(sent(automationsServiceMock)).toEqual({execution: {connectors: {original: {ref: {uid: 'phone-1'}}}}});
+    });
+
+    it('stays as it was written when it stands in the automation itself, until another is chosen', () => {
+      const inline = {inline: {runtime: {adapter: 'srw/v1', config: {config: {driver: 'live', live: {engine: {model: 'cascade-gpu'}}}}}}};
+      const kept = setup();
+      kept.component.openEditor(stored({voice: inline}));
+      expect(kept.component.voiceOptions()[0]).toEqual({value: 'inline', label: 'automations.editor.voiceInline'});
+      kept.component.saveEditor();
+      expect(sent(kept.automationsServiceMock).voice).toEqual(inline);
+      const changed = setup();
+      changed.component.openEditor(stored({voice: inline}));
+      changed.component.updateEditor('voice', 'v-brisk');
+      changed.component.saveEditor();
+      expect(sent(changed.automationsServiceMock).voice).toBe('v-brisk');
+    });
+
+    it('is chosen among the voices of the person, and one that is not among them is named so', () => {
+      const {component, apiServiceMock} = setup();
+      expect(component.voiceOptions()).toEqual([{value: 'v-warm', label: 'Warm and slow'}, {value: 'v-brisk', label: 'Brisk'}]);
+      component.openEditor(stored({voice: 'v-gone'}));
+      expect(component.voiceOptions()[0]).toEqual({value: 'v-gone', label: 'automations.editor.voiceUnavailable'});
+      expect(apiServiceMock.listVoices).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks for the voices only for a live automation', () => {
+      const {component, apiServiceMock} = createComponent();
+      component.ngOnInit();
+      component.openNewEditor();
+      expect(apiServiceMock.listVoices).not.toHaveBeenCalled();
+      component.updateEditor('triggerType', 'live');
+      expect(apiServiceMock.listVoices).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not call unreadable voices none, and reads them again with the next editor', () => {
+      const {component, apiServiceMock} = createComponent();
+      component.ngOnInit();
+      apiServiceMock.listVoices.mockReturnValue(throwError(() => new Error('down')));
+      component.openEditor(stored({voice: 'v-warm'}));
+      expect(component.voices()).toBe('failed');
+      expect(component.voiceOptions()).toEqual([{value: 'v-warm', label: 'v-warm'}]);
+      apiServiceMock.listVoices.mockReturnValue(of(VOICES));
+      component.openEditor(stored({voice: 'v-warm'}));
+      expect(component.voiceOptions()).toHaveLength(2);
+    });
+
+    describe('when none is chosen', () => {
+      function open(voiceIfNone: unknown) {
+        const result = setup();
+        result.automationsServiceMock.get.mockReturnValue(of({...stored(), voice_if_none: voiceIfNone}));
+        result.component.openEditor(stored());
+        return result.component;
+      }
+
+      it.each([
+        [{from: 'line', name: 'marin', model: 'gpt-live-1.1', problem: null}, 'marin · gpt-live-1.1'],
+        [{from: 'line', name: 'cascade-gpu', model: 'cascade-gpu', problem: null}, 'cascade-gpu'],
+        [{from: 'expert', name: null, model: null, problem: 'Its model is off'}, null],
+        [null, null],
+        [undefined, null],
+      ])('names the voice that would speak, as the server says it: %j', (answer, name) => {
+        expect(open(answer).voiceIfNone()?.name ?? null).toBe(name);
+      });
+
+      it('no longer names it once the expert or the line is another one', () => {
+        const answer = {from: 'line', name: 'marin', model: 'gpt-live-1.1', problem: null};
+        const expert = open(answer);
+        expert.updateEditor('voicePrompt', 'x');
+        expect(expert.voiceIfNone()).not.toBeNull();
+        expert.updateEditor('expert', 'critic');
+        expect(expert.voiceIfNone()).toBeNull();
+        const line = open(answer);
+        line.updateEditor('primaryConnectorId', 'phone-2');
+        expect(line.voiceIfNone()).toBeNull();
+      });
+
+      it('does not carry an answer into the editor of another automation', () => {
+        const {component, automationsServiceMock} = setup();
+        const slow = new Subject<unknown>();
+        automationsServiceMock.get.mockReturnValue(slow);
+        component.openEditor(stored());
+        // The same expert and the same line, and the server says nothing about this one.
+        automationsServiceMock.get.mockReturnValue(of({...stored(), id: 'a-2', voice_if_none: null}));
+        component.openEditor({...stored(), id: 'a-2'});
+        slow.next({...stored(), voice_if_none: {from: 'line', name: 'marin', model: 'gpt-live-1.1', problem: null}});
+        expect(component.voiceIfNone()).toBeNull();
+      });
+    });
+
+    it.each([
+      ['voice', "This line runs at OpenAI. The voice 'brisk' runs in the voice gateway."],
+      ['voice_prompt', 'The texts for the voice are 12 characters too long.'],
+    ] as const)('shows a refusal of the %s at its field until it is changed', (field, message) => {
+      const {component, automationsServiceMock} = setup();
+      automationsServiceMock.create.mockReturnValue(throwError(() => ({status: 422, error: {detail: {code: 'voice_refused', field, message}}})));
+      component.saveEditor();
+      expect(component.voiceErrors()).toEqual({[field]: message});
+      expect(component.errorMessage()).toBeNull();
+      expect(component.editor()).not.toBeNull();
+      component.updateEditor('name', 'Another name');
+      expect(component.voiceErrors()).toEqual({[field]: message});
+      component.updateEditor(field === 'voice' ? 'voice' : 'voicePrompt', 'x');
+      expect(component.voiceErrors()).toEqual({});
+    });
+  });
+
   it('labels a live row with its connector and never runs it manually', () => {
     const {component, automationsServiceMock} = setup();
     const row = {id: 'a-1', trigger_type: 'live', trigger_connector_id: 'phone-1'} as Automation;
@@ -761,7 +917,7 @@ describe('live automation rendering', () => {
   beforeAll(async () => { await ɵresolveComponentResources(() => Promise.resolve('')); });
   afterEach(() => TestBed.resetTestingModule());
   function mount(queryParams: Record<string, string> = {}, projects: unknown[] = []) {
-    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock, liveTalkMock: liveTalks} = createComponent();
+    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock, liveTalkMock: liveTalks, viewportMock} = createComponent();
     api.getEligibleDatasources.mockReturnValue(of([{id: 'phone-1', name: 'Empfang', type: 'gpt_live_sip'}]));
     api.getProjects.mockReturnValue(of(projects));
     TestBed.configureTestingModule({imports: [AutomationsPageComponent,
@@ -770,6 +926,7 @@ describe('live automation rendering', () => {
         {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
         {provide: UserService, useValue: users}, {provide: ViewModeService, useValue: viewModeMock},
         {provide: LiveTalkService, useValue: liveTalks},
+        {provide: ViewportService, useValue: viewportMock},
         provideRouter([]),
         {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap(queryParams)}}},
       ]});
@@ -780,7 +937,7 @@ describe('live automation rendering', () => {
     }});
     const fixture = TestBed.createComponent(AutomationsPageComponent);
     fixture.detectChanges();
-    return {fixture, component: fixture.componentInstance, host: fixture.nativeElement as HTMLElement, service, api, liveTalks};
+    return {fixture, component: fixture.componentInstance, host: fixture.nativeElement as HTMLElement, service, api, liveTalks, viewportMock};
   }
 
   it('switches from schedule fields to live connectors and the workspace picker', () => {
@@ -799,6 +956,44 @@ describe('live automation rendering', () => {
     expect(host.querySelectorAll('app-datasources-group')).toHaveLength(2);
     const pickers = host.querySelectorAll('app-datasources-group');
     expect((pickers[0] as unknown as {datasources: unknown[]}).datasources).toEqual([{id: 'phone-1', name: 'Empfang', type: 'gpt_live_sip'}]);
+  });
+
+  it('asks for the voice and what it should know, right after the expert and the model, only on a live trigger', () => {
+    const {fixture, component, host} = mount();
+    component.openNewEditor();
+    fixture.detectChanges();
+    const labels = () => [...host.querySelectorAll('.editor-grid > .field > .field-label, .editor-grid app-voice-text-field')]
+      .map((field) => (field.textContent || (field as unknown as {label: string}).label).trim());
+    expect(labels()).not.toContain(en.automations.editor.voice);
+    expect(host.querySelector('app-voice-text-field')).toBeNull();
+    component.updateEditor('triggerType', 'live');
+    fixture.detectChanges();
+    const at = labels().indexOf(en.automations.editor.expert);
+    expect(labels().slice(at, at + 4)).toEqual(
+      [en.automations.editor.expert, en.automations.editor.model, en.automations.editor.voice, en.automations.editor.voiceKnows]);
+    const options = [...host.querySelectorAll('[data-testid="automation-voice"] option')].map((option) => option.textContent?.trim());
+    expect(options).toEqual([en.automations.editor.voiceNotChosen, 'Warm and slow', 'Brisk']);
+    const text = host.querySelector('app-voice-text-field') as unknown as {info: string};
+    expect(text.info).toBe(en.automations.editor.voiceKnowsInfo);
+  });
+
+  it('says who speaks without a choice, and why nobody can', () => {
+    const {fixture, component, host, service} = mount();
+    const row = {id: 'a-1', name: 'Front desk', trigger_type: 'live', trigger_connector_id: 'phone-1', expert: 'scholar', enabled: true,
+      config_override: {}, catchup_window_seconds: 0} as unknown as Automation;
+    service.get.mockReturnValue(of({...row, voice_if_none: {from: 'expert', name: 'Anna, warm', model: 'cascade-gpu', problem: null}}));
+    component.openEditor(row);
+    fixture.detectChanges();
+    const voice = host.querySelector('[data-testid="automation-voice"]')!;
+    expect(voice.querySelector('option')?.textContent?.trim()).toBe('Not chosen: Anna, warm · cascade-gpu');
+    service.get.mockReturnValue(of({...row, voice_if_none: {from: 'expert', name: null, model: null, problem: "The expert's voice is off."}}));
+    component.openEditor(row);
+    fixture.detectChanges();
+    expect(voice.querySelector('option')?.textContent?.trim()).toBe(en.automations.editor.voiceNotChosen);
+    expect(host.querySelector('[data-testid="automation-voice-note"]')?.textContent?.trim()).toBe("The expert's voice is off.");
+    component.updateEditor('voice', 'v-warm');
+    fixture.detectChanges();
+    expect(host.querySelector('[data-testid="automation-voice-note"]')).toBeNull();
   });
 
   it('renders Live plus the connector name and omits Run-now on live rows', () => {
@@ -864,6 +1059,50 @@ describe('live automation rendering', () => {
       const busy = row(line, ({liveTalks}) => liveTalks.active.set(true)).button!;
       expect(busy.disabled).toBe(true);
       expect(busy.appTooltip).toBe(en.liveTalk.oneAtATime);
+    });
+  });
+
+  describe('the actions of a row on a phone', () => {
+    const plain = {id: 'a-1', name: 'Nightly', trigger_type: 'cron', cron_expr: '0 9 * * *', enabled: true};
+    const words = (element: Element) => {
+      const copy = element.cloneNode(true) as HTMLElement;
+      copy.querySelectorAll('app-icon').forEach((icon) => icon.remove());
+      return copy.textContent?.trim();
+    };
+    function row(automation: object) {
+      const mounted = mount();
+      mounted.viewportMock.isMobile.set(true);
+      mounted.service.automations.set([automation]);
+      mounted.fixture.detectChanges();
+      const actions = mounted.host.querySelector('.row-actions')!;
+      return {...mounted, actions, items: [...actions.querySelectorAll('app-menu app-menu-item')],
+        buttons: [...actions.querySelectorAll('app-button')].map(words)};
+    }
+
+    it('keeps the main action beside the switch and puts the rest into a menu', () => {
+      const {buttons, items, actions} = row(plain);
+      expect(buttons).toEqual([en.automations.list.runNow]);
+      expect(items.map(words)).toEqual([en.common.edit, en.common.delete]);
+      expect((actions.querySelector('app-icon-button') as unknown as {ariaLabel: string}).ariaLabel)
+        .toBe(en.automations.list.moreActions);
+    });
+
+    it('edits and deletes from the menu, and an officer\'s automation has no Delete there', () => {
+      vi.stubGlobal('confirm', () => true);
+      const {items, component, service} = row(plain);
+      items[1].dispatchEvent(new CustomEvent('activated'));
+      expect(service.delete).toHaveBeenCalledExactlyOnceWith('a-1');
+      items[0].dispatchEvent(new CustomEvent('activated'));
+      expect(component.editor()?.id).toBe('a-1');
+      vi.unstubAllGlobals();
+      TestBed.resetTestingModule();
+      expect(row({...plain, officer: 'JARVIS'}).items.map(words)).toEqual([en.common.edit]);
+    });
+
+    it('leaves somebody who may only look one button and no menu', () => {
+      const {buttons, items} = row({...plain, project_id: 'p-other', owner_id: 'user-2'});
+      expect(buttons).toEqual([en.automations.list.view]);
+      expect(items).toEqual([]);
     });
   });
 
@@ -1192,7 +1431,7 @@ describe('a linked automation, rendered', () => {
 
   function mount(role: ProjectMemberRole, user = {id: 'user-1', is_admin: false}) {
     const mocks = createComponent();
-    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock, liveTalkMock: liveTalks} = mocks;
+    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock, liveTalkMock: liveTalks, viewportMock} = mocks;
     users.currentUser.set(user);
     service.get.mockReturnValue(of(linked));
     service.loadByProject.mockImplementation(() => service.automations.set([linked]));
@@ -1203,6 +1442,7 @@ describe('a linked automation, rendered', () => {
         {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
         {provide: UserService, useValue: users}, {provide: ViewModeService, useValue: viewModeMock},
         {provide: LiveTalkService, useValue: liveTalks},
+        {provide: ViewportService, useValue: viewportMock},
         provideRouter([]),
         {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap({automation: A9})}}},
       ]});

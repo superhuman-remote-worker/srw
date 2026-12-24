@@ -23,9 +23,16 @@ from __future__ import annotations
 import logging
 import os
 import re
-from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Optional
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
+from shared.request_fields import (
+    REQUEST_FIELDS_KEY,
+    read_request_fields,
+    request_fields_problem,
+    request_fields_route_problem,
+    request_fields_wire,
+)
 from shared.subscription_routing import (
     LEGACY_CODEX_PROXY_ENDPOINT_LABEL,
     RoutingMetadata,
@@ -89,6 +96,21 @@ class ModelMeta:
     # catalog id every reference stores). ``None`` sends ``model_id``. The
     # catalog guarantees ``model_id`` is this name plus a same-family suffix.
     served_model_id: Optional[str] = None
+    # The row's own request fields (``params_json.request_fields``,
+    # shared.request_fields) as the row stores them; ``request_fields_wire``
+    # is what dispatch writes next to the model. Not part of the hash: it is
+    # an object.
+    request_fields: Optional[Any] = field(default=None, hash=False)
+
+    @property
+    def request_fields_wire(self) -> Optional[str]:
+        """The fields as the one text a config carries, ``None`` for none.
+
+        Raises ``ValueError`` for a stored value that is no JSON object (a row
+        written past the catalog's check): the model must not run without
+        them, at another price.
+        """
+        return request_fields_wire(read_request_fields(self.request_fields))
 
 
 _FACTORY_PROVIDERS = {
@@ -483,6 +505,52 @@ def _without_routing_prefix(model_id: str) -> str:
     return model_id
 
 
+def with_endpoint(
+    row: Mapping[str, Any], endpoint: Optional[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """``row`` with the ``endpoint_*`` columns the catalog read joins to it."""
+    joined = dict(row)
+    if row.get("provider_kind") == "endpoint":
+        endpoint = endpoint or {}
+        joined.update(
+            endpoint_id=row.get("provider_ref"),
+            endpoint_base_url=endpoint.get("base_url"),
+            endpoint_label=endpoint.get("label"),
+            endpoint_transport_kind=endpoint.get("transport_kind"),
+        )
+    return joined
+
+
+def request_fields_row_problem(
+    row: Mapping[str, Any], endpoint: Optional[Mapping[str, Any]] = None
+) -> Optional[str]:
+    """Why a catalog row can't be saved with its request fields, or ``None``.
+
+    Both writers ask here, Admin → Models and the Helm seed: what the fields
+    name, and whether the client this row runs on sends them
+    (``shared.request_fields``). ``endpoint`` is the row's endpoint, for a row
+    that has one.
+    """
+    params = row.get("params_json")
+    value = params.get(REQUEST_FIELDS_KEY) if isinstance(params, Mapping) else None
+    if value is None or value == {}:
+        return None
+    problem = request_fields_problem(value)
+    if problem is not None:
+        return problem
+    joined = with_endpoint(row, endpoint)
+    return request_fields_route_problem(
+        _catalog_row_to_meta(joined).provider,
+        via_subscription_proxy=bool(joined.get("endpoint_id"))
+        and is_subscription_endpoint(
+            transport_kind=joined.get("endpoint_transport_kind"),
+            label=joined.get("endpoint_label"),
+            base_url=joined.get("endpoint_base_url"),
+        ),
+        capabilities=row.get("capabilities") or (),
+    )
+
+
 def served_model_problem(
     model_id: str, served_model_id: Optional[str]
 ) -> Optional[str]:
@@ -553,6 +621,12 @@ def _params_image_limit(row: dict[str, Any], key: str) -> Optional[int]:
     return limit if limit >= 0 else None
 
 
+def _params_request_fields(row: dict[str, Any]) -> Optional[Any]:
+    """The row's request fields as stored; ``None`` when it has none."""
+    pj = row.get("params_json")
+    return (pj.get(REQUEST_FIELDS_KEY) or None) if isinstance(pj, dict) else None
+
+
 def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
     """Build a ModelMeta from a ``models`` catalog row joined to its transport.
 
@@ -602,6 +676,7 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
             or protocol_for_factory_provider(provider),
             subscription_sources=routing.subscription_sources,
             served_model_id=row.get("served_model_id") or None,
+            request_fields=_params_request_fields(row),
         )
     provider = _factory_provider(provider_ref)
     return ModelMeta(
@@ -621,6 +696,7 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
         origin="catalog",
         capability=capability,
         served_model_id=row.get("served_model_id") or None,
+        request_fields=_params_request_fields(row),
     )
 
 

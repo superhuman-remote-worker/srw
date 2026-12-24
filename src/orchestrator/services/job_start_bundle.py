@@ -43,6 +43,7 @@ from fastapi import HTTPException
 from orchestrator.logging_config import bind_log_context, reset_log_context
 from orchestrator.schemas.job_runtime import JobStartRequest
 from orchestrator.security.access import externalize_gitea_url, redact_config_override
+from orchestrator.security.config_redaction import with_sent_request_fields
 from orchestrator.services import connector_bind_time, connector_credential_leases
 from orchestrator.services.config_resolver import unrouted_model_slots
 from orchestrator.services.datasource_policy import SHELL_WORKSPACE_DETAIL
@@ -763,7 +764,10 @@ async def build_job_start_request(
                 )
                 if persist_dispatch_state:
                     await postgres_db.store_resolved_config(
-                        job_id, redact_config_override(_resolved)
+                        job_id,
+                        with_sent_request_fields(
+                            redact_config_override(_resolved), resolved_config
+                        ),
                     )
             except dependencies.grant_denied_error as gd:
                 detail = dependencies.grant_violations_detail(gd.violations)
@@ -862,7 +866,10 @@ async def build_job_start_request(
                 )
                 if persist_dispatch_state:
                     await postgres_db.store_resolved_config(
-                        job_id, redact_config_override(resolved_config)
+                        job_id,
+                        with_sent_request_fields(
+                            redact_config_override(resolved_config), resolved_config
+                        ),
                     )
                 logger.info(
                     "Dispatch: resolved config for job %s (expert_id=%s)",

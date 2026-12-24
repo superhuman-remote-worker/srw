@@ -1,5 +1,6 @@
 """A partial session edit preserves its admitted sources and runtime parity."""
 
+import json
 from copy import deepcopy
 from dataclasses import asdict
 from types import SimpleNamespace
@@ -388,3 +389,28 @@ async def test_a_cosmetic_llm_change_clears_nothing():
     assert llm["extra_body"] == {"reasoning_split": True}
     assert llm["top_p"] == 0.95
     assert llm["temperature"] == 0.7
+
+
+@pytest.mark.asyncio
+async def test_a_session_gets_a_rows_request_fields_live_and_never_saves_them():
+    """browser_live_talk.md §4.12: the fields of the model's catalog row reach
+    the running agent with the model and leave with it; the frozen snapshot
+    has none, so a later change of the row counts from the next start."""
+    fields = '{"speed":"speed-live-k7"}'
+    current = frozen_on(MINIMAX_M3_LLM)
+    override = deepcopy(SWAP_TO_CLAUDE)
+    override["llm"]["request_fields"] = fields
+    prepared, delta = await prepare_srw_session_patch(
+        settings_db(), current, {"id": WORK}, {}, [], override
+    )
+    assert delta["llm"]["request_fields"] == fields
+    assert "request_fields" not in json.dumps(prepared, default=str)
+
+    running = deep_merge({"llm": deepcopy(MINIMAX_M3_LLM)}, delta)
+    assert running["llm"]["request_fields"] == fields
+    back = {"llm": {"model": "MiniMax-M3", "request_fields": None}}
+    prepared["generation"] = current["generation"]
+    _, delta = await prepare_srw_session_patch(
+        settings_db(), prepared, {"id": WORK}, {}, [], back
+    )
+    assert "request_fields" not in deep_merge(running, delta)["llm"]
