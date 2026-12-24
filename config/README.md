@@ -1019,6 +1019,14 @@ subagents:
   budgets under `limits` (`max_turns`, `max_tokens`, `return_budget_tokens`,
   `stale_idle_s`, `stale_in_tool_s`).
 
+An entry with `driver: live` is not a child to delegate to but the voice of a live
+job; `config/experts/receptionist` is the example. Its `live` block holds what the
+assistant is and knows (`persona`, `facts`, `greeting`), and optionally the
+expert's own voice: `engine` (what speaks) and `prompt` (how it speaks). An expert
+that has `driver: live` at its top is a voice and nothing else, with only `engine`
+and `prompt` in its `live` block; an entry can take it by `$ref`, and a job can name
+it instead of the entry's own ([docs/api.md](../docs/api.md#choose-the-voice-of-a-live-job)).
+
 The roster does nothing until [delegation](#delegation) is on. The resolution
 chain, failure policy and how to add a library entry are in
 [config/subagents/README.md](subagents/README.md).

@@ -3,100 +3,49 @@
 A profile names three stages (STT, voice LLM, TTS), each a ``base_url`` and
 ``model`` with an optional key file, plus turn, barge-in and filler settings
 that default to the note's values. A stage's ``api`` is the format it speaks
-(``APIS``, browser_live_talk.md §4.11); without one it is OpenAI's. Parsing
-reads key files once, at config load, and never puts a key or a path's content
-in a message.
+(``APIS``, browser_live_talk.md §4.11); without one it is OpenAI's. Ranges,
+defaults and sentences are those of ``shared.live_voice``, which also checks
+the voices SRW stores. Parsing reads key files once, at config load, and never
+puts a key or a path's content in a message.
+
+``pushed_settings`` makes the same settings from the message that gives a
+ringing talk a voice of its own.
 This module imports nothing heavy, so a config check runs without Pipecat.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from urllib.parse import urlsplit
 
+from shared.live_voice.push import ELEVENLABS_RATES
+from shared.live_voice.schema import (
+    APIS,
+    BACKCHANNELS,
+    BARGE_IN,
+    FAILED_TALK,
+    FAILED_TURN,
+    FILLERS,
+    GERMAN_BACKCHANNELS,
+    HOLD_LONGER,
+    HOLD_MAX_CHARS,
+    HOLD_PHRASES,
+    LLM,
+    SETTINGS,
+    TALK,
+    TURN,
+    Refused,
+    server_address,
+)
 from voice_gateway.errors import ConfigError
 
-#: Short German backchannels a caller says while the voice talks. While the
-#: voice speaks, a stretch that is only these is not a turn.
-GERMAN_BACKCHANNELS = (
-    "ja",
-    "jaja",
-    "ja ja",
-    "jo",
-    "joa",
-    "jep",
-    "jup",
-    "mhm",
-    "mh",
-    "hm",
-    "hmm",
-    "aha",
-    "achso",
-    "ach so",
-    "okay",
-    "ok",
-    "genau",
-    "gut",
-    "richtig",
-    "stimmt",
-    "klar",
-    "verstehe",
-    "alles klar",
-    "ja genau",
-    "ah ja",
-    "ah okay",
-)
-GERMAN_FILLER = "Einen Moment, ich schaue nach."
 LANGUAGE_NAMES = {"de": "German", "en": "English"}
-#: What the voice says while the back office takes long, per language
-#: (``hold_phrases``): short, so the phrase cache keeps their audio.
-HOLD_PHRASES = {
-    "de": (
-        "Einen kleinen Moment noch, bitte.",
-        "Ich bin gleich so weit.",
-        "Ich habe gleich eine Antwort für Sie.",
-        "Danke für Ihre Geduld, nur noch einen Moment.",
-    ),
-    "en": (
-        "Just a moment longer, please.",
-        "I'm almost there.",
-        "I should have your answer in just a moment.",
-        "Thanks for your patience, just a moment more.",
-    ),
-}
-#: Said once after ``hold_max`` of them (``hold_longer``).
-HOLD_LONGER = {
-    "de": "Es dauert leider etwas länger, bitte bleiben Sie dran.",
-    "en": "This is taking a little longer, please stay on the line.",
-}
-#: Said when a stage failed: once for a turn that got no reply
-#: (``failed_turn``), once before the talk ends (``failed_talk``).
-FAILED_TURN = {
-    "de": "Das habe ich gerade nicht verstanden, bitte noch einmal.",
-    "en": "Sorry, I didn't catch that, please say it again.",
-}
-FAILED_TALK = {
-    "de": "Entschuldigung, es gibt eine Störung. Bitte versuchen Sie es später noch einmal.",
-    "en": "Sorry, there is a technical problem. Please try again later.",
-}
-#: The phrase cache's limit (``services.PhraseCache``).
-HOLD_MAX_CHARS = 80
 #: How long a stage may be silent (``timeout_secs``): a little more than the
 #: slowest good answer measured (recognition about 1 s on a CPU, a voice once
 #: 7 s on an overloaded one), and still short enough for a talk.
 STAGE_TIMEOUT_SECS = 8.0
-
-
-#: The formats a stage can speak, its default first (``formats``).
-APIS = {
-    "stt": ("openai-transcriptions", "elevenlabs"),
-    "llm": ("openai-chat",),
-    "tts": ("openai-speech", "elevenlabs"),
-}
-#: ElevenLabs' raw PCM rates (``output_format`` ``pcm_<rate>``).
-ELEVENLABS_RATES = (8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000)
 
 
 @dataclass(frozen=True)
@@ -114,6 +63,9 @@ class Stage:
     #: Talks this server takes at once, over all profiles that name it
     #: (places.py); None: no limit.
     max_talks: int | None = None
+    #: Settings its model does not take, beside the ones SRW knows
+    #: (``shared.live_voice.models``).
+    not_taken: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -132,6 +84,8 @@ class LlmSettings(Stage):
     #: The field that carries ``max_tokens``: OpenAI's newer models only take
     #: ``max_completion_tokens``, other servers only know ``max_tokens``.
     max_tokens_field: str = "max_tokens"
+    #: The model's window in tokens; None: a long talk is never shortened.
+    context_window: int | None = None
     #: Role for the gateway's own notes (back-office commentary, thinking,
     #: steering instructions): "system" when the model's chat template accepts
     #: a system message mid-conversation, else "user".
@@ -139,6 +93,12 @@ class LlmSettings(Stage):
     #: Prefill the fixed prompt prefix (rules, instructions, tool) while the
     #: greeting plays, so the caller's first turn hits a warm cache.
     prewarm: bool = True
+
+
+def answer_tokens(llm: LlmSettings) -> int:
+    """What a reply may take of the window: the stage's own length, or the
+    usual one when the server decides."""
+    return llm.max_tokens or LLM["max_output_tokens"]["default"]
 
 
 @dataclass(frozen=True)
@@ -195,7 +155,7 @@ class CascadeSettings:
     llm: LlmSettings
     tts: TtsSettings
     language: str = "de"
-    filler: str = GERMAN_FILLER
+    filler: str = FILLERS["de"]
     turn: TurnSettings = TurnSettings()
     barge_in: BargeInSettings = BargeInSettings()
     #: How far the engine may queue audio ahead of what the caller heard.
@@ -236,6 +196,11 @@ def _text(raw: dict, key: str, label: str, default: str | None = None) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{label}.{key} must be a nonempty string")
     return value.strip()
+
+
+def _limits(schema: Mapping, key: str) -> tuple:
+    """A setting's default, minimum and maximum, as the readers below take them."""
+    return tuple(schema[key].get(word) for word in ("default", "minimum", "maximum"))
 
 
 def _optional_text(raw: dict, key: str, label: str) -> str | None:
@@ -283,24 +248,10 @@ def _boolean(raw: dict, key: str, label: str, default: bool) -> bool:
 
 
 def _base_url(raw: dict, label: str) -> str:
-    url = _text(raw, "base_url", label).rstrip("/")
     try:
-        parts = urlsplit(url)
-        if (
-            parts.scheme not in {"http", "https"}
-            or not parts.hostname
-            or parts.username
-            or parts.password
-            or parts.query
-            or parts.fragment
-        ):
-            raise ValueError
-        _ = parts.port
-    except ValueError:
-        raise ConfigError(
-            f"{label}.base_url must be an http(s) URL without credentials, query or fragment"
-        ) from None
-    return url
+        return server_address(_text(raw, "base_url", label), f"{label}.base_url")
+    except Refused as exc:
+        raise ConfigError(str(exc)) from None
 
 
 def _file(value: str, base: Path | None, label: str) -> Path:
@@ -386,7 +337,14 @@ def _llm(raw, label: str, base: Path | None) -> LlmSettings:
     stage = _stage(
         raw,
         label,
-        {"temperature", "max_tokens", "max_tokens_field", "note_role", "prewarm"},
+        {
+            "temperature",
+            "max_tokens",
+            "max_tokens_field",
+            "context_window",
+            "note_role",
+            "prewarm",
+        },
         base,
     )
     role = raw.get("note_role", "system")
@@ -399,9 +357,16 @@ def _llm(raw, label: str, base: Path | None) -> LlmSettings:
         )
     return LlmSettings(
         **stage,
-        temperature=_unless_null(raw, "temperature", _number, label, 0.3, 0.0, 2.0),
-        max_tokens=_unless_null(raw, "max_tokens", _integer, label, 300, 16, 4096),
+        temperature=_unless_null(
+            raw, "temperature", _number, label, 0.3, *_limits(LLM, "temperature")[1:]
+        ),
+        max_tokens=_unless_null(
+            raw, "max_tokens", _integer, label, *_limits(LLM, "max_output_tokens")
+        ),
         max_tokens_field=max_tokens_field,
+        context_window=None
+        if raw.get("context_window") is None
+        else _integer(raw, "context_window", label, 1024, 1024, 100_000_000),
         note_role=role,
         prewarm=_boolean(raw, "prewarm", label, True),
     )
@@ -460,7 +425,10 @@ def _tts(raw, label: str, base: Path | None) -> TtsSettings:
         speed=None
         if speed is None
         else _number(
-            raw, "speed", label, 1.0, *((0.7, 1.2) if elevenlabs else (0.5, 2.0))
+            raw,
+            "speed",
+            label,
+            *_limits(SETTINGS["tts"][stage["api"]]["properties"], "speed"),
         ),
         clause_chars=_integer(raw, "clause_chars", label, 30, 0, 500),
         cache_phrases=_boolean(raw, "cache_phrases", label, True),
@@ -475,17 +443,15 @@ def _turn(raw, label: str, base: Path | None) -> TurnSettings:
         if not path.is_file():
             raise ConfigError(f"{label}.vad_model_file must be an existing file")
         model_file = str(path)
+    numbers = {
+        key: _number(raw, key, label, *_limits(TURN, key))
+        for key, schema in TURN.items()
+        if schema["type"] == "number"
+    }
     return TurnSettings(
-        vad_confidence=_number(raw, "vad_confidence", label, 0.7, 0.05, 0.99),
-        vad_start_secs=_number(raw, "vad_start_secs", label, 0.2, 0.05, 1.0),
-        vad_stop_secs=_number(raw, "vad_stop_secs", label, 0.2, 0.05, 2.0),
-        vad_min_volume=_number(raw, "vad_min_volume", label, 0.6, 0.0, 1.0),
         vad_model_file=model_file,
-        smart_turn=_boolean(raw, "smart_turn", label, True),
-        smart_turn_stop_secs=_number(
-            raw, "smart_turn_stop_secs", label, 2.0, 0.3, 10.0
-        ),
-        speech_timeout_secs=_number(raw, "speech_timeout_secs", label, 0.6, 0.1, 5.0),
+        smart_turn=_boolean(raw, "smart_turn", label, TURN["smart_turn"]["default"]),
+        **numbers,
     )
 
 
@@ -493,14 +459,16 @@ def _barge_in(raw, label: str, language: str) -> BargeInSettings:
     raw = _mapping(raw, label, {"min_speech_secs", "min_words", "backchannels"})
     words = raw.get("backchannels")
     if words is None:
-        words = GERMAN_BACKCHANNELS if language == "de" else ()
+        words = BACKCHANNELS[language]
     elif not isinstance(words, list) or not all(
         isinstance(w, str) and w.strip() for w in words
     ):
         raise ConfigError(f"{label}.backchannels must be a list of words")
     return BargeInSettings(
-        min_speech_secs=_number(raw, "min_speech_secs", label, 0.5, 0.0, 3.0),
-        min_words=_integer(raw, "min_words", label, 2, 1, 10),
+        min_speech_secs=_number(
+            raw, "min_speech_secs", label, *_limits(BARGE_IN, "min_speech_secs")
+        ),
+        min_words=_integer(raw, "min_words", label, *_limits(BARGE_IN, "min_words")),
         backchannels=tuple(w.strip().lower() for w in words),
     )
 
@@ -562,14 +530,6 @@ def parse_settings(name: str, raw: dict, base: Path | None = None) -> CascadeSet
     for stage in ("stt", "llm", "tts"):
         if stage not in raw:
             raise ConfigError(f"{label} needs {stage}")
-    language = _text(raw, "language", label, "de").lower()
-    if language not in LANGUAGE_NAMES:
-        raise ConfigError(
-            f"{label}.language must be one of {', '.join(sorted(LANGUAGE_NAMES))}"
-        )
-    filler = raw.get("filler", GERMAN_FILLER if language == "de" else "One moment.")
-    if not isinstance(filler, str):
-        raise ConfigError(f"{label}.filler must be a string (empty for none)")
     prompt = raw.get("prompt", "")
     if not isinstance(prompt, str):
         raise ConfigError(f"{label}.prompt must be a string")
@@ -578,19 +538,141 @@ def parse_settings(name: str, raw: dict, base: Path | None = None) -> CascadeSet
         stt=_stt(raw["stt"], f"{label}.stt", base),
         llm=_llm(raw["llm"], f"{label}.llm", base),
         tts=_tts(raw["tts"], f"{label}.tts", base),
-        language=language,
-        filler=filler.strip(),
-        turn=_turn(raw.get("turn", {}), f"{label}.turn", base),
-        barge_in=_barge_in(raw.get("barge_in", {}), f"{label}.barge_in", language),
         playout_lead_ms=_integer(raw, "playout_lead_ms", label, 200, 40, 2000),
         prompt=prompt.strip(),
-        hold_after_secs=_number(raw, "hold_after_secs", label, 6.0, 0.0, 60.0),
-        hold_max=_integer(raw, "hold_max", label, 2, 0, 10),
-        hold_later_secs=_number(raw, "hold_later_secs", label, 15.0, 0.0, 120.0),
-        hold_phrases=_hold_phrases(raw, label, language),
-        hold_longer=_phrase(
+        **_talk(raw, label, base),
+    )
+
+
+def _talk(raw: dict, label: str, base: Path | None) -> dict:
+    """The settings of the talk itself, beside its three stages."""
+    language = _text(raw, "language", label, "de").lower()
+    if language not in LANGUAGE_NAMES:
+        raise ConfigError(
+            f"{label}.language must be one of {', '.join(sorted(LANGUAGE_NAMES))}"
+        )
+    filler = raw.get("filler", FILLERS[language])
+    if not isinstance(filler, str):
+        raise ConfigError(f"{label}.filler must be a string (empty for none)")
+    return {
+        "language": language,
+        "filler": filler.strip(),
+        "turn": _turn(raw.get("turn", {}), f"{label}.turn", base),
+        "barge_in": _barge_in(raw.get("barge_in", {}), f"{label}.barge_in", language),
+        "hold_after_secs": _number(
+            raw, "hold_after_secs", label, *_limits(TALK, "hold_after_secs")
+        ),
+        "hold_max": _integer(raw, "hold_max", label, *_limits(TALK, "hold_max")),
+        "hold_later_secs": _number(
+            raw, "hold_later_secs", label, *_limits(TALK, "hold_later_secs")
+        ),
+        "hold_phrases": _hold_phrases(raw, label, language),
+        "hold_longer": _phrase(
             raw.get("hold_longer", HOLD_LONGER[language]), f"{label}.hold_longer"
         ),
-        failed_turn=_sentences(raw, "failed_turn", label, FAILED_TURN[language]),
-        failed_talk=_sentences(raw, "failed_talk", label, FAILED_TALK[language]),
+        "failed_turn": _sentences(raw, "failed_turn", label, FAILED_TURN[language]),
+        "failed_talk": _sentences(raw, "failed_talk", label, FAILED_TALK[language]),
+    }
+
+
+#: What the operator adds to every pushed voice (``pipeline_defaults``).
+_PIPELINE_DEFAULTS = {"turn", "playout_lead_ms"}
+
+
+@dataclass(frozen=True)
+class PipelineDefaults:
+    """The operator's part of a pushed voice: a file of the gateway's machine,
+    and how far playback runs ahead there."""
+
+    vad_model_file: str | None = None
+    playout_lead_ms: int = 200
+
+
+def pipeline_defaults(raw, base: Path | None = None) -> PipelineDefaults:
+    """``pipeline_defaults`` of the gateway's configuration."""
+    label = "pipeline_defaults"
+    raw = _mapping(raw, label, _PIPELINE_DEFAULTS)
+    turn = _mapping(raw.get("turn", {}), f"{label}.turn", {"vad_model_file"})
+    return PipelineDefaults(
+        _turn(turn, f"{label}.turn", base).vad_model_file,
+        _integer(raw, "playout_lead_ms", label, 200, 40, 2000),
+    )
+
+
+def _pushed_stage(stage: Mapping) -> dict:
+    """What every stage of a checked message has in common."""
+    return {
+        "base_url": stage["base_url"],
+        "model": stage["model"],
+        "api": stage["api"],
+        "api_key": stage.get("api_key"),
+        "timeout_secs": float(stage.get("timeout_secs", STAGE_TIMEOUT_SECS)),
+        "max_talks": stage.get("max_talks"),
+        "not_taken": tuple(stage.get("not_taken", ())),
+    }
+
+
+#: ElevenLabs' settings that stand in ``voice_settings`` of a request.
+_VOICE_SETTINGS = {
+    "stability",
+    "similarity_boost",
+    "speed",
+    "style",
+    "use_speaker_boost",
+    "clone_strength",
+}
+
+
+def _pushed_llm(stage: Mapping) -> LlmSettings:
+    """The request's fields are finished; the two the gateway itself changes
+    (the warm-up asks for one token) go where a profile has them."""
+    fields = dict(stage.get("request_fields", {}))
+    completion = "max_completion_tokens" in fields
+    length = "max_completion_tokens" if completion else "max_tokens"
+    return LlmSettings(
+        **_pushed_stage(stage),
+        temperature=fields.pop("temperature", None),
+        max_tokens=fields.pop(length, None),
+        max_tokens_field=length,
+        extra_body=fields,
+        context_window=stage.get("context_window"),
+        note_role=stage.get("note_role", "system"),
+        prewarm=stage.get("prewarm", True),
+    )
+
+
+def _pushed_tts(stage: Mapping) -> TtsSettings:
+    elevenlabs = stage["api"] == "elevenlabs"
+    body = dict(stage.get("settings", {}))
+    fields = dict(stage.get("request_fields", {}))
+    if elevenlabs:
+        nested = {name: body.pop(name) for name in _VOICE_SETTINGS & body.keys()}
+        nested |= fields.pop("voice_settings", None) or {}
+        body["voice_settings"] = nested
+    return TtsSettings(
+        **_pushed_stage(stage),
+        voice=stage.get("voice", ""),
+        response_format=stage.get("response_format", "pcm"),
+        sample_rate=stage.get("sample_rate", 16_000 if elevenlabs else 24_000),
+        extra_body={**body, **fields},
+    )
+
+
+def pushed_settings(push: Mapping, defaults: PipelineDefaults) -> CascadeSettings:
+    """The settings of a message that ``shared.live_voice.check_push`` let
+    through. A stage's settings become fields of its requests, and the catalog
+    row's own fields win over them."""
+    talk = _talk(dict(push), "pipeline", None)
+    talk["turn"] = replace(talk["turn"], vad_model_file=defaults.vad_model_file)
+    stt = push["stt"]
+    return CascadeSettings(
+        name=push["model"],
+        stt=SttSettings(
+            **_pushed_stage(stt),
+            extra_body={**stt.get("settings", {}), **stt.get("request_fields", {})},
+        ),
+        llm=_pushed_llm(push["llm"]),
+        tts=_pushed_tts(push["tts"]),
+        playout_lead_ms=defaults.playout_lead_ms,
+        **talk,
     )

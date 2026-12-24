@@ -15,7 +15,11 @@ from orchestrator.services.live.store import LiveSessionStore
 
 
 def live_admission_dependencies(
-    resources: ApplicationResources, *, session_origin: str = "api", briefing: str = ""
+    resources: ApplicationResources,
+    *,
+    session_origin: str = "api",
+    briefing: str = "",
+    attended: bool = False,
 ) -> LiveAdmissionDependencies:
     """A live-session job's admission stage (§4.2)."""
     return LiveAdmissionDependencies(
@@ -26,6 +30,7 @@ def live_admission_dependencies(
         pods=LivePodClient(resources.postgres_db),
         session_origin=session_origin,
         briefing=briefing,
+        attended=attended,
     )
 
 

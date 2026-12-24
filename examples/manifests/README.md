@@ -64,6 +64,24 @@ lists: one already in SRW by name, a skill folder next to the manifest
 sends inline, and one written out in the manifest that is put in front of the agent at
 the start of each work phase (at the start of a job without phases). Without a `skills` key an Expert gets the default list;
 `skills: []` gives it none ([configuration guide § Skills](../../config/README.md)).
+[voice.yaml](voice.yaml) is an Expert that only speaks (`driver: live`). A live Job
+(`liveSession: true`) names it in `spec.execution.voice`, beside its ordinary
+Expert, and adds what the voice should know for this Job in
+`spec.execution.voicePrompt`:
+
+```yaml
+spec:
+  liveSession: true
+  execution:
+    expert: {ref: {name: front-desk}}
+    voice: {ref: {name: calm-evening}}
+    voicePrompt: "Today the pool closes at 18:00."
+    connectors: {line: {ref: {name: hotel-line}}}
+    session: {connector: line, id: rtc_0a1b2c}
+```
+
+Applying such a Job follows the rules of a job request, with the same refusals
+([Choose the voice of a live job](../../docs/api.md#choose-the-voice-of-a-live-job)).
 New execution snapshots record the selected concrete SRW image; reapplying a Job
 after a rollout preserves its existing execution.
 The [2026-09-10 k3d verification](verification/k3d-installed-harness-2026-09-10.json)

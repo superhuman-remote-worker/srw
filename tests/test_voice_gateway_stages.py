@@ -508,6 +508,17 @@ class Faults(cascade.Fakes):
         )
 
 
+def cascade_turn() -> dict:
+    """The turn settings of the cascade tests' calls."""
+    return {
+        "smart_turn": False,
+        "speech_timeout_secs": 0.2,
+        "vad_start_secs": 0.1,
+        "vad_stop_secs": 0.2,
+        "vad_min_volume": 0.0,
+    }
+
+
 class Talk(Call):
     """A call with short time limits and a key on every stage."""
 
@@ -847,6 +858,78 @@ async def test_silence_and_an_interruption_are_no_failures(talk, faults):
     await talk.until(lambda: "elf" in "".join(talk.transcripts("assistant")))
     await talk.quiet()
     assert talk.errors() == [] and SORRY not in pitches(talk.port)
+
+
+@pytest.mark.asyncio
+async def test_a_cough_ends_the_callers_turn_at_once(talk, faults):
+    """Pipecat waits five seconds for words that will not come, and the voice
+    says nothing of its own meanwhile."""
+    await talk.greet()
+    await talk.ask("")
+    await talk.until(lambda: talk.engine._turn_open)
+    await talk.until(lambda: faults.stt_calls)
+    clock = asyncio.get_running_loop().time
+    asked = clock()
+    await talk.until(lambda: not talk.engine._turn_open)
+    assert clock() - asked < 1.0
+    # The line is free: a question right after it is a turn like any other.
+    faults.llm_replies = ["Ab 15 Uhr."]
+    await talk.ask()
+    await talk.until(lambda: "15 Uhr" in "".join(talk.transcripts("assistant")))
+    assert len(faults.llm_requests) == 1 and talk.errors() == []
+
+
+@pytest.mark.asyncio
+async def test_a_cough_after_words_does_not_cut_the_turn(faults, tmp_path):
+    """The caller said something and is still deciding how to go on."""
+    turn = {**cascade_turn(), "speech_timeout_secs": 2.5}
+    async with talking(faults, tmp_path, turn=turn) as talk:
+        await talk.greet()
+        await talk.ask("Ich möchte ein Zimmer,")
+        await talk.until(lambda: talk.transcripts("caller"))
+        faults.stt_texts = [""]
+        talk.port.say(tone(0.4))
+        await talk.until(lambda: faults.stt_calls == 2)
+        await asyncio.sleep(0.5)
+        assert talk.engine._turn_open and not faults.llm_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["a model that does not load", "it ends by itself"])
+async def test_a_voice_that_stops_working_ends_the_talk(
+    faults, tmp_path, monkeypatch, caplog, fault
+):
+    """Without it the line stayed open and silent."""
+
+    def broken(turn):
+        raise RuntimeError(f"cannot read the model with {KEY}")
+
+    if fault.startswith("a model"):
+        monkeypatch.setattr(Call, "vad", None)
+        monkeypatch.setattr("voice_gateway.engines.cascade.engine.CallVAD", broken)
+    async with talking(faults, tmp_path) as talk:
+        if fault.startswith("it ends"):
+            await talk.greet()
+            await talk.engine._runner.cancel()
+        assert await talk.closed(3) == "voice_failed"
+        ((code, message),) = talk.errors()
+        assert code == "voice_failed" and message.startswith("The voice stopped")
+        assert await asyncio.wait_for(asyncio.shield(talk.engine._task), 5) is None
+        assert KEY not in json.dumps(talk.events)
+    if fault.startswith("a model"):  # the log says where, not with what
+        assert "RuntimeError" in caplog.text and "in broken" in caplog.text
+    assert KEY not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_hangup_is_no_voice_that_stopped(talk, faults):
+    await talk.greet()
+    connections, model = talk.engine._http, talk.engine._llm._client
+    assert not connections.closed and not model.is_closed()
+    async with talk.session.lock:
+        await talk.session.close("remote_hangup")
+    assert await talk.closed() == "remote_hangup" and talk.errors() == []
+    assert connections.closed and model.is_closed()  # they carry the keys
 
 
 @pytest.mark.asyncio

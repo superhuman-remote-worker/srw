@@ -545,7 +545,8 @@ List what you can see of a kind, or show one object.
 
 Kinds: job, expert, project, workspacetemplate, connector, session (singular or plural; wt is short for
 workspacetemplate). Experts, projects and connectors are listed as the Cockpit
-lists them. --stored shows the manifest store's view of one scope instead.
+lists them, voices for live jobs among the experts with the type "voice".
+--stored shows the manifest store's view of one scope instead.
 
 Two older forms print JSON: `srw get UID` reads one stored resource, and
 `srw get [--kind KIND]` without a kind argument lists the stored resources of

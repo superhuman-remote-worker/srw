@@ -164,6 +164,53 @@ def test_validate_names_the_file_of_an_error(srw, installation, user, tmp_path):
     assert mixed.out == "expert/alpha\nexpert/gamma\n"
 
 
+def test_a_voice_by_its_name(srw, installation, user, tmp_path):
+    """A voice (an expert with ``driver: live``) is left out of the experts a job
+    can run on. The client still lists, exports and deletes it by the name it was
+    applied under (browser_live_talk.md §4.11)."""
+    reader = installation.token(user, *READ)
+    writer = installation.token(user, *WRITE)
+    installation.run(
+        installation.db.create_model(
+            provider_kind="system",
+            provider_ref="openai",
+            model_id="gpt-live-1",
+            display_label="GPT-Live",
+            capabilities=["live_voice"],
+            family="default",
+            enabled=True,
+        )
+    )
+    live = {"engine": {"model": "gpt-live-1"}, "prompt": "Speak calmly 4T1."}
+    document = expert("evening")
+    document["spec"]["runtime"] = {
+        "adapter": "srw/v1",
+        "config": {"config": {"driver": "live", "live": live}},
+    }
+    applied = srw(writer, "apply", "-f", write(tmp_path, "voice.json", document))
+    assert applied.code == 0, applied.err
+
+    listed = srw(reader, "get", "experts", "--no-headers")
+    assert listed.code == 0, listed.err
+    [line] = [row for row in listed.out.splitlines() if row.startswith("evening ")]
+    assert line.split()[:3] == ["evening", "voice", "user"]
+
+    exported = srw(reader, "export", "expert", "evening")
+    assert exported.code == 0, exported.err
+    assert "driver: live" in exported.out and "Speak calmly 4T1." in exported.out
+    again = srw(writer, "apply", "-f", "-", stdin=exported.out)
+    assert again.code == 0, again.err
+    assert "Expert/evening unchanged (version 1)" in again.err
+
+    document["spec"]["runtime"]["config"]["config"]["live"]["facts"] = "Pool: 9"
+    refused = srw(writer, "apply", "-f", write(tmp_path, "facts.json", document))
+    assert refused.code != 0 and "live.facts" in refused.err
+
+    deleted = srw(writer, "delete", "expert", "evening", "--yes")
+    assert deleted.code == 0, deleted.err
+    assert srw(reader, "export", "expert", "evening").code == 4
+
+
 def test_apply_get_export_and_delete_round_trip(srw, installation, user, tmp_path):
     reader = installation.token(user, *READ)
     writer = installation.token(user, *WRITE)

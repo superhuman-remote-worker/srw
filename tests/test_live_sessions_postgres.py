@@ -34,7 +34,11 @@ from orchestrator.routers.live import router as live_router
 from orchestrator.services import connector_service_images
 from orchestrator.services.connector_service_images import ServiceImageSettings
 from orchestrator.services.connector_service_launch import endpoint_url
-from orchestrator.services.live.admission import LiveAdmission, hand_off
+from orchestrator.services.live.admission import (
+    LiveAdmission,
+    hand_off,
+    handoff_body,
+)
 from orchestrator.services.live.dispatch import live_session_config
 from orchestrator.services.live.inbound import (
     LiveInboundDependencies,
@@ -47,7 +51,6 @@ from orchestrator.services.live.exchange import (
     LiveExchange,
     StateBody,
 )
-from orchestrator.services.live.instructions import build_live_voice
 from orchestrator.services.live.pods import LivePodError, pod_endpoint
 from orchestrator.services.live.store import LEASE_SECONDS, LiveSessionStore
 from shared.connectors.builtin import GPT_LIVE_SIP_SPEC
@@ -1135,15 +1138,24 @@ class TestPodEndpointAndDispatch:
 # =============================================================================
 
 
+def _desk(**live) -> dict:
+    """A live job's Expert, inline: its voice is one roster entry."""
+    voice = {"persona": "Desk.", "greeting": "Hello.", **live}
+    roster = {"voice": {"driver": "live", "live": voice}}
+    return _expert_with(roster)
+
+
+def _expert_with(roster: dict) -> dict:
+    return {
+        "expert_type": "worker",
+        "config": {"phases": True, "subagents": {"roster": roster}},
+        "prompts": {},
+    }
+
+
 def _admission(store, session: dict, connector_id: str) -> LiveAdmission:
-    voice = build_live_voice(
-        "voice",
-        {"driver": "live", "live": {"persona": "Desk.", "greeting": "Hello."}},
-    )
     connector = {"id": connector_id, "config": {"model": MODEL}}
-    return LiveAdmission(
-        session=session, connector=connector, voice=voice, sessions=store
-    )
+    return LiveAdmission(session=session, connector=connector, sessions=store)
 
 
 class TestAdmissionWrites:
@@ -1153,7 +1165,9 @@ class TestAdmissionWrites:
         session = await _ringing(store, connector)
         admission = _admission(store, session, connector)
         async with db.acquire() as conn, conn.transaction():
-            job = await db.create_job("live job", context={"a": 1}, conn=conn)
+            job = await db.create_job(
+                "live job", context={"a": 1}, expert_row=_desk(), conn=conn
+            )
             await admission.on_created(conn, str(job["id"]))
         assert str((await store.get(session["id"]))["job_id"]) == str(job["id"])
 
@@ -1161,11 +1175,67 @@ class TestAdmissionWrites:
         # the failed bind.
         with pytest.raises(HTTPException) as error:
             async with db.acquire() as conn, conn.transaction():
-                second = await db.create_job("second", conn=conn)
+                second = await db.create_job("second", expert_row=_desk(), conn=conn)
                 await admission.on_created(conn, str(second["id"]))
         assert error.value.status_code == 409
         assert error.value.detail["code"] == "live_session_bound"
         assert await db.get_job(str(second["id"])) is None
+
+    @pytest.mark.asyncio
+    async def test_a_voice_by_reference_speaks_with_the_stored_expert(self, db, store):
+        """The talk speaks with what the job froze, so a voice the expert
+        only refers to works like one it carries itself."""
+        owner, connector = await _user(db), await _connector(db)
+        stored = await db.create_expert(
+            name=f"workshop-voice-{uuid4().hex[:6]}",
+            display_name="Workshop voice",
+            expert_type="worker",
+            owner_id=owner,
+            config=_desk(voice="ballad", facts="Closed on Mondays.")["config"][
+                "subagents"
+            ]["roster"]["voice"],
+        )
+        roster = {"voice": {"$ref": str(stored["id"])}}
+        session = await _ringing(store, connector)
+        admission = _admission(store, session, connector)
+        async with db.acquire() as conn, conn.transaction():
+            job = await db.create_job(
+                "live job", user_id=owner, expert_row=_expert_with(roster), conn=conn
+            )
+            await admission.on_created(conn, str(job["id"]))
+        body = handoff_body(admission, str(job["id"]))
+        assert body["accept"]["voice"] == "ballad"
+        assert "Closed on Mondays." in body["accept"]["instructions"]
+
+    @pytest.mark.asyncio
+    async def test_a_strangers_private_voice_is_refused_and_named(self, db, store):
+        """Another user's private expert is no voice for this job: nothing is
+        created, the session stays free, and the refusal names the reference."""
+        owner, connector = await _user(db), await _connector(db)
+        stored = await db.create_expert(
+            name=f"private-voice-{uuid4().hex[:6]}",
+            display_name="Private voice",
+            expert_type="worker",
+            owner_id=await _user(db),
+            config={"driver": "live", "live": {"greeting": "Hello."}},
+        )
+        roster = {"voice": {"$ref": str(stored["id"])}}
+        session = await _ringing(store, connector)
+        admission = _admission(store, session, connector)
+        with pytest.raises(HTTPException) as error:
+            async with db.acquire() as conn, conn.transaction():
+                job = await db.create_job(
+                    "live job",
+                    user_id=owner,
+                    expert_row=_expert_with(roster),
+                    conn=conn,
+                )
+                await admission.on_created(conn, str(job["id"]))
+        assert error.value.status_code == 422
+        assert error.value.detail["code"] == "voice_refused"
+        assert str(stored["id"]) in error.value.detail["message"]
+        assert await db.get_job(str(job["id"])) is None
+        assert (await store.get(session["id"]))["job_id"] is None
 
     @pytest.mark.asyncio
     async def test_hand_off_of_a_created_row_activates_the_session(self, db, store):
@@ -1179,6 +1249,7 @@ class TestAdmissionWrites:
                 user_id=owner,
                 project_id=project,
                 context={"live_session": admission.context_value},
+                expert_row=_desk(),
                 conn=conn,
             )
             await admission.on_created(conn, str(job["id"]))
@@ -1217,6 +1288,7 @@ class TestAdmissionWrites:
                     command.description,
                     user_id=owner_id,
                     context=command.context,
+                    expert_row=_desk(),
                     conn=conn,
                 )
                 await admission.on_created(conn, str(job["id"]))
@@ -1265,7 +1337,9 @@ class TestAdmissionWrites:
         connector = await _connector(db)
         session = await _ringing(store, connector)
         admission = _admission(store, session, connector)
-        job = await db.create_job("live job")
+        async with db.acquire() as conn, conn.transaction():
+            job = await db.create_job("live job", expert_row=_desk(), conn=conn)
+            await admission.on_created(conn, str(job["id"]))
         pods = SimpleNamespace(
             handoff=AsyncMock(side_effect=LivePodError("pod not ready", status=503))
         )

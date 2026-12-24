@@ -2954,6 +2954,10 @@ export interface JobCreateRequest {
   execution_lane?: 'pinned' | 'stateless';
   /** Start inside a live session (needs execution.session; set by live automations). */
   live_session?: boolean;
+  /** The voice a live job speaks with: a stored voice's id or name, or one written out. */
+  voice?: string | {inline: Record<string, unknown>};
+  /** What the voice should know for this live job. */
+  voice_prompt?: string;
   /** Overrides the Expert's `phases` setting for this job. API callers only:
    *  the Cockpit's form never sends it. */
   phases?: boolean;

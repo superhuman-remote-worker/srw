@@ -35,6 +35,7 @@ from agent.subagents.live import (
     live_lease_from_payload,
     voice_briefing,
 )
+from shared.runtime.live.live_block import find_live_entry
 from tests._fake_live_pod import INTERNAL_KEY, LEASE, FakeLivePod
 from tests.test_subagent_background_runtime import StrictLedger
 from tests.test_subagent_runtime import call, make_parent, runtime_for
@@ -1390,7 +1391,43 @@ class TestLiveJob:
         missing = {"_deployment_dir": str(tmp_path), "live": {"facts_file": "x.md"}}
         assert voice_briefing(missing) == ""
         assert voice_briefing({"live": {"facts": "  "}}) == ""
+        assert "Late check-in" in voice_briefing(
+            {**missing, "live": {**missing["live"], "voice_prompt": "Late check-in."}}
+        )
         assert voice_briefing(None) == ""
+
+    def test_the_briefing_holds_what_the_job_adds_and_not_how_the_voice_speaks(self):
+        entry = {
+            "live": {
+                "facts": "Parking is free.",
+                "voice_prompt": "Room 12 is closed today.",
+                "prompt": "Speak in short sentences.",
+            }
+        }
+        assert voice_briefing(entry).endswith(
+            "<voice_facts>\nParking is free.\n\nRoom 12 is closed today.\n"
+            "</voice_facts>"
+        )
+        assert "Speak in short" not in voice_briefing(entry)
+
+    @pytest.mark.asyncio
+    async def test_the_attached_voice_is_the_one_the_orchestrator_speaks_with(
+        self, tmp_path, pod
+    ):
+        """Two live entries: the roster's default speaks, not the first."""
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid, facts="Day desk facts.")
+        block = ctx.config["subagents"]
+        night = {**block["roster"]["voice"], "live": {"facts": "Night desk facts."}}
+        block["roster"]["night"], block["default"] = night, "night"
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+
+        exchange = await attach_live_session(ctx)
+
+        assert find_live_entry(ctx.config)[0] == "night"
+        assert exchange[0].tool_calls[0]["args"]["subagent_type"] == "night"
+        assert "Night desk facts." in exchange[1].content
+        await runtime.close()
 
     @pytest.mark.asyncio
     async def test_other_jobs_are_untouched(self, tmp_path):

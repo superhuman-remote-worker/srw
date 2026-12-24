@@ -7,7 +7,9 @@ session that rings, records it and admits the automation's job
 (:func:`~orchestrator.services.live.inbound.admit_session`, shared with the
 webhook). The page gets the address and the ticket it connects its sound with.
 
-Everything that can be known before a job exists is refused before one exists.
+Everything that can be known before a job exists is refused before one exists,
+the voice the job would speak with included: somebody is there to read it. A
+phone that rings gets a failed job instead (``admission.py``).
 From the gateway's session to the handoff the work is a task of its own: a
 request that is dropped does not stop it between the job and the handoff.
 
@@ -42,8 +44,11 @@ from orchestrator.services.live.inbound import (
     admit_session,
     live_connector,
 )
-from orchestrator.services.live.instructions import is_gpt_live
+from orchestrator.services.live.admission import line_model_of
+from orchestrator.services.live.instructions import is_gpt_live, talk_model
 from orchestrator.services.live.pods import pod_endpoint
+from orchestrator.services.live.saved_voice import voice_of
+from orchestrator.services.live.voices import VoiceRefused
 from shared.runtime.live.contract import SessionStatus, refused_as_busy
 
 logger = logging.getLogger(__name__)
@@ -58,7 +63,7 @@ REPEAT_POLL_SECONDS = 0.25
 @dataclass(frozen=True)
 class LiveStartDependencies:
     #: What the webhook admits a job with: the store, the pods, the tasks and
-    #: ``admit_as_owner``, which here also takes ``briefing``.
+    #: ``admit_as_owner``, which here also takes ``briefing`` and ``attended``.
     inbound: LiveInboundDependencies
     gateway: VoiceGatewayClient
     #: The installation's voice gateway takes pages (``LIVE_AUDIO_SOCKET_ENABLED``,
@@ -80,8 +85,11 @@ class PageStart:
 @dataclass(frozen=True)
 class _Line:
     connector: dict[str, Any]
-    #: The model the pod's accept will name (``admission.handoff_body``).
+    #: The model the pod's accept will name (``admission.handoff_body``): the
+    #: job's own voice, not the line's. Its place is taken when the talk starts.
     model: str
+    #: The gateway's address and key, which belong to the line's own model. A
+    #: job's voice stands at the same gateway (``voices.check_engine``).
     engine: dict[str, Any] = field(repr=False)
 
 
@@ -89,18 +97,16 @@ def _refusal(status: int, code: str, message: str, **details: Any) -> HTTPExcept
     return HTTPException(status, detail={"code": code, "message": message, **details})
 
 
-def _line_model(connector: Mapping[str, Any] | None) -> str:
-    return str(((connector or {}).get("config") or {}).get("model") or "")
-
-
 async def live_start_view(
     automation: Mapping[str, Any], db: Any, *, audio_socket_enabled: bool
 ) -> dict[str, bool]:
     """What a page must know before it starts a talk on this live automation:
     whether its line takes pages at all, and whether the start needs an
-    ``offer``."""
-    model = _line_model(
-        await live_connector(db, automation.get("trigger_connector_id"))
+    ``offer``. The line's own model answers both: whatever voice the job has, a
+    talk on a GPT-Live line is GPT-Live and on a gateway's line it is not
+    (``instructions.talk_model``, ``voices.check_engine``)."""
+    model = line_model_of(
+        await live_connector(db, automation.get("trigger_connector_id")) or {}
     )
     offer_required = is_gpt_live(model)
     return {
@@ -130,7 +136,13 @@ async def _ready_line(
     connector = await live_connector(db, automation.get("trigger_connector_id"))
     if connector is None:
         raise _refusal(409, "no_line", "The automation's line does not exist any more")
-    model = _line_model(connector)
+    line_model = line_model_of(connector)
+    try:
+        voice = await voice_of(db, automation, connector)
+    except VoiceRefused as refusal:
+        raise refusal.answer(409) from None
+    # Without a voice the job's own admission says what is wrong with it.
+    model = talk_model(line_model, voice) if voice is not None else line_model
     if is_gpt_live(model):
         if not start.offer:
             raise _refusal(
@@ -159,14 +171,14 @@ async def _ready_line(
             "The line's connector pod is not ready. Try again soon.",
         )
     try:
-        engine = await live_engine(db, model) if model else None
+        engine = await live_engine(db, line_model) if line_model else None
     except LivePinnedEndpoint as refusal:
         raise _refusal(409, "no_live_voice_model", str(refusal)) from None
     if engine is None:
         raise _refusal(
             409,
             "no_live_voice_model",
-            f"The line's live voice model {model!r} is missing, switched off or has "
+            f"The line's live voice model {line_model!r} is missing, switched off or has "
             "no key (Admin → Models).",
         )
     return _Line(connector=connector, model=model, engine=engine)
@@ -332,11 +344,12 @@ async def _start(
         ) from None
     if session is None:
         return await _answer_again(earlier, line, dependencies)
-    if start.briefing:
-        inbound = replace(
-            inbound,
-            admit_as_owner=partial(inbound.admit_as_owner, briefing=start.briefing),
-        )
+    inbound = replace(
+        inbound,
+        admit_as_owner=partial(
+            inbound.admit_as_owner, briefing=start.briefing, attended=True
+        ),
+    )
     admitted = await admit_session(
         session, line.connector, automation, inbound, place=start.place
     )

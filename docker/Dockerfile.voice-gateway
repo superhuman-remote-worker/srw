@@ -54,6 +54,9 @@ ADD --checksum=sha256:1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d
     /opt/srw-voice/models/silero_vad-v6.2.3.onnx
 
 COPY src/voice_gateway/ /app/voice_gateway/
+# What a voice may hold: the contract with SRW (standard library only).
+COPY src/shared/__init__.py /app/shared/__init__.py
+COPY src/shared/live_voice/ /app/shared/live_voice/
 # Bytecode now, so nothing is written on a read-only root at start; then an
 # offline import of every entry point and the cascade's Pipecat stack.
 RUN --network=none set -eux; \

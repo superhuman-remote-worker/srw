@@ -41,6 +41,7 @@ from shared.runtime.core.loader import (
 )
 from shared.runtime.core.subagent_roster import resolve_subagent_roster
 from shared.runtime.core.tool_policy import normalize_tool_policy
+from shared.runtime.live.live_block import Voice
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +220,8 @@ def resolve_config(
     db_refs: Optional[dict] = None,
     skill_refs: Optional[dict] = None,
     model_limits: Optional[dict] = None,
+    voice: Optional[Voice] = None,
+    voice_prompt: str = "",
 ) -> dict:
     """Resolve the full agent config to a ``serialize_resolved_config``-shaped blob.
 
@@ -274,6 +277,13 @@ def resolve_config(
     ``capture["caller_extra_body"]`` lists the authored layers that set
     ``extra_body`` in a model slot (:func:`authored_extra_body`). Whether that
     is allowed depends on the work's network, which the caller knows.
+
+    ``voice`` and ``voice_prompt`` are a live job's own fields
+    (browser_live_talk.md §4.11): the voice it speaks with, already looked up
+    and checked, and what it adds to what the voice should know. They are no
+    layer: the voice takes the place of the live entry's ``engine`` and
+    ``prompt`` in the resolved roster and changes nothing else. Without them
+    the result is the same as before they existed.
 
     ``skills`` is the runner's default skill list (``gather_in_scope_skills``)
     and ``skill_refs`` the DB skills a ``skills:`` declaration names by id
@@ -598,12 +608,16 @@ def resolve_config(
     # The parent's llm is final here — an `inherit` entry copies the model the
     # request layers selected. The parent's own matrix pass below never
     # touches the roster; each entry ran its own for its model family.
-    if data.get("subagents") is not None:
+    if data.get("subagents") is not None or voice is not None:
+        # A live job's voice takes its place in the same step: only there is
+        # an entry reached by reference complete (browser_live_talk.md §4.11).
         data = resolve_subagent_roster(
             data,
             db_refs=db_refs or {},
             deployment_dir=deployment_dir,
             on_missing="drop",
+            voice=voice,
+            voice_prompt=voice_prompt,
         )
         if skills is not None:
             # An entry that declares `skills` gets its own list; one that does

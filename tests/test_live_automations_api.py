@@ -172,9 +172,12 @@ def env(monkeypatch):
         ]
 
     monkeypatch.setattr(connector_refs, "resolve_execution_connectors", resolve)
+    # Its own tests run against PostgreSQL (test_live_voices_postgres.py).
+    voice_check = AsyncMock(side_effect=lambda _db, shape, **_kw: dict(shape))
+    monkeypatch.setattr(mod, "checked_live_shape", voice_check)
     next_run = MagicMock(side_effect=AssertionError("no schedule for a live row"))
     monkeypatch.setattr(mod, "compute_initial_next_run", next_run)
-    return {"resolved": resolved, "next_run": next_run}
+    return {"resolved": resolved, "next_run": next_run, "voice_check": voice_check}
 
 
 def _row(monkeypatch, row: dict[str, Any]) -> None:
