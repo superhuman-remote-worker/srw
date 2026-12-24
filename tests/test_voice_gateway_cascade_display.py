@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,6 +67,29 @@ async def test_a_turn_is_shown_as_it_happens(call, fakes, shown):  # noqa: F811
     await call.quiet(1.0)
     # Two sentences are one stretch of speaking.
     assert shown.states == ["thinking", "speaking", "listening"]
+
+
+def test_a_slow_sentence_between_two_is_still_speaking():
+    """The next sentence is on its way: nothing is audible, and the voice has
+    not finished. Before the first one the same is ``thinking``."""
+    engine = CascadeEngine(Call(None, "http://127.0.0.1:9/v1").settings)
+    states: list[str] = []
+    engine._session = SimpleNamespace(status=states.append)
+    heard = {"audible": False, "speaking": False}
+    engine.output = SimpleNamespace(
+        audible=lambda: heard["audible"], speaking=lambda: heard["speaking"]
+    )
+    for audible, speaking in ((0, 0), (0, 1), (1, 1), (0, 1), (1, 1), (0, 0)):
+        heard.update(audible=bool(audible), speaking=bool(speaking))
+        engine._show_state()
+    assert states == [
+        "listening",
+        "thinking",
+        "speaking",
+        "speaking",
+        "speaking",
+        "listening",
+    ]
 
 
 @pytest.mark.asyncio
