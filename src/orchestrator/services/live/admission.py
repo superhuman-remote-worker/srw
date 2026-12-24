@@ -35,6 +35,7 @@ from orchestrator.services.live.instructions import (
     catalog_voice,
     idle_instruction,
     live_voice_of,
+    with_briefing,
     with_call_time,
     with_default_voice,
     with_engine_rules,
@@ -61,6 +62,9 @@ class LiveAdmissionDependencies:
     #: Who names the session: ``api`` (a REST caller), ``manifest``, or
     #: ``webhook`` (SRW received it; the row exists already).
     session_origin: str = "api"
+    #: What the page that starts the talk tells the voice; browser_live_talk.md
+    #: §4.1. Empty for every other way in.
+    briefing: str = ""
 
 
 @dataclass
@@ -69,6 +73,7 @@ class LiveAdmission:
     connector: dict[str, Any]
     voice: LiveVoice
     sessions: LiveSessionStore
+    briefing: str = ""
 
     @property
     def context_value(self) -> dict[str, Any]:
@@ -124,6 +129,7 @@ async def resolve_live_voice(
     expert_id: str | None,
     expert_row: dict[str, Any] | None,
     config_override: dict[str, Any] | None,
+    briefing: str = "",
 ) -> LiveVoice:
     """The live voice of the job's expert, as dispatch will resolve it.
 
@@ -168,7 +174,7 @@ async def resolve_live_voice(
             "This job's configuration runs it without phases, which a "
             "live-session job cannot do: set phases to true for it."
         )
-    return live_voice_of(blob.get("agent") or {})
+    return live_voice_of(blob.get("agent") or {}, briefing=briefing)
 
 
 async def line_default_voice(db: Any, connector: dict[str, Any]) -> str | None:
@@ -252,6 +258,7 @@ async def prepare_live_session(
             expert_id=expert_id,
             expert_row=expert_row,
             config_override=config_override,
+            briefing=dependencies.briefing,
         )
     except LiveVoiceError as exc:
         raise HTTPException(422, str(exc)) from None
@@ -284,7 +291,11 @@ async def prepare_live_session(
             },
         )
     return LiveAdmission(
-        session=session, connector=connector, voice=voice, sessions=sessions
+        session=session,
+        connector=connector,
+        voice=voice,
+        sessions=sessions,
+        briefing=dependencies.briefing,
     )
 
 
@@ -292,8 +303,8 @@ def handoff_body(
     admission: LiveAdmission, job_id: str, *, now: datetime | None = None
 ) -> dict[str, Any]:
     """What the line's pod accepts the session with; the instructions end
-    with the engine's delegation rules and the call's date and time (``now``,
-    the handoff by default)."""
+    with the engine's delegation rules, the page's briefing and the call's date
+    and time (``now``, the handoff by default)."""
     config = admission.connector.get("config") or {}
     voice = admission.voice
     model = str(config.get("model") or "")
@@ -304,7 +315,10 @@ def handoff_body(
         "model": model,
         "accept": {
             "instructions": with_call_time(
-                with_engine_rules(voice.instructions, model), now
+                with_briefing(
+                    with_engine_rules(voice.instructions, model), admission.briefing
+                ),
+                now,
             ),
             "voice": voice.voice,
         },
