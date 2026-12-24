@@ -604,6 +604,37 @@ class TestTheJobIsDeleted:
         session = await direct.store.get(answer["session_id"])
         assert (session["status"], session["close_reason"]) == ("ended", "job_deleted")
 
+    @pytest.mark.asyncio
+    async def test_a_delete_waits_for_a_talk_that_is_being_made(
+        self, direct, monkeypatch
+    ):
+        """The engine takes its time. The delete is no error, and no talk stays."""
+        monkeypatch.setattr(retire, "END_WAIT_SECONDS", 0.3)
+        monkeypatch.setattr(retire, "REPORT_WAIT_SECONDS", 0.3)
+        direct.engine.create_gate = asyncio.Event()
+        starting = asyncio.create_task(direct.start())
+        async with asyncio.timeout(20):
+            while not direct.engine.page_creates:
+                await asyncio.sleep(0.01)
+        job = await direct.db.fetchval("SELECT job_id FROM live_sessions")
+        deleting = asyncio.create_task(
+            retire.end_job_talks(
+                str(job),
+                live_composition.live_retire_dependencies(direct.app.state.resources),
+            )
+        )
+        await asyncio.sleep(0.8)
+        assert not deleting.done()
+        direct.engine.create_gate.set()
+        await deleting
+        await starting
+        [talk] = direct.engine.sessions.values()
+        assert talk.status == "closed"
+        session = await direct.db.fetchrow(
+            "SELECT status, close_reason FROM live_sessions"
+        )
+        assert tuple(session) == ("ended", "job_deleted")
+
 
 class TestWhatAPageReadsBeforeItStarts:
     @pytest.mark.asyncio
