@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from voice_gateway.engines.cascade import cascade_kind
+from voice_gateway.engines.cascade.settings import PipelineDefaults
 from voice_gateway.engines.echo import echo_kind
 from voice_gateway.errors import ConfigError
 from voice_gateway.interfaces import Engine
@@ -59,14 +60,12 @@ def build_engines(
     return factories
 
 
-def about(profile: Mapping, engine: EngineFactory) -> dict:
+def about(profile: Mapping, engine: EngineFactory, defaults: PipelineDefaults) -> dict:
     """What a list of the voices says of a profile, for the person who picks
-    one: never an address, a key or the name of one."""
-    told = {}
-    if described := (profile.get("description") or "").strip():
-        told["description"] = described
-    if language := profile.get("language"):
-        told["languages"] = [language.strip().lower()]
-    if stages := getattr(engine, "stages", None):
-        told["stages"] = stages
-    return told
+    one: never an address, a key or a file."""
+    described = (profile.get("description") or "").strip()
+    behind = getattr(engine, "about", None)
+    return {
+        **({"description": described} if described else {}),
+        **(behind(defaults) if behind else {}),
+    }

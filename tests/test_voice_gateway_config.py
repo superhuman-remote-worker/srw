@@ -272,7 +272,14 @@ def _voice(tmp_path, **more) -> dict:
     for stage, body in stages.items():
         body["base_url"] = f"http://{stage}.example:8000/v1"
         body["api_key_file"] = "stage-key"
-    return {"engine": "cascade", "prompt": "The operator's words.", **stages, **more}
+    (tmp_path / "own.onnx").touch()
+    return {
+        "engine": "cascade",
+        "prompt": "The operator's words.",
+        "turn": {"vad_model_file": "own.onnx"},
+        **stages,
+        **more,
+    }
 
 
 async def _listed(path) -> tuple[list[dict], str]:
@@ -291,9 +298,11 @@ async def test_the_list_says_what_is_behind_each_voice(
     monkeypatch.setattr(cascade, "available", lambda: True)
     monkeypatch.setattr(cascade, "preload", lambda: None)
     path, raw = config_file
+    # The operator's part, which a copy gets as well.
+    raw["pipeline_defaults"] = {"turn": {"vad_model_file": "own.onnx"}}
     raw["profiles"] = {
         "cascade-gpu": _voice(
-            tmp_path, description="  Runs in the house.\n", language="DE"
+            tmp_path, description="  Runs in the house.\n", language="EN"
         ),
         "cascade-plain": _voice(tmp_path),
         "line-test": {"engine": "echo", "description": "Plays you back."},
@@ -306,24 +315,28 @@ async def test_the_list_says_what_is_behind_each_voice(
         "owned_by": "srw-voice-gateway",
         "capabilities": ["live_voice"],
     }
-    stages = {
-        "stt": {"api": "elevenlabs", "model": "scribe_v3"},
-        "llm": {"api": "openai-chat", "model": "gemma-4-12b-it"},
-        "tts": {"api": "elevenlabs", "model": "eleven_flash_v2_5"},
+    copies = [each.pop("engine") for each in data[:2]]
+    assert [copy["language"] for copy in copies] == ["en", "de"]
+    for copy in copies:
+        assert copy["stt"] == {"model": "scribe_v3"}
+        assert copy["llm"]["model"] == "gemma-4-12b-it"
+        assert copy["tts"] == {"model": "eleven_flash_v2_5", "voice": "voice-id"}
+    behind = {
+        "format": {"stt": "elevenlabs", "llm": "openai-chat", "tts": "elevenlabs"},
+        "not_copied": ["llm.extra_body.note", "prompt"],
     }
     assert data == [
         {
             "id": "cascade-gpu",
             **common,
             "description": "Runs in the house.",
-            "languages": ["de"],
-            "stages": stages,
+            **behind,
         },
-        {"id": "cascade-plain", **common, "stages": stages},
+        {"id": "cascade-plain", **common, **behind},
         {"id": "line-test", **common, "description": "Plays you back."},
         {"id": "scripted", **common},
     ]
-    for private in ("example", "stage-key", "voice-id", "in-the-request", "operator"):
+    for private in ("example", "stage-key", ".onnx", "in-the-request", "operator"):
         assert private not in text
 
 

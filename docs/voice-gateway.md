@@ -115,26 +115,36 @@ cascade-gpu:
 
 ### What the list of voices says
 
-`GET /v1/models` (with the gateway's API key) lists the profiles, and for each what
-a page needs to show it:
+`GET /v1/models` (with the gateway's API key) lists the profiles. For a `cascade` it
+also says what is behind the voice, so that a page can show it and start a new voice
+from it:
 
 ```json
 {"object": "list", "data": [{
-  "id": "cascade-gpu", "object": "model", "owned_by": "srw-voice-gateway",
+  "id": "cascade-cpu", "object": "model", "owned_by": "srw-voice-gateway",
   "capabilities": ["live_voice"],
-  "description": "Runs on our own servers. Quick, and nothing leaves the house.",
-  "languages": ["de"],
-  "stages": {
-    "stt": {"api": "openai-transcriptions", "model": "Systran/faster-whisper-small"},
-    "llm": {"api": "openai-chat", "model": "gemma-4-12b-it"},
-    "tts": {"api": "openai-speech", "model": "de_DE-mls-medium"}
-  }
+  "description": "Runs on our own servers. Nothing leaves the house.",
+  "engine": {
+    "language": "de", "filler": "Einen Moment, ich schaue nach.", "hold_max": 2, "…": "…",
+    "stt": {"model": "Systran/faster-whisper-small"},
+    "llm": {"model": "gemma-4-12b-it", "thinking": "server", "temperature": 0.3, "max_output_tokens": 300},
+    "tts": {"model": "de_DE-mls-medium", "voice": "10"}
+  },
+  "format": {"stt": "openai-transcriptions", "llm": "openai-chat", "tts": "openai-speech"},
+  "not_copied": ["tts.response_format"]
 }]}
 ```
 
-`description` and `languages` are there when the profile names them, `stages` for
-the `cascade` engine. No server's address, no key, no key file's name and no
-request field is in it.
+- **`engine`** is the voice as SRW stores one that a user put together, with every
+  default written out. A stage's `model` is the name its server is asked for.
+- **`format`** is each stage's `api`.
+- **`not_copied`** names the settings of the profile that such a voice has no field
+  for, never their values. What is true of a server (`tts.response_format`,
+  `max_talks`, `llm.context_window` and so on) can stand on the model's catalog row
+  instead. `prompt` and other fields of `extra_body` have no place there.
+
+No address, no key and no file's name is in it. A voice that is a file on its server
+(`voice: /voices/anna.wav`) is told as `voice_label: anna` only.
 
 ### Stages and their formats
 
