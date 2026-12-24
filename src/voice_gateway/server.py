@@ -27,7 +27,7 @@ from shared.live_voice.push import (
 from shared.live_voice.schema import Refused
 from voice_gateway.audio_socket import SocketSource, call_headers
 from voice_gateway.config import Config
-from voice_gateway.engines import build_engines, cascade
+from voice_gateway.engines import about, build_engines, cascade
 from voice_gateway.interfaces import CallSource, Engine
 from voice_gateway.places import Places
 from voice_gateway.scripted import ScriptedCallSource
@@ -228,8 +228,9 @@ class Gateway:
     async def models(self, request: web.Request) -> web.Response:
         """The profiles as an OpenAI-style model list, each declaring
         ``live_voice``: SRW's Admin → Models tests the endpoint and imports
-        the profiles from it, whatever they are named. ``pipeline`` says that
-        a talk may bring a voice of its own, and which message (``push``)."""
+        the profiles from it, whatever they are named, and a page shows and
+        copies what is behind each (``about``). ``pipeline`` says that a talk may bring a
+        voice of its own, and which message (``push``)."""
         ability = {"pipeline": PIPELINE_VERSION} if self.own_voices else {}
         return web.json_response(
             {
@@ -241,8 +242,13 @@ class Gateway:
                         "object": "model",
                         "owned_by": "srw-voice-gateway",
                         "capabilities": ["live_voice"],
+                        **about(
+                            profile,
+                            self.engines.get(name),
+                            self.config.pipeline_defaults,
+                        ),
                     }
-                    for name in sorted(self.config.profiles)
+                    for name, profile in sorted(self.config.profiles.items())
                 ],
             }
         )

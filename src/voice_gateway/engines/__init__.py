@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from voice_gateway.engines.cascade import cascade_kind
+from voice_gateway.engines.cascade.settings import PipelineDefaults
 from voice_gateway.engines.echo import echo_kind
 from voice_gateway.errors import ConfigError
 from voice_gateway.interfaces import Engine
@@ -27,6 +28,10 @@ KINDS: dict[str, EngineKind] = {
 }
 
 
+#: The longest ``description`` of a profile.
+MAX_DESCRIPTION = 300
+
+
 def build_engines(
     profiles: Mapping[str, object], base: Path = Path(".")
 ) -> dict[str, EngineFactory]:
@@ -38,6 +43,14 @@ def build_engines(
         if not isinstance(profile, dict):
             raise ConfigError(f"profile {name} must be a mapping")
         settings = dict(profile)
+        described = settings.pop("description", None)
+        if not isinstance(described, str | None) or len(described or "") > (
+            MAX_DESCRIPTION
+        ):
+            raise ConfigError(
+                f"profile {name}: description must be a text of at most "
+                f"{MAX_DESCRIPTION} characters"
+            )
         kind = settings.pop("engine", None)
         if kind not in KINDS:
             raise ConfigError(
@@ -45,3 +58,14 @@ def build_engines(
             )
         factories[name] = KINDS[kind](name, settings, base)
     return factories
+
+
+def about(profile: Mapping, engine: EngineFactory, defaults: PipelineDefaults) -> dict:
+    """What a list of the voices says of a profile, for the person who picks
+    one: never an address, a key or a file."""
+    described = (profile.get("description") or "").strip()
+    behind = getattr(engine, "about", None)
+    return {
+        **({"description": described} if described else {}),
+        **(behind(defaults) if behind else {}),
+    }
