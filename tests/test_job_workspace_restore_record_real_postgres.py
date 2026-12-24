@@ -522,12 +522,14 @@ async def test_kept_after_release_arms_the_other_notice(db):
 
 
 @pytest.mark.asyncio
-async def test_kept_leaves_a_restore_notice_the_agent_was_not_told_yet(db):
+@pytest.mark.parametrize("source", ["snapshot", "volume", "git"])
+async def test_kept_leaves_a_restore_notice_the_agent_was_not_told_yet(db, source):
     # A restore lost node_modules; "Its files are unchanged" would be false.
+    # One on its own volume lost what is outside the home folder.
     job_id = await plain_job(db)
-    await record_restore_success(db, job_id=str(job_id))
+    await record_restore_success(db, job_id=str(job_id), source=source)
     before = await job_row(db, job_id)
-    assert before["context"][RESTORE_KEY]["source"] == "snapshot"
+    assert before["context"][RESTORE_KEY]["source"] == source
 
     await record_kept_after_release(db, job_id=str(job_id))
 

@@ -8450,6 +8450,72 @@ class TestWorkspaceNamedResourceAuthority:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("answer", "state", "seen"),
+        [
+            ("present", "present", "own"),
+            (404, "gone", None),
+            ("another_uid", "replaced", "other"),
+            ("another_uid_deleting", "replaced", "other"),
+            ("deleting", "deleting", "own"),
+            ("another_owner", "unknown", None),
+            (403, "unknown", None),
+        ],
+    )
+    async def test_read_volume_claim_tells_the_cases_apart(self, answer, state, seen):
+        p = self._provisioner()
+        read = p._core_api.read_namespaced_persistent_volume_claim
+        uid = str(uuid4())
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        if isinstance(answer, int):
+            read.side_effect = ApiException(status=answer)
+        else:
+            read.return_value = {
+                "present": lambda: claim(p),
+                "another_uid": lambda: claim(p, uid=uid),
+                "another_uid_deleting": lambda: claim(p, uid=uid, deleting=True),
+                "deleting": lambda: claim(p, deleting=True),
+                "another_owner": lambda: claim(p, owner_id="other"),
+            }[answer]()
+
+        assert await p.read_volume_claim(self.OWNER, pvc_uid=self.RESOURCE_UID) == (
+            state,
+            {"own": self.RESOURCE_UID, "other": uid, None: None}[seen],
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("foreign", "deleting", "state"),
+        [
+            (True, False, "replaced"),
+            (False, False, "present"),
+            (False, True, "deleting"),
+        ],
+    )
+    async def test_the_new_claim_a_job_made_for_a_lost_one_is_its_own(
+        self, foreign, deleting, state
+    ):
+        job = WorkspaceOwner.job("12345678-1111-4111-8111-aaaaaaaaaaaa")
+        uid, creation = str(uuid4()), str(uuid4())
+        asked = []
+
+        class Database:
+            async def job_workspace_claim_is_foreign(self, job_id, *, pvc_uid, made_by):
+                asked.append((job_id, pvc_uid, made_by))
+                return foreign
+
+        p = self._provisioner()
+        p._db = Database()
+        there = TestStrictStatelessWorkspaceCreation._claim(
+            p, owner=job, uid=uid, deleting=deleting
+        )
+        there.metadata.annotations = {"srw.io/workspace-creation-reservation": creation}
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = there
+
+        assert await p.read_volume_claim(job, pvc_uid=self.RESOURCE_UID) == (state, uid)
+        assert asked == [(job.id, uid, creation)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("answer", "state"),
         [
             ("another_uid", "present"),

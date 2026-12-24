@@ -3978,21 +3978,26 @@ class ContainerProvisioner:
             if _creation_reservation.get("operation_kind") == "restore":
                 # The files of a job that slept on a volume are only there: its
                 # restore takes back exactly that claim, or makes no Pod. Only
-                # a person's Resume accepts the loss of that claim.
+                # a person's Resume accepts the loss of that claim, and then a
+                # new one is made only while no other claim has the name.
                 saved_claim = await claim_restored_from(
                     self._db, job_id=owner.id, creation=_creation_reservation
                 )
-                if saved_claim not in (None, accepted_volume_loss(previous_context)):
+                if saved_claim is not None:
                     if expected_retained_pvc_uid not in {None, saved_claim}:
                         return False
+                    accepted = saved_claim == accepted_volume_loss(previous_context)
                     # Asked before the first write, so that a claim which is
                     # gone leaves a reservation that is given back at once.
-                    if (
-                        await self.saved_volume_state(owner, pvc_uid=saved_claim)
-                        != "present"
+                    claim_state, claim_there = await self.read_volume_claim(
+                        owner, pvc_uid=saved_claim
+                    )
+                    if claim_state == "present" and (
+                        accepted or claim_there == saved_claim
                     ):
+                        expected_retained_pvc_uid = claim_there
+                    elif not (accepted and claim_state == "gone"):
                         return False
-                    expected_retained_pvc_uid = saved_claim
             elif accepted_volume_loss(previous_context) is not None:
                 await drop_accepted_volume_loss(self._db, job_id=owner.id)
             # Re-entry after publishing B retains its captured volume authority
@@ -4187,6 +4192,21 @@ class ContainerProvisioner:
                     expected_retained_pvc_uid=expected_retained_pvc_uid,
                 )
                 if not pvc_status:
+                    return False
+                if (
+                    pvc_status == "reused"
+                    and expected_retained_pvc_uid is None
+                    and owner.kind == "job"
+                    and _creation_reservation.get("operation_kind") == "restore"
+                ):
+                    # The new claim of a job that goes on without its own was
+                    # to be made; another one got the name first.
+                    logger.warning(
+                        "The restore of job %s does not take volume claim %s: "
+                        "it did not make it",
+                        owner.id,
+                        pvc_name,
+                    )
                     return False
                 if pvc_status == "created" and _recreated_volume is True:
                     logger.warning(
@@ -6590,6 +6610,33 @@ class ContainerProvisioner:
         """:meth:`saved_volume_state`, and the UID of the claim that has the
         owner's name instead of the missing ``pvc_uid``, or None."""
 
+        state, observed = await self.read_volume_claim(
+            owner, pvc_uid=pvc_uid, namespace=namespace
+        )
+        if state in ("present", "unknown"):
+            return state, None
+        return "missing", observed if state == "replaced" else None
+
+    async def read_volume_claim(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        pvc_uid: str | None,
+        namespace: str | None = None,
+    ) -> tuple[
+        Literal["present", "gone", "deleting", "replaced", "unknown"], str | None
+    ]:
+        """What is there under the name of the owner's claim ``pvc_uid``, and
+        its UID (None when that was not read).
+
+        One read; it writes nothing. ``gone``: no claim has the name.
+        ``replaced``: another claim has it. ``deleting``: it is that claim,
+        and it is being deleted. ``present`` and ``unknown``, ``pvc_uid=None``
+        and ``namespace`` are as in :meth:`saved_volume_state`. The new claim
+        of a job that goes on without ``pvc_uid`` is ``present``, or
+        ``deleting``, too: the job's own creation made it.
+        """
+
         if not self._k8s_available or namespace not in (None, self._namespace):
             return "unknown", None
         pvc_name = _pvc_name_for(owner)
@@ -6600,17 +6647,21 @@ class ContainerProvisioner:
                 namespace=self._namespace,
             )
             observed = str(claim.metadata.uid or "")
-            if observed and pvc_uid not in (None, observed):
-                return "missing", observed
+            if (
+                observed
+                and pvc_uid not in (None, observed)
+                and await self._claim_is_foreign(owner, claim)
+            ):
+                return "replaced", observed
             if observed and claim.metadata.deletion_timestamp is not None:
-                return "missing", None
+                return "deleting", observed
             self._require_stateless_pvc_identity(
                 claim, owner=owner, pvc_name=pvc_name, allow_any_storage_class=True
             )
         except Exception as exc:
             status = getattr(exc, "status", None)
             if status == 404:
-                return "missing", None
+                return "gone", None
             logger.info(
                 "Claim %s of %s %s could not be checked: %s (status %s)",
                 pvc_name,
@@ -6620,7 +6671,22 @@ class ContainerProvisioner:
                 status,
             )
             return "unknown", None
-        return "present", None
+        return "present", observed
+
+    async def _claim_is_foreign(self, owner: WorkspaceOwner, claim: Any) -> bool:
+        """Whether a volume claim that has the owner's name, but not the UID
+        that was looked for, is another one than the owner's. Only a job makes
+        a new claim in the place of a lost one, and its records name it."""
+        check = getattr(type(self._db), "job_workspace_claim_is_foreign", None)
+        if owner.kind != "job" or not callable(check):
+            return True
+        annotations = getattr(claim.metadata, "annotations", None) or {}
+        return await check(
+            self._db,
+            owner.id,
+            pvc_uid=str(claim.metadata.uid),
+            made_by=annotations.get(WORKSPACE_CREATION_RESERVATION_ANNOTATION),
+        )
 
     async def _arm_stateless_creation(
         self, owner: WorkspaceOwner, expected_uid: str, mode: str
@@ -9004,6 +9070,20 @@ class ContainerProvisioner:
                 return claimed
         if identity.pod_uid not in {None, runtime}:
             return claimed
+        read_claim = getattr(type(self._db), "get_job_workspace_claim", None)
+        if owner.kind == "job" and callable(read_claim):
+            # The capture reads the claim by its name. What the job sleeps on,
+            # or what its end deletes, is the claim this Pod was made on.
+            recorded_claim = await read_claim(
+                self._db, owner.id, runtime_incarnation=runtime
+            )
+            if recorded_claim not in (None, identity.pvc_uid) and (
+                identity.pvc_uid is None
+                or await self._db.job_workspace_claim_is_foreign(
+                    owner.id, pvc_uid=identity.pvc_uid
+                )
+            ):
+                identity = replace(identity, pvc_uid=recorded_claim)
         captured = await record_resources(
             self._db,
             str(prepared["id"]),
@@ -9982,6 +10062,17 @@ class ContainerProvisioner:
             return getattr(error, "status", None) == 404
         return False
 
+    @staticmethod
+    def _log_other_claim_left(owner: WorkspaceOwner) -> None:
+        """The job's own claim is gone, and another one has its name."""
+        logger.warning(
+            "The clean-up of job %s leaves volume claim %s: it is not the one "
+            "this job used. After a restore from a backup the job's files may "
+            "be in it; delete it by hand when nobody needs them.",
+            owner.id,
+            _pvc_name_for(owner),
+        )
+
     async def _earlier_runtime_claim_is_absent(self, owner: WorkspaceOwner) -> bool:
         """Whether no claim with the workspace's name is left, for a terminal
         reclaim whose Pod ran without one.
@@ -10579,6 +10670,9 @@ class ContainerProvisioner:
                     wait_for_absence_seconds=_TERMINAL_PVC_ABSENCE_WAIT_SECONDS,
                 )
                 pvc_absent = pvc_outcome.captured_absent
+                if owner.kind == "job" and pvc_outcome.replacement_present:
+                    self._log_other_claim_left(owner)
+                    pvc_absent = True
             if not pvc_absent or not await self._cleanup_claim_is_current(
                 intent, claimant=claimant
             ):
@@ -11786,10 +11880,14 @@ class ContainerProvisioner:
                     except WorkspaceRuntimeAuthorityError:
                         return False
                     recorded_pvc = reservation.get("pvc_uid")
-                    if recorded_pvc is not None and str(recorded_pvc) != (
+                    if owner.kind == "job" and await self._claim_is_foreign(owner, pvc):
+                        self._log_other_claim_left(owner)
+                        pvc = None
+                    elif recorded_pvc is not None and str(recorded_pvc) != (
                         observed_pvc_uid
                     ):
                         return False
+                if pvc is not None:
                     if (
                         recorded_pvc is None
                         and not await self._record_cancelled_creation_resource(
@@ -11944,11 +12042,13 @@ class ContainerProvisioner:
                         # The creation recorded this exact claim before it
                         # made the Pod. Somebody deletes it now, and it goes
                         # only once the Pod is gone: nothing more to record.
+                        # So is a job's when another claim has its name.
                         recorded = reservation.get("pvc_uid")
+                        same = str(pvc.metadata.uid) == str(recorded)
                         if (
                             recorded is None
-                            or str(pvc.metadata.uid) != str(recorded)
-                            or pvc.metadata.deletion_timestamp is None
+                            or (not same and owner.kind != "job")
+                            or (same and pvc.metadata.deletion_timestamp is None)
                         ):
                             pvc_uid = self._require_stateless_pvc_identity(
                                 pvc,

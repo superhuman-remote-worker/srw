@@ -1639,6 +1639,7 @@ async def resume_for_a_new_workspace(db, tmp_path, w):
                 dependencies=SimpleNamespace(vm_mode=lambda: "external"),
             ),
             workspace_context_keys=job_workspace_runtime.WORKSPACE_CONTEXT_KEYS,
+            container_provisioner=w.provisioner,
         )
     )
     result = await operations.resume_job_internal(
@@ -2945,14 +2946,23 @@ async def test_a_release_is_not_recorded_after_a_claim(db):
 # =============================================================================
 
 VOLUME_MISSING = "workspace volume is gone"
+VOLUME_REPLACED = "workspace volume was replaced"
 VOLUME_NOTICE = (
     "Your workspace was asleep. The files in your home folder are as you left "
     "them. Processes you started, shell tabs, browser sessions and packages "
     "installed outside the home folder are gone. Start again what you still "
     "need, and reinstall a package if a command is missing."
 )
-GOES_ON_FROM_GIT = (
-    "The storage is not the one this job used — queued; the job goes on from Git"
+GOES_ON_FROM_GIT = "The storage of this job is gone — queued; the job goes on from Git"
+STORAGE_REPLACED = (
+    "The storage of this job was replaced, so it can't go on by itself. "
+    "Ask an administrator before you delete it."
+)
+STORAGE_BEING_DELETED = (
+    "The storage of this job is still being deleted. Try again in a moment."
+)
+ONLY_A_PERSON = (
+    "Only a person can decide this, in the app: Resume there goes on from Git."
 )
 VOLUME_LANES = pytest.mark.parametrize("lane", ["pinned", "stateless"])
 
@@ -3067,13 +3077,14 @@ def assert_awake(context, w, *, source):
     assert "volume_loss_accepted" not in restore
 
 
-async def assert_held_for_its_volume(db, w, *, attempts=1):
+async def assert_held_for_its_volume(db, w, *, attempts=1, reason=VOLUME_MISSING):
     """Held, asleep, without a Pod or an open creation; no claim was made."""
     row = await db.get_job(str(w.job_id))
     context = _context_of_row(row)
     restore = context["workspace_restore"]
-    assert (restore["held"], restore["last_error"]) == (True, VOLUME_MISSING)
+    assert (restore["held"], restore["last_error"]) == (True, reason)
     assert restore["attempts"] == attempts
+    assert "volume_loss_accepted" not in restore
     workspace = context["workspace_container"]
     assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
     assert "pod" not in w.cluster.resources
@@ -3082,7 +3093,10 @@ async def assert_held_for_its_volume(db, w, *, attempts=1):
         r for r in await restore_reservations(db, w) if r["settled_at"] is None
     ] == []
     view = container_job_lifecycle_view(dict(row))
-    assert (view["state"], view["reason_code"]) == ("wake_held", "volume_missing")
+    assert (view["state"], view["reason_code"]) == (
+        "wake_held",
+        "volume_replaced" if reason == VOLUME_REPLACED else "volume_missing",
+    )
 
 
 async def person_resumes(
@@ -3198,23 +3212,30 @@ async def test_a_volume_wake_needs_no_store(db, monkeypatch):
 async def test_a_missing_volume_stops_the_wake(db, monkeypatch, caplog, how):
     w = await volume_job(db, monkeypatch)
     lose_the_claim(w, how)
+    there = w.cluster.resources.get("pvc")
     extract = FakeExtract(db)
     service = suspension_for(db, w, extract)
-    held = WakeResult(WakeState.HELD, VOLUME_MISSING)
+    reason = VOLUME_REPLACED if how == "replaced" else VOLUME_MISSING
+    held = WakeResult(WakeState.HELD, reason)
 
     with caplog.at_level(logging.INFO):
         assert await wake(db, w, service, inline=True) == held
-        await assert_held_for_its_volume(db, w)
+        await assert_held_for_its_volume(db, w, reason=reason)
         assert await wake(db, w, service, inline=True) == held
         assert await wake(db, w, service, inline=True) == held
 
-    await assert_held_for_its_volume(db, w)
+    await assert_held_for_its_volume(db, w, reason=reason)
     assert await restore_reservations(db, w) == []
     assert w.restore.created == [] and extract.calls == []
+    assert w.cluster.resources.get("pvc") is there
     [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert str(w.job_id) in warning.getMessage()
-    # It says what was observed, not that somebody deleted the storage.
-    assert "is not the one this job used" in warning.getMessage()
+    text = warning.getMessage()
+    assert str(w.job_id) in text and w.claim in text
+    if how == "replaced":
+        assert there.metadata.uid in text and "from a backup" in text
+        assert "goes on from its Git" not in text
+    else:
+        assert "goes on from its Git repository" in text
 
 
 @pytest.mark.asyncio
@@ -3244,14 +3265,14 @@ async def test_the_claim_vanishes_between_check_and_creation(
     db, monkeypatch, tmp_path, then
 ):
     w = await volume_job(db, monkeypatch)
-    check = w.provisioner.saved_volume_state
+    check = w.provisioner.read_volume_claim
 
     async def then_it_goes(owner, **kwargs):
-        state = await check(owner, **kwargs)
+        answer = await check(owner, **kwargs)
         w.cluster.resources.pop("pvc", None)
-        return state
+        return answer
 
-    w.provisioner.saved_volume_state = then_it_goes
+    w.provisioner.read_volume_claim = then_it_goes
     service = suspension_for(db, w, FakeExtract(db))
 
     assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
@@ -3392,24 +3413,6 @@ async def test_resume_that_cannot_check_the_volume_changes_nothing(
 
 
 @pytest.mark.asyncio
-async def test_a_resume_that_no_person_asked_for_accepts_no_loss(
-    db, monkeypatch, tmp_path
-):
-    w = await volume_job(db, monkeypatch)
-    lose_the_claim(w, "gone")
-    service = suspension_for(db, w, FakeExtract(db))
-    await wake(db, w, service, inline=True)
-
-    await person_resumes(db, tmp_path, monkeypatch, w, user=False)
-
-    assert "volume_loss_accepted" not in (await context_of(db, w))["workspace_restore"]
-    assert await wake(db, w, service, inline=True) == WakeResult(
-        WakeState.HELD, VOLUME_MISSING
-    )
-    await assert_held_for_its_volume(db, w)
-
-
-@pytest.mark.asyncio
 @VOLUME_LANES
 async def test_a_reply_to_a_job_held_for_its_volume_leaves_it_held(
     db, monkeypatch, tmp_path, lane
@@ -3472,7 +3475,9 @@ async def test_cancel_and_delete_of_a_job_held_for_its_volume(
     w = await volume_job(db, monkeypatch, lane=lane)
     lose_the_claim(w, how)
     await wake(db, w, suspension_for(db, w, FakeExtract(db)), inline=True)
-    await assert_held_for_its_volume(db, w)
+    await assert_held_for_its_volume(
+        db, w, reason=VOLUME_REPLACED if how == "replaced" else VOLUME_MISSING
+    )
     if how == "deleting":  # no Pod uses it: the cluster finishes its delete
         del w.cluster.resources["pvc"]
 

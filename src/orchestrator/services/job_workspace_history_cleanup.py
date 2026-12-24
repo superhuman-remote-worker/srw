@@ -177,7 +177,8 @@ async def reclaim_job_workspace_history(
     Pod gets the job's terminal reclaim when it ends, the old one never
     does. The row-delete guard demands a settled terminal reclaim for every
     receipt. After the current terminal reclaim has completed, verify the
-    job's Pod, seed, PVC and Service names are all absent and append a
+    job's Pod, seed, PVC and Service are all absent (a claim that has the
+    job's name but is not its own is left alone) and append a
     separate settled terminal intent for each let-go runtime. Keep every
     original receipt, captured UID and the job's projection unchanged.
 
@@ -326,12 +327,19 @@ async def reclaim_job_workspace_history(
                     return _refused(job_id, KUBERNETES_UNREADABLE.format(error=exc))
                 if not isinstance(absence, WorkspaceTeardownIdentity):
                     return _refused(job_id, NO_WORKSPACE_IDENTITY)
+                pvc_uid = absence.pvc_uid
+                if pvc_uid is not None and await db.job_workspace_claim_is_foreign(
+                    job_id, pvc_uid=pvc_uid
+                ):
+                    # The job's own claim is gone: the end of the job left
+                    # another one that has its name.
+                    pvc_uid = None
                 surviving = [
                     name
                     for name, value in (
                         ("pod", absence.pod_uid),
                         ("seed", absence.seed_configmap_uid),
-                        ("pvc", absence.pvc_uid),
+                        ("pvc", pvc_uid),
                         ("service", absence.service_uid),
                     )
                     if value is not None

@@ -630,9 +630,15 @@ async def test_a_workspace_history_that_has_to_wait_leaves_the_ide_row_valid(
 
     caplog.set_level(logging.WARNING, logger=job_history.__name__)
     owner, p = await ended_with_a_let_go_pod_and_an_expired_ide(db)
+    own_claim = await db.fetchval(
+        "SELECT pvc_uid::text FROM managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='job' AND owner_id=$1 AND scope='workspace_container' "
+        "AND resource_policy='preserve' AND pvc_uid IS NOT NULL",
+        UUID(owner.id),
+    )
     p.capture_workspace_teardown_identity = AsyncMock(
         return_value=WorkspaceTeardownIdentity(
-            pod_uid=None, pvc_uid=str(uuid4()), service_uid=None
+            pod_uid=None, pvc_uid=own_claim, service_uid=None
         )
     )
 

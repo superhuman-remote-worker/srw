@@ -968,14 +968,14 @@ async def test_job_history_is_not_settled_while_a_workspace_resource_survives(
     db, caplog
 ):
     caplog.set_level(logging.WARNING, logger=job_history.__name__)
-    owner, _runtime, successor, p, _intent = await let_go_then_new_pod(db, "deleted")
+    owner, _runtime, successor, p, intent = await let_go_then_new_pod(db, "deleted")
     assert await db.cancel_job(owner.id)
     await settle_terminal(
         db, UUID(owner.id), successor, p.workspace_cleanup_location(owner)
     )
     p.capture_workspace_teardown_identity = AsyncMock(
         return_value=WorkspaceTeardownIdentity(
-            pod_uid=None, pvc_uid=str(uuid4()), service_uid=None
+            pod_uid=None, pvc_uid=str(intent["pvc_uid"]), service_uid=None
         )
     )
 

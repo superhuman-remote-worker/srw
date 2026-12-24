@@ -12,11 +12,14 @@ container workspace and carries a one-time notice for the job's agent:
   ``last_error`` is a fixed string, never exception text; the job API tells
   some of them apart (:data:`RESTORE_STORE_UNAVAILABLE`,
   :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`,
-  :data:`RESTORE_POD_START_TIMED_OUT`, :data:`RESTORE_VOLUME_MISSING`).
+  :data:`RESTORE_POD_START_TIMED_OUT`, :data:`RESTORE_VOLUME_MISSING`,
+  :data:`RESTORE_VOLUME_REPLACED`).
 - ``volume_loss_accepted``: the UID of the volume claim a person gave up when
   they resumed a job held for :data:`RESTORE_VOLUME_MISSING`. Only that
-  claim's loss is accepted; the restore then makes a new, empty claim. The
-  next finished restore, or a new workspace, removes it.
+  claim's loss is accepted, and only while no other claim has its name; the
+  restore then makes a new, empty claim. The write that finishes the restore
+  removes it (``complete_managed_repository_workspace_restore_work``), and so
+  do a new hold for the volume and a new workspace.
 - ``notice_pending``, ``notice_id`` and ``source``: the agent is told once
   that its workspace was restored from a snapshot (``source="snapshot"``) or
   came back on its own volume (``source="volume"``), that its processes were
@@ -61,7 +64,7 @@ import json
 import logging
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from shared.git_restore_deprecation import log_git_restore
@@ -93,6 +96,12 @@ RESTORE_STORE_UNAVAILABLE = "snapshot store unavailable"
 #: ``last_error`` of a restore that did not find the volume claim the job's
 #: files are on. It is held at once: only a person can go on without them.
 RESTORE_VOLUME_MISSING = "workspace volume is gone"
+#: ``last_error`` of a restore that found another volume claim with the name
+#: of the job's own, as after a restore from a backup. The files may be in it:
+#: nobody goes on without them by a Resume.
+RESTORE_VOLUME_REPLACED = "workspace volume was replaced"
+#: The holds that ask where the job's volume is, before anything goes on.
+RESTORE_VOLUME_HOLDS = frozenset({RESTORE_VOLUME_MISSING, RESTORE_VOLUME_REPLACED})
 #: ``last_error`` of a restore whose new Pod was not created.
 RESTORE_POD_NOT_CREATED = "workspace pod was not created"
 #: ``last_error`` of a restore whose new Pod failed or went away.
@@ -206,6 +215,46 @@ async def record_restore_attempt(
         return record
 
 
+async def hold_restore_for_volume(
+    pool, *, job_id: str, error: str
+) -> Literal["first", "again"] | None:
+    """Hold a restore whose volume claim is not there (``error`` is one of
+    :data:`RESTORE_VOLUME_HOLDS`): one counted attempt, held at once.
+
+    None, and nothing is written, when the job is held for the same reason
+    already, or its workspace needs no restore any more: another caller was
+    first. ``"again"``: this reason was recorded before, and a Resume lifted
+    the hold since. The hold ends an accepted loss
+    (:func:`accepted_volume_loss`).
+    """
+    job_uuid = _job_uuid(job_id)
+    async with pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            "SELECT context->'workspace_restore' AS record,"
+            "COALESCE(context->'workspace_container'->$2::text='true'::jsonb,"
+            "false) AS unrestored,clock_timestamp() AS now "
+            "FROM jobs WHERE id=$1 FOR UPDATE",
+            job_uuid,
+            WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+        )
+        if row is None or not row["unrestored"]:
+            return None
+        record = {**_ZERO_RECORD, **(_stored(row["record"]) or {})}
+        told = record["last_error"] == error
+        if told and record["held"] is True:
+            return None
+        record.pop("volume_loss_accepted", None)
+        previous = record["attempts"]
+        record.update(
+            attempts=(previous if type(previous) is int and previous > 0 else 0) + 1,
+            last_error=error,
+            held=True,
+            held_at=_iso_utc(row["now"]),
+        )
+        await _write_record(conn, job_uuid, record)
+        return "again" if told else "first"
+
+
 async def record_restore_success(
     pool, *, job_id: str, source: str = "snapshot"
 ) -> None:
@@ -249,10 +298,11 @@ async def record_kept_after_release_on_conn(conn, *, job_id: str) -> None:
     The stored record (the zero record when the job has none) gains
     ``notice_pending=True``, a new ``notice_id`` and ``source="kept"``; its
     counters are left as they are. A restore notice or a Git rebuild notice
-    the agent was not told yet (``source`` ``"snapshot"`` or ``"git"``,
-    ``notice_pending=True``) is left as it is: that workspace lost files, so
-    "Its files are unchanged" would be false, and its notice already says
-    that processes are gone. One statement.
+    the agent was not told yet (``source`` ``"snapshot"``, ``"volume"`` or
+    ``"git"``, ``notice_pending=True``) is left as it is: that workspace lost
+    files (on its own volume, those outside the home folder), so "Its files
+    are unchanged" would be false, and its notice already says that processes
+    are gone. One statement.
     """
     notice = {"notice_pending": True, "notice_id": str(uuid4()), "source": "kept"}
     await conn.execute(
@@ -264,14 +314,15 @@ async def record_kept_after_release_on_conn(conn, *, job_id: str) -> None:
                         THEN context->'workspace_restore'
                         ELSE $2::jsonb END || $3::jsonb)
          WHERE id = $1
-           AND NOT COALESCE(context->'workspace_restore' @> $4::jsonb, false)
-           AND NOT COALESCE(context->'workspace_restore' @> $5::jsonb, false)
+           AND NOT COALESCE(
+                   context->'workspace_restore' @> '{"notice_pending": true}'::jsonb
+                   AND context->'workspace_restore'->>'source' = ANY($4::text[]),
+                   false)
         """,
         _job_uuid(job_id),
         json.dumps(_ZERO_RECORD),
         json.dumps(notice),
-        json.dumps({"source": "snapshot", "notice_pending": True}),
-        json.dumps({"source": "git", "notice_pending": True}),
+        ["snapshot", "volume", "git"],
     )
 
 
@@ -593,7 +644,9 @@ __all__ = [
     "RESTORE_POD_NOT_CREATED",
     "RESTORE_POD_START_TIMED_OUT",
     "RESTORE_STORE_UNAVAILABLE",
+    "RESTORE_VOLUME_HOLDS",
     "RESTORE_VOLUME_MISSING",
+    "RESTORE_VOLUME_REPLACED",
     "WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY",
     "accepted_volume_loss",
     "arm_git_rebuild_notice",
@@ -603,6 +656,7 @@ __all__ = [
     "delivered_notice_ids",
     "drop_accepted_volume_loss",
     "git_rebuild_expected",
+    "hold_restore_for_volume",
     "pending_notice_fields",
     "read_restore_record",
     "record_kept_after_release",

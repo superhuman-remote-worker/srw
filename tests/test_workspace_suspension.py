@@ -87,9 +87,11 @@ def restore_record(monkeypatch):
     """
     writes = SimpleNamespace(
         attempt=AsyncMock(return_value={}),
+        volume=AsyncMock(return_value="first"),
         success=AsyncMock(return_value=None),
     )
     monkeypatch.setattr(suspension_module, "record_restore_attempt", writes.attempt)
+    monkeypatch.setattr(suspension_module, "hold_restore_for_volume", writes.volume)
     monkeypatch.setattr(suspension_module, "record_restore_success", writes.success)
     return writes
 
@@ -795,7 +797,7 @@ class TestRestoreWorkspace:
         provisioner = svc._container_provisioner
         claim, foreign = str(uuid4()), str(uuid4())
         provisioner.get_settled_workspace_suspension.return_value["pvc_uid"] = claim
-        provisioner.saved_volume_state = AsyncMock(return_value="present")
+        provisioner.read_volume_claim = AsyncMock(return_value=("present", claim))
         attested = provisioner.attest_workspace_runtime.return_value
         provisioner.attest_workspace_runtime.return_value = dataclass_replace(
             attested, backing_id=f"k8s-pvc:test:{foreign}"
@@ -804,12 +806,10 @@ class TestRestoreWorkspace:
 
         assert await svc.restore_workspace("some-job-id") is False
 
-        restore_record.attempt.assert_awaited_once_with(
-            svc._db,
-            job_id="some-job-id",
-            error="workspace volume is gone",
-            max_attempts=1,
+        restore_record.volume.assert_awaited_once_with(
+            svc._db, job_id="some-job-id", error="workspace volume was replaced"
         )
+        restore_record.attempt.assert_not_awaited()
         restore_record.success.assert_not_awaited()
         provisioner.complete_workspace_restore_work.assert_not_awaited()
         svc._extract_snapshot.assert_not_awaited()
@@ -824,7 +824,7 @@ class TestRestoreWorkspace:
         assert await svc.restore_workspace("some-job-id") is False
 
         svc._container_provisioner.create_workspace.assert_not_awaited()
-        svc._container_provisioner.saved_volume_state.assert_not_called()
+        svc._container_provisioner.read_volume_claim.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_restore_pod_creation_fails(self):

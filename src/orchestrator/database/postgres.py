@@ -21355,6 +21355,16 @@ class PostgresDB:
                 )
                 if updated != "UPDATE 1":
                     raise RuntimeError("workspace restore work projection was lost")
+                if owner_kind == "job" and result_kind == "ready":
+                    # A volume loss is accepted for one wake: this one. Its own
+                    # write: the one above may change only the projection.
+                    await conn.execute(
+                        "UPDATE jobs SET context = "
+                        "context #- '{workspace_restore,volume_loss_accepted}' "
+                        "WHERE id = $1 "
+                        "AND context->'workspace_restore' ? 'volume_loss_accepted'",
+                        owner_uuid,
+                    )
                 return True
 
     async def claim_current_managed_repository_ide_restore_work(
@@ -24600,6 +24610,76 @@ class PostgresDB:
                 namespace,
             )
         return frozenset(str(row["pvc_uid"]) for row in rows)
+
+    async def get_job_workspace_claim(
+        self, job_id: str, *, runtime_incarnation: str
+    ) -> str | None:
+        """The UID of the volume claim the job's workspace Pod
+        ``runtime_incarnation`` was made on: the one its creation recorded,
+        else the one its settled ``preserve`` cleanup recorded. None when
+        neither recorded one."""
+        try:
+            job_uuid = UUID(str(job_id))
+            runtime_uuid = UUID(str(runtime_incarnation))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT pvc_uid::text FROM ("
+                "SELECT pvc_uid, 0 AS source, reservation_generation AS generation "
+                "FROM managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind = 'job' AND owner_id = $1 "
+                "AND scope = 'workspace_container' AND runtime_incarnation = $2 "
+                "UNION ALL "
+                "SELECT pvc_uid, 1, intent_generation "
+                "FROM managed_repository_workspace_cleanup_intents "
+                "WHERE owner_kind = 'job' AND owner_id = $1 "
+                "AND scope = 'workspace_container' AND runtime_incarnation = $2 "
+                "AND resource_policy = 'preserve' AND result_kind = 'settled'"
+                ") recorded WHERE pvc_uid IS NOT NULL "
+                "ORDER BY source, generation DESC LIMIT 1",
+                job_uuid,
+                runtime_uuid,
+            )
+
+    async def job_workspace_claim_is_foreign(
+        self, job_id: str, *, pvc_uid: str, made_by: str | None = None
+    ) -> bool:
+        """Whether the volume claim ``pvc_uid`` is another one than the job's,
+        although it has their name.
+
+        True when the records of the job's workspace name claims, but not this
+        one. ``made_by`` is the creation the claim itself says it was made by:
+        a creation of this job that ended before it recorded its claim made it.
+        """
+        try:
+            job_uuid = UUID(str(job_id))
+            claim_uuid = UUID(str(pvc_uid))
+        except (TypeError, ValueError):
+            return True
+        try:
+            creation_uuid = UUID(str(made_by))
+        except ValueError:
+            creation_uuid = None
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "WITH creations AS (SELECT id, pvc_uid "
+                "FROM managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind = 'job' AND owner_id = $1 "
+                "AND scope = 'workspace_container'), "
+                "recorded AS (SELECT pvc_uid FROM creations "
+                "UNION SELECT pvc_uid "
+                "FROM managed_repository_workspace_cleanup_intents "
+                "WHERE owner_kind = 'job' AND owner_id = $1 "
+                "AND scope = 'workspace_container') "
+                "SELECT EXISTS(SELECT 1 FROM recorded WHERE pvc_uid IS NOT NULL) "
+                "AND NOT EXISTS(SELECT 1 FROM recorded WHERE pvc_uid = $2) "
+                "AND NOT EXISTS(SELECT 1 FROM creations "
+                "WHERE id = $3 AND pvc_uid IS NULL)",
+                job_uuid,
+                claim_uuid,
+                creation_uuid,
+            )
 
     async def list_pending_managed_repository_workspace_cleanup_intents(
         self,

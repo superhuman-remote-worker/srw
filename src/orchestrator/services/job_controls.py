@@ -39,9 +39,11 @@ from orchestrator.services.job_projection import (
 )
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
-    RESTORE_VOLUME_MISSING,
+    RESTORE_VOLUME_HOLDS,
+    RESTORE_VOLUME_REPLACED,
     arm_git_rebuild_notice,
     bound_namespace,
+    hold_restore_for_volume,
     reset_restore_hold,
 )
 from orchestrator.services.job_workspace_wake import (
@@ -97,10 +99,31 @@ CASE WHEN jsonb_typeof(context->'vm')='object'
 
 
 #: The answer of a Resume that goes on without the volume the job's files were
-#: on. A claim restored from a backup counts too, so it does not say "deleted".
+#: on. It says what was observed, not that somebody deleted the storage.
 WORKSPACE_VOLUME_GIVEN_UP_MESSAGE = (
-    "The storage is not the one this job used — queued; the job goes on from Git"
+    "The storage of this job is gone — queued; the job goes on from Git"
 )
+
+
+def _volume_refusal(state: str) -> HTTPException:
+    """The answer of a Resume that cannot go on because of the job's volume
+    (``ContainerProvisioner.read_volume_claim``)."""
+    if state == "replaced":
+        return HTTPException(
+            status_code=409,
+            detail=(
+                "The storage of this job was replaced, so it can't go on by "
+                "itself. Ask an administrator before you delete it."
+            ),
+        )
+    return HTTPException(
+        status_code=503,
+        detail=(
+            "The storage of this job is still being deleted. Try again in a moment."
+            if state == "deleting"
+            else "The storage of this job could not be checked. Try again."
+        ),
+    )
 
 
 def resume_reject_should_requeue(status_code: int) -> bool:
@@ -1121,11 +1144,12 @@ class JobControlOperations:
         person resumes it. An automatic resume that reset the hold would
         retry a failing restore for ever.
 
-        A person's Resume (``person_resumes``) of a job held because its
-        volume is not there asks for the volume again: with the volume back it
-        is a Resume as any other; without it the job goes on from Git, and
-        the loss of exactly that claim is accepted once the write won; a
-        volume that could not be checked is a 503, and nothing is written.
+        A Resume of a job held because its volume is not there asks for the
+        volume again: with the volume back it is a Resume as any other. When
+        no claim has its name any more, a person's Resume
+        (``person_resumes``) lets the job go on from Git, and the loss of
+        exactly that claim is accepted once the write won. Every other answer
+        is an error and leaves the job held (:meth:`_volume_the_job_lost`).
 
         The caller handles a lost write in its own way and triggers the
         dispatcher. ``job`` is updated in place when the row moved to the
@@ -1138,11 +1162,10 @@ class JobControlOperations:
         if resume_control:
             restore = _job_context(job).get(RESTORE_KEY)
             if isinstance(restore, dict) and restore.get("held") is True:
-                if (
-                    person_resumes
-                    and restore.get("last_error") == RESTORE_VOLUME_MISSING
-                ):
-                    lost_volume = await self._volume_the_job_lost(job_id, job)
+                if restore.get("last_error") in RESTORE_VOLUME_HOLDS:
+                    lost_volume = await self._volume_the_job_lost(
+                        job_id, job, person_resumes=person_resumes
+                    )
                 if lost_volume is None:
                     await reset_restore_hold(store, job_id=job_id)
         message = (
@@ -1198,14 +1221,17 @@ class JobControlOperations:
         return _WorkspaceWakeQueue(queued=bool(queued), message=message)
 
     async def _volume_the_job_lost(
-        self, job_id: str, job: Mapping[str, Any]
+        self, job_id: str, job: Mapping[str, Any], *, person_resumes: bool
     ) -> str | None:
-        """The claim a held job's files were on, when it is still not there;
-        None when it is back. A claim that cannot be checked is a 503.
+        """The claim a held job's files were on, when no claim has its name
+        any more and a person resumes; None when it is back.
 
         The claim is the one its wake looks for: that of the suspension the
         wake starts from, or, while the Pod of an earlier try is still being
-        put back to sleep, of that Pod's creation.
+        put back to sleep, of that Pod's creation. Another claim with its
+        name (409) may have the files, as after a restore from a backup, and
+        the job is then held for that. One that is being deleted, or that
+        cannot be checked, is a 503. Without a person the job stays held (409).
         """
 
         from orchestrator.services.workspace_lifecycle import WorkspaceOwner
@@ -1225,17 +1251,50 @@ class JobControlOperations:
             )
             if saved and saved.get("pvc_uid") is not None:
                 claim = str(saved["pvc_uid"])
-                state = await provisioner.saved_volume_state(
+                state, _ = await provisioner.read_volume_claim(
                     owner, pvc_uid=claim, namespace=bound_namespace(context, claim)
                 )
         if state == "present":
             return None
-        if state != "missing":
+        if state == "replaced":
+            await hold_restore_for_volume(
+                self.dependencies.store, job_id=job_id, error=RESTORE_VOLUME_REPLACED
+            )
+        if state != "gone":
+            raise _volume_refusal(state)
+        if not person_resumes:
             raise HTTPException(
-                status_code=503,
-                detail="The storage of this job could not be checked. Try again.",
+                status_code=409,
+                detail=(
+                    "Only a person can decide this, in the app: "
+                    "Resume there goes on from Git."
+                ),
             )
         return claim
+
+    async def _refuse_beside_another_volume(
+        self, job_id: str, job: Mapping[str, Any]
+    ) -> None:
+        """A job that was held for its volume and then cancelled gets a new
+        workspace, but not on another claim that has the name of its own: the
+        end of the job left that one alone."""
+
+        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+        provisioner = self.dependencies.container_provisioner
+        workspace = _job_context(job)["workspace_container"]
+        claim = await self.dependencies.store.get_job_workspace_claim(
+            job_id, runtime_incarnation=workspace.get("_runtime_incarnation")
+        )
+        if claim is None:
+            return
+        state = "unknown"
+        if provisioner is not None:
+            state, _ = await provisioner.read_volume_claim(
+                WorkspaceOwner.job(job_id), pvc_uid=claim
+            )
+        if state in ("replaced", "unknown"):
+            raise _volume_refusal(state)
 
     async def _retire_unstarted_workspace(self, job_id: str, runtime: str) -> None:
         """Retire exactly the runtime whose startup ran out; keep its PVC."""
@@ -1995,7 +2054,13 @@ class JobControlOperations:
             held_on_a_deleted_workspace = _held_restore_of_a_deleted_workspace(
                 job_id, job
             ) and bool(self.dependencies.resume_missing_workspace(job))
-            if not held_on_a_deleted_workspace:
+            if held_on_a_deleted_workspace:
+                if (
+                    _job_context(job)[RESTORE_KEY].get("last_error")
+                    in RESTORE_VOLUME_HOLDS
+                ):
+                    await self._refuse_beside_another_volume(job_id, job)
+            else:
                 wake_queue = await self._queue_for_workspace_wake(
                     job_id,
                     job,

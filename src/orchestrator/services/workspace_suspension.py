@@ -41,6 +41,7 @@ from orchestrator.services.container_provisioner import (
     WorkspaceRuntimeAttestation,
     WorkspaceRuntimeAuthorityError,
     WorkspaceTeardownIdentity,
+    _pvc_name_for,
 )
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
@@ -49,10 +50,12 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_POD_START_TIMED_OUT,
     RESTORE_STORE_UNAVAILABLE,
     RESTORE_VOLUME_MISSING,
+    RESTORE_VOLUME_REPLACED,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
     accepted_volume_loss,
     bound_namespace,
     claim_restored_from,
+    hold_restore_for_volume,
     record_restore_attempt,
     record_restore_success,
 )
@@ -1088,27 +1091,76 @@ class WorkspaceSuspensionService:
             owner, runtime_incarnation=runtime
         )
 
-    async def _hold_for_the_missing_volume(
-        self, job_id: str, *, context: dict[str, Any], claim: str
-    ) -> dict[str, Any]:
-        """Hold the job at once: only a person can go on without its files."""
-        record = await record_restore_attempt(
-            self._db, job_id=job_id, error=RESTORE_VOLUME_MISSING, max_attempts=1
+    async def _hold_for_the_volume(
+        self, job_id: str, *, claim: str, other: str | None = None
+    ) -> None:
+        """Hold the job at once: its files are on ``claim``, which is gone, or
+        ``other`` has its name. Only a person can go on without them, and with
+        ``other`` there nobody does by a Resume."""
+        held = await hold_restore_for_volume(
+            self._db,
+            job_id=job_id,
+            error=RESTORE_VOLUME_REPLACED if other else RESTORE_VOLUME_MISSING,
         )
-        previous = context.get(RESTORE_KEY)
-        told = (
-            isinstance(previous, dict)
-            and previous.get("last_error") == RESTORE_VOLUME_MISSING
+        if held is None:
+            return
+        level = logging.WARNING if held == "first" else logging.INFO
+        name = _pvc_name_for(WorkspaceOwner.job(job_id))
+        if other:
+            logger.log(
+                level,
+                "Job %s cannot wake on claim %s (UID %s): a claim with this name "
+                "but another UID (%s) is there; after a restore from a backup the "
+                "files may be in it: do not delete the job before they are copied "
+                "out.",
+                job_id,
+                name,
+                claim,
+                other,
+            )
+        else:
+            logger.log(
+                level,
+                "The wake of job %s is held: its files are on claim %s (UID %s), "
+                "which is gone or being deleted. Once it is gone, Resume of the "
+                "job goes on from its Git repository, without them.",
+                job_id,
+                name,
+                claim,
+            )
+
+    async def _hold_without_a_named_volume(
+        self, owner: WorkspaceOwner, *, workspace: dict[str, Any], bound: str
+    ) -> None:
+        """Hold a job whose suspension names no volume claim although the job
+        worked on one (``bound``, from its binding), as an older version could
+        leave it. A Pod without that volume would hide its files."""
+        if not await self._give_up_restore_creation(owner, workspace):
+            return
+        held = await hold_restore_for_volume(
+            self._db, job_id=owner.id, error=RESTORE_VOLUME_MISSING
         )
-        logger.log(
-            logging.INFO if told else logging.WARNING,
-            "The wake of job %s is held: its files are on volume claim %s, and "
-            "the claim in the cluster is gone or is not the one this job used. "
-            "Resume of the job goes on from its Git repository, without them.",
-            job_id,
-            claim,
+        if held == "first":
+            logger.warning(
+                "The wake of job %s is held: it worked on volume claim %s (UID "
+                "%s), and the record of its sleep does not name that claim. "
+                "Nothing was unpacked and no Pod was made.",
+                owner.id,
+                _pvc_name_for(owner),
+                bound,
+            )
+
+    async def _restore_is_still_open(self, job_id: str, runtime: str) -> bool:
+        """Whether the job's record still names the new Pod ``runtime`` as not
+        restored: another caller may have finished that wake."""
+        context = (await self._db.get_job(job_id) or {}).get("context") or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+        workspace = context.get("workspace_container") or {}
+        return (
+            workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+            and _captured_workspace_runtime(workspace) == runtime
         )
-        return record
 
     async def _volume_lets_the_restore_go_on(
         self,
@@ -1127,7 +1179,8 @@ class WorkspaceSuspensionService:
         what the wake made with it is given back first (its open reservation
         can never take another claim, and its Pod never becomes usable), and
         then the job is held, unless a person accepted the loss of exactly
-        this claim: that wake goes on, with a new, empty claim.
+        this claim: that wake goes on, with a new, empty claim, once no claim
+        has the name. It never takes a claim that is there and not the job's.
         """
         workspace = context["workspace_container"]
         asleep = workspace.get("status") == "suspended"
@@ -1138,23 +1191,31 @@ class WorkspaceSuspensionService:
         )
         taken = _recorded_claim(creation) if reserved or not asleep else None
         wanted = taken or claim
-        state = await self._container_provisioner.saved_volume_state(
+        accepted = accepted_volume_loss(context) == wanted
+        state, there = await self._container_provisioner.read_volume_claim(
             owner, pvc_uid=wanted, namespace=bound_namespace(context, wanted)
         )
         if state == "present":
             return True
-        if state != "missing":
+        if state == "unknown" or (accepted and state == "deleting"):
             logger.info(
-                "The volume claim %s of job %s could not be checked; its wake waits",
+                "The volume claim %s of job %s %s; its wake waits",
                 wanted,
                 owner.id,
+                "could not be checked"
+                if state == "unknown"
+                else "is still being deleted",
             )
             return False
         if await self._restore_creation_in_progress(owner.id):
             return False
-        accepted = accepted_volume_loss(context) == wanted
+        accepted = accepted and state == "gone"
         if not asleep:
             runtime = _captured_workspace_runtime(workspace)
+            if runtime is not None and not await self._restore_is_still_open(
+                owner.id, runtime
+            ):
+                return False
             if runtime is not None and await self._restore_pod_can_go_back(
                 owner, runtime
             ):
@@ -1180,7 +1241,9 @@ class WorkspaceSuspensionService:
                 return False
         if accepted:
             return True
-        await self._hold_for_the_missing_volume(owner.id, context=context, claim=wanted)
+        await self._hold_for_the_volume(
+            owner.id, claim=wanted, other=there if state == "replaced" else None
+        )
         return False
 
     async def _give_up_restore_creation(
@@ -1875,7 +1938,9 @@ class WorkspaceSuspensionService:
         is not there holds the job at once ("workspace volume is gone",
         :meth:`_volume_lets_the_restore_go_on`), until a person accepts its
         loss: then the Pod gets a new, empty claim, and the agent is told its
-        workspace was rebuilt from Git.
+        workspace was rebuilt from Git. Another claim with its name holds the
+        job too ("workspace volume was replaced"): it is never mounted for the
+        job's agent, and nobody goes on without it by a Resume.
         """
         if not self._db or not (self.is_enabled or self._runs_containers()):
             return False
@@ -2054,6 +2119,15 @@ class WorkspaceSuspensionService:
                         self._db, job_id=job_id, creation=creation
                     )
                 if claim is None:
+                    binding = ctx.get("_workspace_binding")
+                    bound = volume_uid_from_backing(
+                        binding.get("backing_id") if isinstance(binding, dict) else None
+                    )
+                    if bound is not None and ws_ctx.get("status") == "suspended":
+                        await self._hold_without_a_named_volume(
+                            owner, workspace=ws_ctx, bound=bound
+                        )
+                        return False
                     if not self.is_enabled:
                         return False
                 elif not await self._volume_lets_the_restore_go_on(
@@ -2329,13 +2403,14 @@ class WorkspaceSuspensionService:
 
                     # A job on a volume has its files in the Pod already.
                     mounted = volume_uid_from_backing(attestation.backing_id)
+                    taken = _recorded_claim(creation) or claim
                     if claim is not None and not (
-                        mounted is not None and claim in (mounted, accepted_loss)
+                        mounted == taken and claim in (mounted, accepted_loss)
                     ):
                         # Never handed out: neither the job's own volume nor
-                        # one a person asked for.
-                        await self._hold_for_the_missing_volume(
-                            job_id, context=ctx, claim=claim
+                        # the new one this wake made for a person.
+                        await self._hold_for_the_volume(
+                            job_id, claim=taken, other=mounted
                         )
                         retire_runtime = str(restored_runtime)
                         return False
