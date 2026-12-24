@@ -248,11 +248,13 @@ async def _default(db, monkeypatch):
     return session
 
 
-async def _second_vm(db, monkeypatch, before="ended", files=False):
+async def _second_vm(db, monkeypatch, before="ended", files=False, told=True):
     """Its second VM is there and does not boot.
 
     ``before``: how the first one went. ``files``: somebody put a claim with files
-    under the name of the disk in between, and the second VM was given it."""
+    under the name of the disk in between, and the second VM was given it. ``told``
+    False: its record does not know who made its disk, as an older controller does not
+    say it."""
     session = await _default(db, monkeypatch)
     first = session.disk_uid
     # Its machine takes a moment to stop, and both ask again.
@@ -268,7 +270,12 @@ async def _second_vm(db, monkeypatch, before="ended", files=False):
     assert session.disk_uid is None and not session.vm_there
     if files:
         session.files_are_put_back()
-    await session.gets_a_vm()
+    with monkeypatch.context() as once:
+        if not told:
+            once.setattr(
+                session.controller, "_rootdisk_made_by", AsyncMock(return_value={})
+            )
+        await session.gets_a_vm()
     assert session.disk_uid != first
     session.the_guest(answers=False)
     return session
@@ -342,7 +349,7 @@ async def test_it_goes_with_the_account_of_the_person(
 async def test_an_older_controller_is_asked_again(db, monkeypatch, caplog):
     """It does not say who made the disk of a VM. Nothing begins until one does. The
     same without the DataVolume of that disk, so it says what to look at."""
-    session = await _second_vm(db, monkeypatch)
+    session = await _second_vm(db, monkeypatch, told=False)
     with monkeypatch.context() as once:
         once.setattr(
             session.controller, "_rootdisk_made_by", AsyncMock(return_value={})
@@ -565,7 +572,7 @@ async def test_a_vm_whose_disk_is_being_deleted_goes(db, monkeypatch):
 async def test_a_silent_controller_changes_nothing(db, monkeypatch, caplog, state):
     """The clean-ups ask every few seconds, so it is logged once a day."""
     if state == "second_vm":
-        session = await _second_vm(db, monkeypatch)
+        session = await _second_vm(db, monkeypatch, told=False)
     elif state == "on_the_files":
         session = await _on_the_files(db, monkeypatch, "silent")
     else:
