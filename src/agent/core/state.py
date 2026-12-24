@@ -271,7 +271,8 @@ class UniversalAgentState(TypedDict):
     phase_transition: Optional[Dict[str, Any]]
 
     # A live-session job's session ended: {"reason", "phase_number"}, the
-    # phase number being the phase that took in the end (check_todos). That
+    # phase number being the phase that took in the end (check_todos), plus
+    # "failure" (why) when the session failed instead of ending. That
     # phase's boundary loads the post-session todos (live_session_jobs §6.1);
     # the flag stays, so a resume never re-attaches an ended session.
     live_session_ended: Optional[Dict[str, Any]]

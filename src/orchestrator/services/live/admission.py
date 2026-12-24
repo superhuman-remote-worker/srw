@@ -14,7 +14,9 @@ binds the session to the job in the job's own INSERT transaction
 (:meth:`LiveAdmission.on_created`). After creation :func:`hand_off` gives the
 session to the connector's pod, which accepts it at the engine; a handoff
 that fails marks the session failed, and the job, which starts tactical,
-sees it ended and handles it as a missed call.
+reads that and ends as failed with the reason (browser_live_talk.md §4.11). An
+engine that no longer knows the session is a missed call instead: the person
+hung up while it rang.
 """
 
 from __future__ import annotations
@@ -359,8 +361,15 @@ async def hand_off(
             exc,
             exc.status,
         )
+        # The job's error shows this to a person, and the status tells a
+        # refused key from a caller who is gone (404).
+        reason = f"handoff failed: {exc}"
+        if exc.status and "HTTP" not in str(exc):
+            reason += f", HTTP {exc.status}"
+        if exc.code:
+            reason += f" {exc.code}"
         _, row = await sessions.transition(
-            session_id, SessionStatus.FAILED, error=f"handoff failed: {exc}"
+            session_id, SessionStatus.FAILED, error=reason
         )
         return row or admission.session
     except Exception as exc:

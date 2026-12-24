@@ -161,6 +161,7 @@ from agent.core.phase import (
     get_live_tactical_todos,
     get_transition_strategic_todos,
     get_resume_strategic_todos,
+    live_failure_stop,
     live_session_end_for_boundary,
     live_session_replan_reason,
 )
@@ -3263,10 +3264,15 @@ def create_check_todos_node(
             if messages:
                 result["messages"] = messages + list(result.get("messages") or [])
             result.update(live_updates)
-            logger.info(
-                f"[{job_id}] Live session ended: "
-                f"{live_updates['live_session_ended']['reason']}"
-            )
+            ended = live_updates["live_session_ended"]
+            logger.info(f"[{job_id}] Live session ended: {ended['reason']}")
+            if state.get("is_strategic_phase", True):
+                # A tactical phase stops behind its boundary, which loads the
+                # after-talk step first (``on_tactical_phase_complete``).
+                stop = live_failure_stop(ended, config)
+                if stop:
+                    # Not a rotation of the stateless batch, which goes on.
+                    result.update({"freeze_data": None, **stop})
         return result
 
     def _check_todos(
@@ -3439,7 +3445,8 @@ def _take_live_session_end(
     in the end: in a tactical phase the end closes that phase, and its
     boundary loads the post-session todos (``on_tactical_phase_complete``).
     A strategic phase (the job left the session's phase early) only learns
-    the news; its own todos go on.
+    the news; its own todos go on. A session that failed instead of ending
+    leaves its ``failure`` in the flag, which ends the job (``live_failure_stop``).
     """
     consume = getattr(tool_context, "consume_live_session_end", None)
     if not callable(consume):
@@ -3453,11 +3460,16 @@ def _take_live_session_end(
             "phase_number": state.get("phase_number", 0),
         }
     }
+    failure = getattr(tool_context, "live_session_failure", None)
+    why = ""
+    if isinstance(failure, str) and failure:
+        updates["live_session_ended"]["failure"] = failure
+        why = f"{failure} "
     if state.get("is_strategic_phase", True):
         updates["messages"] = [
             HumanMessage(
                 content=(
-                    f"[LIVE SESSION ENDED: {reason}] The live session is over. "
+                    f"[LIVE SESSION ENDED: {reason}] {why}The live session is over. "
                     "The voice subagent's final report reaches you as subagent "
                     "evidence; take its follow-ups into this phase's work."
                 ),
@@ -4529,6 +4541,11 @@ def create_handle_transition_node(
             )
             # As below: a stale mid-phase error must not turn this into a failure.
             updates["error"] = None
+        elif drain_requested and updates.get("error"):
+            logger.info(
+                f"[{job_id}] Drain intent at phase boundary — the transition "
+                f"itself ended the job ({updates['error'].get('type')}), which is kept"
+            )
         elif drain_requested:
             upgrade_freeze = {
                 "freeze_type": "version_upgrade",
@@ -5191,10 +5208,29 @@ def create_restore_from_feedback_node(
                 f"[{job_id}] Wrote received message to {msg_dir}/{seq:03d}_received.md"
             )
 
+        checkpoint_todos = state.get("todos") or []
+        # A live session that failed stopped the job in front of its
+        # after-talk step: that step is what the resume is for, so its todos
+        # stay instead of the resume template.
+        ended = state.get("live_session_ended") or {}
+        after_talk_open = bool(
+            ended.get("failure")
+            and state.get("is_strategic_phase", True)
+            and live_session_end_for_boundary(
+                {**state, "phase_number": state.get("phase_number", 0) - 1}
+            )
+            and any(todo.get("status") != "completed" for todo in checkpoint_todos)
+        )
+
         # Step 3: Create HumanMessage with formatted feedback. The banner
         # states the ACTUAL cause (see resume_reason above), never a blanket
         # "previously frozen for human review".
-        if binds_phase_tool(tool_names):
+        if after_talk_open:
+            next_step = (
+                "The follow-up of the live session is still to do. Work through "
+                "the todos below and take the feedback into account."
+            )
+        elif binds_phase_tool(tool_names):
             next_step = (
                 "Process the feedback using the strategic todos below, then create "
                 "corrective tactical todos to address each feedback item."
@@ -5221,7 +5257,6 @@ def create_restore_from_feedback_node(
         # work it was demanding. Archive with a preemption note instead
         # (staged-but-unapplied todos are not in flight and are dropped as
         # before).
-        checkpoint_todos = state.get("todos") or []
         if checkpoint_todos:
             todo_manager.restore_state(
                 {
@@ -5232,7 +5267,7 @@ def create_restore_from_feedback_node(
                     "is_strategic_phase": state.get("is_strategic_phase", True),
                 }
             )
-            if todo_manager.list_all():
+            if todo_manager.list_all() and not after_talk_open:
                 try:
                     archive_path = todo_manager.archive_with_failure_note(
                         "A feedback resume preempted this phase before it "
@@ -5253,9 +5288,12 @@ def create_restore_from_feedback_node(
                     )
 
         # Step 4b: Load resume-specific strategic todos
-        resume_todos = get_resume_strategic_todos(config, tool_names=tool_names)
-        todo_list = [todo.to_dict() for todo in resume_todos]
-        todo_manager.set_todos_from_list(todo_list)
+        if after_talk_open:
+            resume_todos = todo_manager.list_all()
+        else:
+            resume_todos = get_resume_strategic_todos(config, tool_names=tool_names)
+            todo_list = [todo.to_dict() for todo in resume_todos]
+            todo_manager.set_todos_from_list(todo_list)
         todo_manager.is_strategic_phase = True
         todo_manager.phase_number = state.get("phase_number", 0)
 
@@ -5282,7 +5320,7 @@ def create_restore_from_feedback_node(
                 data={
                     "feedback_length": len(feedback),
                     "resume_reason": resume_reason,
-                    "preempted_todos": len(checkpoint_todos),
+                    "preempted_todos": 0 if after_talk_open else len(checkpoint_todos),
                     "resume_todos": len(resume_todos),
                     "messages_before": len(messages),
                     "messages_after": len(actual_messages),

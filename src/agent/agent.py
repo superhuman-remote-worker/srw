@@ -49,6 +49,7 @@ from shared.runtime.core.loader import (
     supports_parallel_tool_calls,
 )
 from shared.runtime.core.loader import get_project_root
+from agent.core.phase import LIVE_SESSION_FAILED, live_job_resumed_after_failure
 from agent.core.phase_snapshot import PhaseSnapshotManager
 from agent.core.source_embeddings import SourceEmbeddings
 from agent.core.state import UniversalAgentState, create_initial_state
@@ -1630,7 +1631,9 @@ class UniversalAgent:
         A phase boundary continues here only on the pinned lane, and only with
         an approval that names the very stop in the checkpoint: a dispatch
         after a crash carries no feedback either, and is no approval.
-        ``_arm_worker_batch`` does this for the stateless lane.
+        ``_arm_worker_batch`` does this for the stateless lane. A stop on a
+        failed live session continues the same way once dispatch says the job
+        was failed for it and resumed (``live_job_resumed_after_failure``).
 
         Pinned retains its historical updates. A checkpoint-backed stateless
         caller stages its terminal clear and optional shape nudge so batch
@@ -1650,9 +1653,20 @@ class UniversalAgent:
                 and approval
                 and approval == phase_boundary_approval(frozen)
             )
+            error = values.get("error")
+            resumed_live_failure = bool(
+                not stateless_worker
+                and isinstance(error, dict)
+                and error.get("type") == LIVE_SESSION_FAILED
+                and live_job_resumed_after_failure(self.config)
+            )
             if not (
                 values.get("should_stop")
-                and (freeze_type in AUTO_CONTINUE_FREEZE_TYPES or approved_boundary)
+                and (
+                    freeze_type in AUTO_CONTINUE_FREEZE_TYPES
+                    or approved_boundary
+                    or resumed_live_failure
+                )
             ):
                 return None
 

@@ -940,6 +940,7 @@ def rebase_context(
     ctx._replan_request = None
     # A child has no live session of its own and never holds its parent's lease.
     ctx._live_session_end = None
+    ctx.live_session_failure = None
     ctx._live_lease = None
     ctx._phase_request_lock = threading.Lock()
     ctx._reply_drain_requested = False

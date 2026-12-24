@@ -62,6 +62,12 @@ JOURNAL_KINDS = frozenset(
 )
 
 
+#: The ``error`` code (and the engine's own close reason) of a talk that ended
+#: because its voice failed; browser_live_talk.md §4.11. Its message is
+#: ``<stage>: <status>``. Every other code is an error the talk outlived.
+VOICE_FAILED = "voice_failed"
+
+
 class Speaker(StrEnum):
     CALLER = "caller"
     ASSISTANT = "assistant"
