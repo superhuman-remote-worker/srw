@@ -125,6 +125,8 @@ def test_dry_run_prints_the_plan_and_what_it_leaves_out(no_cluster, capsys):
     assert gate.main(["--only", "real"]) == 0
     out = capsys.readouterr().out
     assert all(f"  {f}: {text}" in out for f, text in gate.sound_files().items())
+    sweep = gate.parser().parse_args(["--gate-id", "btg-0123abcd", "--sweep"])
+    assert "left out" not in gate.Gate(sweep).headline()
 
 
 def test_a_phase_that_was_named_is_never_left_out():
@@ -479,6 +481,20 @@ async def test_the_sql_reads_what_the_gate_needs(databases):  # noqa: F811
     assert await _rows(app, gate.started_sql(automation)) == [(1,)]
     assert await _rows(app, gate.LIVE_VOICES_SQL) == []
 
+    assert await _rows(app, gate.base.DRIVER_PODS_SQL) == [(0,)]
+    for generation, gone in (("1", None), ("2", "now"), (None, None)):
+        await app.execute(
+            "INSERT INTO connector_driver_identities (token_hash, token_last_four, "
+            "connector_id, driver, credential_generation, image_digest, "
+            "image_reference, pod_namespace, pod_name, revoked_at, revoke_reason, "
+            "removed_at) SELECT $1, 'abcd', $2, 'srw.gpt-live-sip/v1', $3::text, "
+            "'sha256:' || repeat('a', 64), 'x', 'n', 'p', t, r, t "
+            "FROM (SELECT CASE WHEN $4 THEN now() END AS t, "
+            "CASE WHEN $4 THEN 'over' END AS r) AS ended",
+            *(uuid.uuid4().bytes * 2, line, generation, gone is not None),
+        )
+    assert await _rows(app, gate.base.DRIVER_PODS_SQL) == [(1,)]
+
     assert await _rows(audit, gate.cost_rows_sql(talk)) == [("[]",)]
     for source, source_id in (("live", talk), ("live", "x"), ("llm", talk)):
         await audit.execute(
@@ -491,3 +507,56 @@ async def test_the_sql_reads_what_the_gate_needs(databases):  # noqa: F811
     assert json.loads(costs) == [
         {"quantity": 12.5, "unit": "live-voice-second", "ref_id": str(own)}
     ]
+
+
+# ---------------------------------------------------------------------------
+# The cleanup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_cleanup_tries_again_what_could_not_go_yet(monkeypatch, capsys):
+    """A cancelled job keeps its workspace for a while, and while the
+    orchestrator restarts the Cockpit answers every path with a page."""
+    run = gate.Gate(gate.parser().parse_args([]))
+    rows = {("job", "j1"), ("connector", "c1"), ("project", "p1")}
+    answers = {
+        "/api/jobs/j1": [(409, {"detail": {"code": "job_workspace_kept"}})],
+        "/api/datasources/c1": [(404, "<!DOCTYPE html>"), (503, None)],
+    }
+    asked = []
+
+    def call(method, path, body=None, *, headers=None):
+        asked.append(path)
+        if answers.get(path):
+            return answers[path].pop(0)
+        rows.difference_update({row for row in rows if path.endswith(row[1])})
+        return 200, {}
+
+    async def leftovers():
+        return sorted(rows)
+
+    async def nothing(*args):
+        pass
+
+    async def poll(probe, timeout, interval=1.0):
+        for _ in range(6):
+            if await probe():
+                return True
+        return False
+
+    monkeypatch.setattr(run, "_call", call)
+    monkeypatch.setattr(run, "leftovers", leftovers)
+    monkeypatch.setattr(run, "_end_job", nothing)
+    monkeypatch.setattr(run, "poll", poll)
+    await run.cleanup()
+    assert run.failed == [] and not rows
+    assert asked.count("/api/jobs/j1") == 2
+    assert asked.count("/api/datasources/c1") == 3
+    assert asked.count("/api/projects/p1") == 1
+
+    rows.add(("job", "j2"))
+    answers["/api/jobs/j2"] = [(409, {"detail": "still there"})] * 9
+    await run.cleanup()
+    assert run.failed == ["nothing of the run is left"]
+    assert "still there" in capsys.readouterr().out
