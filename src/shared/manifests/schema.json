@@ -608,6 +608,15 @@
         "connectors": {
           "$ref": "#/$defs/ConnectorMap"
         },
+        "voice": {
+          "description": "The voice a live-session Job speaks with: a stored voice (an Expert whose SRW configuration has driver: live) or one written out here. It takes the place of the engine and the prompt in the live entry of the Job's Expert, both together; the Expert keeps its persona, facts and greeting. Omit it for the Expert's own voice, then the model of the line. Requires liveSession.",
+          "$ref": "#/$defs/ExpertSelection"
+        },
+        "voicePrompt": {
+          "description": "What the voice should know for this Job, added after the persona and the facts of its Expert. The agent behind the voice reads it too. Plain text. Requires liveSession.",
+          "type": "string",
+          "minLength": 1
+        },
         "session": {
           "description": "The live session a live-session Job starts in: an alias of connectors (a live connector) and the provider's session id.",
           "type": "object",

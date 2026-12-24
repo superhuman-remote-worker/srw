@@ -113,7 +113,11 @@ func decodeRows(items []json.RawMessage) []row {
 
 // listRows reads a route that answers a bare JSON array.
 func (a *App) listRows(ctx context.Context, client *api.Client, route routes.Route) ([]row, error) {
-	response, err := client.Send(ctx, api.Request{Method: route.Method, Path: route.Path, Known: true})
+	return a.queryRows(ctx, client, route, nil)
+}
+
+func (a *App) queryRows(ctx context.Context, client *api.Client, route routes.Route, query url.Values) ([]row, error) {
+	response, err := client.Send(ctx, api.Request{Method: route.Method, Path: route.Path, Query: query, Known: true})
 	if err != nil {
 		return nil, err
 	}
@@ -224,11 +228,38 @@ func match(rows []row, wanted string, idKey string, nameKeys ...string) []row {
 // person wrote in the manifest is that without the UID.
 const portableName = "_name"
 
+// listExperts lists the experts a job or a session can run on.
 func (a *App) listExperts(ctx context.Context, client *api.Client) ([]row, error) {
 	rows, err := a.listRows(ctx, client, routes.ExpertList)
 	if err != nil {
 		return nil, err
 	}
+	return namedExperts(rows), nil
+}
+
+// listExpertsAndVoices lists every expert there is. A voice (an expert with
+// driver: live) can only speak in a live job, so the server lists it on its
+// own request; an older server ignores the filter and answers the experts
+// again, without a driver.
+func (a *App) listExpertsAndVoices(ctx context.Context, client *api.Client) ([]row, error) {
+	rows, err := a.listExperts(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	live, err := a.queryRows(ctx, client, routes.ExpertList, url.Values{"driver": {"live"}})
+	if err != nil {
+		return nil, err
+	}
+	for _, voice := range namedExperts(live) {
+		if voice.text("driver") == "live" {
+			voice.fields["expert_type"] = "voice"
+			rows = append(rows, voice)
+		}
+	}
+	return rows, nil
+}
+
+func namedExperts(rows []row) []row {
 	for _, expert := range rows {
 		name := expert.text("name")
 		if uid := strings.ReplaceAll(expert.text("manifest_uid"), "-", ""); uid != "" {
@@ -236,7 +267,7 @@ func (a *App) listExperts(ctx context.Context, client *api.Client) ([]row, error
 		}
 		expert.fields[portableName] = name
 	}
-	return rows, nil
+	return rows
 }
 
 // one returns the single match, or says why there is none or more than one.
@@ -316,7 +347,7 @@ func (a *App) resourceUID(ctx context.Context, client *api.Client, args []string
 	}
 	switch kindName {
 	case "expert":
-		rows, err := a.listExperts(ctx, client)
+		rows, err := a.listExpertsAndVoices(ctx, client)
 		if err != nil {
 			return "", err
 		}
@@ -404,7 +435,8 @@ func (a *App) getCommand() *cobra.Command {
 		Long: "List what you can see of a kind, or show one object.\n\n" +
 			"Kinds: " + kindNames() + " (singular or plural; wt is short for\n" +
 			"workspacetemplate). Experts, projects and connectors are listed as the Cockpit\n" +
-			"lists them. --stored shows the manifest store's view of one scope instead.\n\n" +
+			"lists them, voices for live jobs among the experts with the type \"voice\".\n" +
+			"--stored shows the manifest store's view of one scope instead.\n\n" +
 			"Two older forms print JSON: `srw get UID` reads one stored resource, and\n" +
 			"`srw get [--kind KIND]` without a kind argument lists the stored resources of\n" +
 			"a scope.",
@@ -504,7 +536,7 @@ func (a *App) get(ctx context.Context, args []string, flags getFlags, scope *sco
 	var columns []column
 	switch kindName {
 	case "expert":
-		rows, err = a.listExperts(ctx, client)
+		rows, err = a.listExpertsAndVoices(ctx, client)
 		columns = []column{{"NAME", portableName}, {"TYPE", "expert_type"}, {"SOURCE", "source"}, {"ID", "id"}}
 	case "project":
 		rows, err = a.listRows(ctx, client, routes.ProjectList)

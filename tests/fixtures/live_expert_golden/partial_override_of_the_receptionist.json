@@ -1,0 +1,48 @@
+{
+  "back_office": {
+    "briefing": "\n\nThe voice was briefed with these facts. It answers what they cover by itself and hands you everything else; rely on them in your answers too.\n<voice_facts>\nExample is open Monday to Friday.\n</voice_facts>",
+    "entry": "voice"
+  },
+  "order": [
+    "voice"
+  ],
+  "subagents": {
+    "default": null,
+    "llm": {},
+    "roster": {
+      "voice": {
+        "_deployment_dir": "config/experts/receptionist",
+        "agent_id": "voice",
+        "description": "<the receptionist's description>",
+        "display_name": "voice",
+        "driver": "live",
+        "isolation": "shared",
+        "live": {
+          "answer_timeout_s": 25,
+          "facts": "Example is open Monday to Friday.",
+          "greeting": "Example, you are speaking with an AI.",
+          "persona": "<the receptionist's persona>",
+          "texts": {
+            "fallback": "<the receptionist's fallback>",
+            "follow_up": "<the receptionist's follow_up>"
+          },
+          "voice": "marin"
+        },
+        "llm": {
+          "_inherit_llm": true,
+          "model": "golden-model-a"
+        },
+        "write_policy": "none"
+      }
+    }
+  },
+  "voice": {
+    "entry": "voice",
+    "fallback": "<the receptionist's fallback>",
+    "greeting_instruction": "Greet the caller now with exactly these words, then listen: \"Example, you are speaking with an AI.\"",
+    "instructions": "<the receptionist's persona>\n\n## Facts\nExample is open Monday to Friday.\n\n<SRW's rules>",
+    "voice": "marin",
+    "voice_named": true
+  },
+  "warnings": null
+}

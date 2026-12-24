@@ -5147,6 +5147,7 @@ class PostgresDB:
         officer_role: str | None = None,
         creator_grant_id: str | None = None,
         create_key: Any = None,
+        live_voice: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -5609,6 +5610,8 @@ class PostgresDB:
                 # custom-image Expert that job admission did not select.
                 harness_image=harness_image,
                 network_tier=network_choice.tier,
+                # A live job's own ``voice`` and ``voice_prompt``.
+                **(live_voice or {}),
             )
             return written
 
@@ -61623,7 +61626,8 @@ class PostgresDB:
         """Live references that block deletion (decision 15).
 
         Active threads, pending/unstarted jobs, pinned automations, and default
-        pointers must be repointed first. Finished/running jobs never block
+        pointers must be repointed first, and for a voice the live automations
+        and the experts that speak with it. Finished/running jobs never block
         because their resolved config is already frozen.
         """
         blockers: List[Dict[str, Any]] = []
@@ -61700,7 +61704,10 @@ class PostgresDB:
             }
             for d in project_defaults
         ]
-        return blockers
+        from orchestrator.services.live.voice_uses import uses_of_voice
+
+        # A voice is named elsewhere: by live automations and by rosters.
+        return blockers + await uses_of_voice(self, str(expert_id))
 
     async def delete_expert(self, expert_id: str) -> bool:
         from orchestrator.services.manifest_store import ManifestStore

@@ -25,6 +25,7 @@ from shared.runtime.core.srw_manifest_config import (
     SRW_HARNESS_ADAPTER,
     srw_private_config,
 )
+from shared.runtime.live.live_block import is_live
 
 _ANNOTATIONS = {
     "display_name": "srw.io/display-name",
@@ -194,6 +195,13 @@ def refuse_unsupported_spec(spec: Any, *, expert_type: str | None = None) -> Non
         return
     private = runtime.get("config")
     if isinstance(private, dict):
+        from orchestrator.services.live.voices import refuse_unusable_voice
+
+        refuse_unusable_voice(
+            private.get("config"),
+            private.get("prompts"),
+            layers=private.get("layers", ()),
+        )
         refuse_empty_todo_templates(
             private.get("config"),
             config_name=private.get("config_name"),
@@ -283,6 +291,9 @@ def expert_manifest(
         private["asset_name"] = row["harness_asset_name"]
     if "harness_config_layers" in row:
         private["layers"] = deepcopy(row["harness_config_layers"])
+    if is_live(private["config"]):
+        # A voice is its live block; it stands on no base expert.
+        private.pop("config_name", None)
     runtime["config"] = private
     srw_private_config(document)
     from shared.runtime.core.workspace_selection import (
