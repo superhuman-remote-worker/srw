@@ -99,6 +99,26 @@ def _inline(config: dict) -> dict:
     return {"inline": {"runtime": {"adapter": "srw/v1", "config": {"config": config}}}}
 
 
+def _receptionist_like(facts: str, **live) -> dict:
+    return {
+        "delegation": {"enabled": True},
+        "tools": {"delegation": ["delegate_agent"]},
+        "subagents": {
+            "roster": {
+                "voice": {
+                    "driver": "live",
+                    "live": {
+                        "persona": "Desk.",
+                        "facts": facts,
+                        "greeting": "Hello.",
+                        **live,
+                    },
+                }
+            }
+        },
+    }
+
+
 @pytest_asyncio.fixture
 async def room(desk, monkeypatch):  # noqa: F811
     """The desk with a second installed voice, a GPT-Live line, and the ways to
@@ -638,26 +658,6 @@ class TestAPageStartsATalk:
         assert "left out" in note
 
 
-def _receptionist_like(facts: str, **live) -> dict:
-    return {
-        "delegation": {"enabled": True},
-        "tools": {"delegation": ["delegate_agent"]},
-        "subagents": {
-            "roster": {
-                "voice": {
-                    "driver": "live",
-                    "live": {
-                        "persona": "Desk.",
-                        "facts": facts,
-                        "greeting": "Hello.",
-                        **live,
-                    },
-                }
-            }
-        },
-    }
-
-
 class TestTheVoiceOfAManifestJob:
     @pytest.fixture(autouse=True)
     def hosted(self, desk, monkeypatch):  # noqa: F811
@@ -776,6 +776,26 @@ class TestAVoiceIsNoExpert:
             refused = await client.request(method, path, json=body, headers=who)
             assert refused.status_code in (400, 422), (path, refused.text)
             assert "this is a voice; choose it under Voice" in refused.text, path
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("config", "words"),
+        [
+            (_voice(), "this is a voice; choose it under Voice"),
+            ({"driver": "banana"}, "'banana' is not a driver"),
+            (_receptionist_like("F" * MAX_INSTRUCTION_CHARS, prompt=CALM), "too long"),
+        ],
+    )
+    async def test_an_inline_expert_is_checked_like_a_saved_one(
+        self, room, config, words
+    ):
+        for path, body in (
+            ("/api/jobs", {"description": "x", "expert": _inline(config)}),
+            ("/api/persistent/threads", {"title": "x", "expert": _inline(config)}),
+        ):
+            refused = await room.desk.client.post(path, json=body, headers=room.owner)
+            assert refused.status_code == 422, (path, refused.text)
+            assert words in refused.text, path
 
     @pytest.mark.asyncio
     async def test_a_project_manifest_refuses_it_as_its_default(self, room):
