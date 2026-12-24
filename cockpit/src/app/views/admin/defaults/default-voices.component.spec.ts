@@ -5,7 +5,7 @@ import {TranslocoPipe, TranslocoService, TranslocoTestingModule} from '@jsverse/
 import {of, throwError} from 'rxjs';
 import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 import en from '../../../../assets/i18n/en.json';
-import {DefaultVoices, Voice} from '../../../core/models/voice.model';
+import {DefaultVoices, Voice, VoiceLive} from '../../../core/models/voice.model';
 import {AdminModelsService} from '../../../core/services/admin-models.service';
 import {AdminProvidersService} from '../../../core/services/admin-providers.service';
 import {ApiService} from '../../../core/services/api.service';
@@ -32,13 +32,16 @@ describe('DefaultVoicesComponent', () => {
     TestBed.resetTestingModule();
   });
 
-  function mount(voices: Partial<DefaultVoices> | null = {}, opts: {helm?: object; stored?: unknown} = {}) {
+  function mount(voices: Partial<DefaultVoices> | null = {}, opts: {helm?: object; stored?: unknown; lives?: Record<string, VoiceLive>} = {}) {
     const admin = {
       getDefaultVoices: vi.fn().mockReturnValue(voices ? of({...NOTHING, ...voices}) : throwError(() => new Error('down'))),
       setDefault: vi.fn().mockReturnValue(of({})),
       helmManaged: signal(opts.helm ? {defaults: opts.helm} : null),
     };
-    const api = {listVoices: vi.fn().mockReturnValue(opts.stored ?? of(VOICES))};
+    const api = {
+      listVoices: vi.fn().mockReturnValue(opts.stored ?? of(VOICES)),
+      getVoiceDetails: vi.fn((id: string) => of({uses: [], warnings: [], shared: true, owner: 'u-2', live: opts.lives?.[id] ?? null})),
+    };
     TestBed.configureTestingModule({
       imports: [DefaultVoicesComponent, TranslocoTestingModule.forRoot({langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}})],
       providers: [
@@ -60,7 +63,8 @@ describe('DefaultVoicesComponent', () => {
       return back;
     };
     const field = (kind: string) => row(kind).querySelector('app-form-field') as unknown as {label: string; error: string};
-    return {admin, api, fixture, root, row, select, choose, field};
+    const check = (kind: string) => row(kind).querySelector('app-voice-quick-check') as (HTMLElement & {live: VoiceLive; brief: boolean}) | null;
+    return {admin, api, fixture, root, row, select, choose, field, check};
   }
 
   it('offers every voice under what it is, and a private one only to be seen', () => {
@@ -173,6 +177,53 @@ describe('DefaultVoicesComponent', () => {
     expect(mount({backup_helped_7_days: 37}).row('live_voice').querySelector('[data-testid="backup-helped"]')!.textContent).toContain('37');
     TestBed.resetTestingModule();
     expect(mount().root.querySelector('[data-testid="backup-helped"]')).toBeNull();
+  });
+
+  const DESK: VoiceLive = {engine: {model: 'cascade-cpu'}, prompt: 'Speak calmly.'};
+  it('checks what stands in each row: an installed voice by its name, a stored one as it is stored', () => {
+    const {api, check} = mount({
+      live_voice: set({model: 'cascade-gpu', name: 'x'}), live_voice_fallback: {...set({expert: 'x-2', name: 'Workshop'}), lines: []},
+    }, {lives: {'x-2': DESK}});
+    expect(check('live_voice')!.live).toEqual({engine: {model: 'cascade-gpu'}});
+    expect(check('live_voice_fallback')!.live).toEqual(DESK);
+    expect([check('live_voice')!.brief, check('live_voice')!.getAttribute('aria-label')]).toEqual([true, 'Live voice']);
+    expect(check('live_voice_fallback')!.getAttribute('aria-label')).toBe('Backup live voice');
+    expect(api.getVoiceDetails.mock.calls).toEqual([['x-2']]);
+  });
+
+  it('reads a voice once that stands in both rows', () => {
+    const both = set({expert: 'x-2', name: 'Workshop'});
+    const {api, check} = mount({live_voice: both, live_voice_fallback: {...both, lines: []}}, {lives: {'x-2': DESK}});
+    expect(api.getVoiceDetails).toHaveBeenCalledExactlyOnceWith('x-2');
+    expect([check('live_voice')!.live, check('live_voice_fallback')!.live]).toEqual([DESK, DESK]);
+  });
+
+  it('checks nothing where nobody is set, or where it is known already that it cannot speak', () => {
+    const {check} = mount({live_voice_fallback: {...set({expert: 'x-2', name: 'Workshop', problem: 'it is not shared'}), lines: []}}, {lives: {'x-2': DESK}});
+    expect([check('live_voice'), check('live_voice_fallback')]).toEqual([null, null]);
+  });
+
+  it('gives another choice a check of its own, and leaves that of the other row alone', () => {
+    const voices = {live_voice: set({model: 'cascade-gpu', name: 'x'}), live_voice_fallback: {...set({expert: 'x-2', name: 'Workshop'}), lines: []}};
+    const {admin, check, choose} = mount(voices, {lives: {'x-2': DESK, 'x-1': {engine: {model: 'cascade-lobby'}}}});
+    const [first, backup] = [check('live_voice'), check('live_voice_fallback')];
+    admin.getDefaultVoices.mockReturnValue(of({...NOTHING, ...voices, live_voice: set({expert: 'x-1', name: 'Front desk'})}));
+    choose('live_voice', 'expert:x-1');
+    expect(check('live_voice')!.live).toEqual({engine: {model: 'cascade-lobby'}});
+    expect(check('live_voice')).not.toBe(first);
+    expect(check('live_voice_fallback')).toBe(backup);
+  });
+
+  it('says it when a stored voice could not be read, and reads it again', () => {
+    const {api, check, fixture, root} = mount({live_voice: set({expert: 'x-1', name: 'Front desk'})}, {lives: {'x-1': DESK}});
+    api.getVoiceDetails.mockReturnValueOnce(throwError(() => new Error('down')));
+    fixture.componentInstance['read']();
+    fixture.detectChanges();
+    expect(root.querySelector('[role="alert"]')!.textContent).toContain(words.failed);
+    fixture.componentInstance['read']();
+    fixture.detectChanges();
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(check('live_voice')!.live).toEqual(DESK);
   });
 
   it('says when it could not read them, sets nothing meanwhile, and reads both again', () => {

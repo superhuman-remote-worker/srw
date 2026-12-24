@@ -1684,7 +1684,7 @@
           "problem": "Sie kann gerade nicht sprechen: {{problem}}",
           "helped": "Gespräche der letzten 7 Tage, in denen die Ersatzstimme einspringen musste: {{talks}}. Sind es viele, hat eine der verwendeten Stimmen ein Problem.",
           "same": "Das ist auch die Live-Stimme. Fällt sie aus, fällt sie auch hier aus.",
-          "duty": "SRW prüft die Ersatzstimme nicht von selbst. Sprechen Sie ab und zu mit ihr, damit sie funktioniert, wenn sie gebraucht wird.",
+          "duty": "SRW prüft die Ersatzstimme nicht von selbst. Prüfen Sie sie ab und zu, oder sprechen Sie mit ihr, damit sie funktioniert, wenn sie gebraucht wird.",
           "lines": {
             "title": "Wo die Ersatzstimme helfen kann",
             "always": "Jederzeit",
@@ -4440,7 +4440,7 @@
       "todo": {
         "key_refused": "Ein Administrator trägt unter Administration → Modelle den richtigen Schlüssel ein.",
         "no_balance": "Laden Sie es beim Anbieter auf und versuchen Sie es dann noch einmal.",
-        "not_found": "Prüfen Sie Modell und Stimme in diesem Formular; die Adresse prüft ein Administrator unter Administration → Modelle.",
+        "not_found": "Prüfen Sie Modell und Stimme im Formular der Stimme; die Adresse prüft ein Administrator unter Administration → Modelle.",
         "too_many": "Warten Sie einen Moment und versuchen Sie es noch einmal. Bleibt es so, braucht das Konto ein höheres Limit.",
         "server_error": "Versuchen Sie es gleich noch einmal. Bleibt es so, steht der Grund in seinem Protokoll.",
         "refused": "Wahrscheinlich passt eine Einstellung nicht zu diesem Modell. Stellen Sie unter „Erweitert“ wieder auf „Nicht gesetzt“, was Sie geändert haben.",
@@ -4482,8 +4482,9 @@
         "hear": "Sie hat etwas anderes verstanden: „{{text}}“. Prüfen Sie, ob die Sprache der Stimme und das Modell der Erkennung zusammenpassen.",
         "hearNothing": "Sie hat nichts verstanden. Prüfen Sie, ob die Sprache der Stimme und das Modell der Erkennung zusammenpassen.",
         "answer": "Sie hat gar nichts geantwortet. Versuchen Sie es noch einmal, oder wählen Sie ein anderes Modell.",
-        "hand_over": "Sie hätte den Agenten fragen müssen und hat stattdessen gesagt: „{{text}}“ So ein Modell erfindet Antworten. Probieren Sie unten die Situationen, oder wählen Sie ein stärkeres.",
-        "handOverNothing": "Sie hätte den Agenten fragen müssen und hat nichts gesagt. Probieren Sie unten die Situationen, oder wählen Sie ein stärkeres Modell."
+        "hand_over": "Sie hätte den Agenten fragen müssen und hat stattdessen gesagt: „{{text}}“ So ein Modell erfindet Antworten: Ein stärkeres ist sicherer.",
+        "handOverNothing": "Sie hätte den Agenten fragen müssen und hat nichts gesagt. Ein stärkeres Modell ist sicherer.",
+        "situations": "Die Situationen unten zeigen, wie oft sie das macht."
       },
       "repaired": "Sie hat nur gesagt, dass sie nachsieht, und dann vergessen zu fragen. SRW hat es bemerkt und gefragt. Das funktioniert, aber mit einem stärkeren Modell ist es sicherer.",
       "skipped": {
@@ -4491,7 +4492,8 @@
         "no_model": "Das sprechende Modell hat davor keine Antwort gegeben."
       },
       "allGood": "Alle Server funktionieren.",
-      "gptLive": "GPT-Live hört, denkt und spricht in einem einzigen Modell bei OpenAI. Einzelne Server, die man fragen könnte, gibt es nicht. Sprechen Sie unten mit ihr: Dabei zeigt sich, ob sie funktioniert."
+      "gptLive": "GPT-Live hört, denkt und spricht in einem einzigen Modell bei OpenAI. Einzelne Server, die man fragen könnte, gibt es nicht.",
+      "gptLiveTalk": "Sprechen Sie unten mit ihr: Dabei zeigt sich, ob sie funktioniert."
     },
     "tryText": {
       "title": "Als Text ausprobieren",

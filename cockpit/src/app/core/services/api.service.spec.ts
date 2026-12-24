@@ -341,8 +341,10 @@ describe('ApiService: a stored voice', () => {
       http.expectOne((r) => r.url.endsWith('/experts/x-41')).flush(answer);
       return details;
     };
-    expect(await read({is_global: true, owner_id: 'u-7', uses: [], voice_warnings: ['Off.']})).toEqual({uses: [], warnings: ['Off.'], shared: true, owner: 'u-7'});
-    expect(await read({})).toEqual({uses: null, warnings: [], shared: false, owner: null});
+    const live = {engine: {model: 'cascade-41'}, prompt: 'Calm.'};
+    expect(await read({is_global: true, owner_id: 'u-7', uses: [], voice_warnings: ['Off.'], config: {driver: 'live', live}}))
+      .toEqual({uses: [], warnings: ['Off.'], shared: true, owner: 'u-7', live});
+    expect(await read({})).toEqual({uses: null, warnings: [], shared: false, owner: null, live: null});
   });
 });
 

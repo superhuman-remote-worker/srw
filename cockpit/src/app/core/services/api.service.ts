@@ -3000,9 +3000,10 @@ export class ApiService {
 
   getVoiceDetails(id: string): Observable<VoiceDetails> {
     return this.http
-      .get<{uses?: VoiceUse[]; voice_warnings?: string[]; is_global?: boolean; owner_id?: string | null}>(`${this.baseUrl}/experts/${id}`)
+      .get<{uses?: VoiceUse[]; voice_warnings?: string[]; is_global?: boolean; owner_id?: string | null; config?: {live?: VoiceLive}}>(`${this.baseUrl}/experts/${id}`)
       .pipe(map((voice) => ({
         uses: voice.uses ?? null, warnings: voice.voice_warnings ?? [], shared: voice.is_global === true, owner: voice.owner_id ?? null,
+        live: voice.config?.live ?? null,
       })));
   }
 

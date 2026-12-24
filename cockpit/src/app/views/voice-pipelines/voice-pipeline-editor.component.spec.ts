@@ -30,7 +30,7 @@ function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: Vo
   const api = {
     getProjects: vi.fn().mockReturnValue(of([{id: 'p-1', name: 'Hotel', user_role: 'editor'}])),
     getResource: vi.fn().mockReturnValue(of({...ITEM, ...opts.item})),
-    getVoiceDetails: vi.fn().mockReturnValue(of({uses: USES, warnings: opts.warnings ?? [], shared: !!opts.shared, owner: opts.owner ?? USER})),
+    getVoiceDetails: vi.fn().mockReturnValue(of({uses: USES, warnings: opts.warnings ?? [], shared: !!opts.shared, owner: opts.owner ?? USER, live: null})),
     getVoiceChoices: vi.fn().mockReturnValue(opts.choices === null ? throwError(() => new Error('down')) : of(opts.choices ?? CHOICES)),
     applyManifest: vi.fn().mockReturnValue(of({resources: [{uid: 'u-1', resourceVersion: 8, changed: true}]})),
   };

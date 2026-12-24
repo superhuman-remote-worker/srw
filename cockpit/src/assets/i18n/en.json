@@ -1684,7 +1684,7 @@
           "problem": "It can't speak now: {{problem}}",
           "helped": "Talks of the last 7 days in which the backup voice had to go on: {{talks}}. If there are many, one of the voices in use has a problem.",
           "same": "This is the live voice too. When that one fails, it fails here as well.",
-          "duty": "SRW doesn't test the backup voice by itself. Talk with it now and then, so that it works when it is needed.",
+          "duty": "SRW doesn't test the backup voice by itself. Check it or talk with it now and then, so that it works when it is needed.",
           "lines": {
             "title": "Where the backup voice can help",
             "always": "At any time",
@@ -4440,7 +4440,7 @@
       "todo": {
         "key_refused": "An admin sets the right key under Admin → Models.",
         "no_balance": "Top it up at the provider, then try again.",
-        "not_found": "Check the model and the voice in this form; an admin checks the address under Admin → Models.",
+        "not_found": "Check the model and the voice in the voice's form; an admin checks the address under Admin → Models.",
         "too_many": "Wait a moment and try again. If it stays like this, the account needs a higher limit.",
         "server_error": "Try again in a moment. If it stays like this, its log says why.",
         "refused": "A setting probably doesn't fit this model. Set what you changed under “Advanced” back to “Not set”.",
@@ -4482,8 +4482,9 @@
         "hear": "It understood something else: “{{text}}”. Check that the voice's language and the recognition model fit together.",
         "hearNothing": "It understood nothing. Check that the voice's language and the recognition model fit together.",
         "answer": "It answered with nothing at all. Try again, or choose another model.",
-        "hand_over": "It should have asked the agent and said instead: “{{text}}” Such a model makes answers up. Try the situations below, or choose a stronger one.",
-        "handOverNothing": "It should have asked the agent and said nothing. Try the situations below, or choose a stronger model."
+        "hand_over": "It should have asked the agent and said instead: “{{text}}” Such a model makes answers up: a stronger one is safer.",
+        "handOverNothing": "It should have asked the agent and said nothing. A stronger model is safer.",
+        "situations": "The situations below show how often it does that."
       },
       "repaired": "It only said that it would look, and forgot to ask. SRW noticed and asked. That works, but a stronger model is safer.",
       "skipped": {
@@ -4491,7 +4492,8 @@
         "no_model": "The talking model gave no answer before."
       },
       "allGood": "All servers work.",
-      "gptLive": "GPT-Live hears, thinks and speaks in one model at OpenAI, so there are no single servers to ask. Talk with it below: that shows whether it works."
+      "gptLive": "GPT-Live hears, thinks and speaks in one model at OpenAI, so there are no single servers to ask.",
+      "gptLiveTalk": "Talk with it below: that shows whether it works."
     },
     "tryText": {
       "title": "Try as text",
