@@ -12,8 +12,10 @@ row, in ``jobs.context.final_save`` (:data:`FINAL_SAVE_KEY`):
 
 The pair (claim, last Pod on it) is what a save is about, together with the
 Job's last claim by a worker or an agent: whatever ran later makes a ``saved``
-worthless, and it reads as ``due``. The record of a Job that was resumed stays
-until its next end, because that Job can end again before it gets a Pod.
+worthless, and it reads as ``due``. So does a person whose IDE was connected
+since the save began, or a child that works in the same Pod
+(``job_vm_final_save.nobody_else_wrote``). The record of a Job that was resumed
+stays until its next end, because that Job can end again before it gets a Pod.
 
 ``jobs.context.container_snapshot`` (:data:`CONTAINER_SNAPSHOT_KEY`) names the
 archive of a container whose files are stored beside the Job's own archive,
@@ -40,7 +42,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import UUID
 
-from orchestrator.services.job_vm_final_save import claim_digest, store_is_configured
+from orchestrator.services.job_vm_final_save import (
+    CONTAINER_WRITERS_SQL,
+    claim_digest,
+    nobody_else_wrote,
+    store_is_configured,
+    writers_digest,
+)
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
 from orchestrator.services.snapshot_service import (
     CaptureReport,
@@ -63,8 +71,8 @@ _LONGEST_PAUSE_SECONDS = 6 * 3600
 #: For what only an operator can change: an image that is not there, the limit.
 _LONGEST_PAUSE_FOR_THE_OPERATOR = 24 * 3600
 _SECONDS_BETWEEN_ROUNDS = 60
-#: After the store did not take a save, whichever job it was of.
-_STORE_PAUSE_SECONDS = 600
+#: After something that stops every save, whichever job it was found with.
+_PAUSE_OF_ALL_SECONDS = 600
 #: One save as a whole, beside the time that packing the files may take
 #: (``STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S``). The start of the Pod and the
 #: stop have limits of their own, minutes each. The upload and the read-back
@@ -73,6 +81,8 @@ _SAVE_LIMIT_SECONDS = 3600
 _TELL_AGAIN = timedelta(days=1)
 _A_CLAIM_IS_GONE_WITHIN = timedelta(hours=1)
 _NOT_READ_BACK = "the archive could not be read back"
+_SOMEBODY_WRITES = "an IDE connection or a child job could still write to it"
+_WENT_ON = "the job went on meanwhile"
 
 
 def job_final_save_enabled() -> bool:
@@ -168,8 +178,61 @@ async def lock_job(conn: Any, job_id: str) -> _LockedJob | None:
     return _LockedJob(row["status"], json_object(row["context"]), row["now"])
 
 
+@dataclass(frozen=True, slots=True)
+class SaveBegan:
+    """Who could write to a Job's volume when its save began."""
+
+    #: The Job's last claim by a worker or an agent.
+    claim: str | None
+    #: For ``nobody_else_wrote``. None when no Pod of the workspace is left:
+    #: then nobody else reaches the volume, whatever the records still say.
+    others: Mapping[str, Any] | None = None
+
+
+async def _other_writers(conn: Any, job_id: str) -> dict[str, Any]:
+    """In a statement of its own after :func:`lock_job`: an IDE connection that
+    was accepted while that waited for the lock is seen."""
+    return json_object(
+        await conn.fetchval(
+            f"SELECT {CONTAINER_WRITERS_SQL} FROM jobs WHERE id=$1", UUID(job_id)
+        )
+    )
+
+
+async def final_save_begins(pool: Any, job_id: str) -> SaveBegan:
+    """Before the capture at the end of a Job whose Pod is still there."""
+    async with pool.acquire() as conn:
+        began = await conn.fetchrow(
+            "SELECT context, extract(epoch FROM clock_timestamp())::float8 AS now, "
+            f"{CONTAINER_WRITERS_SQL} AS others FROM jobs WHERE id=$1",
+            UUID(job_id),
+        )
+    if began is None:
+        return SaveBegan(None, {})
+    return SaveBegan(
+        claim_digest(json_object(began["context"])),
+        {"began_at": began["now"], "others": writers_digest(began["others"])},
+    )
+
+
+async def forget_final_save(pool: Any, *, job_id: str, pvc_uid: str) -> None:
+    """A Pod of an ended Job is captured once more: what an earlier try saved
+    does not free the volume if this one fails."""
+    async with pool.acquire() as conn, conn.transaction():
+        job = await lock_job(conn, job_id)
+        save = job.final_save if job is not None else None
+        if save is not None and (save.state, save.pvc_uid) == ("saved", pvc_uid):
+            again = FinalSave("due", pvc_uid, save.runtime_incarnation)
+            await _write(conn, job_id, job, again)
+
+
 async def _write(
-    conn: Any, job_id: str, job: _LockedJob, save: FinalSave, **more: Any
+    conn: Any,
+    job_id: str,
+    job: _LockedJob,
+    save: FinalSave,
+    others: Mapping[str, Any] | None = None,
+    **more: Any,
 ) -> None:
     stored = json_object(job.context.get(FINAL_SAVE_KEY))
     same = stored.get("state") == "due" and save.is_of(
@@ -187,6 +250,7 @@ async def _write(
         "warned_at": save.warned_at,
         "claim": claim_digest(job.context),
         "since": (stored.get("since") if same else None) or job.now.isoformat(),
+        **(others or {}),
     }
     await conn.execute(
         "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb) || $2::jsonb "
@@ -221,27 +285,21 @@ async def volume_delete_allowed(
             return "retry"
         save = job.final_save
         same = save is not None and save.is_of(pvc_uid, runtime_incarnation)
+        record = json_object(job.context.get(FINAL_SAVE_KEY))
         if same and save.state == "saved":
-            return "saved"
+            if "began_at" not in record or nobody_else_wrote(
+                record, await _other_writers(conn, job_id)
+            ):
+                return "saved"
+            save = replace(save, state="due")
         waits = save is not None and (save.state, save.pvc_uid) == ("due", pvc_uid)
         if not store_configured and not waits:
             return "delete"
-        written = json_object(job.context.get(FINAL_SAVE_KEY)).get("state")
-        if not (same and written == "due"):
+        if not (same and record.get("state") == "due"):
             await _write(
                 conn, job_id, job, FinalSave("due", pvc_uid, runtime_incarnation)
             )
         return "keep"
-
-
-async def last_claim(pool: Any, job_id: str) -> str | None:
-    """The Job's last claim by a worker or an agent, for ``began_after`` of
-    :func:`record_final_save`."""
-    async with pool.acquire() as conn:
-        context = await conn.fetchval(
-            "SELECT context FROM jobs WHERE id=$1", UUID(job_id)
-        )
-    return claim_digest(json_object(context))
 
 
 async def record_final_save(
@@ -251,30 +309,36 @@ async def record_final_save(
     pvc_uid: str,
     runtime_incarnation: str | None,
     checksum_sha256: str,
-    began_after: str | None | Literal[False] = False,
+    began: SaveBegan | None = None,
     generation: str | None = None,
-) -> bool:
+) -> str | None:
     """Record that the files on the claim, as this Pod left them, are in the
     store under ``checksum_sha256``. The caller has read that archive back.
 
-    False, and nothing is written, when the Job has not ended, when it was
-    claimed since the capture began (``began_after``: :func:`last_claim` before
-    it), or when the record speaks of another Pod than the Job's present one.
+    None when that is done, otherwise why not, and nothing is written: the Job
+    has not ended, it was claimed or somebody else could write since the save
+    ``began``, or the record speaks of another Pod than the Job's present one.
     ``generation`` names the archive under ``history/`` that holds them, when
     it is not the Job's own.
     """
+    others = began.others if began is not None else None
     async with pool.acquire() as conn, conn.transaction():
         job = await lock_job(conn, job_id)
-        if job is None or not job.ended:
-            return False
-        claim = claim_digest(job.context)
-        if began_after is not False and began_after != claim:
-            return False
+        if (
+            job is None
+            or not job.ended
+            or (began is not None and began.claim != claim_digest(job.context))
+        ):
+            return _WENT_ON
         stored = job.final_save
         if stored is not None and not stored.is_of(pvc_uid, runtime_incarnation):
             workspace = json_object(job.context.get("workspace_container"))
             if workspace.get("_runtime_incarnation") != runtime_incarnation:
-                return False
+                return _WENT_ON
+        if others is not None and not nobody_else_wrote(
+            others, await _other_writers(conn, job_id)
+        ):
+            return _SOMEBODY_WRITES
         more = {}
         if generation is not None:
             more[CONTAINER_SNAPSHOT_KEY] = {
@@ -287,9 +351,10 @@ async def record_final_save(
             job_id,
             job,
             FinalSave("saved", pvc_uid, runtime_incarnation, checksum_sha256),
+            others,
             **more,
         )
-        return True
+        return None
 
 
 async def prove_and_record_final_save(
@@ -299,7 +364,7 @@ async def prove_and_record_final_save(
     job_id: str,
     pvc_uid: str,
     runtime_incarnation: str | None,
-    began_after: str | None,
+    began: SaveBegan,
     beside: bool,
     generation: str | None,
 ) -> str | None:
@@ -309,6 +374,12 @@ async def prove_and_record_final_save(
 
     ``beside``: the archive is ``history/<generation>/``, not the Job's own.
     """
+    if began.others is not None:
+        # Asked again at the record. Here it spares the end the read-back.
+        async with pool.acquire() as conn:
+            now = await _other_writers(conn, job_id)
+        if not nobody_else_wrote(began.others, now):
+            return _SOMEBODY_WRITES
     if beside:
         checksum = generation and await snapshots.verified_history_checksum(
             job_id, generation, entity_type="jobs"
@@ -329,16 +400,15 @@ async def prove_and_record_final_save(
         )
         if proven is not True:
             return f"{_NOT_READ_BACK}: {why}"
-    recorded = await record_final_save(
+    return await record_final_save(
         pool,
         job_id=job_id,
         pvc_uid=pvc_uid,
         runtime_incarnation=runtime_incarnation,
         checksum_sha256=str(checksum),
-        began_after=began_after,
+        began=began,
         generation=generation if beside else None,
     )
-    return None if recorded else "the job went on meanwhile"
 
 
 async def saved_archive_is_there(pool: Any, snapshots: Any, *, job_id: str) -> bool:
@@ -406,14 +476,16 @@ async def record_final_save_failure(
     longest_pause: int = _LONGEST_PAUSE_SECONDS,
     over_limit_bytes: int | None = None,
     counts: bool = True,
+    tell: bool | None = None,
 ) -> FinalSave | None:
     """Count a failed save of the ``due`` pair; the next one waits 1, 2, 4
     minutes and so on, at most ``longest_pause``, without an end. With
     ``over_limit_bytes`` it waits for a larger limit, and the longest pause at
     once. Without ``counts`` nothing was tried, and the reason is only kept.
 
-    The first failure is a WARNING in the log, and then one a day. None: the
-    Job goes on, or its record is of something else by now.
+    The first failure is a WARNING in the log, and then one a day, unless
+    ``tell`` says whether this one is. None: the Job goes on, or its record is
+    of something else by now.
     """
     async with pool.acquire() as conn, conn.transaction():
         job = await lock_job(conn, job_id)
@@ -424,7 +496,8 @@ async def record_final_save_failure(
             or not save.is_of(pvc_uid, runtime_incarnation)
         ):
             return None
-        tell = _tells_again(save.warned_at, job.now)
+        if tell is None:
+            tell = _tells_again(save.warned_at, job.now)
         failed = replace(
             save,
             last_error=error,
@@ -614,8 +687,8 @@ class _NotSaved:
     #: Only an operator can change it.
     for_the_operator: bool = False
     over_limit_bytes: int | None = None
-    #: The next save waits, whichever job it is of.
-    store_refused: bool = False
+    #: What stops every save, not only the one of this job: they all wait.
+    stops_all: Literal["store", "cluster", "image"] | None = None
     #: The files, or the Pod for them, were tried.
     counts: bool = True
 
@@ -635,8 +708,9 @@ class JobFinalSaveService:
         self._running: set[str] = set()
         self._choosing = asyncio.Lock()
         # Of time.monotonic().
-        self._store_is_asked_again_at = 0.0
+        self._all_wait_until = 0.0
         self._waiting_is_told_at = 0.0
+        self._stop_is_told_at: dict[str, float] = {}
 
     async def run(self, shutdown_event: asyncio.Event) -> None:
         """Two places that make one save after the other, and :meth:`tidy`
@@ -664,7 +738,7 @@ class JobFinalSaveService:
                 limit_bytes=_snapshot_archive_max_bytes(),
             )
             # Asked last: the other place may have found out meanwhile.
-            if job_id is None or time.monotonic() < self._store_is_asked_again_at:
+            if job_id is None or time.monotonic() < self._all_wait_until:
                 return None
             self._running.add(job_id)
         try:
@@ -684,7 +758,15 @@ class JobFinalSaveService:
     async def _remove_left_over_pods(self) -> None:
         """A restart can leave the Pod of a save. The next save of its Job
         removes it; this removes the ones that no save will come for."""
-        for job_id in await self._provisioner.list_job_save_pods():
+        try:
+            left_over = await self._provisioner.list_job_save_pods()
+        except Exception as error:
+            # What it means for the saves is told by them.
+            logger.info(
+                "The Pods that save ended jobs could not be listed: %s", _short(error)
+            )
+            return
+        for job_id in left_over:
             job = await self._db.get_job(job_id)
             save = final_save_from_context((job or {}).get("context"))
             if job_id not in self._running and (
@@ -707,22 +789,36 @@ class JobFinalSaveService:
         if time.monotonic() < self._waiting_is_told_at:
             return
         async with self._db.acquire() as conn:
-            waiting = await conn.fetch(
-                "SELECT id, context->$1->>'since' AS since, "
-                "context->$1->>'last_error' AS why, count(*) OVER () AS jobs "
-                "FROM jobs WHERE context ? $1 AND context->$1->>'state'='due' "
-                "AND context->$1->>'last_error' IS NOT NULL "
-                "AND status::text = ANY($2::text[]) "
-                "ORDER BY (context->$1->>'since')::timestamptz LIMIT 1",
+            # The oldest that failed; while nothing is saved, the oldest.
+            oldest = await conn.fetchrow(
+                "WITH due AS (SELECT id, context->$1->>'since' AS since, "
+                "context->$1->>'last_error' AS why FROM jobs WHERE context ? $1 "
+                "AND context->$1->>'state'='due' AND status::text = ANY($2::text[])) "
+                "SELECT *, count(*) OVER () AS jobs, count(why) OVER () AS failed "
+                "FROM due ORDER BY $3 AND why IS NULL, since::timestamptz LIMIT 1",
                 FINAL_SAVE_KEY,
                 sorted(ENDED_JOB_STATUSES),
+                self._saves,
             )
         self._waiting_is_told_at = time.monotonic() + _TELL_AGAIN.total_seconds()
-        for oldest in waiting:
+        if oldest is None:
+            return
+        if not self._saves:
             logger.warning(
-                "The files of %d ended jobs could not be saved so far, and their "
-                "volumes are kept. The oldest waits since %s: job %s (%s)",
+                "JOB_FINAL_SAVE_ENABLED is off: %d ended jobs wait for the save of "
+                "their files, and their volumes are kept. The oldest waits since "
+                "%s: job %s",
                 oldest["jobs"],
+                oldest["since"],
+                oldest["id"],
+            )
+        elif oldest["failed"]:
+            logger.warning(
+                "%d ended jobs wait for the save of their files, and their volumes "
+                "are kept. For %d of them it was tried and failed. The oldest of "
+                "these waits since %s: job %s (%s)",
+                oldest["jobs"],
+                oldest["failed"],
                 oldest["since"],
                 oldest["id"],
                 oldest["why"],
@@ -760,8 +856,12 @@ class JobFinalSaveService:
                     save.pvc_uid,
                 )
             return "not_needed"
-        if failure.store_refused:
-            self._store_is_asked_again_at = time.monotonic() + _STORE_PAUSE_SECONDS
+        if (
+            failure.stops_all is None
+            and failure.over_limit_bytes is None
+            and not await self._cluster_answers()
+        ):
+            failure = replace(failure, stops_all="cluster", counts=False)
         recorded = await record_final_save_failure(
             self._db,
             job_id=job_id,
@@ -773,9 +873,36 @@ class JobFinalSaveService:
             else _LONGEST_PAUSE_SECONDS,
             over_limit_bytes=failure.over_limit_bytes,
             counts=failure.counts,
+            tell=failure.stops_all and self._pause_all(failure),
         )
         # A person resumed or deleted the Job meanwhile.
         return "not_needed" if recorded is None else "failed"
+
+    def _pause_all(self, failure: _NotSaved) -> bool:
+        """What stops every save would say so with each job that finds out.
+        True for the first one in a day."""
+        now = time.monotonic()
+        self._all_wait_until = now + _PAUSE_OF_ALL_SECONDS
+        logger.info(
+            "The saves of ended jobs pause for %d minutes: %s",
+            _PAUSE_OF_ALL_SECONDS / 60,
+            failure.why,
+        )
+        tell = now >= self._stop_is_told_at.get(str(failure.stops_all), now)
+        if tell:
+            self._stop_is_told_at[str(failure.stops_all)] = (
+                now + _TELL_AGAIN.total_seconds()
+            )
+        return tell
+
+    async def _cluster_answers(self) -> bool:
+        """Asked after a failure: one claim that was changed by hand cannot be
+        read either, and it must not hold up the others."""
+        try:
+            await self._provisioner.list_job_save_pods()
+        except Exception:
+            return False
+        return self._provisioner.is_available
 
     async def _let_go(
         self, owner: WorkspaceOwner, save: FinalSave
@@ -821,7 +948,7 @@ class JobFinalSaveService:
         # No Pod is started for a store that would not take its files.
         why = await self._store_refuses(owner.id)
         if why is not None:
-            return _NotSaved(why, store_refused=True, counts=False)
+            return _NotSaved(why, stops_all="store", counts=False)
         seconds = _SAVE_LIMIT_SECONDS + snapshot_limit_seconds(
             "STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S"
         )
@@ -881,7 +1008,8 @@ class JobFinalSaveService:
         stopped = await quiesce_job_workspace(**address)
         if not stopped.ok:
             return _NotSaved(f"its Pod could not be prepared: {stopped.reason}")
-        began_after = claim_digest(context)
+        # Its Pod was started when none of the workspace was left.
+        began = SaveBegan(claim_digest(context))
         beside = _another_place_has_the_archive(context, save.pvc_uid)
         report = CaptureReport()
 
@@ -895,7 +1023,7 @@ class JobFinalSaveService:
                 and due is not None
                 and due.state == "due"
                 and due.is_of(save.pvc_uid, save.runtime_incarnation)
-                and claim_digest(now) == began_after
+                and claim_digest(now) == began.claim
             )
 
         captured = await self._snapshots.capture_vm_snapshot(
@@ -920,13 +1048,14 @@ class JobFinalSaveService:
             job_id=owner.id,
             pvc_uid=save.pvc_uid,
             runtime_incarnation=save.runtime_incarnation,
-            began_after=began_after,
+            began=began,
             beside=beside,
             generation=report.generation,
         )
         if why is None:
             return None
-        return _NotSaved(why, store_refused=why.startswith(_NOT_READ_BACK))
+        not_there = why.startswith(_NOT_READ_BACK)
+        return _NotSaved(why, stops_all="store" if not_there else None)
 
     async def _not_captured(self, pod: Any, report: CaptureReport) -> _NotSaved:
         if report.over_limit_bytes is not None:
@@ -945,7 +1074,7 @@ class JobFinalSaveService:
         why = "its files could not be copied to the snapshot store"
         if report.error:
             why = f"{why}: {report.error[:500]}"
-        return _NotSaved(why, store_refused=report.store_refused)
+        return _NotSaved(why, stops_all="store" if report.store_refused else None)
 
     async def _remove_pod(self, owner: WorkspaceOwner) -> None:
         try:
@@ -987,11 +1116,13 @@ def _another_place_has_the_archive(context: Mapping[str, Any], pvc_uid: str) -> 
 
 
 def _failure(error: Exception) -> _NotSaved:
-    from orchestrator.services.container_provisioner import WorkspaceImagePullError
-
-    return _NotSaved(
-        _short(error), for_the_operator=isinstance(error, WorkspaceImagePullError)
+    from orchestrator.services.container_provisioner import (
+        InstallationImagePullError,
     )
+
+    if isinstance(error, InstallationImagePullError):
+        return _NotSaved(_short(error), for_the_operator=True, stops_all="image")
+    return _NotSaved(_short(error))
 
 
 def _short(error: BaseException) -> str:

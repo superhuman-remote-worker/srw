@@ -139,8 +139,9 @@ from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
 from orchestrator.services.job_final_save import (
     claim_was_never_used,
     drop_final_save,
+    final_save_begins,
     final_save_from_context,
-    last_claim,
+    forget_final_save,
     last_pod_on_claim,
     lock_job,
     prove_and_record_final_save,
@@ -274,6 +275,10 @@ class WorkspaceRuntimeAuthorityError(RuntimeError):
 
 class WorkspaceImagePullError(RuntimeError):
     """A custom workspace image could not be pulled within its budget."""
+
+
+class InstallationImagePullError(WorkspaceImagePullError):
+    """It is the installation's own workspace image: whoever needs it waits."""
 
 
 class WorkspaceContainerExitedError(RuntimeError):
@@ -10663,12 +10668,17 @@ class ContainerProvisioner:
                 ),
             )
             pod_uid = str(created.metadata.uid)
-        pod_ip = await self._wait_for_ready(
-            name,
-            pull_image=profile.image,
-            fail_on_exited_container=True,
-            stop_when_gone=True,
-        )
+        try:
+            pod_ip = await self._wait_for_ready(
+                name,
+                pull_image=profile.image,
+                fail_on_exited_container=True,
+                stop_when_gone=True,
+            )
+        except WorkspaceImagePullError as error:
+            if profile.image == self._workspace_image:
+                raise InstallationImagePullError(str(error)) from error
+            raise
         if not pod_ip:
             raise WorkspaceRuntimeAuthorityError(
                 "its Pod did not become ready or was removed"
@@ -14425,7 +14435,7 @@ class ContainerProvisioner:
             and strict_terminal_snapshot
             and self._db is not None
         )
-        began_after = await last_claim(self._db, owner.id) if saves_a_volume else None
+        began = await final_save_begins(self._db, owner.id) if saves_a_volume else None
         if require_snapshot:
             if (
                 not strict_terminal_snapshot
@@ -14520,6 +14530,9 @@ class ContainerProvisioner:
                     report = CaptureReport()
                     if saves_a_volume:
                         capture_kwargs["report"] = report
+                        await forget_final_save(
+                            self._db, job_id=owner.id, pvc_uid=str(identity.pvc_uid)
+                        )
                     if terminal_snapshot_generation is not None:
                         capture_kwargs.update(
                             {
@@ -14664,7 +14677,7 @@ class ContainerProvisioner:
         ):
             return False
 
-        if saves_a_volume and files_saved and intent.get("pvc_uid") is not None:
+        if began and files_saved and intent.get("pvc_uid") is not None:
             # The intent names the claim this Pod ran on, which need not be
             # the one that has its name now.
             why = await prove_and_record_final_save(
@@ -14673,7 +14686,7 @@ class ContainerProvisioner:
                 job_id=owner.id,
                 pvc_uid=str(intent["pvc_uid"]),
                 runtime_incarnation=str(identity.pod_uid),
-                began_after=began_after,
+                began=began,
                 beside=history_only,
                 generation=saved_generation,
             )

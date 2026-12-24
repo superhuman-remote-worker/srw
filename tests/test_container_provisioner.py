@@ -8445,9 +8445,12 @@ class TestWorkspaceNamedResourceAuthority:
         """What the end of a job records about its volume needs PostgreSQL:
         ``test_job_final_save_real_postgres.py``. Here: that it is asked."""
         from orchestrator.services import container_provisioner as module
+        from orchestrator.services.job_final_save import SaveBegan
 
         saves = AsyncMock(return_value=None)
-        monkeypatch.setattr(module, "last_claim", AsyncMock(return_value="a-claim"))
+        began = AsyncMock(return_value=SaveBegan("a-claim", {}))
+        monkeypatch.setattr(module, "final_save_begins", began)
+        monkeypatch.setattr(module, "forget_final_save", AsyncMock())
         monkeypatch.setattr(module, "prove_and_record_final_save", saves)
         return saves
 

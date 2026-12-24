@@ -58,16 +58,23 @@ _VM_NAME = (
     "{0}.context->'vm'->>'ssh_host')"
 )
 
-#: Who else can have changed the files of the VM of ``jobs``, for a SELECT from
-#: ``jobs``. A person's access ends with its lease, also when it is closed later.
-#: A child works in its parent's VM under a claim of its own.
-OTHER_WRITERS_SQL = f"""(SELECT jsonb_build_object(
+
+_RUNS = "child.status NOT IN ('completed','failed','cancelled')"
+
+
+def _other_writers_sql(leases: str, is_there_too: str, runs: str = _RUNS) -> str:
+    """Who else can have changed the files of the workspace of ``jobs``, for a
+    SELECT from ``jobs``. A person's access ends with its lease in the table
+    ``leases``, also when it is closed later. A child works in its parent's
+    workspace under a claim of its own: one that inherits it, and one for which
+    ``is_there_too`` holds. It can still write while ``runs`` holds."""
+    return f"""(SELECT jsonb_build_object(
     'access_until', (
         SELECT extract(epoch FROM max(LEAST(lease.closed_at,lease.expires_at)))::float8
-        FROM vm_idle_access_leases lease
+        FROM {leases} lease
         WHERE lease.owner_kind='job' AND lease.owner_id=jobs.id),
     'running', COALESCE(bool_or(
-        child.status NOT IN ('completed','failed','cancelled')), FALSE),
+        {runs}), FALSE),
     'claims', COALESCE(jsonb_agg(
         jsonb_build_array(child.id,
             child.context->'{WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY}')
@@ -77,7 +84,22 @@ OTHER_WRITERS_SQL = f"""(SELECT jsonb_build_object(
     FROM jobs child
     WHERE child.parent_job_id=jobs.id
       AND (child.context->>'inherits_parent_workspace'='true'
-           OR {_VM_NAME.format("child")}={_VM_NAME.format("jobs")}))"""
+           OR {is_there_too}))"""
+
+
+#: In the VM of a Job.
+OTHER_WRITERS_SQL = _other_writers_sql(
+    "vm_idle_access_leases",
+    f"{_VM_NAME.format('child')}={_VM_NAME.format('jobs')}",
+)
+#: In its container (``job_final_save``). A Cancel ends the children first, and
+#: who works on one learns of that later than the row says it.
+CONTAINER_WRITERS_SQL = _other_writers_sql(
+    "workspace_access_leases",
+    "child.context->>'provisions_parent_workspace'=jobs.id::text",
+    f"{_RUNS} OR (child.status<>'completed' "
+    "AND child.updated_at>clock_timestamp()-interval '10 minutes')",
+)
 
 
 def _object(value: Any) -> dict[str, Any]:
@@ -119,20 +141,33 @@ def _is_whole_vm_save(snapshot: Mapping[str, Any]) -> bool:
     )
 
 
+def writers_digest(others: Any) -> str:
+    """The claims of the Jobs that work in the same workspace."""
+    return _digest(_object(others).get("claims") or [])
+
+
+def nobody_else_wrote(mark: Mapping[str, Any], others: Any) -> bool:
+    """Whether nobody of ``others`` (:func:`_other_writers_sql`) can have
+    changed a file since the save of ``mark`` began."""
+    others = _object(others)
+    access_until = others.get("access_until")
+    return (
+        mark.get("others") == writers_digest(others)
+        and not others.get("running")
+        and (access_until is None or access_until < (mark.get("began_at") or 0))
+    )
+
+
 def job_vm_is_saved(context: Mapping[str, Any], others: Any = None) -> bool:
     """True when the present save holds everything that was done in this VM."""
     mark = _object(_object(context.get("vm")).get(FINAL_SAVE_KEY))
     snapshot = _object(context.get("snapshot"))
-    others = _object(others)
-    access_until = others.get("access_until")
     return (
         mark.get("version") == 1
         and _is_whole_vm_save(snapshot)
         and mark.get("saved_at") == snapshot["created_at"]
         and mark.get("claim") == claim_digest(context)
-        and mark.get("others") == _digest(others.get("claims") or [])
-        and not others.get("running")
-        and (access_until is None or access_until < (mark.get("began_at") or 0))
+        and nobody_else_wrote(mark, others)
     )
 
 
@@ -375,7 +410,7 @@ async def save_job_vm(
         mark = {
             "version": 1,
             "claim": claim_digest(context),
-            "others": _digest(_object(seen["others"]).get("claims") or []),
+            "others": writers_digest(seen["others"]),
             "began_at": seen["now"],
         }
         await _write_mark(conn, job_id, {**mark, "saved_at": None, "token": token})
