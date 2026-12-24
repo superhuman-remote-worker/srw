@@ -1550,6 +1550,34 @@ async def test_a_job_that_stood_still_without_vm_and_disk_stops(db, monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True], ids=["waits", "cancelled"])
+@pytest.mark.parametrize("says", ["silent", "stops"])
+@pytest.mark.parametrize("disk", ["goes", "stays"])
+async def test_a_person_can_delete_a_job_whose_old_recovery_is_open(
+    db, monkeypatch, disk, says, cancelled
+):
+    """The page says that Delete gives the files up, so it has to end."""
+    owner, controller, guest, dispatcher = await _left_open(db, monkeypatch, disk=disk)
+    guest.says = says
+    if disk == "goes":
+        await _for(600, dispatcher)
+        page = await _page(db, owner)
+        assert page == vm_provisioning_cleanup.VM_CANNOT_BE_REPLACED
+    assert await _open_admissions(db, owner) == [(OLD_RECOVERY, None)]
+    if cancelled:
+        assert await db.cancel_job(str(owner))
+
+    waited = await _ticks_until(
+        _person_deletes(db, monkeypatch, controller, owner), dispatcher
+    )
+
+    # A guest that stops needs one click. Of the other the stop must be proven.
+    assert waited <= (0 if says == "stops" else 900)
+    assert not controller.vm_present and not controller.disk_present
+    assert await _open_admissions(db, owner) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["cancelled", "another_vm", "child"])
 async def test_an_old_recovery_is_taken_over_only_as_it_was(db, monkeypatch, change):
     owner, controller, _guest, _dispatcher = await _left_open(db, monkeypatch)
