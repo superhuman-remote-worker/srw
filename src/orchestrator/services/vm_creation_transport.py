@@ -6,7 +6,11 @@ from copy import deepcopy
 import httpx
 
 from shared.vm_creation_issuance import canonical_configuration_digest
-from shared.vm_creation_retry import RETAINED_DISK_GONE, canonical_request_digest
+from shared.vm_creation_retry import (
+    PREVIOUS_VM_WAIT,
+    RETAINED_DISK_GONE,
+    canonical_request_digest,
+)
 from shared.vm_disk_size import quantity_bytes, resolved_disk_size
 from shared.vm_lifecycle_auth import (
     AUTH_FIELD,
@@ -208,6 +212,9 @@ async def replay_vm_creation(client, row: Mapping, *, secret: bytes) -> dict:
             }
         if status == "creation_pending":
             if reason == "capacity_wait":
+                # The controller adds the name of an older VM it waits for.
+                if result.get("waits_for_vm"):
+                    reason = PREVIOUS_VM_WAIT
                 return {"outcome": "capacity_wait", "reason": reason}
             if reason in {
                 "golden_wait",

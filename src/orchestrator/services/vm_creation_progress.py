@@ -6,7 +6,7 @@ import json
 import os
 from uuid import UUID
 
-from shared.vm_creation_retry import RETAINED_DISK_GONE
+from shared.vm_creation_retry import PREVIOUS_VM_WAIT, RETAINED_DISK_GONE
 
 
 _MESSAGES = {
@@ -14,6 +14,7 @@ _MESSAGES = {
     "creation_configuration_unproven": "VM creation paused because its configuration could not be verified.",
     "capacity_wait": "Waiting for VM capacity.",
     "controller_count_wait": "Waiting for the VM controller count limit.",
+    PREVIOUS_VM_WAIT: "Waiting for the previous VM of this workspace to shut down.",
     "resource_wait": "Waiting for VM workspace resources.",
     "resource_unavailable": "VM resource admission could not be verified.",
     "golden_wait": "Waiting for the VM base disk.",
@@ -115,6 +116,14 @@ def _owner_wait(raw, reason):
     if reason == "controller_count_wait":
         return {
             "kind": "count",
+            "since": None,
+            "size_nonfit": False,
+            "guest_vcpus": None,
+            "guest_memory_bytes": None,
+        }
+    if reason == PREVIOUS_VM_WAIT:
+        return {
+            "kind": "previous_vm",
             "since": None,
             "size_nonfit": False,
             "guest_vcpus": None,

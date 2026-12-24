@@ -1256,7 +1256,8 @@ class VMProvisioner:
             fresh: True (default) for a genuine (re)provision. False for a
                 deferred-create poll re-issue — the controller answered
                 ``waiting_golden`` (a shared golden image is importing) or
-                ``waiting_capacity`` (the cluster VM cap is full) or
+                ``waiting_capacity`` (the cluster VM cap is full, or the VM
+                before this one still shuts down) or
                 ``waiting_headscale`` (the mesh VPN is down, so a VM would be
                 unreachable), no VM exists yet, and the dispatcher re-sends
                 create as the poll. A poll must NOT reset the provision
@@ -2662,8 +2663,8 @@ class VMProvisioner:
     ) -> bool | None:
         """Whether every delete of this VM deletes its disk too.
 
-        None: the controller does not say it now. A VM that is gone, or is not
-        this one any more, takes nothing.
+        None: the controller does not say it now, or could not read the disk. A
+        VM that is gone, or is not this one any more, takes nothing.
         """
         generation = _provision_generation(identity.provision_generation)
         if generation is None:
@@ -3732,7 +3733,7 @@ class VMProvisioner:
         gone = probe.machine_absent and (
             probe.runtime_absence_known
             if probe.disposition == "absent"
-            else self._owns_disk(probe)
+            else self._owns_disk(probe) is not False
         )
         seen = probe.vmi_uid is not None or probe.identity.launcher_node is not None
         if (
@@ -3821,7 +3822,7 @@ class VMProvisioner:
         now = time.time()
         settle_s = _outside_stop_settle_s(marker)
         absent = probe.disposition == "absent"
-        stays = not absent and deleted_for_good and self._owns_disk(probe)
+        stays = not absent and deleted_for_good and self._owns_disk(probe) is not False
         gone = probe.machine_absent and (
             (absent and probe.runtime_absence_known) or stays
         )
@@ -3870,18 +3871,31 @@ class VMProvisioner:
         )
 
     @staticmethod
-    def _owns_disk(probe: _VMTeardownProbe) -> bool:
-        """Whether the disk may go with the VM, whatever its delete says."""
-        return not (vm_persistent_rootdisk_enabled() and probe.rootdisk_outlives_vm)
+    def _owns_disk(probe: _VMTeardownProbe) -> bool | None:
+        """Whether the disk goes with the VM, whatever its delete says.
+
+        None: nobody says it now. The disk may go then, so no delete is sent that
+        needs it to stay. But it is not known to go: nothing is recorded, and
+        nobody is told to do something about it.
+        """
+        if not vm_persistent_rootdisk_enabled():
+            return True
+        outlives = probe.rootdisk_outlives_vm
+        return None if outlives is None else not outlives
 
     def _report_owned_disk(
-        self, entity_type: str, entity_id: str, generation: str
+        self, entity_type: str, entity_id: str, generation: str, *, known: bool
     ) -> None:
         self._report_outside_stop(
             generation,
-            "owned",
+            "owned" if known else "disk_unread",
             "VM of %s %s does not answer. It is not deleted from outside, because "
-            "its disk may go with it: the clean-up stays open",
+            + (
+                "its disk may go with it: the clean-up stays open"
+                if known
+                else "nobody says now whether its disk stays without it: it is "
+                "asked again"
+            ),
             entity_type,
             entity_id,
         )
@@ -3933,10 +3947,14 @@ class VMProvisioner:
         if not off and not running_too:
             return unproven
         owns_disk = self._owns_disk(probe)
-        if owns_disk and not (off and deleted_for_good):
-            self._report_owned_disk(entity_type, entity_id, generation)
+        if owns_disk is not False and not (off and deleted_for_good):
+            self._report_owned_disk(
+                entity_type, entity_id, generation, known=owns_disk is True
+            )
             return VMTeardownResult(
-                "process_zero_unproven", False, by_hand=None if off else "stop"
+                "process_zero_unproven",
+                False,
+                by_hand="stop" if owns_disk and not off else None,
             )
         node = probe.identity.launcher_node
         if node is None:
@@ -3981,7 +3999,7 @@ class VMProvisioner:
                 entity_type, entity_id, generation, {_STOP_WITHOUT_GUEST_KEY: marker}
             ):
                 return unproven
-        if owns_disk:
+        if owns_disk is not False:
             return _outside_stop_wait(marker)
         accepted = await self._delete_vm_with_identity(
             entity_id,
@@ -4790,6 +4808,9 @@ class VMProvisioner:
             ):
                 if data.get(key) is not None:
                     updates[key] = data[key]
+            if updates["status"] == "waiting_capacity":
+                # The old VM of this name, or None: then the VM cap is full.
+                updates["waits_for_vm"] = data.get("waits_for_vm")
             response_generation = _provision_generation(
                 data.get("provision_generation")
             )
@@ -4875,6 +4896,13 @@ class VMProvisioner:
                 logger.info(
                     "VM create deferred (http): golden %s importing (%s %s)",
                     data.get("golden"),
+                    entity_type,
+                    job_id,
+                )
+            elif updates.get("waits_for_vm"):
+                logger.info(
+                    "VM create deferred (http): the older VM %s still shuts down (%s %s)",
+                    updates["waits_for_vm"],
                     entity_type,
                     job_id,
                 )

@@ -116,6 +116,8 @@ VM_NAMESPACE = os.environ.get("VM_NAMESPACE", "agent-vms")
 ORCHESTRATOR_URL = os.environ.get("ORCHESTRATOR_URL", "").strip()
 VM_DEFAULT_NETWORK_TIER = os.environ.get("VM_DEFAULT_NETWORK_TIER", "").strip()
 VM_MAX_CONCURRENT = max(0, int(os.environ.get("VM_MAX_CONCURRENT", "0")))
+# How long a deleted VM may keep its name before that is worth a warning.
+LATE_SHUTDOWN_S = 600
 VM_NODE_SELECTOR = json.loads(os.environ.get("VM_NODE_SELECTOR", "{}") or "{}")
 VM_TOLERATIONS = json.loads(os.environ.get("VM_TOLERATIONS", "[]") or "[]")
 if not isinstance(VM_NODE_SELECTOR, dict) or not all(
@@ -669,6 +671,15 @@ def _created_at(value: object) -> str | None:
     return made if isinstance(made, str) and made else None
 
 
+def _seconds_since(moment: str) -> float | None:
+    """The age of a time as the Kubernetes API spells it, None if it is none."""
+    try:
+        then = datetime.fromisoformat(moment)
+        return (datetime.now(timezone.utc) - then).total_seconds()
+    except (ValueError, TypeError):
+        return None
+
+
 def _storage_volume_name(value: object, expected_name: str) -> str | None:
     """Return one volume name bound to the exact DV/PVC name."""
 
@@ -994,6 +1005,8 @@ class VMController:
     """Manages KubeVirt VM lifecycle via NATS commands."""
 
     _guest_stop_observer: GuestStopObserver | None = None
+    # The UIDs of deleted VMs, by name, that were named for not going away.
+    _late_shutdowns: dict[str, str] | None = None
 
     def __init__(self):
         self.nc = None  # NATS client (when transport includes nats)
@@ -2284,14 +2297,16 @@ class VMController:
     # payload. Both NATS and HTTP transports wrap these.
     # =========================================================================
 
-    async def _is_shutting_down(self, vm_name: str) -> bool:
-        """Whether a deleted VM still has this name.
+    async def _previous_vm_wait(self, vm_name: str) -> dict | None:
+        """The answer to a create while a deleted VM still has this name.
 
         KubeVirt frees it only when the guest is down: up to 180 s, and 30 s
-        more for the launcher.
+        more for the launcher. On a lost node it can take for ever. Nothing ends
+        this wait; it is said once when it gets long.
         """
         from kubernetes.client.exceptions import ApiException
 
+        late = self._late_shutdowns = self._late_shutdowns or {}
         try:
             vm = await asyncio.to_thread(
                 self.k8s_client.get_namespaced_custom_object,
@@ -2305,8 +2320,25 @@ class VMController:
             if exc.status != 404:
                 # The create itself says when the name is taken.
                 log.warning("VM %s could not be read before its create", vm_name)
-            return False
-        return isinstance(_metadata_value(vm, "deletionTimestamp"), str)
+            vm = None
+        deleted_at = _metadata_value(vm, "deletionTimestamp")
+        if not isinstance(deleted_at, str):
+            late.pop(vm_name, None)
+            return None
+        log.info("VM %s waits: the one before it still shuts down", vm_name)
+        uid = str(_metadata_value(vm, "uid"))
+        if (
+            late.get(vm_name) != uid
+            and (_seconds_since(deleted_at) or 0) >= LATE_SHUTDOWN_S
+        ):
+            late[vm_name] = uid
+            log.warning(
+                "VM %s was deleted more than %d minutes ago and is still there. The "
+                "next VM of this name waits for it. Its node may be lost.",
+                vm_name,
+                LATE_SHUTDOWN_S // 60,
+            )
+        return {"status": "waiting_capacity", "waits_for_vm": vm_name}
 
     async def _capacity_wait(self, vm_name: str) -> dict | None:
         """Return waiting_capacity when no VM of this name can be made now.
@@ -2316,9 +2348,8 @@ class VMController:
         the lock for every other one.
         """
 
-        if await self._is_shutting_down(vm_name):
-            log.info("VM %s waits: the one before it still shuts down", vm_name)
-            return {"status": "waiting_capacity"}
+        if (wait := await self._previous_vm_wait(vm_name)) is not None:
+            return wait
         if VM_MAX_CONCURRENT == 0:
             return None
         response = await asyncio.to_thread(
@@ -5429,20 +5460,19 @@ class VMController:
 
     async def _rootdisk_outlives_vm(
         self, spec: object, vm_uid: str | None, name: str
-    ) -> bool:
-        """Whether this disk surely stays when its VM is deleted.
+    ) -> bool | None:
+        """Whether this disk stays when its VM is deleted. None: not known now.
 
         A disk from the VM's own template goes with it, also by a delete that
         asks to keep it. So does one that names the VM as its owner, and one
-        whose own delete only waits for the VM. What cannot be read may go too.
+        whose own delete only waits for the VM. A read that fails is neither:
+        the next one may say that the disk stays.
         """
         from kubernetes.client.exceptions import ApiException
 
-        if (
-            vm_uid is None
-            or not isinstance(spec, Mapping)
-            or spec.get("dataVolumeTemplates")
-        ):
+        if vm_uid is None or not isinstance(spec, Mapping):
+            return None
+        if spec.get("dataVolumeTemplates"):
             return False
         try:
             volume = await self._get_dv(name)
@@ -5470,7 +5500,7 @@ class VMController:
             log.warning(
                 "It is not known whether disk %s outlives its VM: %s", name, exc
             )
-            return False
+            return None
 
     async def _rootdisk_pvc_probe(
         self,

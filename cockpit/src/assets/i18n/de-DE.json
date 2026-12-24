@@ -1329,6 +1329,7 @@
     "kind": {
       "resource": "Wartet auf Ressourcen für diesen Workspace",
       "count": "Wartet auf die VM-Anzahlgrenze des Controllers",
+      "previous_vm": "Wartet, bis die vorherige VM dieses Workspaces heruntergefahren ist",
       "controller": "Wartet auf Antwort des VM-Controllers",
       "unknown": "Wartet; Kapazitätsquelle nicht verifizierbar"
     },

@@ -4414,6 +4414,7 @@ class VMIdleLifecycleStore:
         if (
             row["creation_reason"] in _CREATION_WAITS_FOR_A_MACHINE
             or vm.get("status") == "waiting_capacity"
+            and not vm.get("waits_for_vm")
         ):
             return WakeProgress("waiting_for_machine", NO_FREE_MACHINE)
         return WakeProgress("starting" if vm.get("vm_uid") else "no_vm", pending)

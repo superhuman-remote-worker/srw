@@ -2127,6 +2127,7 @@ async def test_a_creation_waits_while_the_old_vm_of_its_name_shuts_down(setup):
     result = await ctrl._do_create_serialized(payload)
 
     assert (result["status"], result["reason"]) == ("creation_pending", "capacity_wait")
+    assert result["waits_for_vm"] == name
     assert api.writes == [] and authority.row["effects"] == []
 
     del api.objects["VirtualMachine", name]

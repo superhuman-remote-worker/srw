@@ -21,6 +21,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     cleanup_intent_digest,
 )
 from shared.vm_creation_retry import (
+    PREVIOUS_VM_WAIT,
     RETAINED_DISK_GONE,
     canonical_request_digest,
     retry_delay_seconds,
@@ -1300,6 +1301,8 @@ class VMCreationRetryStore:
                         )
                     elif observation.get("reason") == "capacity_wait":
                         reason = "controller_count_wait"
+                    elif observation.get("reason") == PREVIOUS_VM_WAIT:
+                        reason = PREVIOUS_VM_WAIT
                 if outcome == "dependency_wait" and observation.get("reason") in (
                     "golden_wait",
                     "preparation_wait",

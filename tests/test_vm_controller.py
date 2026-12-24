@@ -376,6 +376,9 @@ spec:
                 first = await ctrl._do_create(again)
                 assert first["job_id"] == "sleepy"
                 assert first["status"] == "waiting_capacity"
+                # Not the count limit: it names the VM it waits for.
+                assert first["waits_for_vm"] == "agent-vm-sleepy"
+                assert "max_concurrent_vms" not in first
                 assert (
                     vm_provisioning_decision(
                         first,
@@ -402,6 +405,30 @@ spec:
 
             clock[0] = 180.0
             assert (await ctrl._do_create(again))["status"] == "created"
+
+    @pytest.mark.asyncio
+    async def test_a_vm_that_does_not_finish_its_shutdown_is_named_once(self, caplog):
+        ctrl = _make_controller(headscale_available=False)
+        metadata = {"name": "agent-vm-one", "uid": "old-vm"}
+        ctrl.k8s_client.get_namespaced_custom_object.return_value = {
+            "metadata": metadata
+        }
+
+        async def warnings(minutes, uid="old-vm"):
+            asked = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+            metadata["deletionTimestamp"] = asked.strftime("%Y-%m-%dT%H:%M:%SZ")
+            metadata["uid"] = uid
+            caplog.clear()
+            for _ in range(3):
+                wait = await ctrl._capacity_wait("agent-vm-one")
+                assert wait["waits_for_vm"] == "agent-vm-one"
+            return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+        assert await warnings(9) == []
+        [said] = await warnings(11)
+        assert "agent-vm-one" in said and "10 minutes" in said
+        assert await warnings(60) == []
+        assert len(await warnings(11, uid="the-next-one")) == 1
 
     @pytest.mark.asyncio
     async def test_a_name_that_cannot_be_read_does_not_stop_a_create(self):
@@ -5510,7 +5537,7 @@ class TestLifecycleIdentityGeneration:
             ({}, True),
             ({"dataVolumeTemplates": []}, True),
             ({"dataVolumeTemplates": [{"metadata": {"name": "disk"}}]}, False),
-            (None, False),
+            (None, None),
         ],
         ids=["standalone", "empty", "owned", "unreadable"],
     )
@@ -5575,14 +5602,15 @@ class TestLifecycleIdentityGeneration:
                 False,
             ),
             ({"deletionTimestamp": "2026-12-24T00:00:00Z"}, False),
-            (_FakeApiException(status=500, body="etcd"), False),
-            (RuntimeError("no answer"), False),
+            # No answer: the next read may say that it stays.
+            (_FakeApiException(status=500, body="etcd"), None),
+            (RuntimeError("no answer"), None),
             # Nothing is there that could go with the VM.
             (_FakeApiException(status=404, body=""), True),
         ],
         ids=["another_owner", "vm_owns_it", "being_deleted", "error", "lost", "gone"],
     )
-    async def test_a_disk_outlives_its_vm_only_when_that_is_sure(
+    async def test_what_the_status_says_about_a_disk_and_its_vm(
         self, controller, which, what, outlives
     ):
         """The VM's own template is not the only way to lose the disk with it."""

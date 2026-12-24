@@ -19,6 +19,8 @@ from uuid import UUID
 VM_CREATION_RETRY_PROTOCOL = 1
 # The one refusal of the controller that asking again cannot change.
 RETAINED_DISK_GONE = "retained_disk_changed"
+# A deleted VM still has the name of the one to create.
+PREVIOUS_VM_WAIT = "previous_vm_wait"
 
 _REFUSALS = (
     ("deadline_valid", "job_admission_expired"),

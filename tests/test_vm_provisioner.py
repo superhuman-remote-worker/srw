@@ -5,6 +5,7 @@ Tests cover explicit VM mode selection and the external/HTTP lifecycle paths.
 
 import asyncio
 import json
+import logging
 import os
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1181,7 +1182,9 @@ class TestCreateVm:
         assert "active_pod_uid" not in created_updates
 
     @pytest.mark.asyncio
-    async def test_http_create_forwards_waiting_capacity(self, provisioner_disabled):
+    async def test_http_create_forwards_waiting_capacity(
+        self, provisioner_disabled, caplog
+    ):
         response = MagicMock()
         response.raise_for_status = MagicMock()
         response.json.return_value = {
@@ -1209,6 +1212,27 @@ class TestCreateVm:
         updates = provisioner_disabled._set_vm_context.await_args_list[-1].args[1]
         assert updates["running_vms"] == 4
         assert updates["max_concurrent_vms"] == 4
+        assert updates["waits_for_vm"] is None
+
+        # The wait for an older VM of the same name is not one for capacity.
+        response.json.return_value = {
+            "status": "waiting_capacity",
+            "waits_for_vm": "agent-vm-job-capacity",
+        }
+        caplog.set_level(logging.INFO, logger="orchestrator.services.vm_provisioner")
+        caplog.clear()
+        await provisioner_disabled._create_http(
+            job_id="job-capacity",
+            agent_config="worker_base",
+            vm_image=None,
+            cpu_cores=8,
+            memory="16Gi",
+            description="",
+        )
+        updates = provisioner_disabled._set_vm_context.await_args_list[-1].args[1]
+        assert updates["waits_for_vm"] == "agent-vm-job-capacity"
+        assert "agent-vm-job-capacity still shuts down" in caplog.text
+        assert "capacity None" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_authenticated_create_durably_merges_controller_host_key_pin(
@@ -3027,7 +3051,9 @@ async def test_the_launcher_node_travels_signed_and_comes_back_as_seconds(
             "j1", PROVISION_GENERATION, **kwargs
         )
 
-    with patch.dict(os.environ, {"VM_MODE": "same-cluster"}):
+    with patch.dict(
+        os.environ, {"VM_MODE": "same-cluster", "VM_PERSISTENT_ROOTDISK": "true"}
+    ):
         answer.update(
             vm_uid="vm-uid", launcher_node={**node, "x": 1}, shutdown_grace_s=240
         )
@@ -3035,13 +3061,24 @@ async def test_the_launcher_node_travels_signed_and_comes_back_as_seconds(
         assert "launcher_node" not in get.sent
         assert present.identity.launcher_node == node
         assert present.shutdown_grace_s == 240
-        # Unless the controller says so, the disk may go with the VM. That it did
-        # not say it is kept apart: then nobody notes that the disk went.
+        # What the controller does not say, or could not read, is no answer.
         assert present.rootdisk_outlives_vm is None
-        assert provisioner_with_nats._owns_disk(present) is True
-        for said, outlives in ((True, True), (False, False), ("true", None)):
+        assert provisioner_with_nats._owns_disk(present) is None
+        identity = present.identity
+        for said, outlives, takes in (
+            (True, True, False),
+            (False, False, True),
+            (None, None, None),
+            ("true", None, None),
+        ):
             answer["rootdisk_outlives_vm"] = said
             assert (await probe()).rootdisk_outlives_vm is outlives
+            assert (
+                await provisioner_with_nats.vm_takes_its_disk("j1", identity) is takes
+            )
+        # Without persistent disks every disk goes with its VM.
+        with patch.dict(os.environ, {"VM_PERSISTENT_ROOTDISK": "false"}):
+            assert provisioner_with_nats._owns_disk(present) is True
         # Silence is no "never ran".
         assert present.ran_before is True
         for said, ran in ((True, True), (False, False), ("false", True)):

@@ -1772,7 +1772,7 @@ async def test_a_vm_that_takes_its_disk_is_never_put_to_sleep(db, monkeypatch, c
 
     doubts = {
         owned: "disk_goes_with_vm",
-        an_old_controller: "disk_goes_with_vm",
+        an_old_controller: "disk_unconfirmed",
         no_answer: "disk_unconfirmed",
     }
     for doubt, reason in doubts.items():

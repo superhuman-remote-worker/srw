@@ -29,6 +29,7 @@ def progress(**changes):
     "reason,words",
     [
         ("capacity_wait", "capacity"),
+        ("previous_vm_wait", "previous vm"),
         ("golden_wait", "disk"),
         ("preparation_wait", "preparation"),
         ("headscale_wait", "network"),
@@ -68,6 +69,7 @@ def test_bounded_progress_and_safe_resume_advice(monkeypatch, reason, words):
     "reason,resource,expected",
     [
         ("controller_count_wait", None, "count"),
+        ("previous_vm_wait", None, "previous_vm"),
         ("controller_unavailable", None, "controller"),
         ("resource_wait", {"state": "waiting"}, "resource"),
         ("resource_wait", None, "unknown"),

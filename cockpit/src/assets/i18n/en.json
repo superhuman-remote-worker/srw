@@ -1329,6 +1329,7 @@
     "kind": {
       "resource": "Waiting for this workspace's resources",
       "count": "Waiting for the VM controller's count limit",
+      "previous_vm": "Waiting for the previous VM of this workspace to shut down",
       "controller": "Waiting for the VM controller to respond",
       "unknown": "Waiting; capacity source cannot be verified"
     },

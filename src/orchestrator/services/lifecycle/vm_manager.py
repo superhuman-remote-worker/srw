@@ -1628,7 +1628,10 @@ class VMInstanceManager:
                           WHERE retained.owner_kind='job' AND retained.owner_id=jobs.id
                             AND retained.provision_generation::text=jobs.context->'vm'->>'provision_generation'
                             AND retained.pvc_uid::text=jobs.context->'vm'->>'rootdisk_pvc_uid'
-                            AND retained.storage_disposition='retention_unknown')
+                            AND retained.storage_disposition='retention_unknown'
+                            -- Not one that gave its VM back to the ordinary end.
+                            AND NOT (retained.phase='superseded' AND retained.reason
+                                IS NOT DISTINCT FROM 'disk_goes_with_vm'))
                       AND ($3::uuid IS NULL OR id > $3::uuid)
                     ORDER BY id
                     LIMIT 100

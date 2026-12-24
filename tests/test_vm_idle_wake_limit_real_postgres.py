@@ -596,6 +596,36 @@ async def test_waiting_for_a_machine_is_no_attempt(db, monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("durable", [True, False])
+async def test_a_wake_behind_the_shutdown_of_an_older_vm_lacks_no_machine(
+    db, monkeypatch, durable
+):
+    job = await waking_job(db, monkeypatch)
+    source = await job.ask_for_vm()
+    if durable:
+        await db.execute(
+            "UPDATE vm_creation_retries SET reason='previous_vm_wait' "
+            "WHERE request_id=$1",
+            source["request_id"],
+        )
+    else:
+        await db.execute(
+            "UPDATE jobs SET context=jsonb_set(context,'{vm}',context->'vm' || "
+            '\'{"status":"waiting_capacity","waits_for_vm":"agent-vm-x"}\') '
+            "WHERE id=$1",
+            UUID(job.owner),
+        )
+    for _ in range(2):
+        await job.tick()
+    waiting = await job.operation()
+    assert (waiting["phase"], waiting["reason"], waiting["wake_attempt"]) == (
+        "waking",
+        "vm_start_pending",
+        0,
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("moment", ["after_the_look", "at_the_mark"])
 async def test_a_vm_ready_while_it_is_given_back(db, monkeypatch, moment):
     job = await waking_job(db, monkeypatch)

@@ -1089,8 +1089,10 @@ class CreationActuator:
             # Already-issued VM observation/adoption returned above. All paths
             # below would grant a fresh effect and require authoritative absence.
             _mark_creation_stage("prepublish_absence")
-            if await self.controller._is_shutting_down("agent-vm-" + row["job_id"]):
-                return {**pending, "reason": "capacity_wait"}
+            vm_name = "agent-vm-" + row["job_id"]
+            full = {**pending, "reason": "capacity_wait"}
+            if await self.controller._previous_vm_wait(vm_name):
+                return {**full, "waits_for_vm": vm_name}
             await self.require_vm_absent(row)
             _mark_creation_stage("configuration")
             resolved = resolve_creation_configuration(self.controller, request)
@@ -1099,8 +1101,8 @@ class CreationActuator:
             ] or not _resolved_configuration_matches_frozen(resolved, row):
                 raise CreationUnproven("creation_configuration_changed")
             _mark_creation_stage("capacity")
-            if await self.controller._capacity_wait("agent-vm-" + row["job_id"]):
-                return {**pending, "reason": "capacity_wait"}
+            if wait := await self.controller._capacity_wait(vm_name):
+                return {**full, "waits_for_vm": wait.get("waits_for_vm")}
             from shared.vm_creation_attachment import attachment_effect_kinds
             from vm_controller.creation_attachment import CreationAttachment
 

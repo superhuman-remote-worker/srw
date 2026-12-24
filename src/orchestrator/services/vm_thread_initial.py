@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from shared.vm_creation_issuance import canonical_configuration_digest
-from shared.vm_creation_retry import canonical_request_digest
+from shared.vm_creation_retry import PREVIOUS_VM_WAIT, canonical_request_digest
 
 from orchestrator.services.manifest_execution_snapshot import read_execution
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
@@ -333,7 +333,7 @@ async def initial_vm_startup_view(thread, *, store):
     if (
         row["state"] in {"queued", "reconciling"}
         and (
-            (nonquota and row["reason"] == "controller_count_wait")
+            (nonquota and row["reason"] in {"controller_count_wait", PREVIOUS_VM_WAIT})
             or (
                 not nonquota
                 and row["reason"] == "resource_wait"

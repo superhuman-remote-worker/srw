@@ -1116,6 +1116,13 @@ async def _preflight_job(
                     "Dispatcher: job %s waiting on workspace preparation",
                     job_id,
                 )
+            elif vm_decision == VM_CAPACITY_POLL and vm_ctx.get("waits_for_vm"):
+                logger.info(
+                    "Dispatcher: job %s waits until its older VM %s has shut down "
+                    "— polling",
+                    job_id,
+                    vm_ctx["waits_for_vm"],
+                )
             elif vm_decision == VM_CAPACITY_POLL:
                 logger.info(
                     "Dispatcher: job %s waiting on VM capacity (%s/%s) — polling",

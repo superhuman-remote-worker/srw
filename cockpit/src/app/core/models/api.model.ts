@@ -2684,7 +2684,7 @@ export interface VMCreationView {
   reason_code: string;
   message: string;
   wait?: {
-    kind: 'resource' | 'count' | 'controller' | 'unknown';
+    kind: 'resource' | 'count' | 'previous_vm' | 'controller' | 'unknown';
     since: string | null;
     size_nonfit: boolean;
     guest_vcpus: number | null;
