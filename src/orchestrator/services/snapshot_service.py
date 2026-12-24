@@ -3594,28 +3594,29 @@ class SnapshotService:
         best-effort — a prune failure must never undo an already-durable
         capture.
 
-        ``completion-`` and ``container-`` generations stay: later ones do not
-        replace them. The latter is the only copy of the container that a Job had
-        before its VM. They go with all others when the owner's period is over.
+        ``container-`` generations hold the container that a Job had before its
+        VM, and nothing else does. They are counted on their own, so that the
+        newest one always stays. ``completion-`` generations all stay: later ones
+        do not replace them. They go with the others when the owner's period is
+        over.
         """
         history_prefix = f"{prefix}/history/"
         paginator = self._s3.get_paginator("list_objects_v2")
         pages = paginator.paginate(Bucket=self._bucket, Prefix=history_prefix)
 
-        generations: set[str] = set()
+        generations: dict[bool, set[str]] = {False: set(), True: set()}
         for page in await _joined_blocking_call(lambda: list(pages)):
             for obj in page.get("Contents", []):
                 rest = obj["Key"][len(history_prefix) :]
                 generation = rest.split("/", 1)[0]
-                if generation and not generation.startswith(
-                    ("completion-", "container-")
-                ):
-                    generations.add(generation)
+                if generation and not generation.startswith("completion-"):
+                    generations[generation.startswith("container-")].add(generation)
 
-        if len(generations) <= keep:
-            return
-
-        stale = sorted(generations)[: len(generations) - keep]
+        stale = [
+            generation
+            for group in generations.values()
+            for generation in sorted(group, reverse=True)[keep:]
+        ]
         for generation in stale:
             for name in ("env.tar.zst", "manifest.json"):
                 key = f"{history_prefix}{generation}/{name}"

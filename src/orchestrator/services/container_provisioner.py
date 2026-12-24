@@ -14520,6 +14520,13 @@ class ContainerProvisioner:
                             "once without the repositories",
                             owner.id,
                         )
+                    if not captured and history_only:
+                        logger.warning(
+                            "The container that job %s had before its VM could not "
+                            "be saved. The clean-up of ended jobs takes it, and only "
+                            "a volume keeps its files until they are saved",
+                            owner.id,
+                        )
                     if not captured and (require_snapshot or history_only):
                         return False
                     snapshot_captured = snapshot_captured or captured

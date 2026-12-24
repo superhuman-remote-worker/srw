@@ -550,7 +550,7 @@ async def test_a_save_that_the_store_does_not_have_is_a_failed_try(db, lane):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lane", ["stateless", "pinned"])
-async def test_a_store_without_an_answer_is_no_failed_try(db, lane):
+async def test_a_save_counts_as_a_try_until_the_store_confirms_it(db, lane):
     owner, _identity, controller = await _ended_job(db)
     if lane == "stateless":
         await _to_stateless(db, owner)
@@ -560,13 +560,66 @@ async def test_a_store_without_an_answer_is_no_failed_try(db, lane):
     for _ in range(6):
         await _again(db, owner, controller, reconciler)
     assert store.saves == ["strict"] and controller.deletes == []
-    assert not (await _vm(db, owner)).get("snapshot_attempts")
+    vm = await _vm(db, owner)
+    assert vm["snapshot_attempts"] == 1
+    assert not vm.get("save_retry_at") and not vm.get("save_under_way")
     store.stored = True
     for _ in range(2):
         await _again(db, owner, controller, reconciler)
 
     assert store.saves == ["strict"]
     assert controller.deletes == [{"purge_disk": True}]
+    assert not (await _vm(db, owner)).get("snapshot_attempts")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_a_store_that_answers_late_and_no_ends_the_tries_too(db, lane):
+    """No answer after each save, and before the purge it does not have it."""
+    owner, _identity, controller = await _ended_job(db)
+    if lane == "stateless":
+        await _to_stateless(db, owner)
+    _manager, reconciler, store = _start(db, controller)
+    asked_after = 0
+
+    async def answer(_owner_id, *, size):
+        nonlocal asked_after
+        if asked_after < len(store.saves):
+            asked_after = len(store.saves)
+            raise ConnectionError
+        return False
+
+    store.snapshot_is_stored = answer
+
+    for _ in range(24):
+        await _again(db, owner, controller, reconciler)
+
+    assert store.saves == ["strict"] * 5
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+    assert (await _vm(db, owner))["rootdisk"] == "kept"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_a_store_that_is_silent_for_an_hour_is_named_once(db, caplog, lane):
+    owner, _identity, controller = await _ended_job(db)
+    if lane == "stateless":
+        await _to_stateless(db, owner)
+    _manager, reconciler, store = _start(db, controller)
+    store.stored = ConnectionError()
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            await _again(db, owner, controller, reconciler)
+        assert _loud(caplog) == []
+        mark = (await _vm(db, owner))["final_save"]
+        await _set_vm(db, owner, final_save=mark | {"began_at": time.time() - 3700})
+        for _ in range(3):
+            await _again(db, owner, controller, reconciler)
+
+    [named] = _loud(caplog)
+    assert str(owner) in named and "does not say" in named
+    assert store.saves == ["strict"] and controller.deletes == []
 
 
 @pytest.mark.asyncio

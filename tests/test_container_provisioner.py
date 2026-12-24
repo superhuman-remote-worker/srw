@@ -9548,7 +9548,7 @@ class TestWorkspaceNamedResourceAuthority:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("saved", (True, False))
     async def test_a_capture_beside_the_current_snapshot_must_work_before_the_release(
-        self, job_end_quiesce, saved
+        self, job_end_quiesce, saved, caplog
     ):
         """The current snapshot is of the VM that the job went on in, so this
         container has the only copy of its own files."""
@@ -9569,6 +9569,8 @@ class TestWorkspaceNamedResourceAuthority:
             1 if saved else 2
         )
         assert p.reconcile_workspace_cleanup_intent.await_count == saved
+        loud = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert [str(self.JOB_OWNER.id) in line for line in loud] == [True] * (not saved)
 
     @pytest.mark.asyncio
     async def test_no_retry_without_the_flag(self, job_end_quiesce):

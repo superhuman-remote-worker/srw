@@ -4069,8 +4069,11 @@ async def _release_job_container(
                     # only partly restored. Otherwise the job's processes
                     # are stopped and the snapshot is strict, with one
                     # non-strict second try. Where the current archive holds the
-                    # VM the job went on in, it goes beside that one, and without
-                    # it the container stays, unless a person deletes the Job.
+                    # VM the job went on in, it goes beside that one. When it
+                    # fails, this release leaves the container, but not for long:
+                    # the clean-up that PostgreSQL asks for the workspace of every
+                    # ended job takes it in its next pass, saved or not. Its volume
+                    # stays until its files are saved (job_final_save).
                     **(
                         {"capture_snapshot": False, "require_snapshot": False}
                         if restore_pending or (by_person and vm_archive)

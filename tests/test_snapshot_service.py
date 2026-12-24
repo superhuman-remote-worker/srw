@@ -1136,6 +1136,35 @@ class TestUploadSnapshotHistoryPruning:
         )
         assert [name[:10] for name in others] == ["2026-01-05", "2026-01-04"]
 
+    @pytest.mark.asyncio
+    async def test_saves_of_the_container_do_not_pile_up(
+        self, fake_svc, fake_s3, tmp_path, monkeypatch
+    ):
+        """They are counted on their own, whichever kind is saved last."""
+        monkeypatch.setenv("SNAPSHOT_KEEP_GENERATIONS", "2")
+
+        for day in range(1, 9):
+            assert await fake_svc.upload_snapshot(
+                "job-1",
+                _write_tar(tmp_path, f"env-{day}.tar.zst", b"payload"),
+                {
+                    "size_compressed_bytes": 7,
+                    "created_at": f"2026-01-0{day}T00:00:00+00:00",
+                },
+                history_only=day % 2 == 0,
+            )
+
+        kept = {
+            name.removeprefix("container-")[:10]: name.startswith("container-")
+            for name in _history_generations(fake_s3, "jobs/job-1")
+        }
+        assert kept == {
+            "2026-01-08": True,
+            "2026-01-07": False,
+            "2026-01-06": True,
+            "2026-01-05": False,
+        }
+
 
 class TestUploadSnapshotBackwardCompat:
     """Restore reads (download_snapshot / get_manifest) are untouched:

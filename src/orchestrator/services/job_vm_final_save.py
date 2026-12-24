@@ -49,6 +49,9 @@ FINAL_SAVE_KEY = "final_save"
 #: same VM waits that long for it.
 END_SAVE_TIMEOUT_S = 600.0
 
+#: How old a save may be before the log says loudly that the store does not answer.
+STORE_SILENT_S = 3600.0
+
 _VM_NAME = (
     "COALESCE({0}.context->'vm'->>'vm_name',{0}.context->'vm'->>'name',"
     "{0}.context->'vm'->>'ssh_host')"
@@ -206,6 +209,28 @@ def unsaved_reported(claim: str | None) -> dict[str, Any]:
     return {"unsaved_reported": claim or "none"}
 
 
+async def _report_silent_store(
+    db: Any, job_id: str, generation: str, context: Mapping[str, Any]
+) -> None:
+    """One WARNING when the store does not answer for a save of an hour ago."""
+    vm = _object(context.get("vm"))
+    now = time.time()
+    began_at = _object(vm.get(FINAL_SAVE_KEY)).get("began_at") or now
+    if now - began_at < STORE_SILENT_S or _of_this_end(
+        context, vm.get("store_silent_reported")
+    ):
+        return
+    logger.warning(
+        "VM or disk of ended job %s stays: its files were saved more than an hour "
+        "ago, and the snapshot store does not say whether it has them. It is asked "
+        "again",
+        job_id,
+    )
+    await db.merge_vm_context_if_provision_generation(
+        job_id, generation, {"store_silent_reported": claim_digest(context) or "none"}
+    )
+
+
 def failed_waiting_save(tries: int) -> dict[str, Any]:
     """What a failed save of a Job that waits adds to its VM's record.
 
@@ -265,12 +290,9 @@ def save_under_way(
     }
 
 
-#: And after one that succeeded.
-SAVE_SUCCEEDED = {
-    "snapshot_attempts": 0,
-    "save_retry_at": None,
-    "save_under_way": None,
-}
+#: And after one that worked. It counts as a try until the store confirms it.
+SAVE_UNCONFIRMED = {"save_retry_at": None, "save_under_way": None}
+SAVE_CONFIRMED = SAVE_UNCONFIRMED | {"snapshot_attempts": 0}
 
 
 def max_save_tries() -> int:
@@ -403,17 +425,27 @@ async def save_is_there(
     db: Any, snapshots: Any, *, job_id: str, generation: str
 ) -> bool:
     """Whether the store still has the archive that the mark of the save names.
-    If not, the mark goes: the VM is not saved.
+    If not, the mark goes: the VM is not saved. If so, no try counts any more.
 
     For whoever is about to delete the disk, because afterwards that archive is
     all there is. Raises when the store gives no clear answer.
     """
     job = await db.get_job(job_id)
     context = _object((job or {}).get("context"))
-    if not _object(_object(context.get("vm")).get(FINAL_SAVE_KEY)).get("saved_at"):
+    vm = _object(context.get("vm"))
+    if not _object(vm.get(FINAL_SAVE_KEY)).get("saved_at"):
         return False
     size = _object(context.get("snapshot")).get("size_compressed_bytes")
-    if await snapshots.snapshot_is_stored(job_id, size=size):
+    try:
+        stored = await snapshots.snapshot_is_stored(job_id, size=size)
+    except Exception:
+        await _report_silent_store(db, job_id, generation, context)
+        raise
+    if stored:
+        if vm.get("snapshot_attempts"):
+            await db.merge_vm_context_if_provision_generation(
+                job_id, generation, SAVE_CONFIRMED
+            )
         return True
     logger.info("The store does not have the save of the VM of job %s", job_id)
     if not await db.merge_vm_context_if_provision_generation(
@@ -692,7 +724,7 @@ class _End:
             # The warning comes once: when it is given up, or the VM must stay.
             logger.info("Save of the VM of ended job %s failed: %r", self.job_id, exc)
         if saved:
-            await self.note(SAVE_SUCCEEDED)
+            await self.note(SAVE_UNCONFIRMED)
             if await self.save_is_there():
                 return True
         await self.note(failed_save(tries, claim, now=time.time()))

@@ -119,12 +119,16 @@ def error_message_without_hold_sql(also: tuple[str, ...] = ()) -> str:
     """SQL value for ``jobs.error_message`` in the write that ends a hold.
 
     A person's pause writes no text. Every other hold of a paused Job says why it
-    waits, in the same write, and that is not true any more. ``also`` names other
-    texts that end with the wait. Any other error stays.
+    waits, in the same write, and that is not true any more. The hold after a lost
+    worker does so too when a person had paused the Job before. ``also`` names
+    other texts that end with the wait. Any other error stays.
     """
 
     source = f"context->'{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}'->>'source'"
-    ends = f"COALESCE({source},'public_pause')<>'public_pause'"
+    ends = (
+        f"COALESCE({source},'public_pause')<>'public_pause' "
+        f"OR context ? '{WORKER_EXECUTION_HOLD_KEY}'"
+    )
     for text in also:
         ends += " OR error_message='" + text.replace("'", "''") + "'"
     return f"CASE WHEN status='paused' AND ({ends}) THEN NULL ELSE error_message END"

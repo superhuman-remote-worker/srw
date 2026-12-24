@@ -48,6 +48,7 @@ from shared.operator_pause_hold import (
     operator_pause_lift_token,
     public_pause_hold_current,
 )
+from shared.worker_execution_hold import WORKER_EXECUTION_HOLD_MESSAGE
 from shared.worker_queue import (
     claim_worker_batch,
     complete_worker_batch,
@@ -1053,6 +1054,23 @@ async def test_a_cancel_takes_away_what_is_said_while_a_vm_is_replaced(
 ):
     job_id = await _held_by_its_workspace(db, lane, source="public_pause")
     await _set_error(db, job_id, text)
+
+    assert await _cancel(db, job_id, by)
+
+    assert await _error(db, job_id) is None
+
+
+@CANCELS
+@pytest.mark.asyncio
+async def test_a_cancel_takes_the_text_of_a_lost_worker_away(db, by, lane):
+    """A person had paused the Job, so the hold is theirs, and the text is not."""
+    job_id = await _held_by_its_workspace(db, lane, source="public_pause")
+    await _set_error(db, job_id, WORKER_EXECUTION_HOLD_MESSAGE)
+    await db.execute(
+        "UPDATE jobs SET context=context || "
+        "jsonb_build_object('_worker_execution_hold','{}'::jsonb) WHERE id=$1::uuid",
+        job_id,
+    )
 
     assert await _cancel(db, job_id, by)
 

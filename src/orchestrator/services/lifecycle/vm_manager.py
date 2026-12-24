@@ -44,7 +44,8 @@ from orchestrator.services.completion_lifecycle import (
 from orchestrator.services.blocking_effect import joined_blocking_call
 from orchestrator.services.job_vm_final_save import (
     OTHER_WRITERS_SQL,
-    SAVE_SUCCEEDED,
+    SAVE_CONFIRMED,
+    SAVE_UNCONFIRMED,
     claim_digest,
     failed_save,
     failed_waiting_save,
@@ -1172,10 +1173,13 @@ class VMInstanceManager:
                                 settled=disposition == "superseded",
                             )
                         return None
+                after_save: dict[str, Any] = {"snapshot_attempts": 0}
                 if ended_job:
                     # The disk goes with this save, so one that the store does
                     # not have is a failed try. Without a clear answer the save
-                    # stands: the store is asked again before the disk goes.
+                    # stands and counts as a try: the store is asked again
+                    # before the disk goes, and may not have it then.
+                    after_save = SAVE_CONFIRMED
                     try:
                         if not await save_is_there(
                             self._db,
@@ -1185,6 +1189,7 @@ class VMInstanceManager:
                         ):
                             return None
                     except Exception as exc:
+                        after_save = SAVE_UNCONFIRMED
                         logger.info(
                             "The store does not say whether it has the save of the "
                             "VM of job %s: %r",
@@ -1207,7 +1212,7 @@ class VMInstanceManager:
                         await self._db.merge_vm_context_if_provision_generation(
                             bound,
                             identity.provision_generation,
-                            SAVE_SUCCEEDED if ended_job else {"snapshot_attempts": 0},
+                            after_save,
                         )
                 except Exception:
                     logger.exception("Failed to reset attempts for VM %s", inst.id)
