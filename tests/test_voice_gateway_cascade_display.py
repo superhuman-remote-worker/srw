@@ -34,6 +34,10 @@ from tests.test_voice_gateway_meeting import KEY, Meeting, MeetingPage, make_tal
 class Shown:
     def __init__(self):
         self.states: list[str] = []
+        self.times: list[dict] = []
+
+    def timing(self, turn, times):
+        self.times.append({"turn": turn, **times})
 
     def state(self, state):
         self.states.append(state)
@@ -276,3 +280,70 @@ def test_the_pipeline_is_loaded_when_the_gateway_starts():
         [sys.executable, "-c", STARTING], capture_output=True, text=True, timeout=60
     )
     assert done.returncode == 0, done.stderr
+
+
+async def _asks(call, fakes) -> dict:  # noqa: F811
+    """One question the voice answers itself; the last times that were shown."""
+    fakes.stt_texts = ["Wann gibt es Frühstück?"]
+    fakes.llm_replies = ["Ab sieben Uhr."]
+    call.port.say(tone(1.0))
+    await call.until(lambda: call.transcripts("assistant"))
+    await call.quiet()
+    return call.session.display.times[-1] if call.session.display.times else {}
+
+
+@pytest.mark.parametrize(
+    "slow, shows_in",
+    [
+        ("stt", {"stt_ms", "turn_wait_ms"}),  # the turn waits for the words
+        ("llm", {"llm_first_token_ms", "llm_first_text_ms"}),
+        ("tts", {"tts_first_audio_ms"}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_slow_server_shows_in_its_own_stage(call, fakes, shown, slow, shows_in):  # noqa: F811
+    call.session.timed = True
+    fakes.slow[slow] = 1.1
+    times = await _asks(call, fakes)
+    first = times.pop("first_audio_ms")
+    assert first >= 1100
+    assert (times.pop("turn"), times.pop("delegated")) == (1, False)
+    assert times.pop("answer_ms") is None
+    assert {stage for stage, ms in times.items() if ms >= 1100} == shows_in
+    # The three that follow each other are the whole of it.
+    parts = ("turn_wait_ms", "llm_first_text_ms", "tts_first_audio_ms")
+    assert 0 <= first - sum(times[part] for part in parts) < 300
+    logged = call.engine.timings.turns[0].as_dict()
+    assert {**times, "first_audio_ms": first}.items() <= logged.items()
+
+
+@pytest.mark.asyncio
+async def test_the_real_answer_has_a_time_of_its_own(call, fakes, shown):  # noqa: F811
+    call.session.timed = True
+    fakes.stt_texts = ["Ist am Freitag ein Doppelzimmer frei?"]
+    fakes.llm_replies = [
+        ("delegate", "Doppelzimmer am Freitag frei?"),
+        "Ja, am Freitag ist ein Doppelzimmer frei.",
+    ]
+    call.port.say(tone(1.0))
+    await call.until(lambda: FILLER in call.transcripts("assistant"))
+    held = shown.times[-1]
+    assert held["delegated"] is True and held["answer_ms"] is None
+    opened = call.events[call.index("session.delegation.created")]
+    await asyncio.sleep(2.0)
+    await call.append(
+        "commentary",
+        "Doppelzimmer am Freitag frei, 129 Euro.",
+        opened["delegation"]["id"],
+    )
+    await call.until(lambda: len(call.transcripts("assistant")) > 1)
+    last = shown.times[-1]
+    assert last["answer_ms"] >= held["first_audio_ms"] + 2000
+    assert last == {**held, "answer_ms": last["answer_ms"]}
+
+
+@pytest.mark.asyncio
+async def test_a_normal_talk_shows_no_times(call, fakes, shown):  # noqa: F811
+    await _asks(call, fakes)
+    assert call.engine.timings.turns[0].first_audio_ms is not None
+    assert shown.times == []

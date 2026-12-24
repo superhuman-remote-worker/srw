@@ -13,6 +13,9 @@ The quick check (``mode: quick``) is the same with sentences of the gateway's
 own: does each server of the voice answer, and how fast. It knows the example,
 whatever the voice keeps for its situations.
 
+A talk with the voice (``mode: talk``) is checked and told the same, and is held in
+``tryout_talk.py``.
+
 No job, no live session and no journal is made; the one row a test leaves is its
 use (``ledger.record_test_usage``).
 
@@ -66,7 +69,6 @@ from shared.live_voice.tryout import QUICK, RUNS, SITUATIONS
 from shared.runtime.live.live_block import (
     LIVE_DRIVER,
     VOICE_TEST_KEY,
-    Voice,
     engine_models,
     set_voice,
     without_test,
@@ -75,6 +77,10 @@ from shared.runtime.live.live_block import (
 logger = logging.getLogger(__name__)
 
 THIS_VOICE = "This voice"
+#: Of a voice that names none, and whose gateway does not say it either.
+_LANGUAGE = "de"
+#: The mode of a talk, beside the two the gateway does in writing.
+TALK = "talk"
 ENGINE = "live.engine"
 KNOWS_FIELD = f"live.{VOICE_TEST_KEY}.knows"
 EXAMPLES = Path(__file__).parent / "examples"
@@ -144,6 +150,10 @@ class Prepared:
     #: with. That holds keys: it is sent, and forgotten.
     voice: dict[str, Any] = field(repr=False)
     situations: list[dict[str, Any]]
+    #: The same talk as a line's pod would get it (``admission.handoff_body``), for
+    #: a voice that is no gateway's.
+    handoff: dict[str, Any] = field(repr=False)
+    language: str
     #: The three models of a voice of its own, whose ``model`` is only a name.
     models: tuple[str, ...] = ()
 
@@ -175,12 +185,25 @@ async def prepare(
             grants=grants,
             user="you",
         )
-        if is_gpt_live(model):
+        if is_gpt_live(model) and mode != TALK:
             raise _refusal(409, *_ONLY_A_TALK[mode], "live.engine.model")
         own, default_voice = usable.own, usable.default_voice
         if own is not None:
             draft = replace(draft, engine=own.engine)
-        test, knows, automation = _what_it_knows(live.get(VOICE_TEST_KEY) or {}, draft)
+        engine = await _gateway_of(db, model) if own is None else None
+        language = draft.engine.get("language")
+        if engine is not None and not language and not is_gpt_live(model):
+            language = await _installed_language(gateway, engine, model)
+        language = language or _LANGUAGE
+        test, knows, automation = _what_it_knows(
+            live.get(VOICE_TEST_KEY) or {}, language
+        )
+        if mode == SITUATIONS and not test.get("situations"):
+            raise VoiceRefused(
+                "Name at least one situation: a sentence a caller might say, and "
+                "whether the voice must hand it over",
+                field=f"live.{VOICE_TEST_KEY}.situations",
+            )
         named = NamedVoice(voice=draft, label=THIS_VOICE, default_voice=default_voice)
         if automation is not None:
             voice = await _automations_voice(db, automation, named, user_id=user_id)
@@ -191,8 +214,9 @@ async def prepare(
             )
             if voice.cut:
                 raise too_long(voice, None)
-        message = _message(voice, model, test)
-        if own is not None:
+        handoff = _handoff(voice, model)
+        message = _message(handoff, test)
+        if engine is None:
             engine = await a_gateway_for_own_voices(
                 db, gateway, label=THIS_VOICE, grants=grants
             )
@@ -200,8 +224,6 @@ async def prepare(
             message["pipeline"] = build_push(
                 model, own.engine, own.servers, own.request_fields
             )
-        else:
-            engine = await _gateway_of(db, model)
     except LiveVoiceError as exc:
         raise _refusal(422, "voice_refused", str(exc), KNOWS_FIELD) from None
     except Refused as exc:
@@ -219,21 +241,21 @@ async def prepare(
         model=model,
         engine=engine,
         voice=message,
-        situations=test["situations"],
+        situations=test.get("situations") or [],
+        handoff=handoff,
+        language=language,
         models=tuple(engine_models({"engine": own.engine})) if own else (),
     )
 
 
 def _what_it_knows(
-    test: Mapping[str, Any], draft: Voice
+    test: Mapping[str, Any], language: str
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
     """``(the test, the texts of the assistant, the automation)``. A voice without
-    a test of its own gets the example in its language, German where the engine
-    names none. An example brings its situations and answers where the test has
-    none of its own."""
+    a test of its own gets the example in its language. An example brings its
+    situations and answers where the test has none of its own."""
     knows = dict(test.get("knows") or {})
     automation = knows.pop("automation", None)
-    language = draft.engine.get("language") or "de"
     if not knows and automation is None:
         knows = {"example": f"hotel-{language}"}
     if "example" in knows:
@@ -247,12 +269,6 @@ def _what_it_knows(
         own = {key: value for key, value in test.items() if value}
         test = {**example["test"], **own}
         knows = example["test"]["knows"]
-    if not test.get("situations"):
-        raise VoiceRefused(
-            "Name at least one situation: a sentence a caller might say, and "
-            "whether the voice must hand it over",
-            field=f"live.{VOICE_TEST_KEY}.situations",
-        )
     texts = {key: knows[key] for key in TEXTS if knows.get(key)}
     return dict(test), texts, automation
 
@@ -293,10 +309,8 @@ async def _automations_voice(
     return voice
 
 
-def _message(voice: LiveVoice, model: str, test: Mapping[str, Any]) -> dict[str, Any]:
-    """What the gateway needs of a voice: the accept of a talk, as the line's
-    pod would send it, and what its stand-in for the job says."""
-    talk = handoff_body(
+def _handoff(voice: LiveVoice, model: str) -> dict[str, Any]:
+    return handoff_body(
         LiveAdmission(
             session={"id": "", "provider_session_id": ""},
             connector={"config": {"model": model}},
@@ -305,6 +319,11 @@ def _message(voice: LiveVoice, model: str, test: Mapping[str, Any]) -> dict[str,
         ),
         "",
     )
+
+
+def _message(talk: Mapping[str, Any], test: Mapping[str, Any]) -> dict[str, Any]:
+    """What the gateway needs of a voice: the accept of a talk, as the line's
+    pod would send it, and what its stand-in for the job says."""
     return {
         "session": {
             "type": "live",
@@ -332,6 +351,19 @@ async def _gateway_of(db: Any, model: str) -> dict[str, Any]:
             f"The model {model!r} has no key (Admin → Models).",
         )
     return engine
+
+
+async def _installed_language(
+    gateway: VoiceGatewayClient, engine: Mapping[str, Any], model: str
+) -> str | None:
+    """What an installed voice speaks, as its gateway describes it."""
+    try:
+        about = await gateway.about(engine)
+    except GatewayRefused as exc:
+        raise _refusal(exc.status, exc.code, str(exc)) from None
+    installed = about.installed.get(model, {}).get("engine")
+    said = installed.get("language") if isinstance(installed, Mapping) else None
+    return said if isinstance(said, str) else None
 
 
 class VoiceTest:
@@ -439,6 +471,7 @@ async def start_test(
 
 
 __all__ = [
+    "TALK",
     "Prepared",
     "VoiceTest",
     "VoiceTestDependencies",

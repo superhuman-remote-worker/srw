@@ -3,7 +3,11 @@
  * (`/api/experts?driver=live`), one of them with what uses it, and the resource
  * routes that store, change and delete one. A save needs the version that was
  * read, and a voice in use is not deleted, as at the real server.
+ *
+ * What a voice of three models can be made of is an answer of the real route
+ * (`tests/test_cockpit_voice_form.py` keeps the file as the server makes it).
  */
+import {readFileSync} from 'node:fs';
 
 export const PIPELINE_MODEL = 'cascade-hotel-evening';
 const USER_ID = '55555555-5555-4555-8555-555555555555';
@@ -27,6 +31,25 @@ function stored(n, name, scope, description, live) {
   };
 }
 
+const CHOICES = JSON.parse(readFileSync(new URL('../../src/app/core/models/fixtures/voice-models.json', import.meta.url), 'utf8'));
+
+/** The voices of the installation's ElevenLabs account, with names as people give them. */
+const account = (id, name, labels, more) => ({id, name, labels, preview_url: `https://voices.invalid/${id}.mp3`, cloned: false, ...more});
+const ACCOUNT_VOICES = [
+  account('EXAVITQu4vr4xnSDxMaL', 'Sarah - Mature, Reassuring, Confident', {accent: 'american', gender: 'female'}),
+  account('7Rk2pXaLmQ9vBcTn4sWd', 'Alma - Warm, Slow and Attentive Hotel Receptionist for Evenings, Weekends and Public Holidays', {accent: 'british', gender: 'female'}, {cloned: true}),
+  account('Jq8LmZ3nXv5RtY1kPw0B', 'Donaudampfschifffahrtsgesellschaftskapitänsstimme', {accent: 'austrian', gender: 'male'}, {preview_url: null}),
+];
+
+/** A voice of three models of a person's choice. */
+const OWN_ENGINE = {
+  language: 'de',
+  stt: {model: 'faster-whisper-large-v3-turbo', settings: {prompt: 'Beispielhof, Seestraße'}},
+  llm: {model: 'gemma-4-12b-it', temperature: 0.4, top_p: 0.9, top_k: 40},
+  tts: {model: 'eleven_multilingual_v2', voice: ACCOUNT_VOICES[1].id, voice_label: ACCOUNT_VOICES[1].name, settings: {speed: 0.95, clone_strength: 0.6}},
+  hold_phrases: ['Einen Moment noch.', 'Ich bin gleich so weit.'],
+};
+
 /** What names the first voice; nothing names the others. */
 const USES = [
   {type: 'automation', id: 'aaaaaaaa-0000-4000-8000-000000000001', label: 'Front desk and concierge, evenings, weekends and public holidays'},
@@ -34,8 +57,10 @@ const USES = [
 ];
 
 export class FakeVoices {
-  /** @param {{none?: boolean}} scenario */
-  constructor({none = false} = {}) {
+  /** @param {{none?: boolean, stages?: boolean, ownVoices?: 'no' | 'unknown' | 'none', voiceList?: boolean}} scenario */
+  constructor({none = false, stages = false, ownVoices, voiceList = true} = {}) {
+    this.ownVoices = ownVoices;
+    this.voiceList = voiceList;
     this.items = none ? [] : [
       stored(1, LONG, {kind: 'Account', name: USER_ID}, 'For the evening shift, when only one person is at the desk.', {
         prompt: 'Speak slowly and warmly, one short sentence at a time.',
@@ -45,6 +70,7 @@ export class FakeVoices {
       stored(3, 'House voice', {kind: 'Catalog', name: 'shared'}, 'What everybody hears first.', {
         prompt: 'Speak plainly.', engine: {model: 'gpt-live-1.1'},
       }),
+      ...(stages ? [stored(4, 'Reception by night, three models of our own', {kind: 'Account', name: USER_ID}, '', {engine: OWN_ENGINE})] : []),
     ];
   }
 
@@ -52,6 +78,10 @@ export class FakeVoices {
   answer(method, pathname, query, body) {
     if (method === 'GET' && pathname === '/api/experts' && query.get('driver') === 'live') {
       return [200, this.items.map((item) => this.row(item))];
+    }
+    if (method === 'GET' && pathname === '/api/live/voice-models') return [200, this.choices()];
+    if (method === 'GET' && pathname === '/api/settings/tts/voices') {
+      return [200, {backend: 'elevenlabs', voices: this.voiceList && query.get('model')?.startsWith('eleven_') ? ACCOUNT_VOICES : []}];
     }
     const expert = /^\/api\/experts\/([0-9a-f-]{36})$/.exec(pathname);
     if (expert && method === 'GET') {
@@ -74,6 +104,12 @@ export class FakeVoices {
     }
     if (method === 'POST' && pathname === '/api/manifests/apply') return this.apply(body);
     return null;
+  }
+
+  choices() {
+    if (this.ownVoices === 'none') return {...CHOICES, gateways: []};
+    const own_voices = {no: false, unknown: null}[this.ownVoices];
+    return own_voices === undefined ? CHOICES : {...CHOICES, gateways: CHOICES.gateways.map((gateway) => ({...gateway, own_voices}))};
   }
 
   apply({source, expected_versions: versions = {}}) {

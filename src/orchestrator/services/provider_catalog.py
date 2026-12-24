@@ -11,6 +11,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
@@ -162,6 +163,14 @@ class ProviderDiscovery(Protocol):
     async def discover_models(
         self, provider: str, api_key: str
     ) -> list[dict[str, Any]]: ...
+    async def discover_elevenlabs_models(
+        self,
+        *,
+        base_url: str,
+        api_key: str | None,
+        catalog_rows: list[dict[str, Any]],
+        tls_pin: TlsPin | None = None,
+    ) -> DiscoveryResult: ...
     def build_cache_payload(
         self, provider: str, candidates: list[dict[str, Any]]
     ) -> dict[str, Any]: ...
@@ -180,6 +189,8 @@ class SubscriptionDiscovery(Protocol):
         candidates: list[ModelCandidate],
         requested_ids: list[str] | None,
         include_review: bool,
+        context_window_cap: int | None = None,
+        seeded_from: str = ...,
     ) -> ImportOutcome: ...
 
 
@@ -244,6 +255,15 @@ def endpoint_service_adapter(rows: Iterable[Mapping[str, Any]]) -> str | None:
     return ", ".join(sorted({a for a in adapters if a}))
 
 
+def _is_elevenlabs(base_url: Any, adapter: str | None) -> bool:
+    """Whether an endpoint is ElevenLabs', the one service with a list of
+    models: its rows name the adapter or, while none does, its host is theirs."""
+    if adapter:
+        return adapter.lower() == "elevenlabs"
+    host = (urlsplit(str(base_url)).hostname or "").lower()
+    return host == "elevenlabs.io" or host.endswith(".elevenlabs.io")
+
+
 def _pin_public(row: Mapping[str, Any]) -> dict[str, Any] | None:
     from orchestrator.services.endpoint_tls import pin_public
 
@@ -262,8 +282,12 @@ def _serialize_endpoint(
     compatibility but is always empty after the catalog flip — model
     offerings live in the admin-curated ``models`` table now. ``manifest``
     (the ``helm.reconcile`` row) drives the Helm-managed annotation, and
-    ``catalog_rows`` (rows of other endpoints are ignored) ``service_adapter``.
+    ``catalog_rows`` (rows of other endpoints are ignored) ``service_adapter``
+    and ``discoverable``: whether Discover has something to list.
     """
+    adapter = endpoint_service_adapter(
+        r for r in catalog_rows if str(r.get("provider_ref")) == str(row["id"])
+    )
     out = {
         "id": str(row["id"]),
         "label": row["label"],
@@ -272,9 +296,8 @@ def _serialize_endpoint(
         # Stable routing marker. The cockpit branches on this, never on the
         # label — renaming an endpoint must not change how it is treated.
         "transport_kind": row.get("transport_kind"),
-        "service_adapter": endpoint_service_adapter(
-            r for r in catalog_rows if str(r.get("provider_ref")) == str(row["id"])
-        ),
+        "service_adapter": adapter,
+        "discoverable": not adapter or _is_elevenlabs(row["base_url"], adapter),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
         "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
         "models": [],
@@ -800,6 +823,10 @@ class ProviderCatalogService:
         already registered, and which are advertised but unsupported (image/video
         generation) or need review. ``subscription: false`` marks the plain
         endpoint shape, which is unchanged.
+
+        ElevenLabs lists its models in a format of its own. Its answer has
+        ``importable: true``: like the proxy's models, they can be added all or
+        some (:meth:`import_provider_endpoint_models`).
         """
         endpoint = await self.store.get_system_llm_endpoint(endpoint_id)
         if endpoint is None:
@@ -816,6 +843,17 @@ class ProviderCatalogService:
             provider_kind="endpoint", provider_ref=str(endpoint["id"])
         )
         names = endpoint_service_adapter(catalog_rows)
+        if _is_elevenlabs(endpoint["base_url"], names):
+            found = await self._elevenlabs_discovery(endpoint, catalog_rows)
+            return {
+                "subscription": False,
+                "importable": True,
+                "ok": found.ok,
+                "status": found.status,
+                "error": found.error,
+                "probe_url": found.probe_url,
+                "models": [candidate.to_public() for candidate in found.candidates],
+            }
         if names:
             return {
                 "subscription": False,
@@ -859,10 +897,33 @@ class ProviderCatalogService:
             "models": result.models,
         }
 
+    async def _elevenlabs_discovery(
+        self, endpoint: Mapping[str, Any], catalog_rows: list[dict[str, Any]]
+    ) -> DiscoveryResult:
+        """The models of an ElevenLabs endpoint, its certificate first: a server
+        that fails it gets no key."""
+        from orchestrator.services import endpoint_tls
+        from orchestrator.services.subscription_discovery import DiscoveryResult
+
+        tls, may_probe = await endpoint_tls.preflight(endpoint, trustable=False)
+        if not may_probe:
+            return DiscoveryResult(
+                ok=False,
+                probe_url=endpoint_tls.models_url(endpoint),
+                error=endpoint_tls.blocked_discover_error(tls or {}),
+            )
+        return await self.discovery.discover_elevenlabs_models(
+            base_url=endpoint["base_url"],
+            api_key=endpoint.get("api_key"),
+            catalog_rows=catalog_rows,
+            tls_pin=endpoint_tls.probe_pin(endpoint),
+        )
+
     async def import_provider_endpoint_models(
         self, endpoint_id: str, body: SubscriptionModelImport
     ) -> dict[str, Any]:
-        """Register discovered subscription models as catalog rows (admin).
+        """Register discovered models as catalog rows (admin): those of the
+        subscription proxy or of ElevenLabs.
 
         ``model_ids`` selects specific candidates; omitting it means "add all
         supported models". Idempotent in both directions: an already-registered
@@ -874,19 +935,29 @@ class ProviderCatalogService:
         endpoint = await self.store.get_system_llm_endpoint(endpoint_id)
         if endpoint is None:
             raise HTTPException(status_code=404, detail="System endpoint not found")
-        if not _endpoint_is_subscription_proxy(endpoint):
-            raise HTTPException(
-                status_code=400,
-                detail="Bulk import is only available for the subscription proxy.",
+        origin: dict[str, str] = {}
+        if _endpoint_is_subscription_proxy(endpoint):
+            result = await self._subscription_discovery(endpoint)
+        else:
+            rows = await self.store.list_models(
+                provider_kind="endpoint", provider_ref=str(endpoint["id"])
             )
-
-        result = await self._subscription_discovery(endpoint)
+            if not _is_elevenlabs(endpoint["base_url"], endpoint_service_adapter(rows)):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Bulk import is only available for the subscription proxy "
+                        "and ElevenLabs."
+                    ),
+                )
+            result = await self._elevenlabs_discovery(endpoint, rows)
+            origin = {"seeded_from": "elevenlabs:discover"}
         if not result.ok:
             # A failed discovery is not an authoritative empty inventory — refuse
             # rather than "import zero models" and report success.
             raise HTTPException(
                 status_code=502,
-                detail=result.error or "Could not read the subscription inventory.",
+                detail=result.error or "Could not read the list of models.",
             )
         outcome = await self.subscriptions.import_candidates(
             db=self.store,
@@ -895,6 +966,7 @@ class ProviderCatalogService:
             requested_ids=body.model_ids,
             include_review=body.include_needs_review,
             context_window_cap=body.context_window_cap,
+            **origin,
         )
         if outcome.created:
             await try_auto_pin_required_defaults(self.store)

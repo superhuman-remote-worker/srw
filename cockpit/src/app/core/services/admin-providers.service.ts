@@ -9,6 +9,7 @@ import {
   ImageGenerationSettings,
   LlmEndpoint,
   LlmEndpointCreateRequest,
+  ImportableDiscoveryResult,
   LlmEndpointDiscoveryResult,
   LlmEndpointTestResult,
   LlmEndpointUpdateRequest,
@@ -334,8 +335,8 @@ export class AdminProvidersService {
    */
   discoverSystemEndpointModels(
     endpointId: string,
-  ): Observable<LlmEndpointDiscoveryResult | SubscriptionDiscoveryResult> {
-    return this.http.post<LlmEndpointDiscoveryResult | SubscriptionDiscoveryResult>(
+  ): Observable<LlmEndpointDiscoveryResult | SubscriptionDiscoveryResult | ImportableDiscoveryResult> {
+    return this.http.post<LlmEndpointDiscoveryResult | SubscriptionDiscoveryResult | ImportableDiscoveryResult>(
       `${this.baseUrl}/admin/providers/endpoints/${endpointId}/discover`,
       {},
     );

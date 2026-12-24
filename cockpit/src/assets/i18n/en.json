@@ -1693,6 +1693,12 @@
       }
     },
     "catalog": {
+      "discover": {
+        "speaks": "speaks",
+        "hears": "recognises speech",
+        "voicesOnly": "only for voices",
+        "onRequest": "on request at ElevenLabs"
+      },
       "liveVoice": {
         "adapter": "Live voice adapter",
         "voice": "Voice (optional)",
@@ -3954,8 +3960,14 @@
       "pipeline": {
         "title": "Voice pipeline",
         "what": "One part recognises speech, one answers and one speaks, on servers you choose.",
-        "later": "Choosing the three parts yourself comes with a later version. For now you choose a voice that is installed in the voice gateway.",
-        "missing": "Not installed: no voice of a voice gateway is available to you. GPT-Live works without one."
+        "missing": "Not installed: no voice of a voice gateway is available to you. GPT-Live works without one.",
+        "source": {
+          "label": "What the pipeline is made of",
+          "stages": "Three models of your choice",
+          "installed": "An installed voice, unchanged",
+          "stagesWhat": "You choose who hears, who answers and who speaks, each with its own settings.",
+          "installedWhat": "The voice stays as the voice gateway has it, also when the operator changes it there."
+        }
       },
       "gpt-live": {
         "title": "Voice based on GPT-Live",
@@ -4001,7 +4013,9 @@
     },
     "editor": {
       "notEditable": "You can't edit this voice. Duplicate it to make your own.",
-      "copyName": "{{name}} (copy)"
+      "copyName": "{{name}} (copy)",
+      "tests": "Try it out",
+      "cannotSpeak": "Something in the settings is still missing or not possible. Until then this voice can't speak."
     },
     "delete": {
       "title": "Delete voice",
@@ -4016,6 +4030,306 @@
       "loadFailed": "This voice couldn't be loaded.",
       "saveFailed": "This voice couldn't be saved.",
       "deleteFailed": "This voice couldn't be deleted."
+    },
+    "own": {
+      "no": "The voice gateway here can't speak with models of your choice yet. An admin can update it. Until then an installed voice works.",
+      "unknown": "The voice gateway isn't answering right now. You can fill in this form, but nobody knows yet whether the gateway can speak with it.",
+      "none": "No voice gateway is available to you, so nothing can speak with models of your choice.",
+      "failed": "What a voice can be made of couldn't be loaded.",
+      "retry": "Try again"
+    },
+    "from": {
+      "label": "Start from an installed voice",
+      "hint": "Copies its three models with all settings into this form. It is a copy: later changes to the installed voice don't reach yours.",
+      "choose": "Choose a voice to copy…",
+      "done": "Copied from “{{name}}”. From here on it is your own.",
+      "cannot": "{{label}} (can't be copied)",
+      "left": "Not in the copy: {{names}}."
+    },
+    "undo": "Undo",
+    "stage": {
+      "model": "Model",
+      "stt": {
+        "title": "Hears",
+        "what": "Turns what the person says into text.",
+        "outside": "Leaves the house: this server hears what the person says."
+      },
+      "llm": {
+        "title": "Answers",
+        "what": "Reads that text, answers, and hands over what it can't know.",
+        "outside": "Leaves the house: this server reads what is said and the texts of the voice and the live job."
+      },
+      "tts": {
+        "title": "Speaks",
+        "what": "Reads the answer aloud.",
+        "outside": "Leaves the house: this server reads everything the assistant says."
+      },
+      "nothing": "No model can be chosen here yet. An admin adds one under Admin → Models.",
+      "inside": "Its server stands in the house.",
+      "window": "Reads {{tokens}} tokens at once. That is its context window; an admin sets it under Admin → Models.",
+      "notTaken": "Can't be set for this model: {{names}}.",
+      "notSent": "Stored but not sent, because this model doesn't take it: {{names}}.",
+      "notTold": "Set for the whole talk, but this model isn't told: {{names}}.",
+      "unlisted": "This model is not available to you, or no longer exists. Its settings stay stored.",
+      "unchoosable": "{{count}} can't be chosen. Why?",
+      "cannotChoose": "{{label}} (can't be chosen)",
+      "resetOne": "1 setting of “{{model}}” was removed.",
+      "reset": "{{n}} settings of “{{model}}” were removed.",
+      "advanced": "Advanced",
+      "set": "{{n}} set",
+      "unset": "Where it says “Not set”, the value in brackets counts. Without one, nothing is sent and the server decides.",
+      "unsetVoice": "Where it says “Not set”, the value stored with the voice at ElevenLabs counts."
+    },
+    "voices": {
+      "label": "Voice",
+      "loading": "Loading the voices…",
+      "other": "Another voice, by its name…",
+      "unlisted": "{{name}} (not in the list)",
+      "failed": "No list of voices could be read. Type the voice's name as its server knows it.",
+      "typed": "The voice’s name as its server knows it.",
+      "missing": "Choose a voice. ElevenLabs has none of its own to fall back on.",
+      "cloned": "{{name}} (cloned)",
+      "consent": "This voice is cloned from a person. Use it only with that person's consent, and say that the voice is artificial.",
+      "sample": "Play a sample",
+      "sampleFailed": "The sample couldn't be played."
+    },
+    "room": "These texts leave no room for a talk: with SRW’s rules and the longest answer they need about {{needed}} tokens, and “{{model}}” reads {{window}} at once. Shorten “How this voice speaks”, or choose a model with a larger context window.",
+    "problem": {
+      "required": "Choose one.",
+      "pattern": "Contains a character or a form that isn't possible here.",
+      "too_long": "At most {{max}} characters.",
+      "not_a_number": "This is not a number.",
+      "not_whole": "A whole number.",
+      "out_of_range": "From {{min}} to {{max}}.",
+      "too_small": "{{min}} or more.",
+      "invalid_json": "This is not valid JSON.",
+      "too_few": "Add at least one entry.",
+      "too_many": "At most {{max}} entries.",
+      "line": "Line {{line}}: {{problem}}"
+    },
+    "setting": {
+      "notSet": "Not set",
+      "notSetCounts": "Not set ({{value}})",
+      "nothing": "Nothing is said",
+      "none": "None",
+      "on": "On",
+      "off": "Off",
+      "stt": {
+        "prompt": {
+          "label": "Words to know",
+          "hint": "Names and words it should recognise, as a text."
+        },
+        "keywords": {
+          "label": "Word list",
+          "hint": "One per line: names and words it should recognise."
+        },
+        "keyterms": {
+          "label": "Word list",
+          "hint": "One per line, up to 5 words and 50 characters each. ElevenLabs charges 20 % more with them."
+        },
+        "no_verbatim": {
+          "label": "Leave out filler words",
+          "hint": "Leaves out “um” and false starts."
+        },
+        "temperature": {
+          "label": "Temperature",
+          "hint": "Higher values guess more freely."
+        }
+      },
+      "llm": {
+        "thinking": {
+          "label": "Thinking before the answer",
+          "hint": "With thinking the answer comes later.",
+          "options": {
+            "off": "Off",
+            "on": "On",
+            "server": "As its server is set"
+          }
+        },
+        "temperature": {
+          "label": "Temperature",
+          "hint": "Low: steady. High: more varied."
+        },
+        "max_output_tokens": {
+          "label": "Longest answer",
+          "hint": "In tokens; 100 tokens are about 75 words."
+        },
+        "top_p": {
+          "label": "Top-p",
+          "hint": "Leaves out unlikely words."
+        },
+        "top_k": {
+          "label": "Top-k",
+          "hint": "Chooses among this many words."
+        }
+      },
+      "tts": {
+        "speed": {
+          "label": "Speed",
+          "hint": "1 is normal."
+        },
+        "instructions": {
+          "label": "How it should sound",
+          "hint": "In words, for servers that read them."
+        },
+        "stability": {
+          "label": "Stability",
+          "hint": "Low: livelier. High: more even."
+        },
+        "similarity_boost": {
+          "label": "Similarity",
+          "hint": "How close it stays to the original voice."
+        },
+        "style": {
+          "label": "Style",
+          "hint": "How strongly it overdoes the voice's manner."
+        },
+        "use_speaker_boost": {
+          "label": "Speaker boost",
+          "hint": "A little closer to the original voice, a little slower."
+        },
+        "clone_strength": {
+          "label": "Clone strength",
+          "hint": "How strongly the recording of a cloned voice counts."
+        },
+        "apply_text_normalization": {
+          "label": "Write out numbers and dates",
+          "hint": "Before they are spoken.",
+          "options": {
+            "auto": "Automatic",
+            "on": "On",
+            "off": "Off"
+          }
+        },
+        "seed": {
+          "label": "Seed",
+          "hint": "The same number gives nearly the same sound each time."
+        }
+      },
+      "talk": {
+        "language": {
+          "label": "Language",
+          "hint": "The language of the talk and of the fixed sentences.",
+          "options": {
+            "de": "German",
+            "en": "English"
+          }
+        },
+        "smart_turn_stop_secs": {
+          "label": "Longest wait at a pause",
+          "hint": "In seconds, when a sentence sounds unfinished."
+        },
+        "smart_turn": {
+          "label": "Hear whether a sentence is finished",
+          "hint": "Off: a fixed pause ends the turn."
+        },
+        "speech_timeout_secs": {
+          "label": "Fixed pause",
+          "hint": "In seconds, when “Hear whether a sentence is finished” is off."
+        },
+        "vad_confidence": {
+          "label": "How sure it must be that somebody speaks"
+        },
+        "vad_start_secs": {
+          "label": "Speech before a turn begins",
+          "hint": "In seconds."
+        },
+        "vad_stop_secs": {
+          "label": "Silence before it checks for the end",
+          "hint": "In seconds."
+        },
+        "vad_min_volume": {
+          "label": "Lowest volume that counts as speech"
+        },
+        "min_speech_secs": {
+          "label": "Speech that interrupts the voice",
+          "hint": "In seconds. Shorter sounds don’t stop it."
+        },
+        "min_words": {
+          "label": "Words that interrupt the voice",
+          "hint": "So many words stop it, even when they are quick."
+        },
+        "backchannels": {
+          "label": "Words that don't interrupt",
+          "hint": "One per line, such as “yes” and “mhm”."
+        },
+        "filler": {
+          "label": "When it asks the back office",
+          "hint": "Up to 80 characters."
+        },
+        "hold_after_secs": {
+          "label": "First sentence while waiting",
+          "hint": "After so many seconds of quiet. 0: none."
+        },
+        "hold_later_secs": {
+          "label": "Later sentences while waiting",
+          "hint": "After so many seconds of quiet."
+        },
+        "hold_max": {
+          "label": "Sentences per wait"
+        },
+        "hold_phrases": {
+          "label": "Sentences while waiting",
+          "hint": "One per line, up to 80 characters each."
+        },
+        "hold_longer": {
+          "label": "When it takes longer",
+          "hint": "Up to 80 characters."
+        },
+        "failed_turn": {
+          "label": "When it didn't understand"
+        },
+        "failed_talk": {
+          "label": "Before it ends because something failed"
+        }
+      }
+    },
+    "shared": {
+      "title": "The talk",
+      "turns": "Pauses and interruptions",
+      "sentences": "Fixed sentences",
+      "sentencesInfo": "What the voice says word for word, without asking a model."
+    },
+    "talk": {
+      "title": "Talk with it",
+      "hint": "Talk with the voice as it stands in this form, saved or not. No job starts: when the voice asks the agent, a prepared answer comes back. The seconds go on your account like those of any talk.",
+      "name": "Test of this voice",
+      "start": "Start the talk",
+      "again": "Talk again",
+      "notice": "You are talking to an AI assistant. This is a test: no job starts, and nothing that is said is kept.",
+      "changed": "The form has changed since this talk began. Start a new one to hear it.",
+      "empty": "Say something. How long an answer took stands under it.",
+      "first": "First sound after {{time}} s",
+      "answer": "Answer after {{time}} s, {{wait}} s of it are the test's wait",
+      "asked": "Asked the agent",
+      "alone": "Answered by itself",
+      "why": "Why?",
+      "stage": {
+        "turn": "Until it was clear that you had finished",
+        "hearing": "of it, recognising the words",
+        "model": "Talking model, to its first words",
+        "voice": "Speech model, to its first sound",
+        "page": "On top: this page and your loudspeaker"
+      },
+      "seconds": "{{time}} s",
+      "measuredHere": "GPT-Live does not say what an answer waited for. This page took the times itself, right to about a tenth of a second.",
+      "ended": {
+        "expired": "The test has reached its longest time. Start a new one to go on.",
+        "close_requested": "SRW ended the test.",
+        "test_ended": "The test has ended because a call needed the voice."
+      },
+      "failed": {
+        "not_accepted": "The voice gateway did not take the talk. Try again in a moment.",
+        "transport_unknown": "This voice connects in a way this Cockpit does not know. Reload the page and try again."
+      },
+      "refused": {
+        "test_running": "This voice gateway already runs a test. Try again when it is over; it takes five minutes at most.",
+        "no_voice_tests": "This voice gateway cannot try a voice out yet. An administrator has to update it.",
+        "no_pipeline": "No voice gateway here can speak with three models of your choice. An administrator has to update it.",
+        "no_live_voice_model": "The voice's model is missing, switched off or has no key. An administrator can check it under Admin → Models.",
+        "offer_required": "This voice needs a newer Cockpit. Reload the page and try again.",
+        "webrtc_unavailable": "This voice cannot be talked to from a page: its provider would let the page change its instructions."
+      }
     }
   },
   "cloudRoot": {
@@ -4133,7 +4447,11 @@
         "pattern": "Does not match the expected format",
         "not_a_number": "Not a number",
         "invalid_json": "Not valid JSON",
-        "too_few": "Add at least one entry"
+        "too_few": "Add at least one entry",
+        "too_long": "Too long",
+        "not_whole": "Must be a whole number",
+        "out_of_range": "Outside the allowed range",
+        "too_many": "Too many entries"
       }
     },
     "title": "Connectors",
@@ -6545,6 +6863,7 @@
     "interrupt": "Interrupt",
     "end": "End",
     "cancel": "Cancel",
+    "again": "Try again",
     "showTranscript": "Show transcript",
     "hideTranscript": "Hide transcript",
     "transcriptEmpty": "Nothing was said yet.",

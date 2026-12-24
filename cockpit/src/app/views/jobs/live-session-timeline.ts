@@ -1,3 +1,5 @@
+import { LiveTalkLine } from '../../core/audio/live-talk-client';
+import { TalkTurn } from '../../core/audio/talk-turns';
 import { LiveSession, LiveSessionEvent } from '../../core/models/live-session.model';
 
 export interface TranscriptBubble {
@@ -23,7 +25,14 @@ export interface CallSystemLine {
   text: string;
 }
 
-export type CallTimelineEntry = TranscriptBubble | BackOfficeCard | CallSystemLine;
+/** How long an answer took, under it. */
+export interface TurnEntry {
+  type: 'turn';
+  id: string;
+  turn: TalkTurn;
+}
+
+export type CallTimelineEntry = TranscriptBubble | BackOfficeCard | CallSystemLine | TurnEntry;
 export interface CallFollowUp {
   id: number;
   text: string;
@@ -122,6 +131,33 @@ export function projectCallTimeline(events: readonly LiveSessionEvent[]): {
     .filter(([key, card]) => card.request && card.state !== 'answered' && !followUpKeys.has(key))
     .map(([, card]) => ({ id: card.id, text: card.request }));
   return { timeline, followUps: [...explicitFollowUps, ...unanswered].sort((a, b) => a.id - b.id) };
+}
+
+/** The talk of this tab, as its page hears it; `turns` when it is a voice's test. */
+export function talkTimeline(
+  lines: readonly LiveTalkLine[],
+  turns: readonly TalkTurn[] = [],
+): (TranscriptBubble | TurnEntry)[] {
+  const timeline: (TranscriptBubble | TurnEntry)[] = [];
+  let answering: TalkTurn[] = [];
+  const place = () => {
+    timeline.push(...answering.map((turn) => ({ type: 'turn' as const, id: `turn-${turn.turn}`, turn })));
+    answering = [];
+  };
+  lines.forEach(({ speaker, text }, id) => {
+    const who = speaker === 'user' ? 'caller' : 'assistant';
+    const last = timeline.at(-1);
+    // The gateway sends sentences; one that goes on from the last begins with the space between.
+    if (last?.type === 'transcript' && last.speaker === who && /^\s/.test(text)) last.text += text;
+    else {
+      if (who === 'caller') place();
+      timeline.push({ type: 'transcript', id, speaker: who, text: text.trimStart() });
+    }
+    answering.push(...turns.filter((turn) => turn.line === id));
+  });
+  answering.push(...turns.filter((turn) => turn.line === null));
+  place();
+  return timeline;
 }
 
 export function sessionDuration(call: LiveSession, now: number): string | null {

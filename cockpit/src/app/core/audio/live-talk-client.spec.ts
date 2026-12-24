@@ -478,6 +478,26 @@ describe('what the gateway sends', () => {
     expect(heard.ends).toEqual([]);
   });
 
+  it('says how long this page let the voice wait, each time it begins', async () => {
+    const began: number[] = [];
+    const { socket } = await talking({ onVoice: ({ waitedMs }) => began.push(waitedMs) });
+    Object.assign(audio.contexts[0], { baseLatency: 0.01, outputLatency: 0.032 });
+    const [first, ...more] = voiceFrames(440, 200);
+    socket.say(first);
+    audio.run(20);
+    expect(began).toEqual([]);
+    more.forEach((frame) => socket.say(frame));
+    audio.run(400);
+    // 20 ms for the rest of the first 60, and 42 to the loudspeaker.
+    expect(began).toHaveLength(1);
+    expect(began[0]).toBeGreaterThanOrEqual(60);
+    expect(began[0]).toBeLessThanOrEqual(66);
+    // All of it at once: nothing to wait for.
+    voiceFrames(440, 100).forEach((frame) => socket.say(frame));
+    audio.run(200);
+    expect(began.slice(1)).toEqual([42]);
+  });
+
   it('says that the microphone is gone and stays in the talk', async () => {
     const { heard } = await talking();
     audio.microphone.tracks[0].onended!();

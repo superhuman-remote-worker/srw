@@ -301,6 +301,29 @@ async def test_what_is_said_before_the_page_comes_waits_for_it(opened):
     ]
 
 
+@pytest.mark.parametrize("timed", [True, False])
+@pytest.mark.asyncio
+async def test_only_the_page_of_a_test_is_told_the_times(opened, timed):
+    """No event of the talk: SRW would write it into the journal."""
+    channel = await opened()
+    session = await channel.ring()
+    await channel.post(session, "accept", ACCEPT)
+    ws = await dial(channel)
+    await ws.send_json(hello(channel))
+    assert (await told(ws))["type"] == "ready"
+    assert await told(ws) == {"type": "state", "state": "listening"}
+    _, events = session.subscribe()
+    session.timed = timed
+    session.timing(3, {"first_audio_ms": 4711, "delegated": True})
+    session.status("thinking")
+    messages = [await told(ws)]
+    if timed:
+        messages.append(await told(ws))
+    times = {"type": "timing", "turn": 3, "first_audio_ms": 4711, "delegated": True}
+    assert messages == [times] * timed + [{"type": "state", "state": "thinking"}]
+    assert events.empty()
+
+
 @pytest.mark.asyncio
 async def test_frames_may_have_any_length(opened):
     channel = await opened()

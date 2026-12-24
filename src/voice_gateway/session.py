@@ -71,6 +71,8 @@ class Session:
         self.engine: Engine | None = None
         self.audio: AudioPort | None = None
         self.display: Display | None = None
+        #: Whether its page is told how long each turn took: in a test only.
+        self.timed = False
         self._status: str | None = None
         self.state = "ringing"
         self.decision: str | None = None
@@ -207,6 +209,12 @@ class Session:
         self._status = state
         if self.display is not None:
             self.display.state(state)
+
+    def timing(self, turn: int, times: dict) -> None:
+        """How long a turn took, for the page of a test. Like ``status`` no event
+        of the timeline."""
+        if self.timed and self.display is not None and self.state == "active":
+            self.display.timing(turn, times)
 
     def problem(
         self, code: str, message: str, *, fatal: bool = False, **more: str | None

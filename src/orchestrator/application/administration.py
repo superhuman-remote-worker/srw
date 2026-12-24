@@ -91,6 +91,9 @@ def voice_dependencies(
 ) -> voice_routes.VoiceDependencies:
     """Resolve the metering ledger per invocation — ``usage_ledger`` is ``None``
     until ``lifespan`` builds it."""
+    from orchestrator.application.catalogue import model_catalog_dependencies
+
+    pickers = model_catalog_dependencies(resources)
     return voice_routes.VoiceDependencies(
         store=resources.postgres_db,
         operations=voice_operations.VoiceDependencies(
@@ -103,6 +106,7 @@ def voice_dependencies(
         ),
         require_approved_user=auth.require_approved_user,
         require_thread_owner=access.require_thread_owner,
+        resolve_picker_grants=pickers.resolve_picker_grants,
     )
 
 

@@ -379,7 +379,7 @@ const DISCOVERABLE_PROVIDERS: ReadonlySet<string> = new Set([
                           ? ('admin.providers.endpoints.testing' | transloco)
                           : ('admin.providers.endpoints.testButton' | transloco) }}
                     </app-button>
-                    @if (!endpoint.service_adapter) {
+                    @if (endpoint.discoverable ?? !endpoint.service_adapter) {
                       <app-button
                         variant="secondary"
                         size="sm"
