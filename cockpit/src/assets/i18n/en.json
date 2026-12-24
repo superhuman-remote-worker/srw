@@ -586,6 +586,7 @@
     "projects": "Projects",
     "datasources": "Connectors",
     "contacts": "Contacts",
+    "voicePipelines": "Voice pipelines",
     "experts": "Experts",
     "workspaces": "Workspaces",
     "skills": "Skills",
@@ -3895,6 +3896,88 @@
       "colSize": "Size",
       "colActions": "Actions",
       "moreActions": "More actions"
+    }
+  },
+  "voicePipelines": {
+    "title": "Voice pipelines",
+    "subtitle": "How an assistant hears, answers and speaks in a live talk.",
+    "new": "New voice",
+    "list": {
+      "empty": "No voices yet. Make one, then choose it under “Voice” in a live automation.",
+      "failed": "The voices couldn't be loaded.",
+      "colName": "Name",
+      "colEngine": "Made of",
+      "colScope": "Saved to",
+      "colActions": "Actions"
+    },
+    "ask": "A voice pipeline, or a voice based on GPT-Live?",
+    "kind": {
+      "label": "What it is made of",
+      "pipeline": {
+        "title": "Voice pipeline",
+        "what": "One part recognises speech, one answers and one speaks, on servers you choose.",
+        "later": "Choosing the three parts yourself comes with a later version. For now you choose a voice that is installed in the voice gateway.",
+        "missing": "Not installed: no voice of a voice gateway is available to you. GPT-Live works without one."
+      },
+      "gpt-live": {
+        "title": "Voice based on GPT-Live",
+        "what": "One model of OpenAI hears, answers and speaks.",
+        "missing": "Not set up: no GPT-Live model is available to you. An admin adds one under Admin → Models."
+      }
+    },
+    "form": {
+      "name": "Name",
+      "description": "Description",
+      "optional": "optional",
+      "speaks": "How this voice speaks",
+      "speaksInfo": "How this voice speaks: tone, short or long sentences, how it says numbers. What it should know belongs to the live job. Then it stays when you change the voice.",
+      "speaksPlaceholder": "For example: Speak warmly and in short sentences. Say times as words.",
+      "installed": "Installed voice",
+      "model": "Model",
+      "choose": "Choose…",
+      "voice": "Voice",
+      "voiceHint": "The name of one of OpenAI's voices. Leave it empty for the model's default.",
+      "voiceLabel": "Voice label",
+      "voiceLabelHint": "What people read instead of the voice's name.",
+      "voiceLabelPlaceholder": "For example: Marin, calm",
+      "eagerness": "How soon it answers in a pause",
+      "eagernessOption": {
+        "default": "Not set: OpenAI decides",
+        "low": "Late: it lets people think",
+        "medium": "In between",
+        "high": "Soon"
+      }
+    },
+    "text": {
+      "about": "About “{{field}}”",
+      "count": "{{count}} of {{max}} characters. All texts of a talk share them.",
+      "tooLong": "{{count}} of {{max}} characters: {{over}} too many. All texts of a talk share them."
+    },
+    "uses": {
+      "title": "Used by",
+      "none": "Nothing uses this voice yet.",
+      "type": {
+        "automation": "Automation",
+        "expert": "Expert"
+      }
+    },
+    "editor": {
+      "notEditable": "You can't edit this voice. Duplicate it to make your own.",
+      "copyName": "{{name}} (copy)"
+    },
+    "delete": {
+      "title": "Delete voice",
+      "body": "Delete “{{name}}”? Talks that already started keep it.",
+      "inUse": "“{{name}}” is still used. Choose another voice there first, then you can delete it."
+    },
+    "errors": {
+      "name": "A name is required.",
+      "model": "Choose one.",
+      "nameTaken": "A voice or an expert with this name already exists here. Choose another name.",
+      "versionConflict": "This voice changed since you opened it.",
+      "loadFailed": "This voice couldn't be loaded.",
+      "saveFailed": "This voice couldn't be saved.",
+      "deleteFailed": "This voice couldn't be deleted."
     }
   },
   "cloudRoot": {

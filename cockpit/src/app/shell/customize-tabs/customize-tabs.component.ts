@@ -4,13 +4,14 @@ import {TranslocoPipe} from '@jsverse/transloco';
 import {SidebarToggleComponent} from '../sidebar-toggle/sidebar-toggle.component';
 
 /**
- * The tab bar the five Customize pages share (navigation_fixed_rail.md F3):
- * one rail row, "Customize", stands for Experts, Workspaces, Skills, Connectors and
- * Contacts, and this bar moves between them. Their routes are unchanged.
+ * The tab bar the six Customize pages share (navigation_fixed_rail.md F3):
+ * one rail row, "Customize", stands for Experts, Workspaces, Skills, Connectors,
+ * Contacts and Voice pipelines, and this bar moves between them. Their routes are
+ * unchanged.
  *
  * Real links rather than the app-tab-nav tablist: each tab is a page, so it
  * should open in a new tab, show its URL and be bookmarkable. The bar also
- * owns the page's sidebar toggle — it is the top edge of all five pages, so
+ * owns the page's sidebar toggle — it is the top edge of all six pages, so
  * the list headers below it no longer carry one.
  */
 @Component({
@@ -44,7 +45,7 @@ import {SidebarToggleComponent} from '../sidebar-toggle/sidebar-toggle.component
       border-bottom: 1px solid var(--border-color);
     }
 
-    /* Five tabs scroll below about 400px; anything narrower scrolls rather than
+    /* Six tabs do not fit on a phone: the bar scrolls there rather than
        wrapping to a second row, with the current page's tab kept in view
        (revealIfActive). */
     .customize-tabs {
@@ -101,9 +102,10 @@ export class CustomizeTabsComponent {
     {path: '/skills', labelKey: 'nav.skills'},
     {path: '/datasources', labelKey: 'nav.datasources'},
     {path: '/contacts', labelKey: 'nav.contacts'},
+    {path: '/voice-pipelines', labelKey: 'nav.voicePipelines'},
   ];
 
-  /** On a bar too narrow for all five tabs, the one the user is on must not
+  /** On a bar too narrow for all six tabs, the one the user is on must not
    *  be the one scrolled out of sight. `nearest` leaves a tab that is already
    *  visible — and the page's vertical scroll — where they are. */
   protected revealIfActive(active: boolean, link: HTMLElement): void {

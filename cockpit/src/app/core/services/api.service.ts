@@ -151,6 +151,7 @@ import {
   ManifestApplyResult, ResourceDocument, ResourceItem, WorkspaceBinding, WorkspaceTemplateItem,
   WorkspaceTemplateItems, WorkspaceTemplateSpec,
 } from '../models/workspace-template.model';
+import {Voice, VoiceUse} from '../models/voice.model';
 import {
   ConnectorDriverMatrix,
   RegisterConnectorDriverRequest,
@@ -2964,6 +2965,18 @@ export class ApiService {
   deleteResource(uid: string, expectedVersion: number): Observable<{deleted: boolean; uid: string}> {
     const params = new HttpParams().set('expected_version', String(expectedVersion));
     return this.http.delete<{deleted: boolean; uid: string}>(`${this.baseUrl}/resources/${uid}`, {params});
+  }
+
+  /** The voices the caller may use: the experts a live job speaks with and
+   *  nothing else, which every other expert list leaves out. */
+  listVoices(): Observable<Voice[]> {
+    return this.http.get<Voice[]>(`${this.baseUrl}/experts`, {params: new HttpParams().set('driver', 'live')});
+  }
+
+  /** The automations and experts that name a voice; null from a server that
+   *  does not say. */
+  getVoiceUses(id: string): Observable<VoiceUse[] | null> {
+    return this.http.get<{uses?: VoiceUse[]}>(`${this.baseUrl}/experts/${id}`).pipe(map((voice) => voice.uses ?? null));
   }
 
   /** Runs a recipe through the same selection admission uses (A1/A2b), so the
