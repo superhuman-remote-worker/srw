@@ -1353,6 +1353,29 @@ async def test_jobs_with_unfinished_work_do_not_take_every_turn(db, caplog):
     ]
 
 
+@pytest.mark.asyncio
+async def test_releases_whose_pod_does_not_go_do_not_take_every_turn(db):
+    """Three releases are over but for their Pods, which stay (a node that is
+    away, for example). Their turn can only look again, so it comes after the
+    job that can sleep, and before the one that no release can help."""
+    pending = []
+    for _ in range(3):
+        job_id, record = await recorded_job(db)
+        await advance_to(db, job_id, record, "settling")
+        await set_workspace(db, job_id, status="retiring_process_zero")
+        pending.append(str(job_id))
+    blocked = str(await eligible_job(db))
+    await add_command(db, UUID(blocked), "parked")
+    due = str(await eligible_job(db))
+    # Its settle was not admitted yet: this one is finished or dropped first.
+    opened, record = await recorded_job(db)
+    await advance_to(db, opened, record, "settling")
+
+    assert await due_idle_release_job_ids(
+        db, job_ids=[*pending, blocked, due, str(opened)], wait_seconds=1
+    ) == [str(opened), due, *pending, blocked]
+
+
 # --- idle_release_age_seconds ---------------------------------------------
 
 
@@ -1618,6 +1641,22 @@ async def test_abandon_of_a_record_whose_pod_went_with_its_job_arms_no_notice(db
         "abandoned",
         "owner_ended",
     )
+    assert "workspace_restore" not in context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["suspended", "retiring_process_zero"])
+async def test_abandon_of_a_record_whose_pod_is_going_arms_no_notice(db, status):
+    # The notice says "Its files are unchanged", which only a Pod that stays
+    # can promise.
+    job_id, record = await recorded_job(db)
+    await advance_to(db, job_id, record, "quiesced")
+    await set_workspace(db, job_id, status=status)
+
+    assert await abandon(db, job_id, record)
+
+    context = (await job_row(db, job_id))["context"]
+    assert context["last_idle_release"]["outcome"] == "abandoned"
     assert "workspace_restore" not in context
 
 

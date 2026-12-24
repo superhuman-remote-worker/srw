@@ -746,6 +746,50 @@ async def test_wake_finishes_a_release_whose_last_write_is_missing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["recorded", "quiesced"])
+async def test_wake_drops_a_release_whose_pod_went_before_it_saved_anything(
+    db, monkeypatch, phase
+):
+    """The Pod crashed under an open release, and what is restored is an older
+    archive. Files written since are lost, so the history must not say that
+    the release let the Pod go."""
+    w = await waiting_pod_job(db)
+    record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+    await advance_to(db, w.job_id, record, phase)
+    await db.merge_snapshot_context(
+        str(w.job_id), {"status": "available", "checksum_sha256": "e" * 64}
+    )
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    # Not the release's own settle: that would name its record.
+    assert await service.settle_container_suspension(
+        WorkspaceOwner.job(str(w.job_id)),
+        runtime_incarnation=w.runtime,
+        suspended_at=datetime.now(timezone.utc).isoformat(),
+        snapshot_restore_required=True,
+    )
+    before = await context_of(db, w)
+    assert before["workspace_container"]["status"] == "suspended"
+    assert before["idle_release"]["phase"] == phase
+    w.restore = restorable(w, monkeypatch)
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    context = await context_of(db, w)
+    assert_restored(context, w)
+    [call] = extract.calls
+    assert call["expected_checksum_sha256"] is None
+    # Nothing said "Its files are unchanged".
+    assert call["workspace_restore"] is None
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["release_id"], last["phase"]) == (record.release_id, phase)
+    assert (last["outcome"], last["reason"]) == ("abandoned", "pod_gone")
+
+
+@pytest.mark.asyncio
 async def test_no_restore_after_a_replaced_archive_asks_for_the_released_one(
     db, monkeypatch
 ):

@@ -203,7 +203,8 @@ QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON = (
 )
 
 # Release phases after which the workspace is not kept: a settling release
-# has captured and verified the snapshot and is taking the Pod down.
+# has the files safe (a verified snapshot, or the volume) and is taking the
+# Pod down.
 _RELEASE_PHASES_NOT_KEPT = frozenset({"settling", "released"})
 
 
@@ -327,6 +328,24 @@ async def _settle_open_release(
         status == "suspended"
         and workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
     ):
+        if record.phase != "settling":
+            # The Pod went another way before the release got to it. What is
+            # restored can be older than the files that Pod had, so the
+            # history must not call it released.
+            if await abandon_idle_release(
+                store,
+                job_id=job_id,
+                release_id=record.release_id,
+                reason="pod_gone",
+                durations_ms={},
+            ):
+                logger.info(
+                    "Wake of job %s dropped release %s in phase %s (pod_gone)",
+                    job_id,
+                    record.release_id,
+                    record.phase,
+                )
+            return None
         # The release deleted the Pod; only its last write is missing. When
         # another capture replaced the archive after the release's verify, its
         # record goes, and the restore runs without an expected checksum.

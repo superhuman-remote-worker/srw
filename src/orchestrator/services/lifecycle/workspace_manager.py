@@ -30,6 +30,7 @@ import asyncpg
 
 from orchestrator.services.container_idle_release_store import (
     due_idle_release_job_ids,
+    open_release_of_current_pod,
 )
 from orchestrator.services.container_idle_settings import (
     container_idle_release_enabled,
@@ -39,6 +40,7 @@ from orchestrator.services.container_idle_settings import (
 from orchestrator.services.container_idle_source_events import (
     reconcile_container_job_wait_on_conn,
 )
+from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import WakeState, wake_job_workspace
 from orchestrator.services.lifecycle.types import Instance
 from orchestrator.services.container_provisioner import (
@@ -60,6 +62,7 @@ from orchestrator.services.workspace_suspension import (
 )
 from shared.container_idle_wait import (
     automatic_cleanup_refuses,
+    container_job_runtime_identity,
     container_job_wait_kind,
 )
 
@@ -137,6 +140,22 @@ def _creation_owns_runtime(inst: Instance) -> bool:
         bool(inst.metadata.get("creation_unsettled"))
         and inst.metadata.get("job_status") not in _TERMINAL_JOB_STATUSES
         and not inst.metadata.get("bound_row_missing")
+    )
+
+
+def _release_can_take(job_id: str, row: dict[str, Any]) -> bool:
+    """Whether the idle release can time, or finish with, this job's Pod.
+
+    ``row`` is the job's, its ``context`` decoded. The clock needs a ready Pod
+    with a workspace binding (``container_job_runtime_identity``); a release
+    that has begun keeps its Pod until it is finished or dropped, also when the
+    Pod is no longer ready. The clock of a job in a VM times the VM, not the
+    container it ran in before.
+    """
+    context = row["context"]
+    return not job_needs_vm(row) and (
+        container_job_runtime_identity(job_id, context) is not None
+        or open_release_of_current_pod(context) is not None
     )
 
 
@@ -389,6 +408,9 @@ class WorkspaceInstanceManager:
         # (a job's Pod name repeats): neither released nor reaped, so each Pod
         # is reported once per process.
         self._reported_addressless_idle_jobs: set[str] = set()
+        # The same for the Pods on a volume that wait but that the release
+        # cannot take: they keep the reaper's timer.
+        self._reported_unreleasable_idle_jobs: set[str] = set()
         # The jobs the last pass left out because a child runs on their Pod:
         # each is said once for as long as that lasts.
         self._idle_jobs_kept_by_a_child: set[str] = set()
@@ -547,8 +569,8 @@ class WorkspaceInstanceManager:
         True with the switch on and a release service given, for a bound job
         workspace (not a Session's) whose job has not ended and whose row still
         exists. One on a volume is owned only while its job waits for a person
-        (``wait_kind``), which is what the release takes: a job paused for
-        another reason keeps the reaper's timer
+        (``wait_kind``) and the release can take it (``release_can_take``,
+        :func:`_release_can_take`): any other keeps the reaper's timer
         (:meth:`_idle_pod_release_applies`). False before anything is read when
         the switch is off or no service was given. A release record left on an
         ended job makes no instance owned.
@@ -565,7 +587,10 @@ class WorkspaceInstanceManager:
             and inst.bound_to
             and (
                 inst.metadata.get("volume_ephemeral", True)
-                or inst.metadata.get("wait_kind") is not None
+                or (
+                    inst.metadata.get("wait_kind") is not None
+                    and inst.metadata.get("release_can_take") is True
+                )
             )
             and inst.metadata.get("job_status") not in _TERMINAL_JOB_STATUSES
             and not inst.metadata.get("bound_row_missing")
@@ -587,7 +612,8 @@ class WorkspaceInstanceManager:
         An owned waiting job whose ``Pending`` or ``Running`` Pod is older
         than the wait period and has no address (and no unfinished restore) is
         reported once per Pod UID with a WARNING: neither the release nor the
-        reaper takes it.
+        reaper takes it. So is a waiting job on a volume that the release
+        cannot take: it has only the reaper's timer.
         One read-only query (:func:`due_idle_release_job_ids`) says
         which of them get a turn and in which order; their ids are submitted
         in that order until ``container_idle_release_max_per_tick()`` were
@@ -610,19 +636,38 @@ class WorkspaceInstanceManager:
         candidates: dict[str, None] = {}
         kept_by_a_child: set[str] = set()
         for inst in instances:
-            if not self._idle_release_owns(inst):
-                continue
             pod_age_s = inst.metadata.get("pod_age_s")
             reported_pod = str(inst.metadata.get("pod_uid") or inst.id)
-            if (
+            waits_too_long = (
                 inst.metadata.get("job_status") in _IDLE_RELEASE_JOB_STATUSES
-                and not inst.metadata.get("pod_ip")
                 # A Failed, Unknown or Succeeded Pod is the unhealthy delete's.
                 and inst.metadata.get("pod_phase") in ("Pending", "Running")
                 and inst.metadata.get("restore_required") is not True
                 and isinstance(pod_age_s, (int, float))
                 and not isinstance(pod_age_s, bool)
                 and pod_age_s >= container_idle_wait_seconds()
+            )
+            if not self._idle_release_owns(inst):
+                if (
+                    waits_too_long
+                    and inst.metadata.get("wait_kind") is not None
+                    and inst.metadata.get("release_can_take") is False
+                    and not inst.metadata.get("volume_ephemeral", True)
+                    and reported_pod not in self._reported_unreleasable_idle_jobs
+                ):
+                    self._reported_unreleasable_idle_jobs.add(reported_pod)
+                    logger.warning(
+                        "Idle release: job %s waits with workspace Pod %s that the "
+                        "release cannot take (its record names no ready Pod with a "
+                        "workspace binding, or the job runs in a VM); only the "
+                        "timer WORKSPACE_IDLE_POD_RELEASE_SECONDS does",
+                        inst.bound_to,
+                        inst.id,
+                    )
+                continue
+            if (
+                waits_too_long
+                and not inst.metadata.get("pod_ip")
                 and reported_pod not in self._reported_addressless_idle_jobs
             ):
                 self._reported_addressless_idle_jobs.add(reported_pod)
@@ -771,6 +816,9 @@ class WorkspaceInstanceManager:
                         "context": ctx,
                     }
                     metadata["wait_kind"] = container_job_wait_kind(**owner)
+                    metadata["release_can_take"] = _release_can_take(
+                        job_id, {**row, "context": ctx}
+                    )
                     metadata["idle_check_refuses"] = automatic_cleanup_refuses(
                         **owner, freeze_data=row.get("freeze_data")
                     )

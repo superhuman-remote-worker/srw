@@ -691,6 +691,12 @@ A Job whose workspace pod never got an address is not released either. The
 orchestrator then warns
 `Idle release: job … waits with workspace Pod … that has no address`.
 
+Some Jobs on a volume are not released either: the pod is not ready, its record
+has no workspace binding (pods of an older version), or the Job runs in a VM
+now. Their pod goes after `workspace.idlePodReleaseSeconds`, as without idle
+release, and the volume stays. The orchestrator warns once per pod
+`Idle release: job … waits with workspace Pod … that the release cannot take`.
+
 **Fix.** For `store_unavailable` and `store_unreachable`, check the snapshot
 store and its key: the key must be allowed to read, write and delete objects
 and to list the bucket (see **Before you turn it on** in the chart guide's

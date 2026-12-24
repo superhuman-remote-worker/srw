@@ -374,6 +374,38 @@ async def test_a_release_whose_archive_may_be_replaced_ends_without_its_checksum
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moved", [True, False], ids=["dropped", "drop-refused"])
+@pytest.mark.parametrize("phase", ["recorded", "quiesced", "captured", "verified"])
+async def test_a_release_that_never_took_its_pod_is_not_called_released(
+    writes, phase, moved
+):
+    """The Pod went another way (it crashed, for example) before the release
+    settled. The restore is the same; the history says what happened."""
+    writes.abandon.return_value = moved
+    store = FakeStore(
+        job(
+            ws=workspace("suspended", marker=True),
+            idle_release=release_record(phase),
+            snapshot={"status": "available", "checksum_sha256": CHECKSUM},
+        )
+    )
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
+
+    writes.abandon.assert_awaited_once_with(
+        store,
+        job_id=JOB_ID,
+        release_id=RELEASE_ID,
+        reason="pod_gone",
+        durations_ms={},
+    )
+    writes.finish.assert_not_awaited()
+    writes.age.assert_not_awaited()
+    restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
+
+
+@pytest.mark.asyncio
 async def test_a_young_recorded_release_may_still_be_quiescing(writes):
     writes.age.return_value = QUIESCE_WINDOW_SECONDS - 1
     store = FakeStore(

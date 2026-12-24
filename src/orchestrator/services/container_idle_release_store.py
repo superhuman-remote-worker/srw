@@ -699,9 +699,10 @@ async def abandon_idle_release(
     the lock) and the job's contract does not assign the VM tier
     (:func:`job_needs_vm`; the container a VM-tier job ran in before its
     upgrade is not where its agent works). A record of another Pod (the job
-    was restored into a new one), of a Pod the job's end deleted (its
-    workspace record is ``deleted``) or of a VM-tier job's leftover
-    container is dropped the same way and arms nothing. A "restored" notice
+    was restored into a new one), of a Pod that is being or was deleted (its
+    workspace record is ``retiring_process_zero``, ``suspended`` or
+    ``deleted``) or of a VM-tier job's leftover container is dropped the same
+    way and arms nothing. A "restored" notice
     the agent was not told yet is left as it is (ruling S37): that restore
     lost files, so "Its files are unchanged" would be false.
     """
@@ -732,6 +733,8 @@ async def abandon_idle_release(
         if (
             _processes_may_have_been_stopped(record.phase, str(reason))
             and open_release_of_current_pod(context) is not None
+            and context["workspace_container"].get("status")
+            not in _SETTLE_ADMITTED_STATUSES
             and not job_needs_vm(
                 {"config_override": row["config_override"], "context": context}
             )
@@ -869,7 +872,10 @@ async def due_idle_release_job_ids(
 
     1. the jobs holding an open record (one that parses and whose phase is
        not ``released``), oldest record first, whatever their leases, so an
-       interrupted release is finished or dropped;
+       interrupted release is finished or dropped; but one whose settle is
+       admitted (:func:`idle_release_settle_admitted`) comes after group 3:
+       only its Pod's end is left to wait for, and a Pod that stays would
+       take a turn at every pass;
     2. the due jobs not tried in their current episode, oldest episode
        first;
     3. the due jobs whose release was dropped in their current episode (a
@@ -902,7 +908,6 @@ async def due_idle_release_job_ids(
         rows = await conn.fetch(
             f"""
             SELECT j.id,
-                   j.context->'idle_release' AS record,
                    j.workspace_idle_episode#>>'{{runtime_identity,backend}}'
                        AS episode_backend,
                    j.workspace_idle_episode->>'entered_at' AS entered_at,
@@ -929,13 +934,17 @@ async def due_idle_release_job_ids(
             list(given),
         )
     open_records: list[tuple[datetime, str, str]] = []
-    due: list[tuple[bool, bool, datetime, str, str]] = []
+    settling: list[tuple[datetime, str, str]] = []
+    due: list[tuple[bool, datetime, str, str]] = []
+    blocked: list[tuple[bool, datetime, str, str]] = []
     for row in rows:
         job_id = given[row["id"]]
-        record = idle_release_from_context({IDLE_RELEASE_KEY: _decoded(row["record"])})
+        context = _decoded(row["context"]) or {}
+        record = idle_release_from_context(context)
         if record is not None and record.phase != "released":
             recorded_at = _stored_time(record.recorded_at)
-            open_records.append((recorded_at, str(row["id"]), job_id))
+            group = settling if idle_release_settle_admitted(context) else open_records
+            group.append((recorded_at, str(row["id"]), job_id))
             continue
         if row["episode_backend"] != "kubernetes":
             continue
@@ -953,17 +962,12 @@ async def due_idle_release_job_ids(
                 continue
             if dropped_at is not None and dropped_at >= entered_at:
                 tried_at = dropped_at
-        context = _decoded(row["context"])
-        due.append(
-            (
-                unfinished_work_in_row(row, context) is not None,
-                tried_at is not None,
-                tried_at or entered_at,
-                str(row["id"]),
-                job_id,
-            )
+        group = blocked if unfinished_work_in_row(row, context) is not None else due
+        group.append(
+            (tried_at is not None, tried_at or entered_at, str(row["id"]), job_id)
         )
-    return [job_id for *_, job_id in sorted(open_records) + sorted(due)]
+    turns = (*sorted(open_records), *sorted(due), *sorted(settling), *sorted(blocked))
+    return [job_id for *_, job_id in turns]
 
 
 __all__ = [
