@@ -582,6 +582,47 @@ async def test_files_changed_after_the_save_are_not_covered_by_it(db, who):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["completed", "failed"])
+async def test_a_child_that_ends_during_the_save_was_a_writer(db, ends):
+    """A critic writes its report as its last step, maybe after the save has
+    read that folder. This one starts after the reaper has looked for one."""
+    owner, identity, controller = await _ended_job(db)
+    manager, reconciler, store = _start(db, controller)
+    save = manager.snapshot
+
+    async def a_critic_works(inst):
+        critic = await db.fetchval(
+            "INSERT INTO jobs(description,status,execution_lane,parent_job_id,"
+            "context) VALUES('critic','processing','pinned',$1,$2::jsonb) "
+            "RETURNING id",
+            owner,
+            json.dumps(
+                {
+                    "inherits_parent_workspace": True,
+                    WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY: {"agent_id": "critic"},
+                }
+            ),
+        )
+
+        async def and_ends():
+            await _set_status(db, critic, ends)
+
+        store.during = and_ends
+        return await save(inst)
+
+    manager.snapshot = a_critic_works
+    await reconciler.tick()
+    assert store.saves == ["strict"] and controller.deletes == []
+    assert await _ask(db, owner, identity) == "disk_not_saved"
+
+    manager.snapshot, store.during = save, None
+    await _forget_admissions(db, owner)
+    await _ticks(db, owner, reconciler, 2)
+    assert store.saves == ["strict", "strict"]
+    assert controller.deletes == [{"purge_disk": True}]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("seconds", [-60, 60], ids=["older", "newer"])
 async def test_the_mark_does_not_go_to_the_record_of_another_save(db, seconds):
     """An ordinary save that ended just then has written over the strict one's."""

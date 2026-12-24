@@ -152,6 +152,8 @@ class FakeSnapshots:
         # The release's reads of the store, and the error they raise.
         self.manifest_reads: list[tuple[str, str, bool]] = []
         self.manifest_error: BaseException | None = None
+        # Of the reads that are about no job.
+        self.blob_error: BaseException | None = None
         # The release's write probes, and what the probe answers.
         self.write_probes = 0
         self.write_answer = True
@@ -159,6 +161,12 @@ class FakeSnapshots:
     async def store_accepts_writes(self):
         self.write_probes += 1
         return self.write_answer
+
+    async def get_blob(self, _key, *, raise_unreachable, store_check):
+        assert raise_unreachable and store_check
+        if self.blob_error is not None:
+            raise self.blob_error
+        return None
 
     async def get_manifest(
         self,

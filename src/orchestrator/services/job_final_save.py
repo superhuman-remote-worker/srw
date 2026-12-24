@@ -51,6 +51,7 @@ from orchestrator.services.job_vm_final_save import (
 )
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
 from orchestrator.services.snapshot_service import (
+    STORE_WRITE_PROBE_KEY,
     CaptureReport,
     _snapshot_archive_max_bytes,
     snapshot_limit_seconds,
@@ -946,9 +947,17 @@ class JobFinalSaveService:
                 over_limit_bytes=save.over_limit_bytes,
             )
         # No Pod is started for a store that would not take its files.
-        why = await self._store_refuses(owner.id)
+        why = await self._store_refuses()
         if why is not None:
             return _NotSaved(why, stops_all="store", counts=False)
+        try:
+            await self._snapshots.get_manifest(
+                owner.id, entity_type="jobs", raise_unreachable=True, store_check=True
+            )
+        except Exception as error:
+            return await self._store_failed(
+                f"its last snapshot cannot be read: {_short(error)}"
+            )
         seconds = _SAVE_LIMIT_SECONDS + snapshot_limit_seconds(
             "STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S"
         )
@@ -976,21 +985,29 @@ class JobFinalSaveService:
         await self._remove_pod(owner)
         return failure
 
-    async def _store_refuses(self, job_id: str) -> str | None:
+    async def _store_refuses(self) -> str | None:
+        """Why the store takes the files of no job, asked with an object that
+        belongs to none. None: it answers and takes them."""
         snapshots = self._snapshots
         if not store_is_configured(snapshots):
             return "no snapshot store is configured"
         if not snapshots.is_available:
             return "the snapshot store does not answer"
         try:
-            await snapshots.get_manifest(
-                job_id, entity_type="jobs", raise_unreachable=True, store_check=True
+            await snapshots.get_blob(
+                STORE_WRITE_PROBE_KEY, raise_unreachable=True, store_check=True
             )
         except Exception as error:
             return f"the snapshot store does not answer: {type(error).__name__}"
         if await snapshots.store_accepts_writes() is not True:
             return "the snapshot store takes no files"
         return None
+
+    async def _store_failed(self, why: str) -> _NotSaved:
+        """``why`` is about what the store has of one job. The others wait only
+        if it refuses theirs too."""
+        refuses = await self._store_refuses() is not None
+        return _NotSaved(why, stops_all="store" if refuses else None)
 
     async def _capture(
         self,
@@ -1054,8 +1071,9 @@ class JobFinalSaveService:
         )
         if why is None:
             return None
-        not_there = why.startswith(_NOT_READ_BACK)
-        return _NotSaved(why, stops_all="store" if not_there else None)
+        if why.startswith(_NOT_READ_BACK):
+            return await self._store_failed(why)
+        return _NotSaved(why)
 
     async def _not_captured(self, pod: Any, report: CaptureReport) -> _NotSaved:
         if report.over_limit_bytes is not None:
@@ -1074,7 +1092,7 @@ class JobFinalSaveService:
         why = "its files could not be copied to the snapshot store"
         if report.error:
             why = f"{why}: {report.error[:500]}"
-        return _NotSaved(why, stops_all="store" if report.store_refused else None)
+        return await self._store_failed(why) if report.store_refused else _NotSaved(why)
 
     async def _remove_pod(self, owner: WorkspaceOwner) -> None:
         try:
@@ -1127,10 +1145,13 @@ def _failure(error: Exception) -> _NotSaved:
 
 def _short(error: BaseException) -> str:
     """The provisioner's own errors say what happened. An answer of the cluster
-    is long: its status is enough, and of any other error its kind."""
+    or the store is long: its status is enough, and of any other error its kind."""
     status = getattr(error, "status", None)
     if status is not None:
         return f"the cluster answered {status}"
+    refusal = getattr(error, "response", None)
+    if isinstance(refusal, dict) and refusal.get("Error"):
+        return f"the store answered {refusal['Error'].get('Code')}"
     if isinstance(error, RuntimeError):
         return str(error)[:300]
     return type(error).__name__

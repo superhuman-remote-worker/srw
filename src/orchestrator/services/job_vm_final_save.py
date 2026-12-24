@@ -141,9 +141,12 @@ def _is_whole_vm_save(snapshot: Mapping[str, Any]) -> bool:
     )
 
 
-def writers_digest(others: Any) -> str:
-    """The claims of the Jobs that work in the same workspace."""
-    return _digest(_object(others).get("claims") or [])
+def writers_digest(others: Any) -> str | None:
+    """The claims of the Jobs that work in the same workspace. None while one
+    of them runs: no save that begins now is whole. It writes on under the same
+    claim, and may have ended when the save is asked about."""
+    others = _object(others)
+    return None if others.get("running") else _digest(others.get("claims") or [])
 
 
 def nobody_else_wrote(mark: Mapping[str, Any], others: Any) -> bool:

@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from botocore.exceptions import ClientError
 from fastapi import HTTPException
 from kubernetes.client.exceptions import ApiException
 
@@ -33,7 +34,10 @@ from orchestrator.services.job_final_save import JobFinalSaveService
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.job_workspace_restore_record import git_rebuild_expected
 from orchestrator.services.lifecycle import WorkspaceInstanceManager
-from orchestrator.services.snapshot_service import SnapshotService
+from orchestrator.services.snapshot_service import (
+    SnapshotService,
+    SnapshotStoreUnreachable,
+)
 from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     close_access_lease,
@@ -438,6 +442,42 @@ async def test_a_file_that_somebody_else_writes_at_the_end_is_not_lost(
     # Nobody else is on the volume any more, whatever the records still say.
     assert await a_round(service_of(db, w)) == 1
     assert archives[-1] == volume == ["report.md", "late.txt"]
+    assert w.cluster.resources == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["approve_pinned", "completion_command"])
+@pytest.mark.parametrize("child", ["completed", "failed"])
+async def test_a_child_that_ends_during_the_save_was_a_writer(
+    db, monkeypatch, tmp_path, child, how
+):
+    """A critic writes its report as its last step, maybe after the save has
+    read that folder."""
+    snapshots = S36Snapshots if how == "completion_command" else None
+    w = await job_on_a_volume(db, monkeypatch, snapshots=snapshots)
+    await a_running_child(db, w)
+    volume, archives = ["report.md"], []
+
+    async def capture(_job_id):
+        archives.append(list(volume))
+        if len(archives) == 1:
+            volume.append("critic.md")
+            # A `failed` that is new counts as a writer anyway.
+            await write_past_the_guards(
+                db,
+                "UPDATE jobs SET status=$2,updated_at=now()-interval '11 minutes' "
+                "WHERE parent_job_id=$1",
+                w.job_id,
+                child,
+            )
+
+    w.snapshots.hook = capture
+
+    await ends(db, w, how, monkeypatch, tmp_path)
+
+    await assert_kept(db, w)
+    assert await a_round(service_of(db, w)) == 1
+    assert archives[-1] == volume == ["report.md", "critic.md"]
     assert w.cluster.resources == {}
 
 
@@ -1421,7 +1461,83 @@ def warnings_in(caplog):
     ]
 
 
+class RefusesOneJob(FakeS3):
+    """A store that does not do ``call`` with the objects of one job."""
+
+    def __init__(self, job_id, call, code):
+        super().__init__()
+        self.job_id, self.call, self.code = job_id, call, code
+
+    def _refuse(self, call, key):
+        if self.job_id in key and call == self.call:
+            raise ClientError({"Error": {"Code": self.code}}, "GetObject")
+
+    def get_object(self, Bucket, Key):
+        self._refuse(Key.rsplit("/")[-1], Key)
+        return super().get_object(Bucket, Key)
+
+    def upload_file(self, Filename, Bucket, Key):
+        self._refuse("upload", Key)
+        return super().upload_file(Filename, Bucket, Key)
+
+
+REFUSALS = {
+    **{
+        ("manifest.json", code): f"its last snapshot cannot be read: the store "
+        f"answered {code}"
+        for code in ("InternalError", "InvalidObjectState", "AccessDenied")
+    },
+    ("env.tar.zst", "InvalidObjectState"): "the archive could not be read back",
+    ("upload", "AccessDenied"): "its files could not be copied to the snapshot store",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call, code", list(REFUSALS))
+async def test_one_job_that_the_store_refuses_holds_up_no_other(
+    db, monkeypatch, caplog, call, code
+):
+    """The store does everything else. Of six jobs the one that waits longest."""
+    jobs, service = await jobs_with_a_kept_volume(db, monkeypatch, 6, None)
+    monkeypatch.setattr(service, "save", functools.partial(type(service).save, service))
+    monkeypatch.setattr(job_final_save, "_SECONDS_BETWEEN_ROUNDS", 0.05)
+    service._snapshots = VolumeSnapshots(db)
+    service._snapshots._s3 = RefusesOneJob(jobs[0], call, code)
+    provisioner, saved = service._provisioner, []
+
+    async def claim(_owner, *, pvc_uid):
+        return "present", pvc_uid
+
+    async def reclaim(owner):
+        saved.append(owner.id)
+        return await job_final_save.drop_final_save(db, job_id=owner.id)
+
+    provisioner.read_volume_claim = claim
+    provisioner.reclaim_kept_job_volume = reclaim
+    provisioner.remove_job_save_pod = AsyncMock(return_value=True)
+    provisioner.start_job_save_pod = AsyncMock(
+        return_value=SimpleNamespace(
+            pod_ip="10.0.0.9", ssh_port=22, ssh_host_key_fingerprint="SHA256:key"
+        )
+    )
+
+    with caplog.at_level(logging.INFO, logger=job_final_save.__name__):
+        async with running(service):
+            await until(lambda: len(saved) == 5)
+
+    assert sorted(saved) == sorted(jobs[1:])
+    assert "pause for" not in caplog.text
+    context = json.loads((await db.get_job(jobs[0]))["context"])
+    save = job_final_save.final_save_from_context(context)
+    assert save.state == "due" and save.attempts == 1
+    assert save.next_attempt_at is not None
+    assert save.last_error.startswith(REFUSALS[call, code])
+    [told] = [m for m in warnings_in(caplog) if "could not be saved" in m]
+    assert jobs[0] in told
+
+
 STORES = {
+    "silent": "the snapshot store does not answer: SnapshotStoreUnreachable",
     "down": "the snapshot store does not answer",
     "full": "the snapshot store takes no files",
     "gone": "no snapshot store is configured",
@@ -1438,6 +1554,9 @@ async def test_a_store_that_takes_nothing_is_asked_again_in_ten_minutes(
     w = await ended_asleep(db, monkeypatch)
     if store == "full":
         w.snapshots.write_answer = False
+    elif store == "silent":
+        silent = SnapshotStoreUnreachable("no answer")
+        w.snapshots.manifest_error = w.snapshots.blob_error = silent
     else:
         w.snapshots.is_available = False
         w.snapshots.needs_reprobe = store == "down"
@@ -1447,9 +1566,9 @@ async def test_a_store_that_takes_nothing_is_asked_again_in_ten_minutes(
     )
     refuses = service._store_refuses
 
-    async def ask(job_id):
+    async def ask():
         asked.append(clock[0])
-        return await refuses(job_id)
+        return await refuses()
 
     monkeypatch.setattr(service, "_store_refuses", ask)
 
@@ -1465,6 +1584,7 @@ async def test_a_store_that_takes_nothing_is_asked_again_in_ten_minutes(
     [told] = warnings_in(caplog)
     assert str(w.job_id) in told and STORES[store] in told
     w.snapshots.is_available = w.snapshots.write_answer = True
+    w.snapshots.manifest_error = w.snapshots.blob_error = None
     assert await a_round(service) == 1
     assert w.cluster.resources == {}
 
@@ -1496,9 +1616,9 @@ async def test_the_longest_pause_is_six_hours(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_the_save_works_once_the_store_is_back(db, monkeypatch):
     w = await ended_asleep(db, monkeypatch)
-    w.snapshots.manifest_error = ConnectionError("no route")
+    w.snapshots.blob_error = ConnectionError("no route")
     assert await a_round(service_of(db, w)) == 0
-    w.snapshots.manifest_error = None
+    w.snapshots.blob_error = None
 
     assert await a_round(service_of(db, w)) == 1
 
@@ -2252,6 +2372,24 @@ async def test_what_stops_every_save_is_told_once(db, monkeypatch, caplog, why):
     ]
     # An image can be missing for this job only: it is one of its tries.
     assert sum(tries) == (0 if why == "cluster" else len(asked))
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_fills_up_during_a_save_holds_up_all(db, monkeypatch):
+    w = await ended_asleep(db, monkeypatch)
+    service = service_of(db, w)
+    w.snapshots.verify_answer = (False, "it is not there")
+
+    async def fills_up(_job_id):
+        w.snapshots.write_answer = False
+
+    w.snapshots.hook = fills_up
+
+    assert await a_round(service) == 0
+
+    save = await record_of(db, w)
+    assert (save.state, save.attempts) == ("due", 1)
+    assert service._all_wait_until > 0.0
 
 
 @pytest.mark.asyncio
