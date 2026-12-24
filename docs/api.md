@@ -714,7 +714,7 @@ live:
 | `stt.model` | Hears. Capability `whisper`. `stt.settings` belong to the format its server speaks: `prompt`, `keywords`, `temperature`, or at ElevenLabs `keyterms`, `no_verbatim`, `temperature`. |
 | `llm.model` | Talks. Capability `chat`. `thinking` is `off` (default), `on`, or `server`, which sends nothing about it. `temperature`, `top_p`, `top_k` and `max_output_tokens` (300) are sent in the names the model's server expects. A model that takes tools only in OpenAI's Responses format is refused. |
 | `tts.model` | Speaks. Capability `tts`. `voice` is the voice's name there, at ElevenLabs its ID. `tts.settings`: `speed`, `instructions`, or at ElevenLabs `stability`, `similarity_boost`, `speed`, `style` and more. |
-| `language`, `turn`, `barge_in`, `filler`, `hold_phrases`, `failed_turn` … | How the talk is held, as in a [profile of the gateway](voice-gateway.md#configure). |
+| `language`, `turn`, `barge_in`, `checking_phrases`, `person_phrases`, `filler`, `hold_phrases`, `failed_turn` … | How the talk is held, as in a [profile of the gateway](voice-gateway.md#configure). |
 
 An address, a key and a file have no place in a voice. They belong to the model's
 row in the catalog. What a server is like for a voice stands there too, in
