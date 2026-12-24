@@ -791,6 +791,11 @@ def resolve_subagent_roster(
     data["subagents"] = {"default": default, "llm": roster_llm, "roster": resolved}
     if ctx is not None and (voice is not None or voice_prompt):
         _apply_voice(ctx, data["subagents"], raw_roster, voice, voice_prompt)
+    for entry in resolved.values():
+        if is_live(entry) and (entry.get("live") or {}).get("engine"):
+            # What speaks stands in the engine. A second model would be asked for a
+            # key and for access, and never for a word.
+            entry.pop("llm", None)
     if warnings:
         for message in warnings:
             logger.warning("config: %s", message)

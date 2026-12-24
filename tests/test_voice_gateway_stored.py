@@ -118,6 +118,8 @@ def test_srw_takes_every_bundled_example_as_it_is_told(name, tmp_path):
 RICH = _voice(
     language="en",
     filler="Let me see.",
+    checking_phrases=["Let me look.", "I will look that up."],
+    person_phrases=[],
     hold_after_secs=4,
     hold_max=1,
     hold_later_secs=9.5,
@@ -183,6 +185,23 @@ def test_a_copy_asks_its_servers_the_same_as_the_installed_voice(raw):
         assert getattr(copy, name) == getattr(installed, name)
 
 
+@pytest.mark.parametrize(
+    "server, warmed, named",
+    [
+        ("http://llm:8000/v1", None, False),
+        ("http://llm:8000/v1", True, False),
+        ("http://llm:8000/v1", False, True),
+        (ADDRESS.format("llm"), None, False),
+        (ADDRESS.format("llm"), False, False),
+        (ADDRESS.format("llm"), True, True),
+    ],
+)
+def test_a_warm_up_is_named_when_a_copy_would_not_have_it(server, warmed, named):
+    more = {} if warmed is None else {"prewarm": warmed}
+    told = _stored(_voice(llm={"base_url": server, **more}))
+    assert ("llm.prewarm" in told["not_copied"]) is named
+
+
 def test_what_has_no_place_in_a_stored_voice_is_named(tmp_path):
     (tmp_path / "own-vad.onnx").touch()
     (tmp_path / "stage-key").write_text("the-stage-key")
@@ -203,7 +222,7 @@ def test_what_has_no_place_in_a_stored_voice_is_named(tmp_path):
             "max_tokens_field": "max_completion_tokens",
             "context_window": 8192,
             "note_role": "user",
-            "prewarm": False,
+            "prewarm": True,  # a server outside is not warmed up by itself
             "max_talks": 3,
             "extra_body": {"reasoning_effort": "low", "top_p": 7},
         },

@@ -23,7 +23,11 @@ from dataclasses import replace
 from typing import Any, Mapping
 
 from orchestrator.services.live.gateway import VoiceGatewayClient
-from orchestrator.services.live.instructions import is_gpt_live
+from orchestrator.services.live.instructions import (
+    DEFAULT_VOICE,
+    catalog_voice,
+    is_gpt_live,
+)
 from orchestrator.services.live.own_voices import ready_gateway
 from orchestrator.services.live.store import LiveSessionStore
 from orchestrator.services.live.voice_models import own_voice
@@ -36,6 +40,7 @@ from orchestrator.services.live.voices import (
     known_as,
     named_voice,
 )
+from shared.connectors.builtin import GPT_LIVE_SIP_SPEC
 from shared.runtime.core.model_access import MODEL_DENIED_KEY
 from shared.runtime.live.live_block import Voice, has_stages
 
@@ -221,18 +226,74 @@ async def backup_voice(
     return backup, None
 
 
+def _sound(engine: Mapping[str, Any], default_voice: str | None) -> Any:
+    """What two voices on one line are compared by."""
+    if has_stages(engine):
+        return engine
+    model = "GPT-Live" if is_gpt_live(engine["model"]) else engine["model"]
+    return model, engine.get("voice") or default_voice or DEFAULT_VOICE
+
+
+async def _lines_it_helps(db: Any, backup: NamedVoice) -> list[dict[str, Any]]:
+    """Every line, and when the backup can go on there: ``always``, only at the
+    ``start`` of a talk, or ``never``, with the reason. A voice that a job or its
+    expert has is not looked at, nor is a gateway asked what it can do."""
+    answers: dict[str, tuple[str, str | None]] = {}
+
+    async def answer(line_model: str) -> tuple[str, str | None]:
+        line = {"line_model": line_model, "grants": None}
+        try:
+            usable = await usable_voice(
+                db, backup, user_id=None, project_id=None, **line
+            )
+        except VoiceRefused as exc:
+            return "never", str(exc)
+        speaks = await primary_voice(db, **line)
+        if speaks is not None:
+            engine, default = speaks.voice.engine, speaks.default_voice
+        else:
+            row = await db.resolve_catalog_model(line_model, capability="live_voice")
+            engine, default = {"model": line_model}, catalog_voice(row)
+        if _sound(engine, default) == _sound(usable.voice.engine, usable.default_voice):
+            return "never", (
+                "Talks on this line speak with it already. It only helps a job that "
+                "has another voice."
+            )
+        # OpenAI holds the sound of its talks: nobody can take over there.
+        return ("start" if is_gpt_live(line_model) else "always"), None
+
+    found = []
+    rows = await db.list_datasources(ds_type=GPT_LIVE_SIP_SPEC.legacy_type, limit=500)
+    for row in sorted(rows, key=lambda row: (str(row["name"]), str(row["id"]))):
+        model = str((row.get("config") or {}).get("model") or "")
+        if model not in answers:
+            answers[model] = await answer(model)
+        helps, problem = answers[model]
+        found.append(
+            {
+                "id": str(row["id"]),
+                "name": row["name"],
+                "helps": helps,
+                "problem": problem,
+            }
+        )
+    return found
+
+
 async def default_voices(db: Any) -> dict[str, Any]:
-    """What Admin → Defaults shows of the two: who speaks, why one cannot, and
-    in how many talks of the last seven days the backup had to go on."""
+    """What Admin → Defaults shows of the two: who speaks, why one cannot, which
+    lines the backup can help, and in how many talks of the last seven days it had
+    to go on."""
     shown: dict[str, Any] = {}
     for kind in DEFAULT_KINDS:
         setting = await default_setting(db, kind)
         if not setting:
             shown[kind] = None
             continue
-        name, problem = None, None
+        name, problem, voice = None, None, None
         try:
-            name = (await open_voice(db, setting)).name
+            voice = await open_voice(db, setting)
+            name = voice.name
         except VoiceRefused as exc:
             problem = str(exc)
             if "expert" in setting:
@@ -244,6 +305,10 @@ async def default_voices(db: Any) -> dict[str, Any]:
             "name": name or setting.get("model"),
             "problem": problem,
         }
+        if kind == BACKUP:
+            shown[kind]["lines"] = (
+                await _lines_it_helps(db, voice) if voice is not None else []
+            )
     helped = await LiveSessionStore(db).backup_spoke_since(HELPED_DAYS)
     return {**shown, "backup_helped_7_days": helped}
 

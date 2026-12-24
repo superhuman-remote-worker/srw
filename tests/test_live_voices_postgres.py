@@ -1008,63 +1008,72 @@ class TestAPageStartsATalk:
         assert "left out" in note
 
 
+def host_manifests(desk, monkeypatch) -> None:  # noqa: F811
+    """A manifest's Job runs on Kubernetes; nothing here starts one."""
+    monkeypatch.setattr(
+        catalogue_composition,
+        "manifest_execution_service",
+        lambda resources: ManifestExecutionService(
+            desk.db,
+            runtime=MagicMock(),
+            namespace="srw",
+            srw_image="ghcr.io/srw/agent:1",
+            connector_drivers=resources.connector_drivers,
+            authorize_datasources=catalogue_composition.bound(
+                authorize_thread_datasource_selection,
+                thread_datasource_authorization_dependencies,
+                resources,
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        pods,
+        "LivePodClient",
+        lambda store: LivePodClient(store, transport=httpx.MockTransport(desk.pod)),
+    )
+
+
+def manifest_job(
+    desk,  # noqa: F811
+    voice: dict | None,
+    session: str | None = None,
+    **execution,
+) -> dict:
+    """A live Job at the desk, on a session that rings."""
+    return {
+        "apiVersion": "srw/v1alpha1",
+        "kind": "Job",
+        "metadata": {
+            "name": f"call-{uuid4().hex[:8]}",
+            "scope": {"kind": "Account", "name": desk.owner},
+        },
+        "spec": {
+            "liveSession": True,
+            "task": {"text": "Answer at the desk"},
+            "completion": {"mode": "Reported"},
+            "timeoutSeconds": 900,
+            "execution": {
+                "expert": _inline({"phases": True, **_receptionist_like("Pool: 9")}),
+                "connectors": {
+                    "line": {
+                        "inline": {
+                            "driver": "srw.datasource/v1",
+                            "config": {"datasourceId": desk.connector},
+                        }
+                    }
+                },
+                "session": {"connector": "line", "id": session or f"rtc_{uuid4().hex}"},
+                **({"voice": voice} if voice else {}),
+                **execution,
+            },
+        },
+    }
+
+
 class TestTheVoiceOfAManifestJob:
     @pytest.fixture(autouse=True)
     def hosted(self, desk, monkeypatch):  # noqa: F811
-        """A manifest's Job runs on Kubernetes; nothing here starts one."""
-        monkeypatch.setattr(
-            catalogue_composition,
-            "manifest_execution_service",
-            lambda resources: ManifestExecutionService(
-                desk.db,
-                runtime=MagicMock(),
-                namespace="srw",
-                srw_image="ghcr.io/srw/agent:1",
-                connector_drivers=resources.connector_drivers,
-                authorize_datasources=catalogue_composition.bound(
-                    authorize_thread_datasource_selection,
-                    thread_datasource_authorization_dependencies,
-                    resources,
-                ),
-            ),
-        )
-        monkeypatch.setattr(
-            pods,
-            "LivePodClient",
-            lambda store: LivePodClient(store, transport=httpx.MockTransport(desk.pod)),
-        )
-
-    def _job(self, desk, voice: dict | None, **execution) -> dict:  # noqa: F811
-        return {
-            "apiVersion": "srw/v1alpha1",
-            "kind": "Job",
-            "metadata": {
-                "name": f"call-{uuid4().hex[:8]}",
-                "scope": {"kind": "Account", "name": desk.owner},
-            },
-            "spec": {
-                "liveSession": True,
-                "task": {"text": "Answer at the desk"},
-                "completion": {"mode": "Reported"},
-                "timeoutSeconds": 900,
-                "execution": {
-                    "expert": _inline(
-                        {"phases": True, **_receptionist_like("Pool: 9")}
-                    ),
-                    "connectors": {
-                        "line": {
-                            "inline": {
-                                "driver": "srw.datasource/v1",
-                                "config": {"datasourceId": desk.connector},
-                            }
-                        }
-                    },
-                    "session": {"connector": "line", "id": f"rtc_{uuid4().hex}"},
-                    **({"voice": voice} if voice else {}),
-                    **execution,
-                },
-            },
-        }
+        host_manifests(desk, monkeypatch)
 
     async def _apply(self, room, job: dict) -> httpx.Response:
         return await room.desk.client.post(
@@ -1079,7 +1088,7 @@ class TestTheVoiceOfAManifestJob:
         texts = []
         for voice in ({"ref": {"name": row["name"]}}, _inline(_voice(voice="de-7"))):
             made = await self._apply(
-                room, self._job(room.desk, voice, voicePrompt=KNOWS)
+                room, manifest_job(room.desk, voice, voicePrompt=KNOWS)
             )
             assert made.status_code == 200, made.text
             handoff = room.desk.pod.handoffs[-1]
@@ -1090,10 +1099,30 @@ class TestTheVoiceOfAManifestJob:
         assert KNOWS in texts[0] and CALM in texts[0]
 
     @pytest.mark.asyncio
+    async def test_one_of_three_models_is_checked_like_everywhere(self, room):
+        """What it says of its models is what a save and a job request say."""
+        voice = _inline(
+            {
+                "driver": "live",
+                "live": {
+                    "engine": {
+                        "stt": {"model": "hears-nowhere"},
+                        "llm": {"model": "gemma-4-12b-it"},
+                        "tts": {"model": "speaks", "voice": "alma-7"},
+                    }
+                },
+            }
+        )
+        refused = await self._apply(room, manifest_job(room.desk, voice))
+        assert refused.status_code == 422, refused.text
+        assert "hears-nowhere" in refused.text
+        assert not room.desk.pod.handoffs
+
+    @pytest.mark.asyncio
     async def test_without_one_the_installations_primary_voice_speaks(self, room):
         await room.db.set_default_llm_model("live_voice", SECOND)
         try:
-            made = await self._apply(room, self._job(room.desk, None))
+            made = await self._apply(room, manifest_job(room.desk, None))
         finally:
             await room.db.set_default_llm_model("live_voice", None)
         assert made.status_code == 200, made.text
@@ -1103,7 +1132,7 @@ class TestTheVoiceOfAManifestJob:
     async def test_a_strangers_voice_is_refused_by_name(self, room):
         row = await room.stored(_voice(), by=await room.desk.person())
         refused = await self._apply(
-            room, self._job(room.desk, {"ref": {"name": row["name"]}})
+            room, manifest_job(room.desk, {"ref": {"name": row["name"]}})
         )
         assert refused.status_code == 422, refused.text
         assert row["name"] in refused.text and MISSING in refused.text

@@ -72,6 +72,8 @@ class TestTheStepInTheResolver:
         before, after = resolve(self.DESK), resolve(self.DESK, voice=CALM)
         live = after["subagents"]["roster"]["voice"]["live"]
         assert (live.pop("engine"), live.pop("prompt")) == (CALM.engine, CALM.prompt)
+        # The engine speaks now, so the entry's other model goes.
+        assert before["subagents"]["roster"]["voice"].pop("llm")
         assert after == before
 
     def test_an_entry_that_refers_to_a_stored_voice_keeps_its_own_texts(self):
