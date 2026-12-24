@@ -59,7 +59,7 @@ import logging
 import re
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
@@ -429,7 +429,10 @@ class MCPManager:
         self,
         ds_configs: list[dict[str, Any]],
         questions: QuestionHandler | None = None,
+        request_meta: Mapping[str, str] | None = None,
     ):
+        #: Sent in the ``_meta`` of every call and resource read.
+        self._request_meta = dict(request_meta or {})
         self._handles: list[_ServerHandle] = []
         self._closing = False
         self._questions = questions
@@ -987,9 +990,13 @@ class MCPManager:
         token = _ACTIVE_CALL.set(state)
         try:
             if operation == _CALL_TOOL:
-                request = _send_tool_call(session, tool_name, arguments)
+                request = _send_tool_call(
+                    session, tool_name, arguments, self._request_meta
+                )
             else:
-                request = session.read_resource(arguments["uri"])
+                request = session.read_resource(
+                    arguments["uri"], meta=self._request_meta or None
+                )
             try:
                 result = await _within_call_timeout(state, self._raced(handle, request))
             except TimeoutError:
@@ -1506,7 +1513,12 @@ def _call_result_type() -> Any:
     return _CALL_RESULT
 
 
-async def _send_tool_call(client: Any, name: str, arguments: dict[str, Any]) -> Any:
+async def _send_tool_call(
+    client: Any,
+    name: str,
+    arguments: dict[str, Any],
+    meta: Mapping[str, str] | None = None,
+) -> Any:
     """Send ``tools/call`` and return the server's result as it came.
 
     The SDK's ``call_tool`` validates ``structuredContent`` against the
@@ -1540,6 +1552,7 @@ async def _send_tool_call(client: Any, name: str, arguments: dict[str, Any]) -> 
                     arguments=arguments,
                     input_responses=responses,
                     request_state=state,
+                    meta=dict(meta) if meta else None,
                 ),
             ),
             _call_result_type(),

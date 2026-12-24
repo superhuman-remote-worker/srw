@@ -109,6 +109,10 @@ A job and an Autonomous session apply the setting. A Read-only or Auto-accept
 session that would decline shows you the question instead, with **Always
 accept in this session**. A question that needs typed input or a link to open
 always comes to you in such a session, and is declined anywhere else.
+With every call, a job tells the server whom it serves, in the request's
+`_meta`: `srw.io/job-id`, and `srw.io/live-session-id` while it is the back
+office of a live conversation. A server that also drives a display can find the
+right one that way. They are plain ids, not a proof of who is calling.
 
 ### The runtime
 

@@ -99,6 +99,8 @@ SESSION_SERVER = textwrap.dedent(
                 reply["result"] = {"tools": [ECHO]}
             elif method == "tools/call":
                 text = "echo: " + message["params"]["arguments"]["text"]
+                if "_meta" in message["params"]:
+                    text += " " + json.dumps(message["params"]["_meta"])
                 reply["result"] = {"content": [{"type": "text", "text": text}]}
             else:
                 reply["result"] = {}
@@ -442,11 +444,11 @@ class _Server:
 
 
 @asynccontextmanager
-async def _connected_echo(tmp_path, source: str):
+async def _connected_echo(tmp_path, source: str, **settings):
     """A server, and its ``echo`` tool as an agent holds it for a whole job."""
     server = _Server(tmp_path, source)
     await server.start()
-    manager = MCPManager([_http_ds(server.port)])
+    manager = MCPManager([_http_ds(server.port)], **settings)
     try:
         await manager.connect_all()
         echo = next(
@@ -529,3 +531,18 @@ async def test_a_server_may_restart_as_often_as_the_budget_allows(
 
         assert spent.startswith("Error: ")
         assert spent.endswith("Continue without this server's tools.")
+
+
+@pytest.mark.asyncio
+async def test_a_server_of_the_older_protocol_reads_who_calls_too(tmp_path):
+    """``_meta`` exists in both protocols. A manager that was given nothing
+    sends none."""
+    who = {"srw.io/job-id": "job-7"}
+    async with _connected_echo(tmp_path, SESSION_SERVER, request_meta=who) as (
+        _,
+        echo,
+        _handle,
+    ):
+        assert 'echo: hi {"srw.io/job-id": "job-7"}' in await echo(text="hi")
+    async with _connected_echo(tmp_path, SESSION_SERVER) as (_, echo, _handle):
+        assert (await echo(text="hi")).endswith("echo: hi")

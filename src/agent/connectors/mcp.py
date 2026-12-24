@@ -12,7 +12,8 @@ with the caller, which owns that registry.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from agent.connectors.base import Delivery, FactsLines, RuntimeContext
 from agent.connectors.slots import connection_slot
@@ -23,6 +24,22 @@ logger = logging.getLogger(__name__)
 
 #: The harness slot the MCP manager takes.
 MCP_SLOT = connection_slot(MCP_SPEC) or ""
+#: Whom a server serves, in the ``_meta`` of each of the job's requests: the
+#: job, and the talk of a live job. They are the ``job_id`` and ``session_id``
+#: that whoever started the talk was given, so an application's server finds
+#: the display a call is meant for, also while two talks run. Ids only; a
+#: server must not take them as proof of anything.
+JOB_META_KEY = "srw.io/job-id"
+LIVE_SESSION_META_KEY = "srw.io/live-session-id"
+
+
+def job_request_meta(job_id: str | None, config: Any) -> dict[str, str]:
+    """The ``_meta`` of a job's MCP requests. ``config`` is the job's frozen
+    configuration with its ``live_session`` block, if it has one."""
+    live = config.get("live_session") if isinstance(config, Mapping) else None
+    session_id = live.get("session_id") if isinstance(live, Mapping) else None
+    ids = {JOB_META_KEY: job_id, LIVE_SESSION_META_KEY: session_id}
+    return {key: str(value) for key, value in ids.items() if value}
 
 
 class McpClientMaterializer:
@@ -34,7 +51,8 @@ class McpClientMaterializer:
         from agent.tools.mcp import MCPManager
 
         rt.connections[MCP_SLOT] = MCPManager(
-            [delivery.entry for delivery in deliveries]
+            [delivery.entry for delivery in deliveries],
+            request_meta=rt.request_meta,
         )
 
     async def ready(self, rt: RuntimeContext) -> None:
