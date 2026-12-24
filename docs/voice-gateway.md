@@ -246,7 +246,9 @@ cascade-gpu:
 An empty text says nothing. The voice prepares both after the greeting, so that
 it has them when its own server is the one that fails. This costs up to three
 short requests at the voice's server. The gateway keeps the sound in memory for
-the next calls, unless the voice's `cache_phrases` is `false`.
+the next calls, unless the voice's `cache_phrases` is `false`: up to 64 short
+sentences for each voice, about 75 KB each, and at most 64 MB for all voices
+together.
 
 ### How the PBX reaches Asterisk
 

@@ -495,7 +495,7 @@ async def _look_for_the_keys(monkeypatch) -> dict[str, bool]:
             session, sid = talk.session, talk.session.id
             seen = [repr(session.pushed), repr(session.engine), repr(session)]
             seen += [repr(f.settings) for f in session.pushed.values()]
-            seen += [repr(session.engine.settings), repr(services.PHRASES._entries)]
+            seen += [repr(session.engine.settings), repr(services.PHRASES._voices)]
             paths = ("/v1/models", f"/test/calls/{sid}", f"/test/calls/{sid}/commands")
             for path in paths:
                 routes.append(await (await home.api.get(path)).text())

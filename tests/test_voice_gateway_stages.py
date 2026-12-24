@@ -42,6 +42,7 @@ from voice_gateway.engines.cascade.prompt import (  # noqa: E402
 )
 from voice_gateway.engines.cascade.services import (  # noqa: E402
     PHRASES,
+    PhraseCache,
     voice_identity,
 )
 from voice_gateway.engines.cascade.settings import (  # noqa: E402
@@ -1143,8 +1144,8 @@ async def test_only_sentences_known_beforehand_are_kept(talk, faults):
     await talk.quiet()
     # The same short reply twice is made twice, and is not in the store.
     assert faults.tts_inputs.count("Zimmer sieben, Frau Beispiel.") == 2
-    kept = {text for _, text in PHRASES._entries}
-    assert kept == {
+    (kept,) = PHRASES._voices.values()  # one voice spoke
+    assert set(kept) == {
         "Guten Tag, hier ist das Hotel.",
         cascade.FILLER,
         "Einen Moment, ich frage nach.",
@@ -1160,7 +1161,55 @@ async def test_without_the_store_a_talk_still_has_its_sentences(faults, tmp_path
         await talk.ask()
         assert await talk.closed() == "voice_failed"
         assert pitches(talk.port) == [GOODBYE, GOODBYE_2]
-        assert not PHRASES._entries
+        assert not PHRASES._voices
+
+
+def test_a_busy_voice_leaves_the_others_their_phrases():
+    store = PhraseCache()
+    store.put(("quiet", cascade.FILLER), b"quiet voice")
+    for number in range(500):  # a greeting with another name for each caller
+        store.put(("busy", f"Guten Tag, Gast {number}."), bytes(1000))
+        store.get(("busy", "Guten Tag, Gast 0."))  # said in every talk
+    assert store.get(("quiet", cascade.FILLER)) == b"quiet voice"
+    assert store.get(("busy", "Guten Tag, Gast 0.")) == bytes(1000)
+    assert store.get(("busy", "Guten Tag, Gast 499.")) == bytes(1000)
+    assert store.get(("busy", "Guten Tag, Gast 1.")) is None
+    assert len(store._voices["busy"]) == store.max_per_voice
+    # The same words of two voices are two sounds.
+    assert store.get(("busy", cascade.FILLER)) is None
+
+
+def test_the_store_has_a_limit_in_bytes_for_all_voices():
+    store = PhraseCache(max_bytes=10_000)
+    for voice in "abc":
+        for text in ("one", "two"):
+            store.put((voice, text), bytes(1500))
+    assert store.size == 9000
+    store.get(("a", "one"))  # "b" is now the one that spoke longest ago
+    store.put(("c", "three"), bytes(2000))
+    assert store.size == 9500
+    assert store.get(("b", "one")) is None and store.get(("b", "two"))
+    # The same phrase again takes the place of the old one.
+    store.put(("c", "three"), bytes(1000))
+    assert store.size == 8500
+    # A sound that fills the store alone is not kept, and pushes nothing out.
+    store.put(("a", "endless"), bytes(10_001))
+    assert store.get(("a", "endless")) is None and store.size == 8500
+    # A voice without any sound left is gone.
+    store.put(("d", "one"), bytes(9500))
+    assert list(store._voices) == ["d"] and store.size == 9500
+    store.clear()
+    assert store.size == 0 and store.get(("d", "one")) is None
+
+
+def test_a_voice_has_room_for_all_its_own_sentences(tmp_path):
+    """The most a profile can have by default, and a greeting beside them."""
+    for language in ("de", "en"):
+        settings = cascade.parse_settings(
+            "p", {**_german("http://voice.example/v1", tmp_path), "language": language}
+        )
+        own = cascade.CascadeEngine(settings)._phrases
+        assert len(own) + 5 <= PHRASES.max_per_voice
 
 
 # -- the formats, as a server sees them and as the caller hears them ----------

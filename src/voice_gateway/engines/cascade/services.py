@@ -740,29 +740,60 @@ class PhraseCache:
     time they play at once. Only sentences known beforehand are kept, in
     memory only (A5): never what the LLM said in a talk, and never the
     caller's voice.
+
+    A key is the voice (``voice_identity``) and the text. Each voice has its
+    own number of sentences, so a busy one pushes out only its own. A second
+    of sound is 32 KB: about 75 KB for a sentence and 0.8 MB for all of a
+    profile's own. When all voices together are over ``max_bytes``, the one
+    that spoke longest ago gives up its oldest sentences first.
     """
 
-    def __init__(self, max_entries: int = 64, max_chars: int = 80):
-        self.max_entries = max_entries
+    def __init__(
+        self,
+        max_per_voice: int = 64,
+        max_chars: int = 80,
+        max_bytes: int = 64 * 1024 * 1024,
+    ):
+        self.max_per_voice = max_per_voice
         self.max_chars = max_chars
-        self._entries: OrderedDict[tuple, bytes] = OrderedDict()
+        self.max_bytes = max_bytes
+        #: Bytes of sound in it.
+        self.size = 0
+        #: Per voice its sentences; both with the last used at the end.
+        self._voices: OrderedDict[str, OrderedDict[str, bytes]] = OrderedDict()
 
-    def get(self, key: tuple | None) -> bytes | None:
-        if key is None or key not in self._entries:
+    def get(self, key: tuple[str, str] | None) -> bytes | None:
+        voice, text = key or ("", "")
+        sentences = self._voices.get(voice, {})
+        if text not in sentences:
             return None
-        self._entries.move_to_end(key)
-        return self._entries[key]
+        self._voices.move_to_end(voice)
+        sentences.move_to_end(text)
+        return sentences[text]
 
-    def put(self, key: tuple | None, pcm: bytes) -> None:
-        if key is None or not pcm:
+    def put(self, key: tuple[str, str] | None, pcm: bytes) -> None:
+        if key is None or not pcm or len(pcm) > self.max_bytes:
             return
-        self._entries[key] = pcm
-        self._entries.move_to_end(key)
-        while len(self._entries) > self.max_entries:
-            self._entries.popitem(last=False)
+        voice, text = key
+        sentences = self._voices.setdefault(voice, OrderedDict())
+        self._voices.move_to_end(voice)
+        self.size += len(pcm) - len(sentences.pop(text, b""))
+        sentences[text] = pcm
+        if len(sentences) > self.max_per_voice:
+            self._drop_oldest(voice)
+        while self.size > self.max_bytes:
+            self._drop_oldest(next(iter(self._voices)))
+
+    def _drop_oldest(self, voice: str) -> None:
+        sentences = self._voices[voice]
+        _, pcm = sentences.popitem(last=False)
+        self.size -= len(pcm)
+        if not sentences:
+            del self._voices[voice]
 
     def clear(self) -> None:
-        self._entries.clear()
+        self._voices.clear()
+        self.size = 0
 
 
 def _same(text: str) -> str:
@@ -1018,7 +1049,7 @@ class SpeechTTS(TTSService):
             if response is not None:
                 response.release()
 
-    def _key(self, text: str) -> tuple | None:
+    def _key(self, text: str) -> tuple[str, str] | None:
         """Where the phrase cache has this text, None if it is not kept."""
         text = _same(text)
         if (
