@@ -258,7 +258,7 @@ async def start_talk(
     except LivePodError as refusal:
         code = f" ({refusal.code})" if refusal.code else ""
         raise _refusal(
-            502, "handoff_failed", f"The talk could not start: {refusal}{code}"
+            502, "talk_refused", f"The talk could not start: {refusal}{code}"
         ) from None
     return {"transport": transport, **SCRIPT}
 

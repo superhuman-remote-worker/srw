@@ -773,7 +773,7 @@ account's use like those of a test in writing.
 | 409 | `busy`, `test_running` | Calls have every place, or another test runs. |
 | 409 | `offer_required` | A talk with GPT-Live needs the page's `offer`. |
 | 501 | `webrtc_unavailable` | The voice's provider would let the page change its instructions. |
-| 502 | `handoff_failed`, `talk_not_followed` | GPT-Live refused the talk, or SRW could not follow it and ended it. |
+| 502 | `talk_refused`, `talk_not_followed` | GPT-Live refused the talk, or SRW could not follow it and ended it. |
 
 A token needs the scope `admin`, the same as for saving a voice.
 `GET` needs `jobs:read`.

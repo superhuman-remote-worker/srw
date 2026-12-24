@@ -311,7 +311,7 @@ class TestGptLive:
         talks.openai.create_refusal = (400, "bad_voice_7R", f"quotes {OFFER}")
         with caplog.at_level(logging.DEBUG):
             response = await talks.start(gpt(), offer=OFFER)
-        assert await refusal(response) == (502, "handoff_failed", None)
+        assert await refusal(response) == (502, "talk_refused", None)
         assert "bad_voice_7R" in response.text
         assert ADDRESS not in response.text + caplog.text
         assert await talks.used() == []
