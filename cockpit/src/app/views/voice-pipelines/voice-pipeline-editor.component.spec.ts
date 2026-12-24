@@ -25,11 +25,11 @@ const OWN: OwnVoiceEngine = {
 };
 const OWN_ITEM = {resource: {...STORED, spec: {runtime: {adapter: 'srw/v1', config: {config: {driver: 'live' as const, live: {engine: OWN}}}}}}};
 
-function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: VoiceDocument; models?: string[]; loading?: boolean; choices?: VoiceChoices | null; warnings?: string[]} = {}) {
+function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: VoiceDocument; models?: string[]; loading?: boolean; choices?: VoiceChoices | null; warnings?: string[]; shared?: boolean; admin?: boolean; owner?: string} = {}) {
   const api = {
     getProjects: vi.fn().mockReturnValue(of([{id: 'p-1', name: 'Hotel', user_role: 'editor'}])),
     getResource: vi.fn().mockReturnValue(of({...ITEM, ...opts.item})),
-    getVoiceDetails: vi.fn().mockReturnValue(of({uses: USES, warnings: opts.warnings ?? []})),
+    getVoiceDetails: vi.fn().mockReturnValue(of({uses: USES, warnings: opts.warnings ?? [], shared: !!opts.shared, owner: opts.owner ?? USER})),
     getVoiceChoices: vi.fn().mockReturnValue(opts.choices === null ? throwError(() => new Error('down')) : of(opts.choices ?? CHOICES)),
     applyManifest: vi.fn().mockReturnValue(of({resources: [{uid: 'u-1', resourceVersion: 8, changed: true}]})),
   };
@@ -46,7 +46,7 @@ function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: Vo
     {provide: ModelService, useValue: models},
     {provide: Router, useValue: router},
     {provide: ActivatedRoute, useValue: {snapshot: {paramMap: convertToParamMap(opts.uid ? {uid: opts.uid} : {})}}},
-    {provide: UserService, useValue: {currentUser: signal({id: USER, is_admin: false}), currentUserId: signal(USER)}},
+    {provide: UserService, useValue: {currentUser: signal({id: USER, is_admin: !!opts.admin}), currentUserId: signal(USER)}},
     {provide: TranslocoService, useValue: {
       getActiveLang: () => 'en',
       translate: (key: string, args?: object) => key + (args ? `:${Object.values(args).join('/')}` : ''),
@@ -56,7 +56,10 @@ function create(opts: {uid?: string; item?: Partial<VoiceItem>; duplicateOf?: Vo
   c.ngOnInit();
   const refuse = (status: number, detail: unknown) =>
     api.applyManifest.mockReturnValue(throwError(() => new HttpErrorResponse({status, error: {detail}})));
-  const inner = c as unknown as {missing(k: string): boolean; warnings(): string[]; room(): string; setScope(key: string): void};
+  const inner = c as unknown as {
+    missing(k: string): boolean; warnings(): string[]; room(): string; setScope(key: string): void;
+    sharing(): string | null; sharingChanged(change: {shared: boolean; version: number | null}): void;
+  };
   return {c, api, router, refuse, inner, missing: (kind: 'pipeline' | 'gpt-live') => inner.missing(kind)};
 }
 
@@ -279,6 +282,35 @@ describe('VoicePipelineEditorComponent', () => {
     expect(router.navigate).toHaveBeenCalledExactlyOnceWith(
       ['/voice-pipelines/new'], {state: {duplicateOf: ('resource' in item ? item.resource : STORED)}},
     );
+  });
+
+  const OTHERS = {resource: {...STORED, metadata: {...STORED.metadata, scope: {kind: 'Account' as const, name: 'somebody'}}}};
+  it.each([
+    ['its owner has no switch while it is private', {}, null, false],
+    ['its owner can take the sharing back, and until then not change it', {shared: true}, 'x-1', true],
+    ['an admin shares it', {admin: true}, 'x-1', false],
+    ['an admin changes a shared one of somebody else', {admin: true, shared: true, owner: 'somebody', item: OTHERS}, 'x-1', false],
+    ["an admin shares somebody else's private one without changing it", {admin: true, owner: 'somebody', item: OTHERS}, 'x-1', true],
+    ['somebody who only uses it', {shared: true, owner: 'somebody', item: OTHERS}, null, true],
+    ['one in the shared place says it by its place', {admin: true, shared: true, item: {resource: {...STORED, metadata: {...STORED.metadata, scope: {kind: 'Catalog' as const, name: 'shared'}}}}}, null, false],
+    ['one that a project definition keeps', {admin: true, shared: true, item: {managedBy: 'm-1'}}, null, true],
+  ])('sharing: %s', (_, opts, voice, readOnly) => {
+    const {c, inner} = create({uid: 'u-1', ...opts});
+    expect(inner.sharing()).toBe(voice);
+    expect(c.readOnly()).toBe(readOnly);
+  });
+
+  it('saves with the version that sharing left, and leaves what was typed alone', () => {
+    const {c, api, inner} = create({uid: 'u-1', admin: true});
+    c.patch({displayName: 'Evening desk'});
+    inner.sharingChanged({shared: true, version: 23});
+    expect(c.shared()).toBe(true);
+    expect(c.value().displayName).toBe('Evening desk');
+    c.save();
+    expect(api.applyManifest.mock.calls[0][1]).toEqual({[`Expert/Account/${USER}/front-desk`]: 23});
+    inner.sharingChanged({shared: false, version: null});
+    expect(c.shared()).toBe(false);
+    expect(c.item()!.resourceVersion).toBe(8);
   });
 
   it('starts a copy as an own voice under a name of its own', () => {

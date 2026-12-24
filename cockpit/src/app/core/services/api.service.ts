@@ -151,7 +151,7 @@ import {
   ManifestApplyResult, ResourceDocument, ResourceItem, WorkspaceBinding, WorkspaceTemplateItem,
   WorkspaceTemplateItems, WorkspaceTemplateSpec,
 } from '../models/workspace-template.model';
-import {Voice, VoiceChoices, VoiceLive, VoiceTalkStart, VoiceUse} from '../models/voice.model';
+import {Voice, VoiceChoices, VoiceDetails, VoiceLive, VoiceTalkStart, VoiceUse} from '../models/voice.model';
 import {
   ConnectorDriverMatrix,
   RegisterConnectorDriverRequest,
@@ -2998,11 +2998,19 @@ export class ApiService {
     return this.getVoiceDetails(id).pipe(map(({uses}) => uses));
   }
 
-  /** What names a voice, null from a server that does not say, and what is
-   *  wrong with it as it is stored. */
-  getVoiceDetails(id: string): Observable<{uses: VoiceUse[] | null; warnings: string[]}> {
-    return this.http.get<{uses?: VoiceUse[]; voice_warnings?: string[]}>(`${this.baseUrl}/experts/${id}`)
-      .pipe(map((voice) => ({uses: voice.uses ?? null, warnings: voice.voice_warnings ?? []})));
+  getVoiceDetails(id: string): Observable<VoiceDetails> {
+    return this.http
+      .get<{uses?: VoiceUse[]; voice_warnings?: string[]; is_global?: boolean; owner_id?: string | null}>(`${this.baseUrl}/experts/${id}`)
+      .pipe(map((voice) => ({
+        uses: voice.uses ?? null, warnings: voice.voice_warnings ?? [], shared: voice.is_global === true, owner: voice.owner_id ?? null,
+      })));
+  }
+
+  /** Lets everybody use a voice, or takes that back; the answer is its
+   *  resource's version. A 409 says in `blockers` who else speaks with it. */
+  shareVoice(id: string, shared: boolean): Observable<number | null> {
+    return this.http.put<{manifest_resource_version?: number}>(`${this.baseUrl}/experts/${id}`, {is_global: shared})
+      .pipe(map((voice) => voice.manifest_resource_version ?? null));
   }
 
   /** Runs a recipe through the same selection admission uses (A1/A2b), so the

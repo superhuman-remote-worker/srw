@@ -4,7 +4,7 @@ import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {Subscription} from 'rxjs';
 import {ACCOUNT_ME} from '../../core/models/workspace-template.model';
-import {VoiceChoices, VoiceDocument, VoiceItem, VoiceUse} from '../../core/models/voice.model';
+import {VoiceChoices, VoiceDetails, VoiceDocument, VoiceItem, VoiceUse} from '../../core/models/voice.model';
 import {ApiService} from '../../core/services/api.service';
 import {ModelService} from '../../core/services/model.service';
 import {UserService} from '../../core/services/user.service';
@@ -24,6 +24,7 @@ import {
   voicesOf, withKind,
 } from './voice-pipeline-utils';
 import {VoiceErrors, draftProblems, drawnPaths, noRoom} from './voice-stages';
+import {VoiceSharingComponent} from './voice-sharing.component';
 import {VoiceTalkTestComponent} from './voice-talk-test.component';
 import {VoiceTextFieldComponent} from './voice-text-field.component';
 import {problemText, voiceLanguage} from './voice-texts';
@@ -45,7 +46,7 @@ export interface VoiceEditorNavigationState {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     TranslocoPipe, AppButtonComponent, AppFormFieldComponent, AppInputComponent, AppSelectComponent, AppSpinnerComponent,
-    EditorHeaderComponent, VoiceDeleteDialogComponent, VoiceEngineComponent, VoiceTalkTestComponent, VoiceTextFieldComponent,
+    EditorHeaderComponent, VoiceDeleteDialogComponent, VoiceEngineComponent, VoiceSharingComponent, VoiceTalkTestComponent, VoiceTextFieldComponent,
     VoiceUsesComponent,
   ],
   host: {'[class.beside]': '!!value().kind'},
@@ -64,7 +65,7 @@ export interface VoiceEditorNavigationState {
 
     <div class="editor">
       <div class="settings">
-        @if (readOnly()) { <div class="banner info">{{ 'voicePipelines.editor.notEditable' | transloco }}</div> }
+        @if (readOnly()) { <div class="banner info">{{ 'voicePipelines.editor.' + (shared() && sharing() ? 'sharedByMe' : 'notEditable') | transloco }}</div> }
         @if (conflict()) {
           <div class="banner err" role="alert">
             {{ 'voicePipelines.errors.versionConflict' | transloco }}
@@ -88,6 +89,7 @@ export interface VoiceEditorNavigationState {
                 </app-select>
               </app-form-field>
             </div>
+            @if (sharing(); as voice) { <app-voice-sharing [voice]="voice" [shared]="shared()" (changed)="sharingChanged($event)" /> }
             <app-form-field forId="srw-voice-description" [label]="'voicePipelines.form.description' | transloco"
               [optional]="'voicePipelines.form.optional' | transloco">
               <app-input inputId="srw-voice-description" [value]="value().description" [disabled]="readOnly()" (valueChange)="patch({description: $event})" />
@@ -214,14 +216,26 @@ export class VoicePipelineEditorComponent implements OnInit {
   private readonly stored = signal<string[]>([]);
   /** What names this voice; null when it is not stored, or the server does not say. */
   readonly uses = signal<VoiceUse[] | null>(null);
+  private readonly details = signal<VoiceDetails | null>(null);
+  /** Everybody may use the stored voice. */
+  readonly shared = computed(() => !!this.details()?.shared);
   readonly pendingDelete = signal<VoiceToDelete | null>(null);
 
   protected readonly bases = VOICE_BASES;
   protected readonly scopeOptions = injectScopeOptions(() => this.item()?.resource.metadata.scope).options;
   protected readonly scopeKey = computed(() => `${this.value().scope.kind}/${this.value().scope.name}`);
   readonly readOnly = computed(() => {
-    const item = this.item();
-    return !!item && !canEditItem(item, this.users.currentUser());
+    const [item, user] = [this.item(), this.users.currentUser()];
+    if (!item || !this.shared()) return !!item && !canEditItem(item, user);
+    // What everybody uses is an admin's to change, whoever made it.
+    return !user?.is_admin || !!item.installationManaged || !!item.managedBy;
+  });
+  /** The stored voice with a switch to share it: an admin's, and its owner's to take that back.
+   *  One that stands in the shared place says so by its place. */
+  protected readonly sharing = computed(() => {
+    const [item, user] = [this.item(), this.users.currentUser()];
+    if (!item?.linkedId || !this.details() || item.installationManaged || item.managedBy || item.resource.metadata.scope.kind === 'Catalog') return null;
+    return user?.is_admin || (this.shared() && this.details()!.owner === user?.id) ? item.linkedId : null;
   });
   /** The texts leave no room for a talk with the talking model that is chosen. */
   private readonly tooLong = computed(() => {
@@ -307,12 +321,18 @@ export class VoicePipelineEditorComponent implements OnInit {
     if (!id) return;
     const before = this.value();
     this.api.getVoiceDetails(id).subscribe({
-      next: ({uses, warnings}) => {
-        this.uses.set(uses);
-        if (this.value() === before) this.stored.set(warnings);
+      next: (details) => {
+        this.details.set(details);
+        this.uses.set(details.uses);
+        if (this.value() === before) this.stored.set(details.warnings);
       },
       error: () => this.uses.set(null),
     });
+  }
+
+  protected sharingChanged({shared, version}: {shared: boolean; version: number | null}): void {
+    this.details.update((details) => details && {...details, shared});
+    if (version !== null) this.item.update((item) => item && {...item, resourceVersion: version});
   }
 
   /** A model of this kind is missing. Not said before the models are read. */

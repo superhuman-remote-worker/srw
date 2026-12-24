@@ -36,7 +36,7 @@ export function injectScopeOptions(stored: () => ResourceScope | undefined): Sco
 
   const label = ({kind, name}: ResourceScope): string => {
     if (kind === 'Catalog') return transloco.translate('workspaces.scope.shared');
-    if (kind === 'Account') return transloco.translate('workspaces.scope.mine');
+    if (kind === 'Account') return transloco.translate(`workspaces.scope.${name === ACCOUNT_ME.name || name === users.currentUserId() ? 'mine' : 'someone'}`);
     const project = projects().find((p) => p.id === name);
     return transloco.translate('workspaces.scope.project', {name: projectNameOf(project?.name, project?.id) ?? name});
   };
