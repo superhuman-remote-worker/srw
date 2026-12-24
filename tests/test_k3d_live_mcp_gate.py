@@ -315,7 +315,7 @@ class Stand:
         self.answers: dict[tuple[str, str], str] = {}
         self.tasks: list[asyncio.Task] = []
         self.remembered: dict[str, str] = {}
-        self.asked_for_the_pod = 0
+        self.asked_for_the_pod = self.driver_pods = 0
         #: Jobs that wait for a chat model which gives no answer.
         self.paused: dict[str, str] = {}
 
@@ -383,6 +383,8 @@ class Stand:
         if "FROM agent_audit" in sql:
             assert audit
             return f"wait_agent\nmcp__storeroom__{gate.FIND_ITEM}"
+        if sql == gate.base.DRIVER_PODS_SQL:
+            return str(self.driver_pods)
         if "FROM connector_driver_identities" in sql:
             # The pod is there a moment after the line.
             self.asked_for_the_pod += 1
@@ -535,6 +537,7 @@ async def stand_in(monkeypatch, *argv: str, fault: str = ""):
     monkeypatch.setattr(run, "_status_from_a_pod", from_a_pod)
     refused = ["127.0.0.0/8"] if fault == "refused-range" else ["10.42.0.0/16"]
     monkeypatch.setattr(run, "_refused_ranges", lambda: refused)
+    monkeypatch.setattr(run, "_setting", lambda name: "4")
     poll = run.poll
     monkeypatch.setattr(
         run, "poll", lambda read, timeout, interval=1.0: poll(read, timeout, 0.05)
@@ -696,7 +699,20 @@ async def test_a_line_without_a_pod_is_named_instead_of_called(monkeypatch, caps
     async with stand_in(monkeypatch, *more, fault="no-pod") as (run, stand):
         assert await asyncio.wait_for(run.run(), 30) == 1
         assert stand.fixtures == {} and stand.sessions == {}
-    assert "the phone line's pod was not ready" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "the line's pod was not ready" in out and "Is the driver on" in out
+
+
+@pytest.mark.asyncio
+async def test_a_line_that_gets_no_place_for_its_pod_says_so(monkeypatch, capsys):
+    """An installation at its cap only writes a warning into its log."""
+    more = ["--attach-timeout", "0.5"]
+    async with stand_in(monkeypatch, *more, fault="no-pod") as (run, stand):
+        stand.driver_pods = 4
+        assert await asyncio.wait_for(run.run(), 30) == 1
+    out = capsys.readouterr().out
+    assert "All 4 places for drivers' pods are taken" in out
+    assert "connectors.servicePods.maxInstallation" in out
 
 
 @pytest.mark.asyncio

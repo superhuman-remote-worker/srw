@@ -663,7 +663,8 @@ def fixtures_sql(gate_id: str) -> str:
         f"SELECT 'automation', id FROM automations WHERE name = {name};\n"
         "SELECT 'job', id FROM jobs WHERE project_id IN "
         f"(SELECT id FROM projects WHERE name = {name});\n"
-        f"SELECT 'connector', id FROM datasources WHERE name LIKE {like};\n"
+        f"SELECT 'connector', id FROM datasources WHERE name LIKE {like} "
+        "AND type IN ('gpt_live_sip', 'mcp');\n"  # the project's own go with it
         f"SELECT 'model', id FROM models WHERE model_id = {name};\n"
         f"SELECT 'endpoint', id FROM llm_endpoints WHERE label = {name};\n"
         f"SELECT 'project', id FROM projects WHERE name = {name};\n"

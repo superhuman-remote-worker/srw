@@ -41,6 +41,8 @@ LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
 BASE_URL = "https://localhost"
 #: The chat model of the job behind a talk, when none is named.
 DEFAULT_MODEL = "claude-haiku-5-5"
+#: Where ``kubectl exec`` finds the orchestrator.
+ORCHESTRATOR = ("deploy/srw-orchestrator", "-c", "orchestrator")
 JOB_ENDED_WELL = ("completed", "pending_review")
 JOB_ENDED = (*JOB_ENDED_WELL, "failed", "cancelled")
 
@@ -208,6 +210,14 @@ def line_ready_sql(connector_id: str) -> str:
     )
 
 
+#: The drivers' pods the installation counts against its cap
+#: (connector_service_hosting).
+DRIVER_PODS_SQL = (
+    "SELECT count(*) FROM connector_driver_identities "
+    "WHERE credential_generation IS NOT NULL AND removed_at IS NULL;\n"
+)
+
+
 def job_status_sql(job_id: str) -> str:
     return f"SELECT status FROM jobs WHERE id = {sql_literal(job_id)};\n"
 
@@ -239,6 +249,10 @@ DELETE_PATHS = {
     "token": "/api/api-keys/{}",
     "project": "/api/projects/{}",
 }
+
+
+#: How long the cleanup tries.
+CLEANUP_S = 240
 
 
 class JobStuck(RuntimeError):
@@ -410,16 +424,15 @@ class LiveGate:
 
     # -- what a pod reaches ------------------------------------------------
 
+    def _setting(self, name: str) -> str:
+        """One of the orchestrator's settings for its drivers' pods."""
+        program = "import os, sys; print(os.environ.get(sys.argv[1], ''))"
+        return self._in_a_pod(ORCHESTRATOR, program, f"CONNECTOR_SERVICE_{name}")
+
     def _refused_ranges(self) -> list[str]:
         """The ranges this installation refuses its drivers' pods."""
-        program = (
-            "import os\n"
-            "for name in ('CLUSTER', 'REFUSED'):\n"
-            "    print(os.environ.get(f'CONNECTOR_SERVICE_{name}_CIDRS', ''))\n"
-        )
-        target = ["deploy/srw-orchestrator", "-c", "orchestrator"]
-        text = self._in_a_pod(target, program).replace(",", " ")
-        return [part for part in text.split() if "/" in part]
+        text = self._setting("CLUSTER_CIDRS") + " " + self._setting("REFUSED_CIDRS")
+        return [part for part in text.replace(",", " ").split() if "/" in part]
 
     async def check_driver_reach(self, address: str) -> None:
         """A driver's pod is refused some ranges whatever its project may
@@ -434,7 +447,7 @@ class LiveGate:
     def _status_from_a_pod(
         self,
         url: str,
-        target: Sequence[str] = ("deploy/srw-orchestrator", "-c", "orchestrator"),
+        target: Sequence[str] = ORCHESTRATOR,
     ) -> str:
         """The HTTP status ``url`` gives a POST from a pod, or its error."""
         program = (
@@ -502,11 +515,17 @@ class LiveGate:
         async def ready() -> bool:
             return await self.psql(line_ready_sql(connector_id)) != "0"
 
-        if not await self.poll(ready, self.args.attach_timeout, interval=2):
-            raise RuntimeError(
-                f"the phone line's pod was not ready in "
-                f"{self.args.attach_timeout:.0f} s. {hint}"
+        if await self.poll(ready, self.args.attach_timeout, interval=2):
+            return
+        cap = await asyncio.to_thread(self._setting, "MAX_INSTALLATION")
+        if cap.isdigit() and int(await self.psql(DRIVER_PODS_SQL)) >= int(cap):
+            hint = (
+                f"All {cap} places for drivers' pods are taken by other connectors "
+                "(connectors.servicePods.maxInstallation)."
             )
+        raise RuntimeError(
+            f"the line's pod was not ready in {self.args.attach_timeout:.0f} s. {hint}"
+        )
 
     async def job_ends(self, job_id: str) -> str:
         """The status the job ended with, or the one it still has."""
@@ -547,6 +566,9 @@ class LiveGate:
     async def setup(self) -> None:
         raise NotImplementedError
 
+    def chosen_phases(self) -> list[str]:
+        return chosen(self.phases, self.args.only)
+
     async def prepare(self, name: str) -> None:
         """What the phase ``name`` needs before it runs."""
 
@@ -573,30 +595,46 @@ class LiveGate:
 
     async def cleanup(self) -> None:
         await self.end_talks()
-        for kind, id_ in await self.leftovers():
-            # One that fails must not keep the others: what is left is
-            # counted below.
-            try:
-                if kind == "job":
-                    await self._end_job(id_)
-                status, row = await self.call("DELETE", DELETE_PATHS[kind].format(id_))
-                problem = f"HTTP {status} {row}"
-                if status in (200, 202, 204, 404):
-                    continue
-            except Exception as error:  # noqa: BLE001
-                problem = f"{type(error).__name__}: {error}"
-            print(f"        delete {kind} {id_}: {self.scrub(problem)[:300]}")
+        problems: dict[tuple[str, str], str] = {}
+        accepted: set[tuple[str, str]] = set()
 
         async def nothing_left() -> bool:
-            # A project may be deleted in steps after its DELETE returned.
+            # Some things take a while: a cancelled job keeps its workspace for
+            # about a minute, and a project goes in steps after its DELETE.
+            # One that fails must not keep the others.
+            for kind, id_ in await self.leftovers():
+                if (kind, id_) in accepted:
+                    continue
+                problem = await self._delete(kind, id_)
+                if problem:
+                    problems[kind, id_] = problem
+                else:
+                    accepted.add((kind, id_))
             return not await self.leftovers()
 
-        gone = await self.poll(nothing_left, 120, interval=5)
+        gone = await self.poll(nothing_left, CLEANUP_S, interval=5)
+        left = await self.leftovers()
+        for row in left:
+            print(f"        {row}: {problems.get(row, 'its delete was accepted')}")
         self.check(
             "nothing of the run is left",
             gone,
-            f"{await self.leftovers()}; later: --gate-id {self.gate_id} --sweep",
+            f"{left}; later: --gate-id {self.gate_id} --sweep",
         )
+
+    async def _delete(self, kind: str, id_: str) -> str:
+        """Delete one fixture; what stood in the way, or ""."""
+        try:
+            if kind == "job":
+                await self._end_job(id_)
+            status, row = await self.call("DELETE", DELETE_PATHS[kind].format(id_))
+        except Exception as error:  # noqa: BLE001 - tried again
+            return self.scrub(f"{type(error).__name__}: {error}")[:300]
+        # While the orchestrator restarts, the Cockpit answers with a page, and
+        # its 404 says nothing about the row.
+        if status in (200, 202, 204) or (status == 404 and isinstance(row, dict)):
+            return ""
+        return self.scrub(f"HTTP {status} {row}")[:300]
 
     async def _end_job(self, job_id: str) -> None:
         if await self.job_status(job_id) in JOB_ENDED:
@@ -618,7 +656,7 @@ class LiveGate:
                 await self.start()
                 await self.preflight()
                 await self.setup()
-                for name in chosen(self.phases, self.args.only):
+                for name in self.chosen_phases():
                     await self.phase(name)
         except Exception as error:  # noqa: BLE001 - reported, then cleaned up
             self.check("the run got through", False, f"{type(error).__name__}: {error}")
