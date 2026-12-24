@@ -8,6 +8,7 @@ its protection finalizer (vault issue
 """
 
 import json
+import time
 from uuid import UUID, uuid4
 
 import pytest
@@ -372,6 +373,13 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     # A later sweep, past the controller's replay window: proof, then Begin.
     legacy._first_seen[(thread_id, generation)] -= (
         legacy.LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS
+    )
+    # That creation began as long ago.
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,provisioned_at}',"
+        "to_jsonb($2::int)) WHERE id=$1",
+        current["id"],
+        int(time.time()) - 3600,
     )
     # A person who ends it reads what helps, if waiting does not.
     controller.prove_legacy_vm_absent.side_effect = legacy.VMTakesDiskAlong
