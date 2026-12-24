@@ -171,7 +171,7 @@ next two weeks, so it works out "next Monday" by itself. The time zone is
 `Europe/Berlin`); it applies to GPT-Live lines too.
 
 A cascade profile bridges a back office that takes long. While the voice waits
-for an answer and neither side has spoken for `hold_after_secs` (default 5;
+for an answer and neither side has spoken for `hold_after_secs` (default 6;
 0 turns it off), it says one short sentence from `hold_phrases`, never the same
 one twice in a row, at most `hold_max` times (default 2) per wait, then
 `hold_longer` once. The defaults follow the profile's `language`:
@@ -180,7 +180,7 @@ one twice in a row, at most `hold_max` times (default 2) per wait, then
 cascade-gpu:
   engine: cascade
   language: de
-  hold_after_secs: 5
+  hold_after_secs: 6
   hold_max: 2
   hold_phrases: ["Einen kleinen Moment noch, bitte.", "Ich bin gleich so weit."]
   hold_longer: "Es dauert leider etwas länger, bitte bleiben Sie dran."
