@@ -24,6 +24,7 @@ from tests._fake_asterisk import until
 from tests.test_voice_gateway_audio_socket import SID, create
 from tests.test_voice_gateway_channels import ACCEPT, KEY, Page, Talker, Voice
 from tests.test_voice_gateway_push import PUSH
+from voice_gateway.engines.cascade import failures
 from voice_gateway.engines.cascade.failures import StageFailure
 from voice_gateway.judge import Reply
 from voice_gateway.server import Gateway
@@ -81,6 +82,22 @@ class Written:
         self.closed = True
 
 
+@dataclass
+class Quick(Written):
+    """What ``QuickCheck`` is to the route: some steps."""
+
+    async def steps(self):
+        try:
+            for step in ("speak", "hear"):
+                reply = self.rule(step)
+                if asyncio.iscoroutine(reply):
+                    await reply
+                self.use.requests += 1
+                yield {"step": step, "right": True}
+        finally:
+            self.closed = True
+
+
 class TestedVoice(Voice):
     """A profile that can be asked in writing."""
 
@@ -99,6 +116,11 @@ class TestedVoice(Voice):
     def written(self, instructions, greeting=""):
         self.made.append(Written(self.rule))
         self.made[-1].texts = (instructions, greeting)
+        return self.made[-1]
+
+    def quick(self, instructions, voice=""):
+        self.made.append(Quick(self.rule))
+        self.made[-1].texts = (instructions, voice)
         return self.made[-1]
 
 
@@ -175,6 +197,7 @@ async def test_a_voice_that_hands_over_what_it_must_is_right(house):
     assert first == {
         "type": "started",
         "model": "talker",
+        "mode": "situations",
         "runs": 1,
         "situations": 2,
         "max_duration_s": 300,
@@ -268,16 +291,17 @@ async def test_what_comes_back_for_a_handover(house):
 
 @pytest.mark.asyncio
 async def test_one_failure_is_no_verdict_and_two_in_a_row_end_the_test(house):
-    slow = StageFailure("llm", "no answer in time")
+    slow = StageFailure("llm", failures.NO_ANSWER)
     replies = [slow, Reply("Fine."), slow, slow, Reply("Fine.")]
     house.voice.rule = lambda said: replies.pop(0)
     _, *runs, last = await trial(house, message(BREAKFAST, runs=5))
     assert [run["got"] for run in runs] == ["failed", "answered", "failed", "failed"]
     assert runs[0]["right"] is None
-    assert runs[0]["error"] == "talking model: no answer in time"
+    assert runs[0]["error"] == "talking model: no answer"
+    assert runs[0]["kind"] == "no_answer"
     assert (last["reason"], last["message"]) == (
         "voice_failed",
-        "talking model: no answer in time",
+        "talking model: no answer",
     )
 
 
@@ -394,6 +418,89 @@ async def test_a_call_of_unknown_voice_ends_the_test_at_its_accept(house):
         assert house.gateway.tryouts.running is not None
         assert (await house.post(here, "accept", ACCEPT)).status == 200
         assert (await test.line())["reason"] == "call"
+
+
+# -- the quick check ------------------------------------------------------------------------
+
+QUICK = {"mode": "quick", "session": ACCEPT["session"]}
+
+
+@pytest.mark.asyncio
+async def test_the_quick_check_says_each_step_as_it_ends(house):
+    first, *steps, last = await trial(house, QUICK)
+    assert first == {
+        "type": "started",
+        "model": "talker",
+        "mode": "quick",
+        "steps": ["speak", "hear", "answer", "hand_over"],
+        "max_duration_s": 300,
+        "not_tested": ["microphone", "situations", "sound"],
+    }
+    assert steps == [
+        {"type": "step", "step": "speak", "right": True},
+        {"type": "step", "step": "hear", "right": True},
+    ]
+    assert (last["reason"], last["requests"], last["usage"]) == ("done", 2, None)
+    [made] = house.voice.made
+    session = ACCEPT["session"]
+    assert made.texts == (session["instructions"], session["audio"]["output"]["voice"])
+
+
+@pytest.mark.asyncio
+async def test_the_quick_check_is_a_test_like_the_other(house):
+    """The one place for a test, and calls first: here at every server of the
+    voice, also those that a test in writing leaves alone."""
+    limits(house, talker=[(GPU, None), (EAR, 1)], other=[(CLOUD, 1), (EAR, 1)])
+    house.voice.rule = lambda step: hangs()
+    async with reading(house, QUICK) as test:
+        await test.line()
+        assert await refused(house, message()) == (409, "test_running", None)
+        assert await refused(house, QUICK) == (409, "test_running", None)
+        call = await house.ring()
+        other = {"session": {**ACCEPT["session"], "model": "other"}}
+        assert (await house.post(call, "accept", other)).status == 200
+        assert (await test.line())["reason"] == "call"
+    await until(lambda: house.voice.made[0].closed)
+    # The call has the recognition now. In writing nobody needs it.
+    assert await refused(house, QUICK) == (409, "busy", None)
+    house.voice.rule = lambda said: Reply("Fine.")
+    assert (await trial(house, message()))[-1]["reason"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change, answer",
+    [
+        ({"runs": 5}, ("invalid_test", "runs")),
+        ({"situations": [ROOM]}, ("invalid_test", "situations")),
+        ({"mode": "slow", "situations": [ROOM]}, ("invalid_test", "mode")),
+        ({"session": {**ACCEPT["session"], "model": "echo"}}, ("no_quick_check", None)),
+    ],
+)
+async def test_a_quick_check_brings_its_own_sentences(house, change, answer):
+    house.gateway.engines["echo"] = Talker
+    assert await refused(house, {**QUICK, **change}) == (400, *answer)
+
+
+@pytest.mark.parametrize(
+    "status, body, code",
+    [
+        (401, b"", "key_refused"),
+        (403, b"", "key_refused"),
+        (402, b"", "no_balance"),
+        (401, b'{"detail": {"status": "quota_exceeded"}}', "no_balance"),
+        (429, b'{"error": {"code": "insufficient_quota"}}', "no_balance"),
+        (429, b"", "too_many"),
+        (404, b"", "not_found"),
+        (400, b'{"error": {"code": "model_not_found"}}', "not_found"),
+        (422, b"", "refused"),
+        (503, b"", "server_error"),
+    ],
+)
+def test_what_a_status_means_to_the_person_who_set_the_voice_up(status, body, code):
+    failure = failures.refused("tts", status, body)
+    assert failure.code == code
+    assert failure.words == f"{failures.WORDS[code]} ({status})"
 
 
 # -- what is refused ---------------------------------------------------------------------------

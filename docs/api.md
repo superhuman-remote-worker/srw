@@ -666,7 +666,13 @@ run, `finished`), with the fields that the
 end the test. A gateway runs one test at a time, for five minutes at most, and a call
 that needs the same model server ends it (`finished` with `"reason": "call"`).
 
-What is tested is whether the voice hands over, and what it says. Hearing, speed and
+With `"mode": "quick"` the voice's servers are asked once each, to see whether they
+work and how fast they are: the voice speaks a fixed sentence, the recognition reads
+that sound, and the talking model answers it and gets a request it has to hand over.
+`runs` and `live.test` have no part in it. The stream has one `step` for each, with
+its time or [what went wrong](voice-gateway.md#a-quick-look-at-each-server).
+
+What is tested with situations is whether the voice hands over, and what it says. Hearing, speed and
 sound are not part of it (`not_tested`).
 
 | Status | `code` | When |
@@ -674,6 +680,7 @@ sound are not part of it (`not_tested`).
 | 422 | `voice_refused` | You cannot use the voice's model, or a part of `test.knows` cannot be used. `field` says which: an automation that is gone or not yours is never replaced by the example. |
 | 422 | `invalid_test`, `instructions_too_long`, … | The gateway's own reason |
 | 409 | `no_text_test` | GPT-Live takes no text. Try it in a talk. |
+| 409 | `no_quick_check` | GPT-Live is one model at OpenAI, so there are no three servers to ask. Its key and its speed show only in a talk. |
 | 409 | `no_voice_tests` | The voice gateway is older than this. |
 | 409 | `busy`, `test_running` | Calls have every place, or another test runs. |
 

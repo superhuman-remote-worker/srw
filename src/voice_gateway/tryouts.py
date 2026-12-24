@@ -1,7 +1,8 @@
 """Trying a voice out; browser_live_talk.md §4.11 step 3, docs/voice-gateway.md.
 
-- ``situations``: sentences a caller might say go to the talking model in
-  writing, each several times, and are judged by rules (``judge.py``). The
+- ``written``: sentences a caller might say go to the talking model in
+  writing, each several times, and are judged by rules (``judge.py``); or the
+  quick check, one look at each server of the voice (``cascade/quick.py``). The
   results leave as lines while the test runs; nothing of it is kept.
 - ``talk``: a talk with the voice whose far side is the gateway itself
   (``standin.py``).
@@ -17,7 +18,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import aclosing, suppress
 from dataclasses import asdict, dataclass, field, replace
 from types import SimpleNamespace
@@ -28,6 +29,8 @@ from aiohttp import web
 from shared.live_voice.schema import Refused
 from shared.live_voice.tryout import (
     NOT_TESTED,
+    QUICK,
+    STEPS,
     check_test_request,
     check_test_talk,
 )
@@ -159,43 +162,47 @@ class Tryouts:
             )
         return voice
 
-    # -- situations ----------------------------------------------------------------
+    # -- in writing ----------------------------------------------------------------
 
-    async def situations(self, request: web.Request, body: Any) -> web.StreamResponse:
-        """One test in writing. It lasts as long as its answer is read."""
+    async def written(self, request: web.Request, body: Any) -> web.StreamResponse:
+        """One test without a talk: the situations, or the quick check. It
+        lasts as long as its answer is read."""
         test = self._checked(check_test_request, body)
         voice, name = self._voice(test), test["session"]["model"]
-        if getattr(voice, "written", None) is None:
-            raise ProtocolError(
-                400,
-                "no_text_test",
-                "This voice has no talking model that can be asked in writing.",
-            )
-        self._one_at_a_time()
-        # As a talk would, so that a test does not begin beside calls that
-        # have every place; it is counted nowhere and keeps nobody out.
-        asks = SimpleNamespace(id="of a test", places={})
-        self.gateway.places.take(asks, name, servers=[voice.talking])
-
+        instructions = test["session"].get("instructions", "")
         response = web.StreamResponse(
             headers={
                 "Content-Type": "application/x-ndjson",
                 "Cache-Control": "no-store",
             }
         )
+        if test["mode"] == QUICK:
+            if getattr(voice, "quick", None) is None:
+                raise ProtocolError(
+                    400,
+                    "no_quick_check",
+                    "This voice has no servers of its own that can be asked one by one.",
+                )
+            servers = self._room_for(name, voice.servers)
+            spoken = _spoken(test["session"])
+            work = _Quick(voice.quick(instructions, spoken), response)
+            facts = {"steps": list(STEPS)}
+        else:
+            if getattr(voice, "written", None) is None:
+                raise ProtocolError(
+                    400,
+                    "no_text_test",
+                    "This voice has no talking model that can be asked in writing.",
+                )
+            servers = self._room_for(name, [voice.talking])
+            talk = voice.written(instructions, test["script"].get("greeting", ""))
+            work = _Situations(test, talk, response)
+            facts = {"runs": test["runs"], "situations": len(test["situations"])}
         started = time.monotonic()
-        written = voice.written(
-            test["session"].get("instructions", ""), test["script"].get("greeting", "")
-        )
-        runs = asyncio.create_task(_Situations(test, written, response).run())
-        running = Running(frozenset(asks.places), runs.cancel)
+        runs = asyncio.create_task(work.run())
+        running = Running(servers, runs.cancel)
         self.running = running
-        logger.info(
-            "test of %s: %d situations, %d runs",
-            name,
-            len(test["situations"]),
-            test["runs"],
-        )
+        logger.info("test of %s: %s %s", name, test["mode"], facts)
         try:
             await response.prepare(request)
             seconds = test["script"]["max_duration_s"]
@@ -203,10 +210,10 @@ class Tryouts:
                 response,
                 type="started",
                 model=name,
-                runs=test["runs"],
-                situations=len(test["situations"]),
+                mode=test["mode"],
+                **facts,
                 max_duration_s=seconds,
-                not_tested=list(NOT_TESTED),
+                not_tested=list(NOT_TESTED[test["mode"]]),
             )
             reason, message = await self._watch(
                 request, running, runs, started + seconds
@@ -219,7 +226,7 @@ class Tryouts:
                     reason=reason,
                     message=message,
                     seconds=round(time.monotonic() - started, 1),
-                    **_use(written.use),
+                    **_use(work.talk.use),
                 )
         except ConnectionError:
             logger.info("test of %s ended: %s", name, GONE)
@@ -228,6 +235,15 @@ class Tryouts:
             runs.cancel()
             await asyncio.gather(runs, return_exceptions=True)
         return response
+
+    def _room_for(self, name: str, servers: Iterable) -> frozenset[str]:
+        """The servers of a test, if it may begin. As for a talk, so that it does
+        not begin beside calls that have every place; it is counted nowhere
+        and keeps nobody out."""
+        self._one_at_a_time()
+        asks = SimpleNamespace(id="of a test", places={})
+        self.gateway.places.take(asks, name, servers=servers)
+        return frozenset(asks.places)
 
     async def _watch(
         self, request: web.Request, test: Running, runs: asyncio.Task, until: float
@@ -315,6 +331,24 @@ def _use(use: Any, before: Any = None) -> dict:
     return {"requests": requests, "usage": use if any(use.values()) else None}
 
 
+def _spoken(session: dict) -> str:
+    """The voice the accept names."""
+    return ((session.get("audio") or {}).get("output") or {}).get("voice") or ""
+
+
+@dataclass
+class _Quick:
+    """The quick check: every step is a line, whether it failed or not."""
+
+    talk: Any
+    response: web.StreamResponse
+
+    async def run(self) -> None:
+        async with aclosing(self.talk.steps()) as steps:
+            async for step in steps:
+                await _tell(self.response, type="step", **step)
+
+
 @dataclass
 class _Situations:
     """The runs of one test. Every situation once, then all of them again, so
@@ -339,7 +373,12 @@ class _Situations:
             result = await self._asked(situation)
         except StageFailure as exc:
             failure = exc
-            result = {"got": FAILED, "right": None, "error": str(exc)}
+            result = {
+                "got": FAILED,
+                "right": None,
+                "kind": exc.code,
+                "error": str(exc),
+            }
         await _tell(
             self.response,
             type="run",

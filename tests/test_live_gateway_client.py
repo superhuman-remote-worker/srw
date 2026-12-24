@@ -123,6 +123,13 @@ class TestTryOut:
             ),
             (413, None, 422, "invalid_test", "refused the test"),
             (
+                400,
+                {"code": "no_quick_check", "message": "No servers 5W."},
+                409,
+                "no_quick_check",
+                "servers 5W",
+            ),
+            (
                 409,
                 {"code": "test_running", "message": "Another test 7Q is running."},
                 409,

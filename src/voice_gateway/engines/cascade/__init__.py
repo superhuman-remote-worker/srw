@@ -92,6 +92,12 @@ class CascadeFactory:
 
         return WrittenTalk(self.settings, instructions=instructions, greeting=greeting)
 
+    def quick(self, instructions: str, voice: str = ""):
+        """One look at each of its servers (``tryouts.py``)."""
+        from voice_gateway.engines.cascade.quick import QuickCheck
+
+        return QuickCheck(self.settings, instructions=instructions, voice=voice)
+
     def __call__(self):
         from voice_gateway.engines.cascade.engine import CascadeEngine
 

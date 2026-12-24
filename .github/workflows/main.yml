@@ -2347,6 +2347,7 @@ jobs:
           tests/test_voice_gateway_cascade.py tests/test_voice_gateway_cascade_settings.py
           tests/test_voice_gateway_cascade_display.py tests/test_voice_gateway_stages.py
           tests/test_voice_gateway_written.py tests/test_voice_gateway_tryouts.py
+          tests/test_voice_gateway_quick.py
           tests/test_voice_gateway_pipeline.py tests/test_voice_gateway_push.py
           tests/test_voice_gateway_backup.py
           tests/test_voice_gateway_window.py

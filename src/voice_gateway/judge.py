@@ -121,6 +121,18 @@ def relay_wording(reply: str) -> list[str]:
     return faults
 
 
+# -- what the recognition read ------------------------------------------------------
+
+
+def understood(said: str, heard: str) -> bool:
+    """Whether at least half of the words came through. A recognition writes a
+    word or two its own way; another language, or sound at a wrong speed,
+    leaves nearly none."""
+    words = re.findall(r"\w+", said.lower())
+    read = set(re.findall(r"\w+", heard.lower()))
+    return bool(words) and sum(word in read for word in words) * 2 >= len(words)
+
+
 # -- one run -----------------------------------------------------------------------
 
 

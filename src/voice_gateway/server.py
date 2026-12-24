@@ -549,7 +549,7 @@ class Gateway:
     async def test(self, request: web.Request) -> web.StreamResponse:
         """A voice tried out in writing, answered line by line."""
         body = await pushed_body(request, MAX_TEST_BYTES, "test_too_large", "A test")
-        return await self.tryouts.situations(request, body)
+        return await self.tryouts.written(request, body)
 
     def voice(self, part: dict, at: str) -> cascade.CascadeFactory:
         """One voice of a push: put together, or named and installed here."""

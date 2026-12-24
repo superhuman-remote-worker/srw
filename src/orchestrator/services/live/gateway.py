@@ -136,6 +136,8 @@ def _test_refused(response: httpx.Response) -> GatewayRefused:
             "This voice gateway cannot try out this voice in writing yet. Update the "
             "gateway.",
         )
+    if code in ("no_text_test", "no_quick_check"):
+        return GatewayRefused(409, code, str(message)[:300])
     if response.status_code in (400, 413) and code != "model_not_found":
         code = code if isinstance(code, str) and code else "invalid_test"
         if not isinstance(message, str) or not message:

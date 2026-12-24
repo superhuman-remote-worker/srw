@@ -41,8 +41,17 @@ RUNS = 5
 #: How long the stand-in takes for an answer in a talk: the median of a real
 #: job on k3d, so that the holding sentences are heard as well.
 ANSWER_DELAY_SECS = 7.0
-#: What a test in text does not show.
-NOT_TESTED = ("hearing", "speed", "sound")
+#: The two tests of ``POST /v1/live/tests``: sentences judged by their marks, or
+#: one look at each of the voice's servers.
+SITUATIONS, QUICK = "situations", "quick"
+MODES = (SITUATIONS, QUICK)
+#: The steps of a quick check in their order, and whose server each one asks.
+STEPS = {"speak": "tts", "hear": "stt", "answer": "llm", "hand_over": "llm"}
+#: What each does not show.
+NOT_TESTED = {
+    SITUATIONS: ("hearing", "speed", "sound"),
+    QUICK: ("microphone", "situations", "sound"),
+}
 
 #: The marks of a situation: whether the voice has to hand it over.
 MUST, MUST_NOT, EITHER = "must", "must_not", "either"
@@ -135,13 +144,19 @@ _SESSION = _open(
 )
 #: What a test and a talk with the stand-in have in common.
 _VOICE = {"session": _SESSION, "pipeline": {"type": "object"}, "script": SCRIPT}
+_MODE = {"mode": {"enum": list(MODES), "default": SITUATIONS}}
 REQUEST_SCHEMA = _object(
     {
         **_VOICE,
+        **_MODE,
         "situations": _SITUATIONS,
         "runs": _integer(1, MAX_RUNS, default=RUNS),
     },
     ("session", "situations"),
+)
+#: The quick check brings its own sentences.
+QUICK_SCHEMA = _object(
+    {"session": _SESSION, "pipeline": {"type": "object"}, **_MODE}, ("session",)
 )
 TALK_SCHEMA = _object(_VOICE, ("session",))
 
@@ -197,6 +212,8 @@ def _check_voice(body: Any, schema: Mapping[str, Any]) -> dict:
 def check_test_request(body: Any) -> dict:
     """The message of a test in text with its defaults, or :class:`Refused`.
     Its path begins at the message (``situations[0].handover``)."""
+    if isinstance(body, Mapping) and body.get("mode") == QUICK:
+        return _check_voice(body, QUICK_SCHEMA)
     checked = _check_voice(body, REQUEST_SCHEMA)
     if not checked["situations"]:
         raise Refused("situations", "must hold at least one")

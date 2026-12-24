@@ -125,6 +125,7 @@ async def record_test_usage(
     *,
     test_id: str,
     model: str,
+    mode: str,
     user_id: str,
     seconds: float,
     requests: int,
@@ -146,7 +147,7 @@ async def record_test_usage(
             source_id=test_id,
             ts=datetime.now(timezone.utc),
             user_id=user_id,
-            details={"voice_test": True, "requests": requests, **usage},
+            details={"voice_test": mode, "requests": requests, **usage},
         ),
     )
 

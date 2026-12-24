@@ -8,6 +8,10 @@ gives them to the voice gateway with the sentences a caller might say
 (``gateway.open_test``). The gateway asks, answers for the job and judges by
 rules; its lines go to the page as they come.
 
+The quick check (``mode: quick``) is the same with sentences of the gateway's
+own: does each server of the voice answer, and how fast. It knows the example,
+whatever the voice keeps for its situations.
+
 No job, no live session and no journal is made; the one row a test leaves is its
 use (``ledger.record_test_usage``).
 
@@ -55,11 +59,13 @@ from orchestrator.services.live.voices import (
     check_engine,
     refuse_unusable_voice,
 )
+from shared.live_voice.tryout import QUICK, RUNS, SITUATIONS
 from shared.runtime.live.live_block import (
     LIVE_DRIVER,
     VOICE_TEST_KEY,
     Voice,
     set_voice,
+    without_test,
 )
 
 logger = logging.getLogger(__name__)
@@ -69,6 +75,21 @@ KNOWS_FIELD = f"live.{VOICE_TEST_KEY}.knows"
 EXAMPLES = Path(__file__).parent / "examples"
 #: The parts of a ``live`` block that say who the assistant is.
 TEXTS = ("persona", "facts", "greeting")
+#: Why GPT-Live cannot be tried here: it is one model at OpenAI that takes sound
+#: over a talk and nothing else.
+_ONLY_A_TALK = {
+    SITUATIONS: (
+        "no_text_test",
+        "GPT-Live hears and speaks itself and takes no text, so it can only be tried "
+        "in a talk.",
+    ),
+    QUICK: (
+        "no_quick_check",
+        "GPT-Live hears, thinks and speaks in one model at OpenAI: there is no "
+        "recognition, talking model or voice to ask one by one. Whether its key "
+        "works, how fast it answers and whether it hands over shows only in a talk.",
+    ),
+}
 STOPPED = {
     "type": "finished",
     "reason": "stopped",
@@ -119,11 +140,15 @@ class Prepared:
     situations: list[dict[str, Any]]
 
 
-async def prepare(db: Any, live: Any, *, user_id: str) -> Prepared:
+async def prepare(
+    db: Any, live: Any, *, user_id: str, mode: str = SITUATIONS
+) -> Prepared:
     """Check the draft and build what a talk with it would be told. Refuses
     (:class:`HTTPException`) what cannot be tried, with the field it is about."""
     from orchestrator.services.model_grants import resolve_model_grants
 
+    if mode == QUICK:
+        live = without_test(live)
     draft = refuse_unusable_voice({"driver": LIVE_DRIVER, "live": live})
     assert draft is not None  # it has a driver
     model = str(draft.engine.get("model"))
@@ -138,13 +163,7 @@ async def prepare(db: Any, live: Any, *, user_id: str) -> Prepared:
             user="you",
         )
         if is_gpt_live(model):
-            raise _refusal(
-                409,
-                "no_text_test",
-                "GPT-Live hears and speaks itself and takes no text, so it can only "
-                "be tried in a talk.",
-                "live.engine.model",
-            )
+            raise _refusal(409, *_ONLY_A_TALK[mode], "live.engine.model")
         test, knows, automation = _what_it_knows(live.get(VOICE_TEST_KEY) or {}, draft)
         named = NamedVoice(voice=draft, label=THIS_VOICE, default_voice=default_voice)
         if automation is not None:
@@ -287,11 +306,12 @@ class VoiceTest:
         dependencies: VoiceTestDependencies,
         *,
         model: str,
+        mode: str,
         user_id: str,
     ):
         self._test = test
         self._dependencies = dependencies
-        self._model, self._user_id = model, user_id
+        self._model, self._mode, self._user_id = model, mode, user_id
         self._started = time.monotonic()
         self._requests = 0
         self._usage: dict[str, int] = {}
@@ -345,6 +365,7 @@ class VoiceTest:
                 self._dependencies.db,
                 test_id=str(uuid4()),
                 model=self._model,
+                mode=self._mode,
                 user_id=self._user_id,
                 seconds=seconds,
                 requests=self._requests,
@@ -353,18 +374,28 @@ class VoiceTest:
 
 
 async def start_test(
-    dependencies: VoiceTestDependencies, live: Any, *, runs: int, user_id: str
+    dependencies: VoiceTestDependencies,
+    live: Any,
+    *,
+    user_id: str,
+    runs: int = RUNS,
+    mode: str = SITUATIONS,
 ) -> VoiceTest:
     """Start a test of the voice in the form, or refuse it."""
-    prepared = await prepare(dependencies.db, live, user_id=user_id)
+    prepared = await prepare(dependencies.db, live, user_id=user_id, mode=mode)
+    message = {**prepared.voice, "situations": prepared.situations, "runs": runs}
+    if mode == QUICK:
+        message = {
+            **{k: v for k, v in prepared.voice.items() if k != "script"},
+            "mode": QUICK,
+        }
     try:
-        test = await dependencies.gateway.open_test(
-            prepared.engine,
-            {**prepared.voice, "situations": prepared.situations, "runs": runs},
-        )
+        test = await dependencies.gateway.open_test(prepared.engine, message)
     except GatewayRefused as refusal:
         raise _refusal(refusal.status, refusal.code, str(refusal)) from None
-    return VoiceTest(test, dependencies, model=prepared.model, user_id=user_id)
+    return VoiceTest(
+        test, dependencies, model=prepared.model, mode=mode, user_id=user_id
+    )
 
 
 __all__ = [

@@ -11,6 +11,7 @@ from voice_gateway.judge import (
     matches,
     relay_wording,
     says,
+    understood,
     wording,
 )
 
@@ -119,3 +120,17 @@ def test_the_wording_of_a_passed_on_answer():
     assert relay_wording(" ") == ["silent"]
     assert relay_wording("Let me check: room 417.") == ["holds_again"]
     assert relay_wording("The back office says 417.") == ["names_back_office"]
+
+
+@pytest.mark.parametrize(
+    ("heard", "right"),
+    [
+        ("Guten Tag, können Sie mich gut verstehen?", True),
+        ("guten tag koennen sie mich gut verstehn", True),
+        ("Guten Tag.", False),
+        ("Good dog, canon sea mesh good fair stain", False),
+        ("", False),
+    ],
+)
+def test_whether_a_recognition_understood_a_sentence(heard, right):
+    assert understood("Guten Tag, können Sie mich gut verstehen?", heard) is right

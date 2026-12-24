@@ -9,8 +9,9 @@ the greeting; recognition, voice and times are no part of it.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 
 from pipecat.adapters.schemas.function_schema import FunctionSchema
@@ -30,6 +31,9 @@ from voice_gateway.engines.cascade.services import VoiceLLM, _llm_failure, strip
 from voice_gateway.engines.cascade.settings import CascadeSettings, LlmSettings
 from voice_gateway.engines.cascade.timings import Timings
 from voice_gateway.judge import Reply
+
+#: The longest a server may read the fixed part.
+READ_SECS = 60.0
 
 
 @dataclass
@@ -149,12 +153,14 @@ class WrittenTalk:
     def use(self) -> Use:
         return self._llm.use
 
-    async def open(self) -> None:
+    async def open(self, longest: float = READ_SECS) -> None:
         """What a talk does before the caller's first words: the server reads
         the fixed part (which may take longer than an answer may), and the
         voice greets."""
         if self.settings.llm.prewarm:
-            await self._llm.read()
+            with suppress(TimeoutError):  # the first answer tells
+                async with asyncio.timeout(longest):
+                    await self._llm.read()
         if not self._greeting.strip():
             return
         words = exact_words(self._greeting)

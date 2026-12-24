@@ -264,6 +264,32 @@ class TestWhatIsTried:
         assert made.answers == ["There is nothing about that at the moment."]
 
 
+class TestTheQuickCheck:
+    @pytest.mark.asyncio
+    async def test_it_is_a_mode_of_the_same_route(self, lab):
+        """The draft's prompt beside the example, whatever its test block says:
+        an automation that is gone is no reason not to look at a key."""
+        live = draft(test={**OWN, "knows": {"automation": str(uuid4())}})
+        first, *steps, last = await lab.tried(live, mode="quick")
+        assert (first["mode"], first["model"]) == ("quick", SECOND)
+        assert [s["step"] for s in steps] == ["speak", "hear"]
+        assert last["reason"] == "done"
+        [made] = lab.gateway.told()
+        instructions, voice = made.texts
+        assert "Hotel Seeblick" in instructions and CALM in instructions
+        assert voice == f"{SECOND}-default"  # what its catalog row names
+        [row] = await lab.used()
+        assert row["details"] == {"voice_test": "quick", "requests": 2}
+        assert str(row["user_id"]) == lab.desk.owner
+
+    @pytest.mark.asyncio
+    async def test_it_asks_for_the_same_rights(self, lab):
+        model = await lab.db.find_model_by_model_id(SECOND)
+        await lab.db.update_model(str(model["id"]), access="restricted")
+        status, code, _field, _message = await lab.refused(draft(), mode="quick")
+        assert (status, code) == (422, "voice_refused")
+
+
 class TestAnAutomationOfTheTester:
     @pytest.mark.asyncio
     async def test_the_voice_knows_what_its_job_would(self, lab):
@@ -313,6 +339,9 @@ class TestWhoMayTry:
         status, code, field, message = await lab.refused(draft(model=GPT))
         assert (status, code, field) == (409, "no_text_test", "live.engine.model")
         assert "tried in a talk" in message
+        status, code, field, message = await lab.refused(draft(model=GPT), mode="quick")
+        assert (status, code, field) == (409, "no_quick_check", "live.engine.model")
+        assert "no recognition, talking model or voice to ask one by one" in message
 
 
 class TestWhatItLeaves:
@@ -344,7 +373,7 @@ class TestWhatItLeaves:
         assert row["quantity"] > 0
         assert float(row["cost_usd"]) == pytest.approx(float(row["quantity"]) * 0.01)
         assert row["details"] == {
-            "voice_test": True,
+            "voice_test": "situations",
             "requests": lines[-1]["requests"],
             "prompt_tokens": 300,
             "completion_tokens": 0,
