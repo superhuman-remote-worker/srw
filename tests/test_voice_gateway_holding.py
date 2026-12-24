@@ -95,6 +95,18 @@ def test_the_request_is_the_callers_last_words():
         )
         == "Wants to speak to a person: ab Montag."
     )
+    # What the caller hears last is the promise, whatever came before it.
+    for before in ("Das weiß ich nicht auswendig. ", "Hm, ", "Ab 15 Uhr:\n"):
+        assert forgotten_request(before + said, messages, settings) == (
+            "Ein Zimmer für {zwei}, ab Montag."
+        )
+    assert forgotten_request(f"Gern. {person}", messages, settings).startswith("Möchte")
+    # An answer or a question after it, or a sentence that only ends the same.
+    for after in ("Ja, eines ist frei.", "Für wie viele Nächte?"):
+        assert forgotten_request(f"{said} {after}", messages, settings) is None
+    short = _settings(checking_phrases=["Gern."])
+    assert forgotten_request("Das mache ich gern.", messages, short) is None
+    assert forgotten_request("Ja. Gern.", messages, short) is not None
     # An answer, or a reply to nobody's words.
     assert forgotten_request("Ja, eines ist frei.", messages, settings) is None
     assert forgotten_request(said, messages[:2], settings) is None

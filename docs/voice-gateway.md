@@ -362,14 +362,14 @@ decided afterwards.
 ### A request the model forgets to hand on
 
 A small model sometimes says that it is checking and forgets to hand the request
-on, and the caller would wait for nothing. When a whole reply is only such a
-sentence, the gateway hands on what the caller said last, as if the model had done
-it. It asks the model nothing and says nothing more.
+on, and the caller would wait for nothing. When a reply ends with such a sentence, the
+gateway hands on what the caller said last, as if the model had done it. It asks the
+model nothing and says nothing more.
 
-Only the wording counts, never the meaning. The reply must be one of the sentences
-the voice was given (`checking_phrases`, `person_phrases`, `filler`) in the same
-words; case and punctuation do not matter. A sentence with an answer after it stands
-as it is. When a model likes to say it in another way, add that sentence to
+Only the wording counts, never the meaning. The reply must end with one of the
+sentences the voice was given (`checking_phrases`, `person_phrases`, `filler`) in the
+same words; case and punctuation do not matter. A sentence with an answer or a question
+after it stands as it is. When a model likes to say it in another way, add that sentence to
 `checking_phrases`. With empty lists only `filler` is compared.
 
 The gateway's log has a line for each: "the model said it was checking and forgot to

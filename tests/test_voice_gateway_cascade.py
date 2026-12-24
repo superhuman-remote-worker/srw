@@ -1469,15 +1469,26 @@ async def test_a_caller_who_wants_a_person_is_handed_over_as_such(call, fakes):
     "reply",
     [
         FILLER + " Zimmer 47 ist frei.",
-        "Gern. " + FILLER,
+        FILLER + " Für wie viele Nächte?",
         "Einen Moment bitte, ich schaue nach.",
         "Auf welchen Namen?",
     ],
 )
-async def test_a_reply_with_more_than_a_holding_sentence_stands(call, fakes, reply):
+async def test_a_reply_that_does_not_end_with_the_promise_stands(call, fakes, reply):
     await _asked(call, fakes, "Ist Zimmer 47 frei?", reply)
     assert delegation_ids(call) == []
     assert not call.engine.timings.turns[0].repaired
+
+
+@pytest.mark.asyncio
+async def test_a_promise_after_other_words_is_handed_on_as_well(call, fakes):
+    # The caller waits all the same. Gemma 4 with a persona of its own wording:
+    # 6 of 12 replies to questions its facts do not answer.
+    reply = "Das weiß ich nicht auswendig. " + FILLER
+    await _asked(call, fakes, "Wie lange kochen Kartoffeln?", reply)
+    assert len(delegation_ids(call)) == 1 and call.engine.timings.turns[0].repaired
+    said = " ".join(t.strip() for t in call.transcripts("assistant"))
+    assert said == reply  # and no filler after it
 
 
 @pytest.mark.asyncio
