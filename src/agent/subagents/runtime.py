@@ -101,6 +101,12 @@ _DRAIN_OUTCOME = "interrupted:drain"
 #: admission: at a boundary (drain), or while its effect-authority proof was
 #: in flight, which the fence then fails (authority).
 _HANDED_OVER_ENDS = frozenset({_DRAIN_OUTCOME, "interrupted:authority"})
+#: How long ``message_agent(then_wait=true)`` waits. A question or the end of
+#: the session ends it at once; the limit lets the parent look up now and then.
+THEN_WAIT_S = 120.0
+#: The results of a message a live voice got (``LiveVoiceDriver.answer`` and
+#: a steer). After any other the parent has something to decide first.
+_LIVE_DELIVERED = frozenset({"answered", "answered_late", "steered"})
 
 
 def stopped_not_started_text() -> str:
@@ -1701,10 +1707,11 @@ class SubagentRuntime:
             "other_open_questions": still_open,
             "how_to_answer": (
                 "message_agent(handle, message=<the answer in plain words for "
-                "the caller>, reply_to=<delegation_id>) before answer_by; "
-                "after that the caller is told it is noted and it becomes a "
-                "follow-up. Answering a question also settles the open ones "
-                "asked before it."
+                "the caller>, reply_to=<delegation_id>, then_wait=true) before "
+                "answer_by; after that the caller is told it is noted and it "
+                "becomes a follow-up. Answering a question also settles the "
+                "open ones asked before it. then_wait returns the caller's "
+                "next question in the same step, under `next`."
             ),
         }
 
@@ -2015,13 +2022,15 @@ class SubagentRuntime:
         *,
         reply_to: Optional[str] = None,
         call_action: Optional[str] = None,
+        then_wait: bool = False,
     ) -> Dict[str, Any]:
         """Steer a live child or durably revive one terminal generation.
 
         For a live voice child, ``reply_to`` answers one of its questions (the
-        voice speaks ``message``), no ``reply_to`` steers the voice, and
+        voice speaks ``message``), no ``reply_to`` steers the voice,
         ``call_action="transfer"`` hands the caller to a person after
-        ``message`` is spoken. A finished session is never revived.
+        ``message`` is spoken, and ``then_wait`` waits for its next question
+        or its end (:meth:`_then_wait`). A finished session is never revived.
         """
         name = self._live_handle(str(handle or "").strip())
         text = str(message or "").strip()
@@ -2031,12 +2040,16 @@ class SubagentRuntime:
         async with self._state_lock:
             live_run = self._background.get(name)
         if live_run is not None and is_live_entry(live_run.entry):
-            return await self._message_live(live_run, text, reply_to, call_action)
-        if reply_to or call_action:
+            outcome = await self._message_live(live_run, text, reply_to, call_action)
+            if then_wait and outcome["result"] in _LIVE_DELIVERED:
+                outcome["next"] = await self._then_wait(live_run)
+            return outcome
+        if reply_to or call_action or then_wait:
             return {
                 "result": "invalid",
                 "handle": name,
-                "error": "reply_to and call_action apply to live voice subagents only",
+                "error": "reply_to, call_action and then_wait apply to live voice "
+                "subagents only",
             }
 
         async with self._state_lock:
@@ -2149,6 +2162,33 @@ class SubagentRuntime:
             outcome["transfer"] = await driver.transfer()
         await self._notify_changed()
         return {"handle": run.handle, **outcome}
+
+    async def _then_wait(self, run: BackgroundRun) -> Dict[str, Any]:
+        """The wait after a message, in the same step: what ``wait_agent``
+        returns for ``run``. The model's step between an answer and that
+        wait is one in which the next question lies unread.
+
+        It never starts while a question the parent has read is unanswered:
+        the person would sit out the wait (a holding line sent with
+        ``then_wait``).
+        """
+
+        owed = next(
+            (
+                q
+                for q in run.questions
+                if q.get("status") == "open" and q.get("surfaced")
+            ),
+            None,
+        )
+        if owed is not None:
+            return {
+                "result": "not_waited",
+                "open_question": owed["delegation_id"],
+                "error": "this question still waits for your answer; send it "
+                "with reply_to",
+            }
+        return await self.wait_agent(run.handle, THEN_WAIT_S)
 
     async def _hydrate_terminal_handle(self, handle: str) -> Optional[BackgroundRun]:
         """Cold-load one terminal background child under exact parent authority."""

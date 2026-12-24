@@ -703,6 +703,11 @@ class LiveVoiceDriver:
         self._last_delegation_turn = 0
         self._seen_event_ids: Set[str] = set()
         self._journal_cursor = 0
+        #: Set once the journal was read after the first connection.
+        self._caught_up = asyncio.Event()
+        #: The answers an earlier run of this job gave (from the journal):
+        #: delegation_id → what the voice was sent.
+        self._answered_before: Dict[str, str] = {}
 
     # -- the parts of SubagentDriver the runtime uses ----------------------
     @property
@@ -743,6 +748,7 @@ class LiveVoiceDriver:
             self.running = False
             self._finished = True
             self._connect_settled.set()
+            self._caught_up.set()
             self._loop_done.set()
         return self.classify()
 
@@ -799,6 +805,15 @@ class LiveVoiceDriver:
     async def answer(self, delegation_id: str, text: str) -> Dict[str, Any]:
         """Speak the main agent's answer to one question (``message_agent(reply_to=…)``)."""
 
+        if delegation_id not in self.questions and self.running:
+            # The first step after a restart can come before the journal.
+            try:
+                await asyncio.wait_for(self._caught_up.wait(), _CONNECT_WAIT_S)
+            except asyncio.TimeoutError:
+                pass
+        if self._answered_before.get(delegation_id) == clip_append_content(text):
+            # The step that sent this answer runs again: say it only once.
+            return {"result": "answered", "reply_to": delegation_id}
         question = self.questions.get(delegation_id)
         if question is None:
             return {"result": "unknown_question", "reply_to": delegation_id}
@@ -1049,6 +1064,10 @@ class LiveVoiceDriver:
                 )
             elif kind in ("answer", "follow_up") and row.get("delegation_id"):
                 answered.add(str(row["delegation_id"]))
+                if kind == "answer":
+                    self._answered_before[str(row["delegation_id"])] = str(
+                        row.get("text") or ""
+                    )
             elif kind == "fallback" and row.get("delegation_id"):
                 noted.add(str(row["delegation_id"]))
         for delegation_id in noted:
@@ -1345,6 +1364,7 @@ class LiveVoiceDriver:
                 # before the stream opened comes from here, and the stream's
                 # replay overlaps it by event_id.
                 await self._catch_up()
+                self._caught_up.set()
                 closed = await self._consume(resp)
             finally:
                 resp.close()

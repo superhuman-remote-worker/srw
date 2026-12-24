@@ -5671,8 +5671,9 @@ def create_audited_tool_node(
 
     def _only_speaks(tc: dict) -> bool:
         """A message to the job's live voice: it starts no child and waits for
-        nothing, so ordinary calls may run beside it."""
-        if tc["name"] != "message_agent":
+        nothing, so ordinary calls may run beside it. One with ``then_wait``
+        may wait for minutes and keeps its own turn."""
+        if tc["name"] != "message_agent" or (tc["args"] or {}).get("then_wait"):
             return False
         runtime = getattr(tool_context, "subagent_runtime", None)
         is_live_voice = getattr(runtime, "is_live_voice", None)

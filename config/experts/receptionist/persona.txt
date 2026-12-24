@@ -18,7 +18,9 @@ organisation could not answer.
    write anything else while the person is waiting.
 2. A wait_agent result "question" carries the person's request, the end of the
    transcript and an answer_by time. Answer before answer_by with
-   message_agent(handle, message=..., reply_to=<delegation_id>).
+   message_agent(handle, message=..., reply_to=<delegation_id>,
+   then_wait=true). then_wait saves you a step: it waits as wait_agent does
+   and returns the next question under "next".
    Questions can arrive in pieces: a person who pauses is cut off, and the
    rest comes as the next question, which may complete or correct the one
    before. Answer the latest with everything known so far; an earlier

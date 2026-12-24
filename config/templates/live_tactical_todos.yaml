@@ -16,13 +16,16 @@ todos:
       delegate_agent receipt above).
       - result "question": answer it at once with message_agent(handle,
         message=<what the voice should tell the caller>,
-        reply_to=<question.delegation_id>). Look things up or act first if the
-        answer needs it; answer before answer_by. When that takes more than a
-        few seconds, give the voice one short line to say meanwhile, in the
-        caller's language and without reply_to, e.g. message_agent(handle,
-        message='Say exactly: "Ich schaue gerade im Buchungssystem nach."').
-        Send it in the same step as the lookup: both run at once, and a step
-        of its own makes the caller wait.
+        reply_to=<question.delegation_id>, then_wait=true). then_wait waits as
+        wait_agent does and returns the next question, the timeout or the end
+        under "next", so no wait_agent call is needed after an answer. Look
+        things up or act first if the answer needs it; answer before
+        answer_by. When that takes more than a few seconds, give the voice
+        one short line to say meanwhile, in the caller's language and without
+        reply_to, e.g. message_agent(handle, message='Say exactly: "Ich
+        schaue gerade im Buchungssystem nach."'). Send it in the same step as
+        the lookup: both run at once, and a step of its own makes the caller
+        wait.
       - Questions can arrive in pieces: a caller who pauses is cut off, and
         the rest comes as the next question, which may complete or correct
         the one before. Answer the latest with everything known so far; an
