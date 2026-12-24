@@ -128,12 +128,13 @@ def _episode(value):
             raise IdlePolicyError("invalid_idle_time")
 
 
-def _due(episode, warm_seconds):
+def _due(episode, warm_seconds, last_access_at=None):
     if warm_seconds is None:
         return None
     _integer(warm_seconds, minimum=1)
+    started = max(episode.entered_at, last_access_at or episode.entered_at)
     try:
-        due = episode.entered_at + timedelta(seconds=warm_seconds)
+        due = started + timedelta(seconds=warm_seconds)
     except OverflowError:
         raise IdlePolicyError("invalid_idle_time") from None
     return max(due, episode.override_until or due)
@@ -153,11 +154,23 @@ def evaluate_idle(
     recovery_hold=False,
     cleanup_hold=False,
     restore_hold=False,
+    last_access_at=None,
+    completion_hold=False,
+    dependent_hold=False,
 ):
-    """Expiry removes a policy veto; subsequent physical proof is still required."""
+    """Expiry removes a policy veto; subsequent physical proof is still required.
+
+    The wait runs from the episode's start or, when that is later, from
+    ``last_access_at``: the last time a person was connected, or the expiry of
+    a connection that is still open. ``completion_hold`` is unfinished
+    execution work of the owner itself, ``dependent_hold`` somebody else who
+    needs this runtime.
+    """
     try:
         _time(now)
         _runtime(runtime)
+        if last_access_at is not None:
+            _time(last_access_at)
         if any(
             type(flag) is not bool
             for flag in (
@@ -168,6 +181,8 @@ def evaluate_idle(
                 recovery_hold,
                 cleanup_hold,
                 restore_hold,
+                completion_hold,
+                dependent_hold,
             )
         ):
             raise IdlePolicyError("invalid_idle_state")
@@ -176,7 +191,7 @@ def evaluate_idle(
         _episode(episode)
         if episode.entered_at > now:
             raise IdlePolicyError("invalid_idle_time")
-        due = _due(episode, warm_seconds)
+        due = _due(episode, warm_seconds, last_access_at)
 
         def result(state, reason):
             return IdleDecision(
@@ -213,6 +228,8 @@ def evaluate_idle(
             ("recovery_hold", recovery_hold),
             ("cleanup_hold", cleanup_hold),
             ("restore_hold", restore_hold),
+            ("completion_hold", completion_hold),
+            ("dependent_hold", dependent_hold),
         ):
             if held:
                 return result("held", reason)

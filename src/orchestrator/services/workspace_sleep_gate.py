@@ -1,12 +1,19 @@
-"""Whether a job has unfinished execution work, which keeps its Pod.
+"""Whether a waiting job may sleep, and the unfinished work that forbids it.
 
-A job that waits for a person can still have a command of its own being
-finished: a completion report nobody has worked off yet, a control (a Resume,
-an Approve, a Cancel) between its claim and its last write, or a live worker
-that still holds the job's batch. Taking the Pod away under such work loses its
-result or leaves the job hanging. Every place that decides whether a job's
-workspace may be released asks here, in the statement or the transaction that
-decides:
+**May it sleep?** :func:`read_job_sleep_facts_on_conn` reads what the answer
+depends on and :func:`job_sleep_decision` answers from those facts alone,
+through the one policy (:func:`~shared.workspace_idle_policy.evaluate_idle`).
+The reader is for a job in a container; a job on another kind of machine has a
+reader of its own and the same decision. What only one way of releasing asks (a
+release already under way, one dropped a moment ago) stays with that release.
+
+**Unfinished execution work.** A job that waits for a person can still have a
+command of its own being finished: a completion report nobody has worked off
+yet, a control (a Resume, an Approve, a Cancel) between its claim and its last
+write, or a live worker that still holds the job's batch. Taking the Pod away
+under such work loses its result or leaves the job hanging. Every place that
+decides whether a job's workspace may be released asks here, in the statement
+or the transaction that decides:
 :func:`~orchestrator.services.container_idle_release_store.record_idle_release`,
 :func:`~orchestrator.services.container_idle_release_store.idle_release_authority`
 and the settle's admission
@@ -19,12 +26,33 @@ here takes a lock or writes.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
 from orchestrator.services.completion_control import completion_control_claim_active
+from orchestrator.services.workspace_access_leases import (
+    ACCESS_LEASE_TTL_SECONDS,
+    AccessState,
+    read_access_state_on_conn,
+)
+from shared.container_idle_wait import (
+    container_job_runtime_identity,
+    container_job_wait_kind,
+)
 from shared.run_queue import REAPER_GRACE_SECONDS
+from shared.workspace_idle_policy import (
+    ActivityLeaseView,
+    IdleDecision,
+    IdleEpisode,
+    IdlePolicyError,
+    RuntimeIdentity,
+    evaluate_idle,
+    read_episode,
+)
 
 UnfinishedWork = Literal["command", "control_claim", "worker_batch"]
 
@@ -109,9 +137,146 @@ async def unfinished_execution_work_on_conn(
     return unfinished_work_in_row(row, context)
 
 
+@dataclass(frozen=True, slots=True)
+class JobSleepFacts:
+    """What :func:`job_sleep_decision` needs to know of one job.
+
+    ``now`` is the database's clock. ``wait_kind`` is None when the job waits
+    for nobody, ``runtime`` when it has no ready machine, ``episode`` when none
+    is open or it cannot be read. ``access.live`` says that somebody is
+    connected; ``open_work`` names the unfinished execution work.
+    """
+
+    now: datetime
+    wait_kind: str | None
+    runtime: RuntimeIdentity | None
+    episode: IdleEpisode | None
+    access: AccessState
+    open_work: str | None
+    shared_child: bool
+    restore_open: bool
+
+
+def _decoded(value: Any) -> Any:
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def _restore_open(context: Mapping[str, Any]) -> bool:
+    """The job's workspace is still to be restored, or its restore is held."""
+    workspace = context.get("workspace_container")
+    restore = context.get("workspace_restore")
+    return (
+        isinstance(workspace, dict)
+        and workspace.get("_snapshot_restore_required") is True
+    ) or (isinstance(restore, dict) and restore.get("held") is True)
+
+
+async def _shared_child_exists(conn, job_id: UUID, context: Mapping[str, Any]) -> bool:
+    """A child job that is not finished runs on this job's Pod.
+
+    The question ``WorkspaceInstanceManager._live_shared_child_exists`` asks:
+    a child that inherits this job's workspace (``inherits_parent_workspace``,
+    which scholars and critics carry with no workspace record of their own),
+    or one whose own workspace record names this Pod. The flag needs no Pod
+    name; without one only the flag can match.
+    """
+    workspace = context.get("workspace_container")
+    name = workspace.get("pod_name") if isinstance(workspace, dict) else None
+    return bool(
+        await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE parent_job_id=$1 "
+            "AND status NOT IN ('completed','failed','cancelled') "
+            "AND (context->>'inherits_parent_workspace'='true' "
+            "OR context->'workspace_container'->>'pod_name'=$2::text))",
+            job_id,
+            name if isinstance(name, str) and name else None,
+        )
+    )
+
+
+async def read_job_sleep_facts_on_conn(conn, row: Mapping[str, Any]) -> JobSleepFacts:
+    """The facts of a job whose workspace is a container.
+
+    ``row`` is the job's row as the caller read and locked it: ``id``,
+    ``status``, ``assigned_agent_id``, ``context``, ``workspace_idle_revision``
+    and ``workspace_idle_episode``. The rest is read in statements after that
+    lock, on its connection. Accepting a command, claiming a control and
+    opening a connection (``acquire_access_lease``) take the same lock first,
+    so each is either seen here or comes after the caller's own write. The
+    reader itself takes no lock.
+    """
+    job_id = UUID(str(row["id"]))
+    context = _decoded(row["context"])
+    if not isinstance(context, dict):
+        context = {}
+    now = await conn.fetchval("SELECT clock_timestamp()")
+    try:
+        episode = read_episode(
+            _decoded(row["workspace_idle_episode"]),
+            revision=row["workspace_idle_revision"],
+        )
+    except IdlePolicyError:
+        episode = None
+    return JobSleepFacts(
+        now=now,
+        wait_kind=container_job_wait_kind(
+            status=row["status"],
+            assigned_agent_id=row["assigned_agent_id"],
+            context=context,
+        ),
+        runtime=container_job_runtime_identity(job_id, context),
+        episode=episode,
+        access=await read_access_state_on_conn(
+            conn, owner_kind="job", owner_id=str(job_id)
+        ),
+        open_work=await unfinished_execution_work_on_conn(
+            conn, job_id=job_id, context=context
+        ),
+        shared_child=await _shared_child_exists(conn, job_id, context),
+        restore_open=_restore_open(context),
+    )
+
+
+def job_sleep_decision(facts: JobSleepFacts, *, wait_seconds: int) -> IdleDecision:
+    """Whether the job may sleep now: only the state ``eligible`` allows it.
+
+    The wait is ``wait_seconds`` from the start of the episode or the last
+    access, whichever is later. An episode counts only while it times the kind
+    of wait the job is in. Whether sleep is switched on is the caller's
+    question.
+    """
+    if facts.runtime is None:
+        return IdleDecision("blocked", "runtime_changed")
+    connections = ()
+    if facts.access.live:
+        # Open is open: how long it lasts is not asked again here, because a
+        # reader may give the last access of an open connection as ``now``.
+        until = facts.now + timedelta(seconds=ACCESS_LEASE_TTL_SECONDS)
+        connections = (ActivityLeaseView("access", facts.runtime, until, True),)
+    return evaluate_idle(
+        facts.episode,
+        now=facts.now,
+        runtime=facts.runtime,
+        human_wait_current=(
+            facts.episode is not None and facts.episode.wait_kind == facts.wait_kind
+        ),
+        supported=True,
+        enabled=True,
+        warm_seconds=wait_seconds,
+        leases=connections,
+        restore_hold=facts.restore_open,
+        last_access_at=facts.access.last_access_at,
+        completion_hold=facts.open_work is not None,
+        dependent_hold=facts.shared_child,
+    )
+
+
 __all__ = [
+    "JobSleepFacts",
     "UnfinishedWork",
+    "job_sleep_decision",
     "leased_worker_batch_sql",
+    "read_job_sleep_facts_on_conn",
     "unfinished_command_sql",
     "unfinished_execution_work_on_conn",
     "unfinished_work_columns_sql",

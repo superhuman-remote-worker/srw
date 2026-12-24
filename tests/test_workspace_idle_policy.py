@@ -306,3 +306,228 @@ def test_partial_extension_state_cannot_erase_or_invent_a_hold(count, override):
     )
     with pytest.raises(IdlePolicyError):
         read_episode(document, revision=7)
+
+
+# --- last access, unfinished completion work, a dependent job ---------------
+
+ENTERED, RUNTIME, EPISODE = setup()
+ANOTHER_POD = replace(RUNTIME, runtime_uid=str(uuid4()))
+#: The new arguments of ``evaluate_idle`` with their defaults written out.
+DEFAULTS = {"last_access_at": None, "completion_hold": False, "dependent_hold": False}
+
+
+def after(**elapsed):
+    return ENTERED + timedelta(**elapsed)
+
+
+def lease(kind="access", runtime=RUNTIME, expires_at=None, proven_live=True):
+    from shared.workspace_idle_policy import ActivityLeaseView
+
+    return ActivityLeaseView(kind, runtime, expires_at or after(hours=30), proven_live)
+
+
+def test_last_access_moves_the_due_time():
+    accessed = after(seconds=600)
+
+    def answer(now, episode=EPISODE, last_access_at=accessed, **kwargs):
+        decision = evaluate(
+            episode, RUNTIME, now, last_access_at=last_access_at, **kwargs
+        )
+        return decision.state, decision.reason, decision.due_at
+
+    due = accessed + timedelta(seconds=900)
+    assert answer(due - timedelta(microseconds=1)) == ("warm", "human_wait_warm", due)
+    assert answer(due) == ("eligible", "human_wait_elapsed", due)
+    # Only ever later: an access from before the wait does not shorten it, and
+    # an extension that lasts longer than the wait after the access stays.
+    first_due = after(seconds=900)
+    assert answer(first_due, last_access_at=after(seconds=-600)) == (
+        "eligible",
+        "human_wait_elapsed",
+        first_due,
+    )
+    extended = replace(EPISODE, override_until=after(hours=2), extend_count=1)
+    assert answer(due, episode=extended) == (
+        "warm",
+        "human_wait_warm",
+        after(hours=2),
+    )
+    # The expiry of an open connection lies ahead, which is no wrong time.
+    assert answer(due, last_access_at=due)[0] == "warm"
+    assert answer(due, warm_seconds=None) == ("held", "never_suspend", None)
+    assert answer(due, last_access_at=accessed.replace(tzinfo=None))[:2] == (
+        "blocked",
+        "invalid_idle_time",
+    )
+
+
+def test_completion_and_dependent_holds():
+    late = after(hours=26)
+
+    def answer(**kwargs):
+        decision = evaluate(EPISODE, RUNTIME, late, **kwargs)
+        return decision.state, decision.reason
+
+    # Each hold in the order it is named; the ones after it hold as well.
+    order = [
+        "control_hold",
+        "recovery_hold",
+        "cleanup_hold",
+        "restore_hold",
+        "completion_hold",
+        "dependent_hold",
+    ]
+    for position, hold in enumerate(order):
+        assert answer(**{hold: True}) == ("held", hold)
+        assert answer(
+            **dict.fromkeys(order[position:], True),
+            leases=(lease(),),
+            warm_seconds=None,
+        ) == ("held", hold)
+    assert answer(leases=(lease(),)) == ("held", "activity_lease")
+    assert answer() == ("eligible", "human_wait_elapsed")
+    # A Job that does not wait, or runs elsewhere, is refused for that first.
+    assert answer(completion_hold=True, human_wait_current=False) == (
+        "blocked",
+        "not_human_wait",
+    )
+    for hold in ("completion_hold", "dependent_hold"):
+        assert answer(**{hold: 1}) == ("blocked", "invalid_idle_state")
+
+
+#: Every case of the tests above as one call, with the answer it had before the
+#: new arguments: name -> (episode, now, arguments, (state, reason)).
+BEFORE = {
+    "young": (EPISODE, after(seconds=899), {}, ("warm", "human_wait_warm")),
+    "due": (EPISODE, after(seconds=900), {}, ("eligible", "human_wait_elapsed")),
+    "a day old": (EPISODE, after(hours=26), {}, ("eligible", "human_wait_elapsed")),
+    **{
+        hold: (EPISODE, after(hours=26), {hold: True}, ("held", hold))
+        for hold in ("control_hold", "recovery_hold", "cleanup_hold", "restore_hold")
+    },
+    "switched off": (
+        EPISODE,
+        after(hours=26),
+        {"enabled": False},
+        ("blocked", "policy_disabled"),
+    ),
+    "unsupported": (
+        EPISODE,
+        after(hours=26),
+        {"supported": False},
+        ("blocked", "unsupported_runtime"),
+    ),
+    "wait is over": (
+        EPISODE,
+        after(hours=26),
+        {"human_wait_current": False},
+        ("blocked", "not_human_wait"),
+    ),
+    "no episode": (None, after(hours=26), {}, ("blocked", "not_human_wait")),
+    "live lease": (
+        EPISODE,
+        after(hours=1),
+        {"leases": (lease("execution"),)},
+        ("held", "activity_lease"),
+    ),
+    "expired lease": (
+        EPISODE,
+        after(hours=1),
+        {"leases": (lease("execution", expires_at=after(hours=1)),)},
+        ("eligible", "human_wait_elapsed"),
+    ),
+    "unproven lease": (
+        EPISODE,
+        after(hours=1),
+        {"leases": (lease(proven_live=False),)},
+        ("blocked", "activity_authority_unproven"),
+    ),
+    "lease of another Pod": (
+        EPISODE,
+        after(hours=1),
+        {"leases": (lease(runtime=ANOTHER_POD),)},
+        ("blocked", "activity_runtime_changed"),
+    ),
+    "lease without a kind": (
+        EPISODE,
+        after(hours=1),
+        {"leases": (lease([]),)},
+        ("blocked", "invalid_activity_lease"),
+    ),
+    "from the future": (
+        replace(EPISODE, entered_at=after(hours=2)),
+        after(hours=1),
+        {},
+        ("blocked", "invalid_idle_time"),
+    ),
+    "naive": (
+        replace(EPISODE, entered_at=ENTERED.replace(tzinfo=None)),
+        after(hours=1),
+        {},
+        ("blocked", "invalid_idle_time"),
+    ),
+    "boolean revision": (
+        replace(EPISODE, revision=True),
+        after(hours=1),
+        {},
+        ("blocked", "invalid_idle_state"),
+    ),
+    "wait kind": (
+        replace(EPISODE, wait_kind=[]),
+        after(hours=1),
+        {},
+        ("blocked", "invalid_idle_state"),
+    ),
+    **{
+        f"identity {field}": (
+            replace(EPISODE, runtime_identity=replace(RUNTIME, **{field: value})),
+            after(hours=1),
+            {},
+            ("blocked", "invalid_idle_identity"),
+        )
+        for field, value in (
+            ("runtime_uid", "node-name"),
+            ("runtime_generation", 3),
+            ("backend", []),
+            ("owner_kind", []),
+        )
+    },
+    "another Pod": (
+        replace(EPISODE, runtime_identity=ANOTHER_POD),
+        after(hours=2),
+        {},
+        ("blocked", "runtime_changed"),
+    ),
+    "never": (
+        EPISODE,
+        after(hours=3),
+        {"warm_seconds": None},
+        ("held", "never_suspend"),
+    ),
+    "extended": (
+        replace(EPISODE, override_until=after(hours=4), extend_count=1),
+        after(hours=3),
+        {},
+        ("warm", "human_wait_warm"),
+    ),
+    "extended without an end": (
+        replace(EPISODE, extend_count=4),
+        after(hours=1),
+        {},
+        ("blocked", "invalid_idle_state"),
+    ),
+    "an end without extension": (
+        replace(EPISODE, override_until=after(hours=2)),
+        after(hours=1),
+        {},
+        ("blocked", "invalid_idle_state"),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", BEFORE)
+def test_defaults_answer_as_before(case):
+    episode, now, arguments, before = BEFORE[case]
+    left_out = evaluate(episode, RUNTIME, now, **arguments)
+    assert (left_out.state, left_out.reason) == before
+    assert evaluate(episode, RUNTIME, now, **arguments, **DEFAULTS) == left_out

@@ -38,13 +38,11 @@ from orchestrator.services.job_workspace_restore_record import (
     record_kept_after_release_on_conn,
 )
 from orchestrator.services.job_workspace_runtime import job_needs_vm
-from orchestrator.services.workspace_access_leases import (
-    live_access_lease_sql,
-    read_access_state_on_conn,
-)
+from orchestrator.services.workspace_access_leases import live_access_lease_sql
 from orchestrator.services.workspace_sleep_gate import (
     UnfinishedWork,
-    unfinished_execution_work_on_conn,
+    job_sleep_decision,
+    read_job_sleep_facts_on_conn,
     unfinished_work_columns_sql,
     unfinished_work_in_row,
 )
@@ -52,7 +50,7 @@ from shared.container_idle_wait import (
     container_job_runtime_identity,
     container_job_wait_kind,
 )
-from shared.workspace_idle_policy import IdlePolicyError, evaluate_idle, read_episode
+from shared.workspace_idle_policy import IdlePolicyError, read_episode
 from shared.workspace_idle_store import apply_idle_transition_on_conn
 
 logger = logging.getLogger(__name__)
@@ -289,26 +287,13 @@ async def _locked_release(
     return record, context[IDLE_RELEASE_KEY], row, context
 
 
-async def _shared_child_exists(conn, job_uuid: UUID, pod_name: Any) -> bool:
-    """A child job that is not finished runs on this job's Pod.
-
-    The question ``WorkspaceInstanceManager._live_shared_child_exists`` asks:
-    a child that inherits this job's workspace (``inherits_parent_workspace``,
-    which scholars and critics carry with no workspace record of their own),
-    or one whose own workspace record names this Pod. The flag needs no Pod
-    name; without one only the flag can match.
-    """
-    name = pod_name if isinstance(pod_name, str) and pod_name else None
-    return bool(
-        await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM jobs WHERE parent_job_id=$1 "
-            "AND status NOT IN ('completed','failed','cancelled') "
-            "AND (context->>'inherits_parent_workspace'='true' "
-            "OR context->'workspace_container'->>'pod_name'=$2::text))",
-            job_uuid,
-            name,
-        )
-    )
+#: What :func:`record_idle_release` calls the gate's reasons.
+_ANSWER_OF_REASON = {
+    "runtime_changed": "runtime_changed",
+    "completion_hold": "completion_open",
+    "dependent_hold": "shared_child",
+    "activity_lease": "access_lease",
+}
 
 
 async def record_idle_release(
@@ -325,7 +310,9 @@ async def record_idle_release(
     :mod:`~orchestrator.services.workspace_sleep_gate`), ``shared_child``,
     ``access_lease``, ``backoff`` (a release was dropped less than
     ``wait_seconds`` ago), ``warm`` (the wait or the last access is younger
-    than ``wait_seconds``). It does not read the switch; the caller does.
+    than ``wait_seconds``). Whether the job may sleep is the gate's answer;
+    ``release_open``, ``backoff`` and the host key are only this release's. It
+    does not read the switch; the caller does.
     """
     wait = _wait(wait_seconds)
     job_uuid = _job_uuid(job_id)
@@ -338,30 +325,19 @@ async def record_idle_release(
         )
         if row is None:
             return "not_waiting"
-        now = await conn.fetchval("SELECT clock_timestamp()")
+        facts = await read_job_sleep_facts_on_conn(conn, row)
         context = _decoded(row["context"])
         if not isinstance(context, dict):
             context = {}
 
-        wait_kind = container_job_wait_kind(
-            status=row["status"],
-            assigned_agent_id=row["assigned_agent_id"],
-            context=context,
-        )
-        if wait_kind is None:
+        if facts.wait_kind is None:
             return "not_waiting"
         if _record_is_open(context):
             return "release_open"
-
-        workspace = context.get("workspace_container")
-        workspace = workspace if isinstance(workspace, dict) else {}
-        restore = context.get("workspace_restore")
-        if workspace.get("_snapshot_restore_required") is True or (
-            isinstance(restore, dict) and restore.get("held") is True
-        ):
+        if facts.restore_open:
             return "restore_open"
 
-        identity = container_job_runtime_identity(row["id"], context)
+        identity = facts.runtime
         binding = context.get("_workspace_binding")
         fingerprint = (
             binding.get("ssh_host_key_fingerprint")
@@ -372,62 +348,26 @@ async def record_idle_release(
             isinstance(fingerprint, str) and fingerprint.startswith("SHA256:")
         ):
             return "runtime_changed"
-
-        revision = row["workspace_idle_revision"]
-        try:
-            episode = read_episode(
-                _decoded(row["workspace_idle_episode"]), revision=revision
-            )
-        except IdlePolicyError:
-            episode = None
-        if episode is None or episode.wait_kind != wait_kind:
+        episode = facts.episode
+        if episode is None or episode.wait_kind != facts.wait_kind:
             return "episode_missing"
-        if episode.runtime_identity != identity:
-            return "runtime_changed"
 
-        # In a statement of its own after the row lock, so that a command
-        # accepted or a control claimed before it is seen.
-        open_work = await unfinished_execution_work_on_conn(
-            conn, job_id=job_uuid, context=context
-        )
-        if open_work is not None:
+        decision = job_sleep_decision(facts, wait_seconds=wait_seconds)
+        if decision.reason == "completion_hold":
             logger.info(
                 "Idle release of job %s waits for unfinished work: %s",
                 job_uuid,
-                open_work,
+                facts.open_work,
             )
-            return "completion_open"
-
-        if await _shared_child_exists(conn, job_uuid, workspace.get("pod_name")):
-            return "shared_child"
-
-        # On the connection that holds the row lock: acquire_access_lease
-        # takes the same lock first, so a lease is either seen here or
-        # written after this record.
-        access = await read_access_state_on_conn(
-            conn, owner_kind="job", owner_id=str(job_uuid)
-        )
-        if access.live:
-            return "access_lease"
+        if decision.reason in _ANSWER_OF_REASON:
+            return _ANSWER_OF_REASON[decision.reason]
 
         last = context.get(LAST_IDLE_RELEASE_KEY)
         if isinstance(last, dict) and last.get("outcome") == "abandoned":
             dropped_at = _stored_time(last.get("finished_at"))
-            if dropped_at is not None and now < dropped_at + wait:
+            if dropped_at is not None and facts.now < dropped_at + wait:
                 return "backoff"
-
-        decision = evaluate_idle(
-            episode,
-            now=now,
-            runtime=identity,
-            human_wait_current=True,
-            supported=True,
-            enabled=True,
-            warm_seconds=wait_seconds,
-        )
         if decision.state != "eligible":
-            return "warm"
-        if access.last_access_at is not None and now < access.last_access_at + wait:
             return "warm"
 
         record = IdleReleaseRecord(
@@ -435,11 +375,11 @@ async def record_idle_release(
             phase="recorded",
             wait_status=row["status"],
             episode_id=episode.episode_id,
-            episode_revision=revision,
+            episode_revision=episode.revision,
             runtime_incarnation=identity.runtime_uid,
             workspace_generation=identity.runtime_generation,
             ssh_host_key_fingerprint=fingerprint,
-            recorded_at=_iso_utc(now),
+            recorded_at=_iso_utc(facts.now),
         )
         await conn.execute(
             "UPDATE jobs SET context=jsonb_set(context,'{idle_release}',$2::jsonb) "
