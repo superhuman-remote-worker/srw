@@ -594,7 +594,8 @@ Content-Type: application/json
 The answer is `200` without a body. Then accept the talk with the same name as
 `session.model`. An accept that names an installed profile gets that profile, and
 one that names neither is refused with `model_not_found`: a talk never begins
-with a voice nobody meant. So choose a name that no profile has.
+with a voice nobody meant. So choose a name that no profile has; if one has it all
+the same, this talk gets the pushed voice.
 
 - **Only while it rings**, for 15 seconds. The same message again changes
   nothing, another one replaces the first.

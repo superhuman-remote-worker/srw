@@ -924,9 +924,12 @@ async def test_a_voice_that_stops_working_ends_the_talk(
 @pytest.mark.asyncio
 async def test_a_hangup_is_no_voice_that_stopped(talk, faults):
     await talk.greet()
+    connections, model = talk.engine._http, talk.engine._llm._client
+    assert not connections.closed and not model.is_closed()
     async with talk.session.lock:
         await talk.session.close("remote_hangup")
     assert await talk.closed() == "remote_hangup" and talk.errors() == []
+    assert connections.closed and model.is_closed()  # they carry the keys
 
 
 @pytest.mark.asyncio

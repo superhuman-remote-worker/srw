@@ -217,6 +217,29 @@ async def test_an_accept_may_still_name_an_installed_voice(page):
 
 
 @pytest.mark.asyncio
+async def test_a_pushed_voice_goes_before_an_installed_one_of_its_name(
+    page, monkeypatch
+):
+    made = []
+
+    def make(factory):
+        made.append((factory.settings.llm.base_url, page.talker()))
+        return made[-1][1]
+
+    monkeypatch.setattr(cascade.CascadeFactory, "__call__", make)
+    session = await page.ring()
+    assert await push(page, session, {**PUSH, "model": "talker"}) == (200, None)
+    assert (await page.post(session, "accept", ACCEPT)).status == 200
+    ((server, engine),) = made
+    assert server == PUSH["llm"]["base_url"] and session.engine is engine
+    assert set(session.places) == {
+        "the gateway",
+        "http://llm.example:8080/v1",
+        "https://eleven.example:443/v1",
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_voice_is_taken_only_while_the_talk_rings(page):
     late = "decision_already_made"
     session = await page.ring()
