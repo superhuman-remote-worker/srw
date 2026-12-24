@@ -40,6 +40,11 @@ Other roles are optional:
   (the `llm.fallback_optional_capabilities_to_chat` setting, on by default).
 - `whisper` (speech to text) and `tts` (read aloud). The audio features stay off
   until these exist.
+- `live_voice` and `live_voice_fallback` are the voice that live jobs speak with
+  when nobody chose one, and the backup voice that goes on when a voice fails. Each
+  is a live voice model or a stored voice
+  ([When a voice fails](api.md#when-a-voice-fails)). Set neither and every line keeps
+  the voice of its own model.
 - `search` and `fetch` are web research providers, not language models. The
   chart registers the bundled SearXNG (and Crawl4AI, when enabled) by itself.
   **Test** on those two asks the service's own health route. It does not cover
