@@ -99,6 +99,7 @@ from orchestrator.services.job_admission_workspace import (
     JobAdmissionWorkspaceDependencies,
 )
 from orchestrator.services.job_mutation_controls import JobCancelResponse
+from orchestrator.services.live.direct import DirectTalk
 
 logger = logging.getLogger(__name__)
 
@@ -727,11 +728,16 @@ async def _load_expert(
 
 
 def _live_admission_dependencies(
-    resources: ApplicationResources, briefing: str = "", attended: bool = False
+    resources: ApplicationResources,
+    briefing: str = "",
+    attended: bool = False,
+    direct: DirectTalk | None = None,
 ):
     from orchestrator.application.live import live_admission_dependencies
 
-    return live_admission_dependencies(resources, briefing=briefing, attended=attended)
+    return live_admission_dependencies(
+        resources, briefing=briefing, attended=attended, direct=direct
+    )
 
 
 async def create_bench_job(
@@ -741,13 +747,14 @@ async def create_bench_job(
     *,
     briefing: str = "",
     attended: bool = False,
+    direct: DirectTalk | None = None,
 ) -> dict[str, Any]:
     """Compose trusted in-process admission with deferred creator revalidation.
 
     ``briefing`` is what the page that starts a live job's talk tells its voice
-    (``services/live/start.py``), and ``attended`` says that this page waits for
-    the answer. Neither is part of the job request, so no other caller can name
-    them.
+    (``services/live/start.py``), ``attended`` says that this page waits for the
+    answer, and ``direct`` is its own connection with the engine. None of them is
+    part of the job request, so no other caller can name them.
     """
     from functools import partial
 
@@ -781,7 +788,9 @@ async def create_bench_job(
         origin="internal_rest",
         dependencies=replace(
             job_admission_dependencies(resources, scope_factory),
-            live=partial(_live_admission_dependencies, resources, briefing, attended),
+            live=partial(
+                _live_admission_dependencies, resources, briefing, attended, direct
+            ),
         ),
     )
 

@@ -6,6 +6,7 @@ from orchestrator.application.resources import ApplicationResources
 from orchestrator.routers.live import LiveDependencies
 from orchestrator.services.connector_refs import resolve_execution_connectors
 from orchestrator.services.live.admission import LiveAdmissionDependencies
+from orchestrator.services.live.direct import DirectTalk
 from orchestrator.services.live.gateway import VoiceGatewayClient
 from orchestrator.services.live.inbound import LiveInboundDependencies
 from orchestrator.services.live.pods import LivePodClient
@@ -20,6 +21,7 @@ def live_admission_dependencies(
     session_origin: str = "api",
     briefing: str = "",
     attended: bool = False,
+    direct: DirectTalk | None = None,
 ) -> LiveAdmissionDependencies:
     """A live-session job's admission stage (§4.2)."""
     return LiveAdmissionDependencies(
@@ -31,6 +33,7 @@ def live_admission_dependencies(
         session_origin=session_origin,
         briefing=briefing,
         attended=attended,
+        direct=direct,
     )
 
 
@@ -51,7 +54,8 @@ def live_inbound_dependencies(
 
 def live_start_dependencies(resources: ApplicationResources) -> LiveStartDependencies:
     """A page's start (browser_live_talk.md §4.1): the webhook's admission,
-    asked for by the page and answered by the line's voice gateway."""
+    asked for by the page and answered by the line's voice gateway, or by the
+    engine itself (§4.15 there)."""
     return LiveStartDependencies(
         inbound=live_inbound_dependencies(resources),
         gateway=VoiceGatewayClient(),

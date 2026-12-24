@@ -28,6 +28,7 @@ from fastapi import HTTPException
 
 from orchestrator.services.application_tasks import drain_task_mapping
 from orchestrator.services.live.admission import REJECT_STATUS
+from orchestrator.services.live.direct import TRANSPORT as DIRECT
 from orchestrator.services.live.pods import LivePodClient, LivePodError
 from orchestrator.services.live.store import LiveSessionStore
 from shared.connectors.builtin import spec_for_type
@@ -50,6 +51,9 @@ class LiveTaskRegistry:
         self.owner = uuid4().hex
         self.tasks: dict[str, asyncio.Task] = {}
         self.stopping = False
+        #: What a finished task answered, while the same request may come again
+        #: (:meth:`keep`). In this process only.
+        self.kept: dict[str, str] = {}
 
     def start(self, key: str, coroutine: Any) -> asyncio.Task | None:
         existing = self.tasks.get(key)
@@ -71,6 +75,10 @@ class LiveTaskRegistry:
 
         task.add_done_callback(done)
         return task
+
+    def keep(self, key: str, answer: str, seconds: float) -> None:
+        self.kept[key] = answer
+        asyncio.get_running_loop().call_later(seconds, self.kept.pop, key, None)
 
     async def drain(self) -> None:
         self.stopping = True
@@ -214,17 +222,19 @@ async def _reject(
     status: SessionStatus,
     reason: str,
 ) -> None:
-    try:
-        await dependencies.pods.reject(
-            str(connector["id"]),
-            str(session["id"]),
-            session["provider_session_id"],
-            REJECT_STATUS,
-        )
-    except LivePodError as exc:
-        logger.warning(
-            "Live session %s not rejected at the pod: %s", session["id"], exc
-        )
+    # A page's GPT-Live talk rings nowhere: the engine has not heard of it yet.
+    if session.get("transport") != DIRECT:
+        try:
+            await dependencies.pods.reject(
+                str(connector["id"]),
+                str(session["id"]),
+                session["provider_session_id"],
+                REJECT_STATUS,
+            )
+        except LivePodError as exc:
+            logger.warning(
+                "Live session %s not rejected at the pod: %s", session["id"], exc
+            )
     if status == SessionStatus.REJECTED:
         await dependencies.sessions.transition(
             session["id"], status, close_reason=reason

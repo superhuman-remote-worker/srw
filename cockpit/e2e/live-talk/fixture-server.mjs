@@ -83,6 +83,7 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
  * @property {string} [name]    the live automation's name
  * @property {{status: number, detail: object}} [refusal]  the start's answer instead of a talk
  * @property {number} [closeHelloWith]  a close code the gateway answers the hello with
+ * @property {boolean} [offerRequired]  the line's voice is reached directly, and direct-voice.ts answers the start
  * @property {boolean} [noVoices]   nobody has made a voice yet
  * @property {boolean} [noGateway]  no voice of the gateway is installed
  * @property {{status: number, detail: unknown}} [refuseSave]  the answer to saving a voice or an automation
@@ -386,7 +387,9 @@ function automations() {
     updated_at: '2026-11-01T00:00:00Z', live_start: {available: true, offer_required: false}, ...more,
   });
   return [
-    row(1, state.scenario.name ?? 'Front desk'),
+    row(1, state.scenario.name ?? 'Front desk', {
+      live_start: {available: true, offer_required: state.scenario.offerRequired === true},
+    }),
     row(2, 'Workshop', {live_start: {available: false, offer_required: true}}),
     row(3, 'Night desk', {enabled: false}),
     row(4, 'Morning report', {trigger_type: 'cron', trigger_connector_id: null, job_shape: null, cron_expr: '0 6 * * *', live_start: undefined}),
