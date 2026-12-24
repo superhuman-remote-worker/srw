@@ -1158,7 +1158,7 @@ async def start_background_tasks(
             automatic_enabled=resources.settings.persistent_agent_reconciliation_enabled,
         )
     )
-    # Releases the workspaces of waiting jobs and stateless Sessions without
+    # Releases the workspaces of stateless Sessions, and of waiting jobs without
     # a volume, one at a time: the workspace manager's tick queues the jobs,
     # the attention sleeper the Sessions, this service's worker runs them.
     # All read CONTAINER_IDLE_RELEASE_ENABLED each time, so the worker starts

@@ -378,6 +378,18 @@ def test_the_plan_lists_every_check_in_order_and_marks_the_manual_ones(
     )
 
 
+@pytest.mark.parametrize("argv", [[], ["--volumes"]])
+def test_the_plan_says_what_the_restarts_do_to_others(argv, no_cluster, capsys):
+    assert gate.main(argv) == 0
+    line = next(
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.lstrip().startswith("8r.")
+    )
+    for words in ("for everybody on this cluster", "two to four times", "other people"):
+        assert words in line
+
+
 def test_volumes_mode_plans_and_runs_only_the_session_checks(
     monkeypatch, no_cluster, capsys
 ):
@@ -520,6 +532,9 @@ def test_the_store_is_given_back_in_check_9_when_the_deny_call_itself_fails(
     assert _KEY_ID not in out
 
 
+_BOTH_MODES = pytest.mark.parametrize(
+    "volumes", [False, True], ids=["no volume", "volume"]
+)
 _RUN_JOBS = [f"{n}" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f" for n in range(1, 7)]
 _KEPT_JOB = "0" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
 _SESSION = "7" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
@@ -593,6 +608,25 @@ def test_the_cleanup_counts_what_is_left_from_the_database(
     # A sweep finds the interrupted run's objects in the database alone.
     assert sorted(removed) == sorted([_SESSION, *_RUN_JOBS])
     assert len(fake.steps("find the run's jobs")) == 2
+
+
+@_BOTH_MODES
+def test_a_claim_that_outlives_its_session_is_named(
+    volumes, monkeypatch, no_cluster, capsys
+):
+    g, fake, _ = _cleanup_gate(monkeypatch)
+    g.args.volumes = volumes
+    claim = f"persistentvolumeclaim/pvc-ws-thread-{_SESSION[:12]}\n"
+    fake.answers["look for the Sessions' claims"] = lambda *_: claim
+    monkeypatch.setattr(gate, "time", _Clock())
+
+    assert g.remove_run_objects() is not volumes
+    assert ("1 claim(s)" in capsys.readouterr().out) is volumes
+    if volumes:
+        looked = fake.steps("look for the Sessions' claims")
+        assert f"pvc-ws-thread-{_SESSION[:12]}" in looked[0].arguments
+        # A claim goes a moment after its Session.
+        assert len(looked) > 1
 
 
 def test_the_cleanup_names_what_the_database_still_holds(
@@ -674,22 +708,27 @@ class FakeSession:
     third of a second of it.
     """
 
-    RELEASE_SECONDS, WAKE_SECONDS = 13, 5
+    RELEASE_SECONDS = 13
 
-    def __init__(self, clock, *, durations, stop_seconds=3):
+    def __init__(self, clock, *, durations, stop_seconds=3, wakes=(5,)):
         self.clock = clock
         self.durations = durations
         self.stop_seconds = stop_seconds  # how long the old Pod takes to go
+        self.wakes = list(wakes)  # how long each wake takes; the last one stays
         self.stage = "awake"
         self.since = clock.now
         self.orchestrator = "srw-orchestrator-1"
+        self.replaced_meanwhile = False  # its Pod, while the Session waited
+        self.pod = 1  # which workspace Pod it has
+        self.pod_goes = self.pod_is_new = True
         self.claims = {}  # stage -> UID, where it is not _CLAIM
         self.file = None
         self.seq = self.consumed = 0
-        self.restarts = []  # the stage at each `rollout restart`
+        self.stops = []  # the stage each time the orchestrator is stopped
+        self.survived = 0  # stops that stopped nobody
+        self.restarted = 0
         self.runner = FakeRunner(
             {
-                gate.STEP_ORCHESTRATORS: self.pods_of_the_orchestrator,
                 gate.STEP_RESTART: self.restart,
                 gate.STEP_STOP: self.stop,
                 gate.STEP_ROLLOUT: self.rolled_out,
@@ -700,6 +739,7 @@ class FakeSession:
                 "create the Session": self.answer({"id": _SESSION}),
                 "send a message": self.message,
                 "find the workspace Pod": self.workspace_pod,
+                "look for the Session's Pod": self.workspace_pod,
                 "write the Session's file": self.write,
                 "read the Session's file": lambda *_: f"{self.file}\n",
                 "end the Session": self.end,
@@ -730,33 +770,39 @@ class FakeSession:
         after = self.clock.now - self.since
         if self.stage == "awake" and after > gate.WAIT_SECONDS:
             self.go_to("releasing")
+            if self.replaced_meanwhile:
+                self.orchestrator = "srw-orchestrator-evicted-and-made-again"
         elif self.stage == "releasing" and after > self.RELEASE_SECONDS:
             self.go_to("asleep")
-        elif self.stage == "waking" and after > self.WAKE_SECONDS:
+        elif self.stage == "waking" and after > self.wakes[0]:
             self.go_to("awake")
             self.consumed = self.seq
-
-    def pods_of_the_orchestrator(self, *_):
-        return json.dumps({"items": [{"metadata": {"name": self.orchestrator}}]})
+            self.pod += self.pod_is_new
+            if len(self.wakes) > 1:
+                self.wakes.pop(0)
 
     def restart(self, arguments, _stdin):
         assert arguments == ["rollout", "restart", gate.ORCHESTRATOR]
-        self.restarts.append(self.stage)
         return ""
 
     def stop(self, arguments, _stdin):
-        assert arguments[:3] == ["delete", "pod", self.orchestrator]
-        assert "--grace-period=1" in arguments
+        assert arguments[:2] == ["delete", "pod"] and "--grace-period=1" in arguments
+        self.stops.append(self.stage)
         self.clock.now += self.stop_seconds
         self.move_on()
-        self.orchestrator = None
+        if ["-l", gate.ORCHESTRATOR_SELECTOR] == arguments[2:4] or (
+            self.orchestrator in arguments
+        ):
+            self.orchestrator = None
+        self.survived += self.orchestrator is not None
         return ""
 
     def rolled_out(self, arguments, _stdin):
         assert arguments[:3] == ["rollout", "status", gate.ORCHESTRATOR]
         self.clock.now += 40
         self.since = self.clock.now
-        self.orchestrator = f"srw-orchestrator-{len(self.restarts) + 1}"
+        self.restarted += 1
+        self.orchestrator = f"srw-orchestrator-{self.restarted + 1}"
         return ""
 
     def row(self, *_):
@@ -810,8 +856,10 @@ class FakeSession:
             "phase": "Running",
             "containerStatuses": [{"name": gate.WORKSPACE_CONTAINER, "ready": True}],
         }
-        pod = {"metadata": {"name": "ws-thread"}, "status": status}
-        return json.dumps({"items": [pod] if self.stage == "awake" else []})
+        metadata = {"name": "ws-thread", "uid": f"pod-{self.pod}"}
+        there = self.stage == "awake" or (self.stage == "asleep" and not self.pod_goes)
+        pod = {"metadata": metadata, "status": status}
+        return json.dumps({"items": [pod] if there else []})
 
     def write(self, _arguments, stdin):
         content = re.search(r"printf '%s' '([0-9a-f]+)' > ", stdin).group(1)
@@ -839,7 +887,7 @@ def _session_gate(monkeypatch, *, volumes, durations=None, **kwargs):
     return gate.Gate(gate.parser().parse_args(argv)), session
 
 
-@pytest.mark.parametrize("volumes", [False, True], ids=["no volume", "volume"])
+@_BOTH_MODES
 def test_the_restart_check_fires_during_sleep_and_during_wake(
     volumes, monkeypatch, no_cluster
 ):
@@ -847,24 +895,35 @@ def test_the_restart_check_fires_during_sleep_and_during_wake(
 
     detail = g.check_8r()
 
-    assert session.restarts == ["releasing", "waking"]
+    assert session.stops == ["releasing", "waking"]
+    assert session.survived == 0
     assert session.runner.unexpected == []
-    # Each restart: the old orchestrator is named before the moment comes, then
-    # restarted, stopped at once, and the next one waited for.
+    # Each time: seen in the row, stopped at once, read again while no
+    # orchestrator lives, and only then a new one.
     steps = [call.step for call in session.runner.calls]
-    restart = [gate.STEP_RESTART, gate.STEP_STOP, "read the Session row"]
-    for at in (i for i, step in enumerate(steps) if step == gate.STEP_RESTART):
-        assert steps[at - 1] == "read the Session row"
-        assert steps[at : at + 4] == [*restart, gate.STEP_ROLLOUT]
-    kept = [s for s in steps if s in (gate.STEP_ORCHESTRATORS, gate.STEP_RESTART)]
-    assert kept == [gate.STEP_ORCHESTRATORS, gate.STEP_RESTART] * 2
-    # The message that wakes it comes after the first restart is over, and the
-    # Pods to stop are known by then: a wake is short.
+    for at in (i for i, step in enumerate(steps) if step == gate.STEP_STOP):
+        assert steps[at - 1 : at + 4] == [
+            "read the Session row",
+            gate.STEP_STOP,
+            "read the Session row",
+            gate.STEP_RESTART,
+            gate.STEP_ROLLOUT,
+        ]
+    # The message that wakes it comes after the first restart is over.
     wake = [i for i, step in enumerate(steps) if step == "send a message"][1]
     assert steps.index(gate.STEP_ROLLOUT) < wake
-    assert gate.STEP_ORCHESTRATORS not in steps[wake:]
-    assert "the sleep was cut" in detail and "the wake was cut" in detail
+    assert "the sleep was cut" in detail and "wake 1 was cut" in detail
     assert ("same claim" in detail) is volumes
+
+
+def test_the_orchestrator_that_lives_at_that_moment_is_stopped(monkeypatch, no_cluster):
+    # Its Pod was replaced while the Session waited: a name read before the
+    # wait would stop nobody.
+    g, session = _session_gate(monkeypatch, volumes=True)
+    session.replaced_meanwhile = True
+
+    assert "the sleep was cut" in g.check_8r()
+    assert session.survived == 0
 
 
 def test_the_jobs_of_later_checks_sleep_before_the_restart(monkeypatch, no_cluster):
@@ -898,19 +957,70 @@ def test_a_restart_that_cuts_no_sleep_is_no_pass(monkeypatch, no_cluster):
     # is over before it stops, and the check would prove nothing.
     g, session = _session_gate(monkeypatch, volumes=True, stop_seconds=15)
 
-    with pytest.raises(gate.GateFailure, match="cut nothing"):
+    with pytest.raises(gate.GateFailure, match="not proven, run it again"):
         g.check_8r()
-    assert session.restarts == ["releasing"]
+    assert session.stops == ["releasing"]
     # The Session is removed all the same, once an orchestrator answers.
     steps = [call.step for call in session.runner.calls]
     assert steps.index(gate.STEP_ROLLOUT) < steps.index("delete the Session")
 
 
-def test_a_wake_that_was_faster_than_the_restart_is_said(monkeypatch, no_cluster):
-    g, session = _session_gate(monkeypatch, volumes=True)
-    session.WAKE_SECONDS = 1
+@pytest.mark.parametrize("fast", [0.2, 2], ids=["never seen", "over while it stops"])
+def test_a_wake_that_was_over_is_tried_again_from_the_sleep(
+    fast, monkeypatch, no_cluster
+):
+    g, session = _session_gate(monkeypatch, volumes=True, wakes=(fast, fast, 5))
 
-    assert "the wake was over before the restart" in g.check_8r()
+    assert "wake 3 was cut" in g.check_8r()
+    assert session.stops[-1] == "waking"
+    assert session.pod == 4
+
+
+@pytest.mark.parametrize("fast", [0.2, 2], ids=["never seen", "over while it stops"])
+def test_three_wakes_that_were_over_prove_nothing(fast, monkeypatch, no_cluster):
+    g, session = _session_gate(monkeypatch, volumes=True, wakes=(fast,))
+
+    with pytest.raises(gate.GateFailure, match="not proven, run it again"):
+        g.check_8r()
+    assert session.pod == 4
+    # Nobody's orchestrator is stopped for a wake that is known to be over.
+    assert session.stops == ["releasing", *(["waking"] * 3 if fast == 2 else [])]
+
+
+@_BOTH_MODES
+@pytest.mark.parametrize("check", ["8", "8r"])
+@pytest.mark.parametrize(
+    ("lie", "problem"),
+    [("pod_goes", "asleep, but its Pod is there"), ("pod_is_new", "the old Pod")],
+)
+def test_a_pod_that_never_went_fails_the_session_checks(
+    lie, problem, check, volumes, monkeypatch, no_cluster
+):
+    # The row says suspended, and later ready, all the same.
+    g, session = _session_gate(monkeypatch, volumes=volumes)
+    setattr(session, lie, False)
+
+    with pytest.raises(gate.GateFailure, match=problem):
+        getattr(g, f"check_{check}")()
+
+
+def test_a_release_that_copied_a_volume_fails_the_restart_check(
+    monkeypatch, no_cluster
+):
+    g, _ = _session_gate(monkeypatch, volumes=True, durations={"capture": 500})
+
+    with pytest.raises(gate.GateFailure, match="copied"):
+        g.check_8r()
+
+
+def test_a_release_without_its_record_says_to_run_it_again(monkeypatch, no_cluster):
+    g, session = _session_gate(monkeypatch, volumes=True)
+    session.durations = {}
+
+    with pytest.raises(
+        gate.GateFailure, match="a later pass finished it; run it again"
+    ):
+        g.check_8()
 
 
 @pytest.mark.parametrize("check", ["8", "8r"])

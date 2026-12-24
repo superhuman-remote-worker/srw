@@ -31,8 +31,10 @@ Safety envelope, as for the other k3d gates (template: scripts/k3d-cli-gate.py):
   repository fixture, except the one job kept for manual step 11b;
 * the gate deploys no model, adds no ResourceQuota and no admission policy,
   and never opens the IDE of a job after its end;
-* check 8r stops the orchestrator twice, for everybody on this cluster, for
-  about a minute each time.
+* check 8r stops the orchestrator two to four times, for everybody on this
+  cluster, for about a minute each time. Other people's releases and wakes
+  are cut with it: a Session's goes on by itself, a job's release within 15
+  minutes.
 
 Check 13 is automated. Where a repository's credentials live (read for this
 gate, never run): the agent writes them at attach, into the workspace home of
@@ -66,6 +68,7 @@ import subprocess
 import sys
 import time
 import uuid
+from types import SimpleNamespace
 from typing import Any, Callable
 
 CONTEXT = "k3d-srw"
@@ -171,20 +174,22 @@ PLAN: tuple[tuple[str, str, str], ...] = (
         "8",
         "automated",
         "Session: a sandbox Session without a volume writes a file; past the wait it "
-        "becomes suspended, with the same steps in durations_ms as in 2; a message "
-        "brings the reply and the file. End, Resume: the file is there. With "
-        "--volumes: the Session is on a volume, durations_ms has only quiesce and "
-        "settle, and the claim has the same UID before the sleep, asleep and after "
-        "the wake.",
+        "becomes suspended, with the same steps in durations_ms as in 2, and has no Pod; "
+        "a message brings the reply and the file in a new Pod. End, Resume: the file is "
+        "there. With --volumes: the Session is on a volume, durations_ms has only "
+        "quiesce and settle, and the claim has the same UID before the sleep, asleep "
+        "and after the wake.",
     ),
     (
         "8r",
         "automated",
-        "Session, restart: the orchestrator is restarted (rollout restart, the old Pod "
-        "stopped at once) as soon as the Session is suspended with its release still "
-        "open: it falls asleep all the same. A message, and the same restart as soon "
-        "as the new Pod is being created: it answers and has its file. With --volumes "
-        "also the claim, as in 8.",
+        "Session, restart: the orchestrator is stopped at once, as by a crash, and "
+        "restarted while the Session's release is open: it falls asleep all the same. A "
+        "message, and the same while its new Pod is being made: it answers and has its "
+        "file. A wake that was over before that is tried again, three times at most. "
+        "Pod, file and claim as in 8. This stops the orchestrator for everybody on this "
+        "cluster, two to four times for about a minute, and cuts other people's releases "
+        "and wakes: a Session's goes on by itself, a job's release within 15 minutes.",
     ),
     (
         "9",
@@ -237,6 +242,8 @@ AUTOMATED = tuple(
     check_id for check_id, mode, _ in PLAN if mode == "automated" and check_id != "1"
 )
 
+#: How often check 8r tries to stop the orchestrator during a wake.
+WAKES = 3
 #: What ``--volumes`` runs.
 VOLUME_CHECKS = ("1", "8", "8r")
 
@@ -254,7 +261,6 @@ STEP_KEYS = "list the store's keys"
 STEP_RIGHTS = "read the store key's rights"
 STEP_DENY = "deny the store key read and write"
 STEP_ALLOW = "give the store key its rights back"
-STEP_ORCHESTRATORS = "find the orchestrator's Pods"
 STEP_RESTART = "restart the orchestrator"
 STEP_STOP = "stop the old orchestrator"
 STEP_ROLLOUT = "wait for the new orchestrator"
@@ -985,6 +991,11 @@ class Gate:
 
     def ready_pod(self, kind: str, owner_id: str, *, timeout: int = 240) -> str:
         """The name of the owner's running workspace Pod, once it is ready."""
+        return self.ready_pod_and_uid(kind, owner_id, timeout=timeout)[0]
+
+    def ready_pod_and_uid(
+        self, kind: str, owner_id: str, *, timeout: int = 240
+    ) -> tuple[str, str]:
         label = "srw/job-id" if kind == "job" else "srw/thread-id"
         end = time.time() + timeout
         while time.time() < end:
@@ -1000,7 +1011,7 @@ class Gate:
                         for s in statuses
                     )
                 ):
-                    return pod["metadata"]["name"]
+                    return pod["metadata"]["name"], pod["metadata"]["uid"]
             time.sleep(3)
         raise GateFailure(f"no ready workspace Pod for {kind} {_short(owner_id)}")
 
@@ -1514,11 +1525,13 @@ class Gate:
         timeout: int,
         what: str,
         every: float = 3,
-    ) -> float:
+    ) -> tuple[float, dict[str, Any]]:
+        """The seconds until the Session's row is as wanted, and that row."""
         started = time.time()
         while time.time() - started < timeout:
-            if want(self.thread_row(thread_id)):
-                return round(time.time() - started, 1)
+            row = self.thread_row(thread_id)
+            if want(row):
+                return round(time.time() - started, 1), row
             time.sleep(every)
         row = self.thread_row(thread_id)
         raise GateFailure(
@@ -1533,7 +1546,7 @@ class Gate:
         )
         return out.strip() or None
 
-    def open_session(self, label: str) -> tuple[str, str]:
+    def open_session(self, label: str) -> SimpleNamespace:
         """A sandbox Session on the stand-in, named after the run."""
         run = f"{self.gate_id}-{label}"
         self.arm(run, "reply")
@@ -1560,40 +1573,63 @@ class Gate:
         )
         self.sessions.append(thread_id)
         print(f"      Session: {thread_id}")
-        return thread_id, run
+        return SimpleNamespace(id=thread_id, run=run)
 
-    def first_turn(self, thread_id: str, run: str) -> tuple[str, str, str]:
-        """The Session answers once and gets a file: the file's name, the
-        digest of its bytes, and the UID of the claim it is on."""
-        lane = self.thread_row(thread_id)["lane"]
+    def first_turn(self, session: SimpleNamespace) -> None:
+        """The Session answers once and gets a file. Kept on ``session`` for
+        the comparisons: ``file`` and the ``digest`` of its bytes, and the UIDs
+        of its ``pod`` and of its ``claim``."""
+        lane = self.thread_row(session.id)["lane"]
         if lane != "stateless":
             raise GateFailure(f"the Session runs on the {lane} lane, not stateless")
-        self.session_turn(thread_id, run, "say hello")
-        name = f"{run}.txt"
+        self.session_turn(session.id, session.run, "say hello")
         content = secrets.token_hex(16)
+        session.file = f"{session.run}.txt"
+        session.digest = hashlib.sha256(content.encode()).hexdigest()
+        pod, session.pod = self.ready_pod_and_uid("thread", session.id)
         self.workspace(
-            self.ready_pod("thread", thread_id),
-            f"printf '%s' '{content}' > {name}\n",
+            pod,
+            f"printf '%s' '{content}' > {session.file}\n",
             step="write the Session's file",
         )
-        digest = hashlib.sha256(content.encode()).hexdigest()
-        return name, digest, self.claim_uid(thread_id)
+        session.claim = self.claim_uid(session.id)
 
     def claim_uid(self, thread_id: str) -> str:
         """The UID of the Session's claim; empty in the mode without volumes."""
         if not self.args.volumes:
             return ""
-        # The name is container_provisioner._pvc_name_for's.
         return self.kubectl.run(
-            ["get", "pvc", f"pvc-ws-thread-{thread_id[:12]}"]
+            ["get", "pvc", self.claim_name(thread_id)]
             + ["-o", "jsonpath={.metadata.uid}"],
             step="read the Session's claim",
         ).strip()
 
-    def same_claim(self, thread_id: str, claim: str, when: str) -> None:
-        now = self.claim_uid(thread_id)
-        if now != claim:
-            raise GateFailure(f"another claim {when}: {now or 'none'}, was {claim}")
+    @staticmethod
+    def claim_name(thread_id: str) -> str:
+        """As container_provisioner._pvc_name_for names it."""
+        return f"pvc-ws-thread-{thread_id[:12]}"
+
+    def claims_left(self, thread_ids: list[str]) -> int:
+        """How many of the Sessions' claims are still there after a minute."""
+        if not self.args.volumes or not thread_ids:
+            return 0
+        end = time.time() + 60
+        while True:
+            left = self.kubectl.run(
+                ["get", "pvc", *map(self.claim_name, thread_ids)]
+                + ["--ignore-not-found", "-o", "name"],
+                step="look for the Sessions' claims",
+            ).split()
+            if not left or time.time() > end:
+                return len(left)
+            time.sleep(3)
+
+    def same_claim(self, session: SimpleNamespace, when: str) -> None:
+        now = self.claim_uid(session.id)
+        if now != session.claim:
+            raise GateFailure(
+                f"another claim {when}: {now or 'none'}, was {session.claim}"
+            )
 
     @staticmethod
     def session_asleep(row: dict[str, Any]) -> bool:
@@ -1604,6 +1640,43 @@ class Gate:
             and not row["releasing"]
         )
 
+    def sleep(self, session: SimpleNamespace) -> tuple[float, dict[str, Any]]:
+        """Wait until the Session sleeps, by its row and by the cluster: no Pod,
+        and on a volume the same claim and nothing copied. The seconds it took,
+        and its durations_ms."""
+        seconds, row = self.wait_thread(
+            session.id,
+            self.session_asleep,
+            timeout=WAIT_SECONDS + 300,
+            what="suspended",
+        )
+        pods = self.pods(
+            f"srw/thread-id={session.id}", step="look for the Session's Pod"
+        )
+        if pods:
+            raise GateFailure(
+                "asleep, but its Pod is there: "
+                + ", ".join(pod["metadata"]["name"] for pod in pods)
+            )
+        self.same_claim(session, "asleep")
+        durations = row["durations"] or {}
+        copied = sorted({"capture", "verify"} & set(durations))
+        if self.args.volumes and copied:
+            raise GateFailure(
+                f"a release on a volume copied: durations_ms has {', '.join(copied)}"
+            )
+        return seconds, durations
+
+    def woken(self, session: SimpleNamespace) -> None:
+        """After a wake: another Pod than before, the file, the same claim."""
+        _, pod = self.ready_pod_and_uid("thread", session.id)
+        if pod == session.pod:
+            raise GateFailure(f"after the wake it is in the old Pod ({pod})")
+        session.pod = pod
+        if self.session_file(session.id, session.file) != session.digest:
+            raise GateFailure("after the wake the file is missing or changed")
+        self.same_claim(session, "after the wake")
+
     def remove_checked_session(self, thread_id: str) -> None:
         """Gone before check 9 takes the store away, so its own release cannot
         fall into the outage. Cleanup tries again if this fails."""
@@ -1613,59 +1686,54 @@ class Gate:
             self.note(f"the Session stays until cleanup: {error}")
 
     def check_8(self) -> str:
-        thread_id, run = self.open_session("session")
+        session = self.open_session("session")
         try:
-            name, digest, claim = self.first_turn(thread_id, run)
-            asleep = self.wait_thread(
-                thread_id,
-                self.session_asleep,
-                timeout=WAIT_SECONDS + 300,
-                what="suspended",
-            )
-            durations = self.thread_row(thread_id)["durations"] or {}
+            self.first_turn(session)
+            asleep, durations = self.sleep(session)
+            if not durations:
+                raise GateFailure(
+                    "no durations_ms: a later pass finished it; run it again"
+                )
             wanted = (
                 VOLUME_RELEASE_DURATIONS if self.args.volumes else RELEASE_DURATIONS
             )
             measured = " ".join(f"{key}={durations[key]}" for key in sorted(durations))
             if set(durations) != set(wanted):
                 raise GateFailure(
-                    f"durations_ms of the release has {measured or 'nothing'}, "
+                    f"durations_ms of the release has {measured}, "
                     f"not {', '.join(wanted)}"
                 )
-            self.same_claim(thread_id, claim, "asleep")
-            self.session_turn(thread_id, run, "one more")
-            if self.session_file(thread_id, name) != digest:
-                raise GateFailure("after the wake the file is missing or changed")
-            self.same_claim(thread_id, claim, "after the wake")
+            self.session_turn(session.id, session.run, "one more")
+            self.woken(session)
             status = self.api_retry(
                 "DELETE",
-                f"/api/persistent/threads/{thread_id}",
+                f"/api/persistent/threads/{session.id}",
                 step="end the Session",
                 busy=(409,),
             )
             if status != 200:
                 raise GateFailure(f"End answered HTTP {status}")
             self.wait_thread(
-                thread_id,
+                session.id,
                 lambda row: row["status"] == "ended",
                 timeout=180,
                 what="ended",
             )
             self.api_ok(
                 "POST",
-                f"/api/persistent/threads/{thread_id}/resume",
+                f"/api/persistent/threads/{session.id}/resume",
                 {},
                 step="resume the Session",
             )
-            self.session_turn(thread_id, run, "after the Resume")
-            if self.session_file(thread_id, name) != digest:
+            self.session_turn(session.id, session.run, "after the Resume")
+            if self.session_file(session.id, session.file) != session.digest:
                 raise GateFailure("after End and Resume the file is missing or changed")
         finally:
-            self.remove_checked_session(thread_id)
+            self.remove_checked_session(session.id)
         return (
-            f"suspended {asleep} s after its reply; durations_ms {measured}; a message "
-            "woke it with the file"
-            + (f" on the same claim ({claim})" if claim else "")
+            f"suspended {asleep} s after its reply, its Pod gone; durations_ms "
+            f"{measured}; a message woke it in a new Pod with the file"
+            + (f" on the same claim ({session.claim})" if session.claim else "")
             + "; End and Resume kept it"
         )
 
@@ -1678,96 +1746,93 @@ class Gate:
             except GateFailure as error:
                 self.note(f"job {label}, before the restart: {error}")
 
-    def orchestrators(self) -> list[str]:
-        """The orchestrator's Pods; read before the moment to stop them comes,
-        because a wake is over in a few seconds."""
-        return [
-            pod["metadata"]["name"]
-            for pod in self.pods(ORCHESTRATOR_SELECTOR, step=STEP_ORCHESTRATORS)
-        ]
+    @staticmethod
+    def release_open(row: dict[str, Any]) -> bool:
+        return row["status"] == "suspended" and row["releasing"]
 
-    def restart_when(
-        self,
-        thread_id: str,
-        now: Callable[[dict], bool],
-        old: list[str],
-        *,
-        timeout: int,
-        what: str,
-    ) -> dict[str, Any]:
-        """Restart the orchestrator as soon as the Session's row says ``now``;
-        the row as it was when no orchestrator lived.
+    @staticmethod
+    def wake_open(row: dict[str, Any]) -> bool:
+        """Its new Pod is being made, or its files are on their way into it."""
+        return row["workspace"] != "ready" and (
+            row["creating"] or row["workspace"] == "restoring"
+        )
 
-        A restart alone cuts nothing: the ``old`` Pods work on through their
-        drain (``orchestrator.preStopDrainSeconds``, 15 s), and a release takes
-        13 s. So they are stopped at once, as a crash would stop them.
+    def stopped_while(self, thread_id: str, open_: Callable[[dict], bool]) -> bool:
+        """Stop the orchestrator and start a new one. Whether the Session's row
+        still said ``open_`` while none lived: only then was something cut.
+
+        A restart alone cuts nothing: the old Pod works on through its drain
+        (``orchestrator.preStopDrainSeconds``, 15 s), and a release takes 13 s.
+        So it is stopped at once first, as by a crash, whatever its name is by
+        now.
         """
-        self.wait_thread(thread_id, now, timeout=timeout, what=what, every=0.3)
-        self.kubectl.run(["rollout", "restart", ORCHESTRATOR], step=STEP_RESTART)
         try:
-            # Returns once they are gone, so nobody works at the next read.
+            # Returns once it is gone. The one made in its place takes longer to
+            # start than this read.
             self.kubectl.run(
-                ["delete", "pod", *old, "--grace-period=1", "--ignore-not-found"],
+                ["delete", "pod", "-l", ORCHESTRATOR_SELECTOR, "--grace-period=1"],
                 step=STEP_STOP,
             )
-            return self.thread_row(thread_id)
+            return open_(self.thread_row(thread_id))
         finally:
+            self.kubectl.run(["rollout", "restart", ORCHESTRATOR], step=STEP_RESTART)
             self.kubectl.run(
                 ["rollout", "status", ORCHESTRATOR, "--timeout=300s"],
                 step=STEP_ROLLOUT,
                 timeout=330,
             )
 
+    def cut_wake(self, session: SimpleNamespace) -> bool:
+        """Wake the Session and stop the orchestrator meanwhile. Whether the
+        wake was cut; it must succeed either way."""
+        before = self.send_message(session.id, session.run, "wake up")
+        _, row = self.wait_thread(
+            session.id,
+            lambda row: self.wake_open(row) or row["workspace"] == "ready",
+            timeout=120,
+            what="being woken",
+            every=0.3,
+        )
+        cut = self.wake_open(row) and self.stopped_while(session.id, self.wake_open)
+        self.wait_reply(session.id, before)
+        self.woken(session)
+        return cut
+
     def check_8r(self) -> str:
         self.let_the_jobs_sleep()
-        thread_id, run = self.open_session("session-restart")
+        session = self.open_session("session-restart")
         try:
-            name, digest, claim = self.first_turn(thread_id, run)
-            cut = self.restart_when(
-                thread_id,
-                lambda row: row["status"] == "suspended" and row["releasing"],
-                self.orchestrators(),
+            self.first_turn(session)
+            self.wait_thread(
+                session.id,
+                self.release_open,
                 timeout=WAIT_SECONDS + 300,
                 what="going to sleep",
+                every=0.3,
             )
-            if not cut["releasing"]:
+            if not self.stopped_while(session.id, self.release_open):
                 raise GateFailure(
-                    "the release was over before the orchestrator stopped: the "
-                    "restart cut nothing; run it again"
+                    "the release was over before the orchestrator stopped: "
+                    "not proven, run it again"
                 )
-            asleep = self.wait_thread(
-                thread_id,
-                self.session_asleep,
-                timeout=WAIT_SECONDS + 300,
-                what="suspended after the restart",
-            )
-            self.same_claim(thread_id, claim, "asleep")
-            old = self.orchestrators()
-            before = self.send_message(thread_id, run, "wake up")
-            cut = self.restart_when(
-                thread_id,
-                # Ready: the wake was too fast to be seen.
-                lambda row: row["creating"] or row["workspace"] == "ready",
-                old,
-                timeout=120,
-                what="being woken",
-            )
-            self.wait_reply(thread_id, before)
-            if self.session_file(thread_id, name) != digest:
-                raise GateFailure("after the wake the file is missing or changed")
-            self.same_claim(thread_id, claim, "after the wake")
+            asleep, _ = self.sleep(session)
+            wake = 1
+            while not self.cut_wake(session):
+                if wake == WAKES:
+                    raise GateFailure(
+                        f"{WAKES} wakes were over before the orchestrator stopped: "
+                        "not proven, run it again"
+                    )
+                self.note(f"wake {wake} was over before the orchestrator stopped")
+                self.sleep(session)
+                wake += 1
         finally:
-            self.remove_checked_session(thread_id)
+            self.remove_checked_session(session.id)
         return (
-            f"the sleep was cut and over {asleep} s after the new orchestrator was "
-            "there; "
-            + (
-                "the wake was over before the restart"
-                if cut["workspace"] == "ready"
-                else "the wake was cut"
-            )
-            + "; it answered with the file"
-            + (f" on the same claim ({claim})" if claim else "")
+            f"the sleep was cut, and over {asleep} s after the new orchestrator was "
+            f"there, its Pod gone; wake {wake} was cut, and it answered in a new Pod "
+            "with the file"
+            + (f" on the same claim ({session.claim})" if session.claim else "")
         )
 
     def check_9(self) -> str:
@@ -2172,10 +2237,11 @@ class Gate:
         left_jobs, _kept, left_threads, left_connectors = self.run_objects(
             from_memory=False
         )
-        if left_jobs or left_threads or left_connectors:
+        left_claims = self.claims_left(threads)
+        if left_jobs or left_threads or left_connectors or left_claims:
             self.note(
                 f"left: {len(left_jobs)} job(s), {len(left_threads)} Session(s), "
-                f"{len(left_connectors)} connector(s)"
+                f"{len(left_connectors)} connector(s), {left_claims} claim(s)"
             )
             ok = False
         return ok
@@ -2205,7 +2271,8 @@ class Gate:
             self.cleanup_failed.append(str(error))
             print(f"  FAIL  cleanup stopped: {error}")
         if self.cleanup_failed:
-            print(f"  FAIL  cleanup; later: --gate-id {self.gate_id} --sweep")
+            volumes = " --volumes" if self.args.volumes else ""
+            print(f"  FAIL  cleanup; later: --gate-id {self.gate_id} --sweep{volumes}")
         else:
             kept = "" if self.args.volumes else " but the job kept for 11b"
             print(f"  PASS  nothing of the run is left{kept}")
@@ -2432,7 +2499,8 @@ def print_plan(volumes: bool) -> None:
         )
     print(
         f"After an interrupted run: --run --confirm {LOCAL_CONFIRMATION} "
-        "--gate-id wsrg-<8 hex digits> --sweep (gives the store back, removes the run's "
+        f"--gate-id wsrg-<8 hex digits> --sweep{' --volumes' if volumes else ''} "
+        "(gives the store back, removes the run's "
         "jobs, Sessions and repository fixture, keeps the 11b job)"
     )
 
