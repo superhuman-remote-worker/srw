@@ -1,15 +1,13 @@
 import {beforeAll, describe, expect, it, vi} from 'vitest';
 import {
-  Component,
   CUSTOM_ELEMENTS_SCHEMA,
-  ElementRef,
-  EventEmitter,
-  inject,
   Injector,
   Input,
   Output,
   runInInjectionContext,
   signal,
+  Type,
+  ViewChild,
   ɵresolveComponentResources,
 } from '@angular/core';
 import {HttpClient} from '@angular/common/http';
@@ -19,6 +17,9 @@ import {of, Subject, throwError} from 'rxjs';
 import {AdminUsersService} from './admin-users.service';
 import {NotificationService} from './notification.service';
 import {McpServerQuestionsSetting, SnapshotRetentionSettings, User} from '../models/api.model';
+import {AppButtonComponent} from '../../ui/button';
+import {AppFormFieldComponent} from '../../ui/form-field';
+import {AppInputComponent} from '../../ui/input';
 import {AdminUsersComponent} from '../../views/admin/users/admin-users.component';
 import en from '../../../assets/i18n/en.json';
 import de from '../../../assets/i18n/de-DE.json';
@@ -247,57 +248,98 @@ describe('AdminUsersService — how long saved workspaces are kept', () => {
     service.loadSnapshotRetention();
     expect(service.snapshotRetention()).toEqual(RETENTION);
   });
+
+  it('tells a caller that a read failed, and goes on with the next request', () => {
+    const http = {
+      get: vi.fn()
+        .mockReturnValueOnce(throwError(() => ({status: 500})))
+        .mockReturnValueOnce(of(RETENTION)),
+    };
+    const {service} = createService(http);
+    const failed = vi.fn();
+    service.readSnapshotRetention().subscribe({error: failed});
+    expect(failed).toHaveBeenCalledTimes(1);
+    const row = vi.fn();
+    service.readSnapshotRetention().subscribe(row);
+    expect(row).toHaveBeenCalledWith(RETENTION);
+  });
+
+  /** A server whose answers wait for `answer()`. It reads and writes when a
+   *  request arrives, so an answer that is held back is an old one. */
+  function slowServer() {
+    let row = RETENTION;
+    const waiting: {name: string; send: () => void}[] = [];
+    const reply = (name: string) => {
+      const answer = new Subject<SnapshotRetentionSettings>();
+      const read = row;
+      waiting.push({name, send: () => (answer.next(read), answer.complete())});
+      return answer;
+    };
+    const http = {
+      get: vi.fn(() => reply('GET')),
+      put: vi.fn((_url: string, body: Partial<SnapshotRetentionSettings>) => {
+        row = {...row, ...body};
+        return reply(`PUT ${Object.keys(body)[0]}`);
+      }),
+    };
+    /** Answer the newest request first, until none is left. */
+    const answerNewestFirst = () => {
+      const order: string[] = [];
+      for (let next = waiting.pop(); next; next = waiting.pop()) {
+        order.push(next.name);
+        next.send();
+      }
+      return order;
+    };
+    return {http, answerNewestFirst, stored: () => row};
+  }
+
+  it('is not put back by a read that began before the save', () => {
+    const {http, answerNewestFirst, stored} = slowServer();
+    const {service} = createService(http);
+    service.loadSnapshotRetention();
+    service.saveSnapshotRetention({ended_job_days: 120}).subscribe();
+    expect(answerNewestFirst()).toHaveLength(2);
+    expect(stored().ended_job_days).toBe(120);
+    expect(service.snapshotRetention()).toEqual(stored());
+  });
+
+  it('shows both numbers after two saves at once', () => {
+    const {http, answerNewestFirst, stored} = slowServer();
+    const {service} = createService(http);
+    service.saveSnapshotRetention({ended_job_days: 120}).subscribe();
+    service.saveSnapshotRetention({ended_session_days: 30}).subscribe();
+    expect(answerNewestFirst()).toHaveLength(2);
+    expect(stored()).toMatchObject({ended_job_days: 120, ended_session_days: 30});
+    expect(service.snapshotRetention()).toEqual(stored());
+  });
 });
 
 /**
- * The page on the real service with a store behind HttpClient. Signal inputs
- * are not compiled in this pipeline (see ui/multi-select spec), so the field
- * and the button are stand-ins with decorator inputs; the field keeps its own
- * value while a person types, as app-input does.
+ * The page on the real service and the real ui components, with a store behind
+ * HttpClient. This pipeline does not compile signal inputs (see ui/multi-select
+ * spec), so they are declared here the way Angular's compiler does it. A
+ * stand-in would hide what the field does to a text that is typed into it.
  */
-@Component({selector: 'app-form-field', standalone: true,
-  template: '<label [attr.for]="forId">{{ label }}</label><ng-content /><small>{{ hint }}</small>'})
-class StubFormField {
-  @Input() label = '';
-  @Input() forId = '';
-  @Input() hint = '';
-}
-
-@Component({selector: 'app-input', standalone: true,
-  template: `<input [attr.id]="inputId" [value]="value" [readonly]="readonly"
-    [attr.type]="type" [attr.min]="min" [attr.max]="max" [attr.step]="step"
-    [attr.aria-invalid]="invalid || null"
-    (input)="value = $any($event.target).value; valueChange.emit(value)"
-    (change)="changed.emit($any($event.target).value)" (blur)="blurred.emit($event)" />`})
-class StubInput {
-  @Input() value = '';
-  @Input() readonly = false;
-  @Input() invalid = false;
-  @Input() inputId = '';
-  @Input() type = 'text';
-  @Input() min: number | null = null;
-  @Input() max: number | null = null;
-  @Input() step: number | null = null;
-  @Output() valueChange = new EventEmitter<string>();
-  @Output() changed = new EventEmitter<string>();
-  @Output() blurred = new EventEmitter<Event>();
-  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
-  focus() {
-    this.host.nativeElement.querySelector('input')!.focus();
+function declareSignals(type: Type<unknown>, inputs: string[], outputs: string[] = []): void {
+  for (const name of inputs) {
+    Input({isSignal: true, alias: name, required: false} as Input)(type.prototype, name);
   }
+  for (const name of outputs) Output(name)(type.prototype, name);
 }
-
-@Component({selector: 'app-button', standalone: true,
-  template: '<button type="button" (click)="clicked.emit($event)"><ng-content /></button>'})
-class StubButton {
-  @Input() variant = '';
-  @Input() size = '';
-  @Output() clicked = new EventEmitter<MouseEvent>();
-}
+declareSignals(AppFormFieldComponent, ['label', 'forId', 'hint', 'error']);
+declareSignals(AppButtonComponent, ['variant', 'size'], ['clicked']);
+declareSignals(
+  AppInputComponent,
+  ['value', 'type', 'inputId', 'inputmode', 'readonly', 'invalid', 'min', 'max', 'step'],
+  ['changed', 'blurred'],
+);
+Output('valueChange')(AppInputComponent.prototype, 'value'); // its other half: `value` is a model()
+ViewChild('inputEl', {isSignal: true} as never)(AppInputComponent.prototype, 'inputEl');
 
 describe('AdminUsersComponent — how long saved workspaces are kept', () => {
   beforeAll(async () => {
-    // The real ui components (imported by the page before the override) use external styleUrls.
+    // The ui components use external styleUrls.
     await ɵresolveComponentResources(() => Promise.resolve(''));
   });
 
@@ -328,7 +370,7 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
     });
     TestBed.overrideComponent(AdminUsersComponent, {
       set: {
-        imports: [TranslocoPipe, StubFormField, StubInput, StubButton],
+        imports: [TranslocoPipe, AppFormFieldComponent, AppInputComponent, AppButtonComponent],
         schemas: [CUSTOM_ELEMENTS_SCHEMA],
       },
     });
@@ -343,10 +385,15 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
       field(key).dispatchEvent(new Event(event));
       fixture.detectChanges();
     };
-    /** Keystrokes only: the browser sends `change` when the field is left. */
+    /** Key by key over the selected text, as a person types. The browser sends
+     *  `change` only when the field is left. */
     const type = (key: 'job' | 'session', value: string) => {
-      field(key).value = value;
+      field(key).value = value.slice(0, 1);
       fire(key, 'input');
+      for (const char of value.slice(1)) {
+        field(key).value += char;
+        fire(key, 'input');
+      }
     };
     const enter = (key: 'job' | 'session', value: string) => {
       type(key, value);
@@ -360,8 +407,14 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
       buttons.find((b) => b.textContent!.trim() === label)!.click();
       fixture.detectChanges();
     };
+    /** Another admin saves, on another page. */
+    const storedElsewhere = (change: Partial<SnapshotRetentionSettings>) => {
+      row = {...row!, ...change};
+    };
     const component = fixture.componentInstance;
-    return {fixture, component, get, put, card, text, field, fire, type, enter, confirms, press};
+    return {
+      fixture, component, get, put, card, text, field, fire, type, enter, confirms, press, storedElsewhere,
+    };
   }
 
   const bodies = (put: {mock: {calls: unknown[][]}}) => put.mock.calls.map((call) => call[1]);
@@ -372,9 +425,7 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
     expect(card()).not.toBeNull();
     for (const [key, days] of [['job', '90'], ['session', '0']] as const) {
       expect(field(key).value).toBe(days);
-      expect([field(key).type, field(key).min, field(key).max, field(key).step]).toEqual([
-        'number', '0', '3650', '1',
-      ]);
+      expect(field(key).inputMode ?? field(key).getAttribute('inputmode')).toBe('numeric');
       expect(card()!.querySelector(`label[for="${field(key).id}"]`)).not.toBeNull();
     }
     expect(text()).not.toContain('Last changed');
@@ -389,14 +440,43 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
     expect(card()!.previousElementSibling?.getAttribute('data-testid')).toBe('mcp-questions-default');
   });
 
-  it('does not save an empty or impossible number', () => {
-    // '1.000' is a thousand to a person who writes German, and 1 to Number().
-    for (const raw of ['', ' ', '-1', '3651', '1.5', 'abc', '1.000', '1e2']) {
-      const {component, put} = render();
-      component.saveSnapshotRetention('ended_job_days', raw);
-      expect(put, raw).not.toHaveBeenCalled();
-      expect(component.snapshotRetentionError(), raw).toBe('admin.snapshotRetention.invalid');
-    }
+  // '1.000' is a thousand to a person who writes German, and 1 to Number(). A
+  // number field empties itself at '1.', and the rest, '000', is saved as 0.
+  it.each(['', ' ', '-1', '-120', '3651', '1.5', '1,5', '1.000', '2.500', '1 000', '1e2', 'abc', '30d'])(
+    'does not save %j, and leaves it in the field with the reason',
+    (raw) => {
+      const {enter, put, confirms, field, card} = render();
+      enter('job', raw);
+      expect(bodies(put)).toEqual([]);
+      expect(confirms()).toEqual([]);
+      expect(field('job').value).toBe(raw);
+      expect(field('job').getAttribute('aria-invalid')).toBe('true');
+      const errors = Array.from(card()!.querySelectorAll('[role="alert"]'));
+      expect(errors.map((e) => e.textContent!.trim())).toEqual([en.admin.snapshotRetention.invalid]);
+      expect(errors[0].closest('app-form-field')?.contains(field('job'))).toBe(true);
+    },
+  );
+
+  it('asks when the stored number is no longer the one on the page', () => {
+    const {enter, put, confirms, press, field, storedElsewhere} = render();
+    storedElsewhere({ended_job_days: 0});
+    enter('job', '120');
+    expect(put).not.toHaveBeenCalled();
+    expect(confirms()[0].textContent).toContain('older than 120 days');
+    press('Cancel');
+    expect(field('job').value).toBe('0');
+    enter('job', '120');
+    press('Save');
+    expect(bodies(put)).toEqual([{ended_job_days: 120}]);
+  });
+
+  it('sends nothing when the stored number cannot be read again', () => {
+    const {enter, get, put, field, text} = render();
+    get.mockReturnValueOnce(throwError(() => ({status: 500})) as never);
+    enter('job', '120');
+    expect(put).not.toHaveBeenCalled();
+    expect(text()).toContain(en.admin.snapshotRetention.saveFailed);
+    expect(field('job').value).toBe('90');
   });
 
   it('saves 0 as 0 and a longer period at once, each with its own key only', () => {
@@ -415,7 +495,7 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
     expect(put).not.toHaveBeenCalled();
     expect(confirms()).toHaveLength(1);
     expect(confirms()[0].textContent).toContain(
-      'At the next clean-up, saved workspaces older than 30 days are deleted.',
+      'At the next cleanup, saved workspaces of ended Jobs that are older than 30 days are deleted.',
     );
     press('Save');
     expect(bodies(put)).toEqual([{ended_job_days: 30}]);
@@ -429,9 +509,11 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
     const {enter, put, confirms} = render();
     enter('session', '3650');
     expect(put).not.toHaveBeenCalled();
-    expect(confirms()[0].textContent).toContain('older than 3650 days');
+    expect(confirms()[0].textContent).toContain('of ended Sessions that are older than 3650 days');
     enter('session', '1');
-    expect(confirms()[0].textContent).toContain('older than 1 day are');
+    expect(confirms()[0].textContent).toContain('of ended Sessions that are older than 1 day are');
+    enter('job', '1');
+    expect(confirms()[0].textContent).toContain('of ended Jobs that are older than 1 day are');
   });
 
   it('goes back to the saved number when the confirm is refused', () => {
@@ -474,26 +556,35 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
   });
 
   it('shows a failed save and reads the setting again', () => {
-    const {component, enter, get, put, field, text} = render();
-    put.mockReturnValueOnce(throwError(() => ({status: 500})) as never);
-    get.mockClear();
+    const {component, enter, put, field, text, storedElsewhere} = render();
+    put.mockImplementationOnce((() => {
+      storedElsewhere({ended_session_days: 7});
+      return throwError(() => ({status: 500}));
+    }) as never);
     enter('job', '120');
     expect(component.snapshotRetentionError()).toBe('admin.snapshotRetention.saveFailed');
     expect(text()).toContain(en.admin.snapshotRetention.saveFailed);
-    expect(get).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`${RETENTION_PATH}$`)));
-    // What is not saved is not shown as if it were.
-    expect(field('job').value).toBe('90');
+    // Both fields show what is stored now, not what was sent.
+    expect([field('job').value, field('session').value]).toEqual(['90', '7']);
     enter('job', '120');
     expect(component.snapshotRetentionError()).toBeNull();
     expect(field('job').value).toBe('120');
   });
 
-  it('takes no new number for a field while one is being saved', () => {
-    const {fixture, enter, put, field} = render();
+  it('takes no new number for a field while one is being checked and saved', () => {
+    const {fixture, enter, get, put, field} = render();
+    const check = new Subject<SnapshotRetentionSettings>();
     const answer = new Subject<SnapshotRetentionSettings>();
+    get.mockReturnValueOnce(check as never);
     put.mockReturnValueOnce(answer as never);
     enter('job', '120');
+    expect(put).not.toHaveBeenCalled();
     expect([field('job').readOnly, field('session').readOnly]).toEqual([true, false]);
+    check.next(RETENTION);
+    check.complete();
+    fixture.detectChanges();
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(field('job').readOnly).toBe(true);
     answer.next({...RETENTION, ended_job_days: 120});
     answer.complete();
     fixture.detectChanges();
@@ -507,10 +598,13 @@ describe('AdminUsersComponent — how long saved workspaces are kept', () => {
     );
     for (const lang of ['en', 'de'] as const) {
       const {enter, text} = render({...RETENTION, updated_at: '2026-12-24T03:00:00Z'}, lang);
-      enter('job', '1');
-      expect(text()).not.toContain('admin.snapshotRetention');
-      expect(text()).not.toContain('common.');
-      expect(text()).not.toContain('{{');
+      for (const [job, session] of [['1', '1'], ['30', '30'], ['', '']]) {
+        enter('job', job);
+        enter('session', session);
+        expect(text()).not.toContain('admin.snapshotRetention');
+        expect(text()).not.toContain('common.');
+        expect(text()).not.toContain('{{');
+      }
     }
   });
 });

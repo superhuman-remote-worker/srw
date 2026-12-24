@@ -20,17 +20,31 @@ interface RetentionEdit {
 
 const MAX_RETENTION_DAYS = 3650;
 
-const RETENTION_FIELDS: {key: RetentionKey; inputId: string; labelKey: string; hintKey?: string}[] = [
+interface RetentionField {
+  key: RetentionKey;
+  inputId: string;
+  labelKey: string;
+  hintKey?: string;
+  /** What a shorter period does, for N days and for one. */
+  shortenKey: string;
+  shortenOneKey: string;
+}
+
+const RETENTION_FIELDS: RetentionField[] = [
   {
     key: 'ended_job_days',
     inputId: 'retention-ended-job',
     labelKey: 'admin.snapshotRetention.endedJobDays',
+    shortenKey: 'admin.snapshotRetention.shortenJobs',
+    shortenOneKey: 'admin.snapshotRetention.shortenJobsOne',
   },
   {
     key: 'ended_session_days',
     inputId: 'retention-ended-session',
     labelKey: 'admin.snapshotRetention.endedSessionDays',
     hintKey: 'admin.snapshotRetention.endedSessionDaysHint',
+    shortenKey: 'admin.snapshotRetention.shortenSessions',
+    shortenOneKey: 'admin.snapshotRetention.shortenSessionsOne',
   },
 ];
 
@@ -128,7 +142,9 @@ const RETENTION_FIELDS: {key: RetentionKey; inputId: string; labelKey: string; h
         </section>
 
         <!-- How long the saved workspaces of ended work are kept. Hidden
-             until read: a guessed number would be about deleting files. -->
+             until read: a guessed number would be about deleting files. Text
+             fields, because a number field reports a half-typed number as empty:
+             app-input then empties it, and the rest of "1.000" is saved as 0. -->
         @if (admin.snapshotRetention(); as retention) {
           <section class="admin-section" data-testid="snapshot-retention">
             <h2 class="section-title">{{ 'admin.snapshotRetention.title' | transloco }}</h2>
@@ -141,14 +157,13 @@ const RETENTION_FIELDS: {key: RetentionKey; inputId: string; labelKey: string; h
                     [label]="field.labelKey | transloco"
                     [forId]="field.inputId"
                     [hint]="field.hintKey ? (field.hintKey | transloco) : ''"
+                    [error]="edit?.state === 'invalid' ? ('admin.snapshotRetention.invalid' | transloco) : ''"
                   >
                     <app-input
                       #days
                       [inputId]="field.inputId"
-                      type="number"
-                      [min]="0"
-                      [max]="maxRetentionDays"
-                      [step]="1"
+                      type="text"
+                      inputmode="numeric"
                       [value]="edit ? edit.text : '' + retention[field.key]"
                       [readonly]="edit?.state === 'saving'"
                       [invalid]="edit?.state === 'invalid'"
@@ -164,9 +179,8 @@ const RETENTION_FIELDS: {key: RetentionKey; inputId: string; labelKey: string; h
                       [attr.data-testid]="'snapshot-retention-confirm-' + field.key"
                     >
                       <p>
-                        {{ (edit?.text === '1'
-                          ? 'admin.snapshotRetention.shortenOne'
-                          : 'admin.snapshotRetention.shorten') | transloco: {days: edit?.text} }}
+                        {{ (edit?.text === '1' ? field.shortenOneKey : field.shortenKey)
+                          | transloco: {days: edit?.text} }}
                       </p>
                       <div class="retention-actions">
                         <app-button
@@ -601,20 +615,14 @@ export class AdminUsersComponent implements OnInit {
     () => this.mcpQuestionsPending() ?? this.admin.mcpServerQuestions()?.default ?? null,
   );
   protected readonly retentionFields = RETENTION_FIELDS;
-  protected readonly maxRetentionDays = MAX_RETENTION_DAYS;
   /** Per field what was typed and not saved yet; null = the saved number. */
   protected readonly retentionEdits = signal<Record<RetentionKey, RetentionEdit | null>>({
     ended_job_days: null,
     ended_session_days: null,
   });
-  private readonly retentionSaveFailed = signal(false);
-  /** i18n key of what is wrong with the retention periods, or null. */
-  readonly snapshotRetentionError = computed<string | null>(() => {
-    if (Object.values(this.retentionEdits()).some((edit) => edit?.state === 'invalid')) {
-      return 'admin.snapshotRetention.invalid';
-    }
-    return this.retentionSaveFailed() ? 'admin.snapshotRetention.saveFailed' : null;
-  });
+  /** i18n key of a save that failed, or null. What is wrong with a text is
+   *  said at its field. */
+  readonly snapshotRetentionError = signal<string | null>(null);
 
   ngOnInit(): void {
     this.admin.loadUsers();
@@ -687,29 +695,33 @@ export class AdminUsersComponent implements OnInit {
   }
 
   /** Save one period. An invalid text is refused, and a shorter period waits
-   *  for its confirm, because files are deleted by it. */
+   *  for its confirm, because files are deleted by it. A longer one is saved
+   *  without a question, so it is compared with the stored number, not with
+   *  one that another admin has replaced since this page read it. */
   saveSnapshotRetention(key: RetentionKey, raw: string): void {
     const saved = this.admin.snapshotRetention()?.[key];
     if (saved === undefined) {
       return;
     }
-    this.retentionSaveFailed.set(false);
+    this.snapshotRetentionError.set(null);
     const days = parseRetentionDays(raw);
     if (days === null) {
       this.setRetentionEdit(key, {text: raw, state: 'invalid'});
-    } else if (days === saved) {
-      this.dropRetentionEdit(key);
-    } else if (isShorterPeriod(days, saved)) {
-      this.setRetentionEdit(key, {text: String(days), state: 'confirm'});
+    } else if (days === saved || days === 0 || isShorterPeriod(days, saved)) {
+      this.askOrStoreRetention(key, days, saved);
     } else {
-      this.storeSnapshotRetention(key, days);
+      this.setRetentionEdit(key, {text: String(days), state: 'saving'});
+      this.admin.readSnapshotRetention().subscribe({
+        next: (stored) => this.askOrStoreRetention(key, days, stored[key]),
+        error: () => this.retentionNotSaved(key),
+      });
     }
   }
 
   confirmSnapshotRetention(key: RetentionKey): void {
     const edit = this.retentionEdits()[key];
     if (edit?.state === 'confirm') {
-      this.retentionSaveFailed.set(false);
+      this.snapshotRetentionError.set(null);
       this.storeSnapshotRetention(key, Number(edit.text));
     }
   }
@@ -719,16 +731,30 @@ export class AdminUsersComponent implements OnInit {
     this.setRetentionEdit(key, null);
   }
 
+  private askOrStoreRetention(key: RetentionKey, days: number, saved: number): void {
+    if (days === saved) {
+      this.dropRetentionEdit(key);
+    } else if (isShorterPeriod(days, saved)) {
+      this.setRetentionEdit(key, {text: String(days), state: 'confirm'});
+    } else {
+      this.storeSnapshotRetention(key, days);
+    }
+  }
+
   private storeSnapshotRetention(key: RetentionKey, days: number): void {
     this.setRetentionEdit(key, {text: String(days), state: 'saving'});
     this.admin.saveSnapshotRetention({[key]: days}).subscribe({
       next: () => this.dropRetentionEdit(key),
       error: () => {
-        this.dropRetentionEdit(key);
-        this.retentionSaveFailed.set(true);
+        this.retentionNotSaved(key);
         this.admin.loadSnapshotRetention();
       },
     });
+  }
+
+  private retentionNotSaved(key: RetentionKey): void {
+    this.dropRetentionEdit(key);
+    this.snapshotRetentionError.set('admin.snapshotRetention.saveFailed');
   }
 
   private setRetentionEdit(key: RetentionKey, edit: RetentionEdit | null): void {

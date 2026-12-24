@@ -1,6 +1,6 @@
 import {inject, Injectable, signal} from '@angular/core';
 import {HttpClient} from '@angular/common/http';
-import {catchError, Observable, of, tap} from 'rxjs';
+import {catchError, concatMap, defer, EMPTY, Observable, of, Subject, tap} from 'rxjs';
 import {
   McpServerQuestionsChoice,
   McpServerQuestionsSetting,
@@ -45,6 +45,13 @@ export class AdminUsersService {
   readonly mcpServerQuestions = signal<McpServerQuestionsSetting | null>(null);
   /** How long saved workspaces are kept; null until read. */
   readonly snapshotRetention = signal<SnapshotRetentionSettings | null>(null);
+  private readonly retentionRequests = new Subject<Observable<SnapshotRetentionSettings>>();
+
+  constructor() {
+    this.retentionRequests
+      .pipe(concatMap((request) => request.pipe(catchError(() => EMPTY))))
+      .subscribe();
+  }
 
   loadUsers(): void {
     this.http
@@ -128,14 +135,16 @@ export class AdminUsersService {
   /** Read how long saved workspaces are kept. A failed read leaves what is
    *  known (null at first), never a guess. */
   loadSnapshotRetention(): void {
-    this.http
-      .get<SnapshotRetentionSettings>(
+    this.readSnapshotRetention().subscribe({error: () => undefined});
+  }
+
+  /** The same read for a caller that needs the answer, or its failure. */
+  readSnapshotRetention(): Observable<SnapshotRetentionSettings> {
+    return this.retentionRequest(() =>
+      this.http.get<SnapshotRetentionSettings>(
         `${this.baseUrl}/admin/system-settings/snapshot_retention`,
-      )
-      .pipe(catchError(() => of(null)))
-      .subscribe((row) => {
-        if (row) this.snapshotRetention.set(row);
-      });
+      ),
+    );
   }
 
   /** Save the numbers in `patch`. Send only the changed one: a number nobody
@@ -143,11 +152,27 @@ export class AdminUsersService {
   saveSnapshotRetention(
     patch: Partial<Pick<SnapshotRetentionSettings, 'ended_job_days' | 'ended_session_days'>>,
   ): Observable<SnapshotRetentionSettings> {
-    return this.http
-      .put<SnapshotRetentionSettings>(
+    return this.retentionRequest(() =>
+      this.http.put<SnapshotRetentionSettings>(
         `${this.baseUrl}/admin/system-settings/snapshot_retention`,
         patch,
-      )
-      .pipe(tap((row) => this.snapshotRetention.set(row)));
+      ),
+    );
+  }
+
+  /** Send a request about the retention once the one before it has answered.
+   *  Every answer holds both numbers, so an old one that arrives late would put
+   *  a replaced number back on the page. */
+  private retentionRequest(
+    send: () => Observable<SnapshotRetentionSettings>,
+  ): Observable<SnapshotRetentionSettings> {
+    return new Observable((caller) => {
+      this.retentionRequests.next(
+        defer(send).pipe(
+          tap((row) => this.snapshotRetention.set(row)),
+          tap(caller),
+        ),
+      );
+    });
   }
 }
