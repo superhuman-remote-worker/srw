@@ -82,6 +82,8 @@ spec:
 
 Applying such a Job follows the rules of a job request, with the same refusals
 ([Choose the voice of a live job](../../docs/api.md#choose-the-voice-of-a-live-job)).
+A voice can also keep the sentences it is tried out with, in `live.test`
+([Try a voice out](../../docs/api.md#try-a-voice-out-before-people-talk-with-it)).
 New execution snapshots record the selected concrete SRW image; reapplying a Job
 after a rollout preserves its existing execution.
 The [2026-09-10 k3d verification](verification/k3d-installed-harness-2026-09-10.json)

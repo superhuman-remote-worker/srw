@@ -1,9 +1,14 @@
 """Live-session composition; knowledge-base/knowledge/features/live_session_jobs.md §9.1."""
 
 import functools
+from typing import Any
+
+from fastapi import Request
 
 from orchestrator.application.resources import ApplicationResources
 from orchestrator.routers.live import LiveDependencies
+from orchestrator.routers.voice_tests import VoiceTestRouteDependencies
+from orchestrator.security import auth
 from orchestrator.services.connector_refs import resolve_execution_connectors
 from orchestrator.services.live.admission import LiveAdmissionDependencies
 from orchestrator.services.live.direct import DirectTalk
@@ -13,6 +18,7 @@ from orchestrator.services.live.pods import LivePodClient
 from orchestrator.services.live.retire import LiveRetireDependencies
 from orchestrator.services.live.start import LiveStartDependencies
 from orchestrator.services.live.store import LiveSessionStore
+from orchestrator.services.live.tryout import VoiceTestDependencies
 
 
 def live_admission_dependencies(
@@ -20,6 +26,7 @@ def live_admission_dependencies(
     *,
     session_origin: str = "api",
     briefing: str = "",
+    fired: bool = False,
     attended: bool = False,
     direct: DirectTalk | None = None,
 ) -> LiveAdmissionDependencies:
@@ -32,6 +39,7 @@ def live_admission_dependencies(
         pods=LivePodClient(resources.postgres_db),
         session_origin=session_origin,
         briefing=briefing,
+        fired=fired,
         attended=attended,
         direct=direct,
     )
@@ -48,7 +56,9 @@ def live_inbound_dependencies(
         db=resources.postgres_db,
         pods=LivePodClient(resources.postgres_db),
         tasks=resources.live_tasks,
-        admit_as_owner=functools.partial(jobs_composition.create_bench_job, resources),
+        admit_as_owner=functools.partial(
+            jobs_composition.create_bench_job, resources, fired=True
+        ),
     )
 
 
@@ -72,8 +82,34 @@ def live_retire_dependencies(resources: ApplicationResources) -> LiveRetireDepen
     )
 
 
+def voice_test_dependencies(
+    resources: ApplicationResources,
+) -> VoiceTestRouteDependencies:
+    """Trying a voice out (browser_live_talk.md §4.11 step 3)."""
+
+    async def approved_user(request: Request) -> dict[str, Any]:
+        return await auth.require_approved_user(request, resources.postgres_db)
+
+    return VoiceTestRouteDependencies(
+        tests=VoiceTestDependencies(
+            db=resources.postgres_db,
+            gateway=VoiceGatewayClient(),
+            ledger=resources.usage_ledger,
+            tasks=resources.live_tasks,
+        ),
+        require_approved_user=approved_user,
+    )
+
+
 def live_dependencies(resources: ApplicationResources) -> LiveDependencies:
+    from orchestrator.application.catalogue import model_catalog_dependencies
+
+    # Who asks, and what they may use, as for the other pickers.
+    pickers = model_catalog_dependencies(resources)
     return LiveDependencies(
         store=LiveSessionStore(resources.postgres_db),
         inbound=live_inbound_dependencies(resources),
+        require_approved_user=pickers.require_approved_user,
+        resolve_picker_grants=pickers.resolve_picker_grants,
+        gateway=VoiceGatewayClient(),
     )

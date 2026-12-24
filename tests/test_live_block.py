@@ -12,12 +12,15 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator
 
+from shared.live_voice import engine_schema, finished_engine
+from shared.live_voice.tryout import TEST_SCHEMA
 from shared.manifests import parse_documents, validate_documents
 from shared.runtime.core.subagent_roster import LiveEntryError, validate_roster_fragment
 from shared.runtime.live.live_block import (
     ENGINE_MODEL_KEYS,
     SPEECH_EAGERNESS,
     VOICE_KEYS,
+    VOICE_TEST_KEY,
     LiveBlockError,
     Voice,
     engine_models,
@@ -26,10 +29,18 @@ from shared.runtime.live.live_block import (
     validate_engine,
     validate_live_block,
     validate_voice_expert,
+    validate_voice_test,
     voice_that_counts,
+    without_test,
 )
 
 GATEWAY = {"model": "cascade-de", "voice": "de-3"}
+STAGES = {
+    "language": "en",
+    "stt": {"model": "whisper-small"},
+    "llm": {"model": "gemma-4-12b-it", "thinking": "off", "top_p": 0.83},
+    "tts": {"model": "house-voice", "voice": "alma", "settings": {"speed": 1.1}},
+}
 
 
 def voice_config(**live: Any) -> dict[str, Any]:
@@ -132,17 +143,43 @@ class TestEngine:
             "engine",
         )
 
+    def test_three_models_are_kept_as_they_are_written(self):
+        assert validate_engine(STAGES, "engine") == STAGES
+        # A job's frozen voice, copied into another one.
+        whole = finished_engine(STAGES)
+        assert validate_engine(whole, "engine") == whole
+
+    def test_a_bare_off_of_yaml_is_kept_as_the_word(self):
+        written = yaml.safe_load("{stt: {model: s}, llm: {model: m, thinking: off}}")
+        assert written["llm"]["thinking"] is False
+        voice = validate_voice_expert(
+            {"driver": "live", "live": {"engine": {**written, "tts": {"model": "t"}}}}
+        )
+        assert voice.engine["llm"]["thinking"] == "off"
+
     @pytest.mark.parametrize(
         ("engine", "message"),
         [
             ("cascade-de", "expected a mapping"),
             ({}, "name the live voice model"),
             ({"model": " "}, "name the live voice model"),
+            ({**GATEWAY, "tts": {"model": "t"}}, "either one model .* not both"),
+            ({**STAGES, "model": "m"}, "either one model .* not both"),
+            ({"stt": {}, "llm": {}, "tts": {}}, r"engine\.stt\.model: is missing"),
+            ({k: STAGES[k] for k in ("stt", "llm")}, r"engine\.tts: is missing"),
+            ({**STAGES, "voice": "anna"}, r"engine\.voice: is not a field here"),
             (
-                {"stt": {}, "llm": {}, "tts": {}},
-                "its own stt, llm, tts is not possible",
+                {**STAGES, "tts": {"model": "t", "base_url": "http://x"}},
+                r"engine\.tts\.base_url: is not a field here",
             ),
-            ({**GATEWAY, "tts": {"model": "t"}}, "its own tts is not possible yet"),
+            (
+                {**STAGES, "llm": {"model": "m", "extra_body": {"a": 1}}},
+                r"engine\.llm\.extra_body: is not a field here",
+            ),
+            (
+                {**STAGES, "llm": {"model": "m", "top_p": 1.7}},
+                r"engine\.llm\.top_p: must be a number from 0.01 to 1$",
+            ),
             ({**GATEWAY, "voice": {"id": "voice_1"}}, "by its id is not possible yet"),
             ({**GATEWAY, "voice": ""}, "engine.voice: expected a name"),
             ({**GATEWAY, "api_key": "x"}, "engine.api_key: not a field"),
@@ -156,8 +193,13 @@ class TestEngine:
 
     def test_the_models_for_the_access_check(self):
         assert list(engine_models({"engine": GATEWAY})) == ["cascade-de"]
-        stages = {"stt": {"model": "a"}, "llm": {"model": "b"}, "tts": {"voice": "c"}}
-        assert list(engine_models({"engine": stages})) == ["a", "b"]
+        assert list(engine_models({"engine": STAGES})) == [
+            "whisper-small",
+            "gemma-4-12b-it",
+            "house-voice",
+        ]
+        broken = {"stt": {"model": "a"}, "llm": {"model": "b"}, "tts": {"voice": "c"}}
+        assert list(engine_models({"engine": broken})) == ["a", "b"]
         assert list(engine_models({"persona": "x"})) == []
 
 
@@ -169,18 +211,50 @@ def _valid(value: Any, *, definition: str) -> bool:
     ).is_valid(value)
 
 
+class TestWhatAVoiceIsTriedOutWith:
+    GOOD = {"situations": [{"say": "Is the pool open?", "handover": "must"}]}
+    BAD = {"situations": [{"say": "Is the pool open?", "handover": "maybe"}]}
+
+    def test_it_stands_beside_the_voice_and_changes_nothing_of_it(self):
+        plain = validate_voice_expert(voice_config(prompt="Slow."))
+        config = voice_config(prompt="Slow.", test=self.GOOD)
+        assert validate_voice_expert(config) == plain
+        validate_voice_test(config)
+        assert without_test(config["live"]) == {"engine": GATEWAY, "prompt": "Slow."}
+        assert config["live"]["test"] == self.GOOD
+
+    def test_a_mistake_is_said_when_it_is_saved_and_stops_no_talk(self):
+        config = voice_config(test=self.BAD)
+        assert validate_voice_expert(config) is not None
+        with pytest.raises(
+            LiveBlockError, match=r"^live\.test\.situations\[0\]\.handover: "
+        ):
+            validate_voice_test(config)
+
+    def test_a_jobs_expert_has_none(self):
+        with pytest.raises(LiveBlockError, match="live.test: .*kept with the voice"):
+            validate_live_block({"greeting": "Hi.", "test": self.GOOD}, "live")
+
+
 class TestTheSchemaSaysTheSame:
     """An editor that reads ``config/schema.json`` marks what the check refuses."""
 
     def test_the_fields(self):
         defs = json.loads(Path("config/schema.json").read_text())["$defs"]
-        engine = defs["voiceEngine"]["properties"]
+        engine = defs["voiceModel"]["properties"]
         assert tuple(engine) == ENGINE_MODEL_KEYS
         assert tuple(engine["speech_eagerness"]["enum"]) == SPEECH_EAGERNESS
         voice = defs["voiceExpert"]["properties"]["live"]["properties"]
-        assert tuple(voice) == VOICE_KEYS
+        assert tuple(voice) == (*VOICE_KEYS, VOICE_TEST_KEY)
+        assert {**defs["voiceTest"], "description": ""} == {
+            **TEST_SCHEMA,
+            "description": "",
+        }
         entry = defs["subagentRosterEntry"]["properties"]["live"]["properties"]
         assert set(VOICE_KEYS) <= set(entry)
+        stages = dict(defs["voiceStages"])
+        assert stages.pop("description")
+        assert stages == engine_schema()
 
     @pytest.mark.parametrize(
         "engine",
@@ -194,6 +268,12 @@ class TestTheSchemaSaysTheSame:
             {"model": "m", "speech_eagerness": "auto"},
             {"model": "m", "api_key": "x"},
             {"stt": {}, "llm": {}, "tts": {}},
+            STAGES,
+            finished_engine(STAGES),
+            {**STAGES, "model": "m"},
+            {**STAGES, "llm": {"model": "m", "thinking": "maybe"}},
+            {**STAGES, "tts": {"model": "m", "api_key": "x"}},
+            {k: STAGES[k] for k in ("stt", "llm")},
         ],
     )
     def test_an_engine_in_all_three_places(self, engine):

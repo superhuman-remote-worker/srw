@@ -33,9 +33,10 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from orchestrator.services.live import direct
-from orchestrator.services.live.exchange import LivePinnedEndpoint, live_engine
+from orchestrator.services.live.exchange import line_engine
 from orchestrator.services.live.gateway import (
     BUSY_MESSAGE,
+    VOICE_REASONS,
     TRANSPORT,
     GatewayRefused,
     OpenedSession,
@@ -48,10 +49,15 @@ from orchestrator.services.live.inbound import (
 )
 from orchestrator.services.live.admission import line_model_of
 from orchestrator.services.live.instructions import is_gpt_live, talk_model
+from orchestrator.services.live.own_voices import ready_gateway
 from orchestrator.services.live.pods import LivePodError, pod_endpoint
-from orchestrator.services.live.saved_voice import voice_of
+from orchestrator.services.live.saved_voice import EXPERT_UNAVAILABLE, voice_of
 from orchestrator.services.live.voices import VoiceRefused
-from shared.runtime.live.contract import SessionStatus, refused_as_busy
+from shared.runtime.live.contract import (
+    SessionStatus,
+    refused_as_busy,
+    split_refusal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -96,8 +102,16 @@ class _Line:
     #: The gateway's address and key, which belong to the line's own model. A
     #: job's voice stands at the same gateway (``voices.check_engine``).
     engine: dict[str, Any] = field(repr=False)
+    #: The talk brings a voice of three own models: ``model`` is its name for
+    #: this talk and no installed one (``own_voices.py``).
+    own_voice: bool = False
     #: The page talks to the engine itself; there is no gateway.
     direct: bool = False
+
+    @property
+    def rings_for(self) -> str | None:
+        """The voice whose place the gateway keeps while it rings."""
+        return None if self.own_voice else self.model
 
 
 def _refusal(status: int, code: str, message: str, **details: Any) -> HTTPException:
@@ -117,10 +131,7 @@ async def live_start_view(
     )
     offer_required = is_gpt_live(model)
     if offer_required:
-        try:
-            engine = await live_engine(db, model)
-        except LivePinnedEndpoint:
-            engine = None
+        engine, _problem = await line_engine(db, model)
         # Without a usable model the start says what is wrong with it.
         available = engine is None or direct.locks_pages_out(engine)
     else:
@@ -154,6 +165,8 @@ async def _ready_line(
         voice = await voice_of(db, automation, connector)
     except VoiceRefused as refusal:
         raise refusal.answer(409) from None
+    except EXPERT_UNAVAILABLE as reason:
+        raise _refusal(409, "expert_unavailable", str(reason)) from None
     # Without a voice the job's own admission says what is wrong with it.
     model = talk_model(line_model, voice) if voice is not None else line_model
     to_the_engine = is_gpt_live(model)
@@ -173,20 +186,27 @@ async def _ready_line(
         )
     if await pod_endpoint(db, str(connector["id"])) is None:
         raise _refusal(503, "line_not_ready", _NOT_READY)
-    try:
-        engine = await live_engine(db, line_model) if line_model else None
-    except LivePinnedEndpoint as refusal:
-        raise _refusal(409, "no_live_voice_model", str(refusal)) from None
+    engine, problem = await line_engine(db, line_model)
     if engine is None:
-        raise _refusal(
-            409,
-            "no_live_voice_model",
-            f"The line's live voice model {line_model!r} is missing, switched off or has "
-            "no key (Admin → Models).",
-        )
+        raise _refusal(409, "no_live_voice_model", str(problem))
     if to_the_engine:
         await _refuse_without_webrtc(connector, engine, dependencies)
-    return _Line(connector=connector, model=model, engine=engine, direct=to_the_engine)
+    own_voice = voice is not None and voice.own is not None
+    if own_voice:
+        # Asked before anything is made: the job would only fail.
+        try:
+            await ready_gateway(
+                db, dependencies.gateway, line_model=line_model, label="This voice"
+            )
+        except VoiceRefused as refusal:
+            raise refusal.answer(409) from None
+    return _Line(
+        connector=connector,
+        model=model,
+        engine=engine,
+        own_voice=own_voice,
+        direct=to_the_engine,
+    )
 
 
 async def _refuse_without_webrtc(
@@ -264,6 +284,9 @@ async def _not_taken(db: Any, session: Mapping[str, Any]) -> HTTPException:
         # Another talk took the last place between the request and the accept.
         return _refusal(409, "busy", BUSY_MESSAGE, **ids)
     reason = re.sub(r"^(?:handoff|accept) failed:\s*", "", error)
+    told, code = split_refusal(reason)
+    if code in VOICE_REASONS:
+        return _refusal(VOICE_REASONS[code][0], code, f"{told}.", **ids)
     return _refusal(
         502,
         "handoff_failed",
@@ -318,7 +341,9 @@ async def _answer_again(
         return _answer(session["job_id"], session["id"], answer)
     try:
         opened = await dependencies.gateway.open_session(
-            line.engine, model=line.model, session_id=session["provider_session_id"]
+            line.engine,
+            model=line.rings_for,
+            session_id=session["provider_session_id"],
         )
     except GatewayRefused as exc:
         raise _refusal(exc.status, exc.code, str(exc)) from None
@@ -369,7 +394,7 @@ async def _start(
     else:
         try:
             opened = await dependencies.gateway.open_session(
-                line.engine, model=line.model, session_id=wanted_id
+                line.engine, model=line.rings_for, session_id=wanted_id
             )
         except GatewayRefused as exc:
             await db.record_live_automation_fire(

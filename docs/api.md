@@ -624,6 +624,72 @@ A voice that an automation or an expert still names cannot be deleted: the answe
 is `409`, and `detail.blockers` lists them. For the same reason an expert in use
 cannot be turned into a voice, or a voice into an ordinary expert.
 
+#### Try a voice out before people talk with it
+
+`POST /api/experts/voice-tests` sends sentences a caller might say to the voice's
+talking model, several times each, and says for each whether the voice asked the
+agent behind it when it had to. Send the voice as it stands in your form; it does not
+have to be stored. No job starts and nothing is kept. The test's seconds go on
+your account's use at the voice's price (`source` is `live-test`).
+
+```bash
+curl -N -X POST "https://api.example.com/api/experts/voice-tests" \
+  -H "Authorization: Bearer $SRW_TOKEN" -H "Content-Type: application/json" \
+  -d '{"runs": 5, "live": {
+        "engine": {"model": "cascade-gpu"},
+        "prompt": "Speak slowly and warmly.",
+        "test": {
+          "knows": {"example": "hotel-en"},
+          "situations": [
+            {"say": "Do you have a double room on Friday?", "handover": "must",
+             "answer": "One is free on Friday, for 143 euros.", "must_say": ["143"]},
+            {"say": "Thank you, goodbye.", "handover": "must_not"}
+          ]}}}'
+```
+
+`live` is the block of a voice: `engine`, `prompt` and `test`. `test` can be stored
+with the voice, and `srw apply` and export keep it. It never reaches a job.
+An `engine` of three models of its own is tried on any voice gateway of the
+installation that can take one, with the models and keys of the catalog.
+
+| Key of `test` | Meaning |
+|---|---|
+| `knows` | What the assistant is and knows in the test. `{"example": "hotel-de"}` or `hotel-en` is a small hotel that SRW ships. `{"automation": "<id>"}` takes the texts of a live automation of yours, as its job would have them now. `{"persona": …, "facts": …, "greeting": …}` are texts of your own. |
+| `situations` | Up to 50 sentences. `say`; `handover` is `must`, `must_not` or `either`; `must_say` and `must_not_say` are words the answer needs or must not have (`143\|one hundred and forty-three` for either); `answer` is what the agent would say. |
+| `answers`, `answer` | Prepared answers for what has none of its own, as in [the gateway's `script`](voice-gateway.md#trying-a-voice-out). |
+
+Without `test`, SRW uses `hotel-de`. An installed voice does not tell SRW its
+language, so name `hotel-en` for an English one, or set `engine.language`. With
+`knows.example` and no `situations`, the example's own are used. `GET /api/experts/voice-tests` lists the examples in full.
+
+The answer is a stream of server-sent events (`started`, one `run` per sentence and
+run, `finished`), with the fields that the
+[voice gateway](voice-gateway.md#trying-a-voice-out) describes. Close the connection to
+end the test. A gateway runs one test at a time, for five minutes at most, and a call
+that needs the same model server ends it (`finished` with `"reason": "call"`).
+
+With `"mode": "quick"` the voice's servers are asked once each, to see whether they
+work and how fast they are: the voice speaks a fixed sentence, the recognition reads
+that sound, and the talking model answers it and gets a request it has to hand over.
+`runs` and `live.test` have no part in it. The stream has one `step` for each, with
+its time or [what went wrong](voice-gateway.md#a-quick-look-at-each-server).
+
+What is tested with situations is whether the voice hands over, and what it says.
+Hearing, speed and sound are not part of it (`not_tested`).
+
+| Status | `code` | When |
+|---|---|---|
+| 422 | `voice_refused` | You cannot use a model of the voice, a setting is wrong, or a part of `test.knows` cannot be used. `field` says which: an automation that is gone or not yours is never replaced by the example. |
+| 422 | `invalid_test`, `instructions_too_long`, … | The gateway's own reason |
+| 409 | `no_text_test` | GPT-Live takes no text. Try it in a talk. |
+| 409 | `no_quick_check` | GPT-Live is one model at OpenAI, so there are no three servers to ask. Its key and its speed show only in a talk. |
+| 409 | `no_voice_tests` | The voice gateway is older than this. |
+| 409 | `no_pipeline` | No voice gateway here can take a voice of three models of its own. |
+| 409 | `busy`, `test_running` | Calls have every place, or another test runs. |
+
+A token needs the scope `admin`, the same as for saving a voice.
+`GET` needs `jobs:read`.
+
 ## Project officers
 
 An officer has two automations. A scheduled wake check reads the project's

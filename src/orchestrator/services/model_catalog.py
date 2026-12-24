@@ -47,6 +47,12 @@ from shared.runtime.core.model_registry import (
     served_model_problem,
     with_endpoint,
 )
+from shared.live_voice.row import (
+    ROW_KEY,
+    STAGE_CAPABILITIES,
+    only_for_voices,
+    row_problem,
+)
 from shared.request_fields import (
     REQUEST_FIELDS_KEY,
     read_request_fields,
@@ -465,8 +471,8 @@ class ModelCatalogService:
             raise HTTPException(status_code=422, detail=problem)
 
     async def _check_row_params(self, row: Mapping[str, Any]) -> None:
-        """422 for request fields or a price in ``params_json`` that the row,
-        as it would be stored, cannot have."""
+        """422 for request fields, a price or facts for voices in
+        ``params_json`` that the row, as it would be stored, cannot have."""
         params = row.get("params_json") or {}
         problem = row_prices_problem(params.get(ROW_PRICES_KEY))
         if problem is None and params.get(REQUEST_FIELDS_KEY) is not None:
@@ -476,6 +482,8 @@ class ModelCatalogService:
                 else None
             )
             problem = request_fields_row_problem(row, endpoint)
+        if problem is None and params.get(ROW_KEY) is not None:
+            problem = row_problem(params[ROW_KEY], row["capabilities"])
         if problem:
             raise HTTPException(status_code=422, detail=problem)
 
@@ -716,8 +724,10 @@ class ModelCatalogService:
         return updated
 
     async def _voices_left_without(self, row: Mapping[str, Any]) -> str | None:
-        """Which voices can no longer speak without this live voice model."""
-        if "live_voice" not in (row.get("capabilities") or []):
+        """Which voices can no longer speak without this model: a live voice
+        model, or one of the three a voice of its own is made of."""
+        of_a_voice = {"live_voice", *STAGE_CAPABILITIES.values()}
+        if not of_a_voice & set(row.get("capabilities") or []):
             return None
         from orchestrator.services.live.voice_uses import uses_of_voice_model
 
@@ -1022,6 +1032,9 @@ class ModelCatalogService:
             # auxiliary_models AND vision_models simultaneously — which is
             # exactly the operator intent (one physical model serves all three).
             capabilities_set = set(row.get("capabilities") or [])
+            if only_for_voices(row.get("params_json")):
+                # Listed where a voice is put together (services/live).
+                continue
             helper_entry = {
                 "id": row["model_id"],
                 "label": row["display_label"],

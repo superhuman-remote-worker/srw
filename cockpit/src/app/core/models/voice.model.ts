@@ -40,7 +40,11 @@ export interface VoiceDocument extends ResourceDocument {
   spec: {
     runtime: {
       adapter: string;
-      config: {config: {driver: 'live'; live: {engine: VoiceEngine; prompt?: string}}; [key: string]: unknown};
+      /** `test`: what the voice is tried out with (`shared/live_voice/tryout.py`). */
+      config: {
+        config: {driver: 'live'; live: {engine: VoiceEngine; prompt?: string; test?: Record<string, unknown>}};
+        [key: string]: unknown;
+      };
       [key: string]: unknown;
     };
     [key: string]: unknown;

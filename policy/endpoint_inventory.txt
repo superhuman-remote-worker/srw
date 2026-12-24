@@ -230,6 +230,8 @@ GET    /api/experts                                                             
 POST   /api/experts                                                                     pat=admin           gated:require_approved_user
 POST   /api/experts/import                                                              pat=admin           gated:require_approved_user
 POST   /api/experts/reload                                                              pat=admin           admin:_require_admin
+GET    /api/experts/voice-tests                                                         pat=jobs:read       gated:require_approved_user
+POST   /api/experts/voice-tests                                                         pat=admin           gated:require_approved_user
 DELETE /api/experts/{expert_id}                                                         pat=admin           gated:require_approved_user
 GET    /api/experts/{expert_id}                                                         pat=jobs:read       gated:require_approved_user
 PUT    /api/experts/{expert_id}                                                         pat=admin           gated:require_approved_user
@@ -375,6 +377,7 @@ GET    /api/jobs/{job_id}/version                                               
 POST   /api/jobs/{job_id}/workspace-recovery/retry                                      pat=jobs:write      gated:require_job_control
 GET    /api/jobs/{job_id}/workspace-status                                              pat=refused         internal:require_internal
 POST   /api/jobs/{target_job_id}/verification/rounds                                    pat=refused         internal:require_internal
+GET    /api/live/voice-models                                                           pat=jobs:read       gated:require_approved_user
 POST   /api/live/webhooks/{connector_id}                                                pat=refused         public:Standard Webhooks signature and timestamp verified inside the handler against the connector's webhook_secret.
 POST   /api/mail-runtime/graph-token                                                    pat=refused         internal:require_internal_service
 POST   /api/mail-runtime/submission                                                     pat=refused         internal:require_internal_service
