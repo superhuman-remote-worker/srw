@@ -57,6 +57,10 @@ class _Pod:
         self.handoffs: list[dict] = []
         self.rejects: list[dict] = []
         self.fail = False
+        #: The engine refuses the accept: every place at the voice is taken.
+        self.busy = False
+        #: Runs before the pod answers a refusal: its own report of it.
+        self.report = None
         #: Holds a handoff until it is set.
         self.gate: asyncio.Event | None = None
 
@@ -69,6 +73,12 @@ class _Pod:
         self.handoffs.append(body)
         if self.gate is not None:
             await self.gate.wait()
+        if self.busy:
+            if self.report is not None:
+                await self.report(body["session_id"])
+            # drivers/gpt-live-sip: enginePost's fixed text, status and code.
+            error = {"status": 409, "code": "busy", "message": "engine request refused"}
+            return httpx.Response(502, json={"error": error})
         if self.fail:
             return httpx.Response(
                 502, json={"error": {"message": "the engine said no: 7F31"}}
@@ -76,7 +86,16 @@ class _Pod:
         await self._decide(
             body["provider_session_id"],
             "accept",
-            {"session": {"type": "live", "model": body["model"], **body["accept"]}},
+            {
+                # What the driver sends (drivers/gpt-live-sip/driver.go, accept).
+                "session": {
+                    "type": "live",
+                    "model": body["model"],
+                    "instructions": body["accept"]["instructions"],
+                    "audio": {"output": {"voice": body["accept"]["voice"]}},
+                    "delegation": {"type": "client"},
+                }
+            },
         )
         return httpx.Response(200, json={"status": "active"})
 
@@ -91,12 +110,18 @@ class _Pod:
 
 
 @pytest_asyncio.fixture
-async def desk(db, monkeypatch):  # noqa: F811
+async def gateway():
+    fake = await FakeAudioGateway(api_key=KEY).start()
+    yield fake
+    await fake.stop()
+
+
+@pytest_asyncio.fixture
+async def desk(db, gateway, monkeypatch):  # noqa: F811
     """A live automation on a gateway's line in the owner's project, and the
     application in front of it."""
     monkeypatch.setenv("EXPERTS_DB_ENABLED", "false")
     monkeypatch.delenv("DEV_MODE", raising=False)
-    gateway = await FakeAudioGateway(api_key=KEY).start()
     pod = _Pod(gateway)
     monkeypatch.setattr(
         live_composition,
@@ -143,7 +168,7 @@ async def desk(db, monkeypatch):  # noqa: F811
             token_hash=hashlib.sha256(value.encode()).hexdigest(),
             token_prefix=value[:7],
             last_four=value[-4:],
-            scopes=list(scopes or ("admin",)),
+            scopes=list(scopes or ("live:start",)),
         )
         return {"Authorization": f"Bearer {value}"}
 
@@ -248,7 +273,6 @@ async def desk(db, monkeypatch):  # noqa: F811
             made=made,
         )
     await app.state.resources.live_tasks.drain()
-    await gateway.stop()
 
 
 def _code(response: httpx.Response) -> str:
@@ -300,6 +324,9 @@ class TestStart:
     async def test_the_briefing_reaches_the_voice_and_only_the_voice(self, desk):
         answer = (await desk.start(briefing=BRIEFING)).json()
         [handoff] = desk.pod.handoffs
+        # The place taken at the start is the one the accept uses.
+        [create] = desk.gateway.creates
+        assert create["model"] == handoff["model"] == VOICE
         text = handoff["accept"]["instructions"]
         first, second = BRIEFING.splitlines()
         assert f"> {first}\n> {second}\n\n## Date and time" in text
@@ -402,10 +429,43 @@ class TestRights:
         response = await desk.start(who=await desk.token(admin, "admin"))
         assert response.status_code == 201, response.text
 
+    @pytest.mark.asyncio
+    async def test_the_scope_opens_this_route_and_nothing_else(self, desk):
+        only = await desk.token(desk.owner, "live:start")
+        jobs = await desk.token(desk.owner, "jobs:write", "jobs:read")
+        refused = await desk.start(who=jobs)
+        assert refused.status_code == 403
+        assert "live:start" in refused.json()["detail"]
+        assert (await desk.made()).jobs == 0
+
+        started = await desk.start(who=only)
+        assert started.status_code == 201, started.text
+        job = started.json()["job_id"]
+        base = f"/api/automations/{desk.automation}"
+        for method, path, body in (
+            ("GET", "/api/automations", None),
+            ("GET", base, None),
+            ("PATCH", base, {"name": "another"}),
+            ("DELETE", base, None),
+            ("POST", f"{base}/run-now", None),
+            ("POST", f"{base}/pause", None),
+            ("GET", f"{base}/runs", None),
+            ("GET", f"/api/jobs/{job}", None),
+            ("GET", f"/api/jobs/{job}/live-sessions", None),
+            ("PUT", f"/api/jobs/{job}/cancel", None),
+            ("DELETE", f"/api/jobs/{job}", None),
+            ("POST", "/api/jobs", {"description": "x"}),
+        ):
+            response = await desk.client.request(method, path, headers=only, json=body)
+            assert response.status_code == 403, (method, path, response.text)
+            assert "Insufficient token scope" in response.json()["detail"]
+        assert await desk.db.get_job(job) is not None
+
 
 class TestRefusedBeforeAJobExists:
-    async def _nothing_made(self, desk, *, fires: int = 0) -> None:
-        assert vars(await desk.made()) == {"jobs": 0, "sessions": 0, "fires": fires}
+    async def _nothing_made(self, desk) -> None:
+        """Not even one of the day's runs is used up."""
+        assert vars(await desk.made()) == {"jobs": 0, "sessions": 0, "fires": 0}
         assert desk.pod.handoffs == []
 
     @pytest.mark.asyncio
@@ -446,17 +506,43 @@ class TestRefusedBeforeAJobExists:
         await self._nothing_made(desk)
 
     @pytest.mark.asyncio
-    async def test_the_daily_limit(self, desk):
+    async def test_the_gateway_does_not_have_the_lines_voice(self, desk):
+        desk.gateway.voices = {"another-voice"}
+        refused = await desk.start()
+        assert (refused.status_code, _code(refused)) == (409, "no_live_voice_model")
+        await self._nothing_made(desk)
+
+    @pytest.mark.asyncio
+    async def test_the_daily_limit_counts_talks_and_not_attempts(self, desk):
+        """A display that tries again while the voice is in use does not use up
+        the day; a start above the limit leaves nothing behind."""
         automation = await desk.new_automation(await desk.line(), max_fires_per_day=1)
+        desk.gateway.mode = "busy"
+        assert _code(await desk.start(automation)) == "busy"
+        desk.gateway.mode = "socket"
         assert (await desk.start(automation)).status_code == 201
         refused = await desk.start(automation)
         assert (refused.status_code, _code(refused)) == (409, "fire_limit")
         assert "daily limit of 1 " in refused.json()["detail"]["message"]
-        assert len(desk.gateway.creates) == 1
+        assert desk.gateway.ringing() == []
         made = await desk.made()
         assert (made.jobs, made.sessions) == (1, 1)
         row = await desk.db.get_automation(automation)
+        assert row["fires_today_count"] == 1
         assert row["last_status"] == "refused: daily fire limit reached"
+
+    @pytest.mark.asyncio
+    async def test_the_daily_limit_with_two_starts_at_the_same_moment(self, desk):
+        automation = await desk.new_automation(await desk.line(), max_fires_per_day=1)
+        who = await desk.token(desk.owner)
+        answers = await asyncio.gather(
+            *(desk.start(automation, who=who, key=key) for key in ("a", "b", "c"))
+        )
+        assert sorted(answer.status_code for answer in answers) == [201, 409, 409]
+        assert {_code(a) for a in answers if a.status_code == 409} == {"fire_limit"}
+        assert desk.gateway.ringing() == []
+        made = await desk.made()
+        assert (made.jobs, made.sessions) == (1, 1)
 
     @pytest.mark.parametrize(
         "mode, status, code",
@@ -471,7 +557,7 @@ class TestRefusedBeforeAJobExists:
         desk.gateway.mode = mode
         refused = await desk.start()
         assert (refused.status_code, _code(refused)) == (status, code)
-        await self._nothing_made(desk, fires=1)
+        await self._nothing_made(desk)
         message = refused.json()["detail"]["message"]
         assert "tts" not in message
         row = await desk.db.get_automation(desk.automation)
@@ -486,7 +572,7 @@ class TestRefusedBeforeAJobExists:
         await desk.gateway.stop()
         refused = await desk.start()
         assert (refused.status_code, _code(refused)) == (503, "gateway_unreachable")
-        await self._nothing_made(desk, fires=2)
+        await self._nothing_made(desk)
 
     @pytest.mark.asyncio
     async def test_a_gpt_live_line_asks_for_an_offer_before_anything_is_made(
@@ -530,6 +616,60 @@ class TestHandoffFailed:
         session = await desk.store.get(detail["session_id"])
         assert session["status"] == "failed"
         assert str(session["job_id"]) == detail["job_id"]
+
+    @pytest.mark.parametrize("reported_first", [False, True])
+    @pytest.mark.asyncio
+    async def test_a_voice_that_filled_up_in_between_is_busy_and_no_riddle(
+        self, desk, reported_first
+    ):
+        """Another talk took the last place between the request and the
+        accept. Either the handoff records it or the pod's report is quicker."""
+
+        async def report(session_id: str) -> None:
+            await desk.store.transition(
+                session_id, "failed", error="accept failed: HTTP 409 busy"
+            )
+
+        desk.pod.busy = True
+        desk.pod.report = report if reported_first else None
+        who = await desk.token(desk.owner)
+        refused = await desk.start(who=who, key="tap")
+        assert (refused.status_code, _code(refused)) == (409, "busy")
+        detail = refused.json()["detail"]
+        assert detail["message"].startswith("This voice is in use")
+        session = await desk.store.get(detail["session_id"])
+        assert str(session["job_id"]) == detail["job_id"]
+        assert session["error"].endswith("HTTP 409 busy")
+        # The same request again is the same answer, not a second job.
+        assert (await desk.start(who=who, key="tap")).json() == refused.json()
+        assert (await desk.made()).jobs == 1
+
+    @pytest.mark.parametrize("on_the_job", [False, True])
+    @pytest.mark.asyncio
+    async def test_a_talk_that_was_turned_away_is_never_a_start(self, desk, on_the_job):
+        """The pod reports ``rejected``. A page that got 201 for it would wait
+        in front of a dead talk."""
+        reason = "The voice of the night desk was switched off"
+
+        async def report(session_id: str) -> None:
+            error = None if on_the_job else reason
+            await desk.store.transition(session_id, "rejected", error=error)
+            if on_the_job:
+                session = await desk.store.get(session_id)
+                async with desk.db.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE jobs SET error_message=$2 WHERE id=$1",
+                        session["job_id"],
+                        reason,
+                    )
+
+        desk.pod.busy = True
+        desk.pod.report = report
+        who = await desk.token(desk.owner)
+        refused = await desk.start(who=who, key="tap")
+        assert (refused.status_code, _code(refused)) == (502, "handoff_failed")
+        assert reason in refused.json()["detail"]["message"]
+        assert (await desk.start(who=who, key="tap")).json() == refused.json()
 
 
 class TestIdempotencyKey:
@@ -628,6 +768,38 @@ class TestTwoCopiesOfTheOrchestrator:
         assert again.json() == first.json()
         assert vars(await desk.made()) == {"jobs": 1, "sessions": 1, "fires": 1}
         assert len(desk.pod.handoffs) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_slower_one_does_not_end_the_last_talk_of_the_day(self, desk):
+        """Both copies got the same session from the gateway, and the day has
+        one run left. The slower one finds no run, and must not turn away the
+        session: it is the faster one's talk."""
+        automation = await desk.new_automation(await desk.line(), max_fires_per_day=1)
+        who = {**await desk.token(desk.owner), "Idempotency-Key": "tap"}
+        path = f"/api/automations/{automation}/live-sessions"
+        desk.gateway.together = asyncio.Barrier(2)
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=desk.orchestrator()),
+                base_url="http://srw.test",
+            ) as second,
+            asyncio.timeout(30),
+        ):
+            both = asyncio.gather(
+                desk.client.post(path, headers=who), second.post(path, headers=who)
+            )
+            while len(desk.gateway.creates) < 2:
+                await asyncio.sleep(0.01)
+            # The slower one asks again for the first one's answer.
+            desk.gateway.together = None
+            first, again = await both
+        assert first.status_code == again.status_code == 201, first.text + again.text
+        assert again.json() == first.json()
+        session = await desk.store.get(first.json()["session_id"])
+        assert session["status"] == "active"
+        [at_the_gateway] = desk.gateway.sessions.values()
+        assert at_the_gateway.status == "accepted"
+        assert vars(await desk.made()) == {"jobs": 1, "sessions": 1, "fires": 1}
 
 
 class TestADroppedRequest:

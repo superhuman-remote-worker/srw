@@ -2119,7 +2119,7 @@ describe('DatasourceListComponent bespoke and generic forms', () => {
 
   it('uses the installed live SIP driver and submits its generated model/config/secret fields', () => {
     const driver: ConnectorDriver = {...IMAGE_DRIVER, name: 'srw.gpt-live-sip/v1',
-      legacy_type: 'gpt_live_sip', title: 'Phone line (GPT-Live over SIP)', legacy_connection_url: 'forbidden',
+      legacy_type: 'gpt_live_sip', title: 'Voice line', legacy_connection_url: 'forbidden',
       config_schema: {type: 'object', required: ['model'], properties: {
         model: {type: 'string', 'x-srw-model-capability': 'live_voice'},
       }}};

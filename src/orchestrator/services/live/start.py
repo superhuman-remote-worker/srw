@@ -8,8 +8,8 @@ session that rings, records it and admits the automation's job
 webhook). The page gets the address and the ticket it connects its sound with.
 
 Everything that can be known before a job exists is refused before one exists.
-From the counted fire to the handoff the work is a task of its own: a request
-that is dropped does not stop it between the job and the handoff.
+From the gateway's session to the handoff the work is a task of its own: a
+request that is dropped does not stop it between the job and the handoff.
 
 A line whose model is GPT-Live has no gateway: its page talks to OpenAI directly
 and must send its connection's ``offer`` (§4.15). That way is not built yet; the
@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Mapping
@@ -30,6 +31,7 @@ from fastapi import HTTPException
 
 from orchestrator.services.live.exchange import LivePinnedEndpoint, live_engine
 from orchestrator.services.live.gateway import (
+    BUSY_MESSAGE,
     TRANSPORT,
     GatewayRefused,
     OpenedSession,
@@ -42,7 +44,7 @@ from orchestrator.services.live.inbound import (
 )
 from orchestrator.services.live.instructions import is_gpt_live
 from orchestrator.services.live.pods import pod_endpoint
-from shared.runtime.live.contract import SessionStatus
+from shared.runtime.live.contract import SessionStatus, refused_as_busy
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,8 @@ class PageStart:
 @dataclass(frozen=True)
 class _Line:
     connector: dict[str, Any]
+    #: The model the pod's accept will name (``admission.handoff_body``).
+    model: str
     engine: dict[str, Any] = field(repr=False)
 
 
@@ -165,7 +169,7 @@ async def _ready_line(
             f"The line's live voice model {model!r} is missing, switched off or has "
             "no key (Admin → Models).",
         )
-    return _Line(connector=connector, engine=engine)
+    return _Line(connector=connector, model=model, engine=engine)
 
 
 def _session_id_for(automation_id: str, caller_id: str, key: str) -> str:
@@ -190,13 +194,28 @@ def _answer(job_id: Any, session_id: Any, opened: OpenedSession) -> dict[str, An
     }
 
 
-def _handoff_failed(session: Mapping[str, Any]) -> HTTPException:
+#: How a talk with a job ends that never began. Which of the two depends on who
+#: records it first: the handoff, or the pod's own report.
+_NOT_TAKEN = frozenset({SessionStatus.FAILED, SessionStatus.REJECTED})
+
+
+async def _not_taken(db: Any, session: Mapping[str, Any]) -> HTTPException:
+    """The job exists, and the voice did not take the talk."""
+    ids = {"job_id": str(session["job_id"]), "session_id": str(session["id"])}
+    error = str(session.get("error") or "")
+    if not error:
+        # A talk SRW turned away itself: the reason is on its job.
+        job = await db.get_job(ids["job_id"]) or {}
+        error = str(job.get("error_message") or "")
+    if refused_as_busy(error):
+        # Another talk took the last place between the request and the accept.
+        return _refusal(409, "busy", BUSY_MESSAGE, **ids)
+    reason = re.sub(r"^(?:handoff|accept) failed:\s*", "", error)
     return _refusal(
         502,
         "handoff_failed",
-        f"The talk could not start: {session.get('error') or 'its handoff failed'}",
-        job_id=str(session["job_id"]),
-        session_id=str(session["id"]),
+        f"The talk could not start: {reason or 'its line did not take it'}",
+        **ids,
     )
 
 
@@ -225,17 +244,34 @@ async def _answer_again(
             + (f" ({reason})" if reason else "")
             + ". Send a new key to start one.",
         )
-    if session["status"] == SessionStatus.FAILED:
-        raise _handoff_failed(session)
+    if session["status"] in _NOT_TAKEN:
+        raise await _not_taken(dependencies.inbound.db, session)
     if session["status"] != SessionStatus.ACTIVE:
         raise _refusal(409, "live_session_over", "The talk with this key is over")
     try:
         opened = await dependencies.gateway.open_session(
-            line.engine, session_id=session["provider_session_id"]
+            line.engine, model=line.model, session_id=session["provider_session_id"]
         )
     except GatewayRefused as exc:
         raise _refusal(exc.status, exc.code, str(exc)) from None
     return _answer(session["job_id"], session["id"], opened)
+
+
+class _DaySpent(Exception):
+    """``max_fires_per_day`` is reached: undoes the session's row."""
+
+
+async def _turn_away(
+    line: _Line, opened: OpenedSession, dependencies: LiveStartDependencies
+) -> None:
+    """Free the session's place at once. When that fails, the gateway ends it
+    itself: it lets nobody ring for long."""
+    try:
+        await dependencies.gateway.turn_away(line.engine, opened.session_id)
+    except GatewayRefused as exc:
+        logger.warning(
+            "Live session %s not turned away at its gateway: %s", opened.session_id, exc
+        )
 
 
 async def _start(
@@ -255,7 +291,35 @@ async def _start(
             earlier = await sessions.find(conn, connector_id, wanted_id)
         if earlier is not None:
             return await _answer_again(earlier, line, dependencies)
-    if not await db.claim_live_automation_fire(automation_id):
+    try:
+        opened = await dependencies.gateway.open_session(
+            line.engine, model=line.model, session_id=wanted_id
+        )
+    except GatewayRefused as exc:
+        await db.record_live_automation_fire(
+            automation_id, job_id=None, status=f"refused: {exc}"
+        )
+        raise _refusal(exc.status, exc.code, str(exc)) from None
+    # After the gateway's answer: a start it refused is none of the day's runs.
+    # The row says who was first with this session, and only the first claims a
+    # run: both or neither, so a repeat never ends the talk of the request
+    # before it.
+    try:
+        async with db.transaction_scope() as conn:
+            session = await sessions.create_session(
+                conn,
+                connector_id=connector_id,
+                provider_session_id=opened.session_id,
+                origin="api",
+                transport=TRANSPORT,
+                metadata={"place": start.place, "started_by": caller_id},
+            )
+            if session is None:
+                earlier = await sessions.find(conn, connector_id, opened.session_id)
+            elif not await db.claim_live_automation_fire(automation_id):
+                raise _DaySpent
+    except _DaySpent:
+        await _turn_away(line, opened, dependencies)
         await db.record_live_automation_fire(
             automation_id, job_id=None, status="refused: daily fire limit reached"
         )
@@ -265,27 +329,7 @@ async def _start(
             "The automation reached its daily limit of "
             f"{int(automation.get('max_fires_per_day') or 0)} runs. Raise the limit "
             "(max_fires_per_day) or try again tomorrow.",
-        )
-    try:
-        opened = await dependencies.gateway.open_session(
-            line.engine, session_id=wanted_id
-        )
-    except GatewayRefused as exc:
-        await db.record_live_automation_fire(
-            automation_id, job_id=None, status=f"refused: {exc}"
-        )
-        raise _refusal(exc.status, exc.code, str(exc)) from None
-    async with db.acquire() as conn:
-        session = await sessions.create_session(
-            conn,
-            connector_id=connector_id,
-            provider_session_id=opened.session_id,
-            origin="api",
-            transport=TRANSPORT,
-            metadata={"place": start.place, "started_by": caller_id},
-        )
-        if session is None:
-            earlier = await sessions.find(conn, connector_id, opened.session_id)
+        ) from None
     if session is None:
         return await _answer_again(earlier, line, dependencies)
     if start.briefing:
@@ -299,10 +343,11 @@ async def _start(
     if admitted.job is None:
         raise admitted.refusal or HTTPException(500, "The talk could not be started")
     handed = admitted.job.get("live_session") or {}
-    if handed.get("status") == SessionStatus.FAILED:
-        raise _handoff_failed(
+    if handed.get("status") in _NOT_TAKEN:
+        raise await _not_taken(
+            db,
             await sessions.get(session["id"])
-            or {**session, "job_id": admitted.job["id"]}
+            or {**session, "job_id": admitted.job["id"]},
         )
     return _answer(admitted.job["id"], session["id"], opened)
 

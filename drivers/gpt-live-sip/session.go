@@ -110,9 +110,11 @@ type session struct {
 	assistantSpeech int
 	greetWake       chan struct{}
 	// The quiet-line watch's inputs: when the line last had speech, a
-	// delegation or an append; the delegations the back office has answered;
+	// delegation or an append (at first the accept); when the sideband that
+	// reports them was attached; the delegations the back office has answered;
 	// nudges since the caller last spoke, and nudges in the call (their ids).
 	lastActivity time.Time
+	wsSince      time.Time
 	answered     map[string]bool
 	nudges       int
 	nudgeSeq     int
@@ -140,6 +142,7 @@ func (s *session) setWS(w *websocket) bool {
 		return false
 	}
 	s.ws = w
+	s.wsSince = s.d.clock.Now()
 	s.wakeGreeter()
 	return true
 }
@@ -497,6 +500,10 @@ func (s *session) handleEvent(raw map[string]any) {
 		if n, ok := e["usage_seconds"].(float64); ok {
 			s.view.UsageSeconds = &n
 		}
+		if s.sent[s.idleHangupID()] {
+			// The engine calls this driver's hang-up close_requested.
+			e["reason"] = "idle"
+		}
 		reason := str(e["reason"])
 		now := s.d.clock.Now()
 		s.view.Status = "ended"
@@ -597,8 +604,9 @@ func (s *session) monitor() {
 		maxID := "srw_max_duration_" + s.h.SessionID
 		hangup := !now.Before(deadline) && !s.sent[maxID]
 		w := s.ws
+		idle := !hangup && s.idleHangupDue(now)
 		nudgeID := ""
-		if w != nil && s.nudgeDue(now) {
+		if w != nil && !idle && s.nudgeDue(now) {
 			nudgeID = "srw_idle_" + s.h.SessionID + "_" + strconv.Itoa(s.nudgeSeq+1)
 		}
 		pending := []string{}
@@ -612,20 +620,10 @@ func (s *session) monitor() {
 		}
 		s.mu.Unlock()
 		if hangup {
-			s.actionMu.Lock()
-			s.mu.Lock()
-			active := s.active()
-			s.mu.Unlock()
-			if active {
-				c, err := s.d.x.getCredential(s.ctx)
-				if err == nil && enginePost(s.ctx, s.d.client, c, s.h.ProviderID, "hangup", nil) == nil {
-					s.mu.Lock()
-					s.sent[maxID] = true
-					s.journal.row(map[string]any{"event_id": maxID, "kind": "hangup", "speaker": "recorder", "payload": map[string]any{"reason": "max_duration"}})
-					s.mu.Unlock()
-				}
-			}
-			s.actionMu.Unlock()
+			s.hangUp(maxID, "max_duration", nil)
+		}
+		if idle && s.hangUp(s.idleHangupID(), "idle", s.idleHangupDue) {
+			s.d.log("idle_hangup", map[string]any{"session_id": s.h.SessionID})
 		}
 		for _, id := range pending {
 			if s.sendRecorder(w, "commentary", s.h.Texts.Fallback, id, "srw_fallback_"+s.h.SessionID+"_"+id) != nil {
@@ -637,6 +635,57 @@ func (s *session) monitor() {
 			s.nudge(w, nudgeID)
 		}
 	}
+}
+
+// hangUp ends the call at the engine and journals why. still, when given, is
+// asked again under the locks: the line may have come alive since the tick. A
+// refused hang-up is tried again at the next tick.
+func (s *session) hangUp(id, reason string, still func(time.Time) bool) bool {
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+	s.mu.Lock()
+	wanted := s.active() && (still == nil || still(s.d.clock.Now()))
+	s.mu.Unlock()
+	if !wanted {
+		return false
+	}
+	c, err := s.d.x.getCredential(s.ctx)
+	if err != nil || enginePost(s.ctx, s.d.client, c, s.h.ProviderID, "hangup", nil) != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sent[id] = true
+	s.journal.row(map[string]any{"event_id": id, "kind": "hangup", "speaker": "recorder", "payload": map[string]any{"reason": reason}})
+	return true
+}
+func (s *session) idleHangupID() string { return "srw_idle_hangup_" + s.h.SessionID }
+
+// idleHangupDue reports, under s.mu, whether the line has been quiet for
+// idle_hangup_s with no question open. Unlike a nudge it needs no speech
+// before: a line nobody ever used ends too, counted from its greeting. A nudge
+// and the voice's words after it start the silence again, so the nudges come
+// first when they are due earlier. Open is the latest delegation without an
+// answer: its answer covers the ones before it, as the job reads them. After
+// an adoption nothing is due until the line shows a sign of life, because this
+// process does not know the questions asked before.
+func (s *session) idleHangupDue(now time.Time) bool {
+	limit := s.d.cfg.idleHangup
+	if limit <= 0 || s.ws == nil || s.lastActivity.IsZero() || s.sent[s.idleHangupID()] || s.sent["srw_max_duration_"+s.h.SessionID] {
+		return false
+	}
+	if strings.TrimSpace(s.h.Greeting) != "" && !s.sent["srw_greeting_"+s.h.SessionID] {
+		return false
+	}
+	if n := len(s.delegationOrder); n > 0 && !s.answered[s.delegationOrder[n-1]] {
+		return false
+	}
+	since := s.lastActivity
+	if s.wsSince.After(since) {
+		// What was said while the sideband was down is unknown.
+		since = s.wsSince
+	}
+	return now.Sub(since) >= limit
 }
 
 // nudgeDue reports, under s.mu, whether the line has been quiet long enough

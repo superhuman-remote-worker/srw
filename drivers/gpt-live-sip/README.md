@@ -41,9 +41,7 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
   If no assistant transcript arrives within `greeting_retry_ms` (default 2500;
   0 turns the retry off), the driver re-sends the same text once, as
   `srw_greeting_retry_{session}`, on the same sideband. Both settings are
-  optional `connector.config` keys (delay 0..10000, retry 0..30000). The
-  orchestrator's phone-line schema does not offer them yet, so lines run the
-  defaults.
+  optional `connector.config` keys (delay 0..10000, retry 0..30000).
 - The greeting goes out at most once per session, and so does the retry. A
   reconnect or adoption never greets again: adoption restores
   `sent_event_ids`. If the sideband changes during the retry window, the retry
@@ -63,6 +61,24 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
   caller speaks again. Both are optional `connector.config` keys; an empty
   `idle_instruction` (an older orchestrator) sends nothing. Log event:
   `idle_nudge_sent` (`nudge`, the count since the caller last spoke).
+- The end after silence: with `idle_hangup_s` set (0..600; default 0, never),
+  the driver hangs up once nothing has happened on the line for that long and
+  no question is open. It journals `srw_idle_hangup_{session}` with
+  `{"reason": "idle"}`, and the session's close reason is `idle` (`raw_reason`
+  keeps the engine's word). A refused hang-up is tried again. Beside the nudge:
+  - A nudge counts as something that happens, and so do the voice's words after
+    it. A shorter `idle_nudge_ms` therefore asks first, up to `idle_nudge_max`
+    times, and the time runs from the last of them. If both fall due at once,
+    the line hangs up without asking.
+  - It does not need the voice to have spoken. A line nobody uses ends too,
+    counted from the greeting (or from the accept without one), never before
+    the greeting went out.
+  - The latest delegation decides whether a question is open: the job answers
+    earlier ones together with it. The nudge still waits for every delegation.
+  - After a sideband reconnect the time starts again. After an adoption it
+    starts with the first sign of life, because the new process does not know
+    which questions are open.
+  Log event: `idle_hangup`.
 - The 8 MiB WebSocket limit and 1 MiB exchange limit conflict for oversized
   individual journal rows. Such a row becomes a `kind: error` row with code
   `journal_event_too_large`, original kind, serialized byte size, and SHA-256

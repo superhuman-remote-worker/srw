@@ -791,8 +791,8 @@
       "liveConnectors": "Live-Connectors",
       "primaryConnector": "Primärer Connector",
       "additionalConnectors": "Weitere Connectors (optional)",
-      "noLiveConnectors": "Keine verfügbaren Live-Connectors. Unter Connectors eine Telefonleitung hinzufügen.",
-      "noLiveConnectorsChooseProject": "Keine verfügbaren Live-Connectors. Telefonleitungen eines Projekts erscheinen, sobald Sie oben dieses Projekt auswählen.",
+      "noLiveConnectors": "Keine verfügbaren Live-Connectors. Unter Connectors eine Sprachleitung hinzufügen.",
+      "noLiveConnectorsChooseProject": "Keine verfügbaren Live-Connectors. Sprachleitungen eines Projekts erscheinen, sobald Sie oben dieses Projekt auswählen.",
       "liveConnectorRequired": "Einen primären Live-Connector auswählen.",
       "project": "Projekt",
       "noProject": "Kein Projekt",
@@ -961,7 +961,9 @@
         "expired": "Zeitlimit des Telefonats erreicht",
         "content": "Telefonat nach dem Gespräch beendet",
         "connection_lost": "Verbindung verloren",
-        "recorder_lost": "Gesprächsaufzeichnung getrennt"
+        "recorder_lost": "Gesprächsaufzeichnung getrennt",
+        "idle": "Beendet, weil niemand mehr sprach",
+        "voice_failed": "Die Stimme ist ausgefallen"
       },
       "connector": "Connector",
       "usage": "Nutzung: {{seconds}} s"
@@ -999,6 +1001,7 @@
     },
     "title": "Aufträge",
     "confirmDelete": "Diesen Job endgültig löschen? Ein vorhandener Backlog-Ticket-Anspruch bleibt bestehen und wird nicht erneut freigegeben.",
+    "confirmDeleteHint": "Was in den Gesprächen des Jobs gesagt wurde, wird mit ihm gelöscht, und ein noch laufendes Gespräch endet. Es bleiben: die Kosten der Gespräche (ohne Worte), die Kopie im Audit-Speicher, Datenbank-Backups bis zu ihrem Ablauf sowie Notizen und Erinnerungen, die der Job geschrieben hat.",
     "confirmCancel": "Diesen Job abbrechen?",
     "confirmCancelHint": "Sie können ihn später von einem Checkpoint fortsetzen.",
     "confirmCancelDismiss": "Weiterlaufen lassen",
@@ -1892,6 +1895,7 @@
       "scopes": {
         "jobsRead": "Jobs, Projekte und Audit-Trail einsehen; Manifeste validieren, als Vorschau prüfen und exportieren.",
         "jobsWrite": "Jobs erstellen, abbrechen, fortsetzen; Nachrichten senden; Dateien anhängen.",
+        "liveStart": "Ein Gespräch mit einer Live-Automation starten, die Sie ausführen dürfen. Erlaubt sonst nichts.",
         "chatRead": "Sitzungen und ihren Nachrichtenverlauf lesen.",
         "chatWrite": "Sitzungen erstellen, Nachrichten senden, Slash-Befehle ausführen.",
         "knowledgeRead": "Wissen durchsuchen, Quellen und Zitate auflisten.",
@@ -4032,7 +4036,7 @@
       "cloud_folder": "Cloud-Ordner",
       "cloud_folder_checkout": "Ordner-Checkout",
       "cloud_outbox": "Outbox",
-      "gpt_live_sip": "Telefonleitung (GPT-Live über SIP)"
+      "gpt_live_sip": "Sprachleitung"
     },
     "platform": {
       "kind": {
@@ -5598,6 +5602,7 @@
       "workspace_retirement_unavailable": "Diese Installation kann den Arbeitsbereich des Jobs nicht ersetzen.",
       "job_workspace_kept": "Dieser Job hält seinen Arbeitsbereich noch. Brich den Job zuerst ab; gelöscht werden kann er, sobald sein Arbeitsbereich freigegeben ist, etwa eine Minute später.",
       "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuchen Sie das Löschen in einer Minute noch einmal.",
+      "live_talk_running": "Das Gespräch des Jobs läuft noch und ließ sich nicht beenden. Beenden Sie das Gespräch oder versuchen Sie das Löschen in einigen Minuten noch einmal.",
       "staging_missing": "Der bereitgestellte Inhalt ist im Speicher nicht mehr vorhanden und kann daher nicht übernommen werden. Stellen Sie die Änderungen erneut bereit und prüfen Sie sie noch einmal.",
       "invalid_epoch": "Diese Prüfung ist veraltet. Laden Sie sie neu und entscheiden Sie erneut.",
       "completion_parked": "Der letzte Bericht dieses Jobs konnte nicht verarbeitet werden und wartet auf einen Administrator. Der Job lässt sich fortsetzen, sobald ein Administrator den Bericht wieder freigibt oder auflöst.",
@@ -6393,6 +6398,88 @@
         "asleepBare": "schläft",
         "held": "zurückgestellt"
       }
+    }
+  },
+  "liveTalk": {
+    "title": "Live-Gespräch",
+    "call": "Anrufen",
+    "callHint": "Mit diesem KI-Assistenten im Browser sprechen",
+    "oneAtATime": "Es läuft bereits ein Gespräch. Beenden Sie es zuerst.",
+    "assistant": "KI-Assistent",
+    "you": "Sie",
+    "notice": "Sie sprechen mit einem KI-Assistenten. SRW speichert ein Transkript des Gesprächs beim Job, aber keinen Ton.",
+    "state": {
+      "connecting": "Verbinden…",
+      "listening": "Hört zu",
+      "thinking": "Denkt nach",
+      "speaking": "Spricht",
+      "muted": "Ihr Mikrofon ist aus"
+    },
+    "connected": "Das Gespräch ist offen",
+    "mute": "Stummschalten",
+    "unmute": "Mikrofon einschalten",
+    "interrupt": "Unterbrechen",
+    "end": "Beenden",
+    "cancel": "Abbrechen",
+    "showTranscript": "Transkript zeigen",
+    "hideTranscript": "Transkript schließen",
+    "transcriptEmpty": "Noch wurde nichts gesagt.",
+    "openJob": "Job öffnen",
+    "close": "Schließen",
+    "ended": {
+      "ended_here": "Das Gespräch ist beendet.",
+      "remote_hangup": "Das Gespräch ist beendet.",
+      "unknown": "Das Gespräch ist beendet.",
+      "close_requested": "Der Assistent hat das Gespräch beendet.",
+      "expired": "Das Gespräch hat sein Zeitlimit erreicht.",
+      "idle": "Das Gespräch wurde beendet, weil niemand gesprochen hat.",
+      "voice_failed": "Das Gespräch wurde beendet, weil die Stimme ausgefallen ist.",
+      "connection_lost": "Die Verbindung wurde getrennt.",
+      "gateway_failed": "Das Gespräch wurde beendet, weil das Voice-Gateway ausgefallen ist.",
+      "already_connected": "Eine andere Seite hat dieses Gespräch übernommen."
+    },
+    "problem": {
+      "stage_failed": "Ein Teil der Stimme ist ausgefallen. Das Gespräch geht weiter; sagen Sie es noch einmal, wenn keine Antwort kommt.",
+      "microphone_lost": "Ihr Mikrofon ist weg. Der Assistent hört Sie nicht mehr.",
+      "unknown": "Etwas ist fehlgeschlagen. Das Gespräch geht weiter."
+    },
+    "failed": {
+      "unsupported": "Mit diesem Browser ist hier kein Gespräch möglich. Verwenden Sie einen aktuellen Browser und öffnen Sie das Cockpit über HTTPS.",
+      "microphone_refused": "Der Browser hat das Mikrofon nicht freigegeben. Erlauben Sie es für diese Seite und rufen Sie erneut an.",
+      "microphone_missing": "Es wurde kein Mikrofon gefunden.",
+      "microphone_busy": "Das Mikrofon ließ sich nicht öffnen. Vielleicht verwendet es ein anderes Programm.",
+      "audio_blocked": "Der Browser lässt diese Seite keinen Ton abspielen.",
+      "transport_unknown": "Diese Leitung verbindet sich auf eine Weise, die dieses Cockpit nicht kennt. Laden Sie die Seite neu und rufen Sie erneut an.",
+      "connection_failed": "Das Voice-Gateway war nicht erreichbar.",
+      "not_accepted": "Die Sprachleitung hat das Gespräch nicht angenommen. Versuchen Sie es gleich noch einmal.",
+      "ticket_refused": "Das Voice-Gateway hat dieses Gespräch nicht angenommen. Rufen Sie erneut an.",
+      "version_refused": "Das Voice-Gateway spricht eine andere Version als diese Seite. Laden Sie die Seite neu und rufen Sie erneut an.",
+      "already_connected": "Eine andere Seite hat dieses Gespräch bereits übernommen.",
+      "start_failed": "Das Gespräch konnte nicht gestartet werden."
+    },
+    "refused": {
+      "busy": "Diese Stimme wird gerade benutzt. Versuchen Sie es gleich noch einmal.",
+      "fire_limit": "Diese Automation hat ihr Tageslimit erreicht. Erhöhen Sie das Limit in ihren Einstellungen oder versuchen Sie es morgen wieder.",
+      "automation_paused": "Diese Automation ist pausiert. Aktivieren Sie sie, um sie anzurufen.",
+      "audio_socket_off": "Gespräche aus dem Browser sind in dieser Installation ausgeschaltet.",
+      "no_audio_socket": "Dieses Voice-Gateway nimmt keine Gespräche aus dem Browser an. Ein Administrator muss es aktualisieren oder das einschalten.",
+      "no_line": "Die Sprachleitung dieser Automation gibt es nicht mehr.",
+      "line_not_ready": "Die Sprachleitung ist noch nicht bereit. Versuchen Sie es gleich noch einmal.",
+      "no_live_voice_model": "Das Stimmmodell der Leitung fehlt oder ist ausgeschaltet. Ein Administrator kann es unter Admin → Modelle prüfen.",
+      "offer_required": "Die Stimme dieser Leitung lässt sich noch nicht aus dem Browser anrufen.",
+      "webrtc_unavailable": "Die Stimme dieser Leitung lässt sich noch nicht aus dem Browser anrufen.",
+      "gateway_unreachable": "Das Voice-Gateway hat nicht geantwortet. Versuchen Sie es gleich noch einmal.",
+      "live_start_running": "Der erste Versuch, dieses Gespräch zu starten, läuft noch. Versuchen Sie es gleich noch einmal.",
+      "idempotency_key_used": "Das Gespräch konnte nicht gestartet werden. Rufen Sie erneut an.",
+      "live_session_over": "Dieses Gespräch ist bereits beendet. Rufen Sie erneut an.",
+      "session_over": "Dieses Gespräch ist bereits beendet. Rufen Sie erneut an.",
+      "already_connected": "Eine andere Seite hat dieses Gespräch bereits übernommen.",
+      "gateway_refused": "Das Voice-Gateway hat den Schlüssel von SRW für diese Stimme nicht angenommen. Ein Administrator kann ihn unter Admin → Modelle prüfen.",
+      "gateway_failed": "Das Voice-Gateway ist ausgefallen. Versuchen Sie es gleich noch einmal.",
+      "stopping": "SRW startet gerade neu. Versuchen Sie es gleich noch einmal.",
+      "not_live": "Diese Automation nimmt keine Anrufe mehr an. Laden Sie die Seite neu.",
+      "model_not_allowed": "Das Stimmmodell der Leitung steht dem Besitzer dieser Automation nicht zur Verfügung.",
+      "handoff_failed": "Die Sprachleitung hat das Gespräch nicht angenommen. Näheres steht beim Job."
     }
   }
 }

@@ -1157,9 +1157,40 @@ class TestHandOff:
         row = await hand_off(_admission_for(sessions=sessions), {"id": JOB}, pod_client)
         assert row["status"] == "failed"
         sessions.transition.assert_awaited_once_with(
-            SESSION, SessionStatus.FAILED, error="handoff failed: pod busy"
+            SESSION, SessionStatus.FAILED, error="handoff failed: pod busy, HTTP 502"
         )
         sessions.note_admission.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("refusal", "reason"),
+        [
+            (
+                LivePodError(
+                    "engine request refused", status=401, code="invalid_api_key"
+                ),
+                "engine request refused, HTTP 401 invalid_api_key",
+            ),
+            (
+                LivePodError("HTTP 503", status=503, code="credential_unavailable"),
+                "HTTP 503 credential_unavailable",
+            ),
+            (LivePodError("The line's connector pod is not ready"),) * 2,
+        ],
+    )
+    async def test_the_session_keeps_the_status_of_a_refused_handoff(
+        self, refusal, reason
+    ):
+        """The job ends with it: a person reads which part refused, and why."""
+        sessions = _sessions((True, {"status": "failed"}))
+        await hand_off(
+            _admission_for(sessions=sessions),
+            {"id": JOB},
+            SimpleNamespace(handoff=AsyncMock(side_effect=refusal)),
+        )
+        sessions.transition.assert_awaited_once_with(
+            SESSION, SessionStatus.FAILED, error=f"handoff failed: {reason}"
+        )
 
     @pytest.mark.asyncio
     async def test_any_other_failure_also_fails_the_session(self):

@@ -42,6 +42,7 @@ from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
     _identity,
     db,
     desk,
+    gateway,
     pg,
 )
 
@@ -103,7 +104,7 @@ async def room(desk, monkeypatch):  # noqa: F811
     monkeypatch.setenv("EXPERTS_DB_ENABLED", "true")
     await _catalog(desk, SECOND)
     await _catalog(desk, GPT, params_json={"adapter": "openai-live"})
-    owner = await desk.token(desk.owner)
+    owner = await desk.token(desk.owner, "admin")
 
     async def stored(config: dict, *, by: str | None = None, **over) -> dict:
         return await desk.db.create_expert(

@@ -7,17 +7,27 @@ the same session to the job, its driver and the gateway.
 
 ``POST {api_base}/live/sessions``, with the line's own engine key:
 
-- request ``{"transport": {"type": "websocket"}}``, and ``"session_id"`` when the
-  caller sent an ``Idempotency-Key``: the id the session must get. The same id
-  again gets the same answer (the same ticket) while no page has connected, and
-  409 afterwards;
+- request ``{"transport": {"type": "websocket"}, "model"}``: the model the accept
+  will name, so that the session's place at that voice is taken now, before a job
+  exists. ``"session_id"`` when the caller sent an ``Idempotency-Key``: the id the
+  session must get. The same id again gets the same answer (the same ticket)
+  while no page has connected, and 409 afterwards;
 - answer 201 ``{"session_id", "url", "ticket", "version"}``;
 - 404: a gateway from before pages could talk, or one without the entry;
+- 400 ``model_not_found``: the gateway has no such voice;
 - 409: refused with a reason (``busy``: no free place at one of the voice's
   servers).
 
+A gateway without pages answers 404 whatever the request holds, and a field it
+does not know changes nothing at one that has them. OpenAI's own endpoint never
+gets this request: a GPT-Live line is refused before (``services/live/start.py``).
+
 The ticket opens the talk's sound to whoever has it: it goes to the page and
 nowhere else, no log, no row.
+
+``POST {api_base}/live/sessions/{id}/hangup`` ends a talk whose job is deleted
+(``services/live/retire.py``). OpenAI has the same path, so it ends a phone call
+on a GPT-Live line as well.
 """
 
 from __future__ import annotations
@@ -25,7 +35,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -34,6 +44,9 @@ logger = logging.getLogger(__name__)
 TRANSPORT = "websocket"
 #: A session that rings is made without touching a model, so it is quick.
 OPEN_TIMEOUT_SECONDS = 10.0
+HANG_UP_TIMEOUT_SECONDS = 5.0
+#: "Temporarily unavailable", what a refused phone call gets too.
+TURNED_AWAY_STATUS = 480
 
 BUSY_MESSAGE = "This voice is in use: every line of it is taken. Try again in a moment."
 
@@ -72,6 +85,13 @@ def _refused(response: httpx.Response) -> GatewayRefused:
             "Update the gateway, or turn its entry on "
             "(voiceGateway.audioSocket.enabled).",
         )
+    if response.status_code == 400 and code == "model_not_found":
+        return GatewayRefused(
+            409,
+            "no_live_voice_model",
+            "The voice gateway does not have the line's voice (Admin → Models "
+            "names one its configuration does not).",
+        )
     if response.status_code == 409:
         code = code if isinstance(code, str) and code else "busy"
         if code == "busy":
@@ -97,27 +117,16 @@ class VoiceGatewayClient:
         self._transport = transport
 
     async def open_session(
-        self, engine: dict[str, Any], *, session_id: str | None = None
+        self, engine: dict[str, Any], *, model: str, session_id: str | None = None
     ) -> OpenedSession:
         """A ringing session at the line's gateway (``engine`` is what
-        ``exchange.live_engine`` says of its model), or :class:`GatewayRefused`."""
-        body: dict[str, Any] = {"transport": {"type": TRANSPORT}}
+        ``exchange.live_engine`` says of ``model``), or :class:`GatewayRefused`."""
+        body: dict[str, Any] = {"transport": {"type": TRANSPORT}, "model": model}
         if session_id is not None:
             body["session_id"] = session_id
-        try:
-            async with httpx.AsyncClient(
-                timeout=OPEN_TIMEOUT_SECONDS, transport=self._transport
-            ) as client:
-                response = await client.post(
-                    f"{engine['api_base']}/live/sessions",
-                    json=body,
-                    headers={"Authorization": f"Bearer {engine['api_key']}"},
-                )
-        except httpx.HTTPError as exc:
-            logger.warning("The voice gateway did not answer (%s)", type(exc).__name__)
-            raise GatewayRefused(
-                503, "gateway_unreachable", "The voice gateway did not answer"
-            ) from None
+        response = await self._post(
+            engine, "/live/sessions", body, timeout=OPEN_TIMEOUT_SECONDS
+        )
         if response.status_code not in (200, 201):
             raise _refused(response)
         opened = _opened(response)
@@ -128,6 +137,57 @@ class VoiceGatewayClient:
                 "The voice gateway answered in a way this version does not know",
             )
         return opened
+
+    async def hang_up(self, engine: dict[str, Any], session_id: str) -> bool:
+        """End a session. ``True``: it was running until now; ``False``: the
+        engine has no such session that runs. :class:`GatewayRefused` when the
+        engine did not say."""
+        response = await self._post(
+            engine,
+            f"/live/sessions/{quote(session_id, safe='')}/hangup",
+            None,
+            timeout=HANG_UP_TIMEOUT_SECONDS,
+        )
+        if response.status_code in (404, 409, 410):
+            return False
+        if not response.is_success:
+            raise _refused(response)
+        return True
+
+    async def turn_away(self, engine: dict[str, Any], session_id: str) -> None:
+        """Refuse a session that still rings, so that it holds no place. An
+        engine hangs up only a talk that began (:meth:`hang_up`)."""
+        response = await self._post(
+            engine,
+            f"/live/sessions/{quote(session_id, safe='')}/reject",
+            {"status_code": TURNED_AWAY_STATUS},
+            timeout=HANG_UP_TIMEOUT_SECONDS,
+        )
+        if not response.is_success and response.status_code not in (404, 409, 410):
+            raise _refused(response)
+
+    async def _post(
+        self,
+        engine: dict[str, Any],
+        path: str,
+        body: dict[str, Any] | None,
+        *,
+        timeout: float,
+    ) -> httpx.Response:
+        try:
+            async with httpx.AsyncClient(
+                timeout=timeout, transport=self._transport
+            ) as client:
+                return await client.post(
+                    engine["api_base"] + path,
+                    json=body,
+                    headers={"Authorization": f"Bearer {engine['api_key']}"},
+                )
+        except httpx.HTTPError as exc:
+            logger.warning("The voice gateway did not answer (%s)", type(exc).__name__)
+            raise GatewayRefused(
+                503, "gateway_unreachable", "The voice gateway did not answer"
+            ) from None
 
 
 def _opened(response: httpx.Response) -> OpenedSession | None:

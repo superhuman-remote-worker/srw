@@ -210,8 +210,9 @@ class TestLiveSessionOfAManifestJob:
             "connector_id": LINE,
             "provider_session_id": "rtc_123",
         }
-        _sql, connector, provider_id, origin = db.conn.fetchrow.await_args.args
-        assert (connector, provider_id, origin) == (UUID(LINE), "rtc_123", "manifest")
+        _sql, *values = db.conn.fetchrow.await_args.args
+        # A phone call without details, as the table's own defaults say.
+        assert values == [UUID(LINE), "rtc_123", "manifest", "sip", "{}"]
 
     @pytest.mark.asyncio
     async def test_an_active_session_named_first_by_the_webhook_is_taken(self):

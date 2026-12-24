@@ -52,6 +52,8 @@ class FakeSession:
     forgotten: bool = False
     #: Journal status override (``ringing`` while the handoff is on its way).
     journal_status: Optional[str] = None
+    #: Why the session never started (the row's ``error``, status ``failed``).
+    error: Optional[str] = None
     stream_opens: int = 0
     #: Appends the pod has read but not answered yet: they wait for the gate.
     append_gate: Optional[asyncio.Event] = None
@@ -135,6 +137,47 @@ class FakeLivePod:
         session.status = "ended"
         session.close_reason = reason
         self.emit(sid, {"type": "closed", "reason": reason, "usage_seconds": 42.0})
+
+    def engine_error(self, sid: str, code: str, message: str, **kw: Any) -> str:
+        return self.emit(
+            sid,
+            {
+                "type": "error",
+                "code": code,
+                "message": message,
+                "error_type": "voice_error",
+            },
+            **kw,
+        )
+
+    def fail_voice(self, sid: str, message: str, *, stream_error: bool = True) -> None:
+        """The gateway ends a talk whose voice failed: an ``error``, then the
+        close, whose reason the pod does not know (``contract.go::parseEvent``).
+        ``stream_error=False``: only the journal has the ``error``."""
+        if stream_error:
+            self.engine_error(sid, "voice_failed", message)
+        else:
+            self.journal_row(
+                sid,
+                {
+                    "event_id": f"evt_{uuid.uuid4().hex[:12]}",
+                    "kind": "error",
+                    "text": message,
+                    "payload": {"code": "voice_failed", "type": "voice_error"},
+                },
+            )
+        session = self.sessions[sid]
+        session.status = "ended"
+        session.close_reason = "unknown"
+        self.emit(
+            sid,
+            {
+                "type": "closed",
+                "reason": "unknown",
+                "raw_reason": "voice_failed",
+                "usage_seconds": 42.0,
+            },
+        )
 
     def journal_row(self, sid: str, row: Dict[str, Any]) -> None:
         self._next_row += 1
@@ -317,6 +360,7 @@ class FakeLivePod:
                     "job_id": session.job_id,
                     "close_reason": session.close_reason,
                     "usage_seconds": 42.0 if status == "ended" else None,
+                    "error": session.error,
                 },
             }
         )
@@ -356,11 +400,21 @@ def _journal_row(event: Dict[str, Any]) -> Dict[str, Any]:
             "text": event["text"],
             "payload": {},
         }
+    if kind == "error":
+        return {
+            "event_id": event["event_id"],
+            "kind": "error",
+            "text": event["message"],
+            "payload": {"code": event["code"], "type": event.get("error_type")},
+        }
     if kind == "closed":
+        payload = {"reason": event["reason"]}
+        if event.get("raw_reason"):
+            payload["raw_reason"] = event["raw_reason"]
         return {
             "event_id": event["event_id"],
             "kind": "closed",
             "speaker": "system",
-            "payload": {"reason": event["reason"]},
+            "payload": payload,
         }
     return {"event_id": event["event_id"], "kind": "system", "payload": event}

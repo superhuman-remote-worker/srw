@@ -6163,6 +6163,9 @@ class PostgresDB:
                 await revoke_execution_leases(
                     conn, job_id=uuid_val, reason="job_deleted"
                 )
+                from orchestrator.services.live.store import delete_job_talks
+
+                await delete_job_talks(conn, uuid_val)
                 if prepared_stateless:
                     queue_result = await conn.execute(
                         "DELETE FROM run_queue "
@@ -57827,6 +57830,9 @@ class PostgresDB:
                         await revoke_connector_driver_identities(
                             conn, connector_id=str(uuid_val), reason="connector_deleted"
                         )
+                        from orchestrator.services.live.store import delete_line_talks
+
+                        await delete_line_talks(conn, uuid_val)
                     result = await conn.execute(
                         "DELETE FROM datasources WHERE id = $1",
                         uuid_val,

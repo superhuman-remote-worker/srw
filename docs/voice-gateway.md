@@ -30,14 +30,17 @@ caller ── PSTN ── your PBX ──SIP/RTP (LAN)──▶ Asterisk addon
   API the phone-line driver uses, so the driver, the jobs and the Cockpit work
   as with GPT-Live. Each of its **profiles** is one engine: `cascade` (voice
   activity detection and turn detection in the gateway; speech-to-text, a voice
-  LLM and text-to-speech over OpenAI-compatible HTTP), or `echo` and `scripted`
-  for tests.
+  LLM and text-to-speech over HTTP, each in OpenAI's format or another one the
+  stage's `api` names), or `echo` and `scripted` for tests.
 - The model servers are yours: a profile names their URLs, like any endpoint
   in the model catalog. They can run on a GPU node, another machine or a hosted
   service.
 
 Both components are off by default (`voiceGateway.enabled`, `asterisk.enabled`
 in the Helm values).
+
+A web page or a device can talk to the same voices without a phone: see
+[Talk from a page: the audio socket](#talk-from-a-page-the-audio-socket).
 
 ## Before you start
 
@@ -100,6 +103,107 @@ A stage that needs an API key reads it from a file: list the key under
 `voiceGateway.profileSecrets` and name `/run/srw-voice/profiles/<name>` as the
 stage's `api_key_file`.
 
+### Stages and their formats
+
+A profile has three stages: `stt` hears, `llm` is the talking model, `tts` is the
+voice. Each has a server of its own, on your hardware or hosted, and `api` names
+the format it speaks:
+
+| Stage | `api` | What it sends |
+|---|---|---|
+| `stt` | `openai-transcriptions` (default) | `POST {base_url}/audio/transcriptions` |
+| | `elevenlabs` | `POST {base_url}/speech-to-text` |
+| `llm` | `openai-chat` (the only one) | `POST {base_url}/chat/completions` |
+| `tts` | `openai-speech` (default) | `POST {base_url}/audio/speech` |
+| | `elevenlabs` | `POST {base_url}/text-to-speech/{voice}/stream` |
+
+The formats can be mixed. With the voice below, only the text of what is said
+goes to ElevenLabs; what the caller says stays with your own servers:
+
+```yaml
+tts:
+  api: elevenlabs
+  base_url: https://api.elevenlabs.io/v1
+  model: eleven_v4_turbo             # or eleven_flash_v2_5
+  voice: <voice id>
+  api_key_file: /run/srw-voice/profiles/elevenlabs
+```
+
+With recognition there too, the caller's voice also leaves your network:
+
+```yaml
+stt:
+  api: elevenlabs
+  base_url: https://api.elevenlabs.io/v1
+  model: scribe_v3
+  api_key_file: /run/srw-voice/profiles/elevenlabs
+  extra_body:
+    keyterms: [Seeblick, Tretlager]  # names and words it should know
+```
+
+A talking model at OpenAI takes `max_completion_tokens`, and its reasoning models
+refuse a temperature:
+
+```yaml
+llm:
+  base_url: https://api.openai.com/v1
+  model: <model>
+  api_key_file: /run/srw-voice/profiles/openai
+  max_tokens_field: max_completion_tokens
+  temperature: null
+```
+
+Settings of a stage:
+
+| Setting | Stage | Meaning |
+|---|---|---|
+| `base_url`, `model` | all | Required |
+| `api_key_file` | all | The file with the key |
+| `timeout_secs` | all | The longest the server may take to begin its answer, and then to go on with it; default 8 (0.5 to 60) |
+| `extra_body` | all | More fields for the request. They win over the gateway's own |
+| `prompt` | `stt` | Words the recognition should prefer. ElevenLabs has `extra_body.keyterms` instead |
+| `temperature`, `max_tokens` | `llm` | Default 0.3 and 300 |
+| `max_tokens_field` | `llm` | `max_tokens` (default) or `max_completion_tokens` |
+| `voice` | `tts` | The voice's name, at ElevenLabs its id |
+| `speed` | `tts` | 0.5 to 2, at ElevenLabs 0.7 to 1.2. Not sent when it is not set |
+| `sample_rate` | `tts` | The rate of the PCM sound. Default 24000, at ElevenLabs 16000 |
+| `response_format` | `tts` | `pcm` (default) or `wav`; ElevenLabs only `pcm` |
+
+- **`null` leaves a field out**: `temperature: null`, `max_tokens: null`, or a
+  field in `extra_body`, also one the gateway sends by itself
+  (`extra_body: {language_code: null}`).
+- **A list** in the `extra_body` of `stt` is sent as one form field per entry.
+- What a model is known not to take is not sent, and the log says so once. Today
+  that is the speed of `eleven_v4` models.
+
+### When a stage fails
+
+The caller hears it when a server gives no answer or a wrong one:
+
+- **One failed turn.** The voice says one short sentence ("I didn't catch that,
+  please say it again") and the talk goes on. Words of its own, such as the
+  greeting, it says again instead, and an answer of the back office is not lost.
+- **The same stage twice in a row**, or a failure that a second try cannot help
+  (a wrong key, an empty balance, an unknown model or voice): the talk ends. If
+  the voice still can, it says so first. SRW marks the job as failed.
+
+Each failure is in the job's journal and in the gateway's log with the stage and
+the status, for example `speech: 401` or `recognition: no answer`. A provider's
+own error text is written nowhere, because it can repeat the key.
+
+The two sentences follow the profile's `language`. To change them:
+
+```yaml
+cascade-gpu:
+  failed_turn: "Das habe ich gerade nicht verstanden, bitte noch einmal."
+  failed_talk: "Entschuldigung, es gibt eine Störung. Bitte versuchen Sie es später noch einmal."
+```
+
+An empty text says nothing. The voice prepares both after the greeting, so that
+it has them when its own server is the one that fails. This costs up to three
+short requests at the voice's server. The gateway keeps the sound in memory for
+the next calls, unless the voice's `cache_phrases` is `false`.
+
 ### How the PBX reaches Asterisk
 
 The PBX sends SIP (port 5060, UDP and TCP) and RTP (a port range, two ports per
@@ -137,6 +241,14 @@ In the phone-line connector, set the **greeting delay** (`greeting_delay_ms`) to
 0: the gateway speaks the greeting as soon as it gets it, while GPT-Live needs
 the default wait.
 
+A line can hang up by itself when nobody speaks any more: set `idle_hangup_s` in
+the phone-line connector (1 to 600 seconds; 0, the default, never). It never
+hangs up while the back office works on a question. With more than the 8 seconds
+of `idle_nudge_ms`, the voice first asks whether anybody is still there, twice by
+default (`idle_nudge_max`), and the time runs from the last time it asked;
+`idle_nudge_max: 0` ends the call without asking. The job sees a normal end and
+does its follow-up as usual. This works for GPT-Live lines too.
+
 ### Date, time and waiting for the back office
 
 The voice is told the call's date, weekday and local time, and the dates of the
@@ -145,7 +257,7 @@ next two weeks, so it works out "next Monday" by itself. The time zone is
 `Europe/Berlin`); it applies to GPT-Live lines too.
 
 A cascade profile bridges a back office that takes long. While the voice waits
-for an answer and neither side has spoken for `hold_after_secs` (default 5;
+for an answer and neither side has spoken for `hold_after_secs` (default 6;
 0 turns it off), it says one short sentence from `hold_phrases`, never the same
 one twice in a row, at most `hold_max` times (default 2) per wait, then
 `hold_longer` once. The defaults follow the profile's `language`:
@@ -154,7 +266,7 @@ one twice in a row, at most `hold_max` times (default 2) per wait, then
 cascade-gpu:
   engine: cascade
   language: de
-  hold_after_secs: 5
+  hold_after_secs: 6
   hold_max: 2
   hold_phrases: ["Einen kleinen Moment noch, bitte.", "Ich bin gleich so weit."]
   hold_longer: "Es dauert leider etwas länger, bitte bleiben Sie dran."
@@ -189,12 +301,281 @@ model servers.
 - **Updates** end the calls in progress (the gateway holds them in memory and
   runs as one replica); roll out between calls.
 
+## Talk from a page: the audio socket
+
+> **Experimental.** Version 1 of this contract works and is tested, but it may
+> still change in a release while this mark stands. The release notes say so
+> when it does.
+
+A phone is one way to the gateway. The audio socket is another: a web page, a
+wall display, a meeting client or a device opens a WebSocket, sends the sound
+of its microphone and plays the voice. The voice, the live job and its journal
+are the same as for a call. A gateway may serve phone lines, the socket, or both.
+
+A talk has two halves:
+
+1. **A server** asks the gateway for a talk and gets an address and a ticket.
+   This uses the gateway's API key, which must never reach a page.
+2. **The page** opens the address, shows the ticket and talks. The ticket opens
+   this one talk, once.
+
+```
+your server ── POST /v1/live/sessions (API key) ──▶ gateway API, port 18440
+     │  url, ticket                                     │ signed webhook, with `line`
+     ▼                                                  ▼
+   page ══ WebSocket: sound and JSON ══▶ gateway     orchestrator ─▶ live job
+                                         port 18442
+```
+
+### Make a talk
+
+```http
+POST /v1/live/sessions
+Authorization: Bearer <the gateway's API key>
+Content-Type: application/json
+
+{"transport": {"type": "websocket"}, "line": "reception", "caller": "Lobby display"}
+```
+
+| Field | Meaning |
+|---|---|
+| `transport.type` | `websocket`. Required |
+| `line` | Optional. The name of a line in the gateway's configuration. The talk then belongs to that line: the gateway sends the line's signed webhook, and SRW starts its live job as for a phone call. Without `line` no webhook goes out, and whoever makes the talk has to accept it over the API |
+| `caller` | Optional, with `line`: who is talking, 1 to 80 characters. SRW shows it where a call shows the number. Default `browser` |
+| `session_id` | Optional: `live_` and 32 lowercase hex digits of your choice. Asking again with the same one gives the same talk and ticket until a page has connected, so a lost answer can be fetched again |
+| `model` | Optional: the profile the accept will name. It makes sure of a free place now instead of at the accept |
+
+The answer is `201`:
+
+```json
+{
+  "session_id": "live_5f0c2b7e9d1a4c3e8b6f7a9d0e1c2b3a",
+  "url": "wss://srw.example.com/live-audio",
+  "ticket": "Zk3…",
+  "version": 1
+}
+```
+
+Hand `url`, `ticket` and `version` to the page. An unaccepted talk ends after
+15 seconds, like a call nobody answers.
+
+Errors have the body `{"error": {"code": "…", "message": "…"}}`:
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `unsupported_transport`, `invalid_line`, `invalid_caller`, `invalid_session_id`, `model_not_found`, `invalid_body` | The request is wrong |
+| 401 | `invalid_api_key` | |
+| 404 | `line_not_found` | No such line |
+| 404 | `no_audio_socket` | The gateway has no socket source |
+| 409 | `busy` | Every place at the voice is taken. Try again later |
+| 409 | `already_connected`, `session_over` | The `session_id` was used: a page has connected, or the talk has ended |
+| 409 | `session_mismatch` | The `session_id` belongs to a talk with another `line` or `transport` |
+
+### Open the socket
+
+Open `url` as a WebSocket. **Text frames are JSON objects with a `type`; binary
+frames are sound.** No subprotocol and no compression.
+
+1. Send `hello` as the first frame, within 5 seconds:
+
+   ```json
+   {"type": "hello", "version": 1, "ticket": "Zk3…", "client": "lobby-display"}
+   ```
+
+   `client` is optional: a name for the gateway's log.
+2. Wait for `ready`. It comes once the page has said hello **and** SRW has
+   accepted the talk, whichever is later:
+
+   ```json
+   {"type": "ready", "version": 1, "session_id": "live_…",
+    "audio": {"in": {"type": "audio/pcm", "rate": 16000, "channels": 1},
+              "out": {"type": "audio/pcm", "rate": 16000, "channels": 1}}}
+   ```
+
+   Sound sent before `ready` is thrown away. The greeting waits for `ready`.
+   When SRW refuses the talk, `closed` comes instead.
+3. From `ready` on, send sound all the time and play the sound that arrives.
+
+### Sound
+
+Both directions are signed 16-bit little-endian PCM, mono, 16 kHz (32 bytes per
+millisecond). A frame has any length made of whole samples; 20 ms (640 bytes) is
+normal, and a message larger than 64 KiB ends the talk.
+
+- **Send without a pause, in real time, silence included.** The gateway finds
+  the end of a sentence in the silence after it. If no sound arrives for 5
+  seconds, the talk ends with `connection_lost`. A muted microphone sends
+  zeros.
+- The gateway has **one** incoming stream. A client with several microphones or
+  speakers mixes them into it.
+- The gateway sends the voice up to about 200 ms ahead of its playback and
+  nothing while the voice is silent. Queue what arrives and play it in order;
+  start with about 60 ms in the queue.
+- Use echo cancellation. A voice that hears itself interrupts itself.
+
+### Messages from the page
+
+| Message | Meaning |
+|---|---|
+| `{"type": "played", "ms": 1234}` | How many milliseconds of the gateway's sound the listener has heard since `ready`. Send it about twice a second while something plays. Pauses in between do not count, and neither does sound you dropped |
+| `{"type": "flushed", "played_ms": 1180}` | The answer to `flush`: the same count at the moment you dropped the queue. `played` goes on from there |
+| `{"type": "interrupt"}` | The person tapped while the voice was speaking: it stops and listens |
+| `{"type": "end"}` | The person ends the talk |
+
+`played` and `flushed` tell the voice which of its words were heard when it is
+interrupted. A client that sends neither works; the gateway then goes by its
+clock, which is ahead of the listener by your queue and your network.
+
+### Messages from the gateway
+
+| Message | Meaning |
+|---|---|
+| `{"type": "ready", …}` | The talk is open (above) |
+| `{"type": "state", "state": "listening"}` | What to show: `listening`, `thinking` or `speaking` |
+| `{"type": "transcript", "id": "…", "speaker": "user", "text": "…", "final": true}` | What was said, one whole piece at a time. `speaker` is a side: `user` for your sound, `assistant` for the voice. The voice's sentences come when they start to play, not when they were heard |
+| `{"type": "flush"}` | The voice was interrupted: drop all sound you have queued, at once, then answer with `flushed`. Sound that arrives after `flush` is new and is played |
+| `{"type": "error", "code": "…", "message": "…", "fatal": false}` | Something failed. Unless `fatal` is true the talk goes on |
+| `{"type": "closed", "reason": "…"}` | The last frame; the gateway then closes the socket |
+
+`reason` is one of:
+
+| `reason` | Why the talk ended |
+|---|---|
+| `remote_hangup` | The page sent `end` or closed the socket |
+| `close_requested` | SRW ended it, usually because the talk was finished |
+| `rejected` | SRW refused it: no such line, or no job could be started |
+| `busy` | Every place at the voice is taken |
+| `expired` | Nobody accepted it in time |
+| `voice_failed` | The voice cannot go on; an `error` with `fatal` came before |
+| `connection_lost` | The connection broke, no sound arrived, or the gateway stopped |
+
+### How the socket closes
+
+| Code | Meaning |
+|---|---|
+| 1000 | A normal end; `closed` said why |
+| 1009 | A message was too large |
+| 1011 | The gateway or its voice failed |
+| 4400 | The first frame was no `hello`, or it came too late |
+| 4401 | The ticket is unknown, used, or too old |
+| 4406 | The gateway does not speak this `version` |
+| 4409 | The talk has a page already |
+
+Before the socket opens, the gateway answers `403` to a page of an origin it
+does not know and `503` when too many connections wait for their `hello`.
+
+To end a talk, send `end` or close the socket with a normal close: the talk ends
+at once. If the connection breaks without a close (a lost network, a page that
+answers no ping for some seconds), it ends with `connection_lost`. A closed talk
+cannot be joined again; make a new one.
+
+### Rules for a client that lasts
+
+- **Ignore what you do not know:** message types, fields, `state`, `code` and
+  `reason` values. New ones are added without a new version. The gateway
+  ignores what it does not know, too.
+- Take the sound format from `ready`.
+- A change that breaks these rules gets a new `version`, and a gateway that does
+  not speak yours closes with 4406.
+
+### Switch it on
+
+In the Helm values:
+
+```yaml
+voiceGateway:
+  enabled: true
+  audioSocket:
+    enabled: true
+    publicUrl: ""          # empty: wss://<the Cockpit's host>/live-audio
+    allowedOrigins: []     # other sites whose pages may connect
+```
+
+A gateway for pages alone needs no `lines` and no Asterisk. In the gateway's
+own configuration file the ways in are a list:
+
+```yaml
+sources:
+  - kind: asterisk         # the phone, as before
+    # …
+  - kind: socket
+    listen: 0.0.0.0:18442
+    public_url: wss://srw.example.com/live-audio
+    allowed_origins: ["https://kiosk.example.com"]
+max_sessions: 10           # optional: talks and calls at once in this gateway
+```
+
+The chart writes this file; its value for `max_sessions` is
+`voiceGateway.maxSessions`.
+
+`source:` with a single entry still works. A socket entry has these keys:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `127.0.0.1:18442` | The socket's own port. The API port stays internal |
+| `public_url` | from `listen` | The address a page opens; required when `listen` is `0.0.0.0` |
+| `allowed_origins` | `[]` | Origins (`https://host[:port]`) whose pages may connect, `*` for any. The origin of `public_url` always may. Clients that send no `Origin` header, which is everything but a browser, are not checked: the ticket is what protects a talk |
+| `hello_timeout_s` | 5 | How long a connection may wait with its `hello` |
+| `connect_timeout_s` | 10 | How long an accepted talk waits for its page |
+| `silence_timeout_s` | 5 | How long the page's sound may be missing |
+| `max_message_bytes` | 65536 | The largest message |
+| `max_waiting` | 50 | Connections that have not said `hello` yet |
+| `lead_ms` | 200 | How far the voice is sent ahead of its playback |
+
+A browser gives a page the microphone only over HTTPS or on `localhost`, so
+`public_url` is a `wss://` address in practice.
+
+### Several talks at once
+
+A model server keeps up with only so many talks. Say how many next to each
+stage, and one talk more is refused instead of making all of them stutter:
+
+```yaml
+tts: {base_url: "http://tts.voice.svc:8000/v1", model: my-voice, voice: "10", max_talks: 1}
+```
+
+Empty means no limit. A talk needs a free place at every server of its profile;
+profiles that name the same `base_url` share its places, and the smallest number
+counts. When no place is free, a phone caller hears the busy tone and a new talk
+gets `409 busy`; no job starts. With several profiles the gateway may learn only
+at the accept which one a talk uses, and refuses it then.
+
+Each connector that is called runs in a pod of its own, and an installation runs
+ten of those at once (`connectors.servicePods.maxInstallation`). With more lines
+than that in use, raise it.
+
 ## Privacy
 
 Nothing in the path writes audio to disk: Asterisk loads no file formats and
 writes no call records, the gateway keeps a call's audio in memory, and both
 run on a read-only root with memory volumes. The model servers are yours to
 configure the same way.
+
+### People who talk with a line
+
+A caller, a guest at a display or somebody in a meeting never signed up for SRW.
+What you owe them depends on your country; this is what SRW does and what is left
+to you.
+
+- **They must know that they talk with an AI.** In the European Union the AI Act
+  asks for it (Article 50), unless it is obvious. The bundled receptionist's
+  greeting says so, and SRW's own rules for the voice, which stand after your
+  expert's text, tell it to follow the greeting with its disclosure. If you write
+  a greeting of your own, keep that sentence in it.
+- **A cloned voice needs the consent of the person it belongs to**, also when you
+  paid for the voice. A voice that resembles a real person must be named as
+  artificial too.
+- **Consent to a recording is your duty.** SRW keeps no sound. It does keep the
+  transcript of every talk with its job, and in many countries people have to be
+  told that before it begins.
+- **What a page sends along is stored too.** The `briefing` of a talk that a page
+  starts becomes part of the voice's instructions and is kept as long as the
+  transcript. Send only what the voice needs.
+- **Deleting the job deletes what was said**: the transcript, the voice's
+  instructions and the briefing. Talks without a job, such as refused calls, go
+  when you delete their connector. The cost of a talk stays without words, and so
+  do the copy in the audit store, database backups until they expire, and notes
+  and memories the job wrote ([details](api.md#what-a-delete-removes)).
 
 ## Licences
 
@@ -211,3 +592,4 @@ for the gateway image's components.
 - The PBX registering to SRW (SRW as the registrar), outbound calls, attended
   transfers.
 - Managing lines in the Cockpit: lines are Helm values for now.
+- Joining a talk over the audio socket again after its connection broke.

@@ -64,6 +64,22 @@ def session_view(row: dict[str, Any]) -> dict[str, Any]:
     return view
 
 
+async def delete_job_talks(conn: Any, job_id: Any) -> None:
+    """What was said in a job's talks goes with the job (browser_live_talk.md
+    §4.14): in its transaction and before its row, because the foreign key only
+    cuts the link. The journal cascades."""
+    await conn.execute("DELETE FROM live_sessions WHERE job_id=$1", UUID(str(job_id)))
+
+
+async def delete_line_talks(conn: Any, connector_id: Any) -> None:
+    """The talks of a line that no job has (refused calls, and what older
+    versions left when they deleted a job) go with the line. A job keeps its."""
+    await conn.execute(
+        "DELETE FROM live_sessions WHERE connector_id=$1 AND job_id IS NULL",
+        UUID(str(connector_id)),
+    )
+
+
 class LiveSessionStore:
     def __init__(self, db: Any):
         self.db = db
@@ -170,13 +186,16 @@ class LiveSessionStore:
                 )
             )
 
-    async def job_sessions(self, job_id: Any) -> list[dict[str, Any]]:
+    async def of_job(self, job_id: Any) -> list[dict[str, Any]]:
         async with self.db.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT * FROM live_sessions WHERE job_id=$1 ORDER BY created_at, id",
                 UUID(str(job_id)),
             )
-        return [session_view(record(row)) for row in rows]
+        return [record(row) for row in rows]
+
+    async def job_sessions(self, job_id: Any) -> list[dict[str, Any]]:
+        return [session_view(row) for row in await self.of_job(job_id)]
 
     async def bind_job(self, conn: Any, session_id: Any, job_id: Any) -> bool:
         """One session, one job: binds only an unbound session."""

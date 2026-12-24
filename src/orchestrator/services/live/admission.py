@@ -17,14 +17,16 @@ speaks with what the job froze, a stored expert reached by reference
 included (browser_live_talk.md §4.11 "One resolution instead of two"). After
 creation :func:`hand_off` gives the session to the connector's pod, which
 accepts it at the engine; a handoff that fails marks the session failed, and
-the job, which starts tactical, sees it ended and handles it as a missed
-call.
+the job, which starts tactical, reads that and ends as failed with the reason
+(§4.11). An engine that no longer knows the session is a missed call instead:
+the person hung up while it rang.
 
-A named voice is refused in a request (:func:`settle_voice`). When a live
-automation fires, nobody is there to read a refusal: a voice that broke since
-the automation was saved leaves a job that is already marked as failed, with
-the reason, and the call is rejected (browser_live_talk.md §4.11 "When a voice
-fails"; the backup voice takes this place later).
+A named voice is refused in a request (:func:`settle_voice`), and so it is when
+a page starts a talk. When a phone rings, nobody is there to read a refusal: a
+voice that broke since the automation was saved leaves a job that is already
+marked as failed, with the reason, and the call is rejected
+(browser_live_talk.md §4.11 "When a voice fails"; the backup voice takes this
+place later).
 """
 
 from __future__ import annotations
@@ -619,8 +621,15 @@ async def hand_off(
             exc,
             exc.status,
         )
+        # The job's error shows this to a person, and the status tells a
+        # refused key from a caller who is gone (404).
+        reason = f"handoff failed: {exc}"
+        if exc.status and "HTTP" not in str(exc):
+            reason += f", HTTP {exc.status}"
+        if exc.code:
+            reason += f" {exc.code}"
         _, row = await sessions.transition(
-            session_id, SessionStatus.FAILED, error=f"handoff failed: {exc}"
+            session_id, SessionStatus.FAILED, error=reason
         )
         return row or admission.session
     except Exception as exc:

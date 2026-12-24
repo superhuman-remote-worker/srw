@@ -792,6 +792,8 @@ async def test_final_prepared_delete_removes_queue_and_job_atomically():
             # cascade never trips the pinned delete authority on a live child.
             assert "kind = 'subagent'" in normalized
             return "UPDATE 0"
+        if normalized.startswith("DELETE FROM live_sessions"):
+            return "DELETE 0"
         if normalized.startswith("DELETE FROM run_queue"):
             return "DELETE 1"
         if normalized.startswith("DELETE FROM jobs"):
@@ -821,8 +823,12 @@ async def test_final_prepared_delete_removes_queue_and_job_atomically():
         for call in conn.execute.await_args_list
         if call.args and call.args[0].lstrip().startswith("DELETE")
     ]
-    assert deletes[0].startswith("DELETE FROM run_queue")
-    assert deletes[1].startswith("DELETE FROM jobs")
+    # The talks go before the job's row: its foreign key would only cut the link.
+    assert [statement.split()[2] for statement in deletes] == [
+        "live_sessions",
+        "run_queue",
+        "jobs",
+    ]
 
 
 @pytest.mark.asyncio

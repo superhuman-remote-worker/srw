@@ -12,6 +12,10 @@ rendered configs and the checks both components share.
 {{- printf "%s-voice-gateway-media" (include "srw.fullname" .) -}}
 {{- end }}
 
+{{- define "srw.voiceGatewayAudioName" -}}
+{{- printf "%s-voice-gateway-audio" (include "srw.fullname" .) -}}
+{{- end }}
+
 {{- define "srw.asteriskName" -}}
 {{- printf "%s-asterisk" (include "srw.fullname" .) -}}
 {{- end }}
@@ -28,6 +32,22 @@ rendered configs and the checks both components share.
 {{/* The live_voice endpoint's base URL: the gateway's API Service. */}}
 {{- define "srw.voiceGatewayBaseUrl" -}}
 {{- printf "http://%s.%s.svc:18440/v1" (include "srw.voiceGatewayName" .) .Release.Namespace -}}
+{{- end }}
+
+{{/* "true" when the gateway serves phone lines; only then does it need Asterisk. */}}
+{{- define "srw.voicePhone" -}}
+{{- if .Values.voiceGateway.lines -}}true{{- end -}}
+{{- end }}
+
+{{/* "true" when a page may talk to the gateway over its audio socket. */}}
+{{- define "srw.voiceAudioSocket" -}}
+{{- if and .Values.voiceGateway.enabled .Values.voiceGateway.audioSocket.enabled -}}true{{- end -}}
+{{- end }}
+
+{{/* Where a page opens the audio socket: the Cockpit's host, unless named. */}}
+{{- define "srw.voiceAudioSocketUrl" -}}
+{{- $cockpit := include "srw.cockpitUrl" . -}}
+{{- .Values.voiceGateway.audioSocket.publicUrl | default (printf "%s/live-audio" (regexReplaceAll "^http" $cockpit "ws")) -}}
 {{- end }}
 
 {{/* "true" when llm.seed's Job seeds the gateway's live_voice rows. */}}
@@ -51,11 +71,19 @@ the fix. Called by each component's template, so either alone validates.
 {{- fail "asterisk.enabled needs voiceGateway.enabled: the addon hands every call to the gateway" -}}
 {{- end -}}
 {{- if $gateway.enabled -}}
-{{- if not (or $asterisk.enabled $gateway.ari.url) -}}
-{{- fail "voiceGateway.enabled needs asterisk.enabled (the chart's addon) or voiceGateway.ari.url (an Asterisk of your own)" -}}
+{{- if not (or $gateway.lines $gateway.audioSocket.enabled) -}}
+{{- fail "voiceGateway.lines is empty and voiceGateway.audioSocket.enabled is false: a gateway serves at least one phone line or the audio socket for pages" -}}
 {{- end -}}
-{{- if not $gateway.lines -}}
-{{- fail "voiceGateway.lines is empty: a gateway serves at least one phone line" -}}
+{{- if and $gateway.lines (not (or $asterisk.enabled $gateway.ari.url)) -}}
+{{- fail "voiceGateway.lines needs asterisk.enabled (the chart's addon) or voiceGateway.ari.url (an Asterisk of your own)" -}}
+{{- end -}}
+{{- if and $asterisk.enabled (not $gateway.lines) -}}
+{{- fail "asterisk.enabled needs a phone line in voiceGateway.lines: the audio socket works without Asterisk" -}}
+{{- end -}}
+{{- with $gateway.audioSocket.publicUrl -}}
+{{- if not (regexMatch "^wss?://[^/?#@ ]+(/[^?#@ ]*)?$" .) -}}
+{{- fail "voiceGateway.audioSocket.publicUrl is a ws:// or wss:// address without credentials, query or fragment" -}}
+{{- end -}}
 {{- end -}}
 {{- if not $gateway.profiles -}}
 {{- fail "voiceGateway.profiles is empty: a line's model is one of the gateway's profiles" -}}
@@ -130,7 +158,11 @@ listen: 0.0.0.0:18440
 api_key_files:
   - /run/srw-voice/api-key
 orchestrator_url: {{ printf "http://%s-orchestrator.%s.svc:8085" (include "srw.fullname" .) .Release.Namespace | quote }}
+{{- if not (kindIs "invalid" $gateway.maxSessions) }}
+max_sessions: {{ $gateway.maxSessions | int }}
+{{- end }}
 lines:
+  {{- if not $gateway.lines }} []{{ end }}
   {{- range $gateway.lines }}
   - name: {{ .name | quote }}
     connector_id: {{ .connectorId | quote }}
@@ -138,16 +170,37 @@ lines:
   {{- end }}
 profiles:
   {{- toYaml $gateway.profiles | nindent 2 }}
+{{- if include "srw.voiceAudioSocket" . }}
+sources:
+  {{- if include "srw.voicePhone" . }}
+  -
+    {{- include "srw.voiceAsteriskSource" . | nindent 4 }}
+  {{- end }}
+  - kind: socket
+    listen: 0.0.0.0:18442
+    public_url: {{ include "srw.voiceAudioSocketUrl" . | quote }}
+    allowed_origins:
+      {{- range prepend $gateway.audioSocket.allowedOrigins (include "srw.cockpitUrl" .) | uniq }}
+      - {{ . | quote }}
+      {{- end }}
+{{- else }}
 source:
-  kind: asterisk
-  ari_url: {{ $gateway.ari.url | default (printf "http://%s.%s.svc:%d" (include "srw.asteriskAriName" .) .Release.Namespace (int .Values.asterisk.ari.port)) | quote }}
-  ari_user: {{ .Values.asterisk.ari.user | quote }}
-  password_file: /run/srw-voice/asterisk-password
-  app: {{ .Values.asterisk.ari.app | quote }}
-  media_listen: 0.0.0.0:18441
-  media_connection: {{ .Values.asterisk.mediaConnection | quote }}
-  media_timeout_s: {{ $gateway.mediaTimeoutSeconds }}
-  dial_timeout_s: {{ $gateway.dialTimeoutSeconds }}
+  {{- include "srw.voiceAsteriskSource" . | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{/* The phone's entry among the gateway's sources. */}}
+{{- define "srw.voiceAsteriskSource" -}}
+{{- $gateway := .Values.voiceGateway -}}
+kind: asterisk
+ari_url: {{ $gateway.ari.url | default (printf "http://%s.%s.svc:%d" (include "srw.asteriskAriName" .) .Release.Namespace (int .Values.asterisk.ari.port)) | quote }}
+ari_user: {{ .Values.asterisk.ari.user | quote }}
+password_file: /run/srw-voice/asterisk-password
+app: {{ .Values.asterisk.ari.app | quote }}
+media_listen: 0.0.0.0:18441
+media_connection: {{ .Values.asterisk.mediaConnection | quote }}
+media_timeout_s: {{ $gateway.mediaTimeoutSeconds }}
+dial_timeout_s: {{ $gateway.dialTimeoutSeconds }}
 {{- end }}
 
 {{/*
