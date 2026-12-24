@@ -167,12 +167,14 @@ export interface VoiceEditorNavigationState {
     .banner.ok { background: var(--success-tint); color: var(--success); }
     .banner.err { background: var(--danger-tint); color: var(--danger); }
     .banner.info { background: var(--info-tint); color: var(--text-primary); }
-    .notYet { margin: 0 0 1rem; color: var(--text-secondary); font-size: 0.875rem; }
+    .tests { display: grid; gap: 1rem; margin-top: 1rem; }
+    .tests .card { margin: 0; }
+    .notYet { margin: 0; color: var(--text-secondary); font-size: 0.875rem; }
     /* The tests stay in view beside the settings, which are longer than a screen. */
     @media (width >= 1200px) {
       :host(.beside) { --editor-width: 1320px; }
       :host(.beside) .editor { display: grid; grid-template-columns: minmax(0, 1fr) minmax(18rem, 24rem); gap: 1rem; align-items: start; }
-      .tests { position: sticky; top: 5.5rem; max-height: calc(100dvh - 6.5rem); overflow-y: auto; }
+      .tests { margin-top: 0; position: sticky; top: 5.5rem; max-height: calc(100dvh - 6.5rem); overflow-y: auto; }
     }
     @media (width <= 768px) {
       .editor { padding: 0.75rem 1rem 3rem; }
