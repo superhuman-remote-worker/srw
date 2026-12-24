@@ -122,3 +122,34 @@ test('a tab that is closed tells the voice too', async ({page}) => {
   await page.close({runBeforeUnload: true});
   await expect.poll(() => voice.said()).toEqual([{type: 'session.close'}]);
 });
+
+test('a network that changes while the talk starts: the page asks for the lost answer again', async ({page}) => {
+  await open(page, {scenario: {offerRequired: true}});
+  const voice = await DirectVoice.behind(page);
+  voice.lost = 2;
+  await callButton(page).click();
+  await expect(inBar(page, 'End')).toBeVisible();
+  expect(voice.starts).toHaveLength(3);
+  expect(new Set(voice.starts.map(({offer}) => offer)).size, 'one talk').toBe(1);
+});
+
+test('a voice that is not reached: the page says so after a few seconds, and can try again', async ({page}) => {
+  await open(page, {scenario: {offerRequired: true}});
+  const voice = await DirectVoice.behind(page);
+  // The answer names no address, and the voice does not find this page's either.
+  voice.unreachable = true;
+  await page.route('**/live-sessions', async (route) => {
+    const body = route.request().postDataJSON() as {offer: string};
+    await route.fallback({postData: {...body, offer: voice.unreachable ? body.offer.replace(/^a=candidate.*\r\n/gm, '') : body.offer}});
+  });
+  const began = Date.now();
+  await callButton(page).click();
+  await expect(bar(page).locator('.outcome')).toContainText('The voice could not be reached.');
+  expect(Date.now() - began).toBeLessThan(9_000);
+  expect(await microphones(page)).toEqual(['ended']);
+
+  voice.unreachable = false;
+  await inBar(page, 'Try again').click();
+  await expect(inBar(page, 'End')).toBeVisible();
+  expect(new Set(voice.starts.map(({offer}) => offer)).size, 'a talk of its own').toBe(2);
+});

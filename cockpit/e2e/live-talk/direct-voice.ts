@@ -73,6 +73,10 @@ function withAddress(sdp: string): string {
 export class DirectVoice {
   /** The start requests the page made. */
   readonly starts: Record<string, unknown>[] = [];
+  /** How many of the next answers get lost on the way to the page. */
+  lost = 0;
+  /** The voice answers, and nobody is there. */
+  unreachable = false;
 
   private constructor(readonly page: Page) {}
 
@@ -82,10 +86,16 @@ export class DirectVoice {
     const webkit = caller.context().browser()?.browserType().name() === 'webkit';
     await page.goto('/__e2e/alone');
     const voice = new DirectVoice(page);
+    // As the server does it: the same key is the same talk, with the same answer.
+    const answers = new Map<string, Promise<string>>();
     await caller.route('**/api/automations/*/live-sessions', async (route) => {
       const body = route.request().postDataJSON() as Record<string, unknown>;
       voice.starts.push(body);
-      const sdp = await page.evaluate(answer, {offer: String(body['offer']), hz: VOICE_HZ});
+      const key = route.request().headers()['idempotency-key'];
+      if (!answers.has(key)) answers.set(key, page.evaluate(answer, {offer: String(body['offer']), hz: VOICE_HZ}));
+      let sdp = await answers.get(key)!;
+      if (voice.lost-- > 0) return route.abort('connectionaborted');
+      if (voice.unreachable) sdp = sdp.replace(/^a=candidate.*\r\n/gm, '');
       await route.fulfill({
         status: 201,
         json: {job_id: JOB_ID, session_id: 'direct', transport: {type: 'webrtc', sdp: webkit ? withAddress(sdp) : sdp}},
