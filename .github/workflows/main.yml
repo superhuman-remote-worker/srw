@@ -206,13 +206,26 @@ jobs:
 
       - name: Render + kubeconform (${{ matrix.scenario }})
         run: |
-          helm template srw helm/ -f helm/ci/${{ matrix.scenario }}-values.yaml \
-            | kubeconform \
-                -kubernetes-version 1.28.0 \
-                -ignore-missing-schemas \
-                -schema-location default \
-                -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
-                -summary
+          rendered="$RUNNER_TEMP/rendered.yaml"
+          schemas="$RUNNER_TEMP/schemas"
+          mkdir -p "$schemas"
+          helm template srw helm/ -f helm/ci/${{ matrix.scenario }}-values.yaml > "$rendered"
+          # GitHub refuses some schema downloads while all scenarios ask at once.
+          # The cache keeps what arrived, so each try asks for less.
+          for pause in 15 30 60 0; do
+            if kubeconform \
+              -cache "$schemas" \
+              -kubernetes-version 1.28.0 \
+              -ignore-missing-schemas \
+              -schema-location default \
+              -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+              -summary \
+              "$rendered"; then
+              exit 0
+            fi
+            sleep "$pause"
+          done
+          exit 1
 
       - name: Verify single-origin has no certificate controller or Traefik CRDs
         if: contains(matrix.scenario, 'single-origin')
