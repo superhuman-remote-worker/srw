@@ -18,7 +18,6 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 
-from voice_gateway.engines.cascade.prompt import HOLDING_PHRASES
 from voice_gateway.engines.cascade.settings import CascadeSettings
 
 #: What a holding sentence says: that the voice checks, or that it asks for a
@@ -34,9 +33,11 @@ _WANTS_PERSON = {
 
 def only_holding(text: str, settings: CascadeSettings) -> str | None:
     """The kind of holding sentence ``text`` is, None when it is anything else."""
-    checking, person = HOLDING_PHRASES[settings.language]
-    known = {_words(person): PERSON}
-    known |= {_words(p): CHECKING for p in (settings.filler, checking)}
+    known = {_words(p): PERSON for p in settings.person_phrases}
+    # A sentence set for both says no more than that it checks.
+    known |= {
+        _words(p): CHECKING for p in (*settings.checking_phrases, settings.filler)
+    }
     left, kinds = _words(text), set()
     while left:
         phrase = next(

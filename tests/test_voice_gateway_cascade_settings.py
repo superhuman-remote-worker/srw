@@ -283,6 +283,21 @@ class TestParseSettings:
         assert settings.hold_phrases == HOLD_PHRASES["de"]
         assert settings.hold_longer == HOLD_LONGER["de"]
 
+    def test_the_sentences_for_a_handover_follow_the_language_and_the_profile(self):
+        german, english = (
+            parse_settings("p", profile(language=language)) for language in ("de", "en")
+        )
+        assert german.checking_phrases == ("Einen Moment, ich schaue nach.",)
+        assert german.person_phrases == ("Einen Moment, ich frage nach.",)
+        assert english.checking_phrases == ("One moment, I'll check.",)
+        assert english.person_phrases == ("One moment, I'll ask.",)
+        own = parse_settings(
+            "p", profile(checking_phrases=[" Ich sehe nach. ", "Moment."])
+        )
+        assert own.checking_phrases == ("Ich sehe nach.", "Moment.")
+        assert own.person_phrases == german.person_phrases
+        assert parse_settings("p", profile(person_phrases=[])).person_phrases == ()
+
     def test_hold_sentences_follow_the_language_and_the_profile(self):
         english = parse_settings("p", profile(language="en"))
         assert english.hold_phrases == HOLD_PHRASES["en"]
@@ -434,6 +449,10 @@ class TestParseSettings:
             ({"hold_phrases": ["Moment.", "  "]}, "empty sentence"),
             ({"hold_phrases": ["x" * 81]}, "at most 80 characters"),
             ({"hold_longer": 5}, "hold_longer must be a string"),
+            ({"checking_phrases": "Moment."}, "checking_phrases must be a list"),
+            ({"person_phrases": [" "]}, "person_phrases must not hold an empty"),
+            ({"person_phrases": ["x" * 81]}, "at most 80 characters"),
+            ({"checking_phrases": ["Eins."] * 6}, "at most 5 sentences"),
             ({"colour": "blue"}, "unknown fields: colour"),
             (
                 {"stt": {"base_url": "http://x/v1", "model": "m", "beam": 5}},
@@ -560,6 +579,25 @@ class TestPrompt:
         assert "without saying who answered" in prompt
         assert "Do not start with a holding sentence again" in prompt
         assert "never that you connect or forward" in DELEGATE_DESCRIPTION
+
+    def test_a_voice_s_own_sentences_stand_in_the_rules(self):
+        def rule(**more) -> str:
+            prompt = " ".join(system_prompt("Persona", "de", **more).split())
+            start = prompt.index("only that you are checking or asking")
+            return prompt[start : prompt.index(" Never add a second", start)]
+
+        first, person = "only that you are checking or asking: ", "wants a person, "
+        assert rule() == (
+            first + '"Einen Moment, ich schaue nach.", or when the caller '
+            f'{person}"Einen Moment, ich frage nach."'
+        )
+        assert rule(checking=("Ich sehe nach.", "Moment."), person=("Ich frage",)) == (
+            first + 'one of these, not always the same: "Ich sehe nach.", "Moment.", '
+            f'or when the caller {person}"Ich frage".'
+        )
+        assert rule(checking=(), person=()) == (
+            first + f"in your own words, or when the caller {person}in your own words."
+        )
 
     def test_late_words_go_to_the_back_office_as_an_addition(self):
         # Owner 2026-10-22: a caller cut off at a pause ("Montag bis …

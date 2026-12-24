@@ -1562,3 +1562,22 @@ async def test_an_answer_is_not_lost_to_words_that_got_no_reply(call, fakes):
     await call.until(lambda: "ist frei" in "".join(call.transcripts("assistant")))
     await call.quiet()
     assert delegation_ids(call) == [delegation] and len(fakes.llm_requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_voice_s_own_sentences_for_a_handover(fakes):
+    checking = ["Ich sehe kurz nach.", "Moment. Das kläre ich."]
+    call = Call(fakes, fakes.base, checking_phrases=checking, person_phrases=["Gern."])
+    await call.accept()
+    try:
+        # Ready before they are needed, sentence by sentence as they are said.
+        own = {"Ich sehe kurz nach.", "Moment.", "Das kläre ich.", "Gern."}
+        await call.until(lambda: own <= set(fakes.tts_inputs))
+        await _asked(call, fakes, "Ist Zimmer 47 frei?", "Moment. Das kläre ich.")
+        assert len(delegation_ids(call)) == 1 and call.engine.timings.turns[0].repaired
+        assert sorted(fakes.tts_inputs) == sorted(own)
+        rules = fakes.llm_requests[0]["messages"][0]["content"]
+        assert '"Ich sehe kurz nach.", "Moment. Das kläre ich."' in rules
+        assert "ich schaue nach" not in rules and "ich frage nach" not in rules
+    finally:
+        await call.close()

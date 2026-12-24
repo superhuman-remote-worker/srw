@@ -54,6 +54,22 @@ def test_a_voice_s_own_filler_counts():
     assert only_holding("Hm.", _settings(filler="")) is None
 
 
+def test_a_voice_s_own_sentences_count_instead_of_the_usual_ones():
+    settings = _settings(
+        filler="",
+        checking_phrases=["Moment. Ich sehe nach.", "Ich kläre das."],
+        person_phrases=["Ich hole jemanden dazu."],
+    )
+    assert only_holding("Ich kläre das!", settings) == CHECKING
+    assert only_holding("Moment, ich sehe nach.", settings) == CHECKING
+    assert only_holding("Ich hole jemanden dazu.", settings) == PERSON
+    assert only_holding("Einen Moment, ich schaue nach.", settings) is None
+    assert only_holding("Einen Moment, ich frage nach.", settings) is None
+    # In its own words: nothing can be told by the wording.
+    free = _settings(filler="", checking_phrases=[], person_phrases=[])
+    assert only_holding("Einen Moment, ich schaue nach.", free) is None
+
+
 def test_the_request_is_the_callers_last_words():
     settings = _settings()
     said = "Einen Moment, ich schaue nach."

@@ -136,7 +136,6 @@ from voice_gateway.engines.cascade.prompt import (
     ADDITION_OPEN,
     COVERED,
     DELEGATE_TOOL,
-    HOLDING_PHRASES,
     delegate_schema,
     exact_words,
     note,
@@ -305,8 +304,15 @@ class CascadeEngine:
         #: and the greeting (the first exact words, before the caller spoke).
         self._phrases = {
             settings.filler,
-            *HOLDING_PHRASES.get(settings.language, ()),
-            *(s for p in settings.hold_phrases for s in sentences(p)),
+            *(
+                s
+                for p in (
+                    *settings.checking_phrases,
+                    *settings.person_phrases,
+                    *settings.hold_phrases,
+                )
+                for s in sentences(p)
+            ),
             *sentences(settings.hold_longer),
             *sentences(settings.failed_turn),
             *sentences(settings.failed_talk),
@@ -495,7 +501,11 @@ class CascadeEngine:
         ) or ""
         voice = settings.tts.voices.get(voice_name, settings.tts.voice)
         system = system_prompt(
-            config.get("instructions") or "", settings.language, settings.prompt
+            config.get("instructions") or "",
+            settings.language,
+            settings.prompt,
+            checking=settings.checking_phrases,
+            person=settings.person_phrases,
         )
         # The ONNX sessions take a moment to load; keep it off the event loop.
         vad = self._vad or await asyncio.to_thread(CallVAD, settings.turn)
@@ -604,14 +614,15 @@ class CascadeEngine:
     async def _prewarm_voice(self) -> None:
         """After the LLM's fixed prefix, and once the greeting has been played
         (a TTS server with one slot would make it wait), the audio of the
-        filler and the holding phrases that are not cached yet, and of the
+        filler and the sentences for a handover that are not cached yet, and of the
         two sentences for a stage that fails."""
         phrases = []
         if self._prewarm:
             await asyncio.wait({self._prewarm[0]}, timeout=PREFIX_SECS)
-            phrases = [self.settings.filler] if self.settings.filler else []
-            holding = HOLDING_PHRASES.get(self.settings.language, ())
-            phrases += [p for p in holding if p not in phrases]
+            settings = self.settings
+            phrases = [settings.filler] if settings.filler else []
+            for phrase in (*settings.checking_phrases, *settings.person_phrases):
+                phrases += [s for s in sentences(phrase) if s not in phrases]
         failed = sentences(self.settings.failed_turn)
         failed += sentences(self.settings.failed_talk)
         if self._tts.recall(failed) and not self._tts.uncached(phrases):
@@ -1194,7 +1205,7 @@ class CascadeEngine:
 
     def _held_recently(self) -> bool:
         """Whether the voice's last sentence, started a moment ago, was a
-        holding sentence (the filler or one the rules prescribe)."""
+        holding sentence (the filler or one of the voice's own)."""
         if self._last_said is None:
             return False
         at, text = self._last_said

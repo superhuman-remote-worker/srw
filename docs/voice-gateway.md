@@ -337,18 +337,40 @@ Each sentence is at most 80 characters, so its audio is kept after the first
 call. Anything else the voice says on its own (the greeting, a line the back
 office sends it) waits until the caller has finished and the voice is silent.
 
+### What the voice says when it looks something up
+
+When a caller wants something looked up or done, the voice says one short sentence
+and hands the request on to the back office. A profile can set the sentences:
+
+```yaml
+  checking_phrases: ["Ich sehe kurz nach.", "Einen Augenblick, das prüfe ich."]
+  person_phrases: ["Einen Moment, ich frage nach."]
+  filler: "Einen Moment, ich schaue nach."
+```
+
+| Setting | Said when | Default (`de`, `en`) |
+|---|---|---|
+| `checking_phrases` | It looks something up. The model picks one | "Einen Moment, ich schaue nach.", "One moment, I'll check." |
+| `person_phrases` | The caller wants a person. The model picks one | "Einen Moment, ich frage nach.", "One moment, I'll ask." |
+| `filler` | The model handed the request on without a word. The gateway says it | "Einen Moment, ich schaue nach.", "One moment." |
+
+Each list takes up to 5 sentences of at most 80 characters, and their audio is kept.
+With several, the voice varies. With an empty list (`[]`) the model uses its own words.
+A sentence in `person_phrases` must not promise that the caller is put through: that is
+decided afterwards.
+
 ### A request the model forgets to hand on
 
-When a caller wants something looked up or done, the voice says that it is checking
-and hands the request on to the back office. A small model sometimes says the
-sentence and forgets the rest, and the caller would wait for nothing. When a whole
-reply is only such a sentence, the gateway hands on what the caller said last, as if
-the model had done it. It asks the model nothing and says nothing more.
+A small model sometimes says that it is checking and forgets to hand the request
+on, and the caller would wait for nothing. When a whole reply is only such a
+sentence, the gateway hands on what the caller said last, as if the model had done
+it. It asks the model nothing and says nothing more.
 
 Only the wording counts, never the meaning. The reply must be one of the sentences
-the voice was given (`filler`, or the one its rules prescribe for checking or for a
-caller who wants a person) in the same words; case and punctuation do not matter. A
-sentence with an answer after it stands as it is.
+the voice was given (`checking_phrases`, `person_phrases`, `filler`) in the same
+words; case and punctuation do not matter. A sentence with an answer after it stands
+as it is. When a model likes to say it in another way, add that sentence to
+`checking_phrases`. With empty lists only `filler` is compared.
 
 The gateway's log has a line for each: "the model said it was checking and forgot to
 hand the request on; done for it (2 in this call)". The list of turns at the end of a
@@ -696,10 +718,10 @@ The fields of a stage:
 | `voice` | `tts` | The voice's name, at ElevenLabs its id (required there) |
 | `response_format`, `sample_rate` | `tts` | As in a profile |
 
-Beside the stages: `language` (`de`, `en`), `turn`, `barge_in`, `filler`,
-`hold_after_secs`, `hold_max`, `hold_later_secs`, `hold_phrases`, `hold_longer`,
-`failed_turn` and `failed_talk`, as in a profile. What is missing has the
-profile's default.
+Beside the stages: `language` (`de`, `en`), `turn`, `barge_in`, `checking_phrases`,
+`person_phrases`, `filler`, `hold_after_secs`, `hold_max`, `hold_later_secs`,
+`hold_phrases`, `hold_longer`, `failed_turn` and `failed_talk`, as in a profile. What
+is missing has the profile's default.
 
 `settings` by format:
 

@@ -118,6 +118,8 @@ def test_srw_takes_every_bundled_example_as_it_is_told(name, tmp_path):
 RICH = _voice(
     language="en",
     filler="Let me see.",
+    checking_phrases=["Let me look.", "I will look that up."],
+    person_phrases=[],
     hold_after_secs=4,
     hold_max=1,
     hold_later_secs=9.5,
