@@ -22,7 +22,7 @@ from orchestrator.services.live.admission import (
 )
 from orchestrator.services.live.instructions import (
     DEFAULT_GREETING_INSTRUCTION,
-    GPT_LIVE_RULES,
+    GPT_LIVE_1_RULES,
     LIVE_VOICE_RULES,
     MAX_INSTRUCTION_CHARS,
     LiveVoiceError,
@@ -145,7 +145,7 @@ class TestThePromptInTwoParts:
         assert f"\n\n## How you speak\n{CALM.prompt}\n\n" in calm
         assert calm.replace(CALM.prompt, BRISK.prompt) == brisk
         assert calm.replace(f"## How you speak\n{CALM.prompt}\n\n", "") == silent
-        assert (GPT_LIVE_RULES in calm) == (line == "gpt-live-1")
+        assert (GPT_LIVE_1_RULES in calm) == (line == "gpt-live-1")
 
     def test_a_voice_without_a_prompt_does_not_inherit_the_one_before(self):
         own = {**_HOTEL_VOICE["live"], "engine": CALM.engine, "prompt": CALM.prompt}
@@ -163,7 +163,7 @@ class TestThePromptInTwoParts:
             "Room 12 is closed.",
             f"## How you speak\n{CALM.prompt}",
             LIVE_VOICE_RULES,
-            GPT_LIVE_RULES,
+            GPT_LIVE_1_RULES,
             "The guest is in the lobby.",
             "## Date and time",
         ]
