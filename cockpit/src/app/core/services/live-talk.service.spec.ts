@@ -264,7 +264,7 @@ describe('LiveTalkService', () => {
       [409, 'fire_limit', 'This automation has reached its daily limit.'],
       [409, 'automation_paused', 'This automation is paused.'],
       [409, 'audio_socket_off', 'Talks from the browser are off in this installation.'],
-      [501, 'webrtc_unavailable', "This line's voice cannot be called from the browser yet."],
+      [501, 'webrtc_unavailable', "This line's voice cannot be called from the browser. An administrator may"],
       [403, 'model.not_allowed', "The line's voice model is not available"],
       [503, 'line_not_ready', 'The voice line is not ready yet.'],
       [502, 'gateway_failed', 'The voice gateway failed.'],
