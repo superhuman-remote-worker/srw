@@ -75,7 +75,7 @@
           </app-button>
         } @else {
           @if (talk.jobId) {
-            <a class="job-link" [routerLink]="['/jobs', talk.jobId]">{{ 'liveTalk.openJob' | transloco }}</a>
+            <a class="job-link" [routerLink]="['/jobs', talk.jobId]" (click)="transcriptOpen.set(false)">{{ 'liveTalk.openJob' | transloco }}</a>
           }
           <app-button class="close" variant="secondary" size="sm" (clicked)="live.dismiss()">
             {{ 'liveTalk.close' | transloco }}
@@ -90,12 +90,14 @@
       </p>
     }
     <!-- Before the first word, and with the transcript from then on. -->
-    @if (live.active() && !timeline().length && !transcriptOpen()) {
+    @if (live.active() && !timeline().length && !panelShown()) {
       <p class="note">{{ 'liveTalk.notice' | transloco }}</p>
     }
-    @if (transcriptOpen() && (talk.phase === 'talking' || timeline().length)) {
+    @if (panelShown()) {
       <div class="panel">
-        <p class="note">{{ 'liveTalk.notice' | transloco }}</p>
+        @if (live.active()) {
+          <p class="note">{{ 'liveTalk.notice' | transloco }}</p>
+        }
         <app-live-transcript
           [ownTalk]="true"
           [timeline]="timeline()"
@@ -103,7 +105,10 @@
         />
         @if (talk.jobId && live.active()) {
           <p class="panel-foot">
-            <a class="job-link" [routerLink]="['/jobs', talk.jobId]">{{ 'liveTalk.openJob' | transloco }}</a>
+            <!-- The job's page shows the talk itself, and on a phone this lies over it. -->
+            <a class="job-link" [routerLink]="['/jobs', talk.jobId]" (click)="transcriptOpen.set(false)">{{
+              'liveTalk.openJob' | transloco
+            }}</a>
           </p>
         }
       </div>
