@@ -423,6 +423,39 @@ async def test_a_failed_voice_is_the_gateways_failure(opened):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answers", [True, False])
+async def test_the_connection_stays_until_the_page_has_answered_the_close(
+    opened, answers
+):
+    """A page still sends sound while the close frame is on its way. Were the
+    connection gone by then, its reset could overtake the frame, and the page
+    would not learn why the talk ended."""
+    channel = await opened()
+    session = await channel.ring()
+    await channel.post(session, "accept", ACCEPT)
+    ws = await dial(channel, autoclose=False)
+    await ws.send_json(hello(channel))
+    await told(ws)
+    connection = ws._response.connection
+    await session.fail("speech: 401")
+    while (message := await ws.receive(timeout=2)).type != aiohttp.WSMsgType.CLOSE:
+        pass
+    assert message.data == 1011
+    for _ in range(10):
+        await ws.send_bytes(b"\0" * FRAME_BYTES)
+        await asyncio.sleep(0.03)
+    assert connection.transport is not None and not connection.transport.is_closing()
+
+    since = asyncio.get_running_loop().time()
+    if answers:
+        await ws._writer.close(1011)
+    await until(lambda: connection.transport is None, 4)
+    took = asyncio.get_running_loop().time() - since
+    # A page that never answers is not waited for longer than CLOSE_S.
+    assert took < 0.5 if answers else 1 < took < 3
+
+
+@pytest.mark.asyncio
 async def test_a_gateway_that_stops_says_goodbye(opened):
     channel = await opened()
     session = await channel.ring()
