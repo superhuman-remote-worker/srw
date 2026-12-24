@@ -45,6 +45,7 @@ from orchestrator.services.managed_repository_process_retirement import (
 from orchestrator.services.snapshot_retention import (
     SYSTEM_SETTING_KEY,
     settings_from_row,
+    unreadable_periods,
 )
 from orchestrator.services.subprocess_effect import (
     SubprocessOutputLimit,
@@ -2921,7 +2922,8 @@ class SnapshotService:
         4. Move the claimed ones to gc/pending_delete/
         5. Purge items in pending_delete/ older than 7 days
 
-        Without a readable setting nothing is moved, only purged.
+        In doubt an archive stays. Without a readable setting nothing is moved,
+        only purged.
 
         Returns:
             Dict with counts: soft_deleted, purged, errors.
@@ -2936,9 +2938,8 @@ class SnapshotService:
         try:
             # Phase 1: Soft-delete expired snapshots
             try:
-                retention = settings_from_row(
-                    await self._db.get_system_setting(SYSTEM_SETTING_KEY)
-                )
+                row = await self._db.get_system_setting(SYSTEM_SETTING_KEY)
+                retention = settings_from_row(row)
             except Exception:
                 # Never the default instead: the admin may have said "for ever".
                 logger.exception(
@@ -2947,6 +2948,12 @@ class SnapshotService:
                 )
                 stats["errors"] += 1
             else:
+                if unreadable := unreadable_periods(row):
+                    logger.warning(
+                        "Snapshot GC cannot read %s as it was saved: nothing is "
+                        "removed by it until it is saved again",
+                        ", ".join(unreadable),
+                    )
                 await self._gc_soft_delete(now, retention, stats)
 
             # Phase 2: Purge items past the grace period
@@ -2977,57 +2984,114 @@ class SnapshotService:
             if days <= 0:
                 continue
             try:
-                keys = await self._keys_under(f"{entity_type}/")
+                stored = await self._objects_under(f"{entity_type}/")
             except ClientError as e:
                 logger.error("GC listing failed: %s", e)
                 stats["errors"] += 1
                 continue
             cutoff = now - timedelta(days=days)
-            for key in keys:
-                # Only <kind>/<id>/manifest.json, not those of phases/ and
-                # history/
+            found: dict[str, list[str]] = {}
+            for key, stored_at in stored.items():
+                # Only <kind>/<id>/manifest.json with its archive beside it, not
+                # those of phases/ and history/
                 parts = key.split("/")
-                if len(parts) != 3 or parts[2] != "manifest.json":
+                if (
+                    len(parts) != 3
+                    or parts[2] != "manifest.json"
+                    or f"{entity_type}/{parts[1]}/env.tar.zst" not in stored
+                ):
                     continue
                 try:
-                    if await self._gc_expire_snapshot(
-                        parts[1], entity_type=entity_type, now=now, cutoff=cutoff
-                    ):
-                        stats["soft_deleted"] += 1
+                    outcome = await self._gc_expire_snapshot(
+                        parts[1],
+                        entity_type=entity_type,
+                        stored_at=stored_at,
+                        now=now,
+                        cutoff=cutoff,
+                    )
+                    found.setdefault(outcome, []).append(parts[1])
                 except Exception as e:
                     logger.warning(
                         "GC error for %s %s: %s", entity_type.rstrip("s"), parts[1], e
                     )
                     stats["errors"] += 1
+            stats["soft_deleted"] += len(found.get("removed", []))
+            if ownerless := found.get("ownerless"):
+                logger.warning(
+                    "Archives under %s/ that are older than the period but stay, "
+                    "because this database has no such Session: %d",
+                    entity_type,
+                    len(ownerless),
+                )
+            if staying := found.get("stays"):
+                # One of them can carry a claim whose move never came, and the
+                # period is longer now or the work went on.
+                try:
+                    await self._db.unmark_snapshots_expired(
+                        staying, entity_type=entity_type
+                    )
+                except Exception as e:
+                    logger.warning("GC could not take back old claims: %s", e)
+                    stats["errors"] += 1
 
     async def _gc_expire_snapshot(
-        self, entity_id: str, *, entity_type: str, now: datetime, cutoff: datetime
-    ) -> bool:
-        """Move one snapshot to gc/pending_delete/ if it may go; True once it is
-        there. Its own age counts first: ended work whose last snapshot was
-        removed can have a new one."""
+        self,
+        entity_id: str,
+        *,
+        entity_type: str,
+        stored_at: datetime | None,
+        now: datetime,
+        cutoff: datetime,
+    ) -> str:
+        """Move one snapshot to gc/pending_delete/ if it may go.
+
+        Its own age counts first: ended work whose last snapshot was removed can
+        have a new one. ``stored_at`` is when the store got the manifest: an End
+        that took weeks finishes with an archive that carries its first day.
+
+        Returns:
+            "removed"; "stays" if it is too young or its row does not allow it;
+            "ownerless", "unclear" or "unfinished", which also leave it there.
+        """
         manifest = await self.get_manifest(entity_id, entity_type=entity_type)
         created_at = (manifest or {}).get("created_at")
-        if not created_at or datetime.fromisoformat(created_at) > cutoff:
-            return False
+        if not created_at or not stored_at:
+            return "unclear"
+        made_at = datetime.fromisoformat(created_at)
+        if max(made_at, stored_at) > cutoff:
+            return "stays"
+
+        if entity_type == "threads":
+            if not await self._db.get_thread(entity_id):
+                return "ownerless"
+        elif not await self._db.get_job(entity_id):
+            moved = await self._soft_delete_snapshot(
+                entity_id, entity_type=entity_type, made_at=made_at
+            )
+            return "removed" if moved else "unfinished"
 
         async def claim() -> bool:
             return await self._db.mark_snapshot_expired(
                 entity_id, entity_type=entity_type, cutoff=cutoff, expired_at=now
             )
 
-        owner = await (
-            self._db.get_thread(entity_id)
-            if entity_type == "threads"
-            else self._db.get_job(entity_id)
-        )
-        if not owner:
-            return await self._soft_delete_snapshot(entity_id, entity_type=entity_type)
+        async def give_back() -> None:
+            await self._db.unmark_snapshots_expired(
+                [entity_id], entity_type=entity_type, expired_at=now
+            )
+
         # The row says the snapshot is gone before the first object moves, and
         # the row alone decides whether it may go.
-        return await claim() and await self._soft_delete_snapshot(
-            entity_id, entity_type=entity_type, still_expired=claim
+        if not await claim():
+            return "stays"
+        moved = await self._soft_delete_snapshot(
+            entity_id,
+            entity_type=entity_type,
+            made_at=made_at,
+            still_expired=claim,
+            give_back=give_back,
         )
+        return "removed" if moved else "unfinished"
 
     async def _gc_purge(
         self, now: datetime, grace_days: int, stats: dict[str, int]
@@ -3065,48 +3129,57 @@ class SnapshotService:
             logger.error("GC purge failed: %s", e)
             stats["errors"] += 1
 
-    async def _keys_under(self, prefix: str) -> list[str]:
+    async def _objects_under(self, prefix: str) -> dict[str, datetime | None]:
+        """The keys under ``prefix`` and when the store got each object."""
         paginator = self._s3.get_paginator("list_objects_v2")
         pages = paginator.paginate(Bucket=self._bucket, Prefix=prefix)
-        return [
-            obj["Key"]
+        return {
+            obj["Key"]: obj.get("LastModified")
             for page in await _joined_blocking_call(lambda: list(pages))
             for obj in page.get("Contents", [])
-        ]
+        }
 
     async def _soft_delete_snapshot(
         self,
         entity_id: str,
         *,
-        entity_type: str = "jobs",
+        entity_type: str,
+        made_at: datetime,
         still_expired: Callable[[], Awaitable[bool]] | None = None,
+        give_back: Callable[[], Awaitable[None]] | None = None,
     ) -> bool:
         """Move an entity's snapshots to gc/pending_delete/; True once all are
-        there. Its row is the caller's: nothing is written to it here.
+        there, in a folder named after ``made_at``: an archive that was removed
+        earlier keeps its own days.
 
-        ``still_expired`` is asked before each object is deleted. A move can
-        take minutes, and work that was resumed meanwhile may have stored a new
-        snapshot under the same names: then the rest stays.
+        ``still_expired`` is asked before anything is deleted. A move can take
+        minutes, and work that was resumed meanwhile may have stored a new
+        snapshot under the same names: then the rest stays. ``give_back`` is
+        called whenever the move ends and the archive is still in its place.
         """
         src_prefix = f"{entity_type}/{entity_id}/"
         # Those of Jobs were there first, without their kind in the name.
-        dst_prefix = "gc/pending_delete/" + (
-            f"{entity_id}/" if entity_type == "jobs" else src_prefix
+        dst_prefix = (
+            "gc/pending_delete/"
+            + (f"{entity_id}/" if entity_type == "jobs" else src_prefix)
+            + f"{made_at.astimezone(timezone.utc):%Y%m%dT%H%M%S.%fZ}/"
         )
-        manifest_key = f"{src_prefix}manifest.json"
+        # The archive and its manifest go last and in one request: the next pass
+        # finds an interrupted move by them, and until then nothing is lost.
+        archive = [f"{src_prefix}env.tar.zst", f"{src_prefix}manifest.json"]
+        in_place = True
 
         try:
-            keys = await self._keys_under(src_prefix)
-            # The manifest goes last: the next pass finds an interrupted move
-            # by it.
-            for src_key in sorted(keys, key=lambda key: key == manifest_key):
-                # The managed copy: copy_object fails above 5 GiB.
-                await _joined_blocking_call(
-                    self._s3.copy,
-                    {"Bucket": self._bucket, "Key": src_key},
-                    self._bucket,
-                    src_key.replace(src_prefix, dst_prefix, 1),
-                )
+            keys = await self._objects_under(src_prefix)
+            for group in [*([key] for key in keys if key not in archive), archive]:
+                for src_key in group:
+                    # The managed copy: copy_object fails above 5 GiB.
+                    await _joined_blocking_call(
+                        self._s3.copy,
+                        {"Bucket": self._bucket, "Key": src_key},
+                        self._bucket,
+                        src_key.replace(src_prefix, dst_prefix, 1),
+                    )
                 if still_expired is not None and not await still_expired():
                     logger.info(
                         "Soft-delete of %s %s stopped: its row does not allow it "
@@ -3115,9 +3188,14 @@ class SnapshotService:
                         entity_id,
                     )
                     return False
-                await _joined_blocking_call(
-                    self._s3.delete_object, Bucket=self._bucket, Key=src_key
+                in_place = group is not archive
+                answer = await _joined_blocking_call(
+                    self._s3.delete_objects,
+                    Bucket=self._bucket,
+                    Delete={"Objects": [{"Key": key} for key in group]},
                 )
+                if answer.get("Errors"):
+                    raise RuntimeError(f"the store kept {answer['Errors']}")
 
             logger.info(
                 "Soft-deleted snapshot for %s %s", entity_type.rstrip("s"), entity_id
@@ -3125,6 +3203,16 @@ class SnapshotService:
             return True
 
         except ClientError as e:
+            if _snapshot_object_missing(e):
+                # Another replica moves it too and was faster. The record is as
+                # much its own, so it is not given back here.
+                in_place = False
+                logger.info(
+                    "Soft-delete of %s %s stopped: somebody else moved it first",
+                    entity_type.rstrip("s"),
+                    entity_id,
+                )
+                return False
             logger.error(
                 "Soft-delete failed for %s %s: %s",
                 entity_type.rstrip("s"),
@@ -3132,6 +3220,18 @@ class SnapshotService:
                 e,
             )
             raise
+        finally:
+            if in_place and give_back is not None:
+                try:
+                    await give_back()
+                except Exception as e:
+                    logger.warning(
+                        "Snapshot of %s %s is still there, but its record says it "
+                        "was removed: %s",
+                        entity_type.rstrip("s"),
+                        entity_id,
+                        e,
+                    )
 
     # =========================================================================
     # Storage Stats

@@ -15485,10 +15485,11 @@ class PostgresDB:
         One statement, so the row is judged as it is when it changes: a Resume,
         a pin or a new capture that commits first wins. Only a Job or a Session
         (``entity_type`` "jobs" or "threads") that ended before ``cutoff`` and
-        is not pinned can be claimed, and no Session whose End is not finished
-        or that is being captured. A row that is ``gc_deleted`` already can be
+        is not pinned can be claimed, and none whose files may not be saved yet
+        (``files_are_saved`` below). A row that is ``gc_deleted`` already can be
         claimed again, whenever it changed: the removal was interrupted, and a
-        trigger moves ``jobs.updated_at`` on every write.
+        trigger moves ``jobs.updated_at`` on every write. The record keeps the
+        status it had for :meth:`unmark_snapshots_expired`.
 
         ``threads.last_activity`` stays: nobody was active.
 
@@ -15510,33 +15511,81 @@ class PostgresDB:
         ]
         if entity_type == "jobs":
             column = "context"
-            ended = (
-                "status IN ('completed', 'failed', 'cancelled') "
-                "AND (updated_at <= $2 OR context #>> '{snapshot,status}' = 'gc_deleted')"
-            )
+            ended = "status IN ('completed', 'failed', 'cancelled')"
+            ended_at = "updated_at"
         elif entity_type == "threads":
             column = "metadata"
-            ended = (
-                "status = 'ended' "
-                "AND (ended_at <= $2 OR metadata #>> '{snapshot,status}' = 'gc_deleted') "
-                "AND runtime_retirement_token IS NULL "
-                "AND NOT (metadata ?| $4::text[]) "
-                "AND metadata #>> '{snapshot,status}' IS DISTINCT FROM 'capturing'"
-            )
+            ended = "status = 'ended'"
+            ended_at = "ended_at"
             args.append(sorted(STATELESS_STOP_KEYS))
         else:
             raise ValueError(f"unknown snapshot owner: {entity_type}")
+        # What says that files of ended work are still only somewhere else, so
+        # that an older archive must stay. The one place for such markers: one
+        # more is one more line for its owner.
+        files_are_saved = {
+            "jobs": [
+                # The disk of its VM was kept: nobody proved its files saved.
+                "context #>> '{vm,rootdisk}' IS DISTINCT FROM 'kept'",
+            ],
+            "threads": [
+                # Its End is not finished.
+                "runtime_retirement_token IS NULL",
+                "NOT (metadata ?| $4::text[])",
+                # A capture does not move ended_at.
+                "metadata #>> '{snapshot,status}' IS DISTINCT FROM 'capturing'",
+            ],
+        }[entity_type]
+        removed = f"{column} #>> '{{snapshot,status}}' = 'gc_deleted'"
         async with self.acquire() as conn:
             claimed = await conn.fetchval(
                 f"UPDATE {entity_type} SET {column} = jsonb_set("
                 f"COALESCE({column}, '{{}}'::jsonb), '{{snapshot}}', "
-                f"COALESCE({column}->'snapshot', '{{}}'::jsonb) || $3::jsonb) "
-                f"WHERE id = $1 AND {ended} "
+                f"COALESCE({column}->'snapshot', '{{}}'::jsonb) || $3::jsonb "
+                f"|| CASE WHEN {removed} THEN '{{}}'::jsonb ELSE jsonb_build_object("
+                f"'status_before_removal', {column} #> '{{snapshot,status}}') END) "
+                f"WHERE id = $1 AND {ended} AND ({ended_at} <= $2 OR {removed}) "
                 f"AND {column} #> '{{snapshot,pinned}}' IS DISTINCT FROM 'true'::jsonb "
-                "RETURNING id",
+                f"AND {' AND '.join(files_are_saved)} RETURNING id",
                 *args,
             )
         return claimed is not None
+
+    async def unmark_snapshots_expired(
+        self,
+        entity_ids: Sequence[str],
+        *,
+        entity_type: str,
+        expired_at: datetime | None = None,
+    ) -> None:
+        """Take claims of :meth:`mark_snapshot_expired` back: the archives are
+        still there, so their records say again what they said before.
+
+        With ``expired_at`` only the claim that was made with it. A record that
+        changed its status since is left alone. For a Job the period starts
+        again, because a trigger moves ``jobs.updated_at``.
+        """
+        column = {"jobs": "context", "threads": "metadata"}[entity_type]
+        ids = []
+        for entity_id in entity_ids:
+            try:
+                ids.append(UUID(str(entity_id)))
+            except ValueError:
+                continue  # A name from the store, where other things can lie.
+        async with self.acquire() as conn:
+            await conn.execute(
+                f"UPDATE {entity_type} SET {column} = jsonb_set({column}, "
+                f"'{{snapshot}}', ({column}->'snapshot') "
+                "- '{status,gc_deleted_at,status_before_removal}'::text[] "
+                "|| jsonb_strip_nulls(jsonb_build_object('status', "
+                f"{column} #> '{{snapshot,status_before_removal}}'))) "
+                "WHERE id = ANY($1::uuid[]) "
+                f"AND {column} #>> '{{snapshot,status}}' = 'gc_deleted' "
+                f"AND {column}->'snapshot' ? 'status_before_removal' "
+                f"AND ($2::text IS NULL OR {column} #>> '{{snapshot,gc_deleted_at}}' = $2)",
+                ids,
+                expired_at.isoformat() if expired_at else None,
+            )
 
     async def finish_snapshot_capture(
         self,

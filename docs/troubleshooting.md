@@ -798,7 +798,9 @@ there too: compare `created_at` in the manifests with the time of the End. Copy
 the archive if somebody needs the files. **Deleting the session removes it.**
 If an admin set a period for ended Sessions, such an archive also goes with the
 session's other snapshots when the period is over, but never before its End is
-finished.
+finished. The period does not remove it when no `env.tar.zst` and
+`manifest.json` lie directly under `threads/<session>/`: then it stays until the
+session is deleted.
 
 If End answers `Required emptyDir snapshot could not be looked up in the store`,
 nothing is known about the files yet. Check that the store answers; the
@@ -807,6 +809,31 @@ orchestrator asks again on its own. The orchestrator's warning
 `partial` means that the archive is incomplete or damaged: the session cannot be
 ended with it, and a stopped pod stays until the session is deleted. Copy what
 is under `threads/<session>/history/` first if somebody needs it.
+
+## Saved files were deleted after the retention period
+
+**Symptom.** Resume of a session answers **This Session's saved files were
+deleted after the retention period, so it can't be resumed; start a new
+Session**, or the IDE of an ended Job shows only what is in Git.
+
+**Cause.** The retention period is over: for ended Jobs
+`s3.snapshotRetentionDays` or the number an admin saved in the Cockpit, for
+ended Sessions only the latter. The clean-up runs once a day and whenever the
+orchestrator starts.
+
+**Fix.** For seven days the files are still in the bucket of the snapshot store,
+under `gc/pending_delete/threads/<session>/<time>/` or
+`gc/pending_delete/<job>/<time>/`. Deleting the session or the Job does not
+remove them there. To get them back, copy everything below `<time>/` to
+`threads/<session>/` or `jobs/<job>/` and restart the orchestrator: its clean-up
+finds them, and the period starts again.
+
+If the orchestrator was killed during a clean-up, SRW can take files for deleted
+that are still in their place. The next clean-up finishes the removal or, if the
+files may stay now, for example under a longer period, puts the record right.
+
+Neither works while the period is `0`, because nothing is looked at then. Set
+the longest period, 3650 days, restart the orchestrator, and set `0` again.
 
 ## A Job shows "Workspace start needs attention"
 

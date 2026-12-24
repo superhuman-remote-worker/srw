@@ -70,6 +70,17 @@ def settings_from_row(row: Mapping[str, Any] | None) -> dict[str, int]:
     return normalize_settings({} if row is None else row.get("value"))
 
 
+def unreadable_periods(row: Mapping[str, Any] | None) -> list[str]:
+    """The numbers of a ``system_settings`` row that read 0, "keep for ever",
+    only because what is stored is no valid number."""
+    if row is None:
+        return []
+    value = row.get("value")
+    if not isinstance(value, Mapping):
+        return list(_KEYS)
+    return [key for key in _KEYS if key in value and not _is_valid(value[key])]
+
+
 def settings_problem(body: Mapping[str, Any]) -> str | None:
     """Why an admin's settings body is invalid, or ``None``."""
     unknown = sorted(set(body) - set(_KEYS))

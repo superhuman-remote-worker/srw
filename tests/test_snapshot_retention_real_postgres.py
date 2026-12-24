@@ -1,5 +1,6 @@
 """How long saved workspaces are kept, on real PostgreSQL: the stored setting,
-and ``mark_snapshot_expired``, the claim that comes before an archive is moved.
+``mark_snapshot_expired``, the claim that comes before an archive is moved, and
+``unmark_snapshots_expired``, which takes it back when the archive stayed.
 
 The claim decides alone: whoever else changes the row, only ended work whose
 period is over may lose its archive.
@@ -19,12 +20,14 @@ from orchestrator.services.snapshot_retention import (
     SYSTEM_SETTING_KEY,
     settings_from_row,
 )
+from orchestrator.services.snapshot_service import SnapshotService
 from orchestrator.services.system_settings import (
     SystemSettingsDependencies,
     get_snapshot_retention_settings,
     put_snapshot_retention_settings,
 )
 from tests import test_non_pinned_workspace_lifecycle_real_postgres as lifecycle
+from tests.test_snapshot_service import FakeS3
 
 pg_dsn = lifecycle.pg_dsn
 _schema_applied = lifecycle._schema_applied
@@ -235,6 +238,13 @@ class Owner:
             expired_at=expired_at,
         )
 
+    async def give_back(self, expired_at=None):
+        await self.db.unmark_snapshots_expired(
+            [str(uuid4()), str(self.id)],
+            entity_type=self.entity_type,
+            expired_at=expired_at,
+        )
+
     async def row(self):
         return dict(
             await self.db.fetchrow(
@@ -258,6 +268,7 @@ ENDED = [
     ("jobs", "cancelled"),
     ("threads", "ended"),
 ]
+ONE_OF_EACH = [("jobs", "completed"), ("threads", "ended")]
 UNFINISHED = [
     *(
         ("jobs", status)
@@ -296,6 +307,7 @@ async def test_only_ended_work_can_be_marked(db, entity_type, status, allowed):
             **ARCHIVE,
             "status": "gc_deleted",
             "gc_deleted_at": NOW.isoformat(),
+            "status_before_removal": "available",
         },
         "ordinary": "kept",
     }
@@ -311,9 +323,7 @@ async def test_a_row_that_is_gone_cannot_be_marked(db, entity_type):
     assert await Owner(db, entity_type).claim() is False
 
 
-@pytest.mark.parametrize(
-    ("entity_type", "status"), [("jobs", "completed"), ("threads", "ended")]
-)
+@pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
 async def test_a_resume_at_the_same_moment_wins(db, entity_type, status):
     owner = await Owner(db, entity_type).create(status)
     async with db.acquire() as other:
@@ -335,6 +345,8 @@ async def test_a_resume_at_the_same_moment_wins(db, entity_type, status):
     [
         ("jobs", {"ended": RECENTLY}),
         ("jobs", {"snapshot": {**ARCHIVE, "pinned": True}}),
+        # The files on that disk are not proven saved.
+        ("jobs", {"vm": {"status": "deleted", "rootdisk": "kept"}}),
         ("threads", {"ended": RECENTLY}),
         ("threads", {"ended": None}),
         ("threads", {"snapshot": {**ARCHIVE, "pinned": True}}),
@@ -374,9 +386,7 @@ async def test_a_session_whose_runtime_is_still_retired_is_not_marked(db):
     assert await owner.is_kept()
 
 
-@pytest.mark.parametrize(
-    ("entity_type", "status"), [("jobs", "completed"), ("threads", "ended")]
-)
+@pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
 async def test_an_interrupted_removal_can_be_claimed_again(db, entity_type, status):
     """The claim itself moves ``jobs.updated_at`` past the cutoff."""
     owner = await Owner(db, entity_type).create(status)
@@ -387,3 +397,161 @@ async def test_an_interrupted_removal_can_be_claimed_again(db, entity_type, stat
     # Resumed in between, it is nobody's to remove.
     await db.execute(f"UPDATE {entity_type} SET status='created' WHERE id=$1", owner.id)
     assert await owner.is_kept()
+
+
+@pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
+@pytest.mark.parametrize(
+    "snapshot",
+    [ARCHIVE, {**ARCHIVE, "status": "failed", "error": "e"}, {}],
+    ids=["available", "failed", "no_record"],
+)
+async def test_a_claim_is_taken_back_as_a_whole(db, entity_type, status, snapshot):
+    owner = await Owner(db, entity_type).create(status, snapshot=snapshot)
+    before = await owner.row()
+    # A second claim must not remember the first one as what was there before.
+    assert await owner.claim(NOW - timedelta(days=1)) is True
+    assert await owner.claim() is True
+
+    await owner.give_back(NOW - timedelta(days=1))
+    assert (await owner.state())["snapshot"]["status"] == "gc_deleted"
+
+    await owner.give_back(NOW)
+
+    after = await owner.row()
+    assert await owner.state() == json.loads(before[owner.column])
+    assert {key for key, value in after.items() if value != before[key]} <= {
+        "updated_at"
+    }
+
+
+@pytest.mark.parametrize("since", ["pinned", "captured"])
+@pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
+async def test_what_changed_after_the_claim_is_not_taken_back(
+    db, entity_type, status, since
+):
+    owner = await Owner(db, entity_type).create(status)
+    assert await owner.claim() is True
+    merge = (
+        db.merge_snapshot_context
+        if entity_type == "jobs"
+        else db.merge_thread_snapshot_context
+    )
+    await merge(
+        str(owner.id),
+        {"pinned": True} if since == "pinned" else {"status": "capturing"},
+    )
+    changed = await owner.state()
+
+    await owner.give_back(NOW)
+    await owner.give_back()
+
+    if since == "pinned":
+        assert (await owner.state())["snapshot"] == {**ARCHIVE, "pinned": True}
+    else:
+        # A capture leaves the notes of the claim in the record.
+        assert await owner.state() == changed
+
+
+@pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
+async def test_a_removal_without_a_note_of_the_status_stays(db, entity_type, status):
+    """Written by an earlier version, after its move."""
+    removed = {**ARCHIVE, "status": "gc_deleted"}
+    owner = await Owner(db, entity_type).create(status, snapshot=removed)
+    before = await owner.row()
+
+    await owner.give_back()
+
+    assert await owner.row() == before
+
+
+@pytest.fixture
+def clean_up(db, setting):
+    """One pass of the clean-up over this database and a store in memory."""
+    store = SnapshotService()
+    store._available, store._bucket, store._db = True, "snapshots", db
+    store._s3 = FakeS3()
+    return store
+
+
+def put_archive(clean_up, owner):
+    prefix = f"{owner.entity_type}/{owner.id}"
+    made_at = datetime.now(timezone.utc) - timedelta(days=400)
+    objects = {
+        f"{prefix}/env.tar.zst": b"files",
+        f"{prefix}/manifest.json": json.dumps(
+            {"created_at": made_at.isoformat()}
+        ).encode(),
+    }
+    clean_up._s3.store.update(objects)
+    clean_up._s3.modified.update(dict.fromkeys(objects, made_at))
+    return objects
+
+
+@pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
+async def test_a_store_that_refuses_the_move_leaves_the_record_as_it_was(
+    db, setting, clean_up, monkeypatch, entity_type, status
+):
+    await setting.save(ended_job_days=30, ended_session_days=30)
+    owner = await Owner(db, entity_type).create(status)
+    objects = put_archive(clean_up, owner)
+    before = await owner.state()
+
+    def full(*args, **kwargs):
+        raise RuntimeError("the store is full")
+
+    monkeypatch.setattr(clean_up._s3, "copy", full)
+    stats = await clean_up.run_gc()
+
+    assert stats == {"soft_deleted": 0, "purged": 0, "errors": 1}
+    assert clean_up._s3.store == objects
+    assert await owner.state() == before
+
+
+@pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
+async def test_an_archive_an_operator_copied_back_counts_again(
+    db, setting, clean_up, entity_type, status
+):
+    """Within the seven days, as the troubleshooting guide says it."""
+    await setting.save(ended_job_days=30, ended_session_days=30)
+    owner = await Owner(db, entity_type).create(status)
+    objects = put_archive(clean_up, owner)
+    before = await owner.state()
+    assert (await clean_up.run_gc())["soft_deleted"] == 1
+    assert (await owner.state())["snapshot"]["status"] == "gc_deleted"
+
+    store = clean_up._s3
+    for key in sorted(store.store):
+        source = {"Bucket": "snapshots", "Key": key}
+        store.copy(
+            source, "snapshots", f"{entity_type}/{owner.id}/{key.rsplit('/', 1)[1]}"
+        )
+    stats = await clean_up.run_gc()
+
+    assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
+    assert objects.items() <= store.store.items()
+    assert await owner.state() == before
+
+
+@pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
+@pytest.mark.parametrize("since", ["longer_period", "resumed"])
+async def test_a_claim_without_a_move_ends_when_the_archive_may_stay(
+    db, setting, clean_up, entity_type, status, since
+):
+    """The orchestrator died after the claim. The archive may stay now, so the row
+    must not say that it is gone."""
+    owner = await Owner(db, entity_type).create(status)
+    objects = put_archive(clean_up, owner)
+    before = await owner.state()
+    assert await owner.claim() is True
+    days = 3650 if since == "longer_period" else 30
+    await setting.save(ended_job_days=days, ended_session_days=days)
+    if since == "resumed":
+        await db.execute(
+            f"UPDATE {entity_type} SET status='created' WHERE id=$1", owner.id
+        )
+
+    stats = await clean_up.run_gc()
+
+    assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
+    assert clean_up._s3.store == objects
+    assert await owner.state() == before

@@ -4794,6 +4794,8 @@ notifications:
 # =============================================================================
 s3:
   endpoint: ""
+  # Each installation needs a bucket of its own: the clean-up takes the archive
+  # of a Job it has no record of for a deleted Job's, and removes it.
   bucket: "srw-snapshots"
   region: "us-east-1"
   # Largest compressed snapshot archive, in GiB, as a whole number. The

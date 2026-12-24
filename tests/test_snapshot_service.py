@@ -22,12 +22,13 @@
 See knowledge-base/knowledge/features/workspace_durability_tiering.md §C2/§C3.
 """
 
+import asyncio
 import base64
 import hashlib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from botocore.exceptions import (
@@ -116,19 +117,24 @@ class FakeS3:
 
     def __init__(self) -> None:
         self.store: dict[str, bytes] = {}
-        #: ``LastModified`` of the keys a test gives one.
+        #: ``LastModified``. A write sets it; a key a test puts into ``store``
+        #: itself has none until the test gives it one.
         self.modified: dict[str, datetime] = {}
         #: The prefixes that were listed.
         self.listed: list[str] = []
 
     # -- writes ---------------------------------------------------------
 
+    def _write(self, key: str, data: bytes) -> None:
+        self.store[key] = data
+        self.modified[key] = datetime.now(timezone.utc)
+
     def upload_file(self, Filename: str, Bucket: str, Key: str) -> None:
         with open(Filename, "rb") as f:
-            self.store[Key] = f.read()
+            self._write(Key, f.read())
 
     def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs) -> None:
-        self.store[Key] = bytes(Body)
+        self._write(Key, bytes(Body))
 
     def copy(self, CopySource: dict, Bucket: str, Key: str, **kwargs) -> None:
         """Stand-in for boto3's managed, multipart-capable ``copy()``.
@@ -142,10 +148,11 @@ class FakeS3:
         src_key = CopySource["Key"]
         if src_key not in self.store:
             raise _not_found("CopyObject")
-        self.store[Key] = self.store[src_key]
+        self._write(Key, self.store[src_key])
 
     def delete_object(self, Bucket: str, Key: str) -> None:
         self.store.pop(Key, None)
+        self.modified.pop(Key, None)
 
     def delete_objects(self, Bucket: str, Delete: dict) -> dict:
         for obj in Delete["Objects"]:
@@ -1288,10 +1295,12 @@ class TestGcSoftDeleteUnfinishedJobs:
         fake_s3.store[prefix + "manifest.json"] = json.dumps(
             {"created_at": created.isoformat()}
         ).encode()
-        fake_s3.store[prefix + "workspace.tar.zst"] = b"archive"
+        fake_s3.store[prefix + "env.tar.zst"] = b"archive"
+        fake_s3.modified.update(dict.fromkeys(fake_s3.store, created))
         fake_svc._db = MagicMock()
         fake_svc._db.get_job = AsyncMock(return_value=job)
         fake_svc._db.mark_snapshot_expired = AsyncMock(return_value=claimed)
+        fake_svc._db.unmark_snapshots_expired = AsyncMock()
 
     async def _run_gc(self, fake_svc) -> dict:
         stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
@@ -1368,12 +1377,16 @@ class TestSnapshotRetention:
         self.db.get_job = AsyncMock(return_value={"status": "completed"})
         self.db.get_thread = AsyncMock(return_value={"status": "ended"})
         self.db.mark_snapshot_expired = AsyncMock(return_value=True)
+        self.db.unmark_snapshots_expired = AsyncMock()
 
     def set_periods(self, **days) -> None:
         self.db.get_system_setting.return_value = {"value": days}
 
-    def seed(self, prefix: str, *, days_old: int = 400, **manifest) -> dict:
-        created = datetime.now(timezone.utc) - timedelta(days=days_old)
+    def seed(
+        self, prefix: str, *, days_old: int = 400, stored_days_ago=None, **manifest
+    ) -> dict:
+        now = datetime.now(timezone.utc)
+        created = now - timedelta(days=days_old)
         manifest = {"created_at": created.isoformat(), **manifest}
         stored = {
             f"{prefix}/{name}": (
@@ -1382,14 +1395,32 @@ class TestSnapshotRetention:
             for name in self.OBJECTS
         }
         self.s3.store.update(stored)
+        put_at = now - timedelta(
+            days=days_old if stored_days_ago is None else stored_days_ago
+        )
+        self.s3.modified.update(dict.fromkeys(stored, put_at))
         return stored
 
     def under(self, prefix: str) -> dict:
         return {k: v for k, v in self.s3.store.items() if k.startswith(prefix)}
 
     @staticmethod
-    def moved(stored: dict, src: str, dst: str) -> dict:
-        return {key.replace(src, dst, 1): data for key, data in stored.items()}
+    def moved(stored: dict) -> dict:
+        """What the store holds of an archive once it was removed: all of it, in
+        a folder named after the archive's own time."""
+        (manifest,) = (
+            data
+            for key, data in stored.items()
+            if key.count("/") == 2 and key.endswith("/manifest.json")
+        )
+        made_at = datetime.fromisoformat(json.loads(manifest)["created_at"])
+        folder = made_at.strftime("%Y%m%dT%H%M%S.%fZ")
+        moved = {}
+        for key, data in stored.items():
+            kind, owner, name = key.split("/", 2)
+            kind = "" if kind == "jobs" else f"{kind}/"
+            moved[f"gc/pending_delete/{kind}{owner}/{folder}/{name}"] = data
+        return moved
 
     @pytest.mark.asyncio
     async def test_sessions_are_kept_until_an_admin_sets_a_period(self):
@@ -1400,8 +1431,7 @@ class TestSnapshotRetention:
 
         # Nobody set anything: Jobs follow the chart's 90 days as before.
         assert stats == {"soft_deleted": 1, "purged": 0, "errors": 0}
-        in_gc = self.moved(job, "jobs/", "gc/pending_delete/")
-        assert self.s3.store == {**in_gc, **session}
+        assert self.s3.store == {**self.moved(job), **session}
         assert not [p for p in self.s3.listed if p.startswith("threads/")]
         self.db.get_system_setting.assert_awaited_once_with("snapshot_retention")
 
@@ -1409,10 +1439,7 @@ class TestSnapshotRetention:
         stats = await self.svc.run_gc()
 
         assert stats == {"soft_deleted": 1, "purged": 0, "errors": 0}
-        assert self.s3.store == {
-            **in_gc,
-            **self.moved(session, "threads/", "gc/pending_delete/threads/"),
-        }
+        assert self.s3.store == {**self.moved(job), **self.moved(session)}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("answer", ["no_answer", "null"])
@@ -1429,14 +1456,44 @@ class TestSnapshotRetention:
         else:
             self.db.get_system_setting.return_value = {"value": None}
 
-        with caplog.at_level(logging.ERROR):
+        with caplog.at_level(logging.WARNING):
             stats = await self.svc.run_gc()
 
         failed = answer == "no_answer"
         assert stats == {"soft_deleted": 0, "purged": 1, "errors": int(failed)}
         assert self.s3.store == kept
-        assert len(caplog.records) == int(failed)
+        (record,) = caplog.records
+        assert record.levelname == ("ERROR" if failed else "WARNING")
         self.db.mark_snapshot_expired.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("row", "unreadable"),
+        [
+            (None, None),
+            ({"value": {}}, None),
+            ({"value": {"ended_job_days": 0, "ended_session_days": 30}}, None),
+            ({"value": {"ended_session_days": "30"}}, "ended_session_days"),
+            ({"value": [90, 30]}, "ended_job_days, ended_session_days"),
+        ],
+        ids=["no_row", "empty", "two_numbers", "one_damaged", "no_object"],
+    )
+    async def test_a_setting_that_cannot_be_read_is_named_once(
+        self, caplog, row, unreadable
+    ):
+        self.db.get_system_setting.return_value = row
+
+        with caplog.at_level(logging.WARNING):
+            await self.svc.run_gc()
+
+        assert [record.getMessage() for record in caplog.records] == (
+            [
+                f"Snapshot GC cannot read {unreadable} as it was saved: nothing is "
+                "removed by it until it is saved again"
+            ]
+            if unreadable
+            else []
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("copies", range(len(OBJECTS)))
@@ -1458,18 +1515,142 @@ class TestSnapshotRetention:
         stats = await self.svc.run_gc()
 
         assert stats == {"soft_deleted": 0, "purged": 0, "errors": 1}
-        # The next pass finds the archive by this object.
-        assert f"{src}/manifest.json" in self.s3.store
-        assert len(self.under(src)) == len(self.OBJECTS) - copies
+        # The archive and its manifest stay together to the end: the next pass
+        # finds it by them, and the row may say again that it is there.
+        assert {f"{src}/env.tar.zst", f"{src}/manifest.json"} <= set(self.s3.store)
+        assert len(self.under(src)) == len(self.OBJECTS) - min(copies, 4)
+        self.db.unmark_snapshots_expired.assert_awaited_once_with(
+            [self.JOB], entity_type="jobs", expired_at=self.claimed_at()
+        )
 
         monkeypatch.setattr(self.s3, "copy", copy)
         stats = await self.svc.run_gc()
 
         assert stats == {"soft_deleted": 1, "purged": 0, "errors": 0}
-        assert self.s3.store == self.moved(stored, "jobs/", "gc/pending_delete/")
+        assert self.s3.store == self.moved(stored)
+        self.db.unmark_snapshots_expired.assert_awaited_once()
+
+    def claimed_at(self) -> datetime:
+        return self.db.mark_snapshot_expired.await_args.kwargs["expired_at"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("why", ["listing", "claim", "cancelled", "claim_and_undo"])
+    async def test_a_move_that_does_not_happen_gives_the_record_back(
+        self, monkeypatch, why
+    ):
+        self.set_periods(ended_session_days=30)
+        kept = self.seed(f"threads/{self.SESSION}")
+        copied = []
+        copy = self.s3.copy
+
+        def copying(CopySource, Bucket, Key, **kwargs):
+            copy(CopySource, Bucket, Key, **kwargs)
+            copied.append(Key)
+            if why == "cancelled":
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(self.s3, "copy", copying)
+        if why == "listing":
+            paginate = _FakeListObjectsPaginator.paginate
+
+            def fails_for_one(paginator, Bucket, Prefix=""):
+                if Prefix == f"threads/{self.SESSION}/":
+                    raise _s3_down("ListObjectsV2")
+                return paginate(paginator, Bucket, Prefix)
+
+            monkeypatch.setattr(_FakeListObjectsPaginator, "paginate", fails_for_one)
+        elif why != "cancelled":
+            self.db.mark_snapshot_expired.side_effect = [True, RuntimeError("db down")]
+            if why == "claim_and_undo":
+                self.db.unmark_snapshots_expired.side_effect = RuntimeError("db down")
+
+        if why == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await self.svc.run_gc()
+        else:
+            stats = await self.svc.run_gc()
+            assert stats == {"soft_deleted": 0, "purged": 0, "errors": 1}
+
+        assert self.under("threads/") == kept
+        assert len(copied) == (0 if why == "listing" else 1)
+        self.db.unmark_snapshots_expired.assert_awaited_once_with(
+            [self.SESSION], entity_type="threads", expired_at=self.claimed_at()
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", ["raises", "errors"])
+    async def test_the_record_stays_once_the_archive_itself_may_be_gone(
+        self, monkeypatch, answer
+    ):
+        """The last delete was sent and nobody knows what became of it."""
+        self.seed(f"jobs/{self.JOB}")
+        delete = self.s3.delete_objects
+
+        def unclear(Bucket, Delete):
+            if len(Delete["Objects"]) == 1:
+                return delete(Bucket, Delete)
+            if answer == "raises":
+                raise _s3_down("DeleteObjects")
+            return {"Errors": [{"Key": Delete["Objects"][0]["Key"]}]}
+
+        monkeypatch.setattr(self.s3, "delete_objects", unclear)
+        stats = await self.svc.run_gc()
+
+        assert stats == {"soft_deleted": 0, "purged": 0, "errors": 1}
+        self.db.unmark_snapshots_expired.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("copies", range(len(OBJECTS)))
+    async def test_a_replica_that_is_faster_is_no_error(
+        self, monkeypatch, caplog, copies
+    ):
+        """Every replica cleans up. The slower one finds an object gone and
+        leaves the rest, and the record, to the other."""
+        stored = self.seed(f"jobs/{self.JOB}")
+        copy = self.s3.copy
+        done = []
+
+        def overtaken(CopySource, Bucket, Key, **kwargs):
+            if len(done) == copies:
+                for key in self.under("jobs/"):
+                    self.s3.delete_object(Bucket, key)
+                self.s3.store.update(self.moved(stored))
+            done.append(Key)
+            copy(CopySource, Bucket, Key, **kwargs)
+
+        monkeypatch.setattr(self.s3, "copy", overtaken)
+        with caplog.at_level(logging.WARNING):
+            stats = await self.svc.run_gc()
+
+        assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
+        assert not caplog.records
+        assert self.s3.store == self.moved(stored)
+        self.db.unmark_snapshots_expired.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_archive_removed_earlier_keeps_its_own_days(self):
+        """The same Job was resumed, ended again, and a short period is over: the
+        older archive is not replaced, and does not get seven more days."""
+        self.set_periods(ended_job_days=1)
+        earlier = self.moved(self.seed(f"jobs/{self.JOB}", days_old=6))
+        await self.svc.run_gc()
+        assert self.s3.store == earlier
+        removed_at = datetime.now(timezone.utc) - timedelta(days=4)
+        self.s3.modified = dict.fromkeys(earlier, removed_at)
+        later = self.moved(self.seed(f"jobs/{self.JOB}", days_old=2))
+
+        await self.svc.run_gc()
+
+        assert self.s3.store == {**earlier, **later}
+        assert {self.s3.modified[key] for key in earlier} == {removed_at}
+
+    def taken_back(self) -> list:
+        return self.db.unmark_snapshots_expired.await_args_list
 
     @pytest.mark.asyncio
     async def test_a_refused_claim_moves_nothing(self):
+        """A pass that died after its claim may have left the record wrong: the
+        archive stays now, so that claim is taken back."""
         self.set_periods(ended_session_days=30)
         kept = {
             **self.seed(f"jobs/{self.JOB}"),
@@ -1481,6 +1662,10 @@ class TestSnapshotRetention:
 
         assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
         assert self.s3.store == kept
+        assert self.taken_back() == [
+            call([self.JOB], entity_type="jobs"),
+            call([self.SESSION], entity_type="threads"),
+        ]
 
     @pytest.mark.asyncio
     async def test_a_claim_that_fails_moves_nothing(self):
@@ -1544,6 +1729,10 @@ class TestSnapshotRetention:
 
         assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
         assert self.under(src) == resumed
+        # Only over this pass's own claim: what the new work wrote stays.
+        self.db.unmark_snapshots_expired.assert_awaited_once_with(
+            [self.JOB], entity_type="jobs", expired_at=self.claimed_at()
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("where", ["setting", "chart"])
@@ -1565,12 +1754,13 @@ class TestSnapshotRetention:
         ("manifest", "errors"),
         [
             ({"days_old": 5}, 0),
+            ({"stored_days_ago": 5}, 0),
             ({"created_at": None}, 0),
             ({"created_at": ""}, 0),
             ({"created_at": "2020-01-01T00:00:00"}, 1),
             ({"created_at": "long ago"}, 1),
         ],
-        ids=["young", "null", "empty", "no_time_zone", "no_date"],
+        ids=["young", "stored_late", "null", "empty", "no_time_zone", "no_date"],
     )
     async def test_an_archive_without_a_clear_age_is_not_claimed(
         self, manifest, errors
@@ -1603,16 +1793,77 @@ class TestSnapshotRetention:
         self.db.get_thread.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_the_archive_of_a_session_whose_row_is_gone_is_moved(self):
-        self.set_periods(ended_session_days=30)
-        self.seed(f"threads/{self.SESSION}")
-        self.db.get_thread.return_value = None
+    async def test_an_archive_the_store_gives_no_time_for_is_kept(self):
+        kept = self.seed(f"jobs/{self.JOB}")
+        self.s3.modified.clear()
 
         stats = await self.svc.run_gc()
 
-        assert stats["soft_deleted"] == 1
-        assert self.under("threads/") == {}
+        assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
+        assert self.s3.store == kept
         self.db.mark_snapshot_expired.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_manifest_without_its_archive_is_no_archive(self):
+        """What is under ``history/`` may then be all there is."""
+        self.set_periods(ended_session_days=30)
+        kept = {
+            **self.seed(f"jobs/{self.JOB}"),
+            **self.seed(f"threads/{self.SESSION}"),
+        }
+        for prefix in (f"jobs/{self.JOB}", f"threads/{self.SESSION}"):
+            del kept[f"{prefix}/env.tar.zst"], self.s3.store[f"{prefix}/env.tar.zst"]
+
+        stats = await self.svc.run_gc()
+
+        assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
+        assert self.s3.store == kept
+        self.db.mark_snapshot_expired.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_archives_of_sessions_without_a_row_stay(self, caplog):
+        """The bucket may be shared with another installation, or the database
+        restored from an older backup."""
+        self.set_periods(ended_session_days=30)
+        others = "33333333-3333-4333-8333-333333333333"
+        kept = {
+            **self.seed(f"threads/{self.SESSION}"),
+            **self.seed(f"threads/{others}"),
+        }
+        self.db.get_thread.return_value = None
+
+        with caplog.at_level(logging.WARNING):
+            stats = await self.svc.run_gc()
+
+        assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
+        assert self.s3.store == kept
+        self.db.mark_snapshot_expired.assert_not_awaited()
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            "Archives under threads/ that are older than the period but stay, "
+            "because this database has no such Session: 2"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_claim_nobody_finished_is_taken_back_when_the_archive_may_stay(
+        self,
+    ):
+        """The orchestrator died between the claim and the move, and the admin set
+        a longer period since. One statement for all archives of a kind."""
+        self.set_periods(ended_job_days=30, ended_session_days=30)
+        kept = {
+            **self.seed(f"jobs/{self.JOB}", days_old=20),
+            **self.seed(f"threads/{self.SESSION}", stored_days_ago=20),
+        }
+
+        stats = await self.svc.run_gc()
+
+        assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
+        assert self.s3.store == kept
+        assert self.taken_back() == [
+            call([self.JOB], entity_type="jobs"),
+            call([self.SESSION], entity_type="threads"),
+        ]
 
 
 class TestStoreUnreachable:

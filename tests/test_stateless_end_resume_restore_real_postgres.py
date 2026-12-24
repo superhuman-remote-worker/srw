@@ -801,15 +801,16 @@ async def test_a_session_on_a_volume_resumes_although_its_archive_expired(
 
 
 @pytest.mark.asyncio
-async def test_the_archives_of_a_session_whose_end_is_unfinished_are_kept(
+async def test_an_end_that_took_longer_than_the_period_starts_it_at_its_finish(
     database, actor, monkeypatch
 ):
     """An End that waits for its snapshot keeps everything, however long ago it
-    began: an archive under ``history/`` can be the only copy of the files.
-    Once the End is finished, all of it goes with the period."""
+    began: an archive under ``history/`` can be the only copy of the files. When
+    it is finished at last, the period starts; after that all of it goes."""
     case = await ready_session_without_volume(database, actor, monkeypatch)
     prefix = f"threads/{case.thread_id}"
     long_ago = datetime.now(timezone.utc) - timedelta(days=400)
+    # The archive of an End carries the time the End began.
     manifest = json.dumps({"created_at": long_ago.isoformat()}).encode()
     archives = {
         f"{prefix}/env.tar.zst": b"of its last sleep",
@@ -821,6 +822,7 @@ async def test_the_archives_of_a_session_whose_end_is_unfinished_are_kept(
     store._available, store._bucket, store._db = True, "snapshots", database
     store._s3 = FakeS3()
     store._s3.store.update(archives)
+    store._s3.modified.update(dict.fromkeys(archives, long_ago))
     await database.merge_system_setting(
         "snapshot_retention",
         {"ended_session_days": 30},
@@ -828,20 +830,17 @@ async def test_the_archives_of_a_session_whose_end_is_unfinished_are_kept(
         updated_by="admin@example.test",
     )
 
-    async def ended_long_ago():
-        async with database.acquire() as conn:
-            await _execute_pre_0195(
-                conn,
-                "UPDATE threads SET ended_at=$2 WHERE id=$1::uuid",
-                case.thread_id,
-                long_ago,
-            )
-
     case.snapshots.capture_vm_snapshot.return_value = False
     with pytest.raises(HTTPException) as unfinished:
         await end(case, database)
     assert unfinished.value.status_code == 503
-    await ended_long_ago()
+    async with database.acquire() as conn:
+        await _execute_pre_0195(
+            conn,
+            "UPDATE threads SET ended_at=$2 WHERE id=$1::uuid",
+            case.thread_id,
+            long_ago,
+        )
     before = await database.get_thread(case.thread_id)
     assert before["status"] == "ended"
     assert "_stateless_workspace_retirement_pending" in metadata(before)
@@ -853,12 +852,29 @@ async def test_the_archives_of_a_session_whose_end_is_unfinished_are_kept(
 
     case.snapshots.capture_vm_snapshot.return_value = True
     assert await end(case, database) == {"status": "ended"}
-    await ended_long_ago()
+    # What the End does to the store: it writes both objects once more.
+    for name in ("env.tar.zst", "manifest.json"):
+        key = f"{prefix}/{name}"
+        store._s3.put_object("snapshots", key, store._s3.store[key])
+    before = await database.get_thread(case.thread_id)
 
-    assert (await store.run_gc())["soft_deleted"] == 1
+    assert (await store.run_gc())["soft_deleted"] == 0
 
+    assert store._s3.store == archives
+    assert await database.get_thread(case.thread_id) == before
+
+    stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
+    await store._gc_soft_delete(
+        datetime.now(timezone.utc) + timedelta(days=31),
+        {"ended_job_days": 0, "ended_session_days": 30},
+        stats,
+    )
+
+    assert stats == {"soft_deleted": 1, "purged": 0, "errors": 0}
+    folder = long_ago.strftime("%Y%m%dT%H%M%S.%fZ")
     assert store._s3.store == {
-        f"gc/pending_delete/{key}": data for key, data in archives.items()
+        key.replace(prefix, f"gc/pending_delete/{prefix}/{folder}"): data
+        for key, data in archives.items()
     }
     with pytest.raises(HTTPException) as refused:
         await initial.resume_case(database, case, actor)
