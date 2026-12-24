@@ -1,7 +1,8 @@
 import {ChangeDetectionStrategy, Component, OnInit, computed, inject, signal} from '@angular/core';
 import {RouterLink} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
-import {BackupLine, DefaultVoiceChoice, DefaultVoices, Voice, isGptLive} from '../../../core/models/voice.model';
+import {forkJoin, map} from 'rxjs';
+import {BackupLine, DefaultVoiceChoice, DefaultVoices, Voice, VoiceLive, isGptLive} from '../../../core/models/voice.model';
 import {AdminModelsService, catalogErrorDetail} from '../../../core/services/admin-models.service';
 import {AdminProvidersService, HelmManagedDefault} from '../../../core/services/admin-providers.service';
 import {ApiService} from '../../../core/services/api.service';
@@ -10,6 +11,7 @@ import {AppButtonComponent} from '../../../ui/button';
 import {AppFormFieldComponent} from '../../../ui/form-field';
 import {HelmManagedBadgeComponent} from '../../../ui/helm-managed-badge/helm-managed-badge.component';
 import {AppSelectComponent} from '../../../ui/select';
+import {VoiceQuickCheckComponent} from '../../voice-pipelines/voice-quick-check.component';
 
 export const DEFAULT_VOICE_KINDS = ['live_voice', 'live_voice_fallback'] as const;
 export type DefaultVoiceKind = (typeof DEFAULT_VOICE_KINDS)[number];
@@ -35,7 +37,8 @@ const HELPS: readonly {helps: BackupLine['helps']; tone: BadgeTone}[] = [
   selector: 'app-default-voices',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [RouterLink, TranslocoPipe, AppBadgeComponent, AppButtonComponent, AppFormFieldComponent, AppSelectComponent, HelmManagedBadgeComponent],
+  imports: [RouterLink, TranslocoPipe, AppBadgeComponent, AppButtonComponent, AppFormFieldComponent, AppSelectComponent, HelmManagedBadgeComponent,
+    VoiceQuickCheckComponent],
   template: `
     @if (failed()) {
       <p class="note" role="alert">
@@ -63,6 +66,9 @@ const HELPS: readonly {helps: BackupLine['helps']; tone: BadgeTone}[] = [
         </app-form-field>
         @if (voices()?.[kind]?.problem; as problem) {
           <p class="note bad" role="status">{{ 'admin.providers.defaults.voices.problem' | transloco: {problem} }}</p>
+        }
+        @for (check of checks()[kind]; track check.key) {
+          <app-voice-quick-check role="group" [attr.aria-label]="'admin.providers.defaults.kind.' + kind | transloco" [live]="check.live" [brief]="true" />
         }
         @if (kind === 'live_voice') {
           @if (voices()?.backup_helped_7_days; as talks) {
@@ -134,8 +140,10 @@ export class DefaultVoicesComponent implements OnInit {
   /** What is set; null until it is read. */
   readonly voices = signal<DefaultVoices | null>(null);
   private readonly stored = signal<readonly Voice[]>([]);
-  private readonly unread = signal({voices: false, stored: false});
-  readonly failed = computed(() => this.unread().voices || this.unread().stored);
+  /** What the stored voices in the two rows are made of, by their id. */
+  private readonly lives = signal<Readonly<Record<string, VoiceLive | null>>>({});
+  private readonly unread = signal({voices: false, stored: false, lives: false});
+  readonly failed = computed(() => Object.values(this.unread()).includes(true));
   readonly refused = signal<Partial<Record<DefaultVoiceKind, string>>>({});
 
   readonly unshared = computed(() => this.stored().filter((voice) => !voice.is_global));
@@ -163,6 +171,15 @@ export class DefaultVoicesComponent implements OnInit {
     });
   });
 
+  /** The voice of each row that can be checked, in a list of one: another voice there gets a check of its own, and the old one stops. */
+  protected readonly checks = computed(() => {
+    const check = (kind: DefaultVoiceKind) => {
+      const {expert, model, problem} = this.voices()?.[kind] ?? {};
+      const live: VoiceLive | null | undefined = problem ? null : expert ? this.lives()[expert] : model ? {engine: {model}} : null;
+      return live ? [{key: JSON.stringify(live), live}] : [];
+    };
+    return {live_voice: check('live_voice'), live_voice_fallback: check('live_voice_fallback')};
+  });
   protected readonly same = computed(() => this.value('live_voice') === this.value('live_voice_fallback'));
 
   ngOnInit(): void {
@@ -185,8 +202,22 @@ export class DefaultVoicesComponent implements OnInit {
       next: (voices) => {
         this.voices.set(voices);
         this.unread.update((unread) => ({...unread, voices: false}));
+        this.loadLives(voices);
       },
       error: () => this.unread.update((unread) => ({...unread, voices: true})),
+    });
+  }
+
+  /** The list of the voices has their models, not the text that goes with them. */
+  private loadLives({live_voice, live_voice_fallback}: DefaultVoices): void {
+    const ids = [...new Set([live_voice?.expert, live_voice_fallback?.expert].filter((id) => !!id))] as string[];
+    if (!ids.length) return this.unread.update((unread) => ({...unread, lives: false}));
+    forkJoin(ids.map((id) => this.api.getVoiceDetails(id).pipe(map(({live}) => [id, live] as const)))).subscribe({
+      next: (lives) => {
+        this.lives.set(Object.fromEntries(lives));
+        this.unread.update((unread) => ({...unread, lives: false}));
+      },
+      error: () => this.unread.update((unread) => ({...unread, lives: true})),
     });
   }
 

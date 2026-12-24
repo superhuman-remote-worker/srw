@@ -112,6 +112,8 @@ export interface VoiceDetails {
   /** Everybody may use it. */
   shared: boolean;
   owner: string | null;
+  /** What it is made of, and its text. */
+  live: VoiceLive | null;
 }
 
 /** What naming a voice for the whole installation takes: a live voice model, or a stored voice. */

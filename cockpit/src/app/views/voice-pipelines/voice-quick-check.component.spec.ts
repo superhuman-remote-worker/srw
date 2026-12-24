@@ -28,7 +28,7 @@ describe('VoiceQuickCheckComponent', () => {
   beforeAll(() => ɵresolveComponentResources(() => Promise.resolve('')));
   afterEach(() => TestBed.resetTestingModule());
 
-  function mount(first: VoiceLive = STAGES, {locale = 'en', disabled = false} = {}) {
+  function mount(first: VoiceLive = STAGES, {locale = 'en', disabled = false, brief = false} = {}) {
     const close = vi.fn();
     let test!: VoiceTestRun;
     const tests = {start: vi.fn((live: VoiceLive) => (test = new VoiceTestRun(live, close)))};
@@ -46,6 +46,7 @@ describe('VoiceQuickCheckComponent', () => {
     const live = signal(first);
     Object.defineProperty(fixture.componentInstance, 'live', {value: live});
     Object.defineProperty(fixture.componentInstance, 'disabled', {value: signal(disabled)});
+    Object.defineProperty(fixture.componentInstance, 'brief', {value: signal(brief)});
     const refused = vi.fn();
     fixture.componentInstance.refused.subscribe(refused);
     fixture.detectChanges();
@@ -134,12 +135,12 @@ describe('VoiceQuickCheckComponent', () => {
     expect(steps().slice(1).map(({state, says}) => [state, says])).toEqual([
       [T.state.bad, [T.bad.hear.replace('{{text}}', 'Gut morgen kenn')]],
       [T.state.bad, [T.bad.answer]],
-      [T.state.bad, [T.bad.hand_over.replace('{{text}}', 'Yes, it came at 9.')]],
+      [T.state.bad, [T.bad.hand_over.replace('{{text}}', 'Yes, it came at 9.'), T.bad.situations]],
     ]);
     expect(control()!['result']).toBe('');
     begin();
     comes({...HEAR, right: false, heard: ''}, {...HAND_OVER, right: false, got: 'silent', request: null, said: ''});
-    expect(steps().flatMap(({says}) => says)).toEqual([T.bad.hearNothing, T.bad.handOverNothing]);
+    expect(steps().flatMap(({says}) => says)).toEqual([T.bad.hearNothing, T.bad.handOverNothing, T.bad.situations]);
   });
 
   it('marks a question to the agent that SRW had to ask itself', () => {
@@ -195,8 +196,48 @@ describe('VoiceQuickCheckComponent', () => {
   it('says why there is none for GPT-Live, instead of a dead button', () => {
     const {control, root} = mount({engine: {model: 'gpt-live-1.5'}});
     expect(control()).toBeNull();
-    expect(root.textContent).toContain(T.gptLive);
+    expect(root.textContent).toContain(`${T.gptLive} ${T.gptLiveTalk}`);
     expect(root.textContent).not.toContain(T.hint);
+  });
+
+  describe('in brief, where a voice is only named', () => {
+    it('is one button, says where it is, and then only that all is well', () => {
+      const {begin, comes, control, root, steps} = mount(STAGES, {brief: true});
+      expect(root.querySelector('h2')).toBeNull();
+      expect(root.querySelector('.hint')).toBeNull();
+      expect(control()!['start']).toBe(T.title);
+      begin();
+      expect(control()!['progress']).toBe('Speaks · 1/4');
+      comes(SPEAK, HEAR);
+      expect(control()!['progress']).toBe('Answers · 3/4');
+      expect(steps()).toEqual([]);
+      comes(ANSWER, HAND_OVER, {type: 'finished', reason: 'done'});
+      expect(steps()).toEqual([]);
+      expect([control()!['progress'], control()!['result']]).toEqual(['', `${T.allGood} First sound after 0.3 s.`]);
+    });
+
+    it('shows each step that is not simply good, and nothing about a form around it', () => {
+      const {begin, comes, control, steps} = mount(STAGES, {brief: true});
+      begin();
+      comes(SPEAK, {...failed(HEAR, 'no_sound'), seconds: null}, failed(ANSWER, 'not_reached'),
+        {...HAND_OVER, right: false, got: 'answered', request: null, said: 'Yes, it came at 9.'}, {type: 'finished', reason: 'done'});
+      expect(steps().map(({head, says}) => [head[0], says])).toEqual([
+        ['Hears', [T.skipped.no_sound]],
+        ['Answers', ['The server of gemma-lake was not reached. Check that it is running; an admin checks the address under Admin → Models.']],
+        ['Asks the agent', [T.bad.hand_over.replace('{{text}}', 'Yes, it came at 9.')]],
+      ]);
+      expect(control()!['result']).toBe('');
+      begin();
+      comes(SPEAK, HEAR, ANSWER, {...HAND_OVER, repaired: true}, {type: 'finished', reason: 'done'});
+      expect(steps().map(({head}) => head[0])).toEqual(['Asks the agent']);
+      expect(control()!['result']).toContain(T.allGood);
+    });
+
+    it('does not send a person to a talk that is not there', () => {
+      const {control, root, words} = mount({engine: {model: 'gpt-live-1.5'}}, {brief: true});
+      expect(control()).toBeNull();
+      expect(words(root)).toBe(T.gptLive);
+    });
   });
 
   it('ends with the form it stands in', () => {

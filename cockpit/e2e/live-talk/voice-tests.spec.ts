@@ -31,7 +31,7 @@ for (const [look, theme] of Object.entries(THEMES)) {
     await button(check(page), t.check.start).click();
     const steps = check(page).getByRole('listitem');
     await expect(steps).toHaveCount(4);
-    await expect(check(page).getByRole('status')).toContainText(t.check.allGood);
+    await expect(check(page).getByRole('status').first()).toContainText(t.check.allGood);
     await expect(steps.nth(0)).toContainText('eleven_multilingual_v2');
     await expect(steps.nth(0)).toContainText(words() === de ? '0,8 s' : '0.8 s');
     await expect(steps.nth(1)).toContainText('Guten Tag, können Sie mich gut verstehen?');
@@ -52,7 +52,7 @@ for (const [look, theme] of Object.entries(THEMES)) {
     await expect(steps.nth(0)).toContainText(t.test.todo.key_refused);
     await expect(steps.nth(1)).toContainText(t.check.skipped.no_sound);
     await expect(steps.nth(2)).toContainText(fill(t.test.failed.not_reached, {model: 'gemma-4-12b-it'}));
-    await expect(check(page).getByRole('status')).not.toContainText(t.check.allGood);
+    await expect(check(page).getByRole('status').first()).not.toContainText(t.check.allGood);
     await assertLayout(page, 'servers that fail');
     await wholePicture(page, `${look}-t2-servers-fail`, 2600);
   });
@@ -147,7 +147,7 @@ for (const [look, theme] of Object.entries(THEMES)) {
     // Another voice: what stands here is about the one before.
     await page.getByRole('textbox', {name: t.form.speaks}).fill('Speak faster.');
     await expect(status).toContainText(t.test.changed);
-    await expect(check(page).getByRole('status')).toContainText(t.test.changed);
+    await expect(check(page).getByRole('status').first()).toContainText(t.test.changed);
     await assertLayout(page, 'a test that ended early');
     await wholePicture(page, `${look}-t6-ended-early`, 3000);
   });

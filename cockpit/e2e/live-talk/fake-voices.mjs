@@ -69,12 +69,13 @@ const USES = [
 const notShared = (name) => `The voice '${name}' is not shared with everybody, so it can't be a system default. Share it first: Customize → Voice pipelines.`;
 
 export class FakeVoices {
-  /** @param {{none?: boolean, stages?: boolean, ownVoices?: 'no' | 'unknown' | 'none', voiceList?: boolean, admin?: boolean, sharedVoice?: 'own' | 'other', defaultVoices?: 'none' | 'set' | 'broken'}} scenario */
+  /** @param {{none?: boolean, stages?: boolean, ownVoices?: 'no' | 'unknown' | 'none', voiceList?: boolean, admin?: boolean, sharedVoice?: 'own' | 'other', defaultVoices?: 'none' | 'set' | 'broken' | 'pipelines'}} scenario */
   constructor({none = false, stages = false, ownVoices, voiceList = true, admin = false, sharedVoice, defaultVoices} = {}) {
     this.admin = admin;
     const [HOUSE, GPT_LIVE] = [{expert: expertId(3)}, {model: 'gpt-live-1.1'}];
     /** Kind to `{model}` or `{expert}`; `broken`: what is set cannot speak anymore. */
-    this.defaults = {set: {live_voice: HOUSE, live_voice_fallback: GPT_LIVE}, broken: {live_voice: {expert: expertId(1)}, live_voice_fallback: {expert: expertId(1)}}}[defaultVoices] ?? {};
+    this.defaults = {set: {live_voice: HOUSE, live_voice_fallback: GPT_LIVE}, broken: {live_voice: {expert: expertId(1)}, live_voice_fallback: {expert: expertId(1)}},
+      pipelines: {live_voice: {model: PIPELINE_MODEL}, live_voice_fallback: {expert: expertId(4)}}}[defaultVoices] ?? {};
     this.helped = defaultVoices ? 12 : 0;
     this.ownVoices = ownVoices;
     this.voiceList = voiceList;
@@ -88,8 +89,14 @@ export class FakeVoices {
         prompt: 'Speak plainly.', engine: {model: 'gpt-live-1.1'},
       }),
       ...(defaultVoices ? [stored(5, 'Donaudampfschifffahrtsgesellschaftskapitänsstimme', {kind: 'Account', name: USER_ID}, '', {engine: {model: 'gpt-live-1.1'}})] : []),
-      ...(stages ? [stored(4, 'Reception by night, three models of our own', {kind: 'Account', name: USER_ID}, '', {engine: OWN_ENGINE})] : []),
+      ...(stages || defaultVoices === 'pipelines' ? [stored(4, 'Reception by night, three models of our own', {kind: 'Account', name: USER_ID}, '', {engine: OWN_ENGINE})] : []),
     ];
+    if (defaultVoices === 'pipelines') {
+      const theirs = this.items.at(-1);
+      Object.assign(theirs, {is_global: true, owner: OTHER_ID});
+      theirs.resource.metadata.scope.name = OTHER_ID;
+      theirs.resource.spec.runtime.config.config.live = {engine: OWN_ENGINE, prompt: 'Speak slowly.'};
+    }
     if (sharedVoice) this.items[0].is_global = true;
     if (sharedVoice === 'other') {
       this.items[0].owner = OTHER_ID;
@@ -118,7 +125,7 @@ export class FakeVoices {
       if (!item) return null;
       // Only a voice's owner reads what uses it.
       const own = item.resource.metadata.scope.kind !== 'Catalog';
-      return [200, {...this.row(item), ...(own && {uses: this.uses(item)})}];
+      return [200, {...this.row(item), config: item.resource.spec.runtime.config.config, ...(own && {uses: this.uses(item)})}];
     }
     const resource = /^\/api\/resources\/([0-9a-f-]{36})$/.exec(pathname);
     if (resource) {
