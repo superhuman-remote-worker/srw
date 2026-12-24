@@ -69,7 +69,6 @@ from shared.live_voice.tryout import QUICK, RUNS, SITUATIONS
 from shared.runtime.live.live_block import (
     LIVE_DRIVER,
     VOICE_TEST_KEY,
-    Voice,
     engine_models,
     set_voice,
     without_test,
@@ -78,7 +77,7 @@ from shared.runtime.live.live_block import (
 logger = logging.getLogger(__name__)
 
 THIS_VOICE = "This voice"
-#: Of a voice whose engine names none.
+#: Of a voice that names none, and whose gateway does not say it either.
 _LANGUAGE = "de"
 #: The mode of a talk, beside the two the gateway does in writing.
 TALK = "talk"
@@ -191,7 +190,14 @@ async def prepare(
         own, default_voice = usable.own, usable.default_voice
         if own is not None:
             draft = replace(draft, engine=own.engine)
-        test, knows, automation = _what_it_knows(live.get(VOICE_TEST_KEY) or {}, draft)
+        engine = await _gateway_of(db, model) if own is None else None
+        language = draft.engine.get("language")
+        if engine is not None and not language and not is_gpt_live(model):
+            language = await _installed_language(gateway, engine, model)
+        language = language or _LANGUAGE
+        test, knows, automation = _what_it_knows(
+            live.get(VOICE_TEST_KEY) or {}, language
+        )
         if mode == SITUATIONS and not test.get("situations"):
             raise VoiceRefused(
                 "Name at least one situation: a sentence a caller might say, and "
@@ -210,7 +216,7 @@ async def prepare(
                 raise too_long(voice, None)
         handoff = _handoff(voice, model)
         message = _message(handoff, test)
-        if own is not None:
+        if engine is None:
             engine = await a_gateway_for_own_voices(
                 db, gateway, label=THIS_VOICE, grants=grants
             )
@@ -218,8 +224,6 @@ async def prepare(
             message["pipeline"] = build_push(
                 model, own.engine, own.servers, own.request_fields
             )
-        else:
-            engine = await _gateway_of(db, model)
     except LiveVoiceError as exc:
         raise _refusal(422, "voice_refused", str(exc), KNOWS_FIELD) from None
     except Refused as exc:
@@ -239,21 +243,19 @@ async def prepare(
         voice=message,
         situations=test.get("situations") or [],
         handoff=handoff,
-        language=draft.engine.get("language") or _LANGUAGE,
+        language=language,
         models=tuple(engine_models({"engine": own.engine})) if own else (),
     )
 
 
 def _what_it_knows(
-    test: Mapping[str, Any], draft: Voice
+    test: Mapping[str, Any], language: str
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
     """``(the test, the texts of the assistant, the automation)``. A voice without
-    a test of its own gets the example in its language, German where the engine
-    names none. An example brings its situations and answers where the test has
-    none of its own."""
+    a test of its own gets the example in its language. An example brings its
+    situations and answers where the test has none of its own."""
     knows = dict(test.get("knows") or {})
     automation = knows.pop("automation", None)
-    language = draft.engine.get("language") or _LANGUAGE
     if not knows and automation is None:
         knows = {"example": f"hotel-{language}"}
     if "example" in knows:
@@ -349,6 +351,19 @@ async def _gateway_of(db: Any, model: str) -> dict[str, Any]:
             f"The model {model!r} has no key (Admin → Models).",
         )
     return engine
+
+
+async def _installed_language(
+    gateway: VoiceGatewayClient, engine: Mapping[str, Any], model: str
+) -> str | None:
+    """What an installed voice speaks, as its gateway describes it."""
+    try:
+        about = await gateway.about(engine)
+    except GatewayRefused as exc:
+        raise _refusal(exc.status, exc.code, str(exc)) from None
+    installed = about.installed.get(model, {}).get("engine")
+    said = installed.get("language") if isinstance(installed, Mapping) else None
+    return said if isinstance(said, str) else None
 
 
 class VoiceTest:

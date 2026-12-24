@@ -725,8 +725,8 @@ installation that can take one, with the models and keys of the catalog.
 | `situations` | Up to 50 sentences. `say`; `handover` is `must`, `must_not` or `either`; `must_say` and `must_not_say` are words the answer needs or must not have (`143\|one hundred and forty-three` for either); `answer` is what the agent would say. |
 | `answers`, `answer` | Prepared answers for what has none of its own, as in [the gateway's `script`](voice-gateway.md#trying-a-voice-out). |
 
-Without `test`, SRW uses `hotel-de`. An installed voice does not tell SRW its
-language, so name `hotel-en` for an English one, or set `engine.language`. With
+Without `test`, SRW uses the hotel in the voice's language: `engine.language`, or
+what the gateway says of an installed voice, and German when nobody says it. With
 `knows.example` and no `situations`, the example's own are used.
 `GET /api/experts/voice-tests` lists the examples in full.
 

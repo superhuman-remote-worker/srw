@@ -271,6 +271,25 @@ class TestWhatIsTried:
         assert "Hotel Seeblick" in made.texts[0]
 
     @pytest.mark.asyncio
+    async def test_the_example_is_in_the_language_of_the_installed_voice(
+        self, lab, monkeypatch
+    ):
+        """Its gateway says it; the draft names the language only of its own."""
+        english = {"engine": {"language": "en"}}
+        monkeypatch.setattr(
+            "voice_gateway.server.about",
+            lambda profile, voice, defaults: english if voice is named else {},
+        )
+        named = lab.gateway.voices[SECOND]
+        await lab.tried(draft(test=None))
+        await lab.tried(draft(test=None, model=VOICE))
+        spoke = {
+            name: voice.made[0].texts[0] for name, voice in lab.gateway.voices.items()
+        }
+        assert "Hotel Lakeview" in spoke[SECOND]
+        assert "Hotel Seeblick" in spoke[VOICE]
+
+    @pytest.mark.asyncio
     async def test_own_situations_on_an_example(self, lab):
         situations = [{"say": "Where is the 8V boat?", "handover": "must"}]
         test = {"knows": {"example": "hotel-en"}, "situations": situations}
