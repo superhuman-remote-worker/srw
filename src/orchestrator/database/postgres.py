@@ -292,6 +292,9 @@ from orchestrator.services.container_idle_release_store import (
     job_volume_claim_on_conn,
     released_files_are_kept,
 )
+from orchestrator.services.job_workspace_restore_record import (
+    end_wait_for_last_pod_on_conn,
+)
 from orchestrator.services.workspace_access_leases import live_access_lease_sql
 from orchestrator.services.workspace_sleep_gate import (
     shared_child_exists_on_conn,
@@ -23208,18 +23211,19 @@ class PostgresDB:
                 )
                 if closed != "UPDATE 1":
                     return False
-                if error_only or removed_pod is not None:
-                    return True
-                updated = await conn.execute(
-                    f"UPDATE {table} SET {json_column} = $2::jsonb, "
-                    f"{timestamp_column} = CURRENT_TIMESTAMP WHERE id = $1",
-                    owner_uuid,
-                    json.dumps(next_state),
-                )
-                if updated != "UPDATE 1":
-                    raise RuntimeError(
-                        "cancelled partial workspace projection was lost"
+                if not error_only and removed_pod is None:
+                    updated = await conn.execute(
+                        f"UPDATE {table} SET {json_column} = $2::jsonb, "
+                        f"{timestamp_column} = CURRENT_TIMESTAMP WHERE id = $1",
+                        owner_uuid,
+                        json.dumps(next_state),
                     )
+                    if updated != "UPDATE 1":
+                        raise RuntimeError(
+                            "cancelled partial workspace projection was lost"
+                        )
+                if owner_kind == "job" and scope == "workspace_container":
+                    await end_wait_for_last_pod_on_conn(conn, job_id=owner_id)
                 return True
 
     async def list_pending_managed_repository_workspace_creation_reservations(
@@ -24752,7 +24756,9 @@ class PostgresDB:
         although it has their name.
 
         True when no record of the job's workspace names it. A job from before
-        creations were recorded, with no claim on record, is not judged.
+        creations were recorded is not judged: it has no claim on record, and
+        no creation that came as far as its Pod. A creation records its claim
+        before that, so the one that asks here does not count.
         ``made_by`` is the creation the claim itself says it was made by: a
         creation of this job that ended before it recorded its claim made it.
         """
@@ -24781,7 +24787,7 @@ class PostgresDB:
             creation_uuid = None
         async with self.acquire() as conn:
             return await conn.fetchval(
-                "WITH creations AS (SELECT id, pvc_uid "
+                "WITH creations AS (SELECT id, pvc_uid, external_effects "
                 "FROM managed_repository_workspace_creation_reservations "
                 "WHERE owner_kind = $4 AND owner_id = $1 "
                 "AND scope = 'workspace_container'), "
@@ -24790,7 +24796,8 @@ class PostgresDB:
                 "FROM managed_repository_workspace_cleanup_intents "
                 "WHERE owner_kind = $4 AND owner_id = $1 "
                 "AND scope = 'workspace_container') "
-                "SELECT (EXISTS(SELECT 1 FROM creations) "
+                "SELECT (EXISTS(SELECT 1 FROM creations "
+                "WHERE external_effects ? 'pod') "
                 "OR EXISTS(SELECT 1 FROM recorded WHERE pvc_uid IS NOT NULL)) "
                 "AND NOT EXISTS(SELECT 1 FROM recorded WHERE pvc_uid = $2) "
                 "AND NOT EXISTS(SELECT 1 FROM creations "

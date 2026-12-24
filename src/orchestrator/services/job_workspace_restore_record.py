@@ -229,7 +229,8 @@ async def record_restore_attempt(
 async def note_wait_for_last_pod(pool, *, job_id: str) -> bool:
     """Record that a sleeping job's restore waits until its last Pod has
     stopped. True when somebody is to be told: the wait begins, or it was
-    told an hour ago. The next failed or finished restore writes over it."""
+    told an hour ago. The wait ends with the creation that made the Pod
+    (:func:`end_wait_for_last_pod_on_conn`)."""
     async with pool.acquire() as conn:
         return (
             await conn.fetchval(
@@ -248,6 +249,18 @@ async def note_wait_for_last_pod(pool, *, job_id: str) -> bool:
             )
             is True
         )
+
+
+async def end_wait_for_last_pod_on_conn(conn, *, job_id: str) -> None:
+    """The creation whose Pod a restore waited for has ended, in the caller's
+    transaction: nothing waits any more."""
+    await conn.execute(
+        "UPDATE jobs SET context=jsonb_set(context #- '{workspace_restore,wait_told_at}',"
+        "'{workspace_restore,last_error}','null'::jsonb) "
+        "WHERE id=$1 AND context->'workspace_restore'->>'last_error'=$2",
+        _job_uuid(job_id),
+        RESTORE_WAITS_FOR_LAST_POD,
+    )
 
 
 async def hold_restore_for_volume(
@@ -692,6 +705,7 @@ __all__ = [
     "clear_restore_notice",
     "delivered_notice_ids",
     "drop_accepted_volume_loss",
+    "end_wait_for_last_pod_on_conn",
     "git_rebuild_expected",
     "hold_restore_for_volume",
     "note_wait_for_last_pod",

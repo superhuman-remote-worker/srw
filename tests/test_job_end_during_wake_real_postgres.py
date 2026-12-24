@@ -28,6 +28,10 @@ from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import workspace_suspension as suspension_module
 from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
 from orchestrator.services.container_provisioner import WorkspaceImagePullError
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_WAITS_FOR_LAST_POD,
+    note_wait_for_last_pod,
+)
 from orchestrator.services.job_workspace_wake import WakeResult, WakeState
 from tests.test_container_idle_release_real_postgres import (
     _schema_applied,  # noqa: F401
@@ -949,6 +953,83 @@ async def test_a_wake_goes_on_by_itself_when_its_last_pod_has_stopped(
     assert (restore["attempts"], restore["held"]) == (1, False)
     await wakes(db, w, service)
     assert len(w.restore.created) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pod_is", ["running", "gone"])
+async def test_the_clean_up_waits_once_for_a_pod_that_does_not_stop(
+    db, monkeypatch, pod_is
+):
+    """It holds the guard that Cancel needs: no second wait for the same Pod."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    pod = await waits_for_its_last_pod(db, w, monkeypatch)
+    await past_the_open_call(db, w)
+    stops = w.provisioner._wait_for_exact_workspace_pod_terminal
+    second = AsyncMock(return_value=pod_is == "gone")
+
+    async def wait_shortly(owner, *, expected_runtime_incarnation, timeout):
+        if pod_is == "gone":
+            vanishes(w, claim=False)
+        return await stops(
+            owner,
+            expected_runtime_incarnation=expected_runtime_incarnation,
+            timeout=0.1,
+        )
+
+    with monkeypatch.context() as short:
+        short.setattr(
+            w.provisioner, "_wait_for_exact_workspace_pod_terminal", wait_shortly
+        )
+        short.setattr(w.provisioner, "_wait_for_exact_workspace_pod_absent", second)
+        await sweep(w)
+
+    second.assert_not_awaited()
+    [creation] = await restore_reservations(db, w)
+    if pod_is == "gone":
+        assert creation["result_kind"] == "aborted"
+        return
+    assert creation["settled_at"] is None and w.cluster.resources["pod"] is pod
+    stop_every_container(pod)
+    await past_the_open_call(db, w)
+    await sweep(w)
+    [creation] = await restore_reservations(db, w)
+    assert creation["result_kind"] == "aborted" and "pod" not in w.cluster.resources
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["the wake", "the clean-up", "cancel"])
+async def test_the_wait_ends_with_its_creation(db, monkeypatch, ended_by):
+    """A job that sleeps on shows no wait, and a new wait is told at once."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    pod = await waits_for_its_last_pod(db, w, monkeypatch)
+    service = suspension_for(db, w, FakeExtract(db))
+    await wake(db, w, service, inline=True)
+    restore = (await context_of(db, w))["workspace_restore"]
+    assert restore["last_error"] == RESTORE_WAITS_FOR_LAST_POD
+    assert "wait_told_at" in restore
+
+    stop_every_container(pod)
+    if ended_by == "the wake":
+        await wake(db, w, service, inline=True)
+    else:
+        if ended_by == "cancel":
+            await cancel(db, w, await end_controls(db, w, commands_on=False))
+        await past_the_open_call(db, w)
+        await sweep(w)
+
+    [creation] = await restore_reservations(db, w)
+    assert creation["result_kind"] == "aborted"
+    ended = (await context_of(db, w))["workspace_restore"]
+    assert ended == {
+        **{k: v for k, v in restore.items() if k != "wait_told_at"},
+        "last_error": None,
+    }
+    if ended_by != "cancel":
+        view = container_job_lifecycle_view(await db.get_job(str(w.job_id)))
+        assert (view["state"], view["reason_code"]) == ("suspended", None)
+    assert await note_wait_for_last_pod(db, job_id=str(w.job_id)) is (
+        ended_by != "cancel"
+    )
 
 
 @pytest.mark.asyncio

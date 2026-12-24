@@ -11646,6 +11646,13 @@ class ContainerProvisioner:
                             {"op": "remove", "path": slot},
                         ],
                     )
+            else:
+                # Gone, or still running: a later pass asks again. Waiting on
+                # here would keep the guard that Cancel of the job needs.
+                authority = await self.workspace_pod_authority(
+                    owner, expected_runtime_incarnation=runtime_incarnation
+                )
+                return authority == "exact_absent"
         except Exception as error:
             if getattr(error, "status", None) != 404:
                 logger.warning(

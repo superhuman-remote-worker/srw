@@ -673,6 +673,44 @@ async def test_a_new_workspace_is_not_made_on_a_claim_that_came_since(
     assert set(w.cluster.resources) == {"pvc"} and the_claim(w) == other
 
 
+@pytest.mark.asyncio
+async def test_a_job_from_before_creations_were_recorded_gets_its_own_claim(
+    db, monkeypatch, tmp_path
+):
+    """Its first recorded creation says nothing about the claim it finds."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    controls = await end_controls(db, w, commands_on=False)
+    await cancel(db, w, controls)
+    await sweep(w)
+    for table in (
+        "workspace_creation_reservations",
+        "workspace_cleanup_intents",
+        "process_zero_receipts",
+    ):
+        await write_past_the_guards(
+            db, f"DELETE FROM managed_repository_{table} WHERE owner_id=$1", w.job_id
+        )
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=context - 'workspace_container' "
+        "- 'last_workspace_container' WHERE id=$1",
+        w.job_id,
+    )
+    w.cluster.resources["pvc"] = a_claim(w, w.claim)
+    await resume_for_a_new_workspace(db, tmp_path, w)
+
+    await dispatched(db, w, monkeypatch)
+
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert workspace["status"] == "ready" and "error" not in workspace
+    [creation] = await creation_reservations(db, w)
+    assert w.restore.created == [creation[2]] and the_claim(w) == w.claim
+    assert (
+        await db.get_job_workspace_claim(str(w.job_id), runtime_incarnation=creation[2])
+        == w.claim
+    )
+
+
 def makes_no_claim(w):
     """The creation has no words of its own for this."""
     api = w.provisioner._core_api
@@ -925,3 +963,11 @@ async def test_a_claim_is_foreign_when_no_record_of_the_job_names_it(db, monkeyp
         w.job_id,
     )
     assert await foreign(str(uuid4())) is True  # it never had one
+    # No creation came as far as a Pod: they do not say what the job had.
+    await write_past_the_guards(
+        db,
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET external_effects=external_effects - 'pod' WHERE owner_id=$1",
+        w.job_id,
+    )
+    assert await foreign(str(uuid4())) is False
