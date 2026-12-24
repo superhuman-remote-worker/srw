@@ -33,9 +33,16 @@ logger = logging.getLogger(__name__)
 
 SOURCE = "live"
 UNIT = "live-voice-second"
-#: List prices per voice second (OpenAI: gpt-live-1 is $0.05 per minute,
-#: billed per second).
-DEFAULT_RATES: dict[str, Decimal] = {"gpt-live-1": Decimal("0.05") / Decimal(60)}
+#: List prices per voice second. OpenAI bills these models per second, $0.05 for a
+#: minute of sound (2026-12-24):
+#: https://developers.openai.com/api/docs/pricing#live-session-duration
+#: The rate is the same on the phone and from a page (WebRTC). Two things on that
+#: list cannot happen in a talk SRW starts: standby ($0.02) needs a wake policy, and
+#: the video of gpt-live-1.2 (+$0.02) a page that shares it. One is not counted here:
+#: a talk from a page is billed for at least 15 s, also when it never began.
+DEFAULT_RATES: dict[str, Decimal] = dict.fromkeys(
+    ("gpt-live-1", "gpt-live-1.1", "gpt-live-1.2"), Decimal("0.05") / Decimal(60)
+)
 #: A ``live_voice`` catalog row's own price, in ``params`` (USD per minute).
 RATE_PARAM = "rate_usd_per_minute"
 

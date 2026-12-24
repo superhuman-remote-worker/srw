@@ -2,8 +2,9 @@ import {FRONT_DESK, PIPELINE_MODEL, expect, fixtureState, open, picture, test} f
 import {THEMES, assertLayout, wholePicture, words} from './voice-page';
 
 /**
- * The page "Voice pipelines" and "Voice" on a live automation's form, at the
- * sizes and in the languages they must hold, with the longest names.
+ * The page "Voice pipelines", and "Voice" and "Workspace" on a live
+ * automation's form, at the sizes and in the languages they must hold, with
+ * the longest names.
  * LIVE_TALK_CAPTURE=<directory> also keeps a picture of every state.
  */
 
@@ -109,6 +110,54 @@ for (const [look, theme] of Object.entries(THEMES)) {
     expect(saved.at(-1)!.body['job_shape']).toMatchObject({
       voice: 'eeeeeeee-0000-4000-8000-000000000001', voice_prompt: 'Breakfast ends at half past ten.',
     });
+  });
+
+  test(`the workspace of a live automation, ${look}`, async ({page}) => {
+    const {automations: {new: create, editor: t}, agentSettings: {workspacePicker: w}} = words();
+    const expert = 'Front desk and concierge of the Grand Hotel by the lake';
+    const field = (label: string) => page.locator('label.field').filter({has: page.locator('> .field-label', {hasText: new RegExp(`^\\s*${label}\\s*$`)})});
+    const workspace = page.getByRole('combobox', {name: w.label, exact: true});
+    const wait = page.getByTestId('automation-workspace-wait');
+    const shape = async () => (await fixtureState(page)).saved.at(-1)!.body['job_shape'] as Record<string, unknown>;
+
+    await open(page, {theme});
+    await page.getByRole('button', {name: create}).click();
+    await field(t.name).getByRole('textbox').fill('Front desk, evenings');
+    await field(t.expert).getByRole('combobox').selectOption({label: expert});
+    await expect(workspace, 'a schedule keeps the default').toHaveValue('default');
+    await expect(wait).toHaveCount(0);
+
+    await field(t.trigger).getByRole('combobox').selectOption('live');
+    await expect(workspace, 'what the expert recommends').toHaveValue('none');
+    await expect(page.locator('app-workspace-picker')).toContainText(w.recommended.replace('{{expert}}', expert));
+    await expect(wait).toHaveCount(0);
+    await page.getByRole('checkbox', {name: 'Reception line'}).check();
+    await field(t.prompt).getByRole('textbox').fill('Answer the guests.');
+    await assertLayout(page, 'the recommended workspace');
+    await wholePicture(page, `${look}-w1-recommended`, 2000);
+
+    await workspace.selectOption('ref:Catalog/shared/container-full');
+    await expect(wait).toHaveText(t.workspaceWait);
+    await assertLayout(page, 'a workspace that has to start');
+    await workspace.scrollIntoViewIfNeeded();
+    await picture(page, `${look}-w2-container`);
+    await workspace.selectOption('none');
+    await expect(wait).toHaveCount(0);
+    await page.getByRole('button', {name: t.create, exact: true}).click();
+    await expect(page.locator('article.row')).toHaveCount(4);
+    expect(await shape()).toHaveProperty('workspace', null);
+
+    // One saved before without a workspace of its own: said, and not changed.
+    await page.goto(`/automations?automation=${FRONT_DESK}`, {waitUntil: 'domcontentloaded'});
+    await expect(workspace).toHaveValue('default');
+    await expect(wait).toHaveText(t.workspaceWait);
+    await assertLayout(page, 'a stored automation');
+    await workspace.scrollIntoViewIfNeeded();
+    await picture(page, `${look}-w3-stored`);
+    await field(t.name).getByRole('textbox').fill('Front desk, nights');
+    await page.getByRole('button', {name: t.save, exact: true}).click();
+    await expect(page.locator('article.row')).toHaveCount(4);
+    expect(await shape()).not.toHaveProperty('workspace');
   });
 }
 

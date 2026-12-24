@@ -540,11 +540,17 @@ class Page(MeetingPage):
             self._spoken.set()
 
     async def say(self, pcm: bytes) -> None:
-        """The person speaks; returns when they have finished."""
+        """The person speaks; returns when they have finished, or when the
+        talk ended before that (a stage that is off can fail on the first half
+        of a sentence)."""
         self._spoken.clear()
         self.speak("person", pcm)
         self._speaking = True
-        await asyncio.wait_for(self._spoken.wait(), len(pcm) / BYTES_PER_MS / 1000 + 5)
+        if not await self.until(
+            lambda: self._spoken.is_set() or self.closed.is_set(),
+            len(pcm) / BYTES_PER_MS / 1000 + 5,
+        ):
+            raise TimeoutError("the page took no more sound")
 
     async def drop(self, code: int = 1000) -> None:
         """The page is gone, without a word to the gateway."""

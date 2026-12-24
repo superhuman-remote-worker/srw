@@ -798,6 +798,7 @@
       "voiceKnows": "Was die Stimme wissen soll",
       "voiceKnowsInfo": "Was die Stimme wissen soll: ihre Rolle, Fakten, Öffnungszeiten, Preise. Wie sie spricht, gehört zur Sprach-Pipeline.",
       "voiceKnowsPlaceholder": "Zum Beispiel: „Du antwortest für ein kleines Hotel. Frühstück gibt es von 7 bis 10:30 Uhr. Das Schwimmbad schließt um 21 Uhr.“",
+      "workspaceWait": "Die Stimme spricht sofort, aber der Agent kann Fragen erst beantworten, wenn der Workspace gestartet ist: in unseren Tests nach 40 bis 60 Sekunden, ohne Workspace nach etwa 10.",
       "onDemandNote": "Kein Zeitplan. Die Automation läuft, wenn Sie „Jetzt ausführen“ wählen oder ein anderes System sie über die API startet.",
       "incomingLive": "Eingehende Live-Session",
       "liveConnectors": "Live-Connectors",

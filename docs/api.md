@@ -429,7 +429,7 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | `prompt` | Required. What each job should do. |
 | `autonomy` | `full`, `review` (default), `partial`, `guided` or `dependent`. |
 | `config_override` | Settings for each job the automation starts. `{"phases": true}` makes each job plan in phases, for long work; without the key each job follows its expert. A value that is neither true nor false is refused with `422`, and so is `false` on an automation that answers live sessions (`trigger_type: live`). Reads show a credential in `llm.extra_headers` as `***`; sent back unchanged, it keeps the stored value. |
-| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). For `trigger_type: live` it also takes `voice` and `voice_prompt`: see [Choose the voice of a live job](#choose-the-voice-of-a-live-job). A `PATCH` replaces the whole `job_shape`, so send its other keys again. |
+| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. For `trigger_type: live` this decides how soon the agent can help: the voice speaks at once, but the agent can answer its questions only after the workspace has started, which took 40 to 60 seconds in our tests and about 10 with `null`. SRW does not follow the expert's `workspacePreference` here: send the workspace you want. A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). For `trigger_type: live` it also takes `voice` and `voice_prompt`: see [Choose the voice of a live job](#choose-the-voice-of-a-live-job). A `PATCH` replaces the whole `job_shape`, so send its other keys again. |
 | `project_id` | Runs the jobs in a project. You need at least the editor role on it. |
 | `network_tier` | The network of each job the automation starts (see [Network](#network)). Leave it out for the project's default at each run. It is checked when you save the automation and again each time it starts a job; a `PATCH` with `null` removes it. |
 | `enabled` | `false` creates the automation paused. |
@@ -571,7 +571,8 @@ live:
 
 Facts, a persona, tools and the other settings of an expert are refused in a
 voice, and the answer says where they belong. Create one in the Cockpit or with
-a manifest ([example](../examples/manifests/voice.yaml)).
+a manifest ([example](../examples/manifests/voice.yaml)). Instead of one model a
+voice can also name [three](#a-voice-of-three-models).
 
 You name the voice in one of three places, always with the same two values:
 
@@ -620,9 +621,75 @@ with `model.not_allowed`) as well as the voice's.
 | `GET /api/experts/{id}` | For your own voice also `uses`: the automations and experts that speak with it. |
 | `GET /api/automations/{id}` | `voice_if_none`: who speaks when the automation names no voice. `from` is `expert` or `line`, `name` and `model` say which, and `problem` says why that one cannot speak. |
 
+A save warns when the texts leave no room for a talk in the talking model's
+window. The answer then has `voice_warnings`, a list of sentences, and so has every
+later read of the expert or the automation. The voice is saved all the same; its
+talks are refused with the same sentence until the texts are shorter or another
+model is chosen.
+
 A voice that an automation or an expert still names cannot be deleted: the answer
 is `409`, and `detail.blockers` lists them. For the same reason an expert in use
 cannot be turned into a voice, or a voice into an ordinary expert.
+
+#### A voice of three models
+
+> **Experimental**, like talks from a page.
+
+On a line of the [voice gateway](voice-gateway.md) a voice can be put together:
+one model hears, one talks, one speaks. Each is a row of the model catalog, at
+any provider. `engine` then has three stages instead of `model`; both together
+are refused.
+
+```yaml
+driver: live
+live:
+  engine:
+    language: en
+    stt: {model: whisper-large-v3-turbo-voice, settings: {prompt: "Seaview, half board."}}
+    llm: {model: gemma-4-12b-it-voice, thinking: "off", temperature: 0.3, max_output_tokens: 300}
+    tts: {model: eleven_v4_turbo, voice: 21m00Tcm4TlvDq8ikWAM, voice_label: Rachel, settings: {stability: 0.5}}
+  prompt: Speak calmly. One short sentence at a time.
+```
+
+| Key | Meaning |
+|---|---|
+| `stt.model` | Hears. Capability `whisper`. `stt.settings` belong to the format its server speaks: `prompt`, `keywords`, `temperature`, or at ElevenLabs `keyterms`, `no_verbatim`, `temperature`. |
+| `llm.model` | Talks. Capability `chat`. `thinking` is `off` (default), `on`, or `server`, which sends nothing about it. `temperature`, `top_p`, `top_k` and `max_output_tokens` (300) are sent in the names the model's server expects. A model that takes tools only in OpenAI's Responses format is refused. |
+| `tts.model` | Speaks. Capability `tts`. `voice` is the voice's name there, at ElevenLabs its ID. `tts.settings`: `speed`, `instructions`, or at ElevenLabs `stability`, `similarity_boost`, `speed`, `style` and more. |
+| `language`, `turn`, `barge_in`, `filler`, `hold_phrases`, `failed_turn` … | How the talk is held, as in a [profile of the gateway](voice-gateway.md#configure). |
+
+An address, a key and a file have no place in a voice. They belong to the model's
+row in the catalog. What a server is like for a voice stands there too, in
+`params_json.live_voice`: `timeout_secs`, `max_talks`, `not_taken`, for a talking
+model `note_role` and `prewarm`, for a speaking model `response_format` and
+`sample_rate`. `only: true` offers a model in voices and nowhere else.
+
+- **A setting outside its range, or one the format does not have, is refused when
+  you save.** The message starts with the field:
+  `live.engine.tts.settings.speed: must be a number from 0.7 to 1.2`.
+- **A setting this one model does not take is not sent, and the job says so.**
+- **The job keeps every setting its talk ran with**, defaults included. Read
+  `GET /api/jobs/{id}?include=resolved_config`: `engine` in the live entry of
+  `subagents.roster`, and beside it `engine_not_sent`, the paths of the settings
+  that were not sent.
+- **The keys go from the catalog to the line's gateway** while the talk rings, and
+  nowhere else. A changed key counts from the next talk.
+- **The gateway must know such voices.** An older one, or a line at OpenAI, is
+  refused before a job is made.
+- **The cost row counts seconds and has no price**, because the three models are
+  billed by their providers in other units. `details.models` names them. The
+  resource is `own:` and the voice's name, for which an admin can set a rate.
+
+`GET /api/live/voice-models` tells what a voice can be made of. It takes
+`project_id` like `GET /api/models` and shows what you may use:
+
+| Field | Content |
+|---|---|
+| `stages.stt`, `.llm`, `.tts` | `models`: each with its `format`, `defaults` (what counts when you set nothing), `not_taken` (settings it does not get), `outside` (`true` when its server has a public address, `null` when that is not known) and `problem` (why it cannot be chosen). `formats`: the JSON Schema of the stage for each format. |
+| `engine` | The JSON Schema of the settings beside the stages. |
+| `sentences` | What the voice says by default, per language. |
+| `room` | How long the texts may be: `characters / chars_per_token + reserved_tokens + max_output_tokens` must fit into the model's `context_window`. |
+| `gateways` | Each voice gateway with `own_voices` (whether it can take such a voice, `null` when it did not answer) and its installed voices in `models`. Where a voice has an `engine`, you can copy it as a start. `problem` says what is still to choose, `not_copied` which settings of the operator are not in the copy. |
 
 ## Project officers
 
