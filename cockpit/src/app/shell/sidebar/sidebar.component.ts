@@ -41,7 +41,7 @@ export interface RailLinkGroup {
 }
 
 /** The five pages the Customize row stands for — they share a tab bar. */
-const CUSTOMIZE_ROUTES = ['/experts', '/workspaces', '/skills', '/datasources', '/contacts'];
+const CUSTOMIZE_ROUTES = ['/experts', '/workspaces', '/skills', '/datasources', '/contacts', '/voice-pipelines'];
 
 /**
  * Pages that lend the rail their own list on desktop. Known here by route,

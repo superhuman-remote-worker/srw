@@ -1443,6 +1443,28 @@ class TestModelEnrichment:
         assert caller_llm == {"model": "m-1", "temperature": 0.2}
         assert result[0] is fragment
 
+    async def test_a_rows_request_fields_reach_the_agent_and_are_not_persisted(
+        self, apply, fakes
+    ):
+        """They are the catalog row's: the running agent gets them with the
+        model, the thread row never stores them."""
+
+        def inject(*, section, **_kwargs):
+            section["request_fields"] = '{"service_tier":"tier-swap-h8"}'
+
+        fakes.effects["inject_model_credentials"] = inject
+        override, _ = await apply(
+            THREAD,
+            pinned_row(),
+            {"llm": {"model": "m-1"}},
+            None,
+            request=REQUEST,
+            actor=None,
+        )
+        assert override["llm"]["request_fields"] == '{"service_tier":"tier-swap-h8"}'
+        stored = fakes.only("store.merge_thread_config_override")[0][1]
+        assert "request_fields" not in stored["llm"]
+
     async def test_unresolved_transport_keys_become_explicit_none(self, apply, fakes):
         result = await apply(
             THREAD,

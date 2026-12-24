@@ -120,7 +120,11 @@ class TestResolver:
     @pytest.mark.asyncio
     async def test_the_legacy_endpoint_path_carries_the_pin(self, pins):
         meta = SimpleNamespace(
-            endpoint_id="ep", api_key_ref=None, provider="openai", served_model_id=None
+            endpoint_id="ep",
+            api_key_ref=None,
+            provider="openai",
+            served_model_id=None,
+            request_fields=None,
         )
         endpoint = {
             "base_url": "https://127.0.0.1:1/v1",
@@ -138,7 +142,11 @@ class TestResolver:
     @pytest.mark.asyncio
     async def test_an_unreadable_legacy_pin_resolves_nothing(self):
         meta = SimpleNamespace(
-            endpoint_id="ep", api_key_ref=None, provider="openai", served_model_id=None
+            endpoint_id="ep",
+            api_key_ref=None,
+            provider="openai",
+            served_model_id=None,
+            request_fields=None,
         )
         endpoint = {
             "base_url": "https://127.0.0.1:1/v1",
@@ -375,7 +383,7 @@ class TestTriage:
             {"base_url": "https://127.0.0.1:1/v1", "tls_pin_cert": pins["leaf_pem"]}
         )
         resolved = await message_triage._resolve_triage_config(db)
-        assert resolved == ("gemma", "https://127.0.0.1:1/v1", "sk", pins["leaf"])
+        assert resolved == ("gemma", "https://127.0.0.1:1/v1", "sk", pins["leaf"], None)
 
     @pytest.mark.asyncio
     async def test_no_pin_for_an_unpinned_or_default_route(self):

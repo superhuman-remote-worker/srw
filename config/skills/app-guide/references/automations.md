@@ -12,7 +12,9 @@ journey_ids:
 An **automation** saves a job template. A schedule creates a job at each due
 time. **On demand** saves the template without a schedule. Use **Run now**
 or the run-now API to start it. A live automation answers incoming live
-sessions on its selected connector. To enable it, or to save it enabled, that
+sessions on its selected connector: **Voice** chooses who speaks (made under
+**Customize → Voice pipelines**; not chosen, it is the expert's own voice or the
+line's), and **What the voice should know** gives it its facts. To enable it, or to save it enabled, that
 connector must be available in the automation's project. For a mailbox, use a
 scheduled check or let an external service request a run.
 

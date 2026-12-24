@@ -34,10 +34,24 @@ from orchestrator.schemas.provider_catalog import (
     VALID_SYSTEM_API_KEY_PROVIDERS,
 )
 from orchestrator.services import endpoint_tls
+from orchestrator.services.openrouter_pricing import (
+    ROW_PRICES_KEY,
+    has_own_price,
+    row_prices_problem,
+)
 from orchestrator.services.provider_catalog import EndpointProbe
 from orchestrator.services.readiness import try_auto_pin_required_defaults
 from shared.runtime.core.model_access import EXEMPT_CAPABILITIES, model_allowed
-from shared.runtime.core.model_registry import served_model_problem
+from shared.runtime.core.model_registry import (
+    request_fields_row_problem,
+    served_model_problem,
+    with_endpoint,
+)
+from shared.request_fields import (
+    REQUEST_FIELDS_KEY,
+    read_request_fields,
+    request_fields_warnings,
+)
 from shared.subscription_routing import validate_routing_params
 from typing import Protocol
 
@@ -136,16 +150,31 @@ def _effective_client_protocol(
         effective_client_protocol,
     )
 
-    joined = dict(row)
-    if row.get("provider_kind") == "endpoint":
-        endpoint = endpoint or {}
-        joined.update(
-            endpoint_id=row.get("provider_ref"),
-            endpoint_base_url=endpoint.get("base_url"),
-            endpoint_label=endpoint.get("label"),
-            endpoint_transport_kind=endpoint.get("transport_kind"),
+    return effective_client_protocol(_catalog_row_to_meta(with_endpoint(row, endpoint)))
+
+
+def _request_fields_shape(params_json: Any) -> dict[str, Any]:
+    """The row's request fields and what an admin should know about them."""
+    stored = (
+        params_json.get(REQUEST_FIELDS_KEY) if isinstance(params_json, dict) else None
+    )
+    try:
+        warnings = request_fields_warnings(
+            read_request_fields(stored), has_own_price=has_own_price(params_json)
         )
-    return effective_client_protocol(_catalog_row_to_meta(joined))
+    except ValueError as exc:
+        # Written past the check below, for example by SQL.
+        warnings = [
+            {
+                "code": "unreadable",
+                "field": "",
+                "message": f"{exc} The model does not run until they are corrected.",
+            }
+        ]
+    return {
+        "request_fields": stored or None,
+        "request_fields_warnings": warnings,
+    }
 
 
 def _normalize_catalog_model_id(
@@ -272,6 +301,10 @@ class ModelCatalogService:
             else "family_default",
             "reasoning_level": row.get("reasoning_level"),
             "params_json": row.get("params_json"),
+            # Lifted out of params_json: what the row adds to every request
+            # (shared.request_fields), with a warning for each setting it
+            # overrides and for a missing price.
+            **_request_fields_shape(row.get("params_json")),
             # Routing metadata lifted out of params_json so the Admin UI can show
             # (and an operator can reason about) the client protocol and the
             # subscription source without parsing the JSON blob.
@@ -431,6 +464,21 @@ class ModelCatalogService:
         if problem:
             raise HTTPException(status_code=422, detail=problem)
 
+    async def _check_row_params(self, row: Mapping[str, Any]) -> None:
+        """422 for request fields or a price in ``params_json`` that the row,
+        as it would be stored, cannot have."""
+        params = row.get("params_json") or {}
+        problem = row_prices_problem(params.get(ROW_PRICES_KEY))
+        if problem is None and params.get(REQUEST_FIELDS_KEY) is not None:
+            endpoint = (
+                await self.store.get_system_llm_endpoint(row["provider_ref"])
+                if row["provider_kind"] == "endpoint"
+                else None
+            )
+            problem = request_fields_row_problem(row, endpoint)
+        if problem:
+            raise HTTPException(status_code=422, detail=problem)
+
     async def list_catalog_models(
         self,
         capability: str | None = None,
@@ -489,6 +537,7 @@ class ModelCatalogService:
             body.provider_kind, body.provider_ref, model_id, body.served_model_id
         )
         self._check_served_model(model_id, served_model_id, list(body.capabilities))
+        await self._check_row_params({**body.model_dump(), "model_id": model_id})
         await self._refuse_held_model_id(
             model_id, provider_kind=body.provider_kind, provider_ref=body.provider_ref
         )
@@ -613,6 +662,12 @@ class ModelCatalogService:
                     provider_ref=ref,
                     catalog_id=catalog_id,
                 )
+        if {"params_json", "provider_kind", "provider_ref", "capabilities"} & (
+            fields.keys()
+        ):
+            # The stored row was read for each of these but a cleared
+            # params_json, which leaves nothing to check.
+            await self._check_row_params({**(existing or {}), **fields})
         if {"access", "model_id", "capabilities"} & fields.keys():
             if existing is None:
                 existing = await self.store.get_model(catalog_id)
