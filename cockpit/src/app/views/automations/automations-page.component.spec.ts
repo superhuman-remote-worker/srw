@@ -3,7 +3,7 @@ import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {readFileSync} from 'node:fs';
 import {TestBed} from '@angular/core/testing';
 import {DatePipe} from '@angular/common';
-import {CUSTOM_ELEMENTS_SCHEMA, ɵresolveComponentResources, Injector, runInInjectionContext, signal} from '@angular/core';
+import {CUSTOM_ELEMENTS_SCHEMA, ɵresolveComponentResources, Injector, Input, Output, ViewChild, runInInjectionContext, signal} from '@angular/core';
 import {ActivatedRoute, Router, RouterLink, convertToParamMap, provideRouter} from '@angular/router';
 import {Subject, of, throwError} from 'rxjs';
 import {Automation} from '../../core/services/automations.service';
@@ -21,6 +21,7 @@ import {ApiService} from '../../core/services/api.service';
 import {LiveTalkService} from '../../core/services/live-talk.service';
 import {AutomationsService} from '../../core/services/automations.service';
 import {UserService} from '../../core/services/user.service';
+import {WorkspacePickerComponent} from '../agent-settings/workspace-picker.component';
 import {ViewModeService} from '../../core/services/view-mode.service';
 import {ViewportService} from '../../core/services/viewport.service';
 import type {ProjectMemberRole} from '../../core/models/api.model';
@@ -64,6 +65,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
     getProjects: vi.fn().mockReturnValue(of([])),
     previewToolGroups: vi.fn().mockReturnValue(of(null)),
     listVoices: vi.fn().mockReturnValue(of(VOICES)),
+    getExpertDetail: vi.fn().mockReturnValue(of(null)),
   };
 
   const userServiceMock = {
@@ -1266,6 +1268,252 @@ describe('live automation rendering', () => {
     fixture.detectChanges();
     expect(host.textContent).not.toContain(en.automations.editor.noLiveConnectorsChooseProject);
     expect(host.textContent).toContain(en.automations.editor.noLiveConnectors);
+  });
+});
+
+/** The metadata Angular's build makes of the picker's `input()` and `model()`
+ *  and of the page's `viewChild()`: vitest runs without that build, and the two
+ *  could not be tested together. */
+function declareSignals(): void {
+  const signalInput = {isSignal: true} as Input;
+  for (const name of ['role', 'projectId', 'preview', 'recommendation', 'recommendedBy', 'disabled', 'showNetwork', 'networkPreview', 'networkStored']) {
+    Input(signalInput)(WorkspacePickerComponent.prototype, name);
+  }
+  for (const name of ['choice', 'networkTier']) {
+    Input(signalInput)(WorkspacePickerComponent.prototype, name);
+    Output(`${name}Change`)(WorkspacePickerComponent.prototype, name);
+  }
+  ViewChild(WorkspacePickerComponent, {isSignal: true} as {read?: unknown})(AutomationsPageComponent.prototype, 'workspacePicker');
+}
+
+describe('the workspace of a live automation, with the real picker', () => {
+  beforeAll(async () => {
+    declareSignals();
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  const experts = [
+    {id: 'scholar', display_name: 'Scholar', expert_type: 'worker'},
+    {id: 'front-desk', display_name: 'Front desk', expert_type: 'worker'},
+  ];
+  const image = (name: string, backend: 'virtual' | 'sandbox') => ({
+    resource: {apiVersion: 'srw/v1alpha1', kind: 'WorkspaceTemplate', metadata: {name, scope: {kind: 'Catalog', name: 'shared'}}, spec: {backend}},
+    uid: `uid-${name}`, resourceVersion: 1, installationManaged: true,
+  });
+  /** A live automation somebody saved before, with what its job shape says about the workspace. */
+  const stored = (workspace: Record<string, unknown> = {}) => ({
+    id: 'a-1', trigger_type: 'live', trigger_connector_id: 'phone-1', name: 'Reception', expert: 'front-desk', prompt: 'Help',
+    enabled: true, autonomy: 'review', priority: 5, max_fires_per_day: 100, catchup_window_seconds: 0, project_id: null,
+    job_shape: {primary_connector: 'empfang', execution: {connectors: {empfang: {ref: {uid: 'phone-1'}}}}, ...workspace},
+  }) as unknown as Automation;
+
+  /** `recommends`: each expert's workspacePreference. `standard`: what the installation gives a job. */
+  function mount({recommends = {'front-desk': 'none'}, standard = 'sandbox', projectDefault}: {
+    recommends?: Record<string, string>; standard?: string; projectDefault?: string;
+  } = {}) {
+    const mocks = createComponent();
+    const {automationsServiceMock: service} = mocks;
+    const api = Object.assign(mocks.apiServiceMock, {
+      listWorkspaceTemplates: vi.fn((kind: string) => of({resources: kind === 'Catalog' ? [image('virtual', 'virtual'), image('container-full', 'sandbox')] : []})),
+      getProjectWorkspaceDefaults: vi.fn().mockReturnValue(of({
+        effective: {jobs: {mode: projectDefault, source: 'project'}, container: {template_name: 'container-full', source: 'builtin'}, vm: {template_name: null}},
+        template_problems: {}, vm_available: false,
+      })),
+    });
+    api.getExperts.mockReturnValue(of(experts));
+    api.getExpertDetail.mockImplementation((id: string) =>
+      of({id, workspace_preference: recommends[id] ? {backend: recommends[id]} : null}));
+    api.getEligibleDatasources.mockReturnValue(of([{id: 'phone-1', name: 'Empfang', type: 'gpt_live_sip'}]));
+    api.previewToolGroups.mockReturnValue(of({workspace: {backend: standard, source: 'default', binding: null}, network: null}));
+    TestBed.configureTestingModule({imports: [AutomationsPageComponent,
+      TranslocoTestingModule.forRoot({langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}, preloadLangs: true})],
+      providers: [
+        {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
+        {provide: UserService, useValue: mocks.userServiceMock}, {provide: ViewModeService, useValue: mocks.viewModeMock},
+        {provide: LiveTalkService, useValue: mocks.liveTalkMock}, {provide: ViewportService, useValue: mocks.viewportMock},
+        provideRouter([]), {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap({})}}},
+      ]});
+    TestBed.overrideComponent(WorkspacePickerComponent, {set: {imports: [TranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]}});
+    TestBed.overrideComponent(AutomationsPageComponent, {set: {
+      template: readFileSync('src/app/views/automations/automations-page.component.html', 'utf8'),
+      templateUrl: undefined, styles: [], styleUrl: undefined, styleUrls: [],
+      imports: [DatePipe, TranslocoPipe, RouterLink, ProjectNamePipe, WorkspacePickerComponent], schemas: [CUSTOM_ELEMENTS_SCHEMA],
+    }});
+    const fixture = TestBed.createComponent(AutomationsPageComponent);
+    const component = fixture.componentInstance;
+    const settle = () => { fixture.detectChanges(); TestBed.tick(); fixture.detectChanges(); };
+    settle();
+    const host = fixture.nativeElement as HTMLElement;
+    return {
+      component, service, api, settle,
+      picker: () => component.workspacePicker()!,
+      /** What the form says about the time a workspace costs, or null. */
+      wait: () => host.querySelector('[data-testid="automation-workspace-wait"]')?.textContent?.trim() ?? null,
+      picked: () => host.querySelector('app-workspace-picker .note')?.textContent?.trim() ?? null,
+      newLive(expert: string, projectId: string | null = null) {
+        component.openEditor(null, projectId);
+        settle();
+        component.updateEditor('expert', expert);
+        component.updateEditor('triggerType', 'live');
+        component.updateEditor('name', 'Reception');
+        component.updateEditor('prompt', 'Help');
+        component.setConnectorIds(['phone-1']);
+        settle();
+      },
+      savedShape() {
+        component.saveEditor();
+        return (service.create.mock.calls[0]?.[0] ?? service.update.mock.calls[0][1]).job_shape;
+      },
+    };
+  }
+
+  it('preselects what the expert recommends, shows it, and sends what it shows', () => {
+    const {component, api, newLive, picked, wait, savedShape} = mount();
+    newLive('front-desk');
+    expect(api.getExpertDetail.mock.calls).toEqual([['front-desk', {role: 'worker'}]]);
+    expect(component.editor()?.workspaceChoice).toEqual({kind: 'none'});
+    expect(picked()).toBe('Recommended by Front desk.');
+    expect(wait()).toBeNull();
+    expect(savedShape()).toHaveProperty('workspace', null);
+  });
+
+  it('follows the expert chosen next, a container too, and an expert without a recommendation', () => {
+    const {component, newLive, settle, savedShape} = mount({recommends: {'front-desk': 'none', scholar: 'sandbox'}});
+    newLive('front-desk');
+    component.updateEditor('expert', 'scholar');
+    settle();
+    expect(component.editor()?.workspaceChoice).toMatchObject({kind: 'ref', ref: {name: 'container-full'}});
+    expect(savedShape().workspace).toEqual({template: {ref: {name: 'container-full', scope: {kind: 'Catalog', name: 'shared'}}}});
+  });
+
+  it('goes back to the default, and sends none, with an expert that recommends nothing', () => {
+    const {component, newLive, settle, wait, savedShape} = mount();
+    newLive('front-desk');
+    component.updateEditor('expert', 'scholar');
+    settle();
+    expect(component.editor()?.workspaceChoice).toEqual({kind: 'default'});
+    expect(wait()).toBe(en.automations.editor.workspaceWait);
+    expect(savedShape()).not.toHaveProperty('workspace');
+  });
+
+  it('leaves a choice made by hand alone, and says what it costs', () => {
+    const {component, picker, newLive, settle, wait, savedShape} = mount();
+    newLive('scholar');
+    picker().select('default');
+    component.updateEditor('expert', 'front-desk');
+    settle();
+    expect(component.editor()?.workspaceChoice).toEqual({kind: 'default'});
+    expect(wait()).toBe(en.automations.editor.workspaceWait);
+    expect(savedShape()).not.toHaveProperty('workspace');
+  });
+
+  it('takes no answer for an expert that is no longer chosen', () => {
+    const {component, api, newLive, settle} = mount();
+    const late = new Subject<unknown>();
+    api.getExpertDetail.mockImplementation((id: string) =>
+      id === 'front-desk' ? late : of({id, workspace_preference: {backend: 'sandbox'}}));
+    newLive('front-desk');
+    component.updateEditor('expert', 'scholar');
+    late.next({id: 'front-desk', workspace_preference: {backend: 'none'}});
+    settle();
+    expect(component.editor()?.workspaceChoice).toMatchObject({kind: 'ref', ref: {name: 'container-full'}});
+  });
+
+  it('does not keep the last expert\'s recommendation while the next one is read', () => {
+    const {component, api, newLive, settle, picked} = mount();
+    newLive('front-desk');
+    api.getExpertDetail.mockReturnValue(new Subject());
+    component.updateEditor('expert', 'scholar');
+    settle();
+    expect(component.editor()?.workspaceChoice).toEqual({kind: 'default'});
+    expect(picked()).toBeNull();
+  });
+
+  it("a project's own default comes before the expert's recommendation", () => {
+    const {component, newLive, wait, savedShape} = mount({projectDefault: 'container'});
+    newLive('front-desk', 'p1');
+    expect(component.editor()?.workspaceChoice).toEqual({kind: 'default'});
+    expect(wait()).toBe(en.automations.editor.workspaceWait);
+    expect(savedShape()).not.toHaveProperty('workspace');
+  });
+
+  it('says it only of a workspace that has to start', () => {
+    const {component, picker, newLive, settle, wait} = mount({standard: 'virtual'});
+    newLive('scholar');
+    expect(component.editor()?.workspaceChoice).toEqual({kind: 'default'});
+    expect(wait(), 'the default is Virtual here').toBeNull();
+    picker().select('ref:Catalog/shared/container-full');
+    settle();
+    expect(wait()).toBe(en.automations.editor.workspaceWait);
+    picker().select('ref:Catalog/shared/virtual');
+    settle();
+    expect(wait()).toBeNull();
+  });
+
+  it('a schedule asks no expert, preselects nothing and says nothing', () => {
+    const {component, api, settle, wait, service} = mount();
+    component.openNewEditor();
+    component.updateEditor('expert', 'front-desk');
+    component.updateEditor('name', 'Morning report');
+    component.updateEditor('prompt', 'Report');
+    settle();
+    expect(api.getExpertDetail).not.toHaveBeenCalled();
+    expect(component.editor()?.workspaceChoice).toEqual({kind: 'default'});
+    expect(wait()).toBeNull();
+    // Through "live" and back: nothing of the recommendation stays.
+    component.updateEditor('triggerType', 'live');
+    settle();
+    expect(component.editor()?.workspaceChoice).toEqual({kind: 'none'});
+    component.updateEditor('triggerType', 'cron');
+    settle();
+    expect(component.editor()?.workspaceChoice).toEqual({kind: 'default'});
+    component.saveEditor();
+    expect(service.create.mock.calls[0][0]).not.toHaveProperty('job_shape');
+  });
+
+  it('leaves a stored automation without a workspace as it is, and says what that costs', () => {
+    const {component, api, settle, wait, savedShape} = mount();
+    component.openEditor(stored());
+    settle();
+    expect(api.getExpertDetail).not.toHaveBeenCalled();
+    expect(component.editor()).toMatchObject({workspaceChoice: {kind: 'default'}, workspaceChanged: false});
+    expect(wait()).toBe(en.automations.editor.workspaceWait);
+    component.updateEditor('expert', 'scholar');
+    component.updateEditor('expert', 'front-desk');
+    settle();
+    expect(component.editor()?.workspaceChoice, 'nor with another expert').toEqual({kind: 'default'});
+    expect(savedShape()).not.toHaveProperty('workspace');
+  });
+
+  it('says it once the default is chosen again, although nobody had read the default yet', () => {
+    const {component, picker, settle, wait, savedShape} = mount();
+    component.openEditor(stored({workspace: null}));
+    settle();
+    expect(wait()).toBeNull();
+    picker().select('default');
+    settle();
+    expect(picker().defaultLabel()).toBe('Default: Container (installation default)');
+    expect(wait()).toBe(en.automations.editor.workspaceWait);
+    expect(savedShape()).not.toHaveProperty('workspace');
+  });
+
+  it('says it of a stored template by what the template is', () => {
+    const {component, settle, wait} = mount();
+    const ref = (name: string) => ({workspace: {template: {ref: {name, scope: {kind: 'Catalog', name: 'shared'}}}}});
+    component.openEditor(stored(ref('virtual')));
+    settle();
+    expect(wait()).toBeNull();
+    component.closeEditor();
+    settle();
+    component.openEditor(stored(ref('container-full')));
+    settle();
+    expect(wait()).toBe(en.automations.editor.workspaceWait);
+    component.closeEditor();
+    settle();
+    component.openEditor(stored({workspace: null}));
+    settle();
+    expect(wait()).toBeNull();
   });
 });
 

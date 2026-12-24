@@ -10,7 +10,7 @@ that means against the test set's expectations, without audio or servers:
   the expected outcome; values in the reply, the delegated request or STT;
   turn taking (caller cut off, delegated before the caller finished, turn
   missed, backchannel taken as a turn, barge-in honoured, false barge-in);
-  the voice's wording rules (``voice_cascade_eval.py``'s checks, passed in).
+  the voice's wording rules (``voice_gateway.judge``, passed in).
 - **Totals** per category, condition, voice and scenario.
 
 Every time is in milliseconds on the call's clock (0 = the call answered).

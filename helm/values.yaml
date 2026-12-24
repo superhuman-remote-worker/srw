@@ -4292,6 +4292,7 @@ voiceGateway:
   # A stage's key is a file: mount it with profileSecrets.
   #   cascade-cpu:
   #     engine: cascade
+  #     description: "Runs on our own servers."   # for people who pick a voice
   #     language: de
   #     stt: {base_url: "http://stt.voice.svc:8000/v1", model: Systran/faster-whisper-small}
   #     llm: {base_url: "http://llm.voice.svc:8080/v1", model: gemma-4-12b-it}

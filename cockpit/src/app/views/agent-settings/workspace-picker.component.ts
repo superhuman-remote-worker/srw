@@ -278,12 +278,13 @@ export class WorkspacePickerComponent {
     networkOptions(this.network()?.choices, (key, params) => this.transloco.translate(key, params), this.networkStored()));
 
   /** The workspace mode this run gets, as far as the picker can tell. */
-  private readonly effectiveMode = computed<Mode | null>(() => {
+  readonly effectiveMode = computed<Mode | null>(() => {
     const c = this.choice();
     switch (c.kind) {
       case 'none': return 'none';
       case 'default': return this.resolvedDefault().mode;
-      case 'ref': return modeOf(c.backend);
+      // The template itself, once loaded: a stored binding does not name its tier.
+      case 'ref': return modeOf(this.find(c.ref.scope.kind, c.ref.scope.name, c.ref.name)?.resource.spec.backend ?? c.backend);
       case 'inline': return modeOf(c.spec.backend);
     }
   });
@@ -331,7 +332,8 @@ export class WorkspacePickerComponent {
     });
     effect(() => {
       const p = this.preview();
-      if (p && untracked(() => this.choice().kind === 'default')) this.lastDefaultPreview.set(p);
+      // A preview that names the default as its source is about it whatever is chosen now.
+      if (p && (p.source === 'default' || untracked(() => this.choice().kind === 'default'))) this.lastDefaultPreview.set(p);
     });
     // A Network chosen under one Project may be wider than the next one allows:
     // back to the default rather than a request the server refuses.

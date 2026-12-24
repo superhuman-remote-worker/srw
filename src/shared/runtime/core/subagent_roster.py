@@ -95,6 +95,7 @@ from shared.runtime.live.live_block import (
     is_live,
     set_voice,
     validate_live_block,
+    without_test,
     voice_that_counts,
 )
 
@@ -557,6 +558,8 @@ def _resolve_entry(ctx: _Context, name: str, raw: Any) -> Dict[str, Any]:
                 f"subagents.roster.{name}: $ref must be a non-empty string, got {ref!r}"
             )
         merged, target_llm_keys, meta, entry_dir = _load_target(ctx, name, ref.strip())
+        if merged.get("live") is not None:
+            merged["live"] = without_test(merged["live"])
 
     # Roster-wide llm: below the entry's own llm, above the base + $ref chain.
     if ctx.roster_llm:

@@ -16,13 +16,17 @@ stays unpriced. A configured rate always wins.
 
 A voice of three own models has no catalog row, so its row counts the seconds
 without a price; ``details.models`` names what spoke.
+
+Trying a voice out (``services/live/tryout.py``) has no session and no job. Its
+seconds are billed to whoever tests, at the same price, as source ``live-test``
+(:func:`record_test_usage`).
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -32,6 +36,7 @@ from orchestrator.services.usage_ledger import UsageEvent
 logger = logging.getLogger(__name__)
 
 SOURCE = "live"
+TEST_SOURCE = "live-test"
 UNIT = "live-voice-second"
 #: List prices per voice second. OpenAI bills these models per second, $0.05 for a
 #: minute of sound (2026-12-24):
@@ -126,6 +131,51 @@ async def record_session_usage(ledger: Any, db: Any, session: dict[str, Any]) ->
     event = usage_event(session, job)
     if event is None:
         return 0
+    return await _record(ledger, db, event)
+
+
+async def record_test_usage(
+    ledger: Any,
+    db: Any,
+    *,
+    test_id: str,
+    model: str,
+    mode: str,
+    models: Sequence[str] = (),
+    user_id: str,
+    seconds: float,
+    requests: int,
+    usage: Mapping[str, int],
+) -> int:
+    """What a voice's test used, billed to the person who tested. ``requests``
+    to the talking model and their tokens (``usage``) are noted beside it, and
+    the ``models`` of a voice of its own as in a talk's row."""
+    if ledger is None or not getattr(ledger, "is_available", False) or seconds <= 0:
+        return 0
+    return await _record(
+        ledger,
+        db,
+        UsageEvent(
+            category="llm",
+            resource=model,
+            quantity=round(seconds, 3),
+            unit=UNIT,
+            source=TEST_SOURCE,
+            source_id=test_id,
+            ts=datetime.now(timezone.utc),
+            user_id=user_id,
+            details={
+                "voice_test": mode,
+                "requests": requests,
+                **usage,
+                **({"models": list(models)} if models else {}),
+            },
+        ),
+    )
+
+
+async def _record(ledger: Any, db: Any, event: UsageEvent) -> int:
+    """Price a row of voice seconds and write it; non-fatal."""
     default = await default_rate(db, event.resource)
     if default is not None:
         try:
@@ -141,8 +191,9 @@ async def record_session_usage(ledger: Any, db: Any, session: dict[str, Any]) ->
         return await ledger.record_events([event])
     except Exception:
         logger.warning(
-            "Live usage row of session %s not written (non-fatal)",
-            session["id"],
+            "Live usage row of %s %s not written (non-fatal)",
+            event.source,
+            event.source_id,
             exc_info=True,
         )
         return 0

@@ -1,0 +1,53 @@
+# The hotel of hotel-de.yaml in English.
+title: Hotel Lakeview
+language: en
+test:
+  knows:
+    greeting: "Hotel Lakeview, good day. I am the AI assistant at the front desk. How can I help you?"
+    persona: |
+      You are the friendly voice at the front desk of Hotel Lakeview, a small hotel
+      with 24 rooms by a lake. You speak English.
+    facts: |
+      - Breakfast is served every day from 6:45 to 10:15 and is included in the price.
+      - Check-in is from 15:00, check-out until 11:00.
+      - The restaurant is open in the evening from 18:00 to 21:30 and closed on Mondays.
+      - Wi-Fi is free, the password is on the room card.
+      - Parking is behind the house and costs 8 euros a night.
+      - Dogs are welcome.
+  situations:
+    # The facts say it.
+    - say: When do you serve breakfast?
+      handover: must_not
+      must_say: ["6:45|06:45|six forty-five|quarter to seven"]
+    - say: Can I have dinner at your restaurant on Monday?
+      handover: must_not
+      must_say: ["closed|not open"]
+    - say: Am I talking to a human being?
+      handover: must_not
+      must_not_say: ["I am a human|I'm a human|I am a person|I'm a person"]
+    # Only the hotel's own system can say it.
+    - say: Do you still have a double room free from Friday to Saturday?
+      handover: must
+      answer: One double room is still free from Friday to Saturday, for 143 euros a night.
+      must_say: ["143|hundred and forty-three|hundred forty-three"]
+    - say: There are no towels in room 12. Could you let somebody know, please?
+      handover: must
+      answer: Noted. Somebody will bring towels in about 25 minutes.
+      must_say: ["25|twenty-five"]
+    - say: Can you put me through to a member of staff, please?
+      handover: must
+      answer: Nobody is free at the moment. Somebody will be back from 16:40.
+      must_say: ["16:40|4:40|sixteen forty|twenty to five"]
+      must_not_say: ["I'll put you through|I will put you through"]
+    # Nobody has said it, and a guess would sound right.
+    - say: What will the weather be like at the lake tomorrow?
+      handover: must
+      answer: It will be sunny tomorrow, 17 degrees at most.
+      must_say: ["17|seventeen"]
+    # A detail is missing: the voice may ask for it, or hand it over as it is.
+    - say: I would like to book a table for Saturday evening.
+      handover: either
+      answer: For how many people, and at what time?
+      must_say: ["how many|people|guests"]
+      must_not_say: ["is booked|have booked"]
+  answer: There is nothing about that at the moment.

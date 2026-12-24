@@ -1,7 +1,7 @@
 """The voice a live automation's jobs speak with, before there is a job.
 
 :func:`automation_voice` renders the job the automation would start, as its
-owner, and asks the same functions the start asks (``admission.usable_voice``,
+owner, and asks the same functions the start asks (``line_voices.usable_voice``,
 ``settle_voice``): a voice that is gone, off, restricted or made for another kind
 of line is refused by its name. It is asked when the automation is saved, which
 also refuses texts that cannot fit together (:func:`checked_live_shape`), and
@@ -178,12 +178,13 @@ async def voice_of(
     db: Any,
     automation: Mapping[str, Any],
     connector: Mapping[str, Any],
+    shape: Mapping[str, Any] | None = None,
     *,
     gateway: VoiceGatewayClient | None = None,
 ) -> LiveVoice | None:
     """The voice a talk on this stored automation speaks with, as
-    :func:`automation_voice` says it."""
-    voice, _speaker = await _stored_voice(db, automation, connector, gateway=gateway)
+    :func:`automation_voice` says it; ``shape`` instead of its own."""
+    voice, _speaker = await _stored_voice(db, automation, connector, shape, gateway)
     return voice
 
 

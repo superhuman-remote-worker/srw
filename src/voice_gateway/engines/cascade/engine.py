@@ -136,6 +136,7 @@ from voice_gateway.engines.cascade.prompt import (
     system_prompt,
 )
 from voice_gateway.engines.cascade.services import (
+    HTTP_TIMEOUT,
     UTTERANCE,
     SpeechTTS,
     TranscriptionSTT,
@@ -499,9 +500,7 @@ class CascadeEngine:
                 params=SmartTurnParams(stop_secs=settings.turn.smart_turn_stop_secs),
             )
             stop = TurnAnalyzerUserTurnStopStrategy(turn_analyzer=analyzer)
-        self._http = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=60, sock_connect=5, sock_read=20)
-        )
+        self._http = aiohttp.ClientSession(timeout=HTTP_TIMEOUT)
         params = transport_params()
         self._tts = tts = SpeechTTS(
             settings.tts,
@@ -513,7 +512,6 @@ class CascadeEngine:
             on_failure=self._failed,
             on_answer=self._worked,
         )
-        tts.tell_breaks = self.stand_in is not None
         self.output = output = CallOutput(
             audio,
             params,
