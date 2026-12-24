@@ -1452,7 +1452,12 @@ what is still shown as asleep or as pausing: that works with idle release off
 too. Do not end the Sessions instead: an earlier version cannot resume a Session
 that was ended while it slept on a volume. The volumes of ended Jobs that still
 wait for their save stay where they are: the earlier version neither saves nor
-deletes them.
+deletes them. Delete of a Job that slept, or lost its Pod to
+`workspace.idlePodReleaseSeconds`, answers 503 there for as long as its claim
+`pvc-workspace-<first 12 characters of the Job's id>` exists. A Pod
+`workspace-save-<first 12 characters of the Job's id>` whose save was running
+stays there too and holds the volume; remove those Pods in the namespace of the
+workspaces with `kubectl delete pod -l srw/save-for-job`.
 
 **When something looks wrong.** See
 [A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep),

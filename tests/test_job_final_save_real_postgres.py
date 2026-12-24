@@ -47,6 +47,7 @@ from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     close_access_lease,
 )
+from orchestrator.services.workspace_lifecycle import WorkspaceVolumeInUse
 from tests.test_container_idle_release_real_postgres import (
     _schema_applied,  # noqa: F401
     db as _db_fixture,
@@ -882,6 +883,57 @@ async def test_a_resumed_job_without_a_workspace_can_be_deleted(
     assert (await delete(db, w, await controls_of(db, w)))["status"] == "deleted"
 
     assert w.cluster.resources == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", ["by_the_cancel", "by_a_restart"])
+@pytest.mark.parametrize("kept", ["for_its_save", "by_the_timer"])
+@pytest.mark.parametrize(
+    ("lane", "commands_on"),
+    [("pinned", False), ("pinned", True), ("stateless", False)],
+    ids=["pinned", "pinned-cmds", "stateless"],
+)
+async def test_a_job_cancelled_while_it_starts_on_its_volume_ends(
+    db, monkeypatch, tmp_path, lane, commands_on, kept, cut
+):
+    """An earlier start made the volume. The files on it are saved, and the
+    job can be deleted."""
+    if kept == "for_its_save":
+        w = await ended_asleep(db, monkeypatch, lane=lane)
+    else:
+        w = await job_on_a_volume(db, monkeypatch, lane=lane)
+        await loses_its_pod_to_the_timer(w)
+    w.snapshots = w.provisioner._snapshot_service = VolumeSnapshots(db)
+    await _resume(db, tmp_path, w)
+    controls = await controls_of(db, w, commands_on=commands_on)
+    cancels = []
+
+    async def cut_off(*_args, **_kwargs):
+        assert w.cluster.resources["pvc"].metadata.uid == w.claim
+        if cut == "by_a_restart":
+            raise Killed
+        cancels.append(asyncio.create_task(cancel(db, w, controls)))
+        await asyncio.sleep(1)
+        return True, 1, None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provisioner_module, "wait_for_agent_ssh", cut_off)
+        try:
+            await w.provisioner.create_workspace(w.owner, fail_on_exited_container=True)
+        except Killed:
+            cancels.append(cancel(db, w, controls))
+    assert len(cancels) == 1
+    await asyncio.gather(*cancels)
+    for _ in range(3):
+        await past_the_open_call(db, w)
+        await past_the_snapshot_hold(db, w)
+        await sweep(w)
+        await a_round(service_of(db, w))
+
+    assert w.cluster.resources == {} and await open_cleanups(db, w) == 0
+    copy = f"jobs/{w.job_id}/history/volume-{w.claim}/env.tar.zst"
+    assert w.snapshots.stored[copy] == b"never pushed: notes.txt"
+    assert (await delete(db, w, controls))["status"] == "deleted"
 
 
 # =============================================================================
@@ -1732,6 +1784,127 @@ async def _resume(db, tmp_path, w):
     assert (await resume_for_a_new_workspace(db, tmp_path, w))["status"] == "queued"
 
 
+async def ended_with_a_repository(db, monkeypatch, lane="pinned"):
+    w = await ended_asleep(db, monkeypatch, lane=lane)
+    w.snapshots = VolumeSnapshots(db)
+    await db.execute("UPDATE jobs SET repo_name='repo' WHERE id=$1", w.job_id)
+    return w
+
+
+async def assert_starts_empty_and_is_told(db, w):
+    assert await w.provisioner.create_workspace(w.owner)
+    [made] = w.new_claims
+    assert w.cluster.resources["pvc"].metadata.uid == made != w.claim
+    assert await record_of(db, w) is None
+    restore = (await context_of(db, w))["workspace_restore"]
+    assert (restore["source"], restore["notice_pending"]) == ("git", True)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_resumed_job_waits_for_its_volume_that_is_going(
+    db, monkeypatch, tmp_path, no_dispatcher_error, lane
+):
+    """The cluster took the delete, but the claim is there until its volume is
+    let go. A Pod on it would never start."""
+    w = await ended_with_a_repository(db, monkeypatch, lane)
+    monkeypatch.setattr(provisioner_module, "_TERMINAL_PVC_ABSENCE_WAIT_SECONDS", 0)
+    api = w.provisioner._core_api
+
+    def terminates(**_):
+        claim = w.cluster.resources["pvc"]
+        claim.metadata.deletion_timestamp = datetime.now(timezone.utc)
+
+    api.delete_namespaced_persistent_volume_claim.side_effect = terminates
+    assert await service_of(db, w).save(str(w.job_id)) == "claim_left"
+    before = await db.get_job(str(w.job_id))
+    with pytest.raises(HTTPException) as refused:
+        await _resume(db, tmp_path, w)
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "workspace_cleanup_in_progress"
+    assert await db.get_job(str(w.job_id)) == before
+    # Accepted just before the delete was sent, it waits by itself.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            w.provisioner,
+            "read_volume_claim",
+            AsyncMock(return_value=("present", w.claim)),
+        )
+        await _resume(db, tmp_path, w)
+    w.events.clear()
+
+    for _ in range(2):
+        if lane == "pinned":
+            await dispatch_once(
+                db, w, suspension_for(db, w, FakeExtract(db)), monkeypatch
+            )
+        else:
+            with pytest.raises(WorkspaceVolumeInUse):
+                await w.provisioner.create_workspace(w.owner)
+    assert w.events == [] and w.new_claims == []
+    assert (await db.get_job(str(w.job_id)))["status"] == "paused"
+    assert (await record_of(db, w)).state == "saved"
+
+    del w.cluster.resources["pvc"]
+    await assert_starts_empty_and_is_told(db, w)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resumed", ["after_a_restart", "while_it_goes"])
+async def test_a_job_whose_saved_volume_is_gone_is_told(
+    db, monkeypatch, tmp_path, resumed
+):
+    """Its home is empty. The Resume read a record that said that the volume is
+    still there."""
+    w = await ended_with_a_repository(db, monkeypatch)
+    drop = AsyncMock(side_effect=ConnectionError("the process stopped"))
+    if resumed == "after_a_restart":
+        with monkeypatch.context() as patch:
+            patch.setattr(provisioner_module, "drop_final_save", drop)
+            assert await service_of(db, w).save(str(w.job_id)) == "claim_left"
+        await _resume(db, tmp_path, w)
+    else:
+        is_gone = w.provisioner._job_claim_is_gone
+
+        async def resumed_meanwhile(*args):
+            await _resume(db, tmp_path, w)
+            return await is_gone(*args)
+
+        monkeypatch.setattr(w.provisioner, "_job_claim_is_gone", resumed_meanwhile)
+        await service_of(db, w).save(str(w.job_id))
+    assert w.cluster.resources == {}
+
+    # Cut off again: the job is told before the record goes.
+    with monkeypatch.context() as patch:
+        patch.setattr(provisioner_module, "drop_final_save", drop)
+        with pytest.raises(ConnectionError):
+            await w.provisioner.create_workspace(w.owner)
+    assert w.new_claims == []
+
+    await assert_starts_empty_and_is_told(db, w)
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_job_waits_while_the_cluster_does_not_name_its_volume(
+    db, monkeypatch, tmp_path
+):
+    w = await ended_with_a_repository(db, monkeypatch)
+    api = w.provisioner._core_api
+    api.delete_namespaced_persistent_volume_claim.side_effect = ApiException(status=500)
+    assert await service_of(db, w).save(str(w.job_id)) == "claim_left"
+    await _resume(db, tmp_path, w)
+    read = api.read_namespaced_persistent_volume_claim
+    works, read.side_effect = read.side_effect, ApiException(status=500)
+
+    with pytest.raises(WorkspaceVolumeInUse):
+        await w.provisioner.create_workspace(w.owner)
+
+    assert (await record_of(db, w)).state == "saved"
+    read.side_effect = works
+    assert await w.provisioner.create_workspace(w.owner)
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+
+
 @pytest.mark.asyncio
 async def test_a_delete_during_the_save_wins(db, monkeypatch):
     w = await ended_asleep(db, monkeypatch)
@@ -2356,6 +2529,31 @@ async def test_with_a_limit_a_volume_goes_without_its_save(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_with_a_limit_a_job_that_goes_on_keeps_its_volume(
+    db, monkeypatch, tmp_path
+):
+    """Resumed after the clean-up had chosen it, and before its Pod is there."""
+    w = await ended_asleep(db, monkeypatch)
+    monkeypatch.setattr(job_final_save, "UNSAVED_VOLUME_KEEP_DAYS", 1)
+    await a_day_passes(db, w, "since")
+    choose = job_final_save.given_up_final_save_job_ids
+
+    async def resumed_meanwhile(pool):
+        chosen = await choose(pool)
+        assert chosen == [str(w.job_id)]
+        await _resume(db, tmp_path, w)
+        return chosen
+
+    monkeypatch.setattr(
+        job_final_save, "given_up_final_save_job_ids", resumed_meanwhile
+    )
+    await service_of(db, w).tidy()
+
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    assert (await record_of(db, w)).state == "due"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("saves", [True, False], ids=["on", "off"])
 async def test_the_daily_warning_counts_all_that_wait(db, monkeypatch, caplog, saves):
     """Without a store only one or two of them ask for it."""
@@ -2649,6 +2847,22 @@ async def test_the_orphan_sweep_notes_a_volume_nobody_knows_about(
     else:
         assert await record_of(db, w) is None and kept == []
         assert "pvc" in w.cluster.resources
+
+
+@pytest.mark.asyncio
+async def test_without_a_store_a_left_volume_is_not_looked_at(db, monkeypatch):
+    """The sweep finds it every minute, and there may be hundreds."""
+    w = await ended_asleep(db, monkeypatch)
+    await job_final_save.drop_final_save(db, job_id=str(w.job_id))
+    w.snapshots.is_available, w.snapshots.needs_reprobe = False, False
+    looked = AsyncMock(return_value=True)
+    monkeypatch.setattr(w.provisioner, "_claim_is_foreign", looked)
+
+    assert not await w.provisioner.note_unsaved_job_volume(
+        w.owner, w.cluster.resources["pvc"]
+    )
+
+    looked.assert_not_awaited()
 
 
 async def ends_once_more(db, w, monkeypatch, tmp_path, files):

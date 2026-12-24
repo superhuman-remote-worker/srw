@@ -147,6 +147,7 @@ from orchestrator.services.job_final_save import (
     final_save_begins,
     final_save_from_context,
     forget_final_save,
+    json_object,
     last_pod_on_claim,
     lock_job,
     prove_and_record_final_save,
@@ -10448,6 +10449,7 @@ class ContainerProvisioner:
         if (
             owner.kind != "job"
             or self._db is None
+            or not store_is_configured(self._snapshot_service)
             or await self._claim_is_foreign(owner, claim)
         ):
             return False
@@ -10465,14 +10467,20 @@ class ContainerProvisioner:
             )
 
     async def reclaim_kept_job_volume(
-        self, owner: WorkspaceOwner, *, without_save: bool = False
+        self,
+        owner: WorkspaceOwner,
+        *,
+        without_save: bool = False,
+        only_ended: bool = False,
     ) -> bool:
         """Delete the volume claim that the end of a job kept, once it may go.
 
         True: no claim of the job is left, and neither is the record about it.
         The claim goes when the save on record is of exactly this claim and
         the store still has it, or with ``without_save``: a person deletes the
-        job for good, and its files with it. False, and nothing is done, for a
+        job for good, and its files with it. ``only_ended`` with it: the volume
+        has waited too long, and a job that goes on by now keeps it. False, and
+        nothing is done, for a
         claim that may not go, and while a Pod, a clean-up or a creation of the
         job's workspace is there: the running clean-up deletes the claim
         itself. Raises for a claim that was changed by hand: it stays.
@@ -10487,11 +10495,13 @@ class ContainerProvisioner:
             owner, scope="workspace_container"
         ) as owned:
             return owned and await self._reclaim_kept_job_volume_guarded(
-                owner, without_save=without_save
+                owner,
+                without_save=without_save,
+                only_ended=only_ended or not without_save,
             )
 
     async def _reclaim_kept_job_volume_guarded(
-        self, owner: WorkspaceOwner, *, without_save: bool
+        self, owner: WorkspaceOwner, *, without_save: bool, only_ended: bool
     ) -> bool:
         name = _pvc_name_for(owner)
         pvc_uid: str | None = None
@@ -10522,7 +10532,11 @@ class ContainerProvisioner:
                 ) from error
             async with self._db.acquire() as conn, conn.transaction():
                 if not await self._kept_job_volume_may_go(
-                    conn, owner, pvc_uid=pvc_uid, without_save=without_save
+                    conn,
+                    owner,
+                    pvc_uid=pvc_uid,
+                    without_save=without_save,
+                    only_ended=only_ended,
                 ):
                     return False
             if not without_save and not await saved_archive_is_there(
@@ -10536,7 +10550,11 @@ class ContainerProvisioner:
             # Resume comes before it, and the claim stays, or after it.
             async with self._db.acquire() as conn, conn.transaction():
                 if not await self._kept_job_volume_may_go(
-                    conn, owner, pvc_uid=pvc_uid, without_save=without_save
+                    conn,
+                    owner,
+                    pvc_uid=pvc_uid,
+                    without_save=without_save,
+                    only_ended=only_ended,
                 ):
                     return False
                 try:
@@ -10558,7 +10576,12 @@ class ContainerProvisioner:
                         return False
         if pvc_uid is not None and not await self._job_claim_is_gone(owner, pvc_uid):
             return False
-        await drop_final_save(self._db, job_id=owner.id)
+        await drop_final_save(self._db, job_id=owner.id, only_ended=only_ended)
+        job = await self._db.get_job(owner.id)
+        if final_save_from_context((job or {}).get("context")) is not None:
+            # Resumed meanwhile: its next start tells that the claim is gone
+            # (:meth:`_wait_for_the_save_of`).
+            return False
         if pvc_uid is not None:
             logger.info(
                 "Volume claim %s of ended job %s deleted: %s",
@@ -10575,6 +10598,7 @@ class ContainerProvisioner:
         *,
         pvc_uid: str,
         without_save: bool,
+        only_ended: bool,
     ) -> bool:
         """Asked with the job's row locked by the transaction of ``conn``."""
 
@@ -10582,10 +10606,10 @@ class ContainerProvisioner:
         if job is None:
             return False
         save = job.final_save
-        if not without_save and not (
+        if only_ended and not (
             job.ended
             and save is not None
-            and save.state == "saved"
+            and (without_save or save.state == "saved")
             and save.pvc_uid == pvc_uid
         ):
             return False
@@ -10776,10 +10800,13 @@ class ContainerProvisioner:
     async def _wait_for_the_save_of(self, owner: WorkspaceOwner) -> None:
         """Before the first Pod of a job that was resumed: the Pod that saves
         its volume leaves it. No other can come, because the job goes on. While
-        it is there the job waits (``WorkspaceVolumeInUse``)."""
+        it is there the job waits (``WorkspaceVolumeInUse``), and also while
+        its volume is being deleted. Once that is gone, the job starts with an
+        empty home, and its agent is told."""
 
         job = await self._db.get_job(owner.id)
-        if final_save_from_context((job or {}).get("context")) is None:
+        save = final_save_from_context((job or {}).get("context"))
+        if save is None:
             return
         if not await self.remove_job_save_pod(owner):
             logger.warning(
@@ -10792,6 +10819,51 @@ class ContainerProvisioner:
                 f"Pod {_job_save_pod_name(owner)} still holds the volume of job "
                 f"{owner.id}"
             )
+        name = _pvc_name_for(owner)
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=name,
+                namespace=self._namespace,
+            )
+            if claim.metadata.deletion_timestamp is None:
+                return
+            why = "is being deleted"
+        except Exception as error:
+            why = f"could not be read ({type(error).__name__})"
+            if getattr(error, "status", None) == 404:
+                why = None
+        if why is not None:
+            logger.warning(
+                "Job %s waits for its workspace: volume claim %s %s",
+                owner.id,
+                name,
+                why,
+            )
+            raise WorkspaceVolumeInUse(f"volume claim {name} {why}")
+        logger.warning(
+            "Volume claim %s of job %s is gone, its files were %s; the job starts "
+            "with an empty home",
+            name,
+            owner.id,
+            "saved" if save.state == "saved" else "not saved",
+        )
+        # The Resume did not know that, and put the record of the old Pod aside.
+        context = json_object(job.get("context"))
+        await arm_git_rebuild_notice(
+            self._db,
+            job={
+                **job,
+                "id": owner.id,
+                "context": {
+                    "workspace_container": context.get("last_workspace_container"),
+                    **context,
+                },
+            },
+            path="ContainerProvisioner._wait_for_the_save_of",
+            volume_lost=True,
+        )
+        await drop_final_save(self._db, job_id=owner.id, pvc_uid=save.pvc_uid)
 
     async def _remove_job_save_pod_guarded(self, owner: WorkspaceOwner) -> bool:
         """:meth:`remove_job_save_pod` for who holds the owner's guard."""
@@ -12393,6 +12465,9 @@ class ContainerProvisioner:
     ) -> bool:
         """Verify fresh attempt storage without claiming that its processes stopped.
 
+        The claim of a Job counts whichever of its starts made it: its clean-up
+        deletes no claim before the files on it are saved.
+
         Initial Session End additionally proves the unused first-generation
         authority at SQL. It may retire an unpublished Running Pod, but still
         needs the exact all-container stop receipt before finalizer release.
@@ -12417,10 +12492,14 @@ class ContainerProvisioner:
             pvc_uid = self._require_stateless_pvc_identity(
                 pvc, owner=owner, pvc_name=pvc_name, allow_any_storage_class=True
             )
+            if str(reservation.get("pvc_uid") or "") != pvc_uid:
+                return False
+            if owner.kind == "job":
+                return not await self._claim_is_foreign(owner, pvc)
             self._require_workspace_creation_reservation_annotation(
                 pvc, reservation_id=str(reservation["id"])
             )
-            return str(reservation.get("pvc_uid") or "") == pvc_uid
+            return True
         except Exception:
             return False
 

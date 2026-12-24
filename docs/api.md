@@ -242,7 +242,8 @@ only once it answers again or its containers have ended.
 When a job fails or is cancelled, SRW saves the files of its workspace and
 deletes it. Until that is done, `POST /api/jobs/{id}/resume` answers `409` with
 `"code": "workspace_cleanup_in_progress"` and changes nothing: send the resume
-again a minute later. When the job's end was cut off, for example by a restart
+again a minute later. So it does while the volume of the job is being deleted
+because its files are saved. When the job's end was cut off, for example by a restart
 of the orchestrator, the background clean-up takes over about ten minutes
 later. If the answer stays the same for more than half an hour, an
 administrator has to check the workspace: one that runs but does not answer is

@@ -121,9 +121,11 @@ async def job_waits_for_its_old_vm(
     context = job.get("context") or {}
     if isinstance(context, str):
         context = json.loads(context)
-    # An older version put the record aside with the clean-up still open.
-    vm = context.get("vm") or context.get("last_vm")
-    if not isinstance(vm, dict) or not vm:
+    vm = context.get("vm")
+    vm = vm if isinstance(vm, dict) else {}
+    # An older version put the record aside with the clean-up still open. What that
+    # record says of a replacement is over, so only the clean-up counts.
+    if not vm and not context.get("last_vm"):
         return None
     job_id, status = str(job["id"]), job.get("status")
     if status in {"created", "paused"} and vm_replacement_open(vm):

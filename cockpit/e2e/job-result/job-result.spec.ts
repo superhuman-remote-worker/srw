@@ -407,7 +407,8 @@ test('an agent that could not do the task says so once, and its links save files
       json: {...(await answer.json()), summary: 'There is no shell. See [the notes](output/notes.md).'},
     });
   });
-  await page.route(`**/api/jobs/${JOB.ready}/repo/file?*`, (route) =>
+  // `**`: the path in the query has a slash, which `*` does not match.
+  await page.route(`**/api/jobs/${JOB.ready}/repo/file?**`, (route) =>
     route.fulfill({json: {path: 'output/notes.md', content: '# Notes', encoding: 'utf-8', size: 7}}),
   );
   await openResult(page, JOB.ready);

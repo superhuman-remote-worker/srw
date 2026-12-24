@@ -2049,8 +2049,11 @@ class VMWorkspaceRecoveryStore:
                 sorted(_ENDED_JOB_STATUSES),
             )
 
-    async def job_vm_is_proven_gone(self, job_id: str, generation: str) -> bool:
-        """Whether there is a receipt that nothing of this VM runs any more."""
+    async def job_vm_processes_stopped(self, job_id: str, generation: str) -> bool:
+        """Whether there is a receipt that the processes in this VM have stopped.
+
+        That does not say that the VM is gone: its delete is sent after the receipt.
+        """
         async with self.db.acquire() as conn:
             return (
                 await conn.fetchval(
@@ -2100,8 +2103,8 @@ class VMWorkspaceRecoveryStore:
 
         One from the recovery of an older version becomes the dispatcher's in the
         same transaction, so that a Delete may purge the disk later. None when it
-        is of another VM, is done or may not go on now, when its Job goes on, or
-        when that older version may still be at it.
+        is of another VM or is done, when its Job goes on, or when that older version
+        may still be at it. Raises with the reason when it may not go on now.
         """
         async with self.db.acquire() as conn, conn.transaction():
             # The lock order of admission: owner, disk, owner row, admission.
@@ -2142,8 +2145,7 @@ class VMWorkspaceRecoveryStore:
             )
             if source is None:
                 return None
-            changed = source != VM_RECYCLE_SOURCES[0]
-            if changed:
+            if source != VM_RECYCLE_SOURCES[0]:
                 await conn.execute(
                     "DELETE FROM vm_workspace_cleanup_admissions WHERE id=$1",
                     admission_id,
@@ -2157,13 +2159,12 @@ class VMWorkspaceRecoveryStore:
                 purge_disk=False,
                 _conn=conn,
             )
-            if not permit.allowed and changed:
+            if not permit.allowed:
                 # Nothing changes: without an open one nobody remembers the disk.
                 raise WorkspaceRecoveryControlConflict(
-                    "vm_recycle_refused",
-                    f"The recycle of this VM cannot go on now: {permit.reason}",
+                    "vm_recycle_refused", str(permit.reason)
                 )
-            return permit if permit.allowed else None
+            return permit
 
     async def has_old_vm_recovery(self, job_id: str, identity: Any) -> bool:
         """See :meth:`take_over_old_vm_recovery`. Not one that may still go on."""

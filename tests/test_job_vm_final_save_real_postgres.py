@@ -90,7 +90,8 @@ class Store:
     fails, an error: it raises that. ``during`` runs while a save runs, ``after``
     when it has written its record. ``strict_of`` names the Jobs of the strict
     saves. ``stored`` is what it says when it is asked for the archive of a save,
-    an error: it raises that.
+    an error: it raises that. ``kept`` are the disks whose archive has a copy that
+    stays, and how many saves there were then. ``keeps=False``: it makes none.
     """
 
     is_available = True
@@ -105,6 +106,14 @@ class Store:
         self.saves: list[str] = []
         self.strict_of: list[str] = []
         self.stored = True
+        self.keeps = True
+        self.kept: list[tuple[str, int]] = []
+
+    async def keep_archive_of_volume(self, _job_id, pvc_uid, *, checksum_sha256):
+        assert checksum_sha256 == "of the archive"
+        if self.keeps:
+            self.kept.append((pvc_uid, len(self.saves)))
+        return self.keeps
 
     async def snapshot_is_stored(self, _owner_id, *, size):
         assert size == 4096
@@ -133,6 +142,7 @@ class Store:
                 "source_type": "vm",
                 "phase_number": None,
                 "size_compressed_bytes": 4096,
+                "checksum_sha256": "of the archive",
                 "created_at": datetime.now(timezone.utc).isoformat(),
             },
         )
@@ -1524,6 +1534,26 @@ async def test_the_ide_does_not_purge_an_unsaved_disk(db):
     assert await _save(db, owner, controller, store)
     assert await ide._delete_ide_vm(str(owner), "ide-vm")
     assert controller.deletes == [{"purge_disk": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keeps", [True, False])
+async def test_a_disk_goes_only_when_a_copy_of_its_archive_stays(db, keeps):
+    """The next VM of the Job starts with an empty disk, and its save replaces
+    the archive that let this disk go."""
+    owner, identity, controller = await _ended_job(db)
+    _manager, reconciler, store = _start(db, controller)
+    store.keeps = keeps
+
+    await _ticks(db, owner, reconciler, 24)
+
+    if keeps:
+        assert controller.deletes == [{"purge_disk": True}]
+        assert set(store.kept) == {(identity["pvc_uid"], 1)}
+    else:
+        # As a save that fails: the VM goes in the end, and its disk stays.
+        assert controller.deletes == [{"purge_disk": False}]
+        assert controller.disk_present and len(store.saves) > 1
 
 
 def _archive(db, controller):

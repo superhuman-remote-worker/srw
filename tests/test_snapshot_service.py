@@ -1172,6 +1172,77 @@ class TestUploadSnapshotHistoryPruning:
         assert [name[:10] for name in others] == ["2026-01-05", "2026-01-04"]
 
     @pytest.mark.asyncio
+    async def test_the_copy_of_a_volume_stays_until_the_job_is_deleted(
+        self, fake_svc, fake_s3, tmp_path, monkeypatch
+    ):
+        """It was all there is of the files. Later archives replace the Job's own."""
+        monkeypatch.setenv("SNAPSHOT_KEEP_GENERATIONS", "1")
+
+        async def end(name):
+            data = f"files of {name}".encode()
+            manifest = {
+                "size_compressed_bytes": len(data),
+                "created_at": "2026-01-01T00:00:00+00:00",
+            }
+            assert await fake_svc.upload_snapshot(
+                "job-1", _write_tar(tmp_path, f"{name}.tar.zst", data), manifest
+            )
+            return manifest["checksum_sha256"]
+
+        for volume in ("a", "b"):
+            checksum = await end(volume)
+            assert await fake_svc.keep_archive_of_volume(
+                "job-1", volume, checksum_sha256=checksum
+            )
+        for later in range(4):
+            await end(f"{later}")
+
+        history = "jobs/job-1/history"
+        assert _history_generations(fake_s3, "jobs/job-1") >= {"volume-a", "volume-b"}
+        assert len(_history_generations(fake_s3, "jobs/job-1")) == 3
+        for volume in ("a", "b"):
+            stored = fake_s3.store[f"{history}/volume-{volume}/env.tar.zst"]
+            assert stored == f"files of {volume}".encode()
+
+        assert await fake_svc.delete_snapshot("job-1")
+        assert fake_s3.store == {}
+
+    @pytest.mark.asyncio
+    async def test_the_copy_of_a_volume_is_made_once(
+        self, fake_svc, fake_s3, tmp_path, monkeypatch
+    ):
+        """The caller asks again until the volume is gone, and it can be large."""
+        copies = []
+        copy = fake_s3.copy
+
+        def counted(source, bucket, key, **how):
+            copies.append(key)
+            copy(source, bucket, key, **how)
+
+        async def keep(data):
+            manifest = {"size_compressed_bytes": len(data)}
+            assert await fake_svc.upload_snapshot(
+                "job-1", _write_tar(tmp_path, "env.tar.zst", data), manifest
+            )
+            monkeypatch.setattr(fake_s3, "copy", counted)
+            for _ in range(3):
+                assert await fake_svc.keep_archive_of_volume(
+                    "job-1", "a", checksum_sha256=manifest["checksum_sha256"]
+                )
+            monkeypatch.setattr(fake_s3, "copy", copy)
+
+        kept = "jobs/job-1/history/volume-a/env.tar.zst"
+        await keep(b"files")
+        assert copies == [kept] and fake_s3.store[kept] == b"files"
+        # Saved again, because somebody wrote to it after the first save.
+        await keep(b"files and one more")
+        assert copies == [kept] * 2 and fake_s3.store[kept] == b"files and one more"
+        # Half of it was lost since.
+        fake_s3.store[kept] = b"files"
+        await keep(b"files and one more")
+        assert copies == [kept] * 3 and fake_s3.store[kept] == b"files and one more"
+
+    @pytest.mark.asyncio
     async def test_saves_of_the_container_do_not_pile_up(
         self, fake_svc, fake_s3, tmp_path, monkeypatch
     ):
