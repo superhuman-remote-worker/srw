@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
-from orchestrator.services.live.voices import is_voice_expert, voice_engines
+from orchestrator.services.live.voices import is_voice_expert, voice_blocks
 from orchestrator.services.manifest_experts import project_expert_resource
 from orchestrator.services.manifest_store import decoded
 from shared.runtime.core.subagent_roster import collect_roster_db_refs
@@ -114,8 +114,8 @@ def _refs(row: Mapping[str, Any]) -> set[str]:
 
 def _speaks_with(config: Any, layers: Any, model_id: str) -> bool:
     return any(
-        model_id in engine_models({"engine": engine})
-        for _label, engine in voice_engines(config, name="", layers=layers or ())
+        model_id in engine_models(block.live)
+        for block in voice_blocks(config, name="", layers=layers or ())
     )
 
 

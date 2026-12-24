@@ -54,7 +54,7 @@ from orchestrator.services.live.voices import (
     refuse_missing_voice_models,
     refuse_unusable_voice,
     refuse_voice_as_expert,
-    voice_engines,
+    voice_blocks,
 )
 from shared.hidden_credentials import hide_transport_credentials
 from shared.runtime.live.live_block import is_live
@@ -187,7 +187,7 @@ async def _refuse_unusable_voice(
     layers = source.get("harness_config_layers") or []
     refuse_unusable_voice(config, prompts, layers=layers)
     await refuse_missing_voice_models(
-        store, voice_engines(config, name=name, layers=layers)
+        store, voice_blocks(config, name=name, layers=layers)
     )
 
 

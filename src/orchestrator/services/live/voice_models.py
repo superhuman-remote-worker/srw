@@ -40,7 +40,7 @@ from shared.runtime.live.talking_model import (
 from shared.tls_pinning import pin_applies
 
 #: What a message calls the model of a stage.
-_CALLED = {
+CALLED = {
     "stt": "recognition model",
     "llm": "talking model",
     "tts": "speaking model",
@@ -61,7 +61,8 @@ class VoiceRefused(ValueError):
     """The named voice cannot be used; the text says which one and why.
     ``field``: which field of the job or automation it is about. ``status``: the
     HTTP status where it is not the route's own (a gateway that is away), and
-    ``code`` what a gateway called the reason."""
+    ``code`` what a gateway called the reason. ``at`` and ``reason``: the field
+    of the voice itself and what is wrong with it, for whoever writes the voice."""
 
     def __init__(
         self,
@@ -69,11 +70,15 @@ class VoiceRefused(ValueError):
         field: str = "voice",
         status: int | None = None,
         code: str | None = None,
+        at: str | None = None,
+        reason: str | None = None,
     ):
         super().__init__(message)
         self.field = field
         self.status = status
         self.code = code
+        self.at = at
+        self.reason = reason
 
     def answer(self, status: int = 422) -> HTTPException:
         """What the caller of a route gets; a form shows it at the field."""
@@ -112,6 +117,7 @@ async def usable_model(
     *,
     label: str,
     called: str = "model",
+    at: str = "engine.model",
     lacks: str = "is no live voice model",
     grants: Mapping[str, Any] | None,
     user: str,
@@ -127,12 +133,20 @@ async def usable_model(
             why = "is switched off (Admin → Models)"
         else:
             why = lacks
-        raise VoiceRefused(f"{label} cannot speak: its {called} {model!r} {why}")
+        raise _refused_model(label, called, model, why, at)
     if not model_allowed(model, grants):
-        raise VoiceRefused(
-            f"{label} cannot speak: its {called} {model!r} is not available to {user}"
-        )
+        raise _refused_model(label, called, model, f"is not available to {user}", at)
     return row
+
+
+def _refused_model(
+    label: str, called: str, model: str, why: str, at: str
+) -> VoiceRefused:
+    return VoiceRefused(
+        f"{label} cannot speak: its {called} {model!r} {why}",
+        at=at,
+        reason=f"{model!r} {why}",
+    )
 
 
 async def own_voice(
@@ -153,8 +167,9 @@ async def own_voice(
             engine[stage]["model"],
             capability,
             label=label,
-            called=_CALLED[stage],
-            lacks=f"is no {_CALLED[stage]} (it lacks the capability {capability})",
+            called=CALLED[stage],
+            at=f"engine.{stage}.model",
+            lacks=f"is no {CALLED[stage]} (it lacks the capability {capability})",
             grants=grants,
             user=user,
         )
@@ -163,21 +178,26 @@ async def own_voice(
         try:
             servers[stage] = stage_server(stage, row)
         except _Unusable as exc:
-            raise VoiceRefused(
-                f"{label} cannot speak: its {_CALLED[stage]} "
-                f"{engine[stage]['model']!r} {exc}"
+            raise _refused_model(
+                label,
+                CALLED[stage],
+                engine[stage]["model"],
+                str(exc),
+                f"engine.{stage}.model",
             ) from None
     engine = {**engine, "tts": {**catalog_voice(rows["tts"]), **engine["tts"]}}
     if servers["tts"]["api"] == ELEVENLABS and not engine["tts"].get("voice"):
+        reason = "name its voice. ElevenLabs has none of its own."
         raise VoiceRefused(
-            f"{label} cannot speak: name its voice (engine.tts.voice). ElevenLabs "
-            "has none of its own."
+            f"{label} cannot speak: {reason}", at="engine.tts.voice", reason=reason
         )
     try:
         check_engine(engine, servers)
         asked = _asked(engine["llm"], rows["llm"], servers["llm"])
     except Refused as exc:
-        raise VoiceRefused(f"{label}: {exc.at} {exc.reason}") from None
+        raise VoiceRefused(
+            f"{label}: {exc.at} {exc.reason}", at=exc.at, reason=exc.reason
+        ) from None
     return OwnVoice(
         engine=finished_engine({**engine, "llm": asked.settings}),
         not_sent=(
@@ -284,7 +304,7 @@ def _asked(
     }
     reason = cannot_talk(llm, **route)
     if reason is not None:
-        raise Refused("llm.model", f"{llm['model']!r} {reason}")
+        raise Refused("engine.llm.model", f"{llm['model']!r} {reason}")
     asked = chat_request_fields(llm, **route)
     by_row = {
         OWN_SETTING.get(name.strip().lower())
@@ -323,6 +343,7 @@ def talking_settings(row: Mapping[str, Any], server: Mapping[str, Any]) -> ChatR
 
 
 __all__ = [
+    "CALLED",
     "ELEVENLABS_KEY_ENV",
     "OwnVoice",
     "VoiceRefused",

@@ -37,7 +37,7 @@ async def ready_gateway(
     if engine is None:
         raise VoiceRefused(f"{label} cannot speak on this line. {problem}")
     try:
-        able = await gateway.own_voices(engine)
+        able = (await gateway.about(engine)).own_voices
     except GatewayRefused as exc:
         raise _told(label, exc) from None
     if able < OWN_VOICE:
@@ -95,18 +95,18 @@ async def expert_voice_warnings(db: Any, row: Mapping[str, Any]) -> dict[str, An
         layers=row.get("harness_config_layers") or (),
     )
     found = []
-    for label, live in blocks:
+    for block in blocks:
         texts = [
             text.strip()
             for key in ("persona", "facts", "prompt")
-            if isinstance(text := live.get(key), str)
+            if isinstance(text := block.live.get(key), str)
         ]
         found.append(
             await no_room_for(
                 db,
-                live["engine"],
+                block.live["engine"],
                 "\n\n".join([*texts, LIVE_VOICE_RULES]),
-                label=label,
+                label=block.label,
             )
         )
     return voice_warnings(found)
