@@ -4132,7 +4132,11 @@
         "pattern": "Does not match the expected format",
         "not_a_number": "Not a number",
         "invalid_json": "Not valid JSON",
-        "too_few": "Add at least one entry"
+        "too_few": "Add at least one entry",
+        "too_long": "Too long",
+        "not_whole": "Must be a whole number",
+        "out_of_range": "Outside the allowed range",
+        "too_many": "Too many entries"
       }
     },
     "title": "Connectors",

@@ -30,6 +30,7 @@ export interface JsonSchema {
   minimum?: number;
   maximum?: number;
   minLength?: number;
+  maxLength?: number;
   pattern?: string;
   minItems?: number;
   maxItems?: number;

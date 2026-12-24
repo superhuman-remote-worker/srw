@@ -4132,7 +4132,11 @@
         "pattern": "Entspricht nicht dem erwarteten Format",
         "not_a_number": "Keine Zahl",
         "invalid_json": "Kein gültiges JSON",
-        "too_few": "Mindestens einen Eintrag hinzufügen"
+        "too_few": "Mindestens einen Eintrag hinzufügen",
+        "too_long": "Zu lang",
+        "not_whole": "Muss eine ganze Zahl sein",
+        "out_of_range": "Außerhalb des erlaubten Bereichs",
+        "too_many": "Zu viele Einträge"
       }
     },
     "title": "Konnektoren",
