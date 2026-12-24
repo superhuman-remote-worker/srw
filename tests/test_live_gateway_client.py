@@ -99,6 +99,16 @@ class TestHangUp:
         assert await client.hang_up(ENGINE, "live_7/../x") is ended
         assert seen[0].url.raw_path == b"/v1/live/sessions/live_7%2F..%2Fx/hangup"
 
+    @pytest.mark.asyncio
+    async def test_a_ringing_session_is_turned_away(self):
+        """An engine hangs up only a talk that began."""
+        seen: list[httpx.Request] = []
+        await _client(200, {}, seen).turn_away(ENGINE, "live_7")
+        assert seen[0].url.path == "/v1/live/sessions/live_7/reject"
+        assert json.loads(seen[0].content) == {"status_code": 480}
+        with pytest.raises(GatewayRefused):
+            await _client(500, {}).turn_away(ENGINE, "live_7")
+
     @pytest.mark.parametrize("status", [401, 429, 500, 503])
     @pytest.mark.asyncio
     async def test_an_engine_that_does_not_say_is_no_end(self, status):
