@@ -9,9 +9,10 @@
  * It mocks what the Automations page, the Jobs list and the shell read, the
  * route that starts a talk (`POST /api/automations/{id}/live-sessions`) and
  * the voice gateway's audio socket (fake-gateway.mjs). The stored voices and
- * the routes that change them are in fake-voices.mjs, what an admin reads of the
- * models in fake-models.mjs. `/__e2e/alone` is a bare
- * page with nothing but the client file, as another page would copy it.
+ * the routes that change them are in fake-voices.mjs, those that try one out in
+ * writing in fake-tests.mjs, what an admin reads of the models in
+ * fake-models.mjs. `/__e2e/alone` is a bare page with nothing but the client
+ * file, as another page would copy it.
  *
  * Any `/api` path this file does not answer is a 500 and is recorded: the
  * specs assert that list is empty after each test.
@@ -25,6 +26,7 @@ import {fileURLToPath} from 'node:url';
 import ts from 'typescript';
 import {FakeGateway} from './fake-gateway.mjs';
 import {FakeModels} from './fake-models.mjs';
+import {FakeTests} from './fake-tests.mjs';
 import {FakeVoices, PIPELINE_MODEL} from './fake-voices.mjs';
 
 const COCKPIT_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -92,17 +94,23 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
  * @property {'no' | 'unknown' | 'none'} [ownVoices]  no gateway can speak with such a voice, none answers, or there is none
  * @property {boolean} [voiceList]  false: the voices of the account cannot be read
  * @property {boolean} [admin]      the person is an admin, with an ElevenLabs endpoint
+ * @property {'good' | 'refused' | 'weak' | 'forgot'} [check]  what the quick check of a voice finds
+ * @property {number} [testHolds]   a test in writing says no more after this many lines
+ * @property {object} [testEnds]    how one ends early: fields of its last line
+ * @property {{status: number, detail: unknown}} [refuseTest]  the answer to starting one
  * @property {{status: number, detail: unknown}} [refuseSave]  the answer to saving a voice or an automation
  */
 const gateway = new FakeGateway();
 let voices = new FakeVoices();
 let models = new FakeModels();
+let tests = new FakeTests();
 let state = freshState();
 
 function freshState(scenario = {}) {
   gateway.reset({refuse: scenario.closeHelloWith ?? null});
   voices = new FakeVoices({...scenario, none: scenario.noVoices});
   models = new FakeModels();
+  tests = new FakeTests(scenario);
   return {
     scenario,
     /** Every start: its automation, body and Idempotency-Key. */
@@ -152,7 +160,7 @@ const server = createServer(async (req, res) => {
       state = freshState(await readJson(req));
       return json(res, 200, {ok: true});
     }
-    if (pathname === '/__e2e/state') return json(res, 200, {...state, talks: gateway.view()});
+    if (pathname === '/__e2e/state') return json(res, 200, {...state, talks: gateway.view(), tests: tests.asked});
     // The sound the gateway heard, as raw 16 kHz PCM16, from byte `from` on.
     if (pathname === '/__e2e/sound') {
       const heard = Buffer.concat(gateway.talk?.sound ?? []).subarray(Number(url.searchParams.get('from') ?? 0));
@@ -224,6 +232,8 @@ async function answerApi(req, res, method, pathname, query) {
   }
   // ---- the voices, and the automation that names one ----
   const body = method === 'GET' ? null : await readJson(req);
+  // A test of a voice changes nothing either.
+  if (pathname === '/api/experts/voice-tests') return method === 'GET' ? json(res, 200, tests.examples()) : tests.run(res, body, json);
   // Asks what a job would get and changes nothing: the installation's defaults.
   if (method === 'POST' && pathname === '/api/persistent/tool-groups/preview') return json(res, 200, PREVIEW);
   if (body) state.saved.push({request: `${method} ${pathname}`, body});
