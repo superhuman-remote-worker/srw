@@ -63,6 +63,14 @@ DISK_IS_BEING_DELETED = {
     "code": "job_disk_being_deleted",
     "message": "The disk of this job is being deleted. Delete the job again to finish.",
 }
+#: The same when no Delete can finish that any more
+#: (``job_delete_check.DELETE_VM_LEFT_SQL``).
+DISK_DELETE_LEFT_OPEN = {
+    "code": "job_disk_delete_left_open",
+    "message": "The job was not resumed: the delete of its VM is not finished, and "
+    "this version of SRW cannot finish it. The job is unchanged. Try again after an "
+    "update of SRW.",
+}
 #: Those of them that no hold comes with. They end when the Job is cancelled.
 WHILE_THE_VM_IS_REPLACED = (
     VM_IS_REPLACED,
@@ -120,6 +128,8 @@ async def job_waits_for_its_old_vm(
 
 async def open_cleanup_text(db: Any, job_id: str) -> str | dict[str, str]:
     """What a Resume is told while a clean-up of the Job's VM or disk is open."""
+    if await db.job_vm_delete_left(job_id) is True:
+        return DISK_DELETE_LEFT_OPEN
     if await db.job_vm_delete_open(job_id) is True:
         return DISK_IS_BEING_DELETED
     return "Workspace cleanup is still pending"

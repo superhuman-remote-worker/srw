@@ -34,6 +34,7 @@ from orchestrator.services.job_delete_check import (
     refuse_a_delete_that_cannot_finish,
     vm_in_use,
     vm_records,
+    vm_was_never_sent_for,
     works_in_the_parents_vm,
 )
 from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY, names_the_disk
@@ -196,6 +197,26 @@ class JobVMWithoutCharge:
     recovery_store: Any
     provisioner: Any
 
+    def _can_give_its_vm_back(self, job: Mapping[str, Any]) -> None:
+        """Without a VM controller a Delete with a charge ends nowhere, unless the VM
+        and its disk are gone already or were never asked for."""
+        context = as_object(job.get("context"))
+        vm = as_object(context.get("vm"))
+        if (
+            getattr(self.provisioner, "lifecycle_available", False)
+            or works_in_the_parents_vm(job)
+            or not vm_records(context)
+            or vm_was_never_sent_for(vm)
+        ):
+            return
+        waits = job["status"] not in _ENDED_JOB_STATUSES
+        if (
+            vm_needs_release(vm)
+            or vm.get("rootdisk") == "kept"
+            or (waits and job.get("execution_lane") == "pinned")
+        ):
+            raise _unknown(str(job["id"]), "there is no VM controller")
+
     async def _is_one(self, job: Mapping[str, Any]) -> bool:
         if works_in_the_parents_vm(job) or not vm_records(
             as_object(job.get("context"))
@@ -240,6 +261,7 @@ class JobVMWithoutCharge:
         it may have found a disk.
         """
         if not await self._is_one(job):
+            self._can_give_its_vm_back(job)
             return job
         job_id, context = str(job["id"]), as_object(job.get("context"))
         vm = as_object(context.get("vm"))

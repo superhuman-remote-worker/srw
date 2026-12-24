@@ -75,11 +75,16 @@ KEPT_BY = pytest.mark.parametrize("kept_by", ["reaper", "dispatcher"])
 
 
 class Person:
-    """Somebody at the Delete button. ``took``: what is gone besides VM and disk."""
+    """Somebody at the Delete button. ``took``: what is gone besides VM and disk.
 
-    def __init__(self, db, controller, owner):
+    ``talked``: how many checkpoints its conversation has. A pinned Job that has
+    ended has none, and a completed one of the shared pool: its end took them.
+    """
+
+    def __init__(self, db, controller, owner, *, talked=1):
         self.db, self.controller, self.owner = db, controller, owner
         self.took: list[str] = []
+        self.talked = talked
         operations = _controls(db, controller)
         d = operations.dependencies
         d.snapshot_service = SimpleNamespace(
@@ -140,7 +145,7 @@ class Person:
     async def is_refused(self, *answers):
         """Every click says so, and nothing has changed."""
         before = await self.sees()
-        assert before[1] == 1 and before[-1] == []
+        assert before[1] == self.talked and before[-1] == []
         for _ in range(2):
             assert await self.click() in answers
             assert await self.sees() == before
@@ -153,7 +158,7 @@ class Person:
                 break
             assert answer[0] == 503, answer
             assert self.took == []
-            assert await _conversation(self.db, self.owner) == 1
+            assert await _conversation(self.db, self.owner) == self.talked
             await _background(self.db, self.controller, self.owner, reconciler)
             await _guest_time_passes(self.db, self.owner)
         assert answer == "deleted"
@@ -208,14 +213,53 @@ async def _next_vm(db, owner, controller, how):
     controller.vm_present = True
 
 
+async def _agent(db, *, status="working", works_on=None):
+    return await db.fetchval(
+        "INSERT INTO agents(config_name,status,current_job_id) VALUES('w',$1,$2) "
+        "RETURNING id",
+        status,
+        works_on,
+    )
+
+
+async def _agent_ends_it(db, owner, status):
+    """A pinned agent has worked on the Job and reports its end, or a person cancels
+    it. The write is that of the product, and the row goes on naming the agent."""
+    agent = await _agent(db, works_on=owner)
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE jobs SET status='processing',assigned_agent_id=$2 WHERE id=$1",
+            owner,
+            agent,
+        )
+    if status == "cancelled":
+        assert await db.cancel_job(str(owner))
+    else:
+        assert await db.update_job_status(
+            str(owner),
+            status=status,
+            error_message="it broke" if status == "failed" else None,
+        )
+        assert (await db.get_job(str(owner)))["assigned_agent_id"] == agent
+    assert await _conversation(db, owner) == 0
+    await db.execute(
+        "UPDATE agents SET status='ready',current_job_id=NULL WHERE id=$1", agent
+    )
+    return agent
+
+
 async def _runs(db, monkeypatch, status):
     """A Job whose VM is up. Its controller sees for itself whether it is gone."""
+    ended = status in ("completed", "failed", "cancelled")
     owner, controller, reconciler, _store = await _charged_job(
-        db, monkeypatch, status=status
+        db, monkeypatch, status="processing" if ended else status
     )
     del controller.attest_vm_cleanup_stop
     controller.vmi_uid = controller.identity["vmi_uid"]
     await _has_talked(db, owner)
+    if ended:
+        await _agent_ends_it(db, owner, status)
     return owner, controller, reconciler
 
 
@@ -344,7 +388,7 @@ async def test_a_job_that_went_on_after_an_unfinished_delete_loses_nothing(
     await _has_talked(db, owner)
     person.took.clear()
 
-    await person.is_refused(NEEDS_AN_UPDATE)
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
 
 
 # --- a Resume during the Delete ----------------------------------------------
@@ -355,7 +399,8 @@ def _resumed_before(
 ):
     """A Resume lands right before that step (``after``: right after it), once.
 
-    What the Job is then, is in the list. ``works``: an agent has it already."""
+    What the Job is then, is in the list. It has a conversation again. ``works``: an
+    agent has it already."""
     db, seen = person.db, []
     real = getattr(db, name)
 
@@ -363,6 +408,8 @@ def _resumed_before(
         if not seen:
             answer = await _resume(db, person.owner, tmp_path, commands=commands)
             assert answer == "queued"
+            if not await _conversation(db, person.owner):
+                await _has_talked(db, person.owner)
             if works:
                 await _set_status(db, person.owner, "processing")
             seen.append(await person.sees())
@@ -558,6 +605,29 @@ async def _deletes_vm(db, controller, owner):
         await operations.delete_vm(str(owner))
 
 
+LEFT_OPEN = (
+    409,
+    {
+        "code": "job_disk_delete_left_open",
+        "message": "The job was not resumed: the delete of its VM is not finished, and "
+        "this version of SRW cannot finish it. The job is unchanged. Try again after "
+        "an update of SRW.",
+    },
+)
+
+
+async def _delete_vm_was_left(db, owner):
+    """Whoever asked for it is long gone."""
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE vm_workspace_cleanup_admissions "
+            "SET admitted_at=admitted_at-interval '20 minutes' "
+            "WHERE owner_id=$1 AND source='public_vm_delete'",
+            owner,
+        )
+
+
 async def _is_being_deleted(db, owner, tmp_path):
     [*_, last] = await _vm_admissions(db, owner)
     assert last == ("public_vm_delete", None)
@@ -606,18 +676,25 @@ async def test_the_delete_finishes_what_delete_vm_began(
 
 
 @pytest.mark.asyncio
-async def test_a_job_of_the_shared_pool_waits_for_its_delete_vm(
-    charged_db, monkeypatch
+async def test_a_job_of_the_shared_pool_cannot_finish_its_delete_vm(
+    charged_db, monkeypatch, tmp_path
 ):
-    """The Delete would cancel it, and PostgreSQL then lets nobody take this over."""
+    """The Delete would cancel it, and PostgreSQL then lets nobody take this over. So
+    "again in a minute" is only true while "delete VM" may still be at it."""
     db = charged_db
     owner, controller, _reconciler = await _silent(
         db, monkeypatch, "paused", charged=True
     )
     await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", owner)
     await _deletes_vm(db, controller, owner)
+    person = Person(db, controller, owner)
 
-    await Person(db, controller, owner).is_refused(IN_USE)
+    await person.is_refused(IN_USE)
+    await _is_being_deleted(db, owner, tmp_path)
+
+    await _delete_vm_was_left(db, owner)
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    assert await _resume(db, owner, tmp_path) == LEFT_OPEN
 
 
 @pytest.mark.asyncio
@@ -639,7 +716,8 @@ async def test_the_delete_finishes_a_delete_vm_that_died(
     assert not controller.disk_present
     await _is_being_deleted(db, owner, tmp_path)
 
-    person = Person(db, controller, owner)
+    talked = 1 if status == "paused" else 0
+    person = Person(db, controller, owner, talked=talked)
     await person.gets_through(reconciler, clicks=1)
 
 

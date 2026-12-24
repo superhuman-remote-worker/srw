@@ -76,7 +76,11 @@ from orchestrator.services.job_vm_final_save import (
     only_the_archive_has_the_vm,
     purge_job_vm_disk,
 )
-from orchestrator.services.job_delete_check import has_no_charge
+from orchestrator.services.job_delete_check import (
+    has_no_charge,
+    vm_in_use,
+    vm_was_never_sent_for,
+)
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_workspace_recovery_store import (
     WAITING_JOB_STATUSES,
@@ -86,6 +90,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     complete_vm_cleanup_permit,
 )
 from shared.pinned_session_identity import PinnedSessionBinding
+from shared.vm_resource_admission import ResourceAdmissionError
 from shared.workspace_disk import (
     RESTORE_VOLUME_MISSING_KEY,
     volume_from_backing,
@@ -3744,6 +3749,17 @@ async def _has_no_charge(store: Any, job_id: str) -> bool:
         return await has_no_charge(conn, job_id)
 
 
+async def _creation_is_open(store: Any, job_id: str, generation: Any) -> bool:
+    async with store.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM vm_creation_retries WHERE owner_kind='job' "
+            "AND job_id=$1::uuid AND provision_generation::text=$2 "
+            "AND resolved_at IS NULL)",
+            job_id,
+            str(generation),
+        )
+
+
 async def _release_job_vm(
     job: Mapping[str, Any],
     raw_context: Any,
@@ -3816,18 +3832,23 @@ async def _release_job_vm(
         and isinstance(raw_context, dict)
         and raw_context.get("_stateless_cancel_cleanup_pending") is True
         and isinstance(vm_ctx, dict)
-        and vm_ctx.get("status") == "waiting_creation_configuration"
-        and vm_ctx.get("preparation_request") is None
-        and vm_ctx.get("vm_uid") is None
-        and vm_ctx.get("rootdisk_pvc_uid") is None
+        and vm_was_never_sent_for(vm_ctx)
     ):
         # No controller probe can prove this pre-configuration negative.
         # The store commits the exact source and parent under the normal
         # recovery locks; any ambiguity leaves the Cancel marker intact.
-        await recovery_store.settle_never_issued_job_terminal(
-            entity_id,
-            provision_generation=vm_ctx.get("provision_generation"),
-        )
+        generation = vm_ctx.get("provision_generation")
+        try:
+            await recovery_store.settle_never_issued_job_terminal(
+                entity_id, provision_generation=generation
+            )
+        except ResourceAdmissionError as exc:
+            if by_person and await _creation_is_open(
+                postgres_db, entity_id, generation
+            ):
+                # The next pass over the waiting creations gives it up.
+                raise vm_in_use("its first VM is not given up yet") from exc
+            raise
         never_issued_terminal = True
         actions.append("never-issued vm generation settled")
 

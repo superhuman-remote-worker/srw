@@ -5718,8 +5718,9 @@
       "job_not_cancelled": "Der Job wurde nicht gelöscht: Seine VM läuft noch. Brich den Job zuerst ab und lösche ihn dann.",
       "vm_in_use": "Der Job wurde nicht gelöscht: Seine VM wird noch benutzt oder gerade aufgeräumt. Schließe den Editor und andere Zugriffe darauf und lösche den Job in einer Minute noch einmal.",
       "job_disk_delete_needs_update": "Dieser Job kann noch nicht gelöscht werden: Seine Festplatte wurde behalten, als seine VM gestoppt wurde, und diese Version von SRW kann eine solche Festplatte nicht löschen. Es wurde nichts gelöscht, und der Job ist unverändert. Lösche ihn nach einem Update von SRW noch einmal.",
-      "job_vm_delete_needs_update": "Dieser Job kann noch nicht gelöscht werden: Diese Version von SRW kann nicht nachweisen, dass seine VM endgültig weg ist. Es wurde nichts gelöscht, und der Job ist unverändert. Lösche ihn nach einem Update von SRW noch einmal.",
+      "job_vm_delete_needs_update": "Dieser Job kann noch nicht gelöscht werden: Diese Version von SRW kann das Löschen seiner VM nicht abschließen. Es wurde nichts gelöscht, und der Job ist unverändert. Lösche ihn nach einem Update von SRW noch einmal.",
       "job_disk_being_deleted": "Die Festplatte dieses Jobs wird gerade gelöscht. Lösche den Job noch einmal, um es abzuschließen.",
+      "job_disk_delete_left_open": "Der Job wurde nicht fortgesetzt: Das Löschen seiner VM ist nicht abgeschlossen, und diese Version von SRW kann es nicht abschließen. Der Job ist unverändert. Versuche es nach einem Update von SRW noch einmal.",
       "staging_missing": "Der bereitgestellte Inhalt ist im Speicher nicht mehr vorhanden und kann daher nicht übernommen werden. Stelle die Änderungen erneut bereit und prüfe sie noch einmal.",
       "invalid_epoch": "Diese Prüfung ist veraltet. Lade sie neu und entscheide erneut.",
       "completion_parked": "Der letzte Bericht dieses Jobs konnte nicht verarbeitet werden und wartet auf einen Administrator. Der Job lässt sich fortsetzen, sobald ein Administrator den Bericht wieder freigibt oder auflöst."

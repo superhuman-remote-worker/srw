@@ -1,0 +1,607 @@
+"""The Delete of a Job whose VM has a charge goes by who works, not by names.
+
+On real PostgreSQL with the real Delete, Cancel, "delete VM" and recovery store. The
+VM controller, SSH, the snapshot store and the repository server are faked. What a
+Delete asks about an earlier VM or a kept disk is in
+``test_vm_job_delete_asks_first_real_postgres``.
+"""
+# ruff: noqa: F811 -- imported pytest fixtures and their parameter names
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
+from orchestrator.services.vm_resource_waiter_maintenance import (
+    VMResourceWaiterMaintenance,
+)
+from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
+from tests.test_job_vm_final_save_real_postgres import (
+    _all_admissions,
+    _background,
+    _base_db,  # noqa: F401
+    _db_fixture,  # noqa: F401
+    _schema_applied,  # noqa: F401
+    _set_status,
+    charged_db,  # noqa: F401
+    controller_settings,  # noqa: F401
+    db,  # noqa: F401
+    pg_dsn,  # noqa: F401
+    postgres_db_fixture,  # noqa: F401
+    profiled_idle_image_policy,  # noqa: F401
+    runtime_schema,  # noqa: F401
+    whole_schema,  # noqa: F401
+)
+from tests.test_refused_vm_job_delete_real_postgres import (
+    LANES,
+    _asleep,
+    _checkpoints_in_postgres,  # noqa: F401
+    _conversation,
+    _has_talked,
+    _resume,
+)
+from tests.test_vm_job_delete_asks_first_real_postgres import (
+    IN_USE,
+    LEFT_OPEN,
+    NEEDS_AN_UPDATE,
+    VM_NEEDS_AN_UPDATE,
+    Person,
+    _agent,
+    _delete_vm_was_left,
+    _deletes_vm,
+    _runs,
+    _silent,
+)
+from tests.test_vm_never_issued_job_terminal_real_postgres import (
+    actual_archive,
+    environment,
+    waiter,
+)
+
+VM_NOT_CHECKED = (503, "vm_check_failed")
+SWITCH = pytest.mark.parametrize("switch", ["false", "true"])
+
+
+async def _on(db, owner, lane):
+    """Move the Job to the shared pool, where no agent is assigned."""
+    if lane == "stateless":
+        await db.execute(
+            "UPDATE jobs SET execution_lane='stateless',assigned_agent_id=NULL "
+            "WHERE id=$1",
+            owner,
+        )
+        await db.execute(
+            "INSERT INTO run_queue(unit_id,unit_kind,state) "
+            "VALUES($1,'worker_batch','done') ON CONFLICT DO NOTHING",
+            owner,
+        )
+
+
+async def _an_ended_job(db, monkeypatch, status, lane="pinned"):
+    owner, controller, reconciler = await _runs(db, monkeypatch, status)
+    await _on(db, owner, lane)
+    return owner, controller, reconciler, Person(db, controller, owner, talked=0)
+
+
+async def _marks(db, owner, key, value):
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,ARRAY[$2::text],$3::jsonb) "
+        "WHERE id=$1",
+        owner,
+        key,
+        json.dumps(value),
+    )
+
+
+async def _access(db, owner, controller, *, minutes, kind="ide", claimant=None):
+    """Somebody has the VM open, or had it when the lease ran out."""
+    await db.execute(
+        "INSERT INTO vm_idle_access_leases(owner_kind,owner_id,provision_generation,"
+        "vm_uid,kind,claimed_by,acquired_at,expires_at,max_expires_at) "
+        "VALUES('job',$1,$2::text::uuid,$3::text::uuid,$4,$5,now()-interval '2 hours',"
+        "now()+make_interval(mins=>$6),now()+interval '1 day')",
+        owner,
+        controller.identity["generation"],
+        controller.identity["vm_uid"],
+        kind,
+        claimant or f"{uuid4()}:{uuid4()}",
+        minutes,
+    )
+
+
+async def _claim(db, owner, *, seconds):
+    """An approval, or a report of the Job's end, is being worked on."""
+    now = await db.fetchval("SELECT extract(epoch FROM clock_timestamp())::float8")
+    claim = {"version": 1, "claim_id": str(uuid4()), "expires_epoch": now + seconds}
+    await _marks(db, owner, "_completion_control_claim", claim)
+
+
+# --- what does not count -----------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "completed", "cancelled"])
+@pytest.mark.parametrize("agent", ["idle", "next_job", "offline", "gone"])
+async def test_the_name_of_the_last_agent_does_not_hold_the_delete(
+    charged_db, monkeypatch, status, agent
+):
+    db = charged_db
+    owner, _controller, reconciler, person = await _an_ended_job(
+        db, monkeypatch, status
+    )
+    if agent == "next_job":
+        other = await db.fetchval(
+            "INSERT INTO jobs(description,status) VALUES('next','created') RETURNING id"
+        )
+        await db.execute("UPDATE agents SET status='working',current_job_id=$1", other)
+    elif agent == "offline":
+        # It died, and its row keeps the Job for days.
+        await db.execute("UPDATE agents SET status='offline',current_job_id=$1", owner)
+    elif agent == "gone":
+        await db.execute("DELETE FROM agents")
+
+    await person.gets_through(reconciler, clicks=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lane,status",
+    [
+        ("pinned", "failed"),
+        ("pinned", "completed"),
+        ("pinned", "cancelled"),
+        ("stateless", "failed"),
+        ("stateless", "completed"),
+    ],
+)
+@pytest.mark.parametrize("left", ["editor", "ssh", "claim", "approved"])
+async def test_what_somebody_left_behind_does_not_hold_the_delete(
+    charged_db, monkeypatch, status, left, lane
+):
+    db = charged_db
+    owner, controller, reconciler, person = await _an_ended_job(
+        db, monkeypatch, status, lane
+    )
+    if left == "editor":
+        await _access(db, owner, controller, minutes=-5)
+        await _access(
+            db,
+            owner,
+            controller,
+            minutes=-5,
+            claimant=f"{uuid4()}:operation:{uuid4()}:{uuid4()}",
+        )
+    elif left == "ssh":
+        await _access(db, owner, controller, minutes=-5, kind="ssh")
+    elif left == "claim":
+        await _claim(db, owner, seconds=-5)
+    else:
+        marker = {
+            "version": 1,
+            "source": "approve",
+            "provision_generation": controller.identity["generation"],
+        }
+        await _marks(db, owner, "_job_terminal_vm_cleanup", marker)
+
+    await person.gets_through(reconciler, clicks=1)
+
+    assert not await db.fetchval(
+        "SELECT count(*) FROM vm_idle_access_leases "
+        "WHERE owner_id=$1 AND closed_at IS NULL",
+        owner,
+    )
+
+
+# --- who works in the VM -----------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lane,status",
+    [
+        ("pinned", "failed"),
+        ("pinned", "completed"),
+        ("pinned", "cancelled"),
+        ("pinned", "paused"),
+        ("stateless", "failed"),
+        ("stateless", "completed"),
+    ],
+)
+@pytest.mark.parametrize("who", ["agent", "editor", "claim", "recovery"])
+async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
+    charged_db, monkeypatch, status, who, lane
+):
+    db = charged_db
+    if status == "paused":
+        owner, controller, reconciler = await _runs(db, monkeypatch, status)
+        person = Person(db, controller, owner)
+    else:
+        owner, controller, reconciler, person = await _an_ended_job(
+            db, monkeypatch, status, lane
+        )
+    if who == "agent":
+        await db.execute("DELETE FROM agents")
+        await _agent(db, works_on=owner)
+    elif who == "editor":
+        await _access(db, owner, controller, minutes=5)
+    elif who == "claim":
+        await _claim(db, owner, seconds=600)
+    else:
+        async with db.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL session_replication_role=replica")
+            await conn.execute(
+                "INSERT INTO vm_workspace_recoveries(owner_kind,owner_id,"
+                "workspace_contract_digest,cluster_name,phase,reason_code) VALUES("
+                "'job',$1,'d','c','paused_attention','workspace_runtime_not_ready')",
+                owner,
+            )
+
+    await person.is_refused(IN_USE)
+
+    # They are done.
+    await db.execute("UPDATE agents SET status='ready',current_job_id=NULL")
+    await db.execute(
+        "UPDATE vm_idle_access_leases SET expires_at=now() WHERE owner_id=$1", owner
+    )
+    await db.execute(
+        "UPDATE jobs SET context=context-'_completion_control_claim' WHERE id=$1", owner
+    )
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute("DELETE FROM vm_workspace_recoveries")
+    await person.gets_through(reconciler, clicks=1)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_who_comes_when_the_vm_is_gone_keeps_the_rest(
+    charged_db, monkeypatch, lane
+):
+    """The row would stay, so snapshot and repository stay too."""
+    db = charged_db
+    owner, _controller, reconciler, person = await _an_ended_job(
+        db, monkeypatch, "failed", lane
+    )
+    archive = person.operations.dependencies.archive_and_cleanup_workspace
+
+    async def then_an_agent_comes(*args, **kwargs):
+        await archive(*args, **kwargs)
+        await db.execute("DELETE FROM agents")
+        await _agent(db, works_on=owner)
+
+    person.operations.dependencies.archive_and_cleanup_workspace = then_an_agent_comes
+    assert await person.click() == IN_USE
+    assert person.took == []
+
+    person.operations.dependencies.archive_and_cleanup_workspace = archive
+    await db.execute("UPDATE agents SET status='ready',current_job_id=NULL")
+    await person.gets_through(reconciler, clicks=1)
+
+
+# --- a Cancel that leaves the VM running -------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_job_of_the_shared_pool_whose_vm_runs_on_loses_nothing(
+    charged_db, monkeypatch
+):
+    """Without ``vmJobCancelRetention`` nobody gives that VM back."""
+    db = charged_db
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "false")
+    owner, controller, reconciler = await _runs(db, monkeypatch, "paused")
+    await _on(db, owner, "stateless")
+    assert (await db.cancel_stateless_job(str(owner)))[0]
+
+    await Person(db, controller, owner).is_refused(VM_NEEDS_AN_UPDATE)
+
+    await _background(db, controller, owner, reconciler)
+    assert controller.vm_present
+    talked = await _conversation(db, owner)
+    await Person(db, controller, owner, talked=talked).is_refused(VM_NEEDS_AN_UPDATE)
+
+
+@pytest.mark.asyncio
+async def test_with_the_switch_the_cancelled_job_is_not_told_to_wait_for_an_update(
+    charged_db, monkeypatch
+):
+    """The Cancel gives the VM back then, and the Delete waits for that."""
+    db = charged_db
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "true")
+    owner, _controller, _reconciler = await _runs(db, monkeypatch, "paused")
+    await _on(db, owner, "stateless")
+    assert (await db.cancel_stateless_job(str(owner)))[0]
+
+    await db.refuse_a_delete_that_cannot_finish(str(owner))
+
+    # What the Cancel began then goes on when the switch is off.
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,"
+            "source,request_id,intent_digest) "
+            "VALUES($1,'job',$2,'job_terminal_vm_release',$3,'sha256:the_cancel')",
+            uuid4(),
+            owner,
+            uuid4(),
+        )
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "false")
+    await db.refuse_a_delete_that_cannot_finish(str(owner))
+
+
+@pytest.mark.asyncio
+@SWITCH
+async def test_a_cancel_does_not_finish_a_delete_vm_that_was_left(
+    charged_db, monkeypatch, tmp_path, switch
+):
+    """Its guest is silent. Neither text may say that a click finishes it."""
+    db = charged_db
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", switch)
+    owner, controller, reconciler = await _silent(
+        db, monkeypatch, "paused", charged=True
+    )
+    await _on(db, owner, "stateless")
+    await _deletes_vm(db, controller, owner)
+    assert (await db.cancel_stateless_job(str(owner)))[0]
+    await _background(db, controller, owner, reconciler)
+    await _delete_vm_was_left(db, owner)
+
+    person = Person(db, controller, owner, talked=await _conversation(db, owner))
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    assert await _resume(db, owner, tmp_path) == LEFT_OPEN
+
+
+# --- a Job that waits for its first VM ---------------------------------------
+
+
+async def _waits_for_its_first_vm(db, monkeypatch, lane):
+    """Its creation is admitted and there is no room yet. Nothing was sent."""
+    policy, inventory, _, _ = await environment(db)
+    retry = await waiter(db, policy, inventory, lane=lane)
+    owner = retry["job_id"]
+    context = json.loads(
+        await db.fetchval("SELECT context FROM jobs WHERE id=$1", owner)
+    )
+    request = {**retry["canonical_request"], "network_tier": " restricted "}
+    from shared.vm_creation_retry import canonical_request_digest
+
+    context["vm"].update(
+        status="waiting_creation_configuration",
+        provision_attempts=0,
+        identity_authenticated=False,
+        identity_provision_generation=None,
+        vm_uid=None,
+        rootdisk_pvc_uid=None,
+        preparation_request=None,
+        workspace_storage=None,
+        creation_preflight={
+            "version": 1,
+            "request_id": str(retry["request_id"]),
+            "job_id": str(owner),
+            "request": request,
+            "request_digest": canonical_request_digest(request),
+            "state": "admitted",
+            "revision": 1,
+            "attempt": 0,
+            "execution_id": str(retry["execution_id"]),
+            "execution_revision": retry["execution_revision"],
+            "execution_generation": retry["execution_generation"],
+            "admission_deadline": retry["admission_deadline"].isoformat(),
+            "expected_pvc_uid": None,
+        },
+    )
+    await db.execute(
+        "UPDATE jobs SET status='created',context=$2::jsonb WHERE id=$1",
+        owner,
+        json.dumps(context),
+    )
+    if lane == "stateless":
+        await db.execute(
+            "INSERT INTO run_queue(unit_id,unit_kind,state) "
+            "VALUES($1,'worker_batch','queued') ON CONFLICT (unit_id) DO NOTHING",
+            owner,
+        )
+    await _has_talked(db, owner)
+    archive, vm = actual_archive(db, VMWorkspaceRecoveryStore(db), monkeypatch)
+    vm.vm_present = vm.disk_present = False
+    person = Person(db, vm, owner)
+    person.operations.dependencies.archive_and_cleanup_workspace = archive
+
+    async def maintenance():
+        """The passes that look at every creation that waits."""
+        request_id = str(retry["request_id"])
+        seen = await VMResourceWaiterMaintenance(policy).maintain(request_id=request_id)
+        if seen["action"] == "cancelled":
+            await VMCreationRetryStore(db).settle_never_issued(request_id=request_id)
+        return seen
+
+    return owner, person, maintenance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["created", "paused", "cancelled"])
+async def test_a_job_of_the_shared_pool_that_never_started_is_deleted(
+    db, monkeypatch, status
+):
+    """The first click gives its VM up, the second takes the rest."""
+    owner, person, maintenance = await _waits_for_its_first_vm(
+        db, monkeypatch, "stateless"
+    )
+    if status == "cancelled":
+        assert (await db.cancel_stateless_job(str(owner)))[0]
+    else:
+        await _set_status(db, owner, status)
+
+    assert await person.click() == IN_USE
+    assert person.took == [] and await _conversation(db, owner) == 1
+    assert (await maintenance())["action"] == "cancelled"
+
+    assert await person.click() == "deleted"
+    assert await db.get_job(str(owner)) is None
+    assert person.took == ["snapshot", "repository"]
+    assert all(outcome for _source, outcome in await _all_admissions(db, owner))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lane,status",
+    [
+        ("pinned", "created"),
+        ("pinned", "failed"),
+        ("pinned", "cancelled"),
+        ("stateless", "failed"),
+    ],
+)
+async def test_a_job_whose_first_vm_cannot_be_given_up_stays_as_it_is(
+    db, monkeypatch, status, lane
+):
+    """PostgreSQL takes "it was never asked for" only from a cancelled Job of the
+    shared pool. The clean-up that the Delete began would keep the VM from coming."""
+    owner, person, maintenance = await _waits_for_its_first_vm(db, monkeypatch, lane)
+    if status != "created":
+        await _set_status(db, owner, status)
+
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+
+    if status == "created":
+        # It still gets its VM when there is room.
+        assert await maintenance() == {
+            "action": "unchanged",
+            "reason": "authority_current",
+        }
+
+
+# --- nobody to ask about the VM ----------------------------------------------
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("status", ["paused", "failed"])
+async def test_without_a_vm_controller_nobody_is_said_to_work(
+    charged_db, monkeypatch, status, lane
+):
+    db = charged_db
+    if status == "failed":
+        owner, controller, _, person = await _an_ended_job(
+            db, monkeypatch, status, lane
+        )
+    else:
+        owner, controller, _ = await _runs(db, monkeypatch, status)
+        await _on(db, owner, lane)
+        person = Person(db, controller, owner)
+    monkeypatch.setattr(type(controller), "lifecycle_available", False)
+
+    # A waiting Job of the shared pool is refused before that, for good.
+    waits = (status, lane) == ("paused", "stateless")
+    await person.is_refused(VM_NEEDS_AN_UPDATE if waits else VM_NOT_CHECKED)
+
+
+# --- a disk that the reaper kept ---------------------------------------------
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_job_that_was_resumed_on_its_kept_disk_and_slept_loses_nothing(
+    charged_db, monkeypatch, lane
+):
+    """The proofs of a retained Resume come with its own purge, so they are not asked
+    for. But PostgreSQL refuses that purge as well when the reaper kept the disk."""
+    db = charged_db
+    owner, controller = await _asleep(db, monkeypatch, "waiting_for_reply")
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE jobs SET execution_lane=$2,context=jsonb_set(context,"
+            "'{_vm_job_retained_resume}',to_jsonb($3::text)) WHERE id=$1",
+            owner,
+            lane,
+            str(uuid4()),
+        )
+
+    await Person(db, controller, owner).is_refused(NEEDS_AN_UPDATE)
+
+
+# --- who was never asked -----------------------------------------------------
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+@pytest.mark.parametrize("workspace", ["none", "container", "borrowed"])
+async def test_a_job_without_a_vm_of_its_own_goes_at_once(
+    db, monkeypatch, status, workspace, lane
+):
+    """Nothing of all this holds a Job that has no VM to lose."""
+    parent, context, runtime = None, {}, str(uuid4())
+    if workspace == "container":
+        context = {
+            "workspace_container": {
+                "status": "deleted",
+                "provisioner": "k8s",
+                "pod_name": "workspace-of-the-job",
+                "_runtime_incarnation": runtime,
+            }
+        }
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        if workspace == "borrowed":
+            vm = {
+                "status": "ready",
+                "provision_generation": str(uuid4()),
+                "vm_uid": str(uuid4()),
+            }
+            parent = await conn.fetchval(
+                "INSERT INTO jobs(description,status,context) "
+                "VALUES('parent','completed',$1::jsonb) RETURNING id",
+                json.dumps({"vm": vm}),
+            )
+            context = {"inherits_parent_workspace": True, "vm": vm}
+        owner = await conn.fetchval(
+            "INSERT INTO jobs(description,status,execution_lane,context,parent_job_id) "
+            "VALUES('job',$1,$2,$3::jsonb,$4) RETURNING id",
+            status,
+            lane,
+            json.dumps(context),
+            parent,
+        )
+        if workspace == "container":
+            # Its Pod and its volume claim are gone, and that is written down.
+            await conn.execute(
+                "INSERT INTO managed_repository_workspace_cleanup_intents(owner_kind,"
+                "owner_id,scope,runtime_incarnation,intent_source,target_disposition,"
+                "resource_policy,reclaim_shared_resources,lifecycle_fingerprint,"
+                "pod_uid,capture_complete,resources_captured_at,phase,"
+                "cleanup_completed_at,settled_at,result_kind,"
+                "projection_transaction_id) VALUES('job',$1,'workspace_container',"
+                "$2::text::uuid,'current','deleted','terminal_reclaim',true,'{}',"
+                "$2::text::uuid,true,now(),'settled',now(),now(),'settled',1)",
+                owner,
+                runtime,
+            )
+            await conn.execute(
+                "INSERT INTO managed_repository_process_zero_receipts(owner_kind,"
+                "owner_id,scope,provisioner,runtime_incarnation,observed_at) "
+                "VALUES('job',$1,'workspace_container','k8s',$2,now())",
+                owner,
+                runtime,
+            )
+    works_on = None if workspace == "borrowed" else owner
+    agent = await _agent(db, works_on=works_on)
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE jobs SET assigned_agent_id=$2 WHERE id=$1", owner, agent
+        )
+    await _on(db, owner, lane)
+    await _claim(db, owner, seconds=600)
+    await _has_talked(db, owner)
+    controller = SimpleNamespace(
+        vm_present=False, disk_present=False, lifecycle_available=False
+    )
+
+    assert await Person(db, controller, owner).click() == "deleted"
+
+    assert await db.get_job(str(owner)) is None

@@ -2,7 +2,13 @@
 
 A Delete takes the conversation, the VM, the snapshot and the repository, and the
 row last. What would hold the row in the end is asked first, and once more in the
-transaction that ends the Job. A Job whose Delete is refused is as it was.
+transaction that ends the Job. A Job whose Delete is refused is as it was. One case
+goes further first: a Job of the shared pool that waits for its first VM is
+cancelled, which gives that VM up, and the next Delete takes the rest.
+
+Who works in the VM counts, and not a name that is left in a record: the last agent
+of an ended Job, one that died, an editor whose lease has run out, an approval that
+the background has not finished.
 
 It is asked again when the VM is gone, before the conversation, and before the
 snapshot and the repository. Then PostgreSQL must have the proof for every VM of a
@@ -41,6 +47,21 @@ from shared.pinned_vm_creation_retirement import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: "Delete VM" of a Job with a charge was not finished, and nobody can finish it any
+#: more, for a SELECT from ``jobs``. On the shared pool a Delete cancels the Job
+#: first, and PostgreSQL lets a cancelled one take over no clean-up but its own. In
+#: the first minutes "delete VM" itself may still be at it.
+DELETE_VM_LEFT_SQL = f"""(jobs.execution_lane='stateless'
+    AND jobs.status::text NOT IN ('completed','failed')
+    AND COALESCE(jobs.context #>> '{{vm,status}}','')
+        NOT IN ('deleted','suspended','failed')
+    AND EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a
+        WHERE a.owner_kind='job' AND a.owner_id=jobs.id
+          AND a.source='public_vm_delete' AND a.parent_admission_id IS NULL
+          AND a.completed_at IS NULL
+          AND a.admitted_at<clock_timestamp()-interval '5 minutes')
+    AND NOT {JOB_WITHOUT_CHARGE_SQL})"""
 
 
 class JobDeleteRefused(RuntimeError):
@@ -94,9 +115,9 @@ def disk_needs_an_update() -> JobDeleteRefused:
 def vm_needs_an_update() -> JobDeleteRefused:
     return JobDeleteRefused(
         "job_vm_delete_needs_update",
-        "This job cannot be deleted yet: this version of SRW cannot prove that its VM "
-        "is gone for good. Nothing was deleted and the job is unchanged. Delete it "
-        "again after an update of SRW.",
+        "This job cannot be deleted yet: this version of SRW cannot finish the delete "
+        "of its VM. Nothing was deleted and the job is unchanged. Delete it again "
+        "after an update of SRW.",
     )
 
 
@@ -134,6 +155,13 @@ def works_in_the_parents_vm(job: Mapping[str, Any]) -> bool:
     )
 
 
+def vm_was_never_sent_for(vm: Mapping[str, Any]) -> bool:
+    """The creation of this VM waits for room, and nothing was sent for it yet."""
+    return vm.get("status") == "waiting_creation_configuration" and not any(
+        vm.get(key) for key in ("preparation_request", "vm_uid", "rootdisk_pvc_uid")
+    )
+
+
 async def has_no_charge(conn: Any, job_id: str | UUID) -> bool:
     """Whether no VM of this Job was ever charged. False if there is no such Job."""
     return (
@@ -158,7 +186,8 @@ async def refuse_a_delete_that_cannot_finish(
     job = await conn.fetchrow(
         "SELECT parent_job_id,execution_lane,status::text AS status,context,"
         f"{JOB_WITHOUT_CHARGE_SQL} AS no_charge,{AGENT_WORKS_SQL} AS agent_works,"
-        f"{WORKS_IN_A_VM_SQL} AS in_a_vm FROM jobs WHERE id=$1",
+        f"{WORKS_IN_A_VM_SQL} AS in_a_vm,{DELETE_VM_LEFT_SQL} AS delete_vm_left "
+        "FROM jobs WHERE id=$1",
         owner,
     )
     if job is None:
@@ -173,29 +202,33 @@ async def refuse_a_delete_that_cannot_finish(
         raise vm_in_use("agent")
     if works_in_the_parents_vm(job):
         return
-    if (
-        vm_gone
-        and job["status"] not in _ENDED_JOB_STATUSES
-        and vm_records(as_object(job["context"]))
-    ):
+    has_vm = bool(vm_records(as_object(job["context"])))
+    if vm_gone and has_vm and job["status"] not in _ENDED_JOB_STATUSES:
         # Somebody has resumed it meanwhile.
         raise job_running()
-    if job["no_charge"] is not True:
-        await _with_a_charge(conn, owner, job, vm_gone=vm_gone)
-    elif not vm_gone:
-        await _without_a_charge(conn, owner, job)
-
-
-async def _without_a_charge(conn: Any, owner: UUID, job: Mapping[str, Any]) -> None:
-    if not vm_records(as_object(job["context"])):
-        # It had no VM.
+    charged = job["no_charge"] is not True
+    if not charged and not has_vm:
         return
     if (
         job["execution_lane"] == "pinned"
         and job["status"] not in _ENDED_JOB_STATUSES | WAITING_JOB_STATUSES
     ):
         raise job_running()
-    used = await conn.fetchval(
+    if used := await _who_works_in_the_vm(conn, owner, job):
+        raise vm_in_use(used)
+    if charged:
+        await _with_a_charge(conn, owner, job, vm_gone=vm_gone)
+    if (vm_gone or not charged) and await _falls_asleep_or_wakes(conn, owner):
+        raise vm_in_use("sleep")
+
+
+async def _who_works_in_the_vm(
+    conn: Any, owner: UUID, job: Mapping[str, Any]
+) -> str | None:
+    """What the audit of the row does not accept either, however the VM ended."""
+    from orchestrator.database.postgres import _completion_control_active_sql
+
+    return await conn.fetchval(
         "SELECT CASE WHEN EXISTS(SELECT 1 FROM vm_idle_access_leases "
         "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
         "AND expires_at>clock_timestamp()) THEN 'access' "
@@ -203,14 +236,19 @@ async def _without_a_charge(conn: Any, owner: UUID, job: Mapping[str, Any]) -> N
         "AND owner_id=$1 AND resolved_at IS NULL) "
         "OR EXISTS(SELECT 1 FROM vm_workspace_recovery_jobs WHERE job_id=$1 "
         "AND resolved_at IS NULL) THEN 'recovery' "
-        "WHEN EXISTS(SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' "
-        "AND owner_id=$1 AND closed_at IS NULL) THEN 'sleep' "
-        "WHEN $2::boolean THEN 'agent' END",
+        f"WHEN {_completion_control_active_sql('context')} THEN 'completion' "
+        "WHEN $2::boolean THEN 'agent' END FROM jobs WHERE id=$1",
         owner,
         job["agent_works"],
     )
-    if used is not None:
-        raise vm_in_use(used)
+
+
+async def _falls_asleep_or_wakes(conn: Any, owner: UUID) -> bool:
+    return await conn.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' "
+        "AND owner_id=$1 AND closed_at IS NULL)",
+        owner,
+    )
 
 
 async def _with_a_charge(
@@ -221,15 +259,28 @@ async def _with_a_charge(
     A Delete brings that proof for the VM that the Job has now, and for all that
     kept the same disk when it purges that disk. For no other, and for none whose
     creation was recorded without a charge.
+
+    ================  ==========================================================
+    ``asleep``        The VM of today is gone. Its disk may be there.
+    ``kept``          It is gone, and its disk is there.
+    ``purge_comes``   This Delete purges the kept disk, and that proves every VM
+                      that had it.
+    ``goes_on_with``  The open clean-ups that a Delete finishes itself. The keep
+                      of the disk may be one of them.
+    ``cancels``       This Delete cancels the Job. Only on the shared pool: on the
+                      other lane its VM goes first.
+    ``cancelled``     The Job is cancelled when its VM goes, by this Delete or
+                      before. PostgreSQL then gives the VM back only to the keep
+                      of a Cancel, or to what was open already.
+    ================  ==========================================================
     """
-    status, lane = job["status"], job["execution_lane"]
-    if lane == "pinned" and status not in _ENDED_JOB_STATUSES | WAITING_JOB_STATUSES:
-        raise job_running()
+    status, shared_pool = job["status"], job["execution_lane"] == "stateless"
     context = as_object(job["context"])
     vm = as_object(context.get("vm"))
     if failed_vm_generation(vm):
         # It was never made. The Delete puts the one before back first.
         vm = as_object(vm.get(REPLACED_VM_KEY))
+    now = vm.get("provision_generation")
     made = await conn.fetch(
         "SELECT r.request_id,r.provision_generation::text AS generation,"
         # NULL: its disk was not kept, or nothing says by whom.
@@ -239,6 +290,10 @@ async def _with_a_charge(
         "WHERE s.request_id=r.request_id "
         "AND s.stop_evidence->>'pvc_disposition'='retained') AS keep_accepted,"
         "r.observed_vm_uid IS NOT NULL AS had_vm,"
+        "EXISTS(SELECT 1 FROM vm_job_retained_disk_purge_authorities d "
+        "JOIN vm_workspace_cleanup_admissions a ON a.id=d.cleanup_admission_id "
+        "WHERE d.job_id=r.job_id AND d.pvc_uid=r.observed_pvc_uid "
+        "AND a.outcome='completed') AS disk_purged,"
         "r.observed_vm_uid IS NOT NULL AND NOT EXISTS("
         "SELECT 1 FROM vm_resource_reservations v WHERE v.request_id=r.request_id) "
         "AS without_charge "
@@ -248,6 +303,7 @@ async def _with_a_charge(
         list(KEEPS_THAT_DELETE_ACCEPTS),
     )
     if any(row["keep_accepted"] is False for row in made):
+        # Also of a retained Resume, whose proofs are not asked for below.
         raise disk_needs_an_update()
     cleans_up = {
         row["source"]
@@ -258,74 +314,73 @@ async def _with_a_charge(
             owner,
         )
     }
+    goes_on_with = {*KEEPS_THAT_DELETE_ACCEPTS, *VM_RECYCLE_SOURCES}
     asleep = vm.get("status") in ("deleted", "suspended")
     kept = asleep and vm.get("rootdisk") == "kept"
-    # The Delete of such a Job cancels it, and then nobody goes on with these.
-    cancels = lane == "stateless" and status not in _ENDED_JOB_STATUSES
-    if not vm_gone and (
-        (kept or cancels)
-        and cleans_up & {"lifecycle_vm_delete", "lifecycle_vm_reap"}
-        or cancels
-        and not asleep
-        and "public_vm_delete" in cleans_up
-    ):
-        raise vm_in_use("a clean-up is open")
-    if "_vm_job_retained_resume" in context and not vm_gone:
-        # Its proofs come with its own purge (vm_job_retained_resume).
-        return
-    goes_on_with = {*KEEPS_THAT_DELETE_ACCEPTS, *VM_RECYCLE_SOURCES}
-    now = vm.get("provision_generation")
-    # The purge of the kept disk proves every VM that had it. The keep itself may
-    # still be open.
+    cancels = shared_pool and status not in _ENDED_JOB_STATUSES
+    cancelled = cancels or (shared_pool and status == "cancelled")
+    if not vm_gone:
+        if (kept or cancels) and cleans_up & {
+            "lifecycle_vm_delete",
+            "lifecycle_vm_reap",
+        }:
+            raise vm_in_use("the reaper is at it")
+        if job["delete_vm_left"]:
+            raise vm_needs_an_update()
+        if cancelled and not asleep and "public_vm_delete" in cleans_up:
+            raise vm_in_use("somebody deletes the VM")
+        if "_vm_job_retained_resume" in context:
+            # Its proofs come with its own purge (vm_job_retained_resume).
+            return
     purge_comes = (
         not vm_gone
         and vm.get("status") == "deleted"
         and any(
             row["keep_accepted"]
-            or kept
-            and not row["without_charge"]
-            and cleans_up & goes_on_with
+            or (kept and not row["without_charge"] and cleans_up & goes_on_with)
             for row in made
             if row["generation"] == now
         )
     )
+    # A cancelled Job of the shared pool can say that it never asked for its VM.
+    held_first_vm = vm_was_never_sent_for(vm) and not cancelled
     for row in made:
         current = row["generation"] == now
         if purge_comes and (current or row["keep_accepted"]):
             continue
-        if current and not (kept or vm_gone or row["without_charge"]):
+        if current and not (kept or vm_gone or row["without_charge"] or held_first_vm):
             continue
         if await _has_its_proof(conn, row["request_id"]):
             continue
+        if vm_gone and current:
+            from orchestrator.database.postgres import JobVMAuditNotReady
+
+            raise JobVMAuditNotReady(
+                f"VM Job generation {now} has no exact terminal proof"
+            )
         if not vm_gone and row["without_charge"]:
             if current and "public_vm_delete" in cleans_up:
                 # A person gave this VM and its disk up already. Only a Delete of
                 # the Job finishes that, and it stops before the conversation.
                 continue
             raise vm_needs_an_update()
-        if not vm_gone or not current:
-            # A VM that was never made kept no disk.
-            raise disk_needs_an_update() if row["had_vm"] else vm_needs_an_update()
-        from orchestrator.database.postgres import JobVMAuditNotReady
-
-        raise JobVMAuditNotReady(f"VM Job generation {now} has no exact terminal proof")
-    if (
-        not vm_gone
-        and cancels
-        and not cleans_up & goes_on_with
+        if row["had_vm"] and not row["disk_purged"]:
+            raise disk_needs_an_update()
+        # There is no disk: the VM was never made, or a Delete took it before.
+        raise vm_needs_an_update()
+    runs = (
+        not asleep
         and vm_needs_release(vm)
-        and not asleep
         and vm.get("vm_uid")
         and vm.get("workspace_storage") is None
         and job["parent_job_id"] is None
-    ):
-        # Only the Cancel gives such a VM back, and only with this switch. Without
-        # it the VM runs on after the Cancel, and no Delete would end.
-        raise (
-            cancel_it_first()
-            if cancel_retention_admission_enabled()
-            else vm_needs_an_update()
-        )
+    )
+    if not vm_gone and runs and cancelled and not cleans_up & goes_on_with:
+        if not cancel_retention_admission_enabled():
+            # It runs on after the Cancel, and no Delete would end.
+            raise vm_needs_an_update()
+        if cancels:
+            raise cancel_it_first()
 
 
 async def _has_its_proof(conn: Any, request_id: UUID) -> bool:
@@ -340,6 +395,7 @@ async def _has_its_proof(conn: Any, request_id: UUID) -> bool:
 
 
 __all__ = [
+    "DELETE_VM_LEFT_SQL",
     "JobDeleteRefused",
     "as_object",
     "cancel_it_first",
@@ -350,5 +406,6 @@ __all__ = [
     "vm_in_use",
     "vm_needs_an_update",
     "vm_records",
+    "vm_was_never_sent_for",
     "works_in_the_parents_vm",
 ]

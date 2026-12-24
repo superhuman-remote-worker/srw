@@ -75,17 +75,18 @@ class VMIdleAccessStore:
         self.db = db
 
     @staticmethod
-    async def close_expired_job_ide_tabs_on_conn(
+    async def close_expired_job_access_on_conn(
         conn: Any,
         job_id: UUID,
         *,
         physical_identities: set[tuple[UUID, UUID]],
     ) -> bool:
-        """Retire only proven expired ordinary tabs inside final Job Delete.
+        """Close the access that was left open to VMs which are proven gone.
 
-        The caller owns the queue and Job locks and the transaction. Refusal
-        changes no row; any later Delete failure rolls closures back with the
-        terminal audit.
+        Whoever left it: its lease has run out, and there is nothing to reach. For
+        the last audit of a Job. The caller owns the queue and Job locks and the
+        transaction. False changes no row; any later Delete failure rolls closures
+        back with the terminal audit.
         """
         job = await conn.fetchrow(
             "SELECT status,execution_lane,"
@@ -104,11 +105,16 @@ class VMIdleAccessStore:
         if (
             job is None
             or job["status"] not in {"completed", "cancelled", "failed"}
-            or job["execution_lane"] != "stateless"
-            or job["delete_pending"] is not True
-            or queue is None
-            or queue["unit_kind"] != "worker_batch"
-            or queue["state"] != "done"
+            or job["execution_lane"] not in {"pinned", "stateless"}
+            or (
+                job["execution_lane"] == "stateless"
+                and (
+                    job["delete_pending"] is not True
+                    or queue is None
+                    or queue["unit_kind"] != "worker_batch"
+                    or queue["state"] != "done"
+                )
+            )
             or owner is None
             or owner["live_job_id"] != job_id
             or owner["deleted_at"] is not None
@@ -126,18 +132,8 @@ class VMIdleAccessStore:
         for row in rows:
             if row["closed_at"] is not None:
                 continue
-            claimant = row["claimed_by"]
-            parts = claimant.split(":") if isinstance(claimant, str) else []
-            try:
-                ordinary_tab = len(parts) == 2 and all(
-                    str(UUID(part)) == part for part in parts
-                )
-            except ValueError:
-                ordinary_tab = False
             if (
-                row["kind"] != "ide"
-                or not ordinary_tab
-                or row["expires_at"] > cutoff
+                row["expires_at"] > cutoff
                 or (row["provision_generation"], row["vm_uid"])
                 not in physical_identities
             ):
@@ -149,7 +145,7 @@ class VMIdleAccessStore:
             closed = await conn.fetchval(
                 "UPDATE vm_idle_access_leases SET closed_at=$7 "
                 "WHERE id=$1 AND owner_kind='job' AND owner_id=$2 "
-                "AND kind='ide' AND claimed_by=$3 AND provision_generation=$4 "
+                "AND claimed_by=$3 AND provision_generation=$4 "
                 "AND vm_uid=$5 AND expires_at=$6 AND expires_at<=$7 "
                 "AND closed_at IS NULL RETURNING id",
                 row["id"],
@@ -162,7 +158,7 @@ class VMIdleAccessStore:
             )
             updated.append(closed)
         if updated != [row["id"] for row in eligible]:
-            raise RuntimeError("VM Job IDE tab retirement lost its locked rows")
+            raise RuntimeError("VM Job access retirement lost its locked rows")
         return True
 
     @asynccontextmanager

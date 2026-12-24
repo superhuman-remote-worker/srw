@@ -80,6 +80,7 @@ from orchestrator.services.job_vm_final_save import (
 )
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
 from orchestrator.services.vm_provisioning_cleanup import (
+    DISK_DELETE_LEFT_OPEN,
     job_waits_for_its_old_vm,
     open_cleanup_text,
 )
@@ -1635,9 +1636,12 @@ class JobControlOperations:
                     or resume_context.get("_stateless_cancel_cleanup_pending") is True
                 )
             ):
+                left = await self.dependencies.store.job_vm_delete_left(job_id)
                 raise HTTPException(
                     status_code=409,
-                    detail="Job lifecycle cleanup is already in progress",
+                    detail=DISK_DELETE_LEFT_OPEN
+                    if left is True
+                    else "Job lifecycle cleanup is already in progress",
                 )
 
             # Allow resuming jobs in any status except completed
