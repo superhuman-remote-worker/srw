@@ -1,0 +1,14 @@
+Test data of the contract between SRW and the voice gateway
+(`src/shared/live_voice/`, `docs/voice-gateway.md`). Both sides read these
+files: `tests/test_live_voice_contract.py` in the combined suite and
+`tests/test_voice_gateway_pipeline.py` in the voice gateway's job. Every value
+is written by hand, none is produced by the code it checks.
+
+- `voices.json`: a stored voice (`engine`), the facts of its models' catalog
+  rows (`servers`), the talking model's settings as its server calls them
+  (`request_fields`); then the finished message (`push`), what is not sent
+  (`not_sent`) and what each model server must be asked (`requests`; `{text}` is
+  the sentence).
+- `refused_engines.json`, `refused_pushes.json`: a change to the first voice
+  (`set`, a path and a value; or `drop`, a path), the path named in the refusal
+  and its reason.

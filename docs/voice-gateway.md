@@ -344,6 +344,7 @@ Content-Type: application/json
 | `caller` | Optional, with `line`: who is talking, 1 to 80 characters. SRW shows it where a call shows the number. Default `browser` |
 | `session_id` | Optional: `live_` and 32 lowercase hex digits of your choice. Asking again with the same one gives the same talk and ticket until a page has connected, so a lost answer can be fetched again |
 | `model` | Optional: the profile the accept will name. It makes sure of a free place now instead of at the accept |
+| `pipeline` | Optional, `true`: the talk gets [a voice of its own](#a-voice-of-its-own-for-a-talk) while it rings. Whether an installed voice is in use then does not matter, and the push takes the places. Not together with `model` |
 
 The answer is `201`:
 
@@ -543,6 +544,109 @@ at the accept which one a talk uses, and refuses it then.
 Each connector that is called runs in a pod of its own, and an installation runs
 ten of those at once (`connectors.servicePods.maxInstallation`). With more lines
 than that in use, raise it.
+
+## A voice of its own for a talk
+
+> **Experimental**, like the audio socket.
+
+A profile is a voice the operator installed. A talk can also bring its own: while
+it rings, whoever will accept it pushes three finished stages to the gateway, and
+the accept names them. SRW does this for a voice a user put together.
+
+A gateway that can take one says so in `GET /v1/models`:
+
+```json
+{"object": "list", "pipeline": 1, "data": [{"id": "cascade-gpu", "owned_by": "srw-voice-gateway", "…": "…"}]}
+```
+
+**Push only when `pipeline` is there and the models are `owned_by`
+`srw-voice-gateway`.** The message holds keys, and no other server may get it.
+
+```http
+POST /v1/live/sessions/{session_id}/pipeline
+Authorization: Bearer <the gateway's API key>
+Content-Type: application/json
+
+{
+  "model": "own:front-desk",
+  "language": "de",
+  "stt": {"api": "elevenlabs", "base_url": "https://api.elevenlabs.io/v1", "model": "scribe_v3",
+          "api_key": "…", "settings": {"keyterms": ["Seeblick", "Halbpension"]}},
+  "llm": {"api": "openai-chat", "base_url": "http://llm.voice.svc:8080/v1", "model": "gemma-4-12b-it",
+          "request_fields": {"temperature": 0.3, "max_tokens": 300}, "context_window": 12288, "max_talks": 1},
+  "tts": {"api": "elevenlabs", "base_url": "https://api.elevenlabs.io/v1", "model": "eleven_v4_turbo",
+          "api_key": "…", "voice": "<voice id>", "settings": {"stability": 0.5}}
+}
+```
+
+The answer is `200` without a body. Then accept the talk with the same name as
+`session.model`. An accept that names an installed profile gets that profile, and
+one that names neither is refused with `model_not_found`: a talk never begins
+with a voice nobody meant. So choose a name that no profile has.
+
+- **Only while it rings**, for 15 seconds. The same message again changes
+  nothing, another one replaces the first.
+- **At most 64 KiB.**
+- **Unknown fields are refused**, files too: `api_key_file` and
+  `turn.vad_model_file` belong to the operator's configuration.
+- **For this talk only.** The voice stands in no list, the gateway writes it
+  nowhere, and it is gone with its keys when the talk ends.
+
+The fields of a stage:
+
+| Field | Stage | Meaning |
+|---|---|---|
+| `api`, `base_url`, `model` | all | Required. The [format](#stages-and-their-formats), the address and the model's name there |
+| `api_key` | all | Without it the server is asked without a key |
+| `settings` | `stt`, `tts` | How this voice uses the model, see below |
+| `request_fields` | all | More fields for every request; `null` leaves one out. They win over `settings`. The talking model's settings stand here as its server calls them |
+| `not_taken` | all | Settings the model does not take, beside those SRW knows |
+| `timeout_secs`, `max_talks` | all | As in a profile |
+| `context_window` | `llm` | The model's window in tokens. Without it a long talk is never shortened |
+| `note_role`, `prewarm` | `llm` | As in a profile |
+| `voice` | `tts` | The voice's name, at ElevenLabs its id (required there) |
+| `response_format`, `sample_rate` | `tts` | As in a profile |
+
+Beside the stages: `language` (`de`, `en`), `turn`, `barge_in`, `filler`,
+`hold_after_secs`, `hold_max`, `hold_later_secs`, `hold_phrases`, `hold_longer`,
+`failed_turn` and `failed_talk`, as in a profile. What is missing has the
+profile's default.
+
+`settings` by format:
+
+| Format | Fields |
+|---|---|
+| `openai-transcriptions` | `prompt`, `keywords` (`gpt-transcribe` only), `temperature` 0 to 1 |
+| `elevenlabs`, `stt` | `keyterms`, `no_verbatim`, `temperature` 0 to 2 |
+| `openai-speech` | `speed` 0.25 to 4, `instructions` |
+| `elevenlabs`, `tts` | `stability`, `similarity_boost`, `style`, `clone_strength` 0 to 1, `speed` 0.7 to 1.2, `use_speaker_boost`, `apply_text_normalization` (`auto`, `on`, `off`), `seed` |
+
+A setting its model does not take is not refused: it is not sent, and the log
+says so once. SRW knows this for the ElevenLabs models, `gpt-transcribe` and
+`tts-1` (`src/shared/live_voice/models.py`). A JSON Schema of the whole message is
+`PUSH_SCHEMA` in `src/shared/live_voice/push.py`, and complete examples stand in
+`tests/live_voice/voices.json`.
+
+Errors have the body `{"error": {"code": "…", "message": "…"}}`. The message can
+be shown to a person and never repeats a value.
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `invalid_body` | Not a JSON object |
+| 400 | `invalid_pipeline` | A field is unknown, missing or out of range. `param` in the error is its path (`tts.settings.speed`) |
+| 401 | `invalid_api_key` | |
+| 404 | `session_id_not_found` | No such talk |
+| 404 | `no_pipeline` | This gateway cannot run a voice of its own |
+| 409 | `decision_already_made` | The talk was accepted or is over |
+| 409 | `busy` | A server of this voice takes no further talk. The talk rings on, so another voice can be pushed |
+| 413 | `pipeline_too_large` | More than 64 KiB |
+
+The accept then has one more refusal, `400 instructions_too_long`: the
+instructions leave no room for a talk in `context_window`. The caller is turned
+away.
+
+The operator's own part, the same for every pushed voice, is `pipeline_defaults`
+in the gateway's configuration: `turn.vad_model_file` and `playout_lead_ms`.
 
 ## Privacy
 
