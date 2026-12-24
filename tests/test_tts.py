@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -72,6 +73,7 @@ def _voice_route_deps(*, db=None, ledger=None, user=None, thread=None):
     return _RouteDeps(
         store=store,
         operations=_OpDeps(store=store, logger=MagicMock(), ledger=ledger),
+        resolve_picker_grants=AsyncMock(return_value=None),
         require_approved_user=_approved,
         require_thread_owner=_owner,
     )
@@ -751,6 +753,7 @@ class TestTtsEndpoint:
         deps = VoiceDependencies(
             store=MagicMock(),
             operations=OpDeps(store=MagicMock(), logger=MagicMock()),
+            resolve_picker_grants=AsyncMock(return_value=None),
             require_thread_owner=deny,
         )
         with patch("orchestrator.services.tts.generate_message_tts", generate):
@@ -1813,17 +1816,73 @@ class TestMapElevenLabsVoice:
             "name": "Sarah",
             "labels": {"accent": "american", "gender": "female"},
             "preview_url": "https://cdn.elevenlabs.io/sarah.mp3",
+            "cloned": False,
         }
+
+    @pytest.mark.parametrize(
+        ("category", "cloned"),
+        [
+            ("cloned", True),
+            ("professional", True),
+            ("premade", False),
+            ("generated", False),
+        ],
+    )
+    def test_says_whether_a_person_was_cloned(self, category, cloned):
+        from orchestrator.services.tts import _map_elevenlabs_voice
+
+        voice = _map_elevenlabs_voice({"voice_id": "v1", "category": category})
+        assert voice["cloned"] is cloned
 
     def test_missing_fields_degrade_gracefully(self):
         from orchestrator.services.tts import _map_elevenlabs_voice
 
         out = _map_elevenlabs_voice({"voice_id": "v1"})
         # name falls back to the id; labels default to {}, preview to None.
-        assert out == {"id": "v1", "name": "v1", "labels": {}, "preview_url": None}
+        assert out == {
+            "id": "v1",
+            "name": "v1",
+            "labels": {},
+            "preview_url": None,
+            "cloned": False,
+        }
 
 
 class TestListAccountVoices:
+    @pytest.fixture
+    def elevenlabs(self, monkeypatch):
+        """A server that pages like ElevenLabs': ten voices unless asked for more,
+        a hundred at most."""
+        import httpx
+
+        server = SimpleNamespace(voices=[], asked=[])
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            server.asked.append(request)
+            query = request.url.params
+            size = min(int(query.get("page_size", 10)), 100)
+            start = int(query.get("next_page_token", 0))
+            end = start + size
+            more = end < len(server.voices)
+            return httpx.Response(
+                200,
+                json={
+                    "voices": [
+                        {"voice_id": each, "name": each}
+                        for each in server.voices[start:end]
+                    ],
+                    "has_more": more,
+                    "next_page_token": str(end) if more else None,
+                },
+            )
+
+        client = httpx.AsyncClient
+        monkeypatch.setattr(
+            "orchestrator.services.tts.httpx.AsyncClient",
+            lambda **given: client(transport=httpx.MockTransport(answer), **given),
+        )
+        return server
+
     @pytest.fixture(autouse=True)
     def _clear_voice_cache(self):
         from orchestrator.services import tts
@@ -1876,6 +1935,18 @@ class TestListAccountVoices:
         # Auth header attached server-side; voices endpoint hit.
         assert client.get.call_args.args[0].endswith("/v2/voices")
         assert client.get.call_args.kwargs["headers"]["xi-api-key"] == "env-key"
+
+    @pytest.mark.asyncio
+    async def test_every_page_is_read(self, elevenlabs):
+        """Without a size ElevenLabs gives ten voices, and the rest was never shown."""
+        from orchestrator.services.tts import list_account_voices
+
+        db = _voices_db(tts_model="eleven_v3", params_json={"provider": "elevenlabs"})
+        elevenlabs.voices = [f"v-{n}" for n in range(230)]
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "env-key"}):
+            out = await list_account_voices(user_id="u1", postgres_db=db)
+        assert [voice["id"] for voice in out["voices"]] == elevenlabs.voices
+        assert len(elevenlabs.asked) == 3
 
     @pytest.mark.asyncio
     async def test_elevenlabs_no_key_returns_empty(self):
@@ -1949,6 +2020,70 @@ class TestListAccountVoices:
             await invalidate_account_voices_cache()
             await list_account_voices(user_id="u1", postgres_db=db)
         assert client.get.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_the_voices_of_one_model_are_those_of_its_account(self, elevenlabs):
+        """A voice of three models names its speaking model; whatever the caller
+        reads aloud with has nothing to do with it."""
+        from orchestrator.services.tts import list_model_voices
+
+        elevenlabs.voices = ["v-41"]
+        row = {
+            "model_id": "for-the-desk",
+            "served_model_id": "eleven_v4_turbo",
+            "provider_kind": "endpoint",
+            "endpoint_base_url": "https://api.eu.residency.elevenlabs.io/v1/",
+            "api_key": "the-rows-key",
+        }
+        db = MagicMock(resolve_catalog_model=AsyncMock(return_value=row))
+        out = await list_model_voices("for-the-desk", grants=None, postgres_db=db)
+        assert out["backend"] == "elevenlabs"
+        assert [voice["id"] for voice in out["voices"]] == ["v-41"]
+        [request] = elevenlabs.asked
+        assert request.url.host == "api.eu.residency.elevenlabs.io"
+        assert request.url.path == "/v2/voices"
+        assert request.headers["xi-api-key"] == "the-rows-key"
+        db.resolve_catalog_model.assert_awaited_once_with(
+            "for-the-desk", capability="tts"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("change", "backend"),
+        [
+            ({"model_id": "kokoro-82m"}, "openai"),
+            # Its server cannot be checked against the pin, so it gets no key.
+            ({"endpoint_tls_pin_sha256": "aa"}, None),
+            ({"api_key": None}, None),
+            (None, None),
+        ],
+    )
+    async def test_a_model_without_voices_to_list(self, elevenlabs, change, backend):
+        from orchestrator.services.tts import list_model_voices
+
+        row = {
+            "model_id": "eleven_v3",
+            "provider_kind": "endpoint",
+            "endpoint_base_url": "https://api.elevenlabs.io",
+            "api_key": "k",
+        }
+        row = None if change is None else row | change
+        db = MagicMock(resolve_catalog_model=AsyncMock(return_value=row))
+        with patch.dict(os.environ, {}, clear=True):
+            out = await list_model_voices("x", grants=None, postgres_db=db)
+        assert out == {"backend": backend, "voices": []}
+        assert elevenlabs.asked == []
+
+    @pytest.mark.asyncio
+    async def test_a_model_the_caller_may_not_use_has_none(self, elevenlabs):
+        from orchestrator.services.tts import list_model_voices
+        from shared.runtime.core.model_access import MODEL_DENIED_KEY
+
+        grants = {MODEL_DENIED_KEY: ["eleven_v3"]}
+        db = MagicMock(resolve_catalog_model=AsyncMock())
+        out = await list_model_voices("eleven_v3", grants=grants, postgres_db=db)
+        assert out == {"backend": None, "voices": []}
+        db.resolve_catalog_model.assert_not_awaited()
 
     def test_preserves_snake_case_identifiers(self):
         from orchestrator.services.tts import _strip_markdown_for_speech
