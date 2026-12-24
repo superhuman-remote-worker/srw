@@ -73,7 +73,8 @@ check passed):
   reload        a used ticket opens nothing, a repeated request starts nothing,
                 a new talk begins
   stage         recognition, talking model and voice are switched off in a talk,
-                one after the other: it is heard, named, and the job has failed
+                one after the other: it is heard, named, and the job has failed.
+                Not while Admin → Defaults has a backup voice, which would go on
   two           two talks at once are two jobs, and neither hears the other
   delete        a job deleted in its talk ends it; after a talk as well, what was
                 said is gone and the cost row stays
@@ -782,6 +783,8 @@ class Gate(base.LiveGate):
             )
         if "phone" in self.names:
             await self.check_driver_reach(self.args.advertise_host)
+        if "stage" in self.names:
+            await self.look_for_a_backup()
         if not self.scripted:
             return
         self.models.off.add("llm")
@@ -1913,6 +1916,28 @@ class Gate(base.LiveGate):
             print(f"  written: {self.args.out}")
 
     # -- around the phases -------------------------------------------------
+
+    async def look_for_a_backup(self) -> None:
+        """``stage`` waits for a talk that ends because its voice failed. In an
+        installation with a backup voice that one goes on, and the talk with it."""
+        path = "/api/admin/providers/defaults/live-voices"
+        status, voices = await self.call("GET", path)
+        if status == 404:
+            return  # an installation from before there was a backup voice
+        if status != 200:
+            raise RuntimeError(f"the default voices were not read: HTTP {status}")
+        backup = voices.get("live_voice_fallback")
+        if not backup:
+            return
+        why = (
+            f"this installation has the backup voice {backup.get('name')!r}, which "
+            "goes on when the gate's voice fails. Clear it for the run: Admin → "
+            "Defaults"
+        )
+        if self.args.only:
+            raise RuntimeError(f"stage cannot run: {why}")
+        self.names = [name for name in self.names if name != "stage"]
+        print(f"  left out: stage ({why})")
 
     def chosen_phases(self) -> list[str]:
         return self.names
