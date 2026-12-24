@@ -1622,8 +1622,11 @@ class VMProvisioner:
         job_id: str,
         *,
         entity_type: str = "job",
+        record: Mapping[str, Any] | None = None,
     ) -> VMTeardownIdentity:
         """Capture one authenticated VM generation/UID tuple for replay.
+
+        ``record``: that of an earlier VM of this Job, which is not its current one.
 
         The provision generation is mandatory on every backend.  Immutable VM
         and rootdisk UIDs are included only when the lifecycle controller has
@@ -1650,7 +1653,7 @@ class VMProvisioner:
             if not isinstance(context, Mapping):
                 context = {}
         else:
-            context = _extract_vm_context(row)
+            context = _extract_vm_context(row) if record is None else record
         generation = _provision_generation(context.get("provision_generation"))
         if generation is None:
             raise RuntimeError("VM teardown provision generation is unavailable")

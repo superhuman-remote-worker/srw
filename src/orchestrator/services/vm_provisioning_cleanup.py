@@ -34,6 +34,8 @@ SETTLE_POLL_S = 60
 #: time for that, only one WARNING after this long.
 NOT_ASKED_KEY = "guest_not_asked"
 NOT_ASKED_WARNING_S = 3600
+#: The same for a disk that was ordered away with its VM and is still there.
+DISK_STAYS_KEY = "disk_stays"
 
 #: What the page of a Job says while its VM is replaced.
 VM_IS_REPLACED = (
@@ -58,6 +60,10 @@ VM_IS_BEING_DELETED = (
     "The delete of this job is not finished, because its VM does not answer. Delete "
     "the job again to go on."
 )
+VM_DISK_STAYS = (
+    "The VM of this job is gone, and its disk is still being deleted. SRW waits for "
+    "that. If this lasts, an operator has to look at it."
+)
 #: The answer to a Resume, not a text of the page.
 DISK_IS_BEING_DELETED = {
     "code": "job_disk_being_deleted",
@@ -78,6 +84,7 @@ WHILE_THE_VM_IS_REPLACED = (
     VM_CANNOT_BE_REPLACED,
     VM_CANNOT_BE_ASKED,
     VM_IS_BEING_DELETED,
+    VM_DISK_STAYS,
 )
 #: The result of the last try that says more than "try again".
 _TEXT_OF_RESULT = {
@@ -87,6 +94,13 @@ _TEXT_OF_RESULT = {
 VM_AND_DISK_ARE_GONE = (
     "The VM of this job is gone, and its disk with the files too. The job waits "
     "for Resume."
+)
+
+
+#: Why an ended Job cannot be resumed yet.
+VM_CLEANUP_IS_OPEN = (
+    "SRW is still stopping the VM that this job had. Try again in a few minutes. If "
+    "this lasts, an operator has to look at it."
 )
 
 
@@ -107,7 +121,8 @@ async def job_waits_for_its_old_vm(
     context = job.get("context") or {}
     if isinstance(context, str):
         context = json.loads(context)
-    vm = context.get("vm")
+    # An older version put the record aside with the clean-up still open.
+    vm = context.get("vm") or context.get("last_vm")
     if not isinstance(vm, dict) or not vm:
         return None
     job_id, status = str(job["id"]), job.get("status")
@@ -117,7 +132,7 @@ async def job_waits_for_its_old_vm(
         page = job.get("error_message")
         return _TEXT_OF_RESULT.get(vm.get("retirement_last_result")) or (
             page
-            if page == VM_IS_ASKED_AGAIN
+            if page in {VM_IS_ASKED_AGAIN, VM_DISK_STAYS}
             else "SRW is still replacing the VM of this job. Try again in a few minutes."
         )
     # Not by the mark: it can outlast a Delete that is finished.
@@ -132,7 +147,14 @@ async def open_cleanup_text(db: Any, job_id: str) -> str | dict[str, str]:
         return DISK_DELETE_LEFT_OPEN
     if await db.job_vm_delete_open(job_id) is True:
         return DISK_IS_BEING_DELETED
-    return "Workspace cleanup is still pending"
+    context = (await db.get_job(job_id) or {}).get("context") or {}
+    if isinstance(context, str):
+        context = json.loads(context)
+    vm = context.get("vm") or context.get("last_vm") or {}
+    result = vm.get("retirement_last_result")
+    return _TEXT_OF_RESULT.get(result) or (
+        VM_DISK_STAYS if result == DISK_STAYS_KEY else VM_CLEANUP_IS_OPEN
+    )
 
 
 async def _say(db: Any, job_id: str, text: str) -> None:
@@ -354,7 +376,7 @@ async def recycle_provisioning_vm(
                     job_id, identity
                 ):
                     # That was noted before the delete was sent.
-                    disposition, wait_s = "disk_unconfirmed", SETTLE_POLL_S
+                    disposition, wait_s = DISK_STAYS_KEY, SETTLE_POLL_S
             if disposition == "completed" and replayed is None:
                 # Before the clean-up is closed: nothing else names the disk
                 # when the Job is deleted before it gets its next VM.
@@ -402,7 +424,11 @@ async def recycle_provisioning_vm(
                     "retirement_retry_after": None,
                     **({"status": "deleted"} if disposition == "completed" else {}),
                     **(
-                        {GUEST_SILENCE_KEY: None, NOT_ASKED_KEY: None}
+                        {
+                            GUEST_SILENCE_KEY: None,
+                            NOT_ASKED_KEY: None,
+                            DISK_STAYS_KEY: None,
+                        }
                         if silence is not None
                         else {}
                     ),
@@ -483,7 +509,8 @@ async def _tell(
     now: float,
 ) -> dict[str, Any]:
     """Say on the page what this try of a replacement means, and once in the log
-    that nobody could ask the guest for an hour. What to note in the VM's record.
+    what has not changed for an hour: nobody could ask the guest, or its disk does
+    not go. What to note in the VM's record.
     """
     if result == "recovery_held":
         if await db.job_vm_delete_open(job_id) is True:
@@ -491,8 +518,8 @@ async def _tell(
         return {}
     if result == "guest_not_asked":
         await _say(db, job_id, VM_CANNOT_BE_ASKED)
-        noted = vm.get(NOT_ASKED_KEY) or {"since": now, "reported": False}
-        if not noted["reported"] and now - noted["since"] >= NOT_ASKED_WARNING_S:
+        noted, lasts = _since(vm.get(NOT_ASKED_KEY), now)
+        if lasts and not noted["reported"]:
             logger.warning(
                 "The VM of job %s is not replaced: for %d minutes nobody could ask it "
                 "whether it still works (%s). An operator has to look at it",
@@ -500,12 +527,33 @@ async def _tell(
                 (now - noted["since"]) // 60,
                 why,
             )
-            noted = noted | {"reported": True}
-        return {NOT_ASKED_KEY: noted}
+        return {NOT_ASKED_KEY: noted | {"reported": lasts}}
+    if result == DISK_STAYS_KEY:
+        noted, lasts = _since(vm.get(DISK_STAYS_KEY), now)
+        if lasts:
+            await _say(db, job_id, VM_DISK_STAYS)
+            if not noted["reported"]:
+                warn_that_a_disk_stays(job_id)
+        return {DISK_STAYS_KEY: noted | {"reported": lasts}}
     if result in {"cleanup_unavailable", "disk_goes_with_vm"}:
         return {}
     await _say(db, job_id, silent_vm_text(provisioner))
     return {NOT_ASKED_KEY: None} if vm.get(NOT_ASKED_KEY) else {}
+
+
+def _since(noted: Any, now: float) -> tuple[dict[str, Any], bool]:
+    noted = noted or {"since": now, "reported": False}
+    return noted, now - noted["since"] >= NOT_ASKED_WARNING_S
+
+
+def warn_that_a_disk_stays(job_id: str) -> None:
+    logger.warning(
+        "The VM of job %s is gone and its disk was deleted with it, but the volume "
+        "claim agent-vm-%s-rootdisk is still there. The job cannot go on before it is "
+        "gone. An operator has to look at it",
+        job_id,
+        job_id,
+    )
 
 
 async def _recorded_silence(db: Any, job_id: str) -> dict[str, Any] | None:

@@ -20,6 +20,7 @@ import pytest
 
 from orchestrator.services import job_mutation_controls
 from orchestrator.services.job_vm_final_save import OTHER_WRITERS_SQL
+from orchestrator.services.vm_provisioning_cleanup import VM_CLEANUP_IS_OPEN
 from orchestrator.services.vm_workspace_recovery_store import CHILD_IN_JOB_VM_SQL
 from shared.workspace_contract import (
     WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
@@ -473,7 +474,7 @@ async def test_a_resume_waits_for_the_agent(
     for _ in range(2):
         assert await job.resume(tmp_path) == (
             409,
-            "Workspace cleanup is still pending",
+            VM_CLEANUP_IS_OPEN,
         )
         assert not await db.queue_job_for_resume(str(child or job.owner))
         assert await job.as_it_is() == before

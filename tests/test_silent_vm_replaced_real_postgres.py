@@ -924,7 +924,7 @@ async def test_a_resume_of_an_ended_job_waits_for_its_old_vm(
         await _click_resume(db, tmp_path, owner)
 
     assert refused.value.status_code == 409
-    assert refused.value.detail == "Workspace cleanup is still pending"
+    assert refused.value.detail == vm_provisioning_cleanup.VM_CLEANUP_IS_OPEN
     assert await db.get_job(str(owner)) == before
     # Also when the clean-up began after that look.
     assert not await db.shed_workspace_context(str(owner), "vm")
@@ -935,6 +935,165 @@ async def test_a_resume_of_an_ended_job_waits_for_its_old_vm(
     )
     assert (await _vm(db, owner))["rootdisk"] == "kept"
     assert (await _click_resume(db, tmp_path, owner))["status"] == "queued"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["guest_not_asked", "disk_goes_with_vm"])
+async def test_the_answer_for_an_ended_job_says_what_a_person_can_do(
+    db, monkeypatch, tmp_path, result
+):
+    owner, *_rest = await _silent_job(db, monkeypatch)
+    await _ends(db, owner, "failed")
+    await _set_vm(db, owner, retirement_last_result=result)
+
+    with pytest.raises(HTTPException) as refused:
+        await _click_resume(db, tmp_path, owner)
+
+    said = vm_provisioning_cleanup._TEXT_OF_RESULT[result]
+    assert (refused.value.status_code, refused.value.detail) == (409, said)
+
+
+async def _is_an_hour_old(db, owner):
+    await _unchecked(
+        db,
+        "UPDATE vm_workspace_cleanup_admissions "
+        "SET admitted_at=admitted_at-interval '61 minutes' WHERE owner_id=$1",
+        owner,
+    )
+
+
+@pytest.mark.asyncio
+@BOTH
+@pytest.mark.parametrize("ended", [False, True], ids=["waits", "ended"])
+async def test_a_disk_that_does_not_go_is_named_after_an_hour(
+    db, monkeypatch, tmp_path, caplog, lane, ended
+):
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    await _no_worker_has_it(db, owner)
+    controller.owns_disk, guest.says = True, "stops"
+    controller.disk_lingers = 10**6
+    reaper = Reaper(db, dispatcher.clock, controller)
+    if ended:
+        await _ends(db, owner, "failed")
+
+    def named():
+        return _warnings(caplog, "is still there")
+
+    with caplog.at_level(logging.WARNING):
+        await _for(3000, dispatcher, reaper)
+
+        assert named() == []
+        if not ended:
+            assert REPLACED in await _page(db, owner)
+
+        if ended:
+            await _is_an_hour_old(db, owner)
+        await _for(3 * 3600, dispatcher, reaper)
+
+    [line] = named()
+    assert f"agent-vm-{owner}-rootdisk" in line
+    said = vm_provisioning_cleanup.VM_DISK_STAYS
+    assert await _page(db, owner) == ("no such model" if ended else said)
+    with pytest.raises(HTTPException) as refused:
+        await _click_resume(db, tmp_path, owner)
+    assert (refused.value.status_code, refused.value.detail) == (409, said)
+
+    controller.disk_lingers = 0
+    await _ticks_until(_settled(db, owner), dispatcher, reaper)
+
+    vm = await _vm(db, owner)
+    assert vm["rootdisk"] == "gone" and not vm["disk_stays"]
+    if not ended:
+        await _waits_for_its_person(db, owner)
+
+
+async def _put_aside(db, monkeypatch, lane, how):
+    """Its recycle was not closed yet when an older version resumed the Job.
+
+    That put the VM's record aside. The Job has ended again since."""
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    await _no_worker_has_it(db, owner)
+    guest.says = "stops"
+    with monkeypatch.context() as dies:
+        dies.setattr(
+            vm_provisioning_cleanup,
+            "complete_vm_cleanup_permit",
+            AsyncMock(side_effect=Killed),
+        )
+        with pytest.raises(Killed):
+            await _for(600, dispatcher)
+    old = await _vm(db, owner)
+    assert (old["status"], old["rootdisk"]) == ("deleted", "kept")
+    await _ends(db, owner, how)
+    # PostgreSQL allows this only with the receipt that the VM is gone.
+    await db.execute(
+        "UPDATE jobs SET context=(context-'vm')||"
+        "jsonb_build_object('last_vm',context->'vm') WHERE id=$1",
+        owner,
+    )
+    assert await _open_admissions(db, owner) == [(RECYCLE, None)]
+    return owner, controller, dispatcher.clock, old
+
+
+@pytest.mark.asyncio
+@ENDS
+@BOTH
+@pytest.mark.parametrize("now", ["no VM", "another VM"])
+async def test_a_recycle_that_an_older_resume_left_open_is_closed(
+    db, monkeypatch, tmp_path, caplog, how, lane, now
+):
+    owner, controller, clock, old = await _put_aside(db, monkeypatch, lane, how)
+    if now == "another VM":
+        fresh = controller._fresh_provision_ctx()
+        await _unchecked(
+            db,
+            "UPDATE jobs SET context=context||jsonb_build_object('vm',$2::jsonb) "
+            "WHERE id=$1",
+            owner,
+            json.dumps(old | fresh | {"status": "deleted"}),
+        )
+
+    with caplog.at_level(logging.WARNING):
+        await Reaper(db, clock, controller).tick()
+
+    assert await _admissions(db, owner) == [(RECYCLE, "completed")]
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    if now == "no VM":
+        assert (await _click_resume(db, tmp_path, owner))["status"] == "queued"
+        assert (await _context(db, owner))["last_vm"] == old
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_such_a_recycle_without_a_proof_is_named_once(
+    db, monkeypatch, tmp_path, caplog, lane
+):
+    owner, controller, clock, _old = await _put_aside(db, monkeypatch, lane, "failed")
+    await _unchecked(
+        db,
+        "DELETE FROM managed_repository_process_zero_receipts WHERE owner_id=$1",
+        owner,
+    )
+    reaper = Reaper(db, clock, controller)
+
+    def named():
+        return _warnings(caplog, "is not the one in the job's record")
+
+    with caplog.at_level(logging.WARNING):
+        await reaper.tick()
+        assert named() == []
+        await _is_an_hour_old(db, owner)
+        for _ in range(3):
+            await reaper.tick()
+
+    [line] = named()
+    assert str(owner) in line
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert await _open_admissions(db, owner) == [(RECYCLE, None)]
+    with pytest.raises(HTTPException) as refused:
+        await _click_resume(db, tmp_path, owner)
+    assert refused.value.status_code == 409
+    assert refused.value.detail == vm_provisioning_cleanup.VM_CLEANUP_IS_OPEN
 
 
 async def _click_assign(db, owner):
@@ -961,7 +1120,7 @@ async def test_an_admin_cannot_start_it_on_the_old_vm_either(db, monkeypatch, ho
         await _click_assign(db, owner)
 
     assert refused.value.status_code == 409
-    assert ("still pending" if how else "still replacing") in refused.value.detail
+    assert ("still stopping" if how else "still replacing") in refused.value.detail
 
 
 @pytest.mark.asyncio

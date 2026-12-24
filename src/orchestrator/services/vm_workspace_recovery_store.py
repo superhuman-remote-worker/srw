@@ -2029,7 +2029,10 @@ class VMWorkspaceRecoveryStore:
             return await conn.fetch(
                 "SELECT a.id,a.source,a.owner_kind,a.owner_id::text AS owner_id,"
                 "COALESCE(j.status::text,t.status::text) AS owner_status,"
-                "COALESCE(j.context->'vm',t.metadata->'vm')->>'status' AS vm_status "
+                "COALESCE(j.context->'vm',t.metadata->'vm')->>'status' AS vm_status,"
+                "j.context->'vm'->>'provision_generation' AS job_vm_generation,"
+                "j.context->'vm'->>'retirement_last_result' AS job_vm_result,"
+                "a.admitted_at<clock_timestamp()-interval '1 hour' AS lasts "
                 "FROM vm_workspace_cleanup_admissions a "
                 "LEFT JOIN jobs j ON a.owner_kind='job' AND j.id=a.owner_id "
                 "LEFT JOIN threads t ON a.owner_kind='thread' AND t.id=a.owner_id "
@@ -2040,6 +2043,19 @@ class VMWorkspaceRecoveryStore:
                 "ORDER BY a.admitted_at LIMIT 100",
                 list(VM_RECYCLE_SOURCES),
                 sorted(_ENDED_JOB_STATUSES),
+            )
+
+    async def job_vm_is_proven_gone(self, job_id: str, generation: str) -> bool:
+        """Whether there is a receipt that nothing of this VM runs any more."""
+        async with self.db.acquire() as conn:
+            return (
+                await conn.fetchval(
+                    "SELECT public.managed_repository_process_zero_receipt_exists("
+                    "'job',$1,'vm','vm',$2)",
+                    UUID(job_id),
+                    generation,
+                )
+                is True
             )
 
     async def recycle_kept_disk(self, job_id: str, pvc_uid: Any) -> bool:
