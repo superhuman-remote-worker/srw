@@ -9,6 +9,7 @@ from orchestrator.services.live.admission import LiveAdmissionDependencies
 from orchestrator.services.live.gateway import VoiceGatewayClient
 from orchestrator.services.live.inbound import LiveInboundDependencies
 from orchestrator.services.live.pods import LivePodClient
+from orchestrator.services.live.retire import LiveRetireDependencies
 from orchestrator.services.live.start import LiveStartDependencies
 from orchestrator.services.live.store import LiveSessionStore
 
@@ -50,6 +51,15 @@ def live_start_dependencies(resources: ApplicationResources) -> LiveStartDepende
         inbound=live_inbound_dependencies(resources),
         gateway=VoiceGatewayClient(),
         audio_socket_enabled=resources.settings.live_audio_socket_enabled,
+    )
+
+
+def live_retire_dependencies(resources: ApplicationResources) -> LiveRetireDependencies:
+    """Ending a job's talks before the job is deleted (§4.14 there)."""
+    return LiveRetireDependencies(
+        db=resources.postgres_db,
+        gateway=VoiceGatewayClient(),
+        ledger=resources.usage_ledger,
     )
 
 
