@@ -62,6 +62,16 @@ class CascadeFactory:
     def name(self) -> str:
         return self.settings.name
 
+    @property
+    def stages(self) -> dict[str, dict[str, str]]:
+        """The format and the model of each stage, and nothing else of it."""
+        voice = self.settings
+        stages = {"stt": voice.stt, "llm": voice.llm, "tts": voice.tts}
+        return {
+            name: {"api": stage.api, "model": stage.model}
+            for name, stage in stages.items()
+        }
+
     def preload(self) -> None:
         preload()
 

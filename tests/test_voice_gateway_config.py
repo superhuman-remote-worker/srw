@@ -9,10 +9,12 @@ from pathlib import Path
 
 import pytest
 import yaml
+from aiohttp.test_utils import TestClient, TestServer
 
 from shared.runtime.live.webhook import sign_webhook as runtime_sign
 from shared.runtime.live.webhook import verify_webhook
 from voice_gateway.config import ConfigError, load_config
+from voice_gateway.engines import cascade
 from voice_gateway.engines.cascade.settings import PipelineDefaults
 from voice_gateway.server import Gateway, sign_webhook
 
@@ -255,3 +257,80 @@ def test_the_operators_part_of_a_pushed_voice(config_file):
         path.write_text(yaml.safe_dump({**raw, "pipeline_defaults": wrong}))
         with pytest.raises(ConfigError, match=message):
             load_config(path)
+
+
+# -- what a list of the voices tells -------------------------------------------------------
+
+
+def _voice(tmp_path, **more) -> dict:
+    (tmp_path / "stage-key").write_text("the-stage-key\n")
+    stages = {
+        "stt": {"api": "elevenlabs", "model": "scribe_v3"},
+        "llm": {"model": "gemma-4-12b-it", "extra_body": {"note": "in-the-request"}},
+        "tts": {"model": "eleven_flash_v2_5", "api": "elevenlabs", "voice": "voice-id"},
+    }
+    for stage, body in stages.items():
+        body["base_url"] = f"http://{stage}.example:8000/v1"
+        body["api_key_file"] = "stage-key"
+    return {"engine": "cascade", "prompt": "The operator's words.", **stages, **more}
+
+
+async def _listed(path) -> tuple[list[dict], str]:
+    gateway = Gateway(load_config(path))
+    headers = {"Authorization": "Bearer test-api-key"}
+    async with TestClient(TestServer(gateway.app), headers=headers) as client:
+        response = await client.get("/v1/models")
+        text = await response.text()
+    return json.loads(text)["data"], text
+
+
+@pytest.mark.asyncio
+async def test_the_list_says_what_is_behind_each_voice(
+    config_file, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(cascade, "available", lambda: True)
+    monkeypatch.setattr(cascade, "preload", lambda: None)
+    path, raw = config_file
+    raw["profiles"] = {
+        "cascade-gpu": _voice(
+            tmp_path, description="  Runs in the house.\n", language="DE"
+        ),
+        "cascade-plain": _voice(tmp_path),
+        "line-test": {"engine": "echo", "description": "Plays you back."},
+        "scripted": {"engine": "scripted", "description": ""},
+    }
+    path.write_text(yaml.safe_dump(raw))
+    data, text = await _listed(path)
+    common = {
+        "object": "model",
+        "owned_by": "srw-voice-gateway",
+        "capabilities": ["live_voice"],
+    }
+    stages = {
+        "stt": {"api": "elevenlabs", "model": "scribe_v3"},
+        "llm": {"api": "openai-chat", "model": "gemma-4-12b-it"},
+        "tts": {"api": "elevenlabs", "model": "eleven_flash_v2_5"},
+    }
+    assert data == [
+        {
+            "id": "cascade-gpu",
+            **common,
+            "description": "Runs in the house.",
+            "languages": ["de"],
+            "stages": stages,
+        },
+        {"id": "cascade-plain", **common, "stages": stages},
+        {"id": "line-test", **common, "description": "Plays you back."},
+        {"id": "scripted", **common},
+    ]
+    for private in ("example", "stage-key", "voice-id", "in-the-request", "operator"):
+        assert private not in text
+
+
+@pytest.mark.parametrize("wrong", [7, "x" * 301, ["a"]])
+def test_a_description_is_a_short_text(config_file, wrong):
+    path, raw = config_file
+    raw["profiles"]["scripted"]["description"] = wrong
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ConfigError, match="profile scripted.*description"):
+        load_config(path)

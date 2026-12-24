@@ -27,6 +27,10 @@ KINDS: dict[str, EngineKind] = {
 }
 
 
+#: The longest ``description`` of a profile.
+MAX_DESCRIPTION = 300
+
+
 def build_engines(
     profiles: Mapping[str, object], base: Path = Path(".")
 ) -> dict[str, EngineFactory]:
@@ -38,6 +42,14 @@ def build_engines(
         if not isinstance(profile, dict):
             raise ConfigError(f"profile {name} must be a mapping")
         settings = dict(profile)
+        described = settings.pop("description", None)
+        if not isinstance(described, str | None) or len(described or "") > (
+            MAX_DESCRIPTION
+        ):
+            raise ConfigError(
+                f"profile {name}: description must be a text of at most "
+                f"{MAX_DESCRIPTION} characters"
+            )
         kind = settings.pop("engine", None)
         if kind not in KINDS:
             raise ConfigError(
@@ -45,3 +57,16 @@ def build_engines(
             )
         factories[name] = KINDS[kind](name, settings, base)
     return factories
+
+
+def about(profile: Mapping, engine: EngineFactory) -> dict:
+    """What a list of the voices says of a profile, for the person who picks
+    one: never an address, a key or the name of one."""
+    told = {}
+    if described := (profile.get("description") or "").strip():
+        told["description"] = described
+    if language := profile.get("language"):
+        told["languages"] = [language.strip().lower()]
+    if stages := getattr(engine, "stages", None):
+        told["stages"] = stages
+    return told

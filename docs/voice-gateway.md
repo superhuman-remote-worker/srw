@@ -103,6 +103,39 @@ A stage that needs an API key reads it from a file: list the key under
 `voiceGateway.profileSecrets` and name `/run/srw-voice/profiles/<name>` as the
 stage's `api_key_file`.
 
+A `description` says in a sentence what a profile is for, at most 300 characters.
+People see it where they pick a voice, so it is no place for an address. Every
+engine takes one:
+
+```yaml
+cascade-gpu:
+  engine: cascade
+  description: "Runs on our own servers. Quick, and nothing leaves the house."
+```
+
+### What the list of voices says
+
+`GET /v1/models` (with the gateway's API key) lists the profiles, and for each what
+a page needs to show it:
+
+```json
+{"object": "list", "data": [{
+  "id": "cascade-gpu", "object": "model", "owned_by": "srw-voice-gateway",
+  "capabilities": ["live_voice"],
+  "description": "Runs on our own servers. Quick, and nothing leaves the house.",
+  "languages": ["de"],
+  "stages": {
+    "stt": {"api": "openai-transcriptions", "model": "Systran/faster-whisper-small"},
+    "llm": {"api": "openai-chat", "model": "gemma-4-12b-it"},
+    "tts": {"api": "openai-speech", "model": "de_DE-mls-medium"}
+  }
+}]}
+```
+
+`description` and `languages` are there when the profile names them, `stages` for
+the `cascade` engine. No server's address, no key, no key file's name and no
+request field is in it.
+
 ### Stages and their formats
 
 A profile has three stages: `stt` hears, `llm` is the talking model, `tts` is the
