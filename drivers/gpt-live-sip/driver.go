@@ -164,8 +164,11 @@ func (d *driver) accept(s *session) {
 		go s.run()
 		return
 	}
-	body := map[string]any{"session": map[string]any{"type": "live", "model": s.h.Model, "instructions": s.h.Accept.Instructions, "audio": map[string]any{"output": map[string]any{"voice": s.h.Accept.Voice}}, "delegation": map[string]any{"type": "client"}}}
-	failure := enginePost(ctx, d.client, c, s.h.ProviderID, "accept", body)
+	session := map[string]any{"type": "live", "model": s.h.Model, "instructions": s.h.Accept.Instructions, "audio": map[string]any{"output": map[string]any{"voice": s.h.Accept.Voice}}, "delegation": map[string]any{"type": "client"}}
+	if s.h.Accept.SpeechEagerness != "" {
+		session["speech_eagerness"] = s.h.Accept.SpeechEagerness
+	}
+	failure := enginePost(ctx, d.client, c, s.h.ProviderID, "accept", map[string]any{"session": session})
 	now := d.clock.Now()
 	s.mu.Lock()
 	if failure != nil {

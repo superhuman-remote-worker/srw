@@ -6,7 +6,7 @@ import asyncio
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from voice_gateway.config import Line
@@ -24,8 +24,10 @@ VOICE_FAILED = "voice_failed"
 
 
 class ProtocolError(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, param: str | None = None):
         self.status, self.code, self.message = status, code, message
+        #: The field of the request it is about.
+        self.param = param
 
 
 class Session:
@@ -46,16 +48,20 @@ class Session:
         replay_window_s: float = 3.0,
         record: bool = False,
         session_id: str | None = None,
-        admit: Callable[[Session, str], None] | None = None,
+        admit: Callable[[Session, str, Iterable | None], None] | None = None,
     ):
         self.id = session_id or "live_" + uuid.uuid4().hex
         #: Refuses an accept whose voice has no place left (places.py).
         self.admit = admit
-        #: The servers this session counts at until it is closed.
-        self.places: frozenset[str] = frozenset()
+        #: The servers this session counts at until it is closed, each with
+        #: the talks its voice said it takes.
+        self.places: dict[str, int | None] = {}
         #: None for a talk whose creator starts the job itself: no webhook.
         self.line, self.sip_headers, self.source = line, headers, source
         self.engine_factory = engine_factory
+        #: The voice pushed for this talk alone, by the name its accept gives
+        #: (docs/voice-gateway.md). It holds keys: ``forget`` drops it.
+        self.pushed: dict[str, Callable[[], Engine]] = {}
         self.engine: Engine | None = None
         self.audio: AudioPort | None = None
         self.display: Display | None = None
@@ -245,6 +251,27 @@ class Session:
         self.require_active()
         self.emit("session.usage.updated", usage={"seconds": self.seconds})
 
+    async def push(self, name: str, factory: Callable[[], Engine]) -> None:
+        """Give a ringing talk a voice of its own, or another one instead."""
+        async with self.lock:
+            if self.record:  # never the message: it holds keys
+                self.rest_calls.append(("pipeline", {}))
+            if self.state != "ringing":
+                raise ProtocolError(
+                    409,
+                    "decision_already_made",
+                    "The talk no longer rings: it was accepted or is over.",
+                )
+            if self.admit is not None:
+                self.admit(self, name, factory.servers)
+            self.pushed = {name: factory}
+            self.notify()
+
+    def forget(self) -> bool:
+        """Let go of a closed talk's voice; True if it came with the talk."""
+        pushed, self.pushed, self.engine = bool(self.pushed), {}, None
+        return pushed
+
     async def control(self, action: str, body: dict) -> None:
         async with self.lock:
             if self.record:
@@ -259,10 +286,14 @@ class Session:
                             400, "invalid_session", "session.type must be live"
                         )
                     model = config.get("model")
-                    if not isinstance(model, str) or model not in self.engine_factory:
+                    own = self.pushed.get(model) if isinstance(model, str) else None
+                    if own is None and (
+                        not isinstance(model, str) or model not in self.engine_factory
+                    ):
                         raise ProtocolError(
                             400, "model_not_found", "unknown model profile"
                         )
+                    factory = own or self.engine_factory[model]
                     instructions = config.get("instructions", "")
                     audio, delegation = (
                         config.get("audio", {}),
@@ -282,14 +313,24 @@ class Session:
                             "invalid_session",
                             "invalid instructions, audio or delegation",
                         )
+                    fits = getattr(factory, "fits", None)
+                    if fits is not None and not fits(instructions):
+                        await self.refuse(480)
+                        self.notify()
+                        raise ProtocolError(
+                            400,
+                            "instructions_too_long",
+                            "The instructions leave no room for a talk in the "
+                            "talking model's window.",
+                        )
                     if self.admit is not None:
                         try:
-                            self.admit(self, model)
+                            self.admit(self, model, own and own.servers)
                         except ProtocolError:
                             await self.refuse(486)
                             self.notify()
                             raise
-                    self.engine = self.engine_factory[model]()
+                    self.engine = factory()
                     await self.source.answer(self)
                     self.started_at = time.monotonic()
                     self.accept_config = config

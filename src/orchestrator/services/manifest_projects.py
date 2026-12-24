@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
+from orchestrator.services.live.voices import refuse_voice_as_expert
 from orchestrator.services.manifest_experts import (
     bind_bundled_expert_identity,
     hydrate_expert_rows,
@@ -769,6 +770,7 @@ async def sync_project_identity(db, resource):
         child = await ManifestStore(db).by_name(
             "Expert", {"kind": "Project", "name": str(project_id)}, alias
         )
+        source = child
         if child and child.get("linked_id"):
             expert_id = child["linked_id"]
         else:
@@ -794,6 +796,7 @@ async def sync_project_identity(db, resource):
             raise HTTPException(
                 422, "Project default requires an Expert with a stable domain identity."
             )
+        refuse_voice_as_expert(project_expert_resource({"name": alias}, source))
         current_role = await db.fetchval(
             "SELECT expert_type FROM experts WHERE id=$1", expert_id
         )

@@ -31,7 +31,7 @@ ASSEMBLER_OWNED_PROMPT_TOKENS = (
 LIVE_VOICE_PROSE_FIELDS = ("persona", "facts")
 
 
-def _reserved_tokens(text: str) -> list[str]:
+def reserved_prompt_tokens(text: str) -> list[str]:
     return [token for token in ASSEMBLER_OWNED_PROMPT_TOKENS if token in text]
 
 
@@ -60,7 +60,7 @@ def validate_expert_persona_placeholders(
     persona = prompts.get("persona")
     if not isinstance(persona, str):
         return prompts
-    found = _reserved_tokens(persona)
+    found = reserved_prompt_tokens(persona)
     if found:
         raise ValueError(
             "Expert persona must be plain text; reserved prompt placeholders "
@@ -85,7 +85,7 @@ def validate_live_voice_placeholders(subagents: Any) -> None:
             continue
         for key in LIVE_VOICE_PROSE_FIELDS:
             value = live.get(key)
-            found = _reserved_tokens(value) if isinstance(value, str) else []
+            found = reserved_prompt_tokens(value) if isinstance(value, str) else []
             if found:
                 raise ValueError(
                     f"subagents.roster.{name}.live.{key} must be plain text; "

@@ -2672,6 +2672,8 @@
     }
   },
   "additionalProperties": true,
+  "if": { "properties": { "driver": { "const": "live" } }, "required": ["driver"] },
+  "then": { "$ref": "#/$defs/voiceExpert" },
   "$defs": {
     "subagentRosterEntry": {
       "type": "object",
@@ -2756,9 +2758,17 @@
               "type": "string",
               "description": "The exact first words, including the AI disclosure."
             },
+            "engine": {
+              "$ref": "#/$defs/voiceEngine",
+              "description": "The expert's own voice: what speaks when the job names none. Without it the line's model speaks. A voice the job names (`voice`) takes the place of `engine` and `prompt` together; the other keys stay."
+            },
+            "prompt": {
+              "type": "string",
+              "description": "How the voice speaks (plain prose). It stands after persona and facts under \"How you speak\"."
+            },
             "voice": {
               "type": "string",
-              "description": "The voice engine's voice, e.g. `marin`."
+              "description": "The name of a voice for a line without `engine`, e.g. `marin`; with an `engine` the name stands there."
             },
             "answer_timeout_s": {
               "type": "number",
@@ -2788,6 +2798,54 @@
         }
       },
       "additionalProperties": true
+    },
+    "voiceEngine": {
+      "type": "object",
+      "description": "What a voice is made of. One model that hears and speaks: GPT-Live, or a voice installed in the voice gateway (Admin → Models, capability `live_voice`). It never holds an address or a key; those belong to the model.",
+      "properties": {
+        "model": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "The live voice model, e.g. `gpt-live-1.1`."
+        },
+        "voice": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "The voice's name at its engine, e.g. `marin`. Omit it for the model's default."
+        },
+        "voice_label": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "What people call the voice; shown, never sent."
+        },
+        "speech_eagerness": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "description": "How soon GPT-Live answers in a pause. Other models ignore it."
+        }
+      },
+      "required": ["model"],
+      "additionalProperties": false
+    },
+    "voiceExpert": {
+      "type": "object",
+      "description": "An expert that is a voice and nothing else (`driver: live` at its top). A live job names it with `voice`, a roster entry with `$ref`. Who the assistant is and what it knows (persona, facts, greeting, texts) belong to the job's expert and are refused here.",
+      "properties": {
+        "driver": { "const": "live" },
+        "live": {
+          "type": "object",
+          "properties": {
+            "engine": { "$ref": "#/$defs/voiceEngine" },
+            "prompt": {
+              "type": "string",
+              "description": "How the voice speaks (plain prose)."
+            }
+          },
+          "required": ["engine"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["driver", "live"]
     },
     "llmPhaseOverride": {
       "type": "object",

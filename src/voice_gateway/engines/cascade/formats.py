@@ -16,6 +16,7 @@ import json
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
+from shared.live_voice import models
 from voice_gateway.engines.cascade.settings import (
     LlmSettings,
     Stage,
@@ -34,34 +35,29 @@ class Request:
     json: dict = field(default_factory=dict)
     #: The fields of a multipart form beside the sound; a name may recur.
     form: list[tuple[str, str]] = field(default_factory=list)
-
-
-#: What a model does not take although its format has it, per format and start
-#: of the model's name (the longest one that fits counts). It is not sent, and
-#: the log says so once.
-NOT_TAKEN: dict[str, dict[str, tuple[str, ...]]] = {
-    "elevenlabs": {"eleven_v4": ("speed",)},
-}
+    #: Whether the server may send it on to another address. The client takes
+    #: only ``Authorization`` away then, any other key would go along.
+    redirects: bool = True
 
 
 def _not_taken(stage: Stage) -> tuple[str, ...]:
-    models = NOT_TAKEN.get(stage.api, {})
-    start = max(filter(stage.model.startswith, models), key=len, default=None)
-    return models[start] if start else ()
+    return models.not_taken(stage.api, stage.model, stage.not_taken)
 
 
 def left_out(stage: Stage) -> list[str]:
-    """The fields a profile sets that the stage's model does not take."""
-    named = {**stage.extra_body, **(stage.extra_body.get("voice_settings") or {})}
+    """The settings of a stage that its model does not take."""
+    given = {**stage.extra_body, **(stage.extra_body.get("voice_settings") or {})}
     for name in ("speed", "temperature", "max_tokens"):
         if getattr(stage, name, None) is not None:
-            named[name] = getattr(stage, name)
-    return [name for name in _not_taken(stage) if named.get(name) is not None]
+            given[name] = getattr(stage, name)
+    return models.left_out(stage.api, stage.model, stage.not_taken, given)
 
 
 def _sent(stage: Stage, body: dict) -> dict:
     """Without the fields set to null and those the model does not take."""
     not_taken = _not_taken(stage)
+    if "language" in not_taken:
+        not_taken += ("language_code",)
     return {k: v for k, v in body.items() if v is not None and k not in not_taken}
 
 
@@ -76,16 +72,21 @@ def _xi_api_key(key: str | None) -> dict:
 # -- recognition ---------------------------------------------------------------
 
 
-def _form(stage: Stage, body: dict, text) -> list[tuple[str, str]]:
-    """A form's fields; a list becomes one field per entry."""
-    return [
-        (name, text(entry))
-        for name, value in _sent(stage, body).items()
-        for entry in (value if isinstance(value, list) else [value])
-    ]
+def _form(stage: Stage, body: dict, text, listed: str = "") -> list[tuple[str, str]]:
+    """A form's fields; a list becomes one field per entry, with ``listed``
+    after its name unless it stands there."""
+    out = []
+    for name, value in _sent(stage, body).items():
+        if isinstance(value, list):
+            field_name = name.removesuffix(listed) + listed
+            out += [(field_name, text(entry)) for entry in value]
+        else:
+            out.append((name, text(value)))
+    return out
 
 
 def _openai_transcription(stage: SttSettings, *, language: str) -> Request:
+    """OpenAI's own client writes a list as ``keywords[]``."""
     body = {
         "model": stage.model,
         "language": language,
@@ -97,7 +98,7 @@ def _openai_transcription(stage: SttSettings, *, language: str) -> Request:
     return Request(
         stage.base_url + "/audio/transcriptions",
         _bearer(stage.api_key),
-        form=_form(stage, body, str),
+        form=_form(stage, body, str, listed="[]"),
     )
 
 
@@ -113,6 +114,7 @@ def _elevenlabs_transcription(stage: SttSettings, *, language: str) -> Request:
         stage.base_url + "/speech-to-text",
         _xi_api_key(stage.api_key),
         form=_form(stage, body, lambda v: v if isinstance(v, str) else json.dumps(v)),
+        redirects=False,
     )
 
 
@@ -186,6 +188,7 @@ def _elevenlabs_speech(
         _xi_api_key(stage.api_key),
         params={"output_format": f"pcm_{stage.sample_rate}"},
         json=_sent(stage, body),
+        redirects=False,
     )
 
 
