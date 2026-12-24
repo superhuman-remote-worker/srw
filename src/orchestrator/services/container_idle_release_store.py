@@ -31,7 +31,7 @@ import json
 import logging
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from orchestrator.services.job_workspace_restore_record import (
@@ -43,6 +43,7 @@ from orchestrator.services.workspace_sleep_gate import (
     UnfinishedWork,
     job_sleep_decision,
     read_job_sleep_facts_on_conn,
+    shared_child_sql,
     unfinished_work_columns_sql,
     unfinished_work_in_row,
 )
@@ -70,6 +71,8 @@ IDLE_RELEASE_STALE_SECONDS = 900
 _REASON_MAX_CHARS = 200
 _DURATION_KEYS = ("quiesce", "capture", "verify", "settle")
 _SNAPSHOT_KEYS = ("checksum_sha256", "size_compressed_bytes", "created_at")
+# The name of the Pod of the job ``j``.
+_POD_NAME_SQL = "j.context->'workspace_container'->>'pod_name'"
 # Workspace statuses an admitted settle writes for the record's Pod.
 _SETTLE_ADMITTED_STATUSES = ("retiring_process_zero", "suspended")
 
@@ -422,16 +425,18 @@ async def idle_release_age_seconds(
 async def idle_release_authority(pool, *, job_id: str, release_id: str) -> bool:
     """Whether the release ``release_id`` may still go on.
 
-    One statement reads the job's row, whether a lease is live and the job's
-    unfinished execution work; the answer is True only while, on that row:
+    One statement reads the job's row, whether a lease is live, the job's
+    unfinished execution work and whether a child runs on its Pod; the answer
+    is True only while, on that row:
     the stored record is this release and not yet ``released``, the idle
     revision is the record's, the job's status is the one it was recorded
     under, no agent is assigned, no access lease is live, the job still waits
     for a person (``container_job_wait_kind``), its ready Pod is the record's
-    (``container_job_runtime_identity``), and none of its execution work is
-    unfinished (:mod:`~orchestrator.services.workspace_sleep_gate`). For the
-    steps before the settle only: a finished release ends the episode, which
-    moves the revision.
+    (``container_job_runtime_identity``), none of its execution work is
+    unfinished and no child that is not finished runs on the Pod
+    (:mod:`~orchestrator.services.workspace_sleep_gate`). For the steps before
+    the settle only: a finished release ends the episode, which moves the
+    revision.
     """
     as_recorded, open_work = await _release_standing(
         pool, job_id=job_id, release_id=release_id
@@ -441,8 +446,10 @@ async def idle_release_authority(pool, *, job_id: str, release_id: str) -> bool:
 
 async def idle_release_stopped_by_open_work(
     pool, *, job_id: str, release_id: str
-) -> UnfinishedWork | None:
-    """The unfinished execution work that alone ends the release's authority.
+) -> UnfinishedWork | Literal["shared_child"] | None:
+    """The open work that alone ends the release's authority: unfinished
+    execution work of the job itself or, when there is none, a
+    ``shared_child``, which works on the job's Pod.
 
     None while the release may go on, and when anything else that
     :func:`idle_release_authority` checks has changed: then somebody acted,
@@ -456,9 +463,9 @@ async def idle_release_stopped_by_open_work(
 
 async def _release_standing(
     pool, *, job_id: str, release_id: str
-) -> tuple[bool, UnfinishedWork | None]:
-    """Whether the job is as release ``release_id`` recorded it, and the
-    job's unfinished execution work; both from one statement."""
+) -> tuple[bool, UnfinishedWork | Literal["shared_child"] | None]:
+    """Whether the job is as release ``release_id`` recorded it, and the open
+    work that needs its Pod; both from one statement."""
     try:
         job_uuid = _job_uuid(job_id)
     except ValueError:
@@ -473,6 +480,7 @@ async def _release_standing(
                         WHERE l.owner_kind = 'job' AND l.owner_id = j.id
                           AND {live_access_lease_sql("l.")}
                    ) AS lease_live,
+                   {shared_child_sql("j.id", _POD_NAME_SQL)} AS shared_child,
                    {unfinished_work_columns_sql("j.id")}
               FROM jobs j
              WHERE j.id = $1
@@ -484,10 +492,10 @@ async def _release_standing(
     context = _decoded(row["context"])
     if not isinstance(context, dict):
         return False, None
-    return (
-        _is_as_recorded(row, context, release_id),
-        unfinished_work_in_row(row, context),
-    )
+    open_work = unfinished_work_in_row(row, context)
+    if open_work is None and row["shared_child"]:
+        open_work = "shared_child"
+    return _is_as_recorded(row, context, release_id), open_work
 
 
 def _is_as_recorded(row: Any, context: dict, release_id: str) -> bool:

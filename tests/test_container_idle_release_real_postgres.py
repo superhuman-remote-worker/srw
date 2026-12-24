@@ -56,11 +56,13 @@ from orchestrator.services.workspace_suspension import WorkspaceSuspensionServic
 from tests.test_container_idle_release_store_real_postgres import (
     ELAPSED,
     FAR_WAIT,
+    INHERITS,
     SNAPSHOT,
     _schema_applied,  # noqa: F401
     add_worker_batch,
     advance_to,
     db as _db_fixture,
+    insert_job,
     open_lease,
     pg_dsn,  # noqa: F401
     postgres_db_fixture,  # noqa: F401
@@ -705,6 +707,92 @@ async def test_after_the_settle_a_late_report_is_refused(db, lane):
     )
     workspace = (await job_row(db, w.job_id))["context"]["workspace_container"]
     assert workspace["status"] == "suspended"
+
+
+def act_during_the_release(w, monkeypatch, moment, act):
+    """Run ``act`` once, right before the check that ``moment`` names."""
+    if moment == "before_the_quiesce":
+        accepts_writes = w.snapshots.store_accepts_writes
+
+        async def probe():
+            await act()
+            return await accepts_writes()
+
+        w.snapshots.store_accepts_writes = probe
+    elif moment == "during_the_capture":
+        w.snapshots.hook = lambda _job_id: act()
+    elif moment == "during_the_verify":
+        w.snapshots.verify_hook = lambda _job_id: act()
+    else:
+        assert moment == "before_the_admission"
+        advance = release_module.advance_idle_release
+
+        async def advance_then_act(pool, *, phase, **kwargs):
+            moved = await advance(pool, phase=phase, **kwargs)
+            if phase == "settling":
+                await act()
+            return moved
+
+        monkeypatch.setattr(release_module, "advance_idle_release", advance_then_act)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "moment",
+    [
+        "before_the_quiesce",
+        "during_the_capture",
+        "during_the_verify",
+        "before_the_admission",
+    ],
+)
+@pytest.mark.parametrize("child", ["created", "resumed"])
+async def test_a_child_that_starts_during_a_release_keeps_the_pod(
+    db, monkeypatch, caplog, quiesce, child, moment
+):
+    """A child on the job's Pod that is created, or was finished and goes on,
+    after the release was recorded: the release stops at its next check."""
+    w = await waiting_pod_job(db)
+    children = []
+    if child == "resumed":
+        children.append(
+            await insert_job(
+                db, parent_id=w.job_id, context=INHERITS, status="completed"
+            )
+        )
+
+    async def start():
+        if child == "resumed":
+            assert await db.queue_job_for_resume(str(children[0]))
+        else:
+            children.append(await insert_job(db, parent_id=w.job_id, context=INHERITS))
+
+    act_during_the_release(w, monkeypatch, moment, start)
+
+    with caplog.at_level(logging.INFO, logger=release_module.logger.name):
+        outcome = await w.service.release_job(str(w.job_id))
+
+    assert len(children) == 1
+    assert outcome == ReleaseOutcome("abandoned", "shared_child")
+    assert any(
+        str(w.job_id) in r.getMessage() and "shared_child" in r.getMessage()
+        for r in caplog.records
+    )
+    await assert_nothing_deleted(db, w)
+    assert bool(quiesce) is (moment != "before_the_quiesce")
+    last = (await job_row(db, w.job_id))["context"]["last_idle_release"]
+    assert (last["outcome"], last["reason"]) == ("abandoned", "shared_child")
+
+
+@pytest.mark.asyncio
+async def test_children_that_have_ended_do_not_hold_the_release(db):
+    w = await waiting_pod_job(db)
+    for ended in ("completed", "failed", "cancelled"):
+        await insert_job(db, parent_id=w.job_id, context=INHERITS, status=ended)
+
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "released", "ok"
+    )
 
 
 @pytest.mark.asyncio

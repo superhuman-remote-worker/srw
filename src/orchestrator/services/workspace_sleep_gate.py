@@ -171,25 +171,48 @@ def _restore_open(context: Mapping[str, Any]) -> bool:
     ) or (isinstance(restore, dict) and restore.get("held") is True)
 
 
-async def _shared_child_exists(conn, job_id: UUID, context: Mapping[str, Any]) -> bool:
-    """A child job that is not finished runs on this job's Pod.
+def shared_child_sql(job: str, pod_name: str) -> str:
+    """The SQL condition "a child job that is not finished runs on this job's
+    Pod".
 
-    The question ``WorkspaceInstanceManager._live_shared_child_exists`` asks:
-    a child that inherits this job's workspace (``inherits_parent_workspace``,
-    which scholars and critics carry with no workspace record of their own),
-    or one whose own workspace record names this Pod. The flag needs no Pod
-    name; without one only the flag can match.
+    ``job`` and ``pod_name`` are the SQL expressions of the job's id and of the
+    name of its Pod, written in code, never input. The question
+    ``WorkspaceInstanceManager._live_shared_child_exists`` asks: a child that
+    inherits this job's workspace (``inherits_parent_workspace``, which
+    scholars and critics carry with no workspace record of their own), or one
+    whose own workspace record names this Pod. The flag needs no Pod name;
+    without one only the flag can match.
+    """
+    return (
+        "EXISTS (SELECT 1 FROM jobs shared_child "
+        f"WHERE shared_child.parent_job_id = {job} "
+        "AND shared_child.status NOT IN ('completed', 'failed', 'cancelled') "
+        "AND (shared_child.context->>'inherits_parent_workspace' = 'true' "
+        "OR shared_child.context->'workspace_container'->>'pod_name' "
+        f"= nullif({pod_name}, '')))"
+    )
+
+
+async def shared_child_exists_on_conn(
+    conn, *, job_id: UUID, context: Mapping[str, Any]
+) -> bool:
+    """Whether a child that is not finished runs on the job's Pod.
+
+    A statement of its own, for a caller that holds the job's row ``FOR
+    UPDATE`` and passes the context it read under it. Creating a child waits
+    for that lock (its foreign key takes the parent's row), so the child is
+    either seen here or comes after the caller's own write. A finished child
+    that goes on takes no lock here. Either one that comes too late waits at
+    its dispatch until the job's workspace is awake again
+    (``resolve_subjob_inherited_workspace``).
     """
     workspace = context.get("workspace_container")
     name = workspace.get("pod_name") if isinstance(workspace, dict) else None
     return bool(
         await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM jobs WHERE parent_job_id=$1 "
-            "AND status NOT IN ('completed','failed','cancelled') "
-            "AND (context->>'inherits_parent_workspace'='true' "
-            "OR context->'workspace_container'->>'pod_name'=$2::text))",
+            f"SELECT {shared_child_sql('$1::uuid', '$2::text')}",
             job_id,
-            name if isinstance(name, str) and name else None,
+            name if isinstance(name, str) else None,
         )
     )
 
@@ -232,7 +255,9 @@ async def read_job_sleep_facts_on_conn(conn, row: Mapping[str, Any]) -> JobSleep
         open_work=await unfinished_execution_work_on_conn(
             conn, job_id=job_id, context=context
         ),
-        shared_child=await _shared_child_exists(conn, job_id, context),
+        shared_child=await shared_child_exists_on_conn(
+            conn, job_id=job_id, context=context
+        ),
         restore_open=_restore_open(context),
     )
 
@@ -277,6 +302,8 @@ __all__ = [
     "job_sleep_decision",
     "leased_worker_batch_sql",
     "read_job_sleep_facts_on_conn",
+    "shared_child_exists_on_conn",
+    "shared_child_sql",
     "unfinished_command_sql",
     "unfinished_execution_work_on_conn",
     "unfinished_work_columns_sql",

@@ -47,7 +47,10 @@ from orchestrator.services.container_idle_release_store import (
     record_idle_release,
 )
 from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
-from orchestrator.services.job_workspace_authority import prepare_job_workspace_runtime
+from orchestrator.services.job_workspace_authority import (
+    prepare_job_workspace_runtime,
+    resolve_subjob_inherited_workspace,
+)
 from orchestrator.services.job_workspace_restore_record import (
     pending_notice_fields,
     record_restore_attempt,
@@ -76,7 +79,9 @@ from tests.test_container_idle_release_real_postgres import (
 )
 from tests.test_container_idle_release_store_real_postgres import (
     ELAPSED,
+    INHERITS,
     advance_to,
+    insert_job,
     recorded_job,
     set_context_key,
 )
@@ -279,6 +284,66 @@ async def test_wake_restores_when_the_snapshot_record_is_not_available(db, monke
     assert call["expected_checksum_sha256"] == w.snapshots.checksums[0]
     assert await wake(db, w, service) == WakeResult(WakeState.READY)
     assert len(extract.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child", ["created", "resumed"])
+async def test_a_child_the_settle_could_not_see_wakes_its_parents_workspace(
+    db, monkeypatch, child
+):
+    """The settle asks for a child under the parent's row lock. A child that
+    is created after that, or a finished one whose Resume is not committed
+    yet (it does not touch the parent's row), comes too late to keep the Pod.
+    Its dispatch wakes the parent's workspace before it uses it."""
+    w = await waiting_pod_job(db)
+    w.cluster.fail_deletes = True
+    settle_pending = ReleaseOutcome("skipped", "settle_pending")
+    if child == "resumed":
+        child_id = await insert_job(
+            db, parent_id=w.job_id, context=INHERITS, status="completed"
+        )
+        async with db.acquire() as conn, conn.transaction():
+            await conn.execute("UPDATE jobs SET status='paused' WHERE id=$1", child_id)
+            assert await w.service.release_job(str(w.job_id)) == settle_pending
+    else:
+        assert await w.service.release_job(str(w.job_id)) == settle_pending
+        child_id = await insert_job(db, parent_id=w.job_id, context=INHERITS)
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert workspace["status"] == "retiring_process_zero"
+
+    extract = FakeExtract(db)
+    dependencies = SimpleNamespace(
+        store=db,
+        logger=logging.getLogger("child-of-a-sleeping-parent"),
+        workspace_provisioner=w.provisioner,
+        workspace_suspension=suspension_for(db, w, extract),
+        preflight_timeout_seconds=lambda: None,
+    )
+
+    async def dispatch():
+        job = dict(await db.get_job(str(child_id)))
+        answer = await resolve_subjob_inherited_workspace(
+            job, dependencies=dependencies
+        )
+        return answer, _context_of_row(job).get("workspace_container")
+
+    # The Pod is going away: the child waits and does not ride it.
+    assert await dispatch() == (("wait", None), None)
+
+    w.cluster.fail_deletes = False
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "released", "resumed"
+    )
+    w.restore = restorable(w, monkeypatch)
+    assert await dispatch() == (("wait", None), None)
+    await wake_module._restore_tasks[str(w.job_id)]
+
+    answer, rides = await dispatch()
+    assert answer == ("proceed", None)
+    assert_restored(await context_of(db, w), w)
+    assert rides["_runtime_incarnation"] == w.restore.created[0]
+    assert len(extract.calls) == 1
+    assert (await job_row(db, w.job_id))["status"] == "pending_review"
 
 
 @pytest.mark.asyncio

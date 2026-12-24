@@ -22,11 +22,11 @@ run in a fixed order, each only after the one before it succeeded:
    the checksum the job's snapshot record names, before and after;
 6. settle: the Pod is retired through the cleanup protocol, admitted by the
    database only while the job, its idle episode, its leases and the
-   verified snapshot are what the record says, and none of the job's
-   execution work is unfinished.
+   verified snapshot are what the record says, none of the job's execution
+   work is unfinished and no child runs on the Pod.
 
-Whenever a step fails, a person acts in between, or a command of the job is
-still being finished
+Whenever a step fails, a person acts in between, a command of the job is
+still being finished or a child starts on its Pod
 (:mod:`~orchestrator.services.workspace_sleep_gate`), the release is dropped
 (:func:`~orchestrator.services.container_idle_release_store.abandon_idle_release`)
 and the Pod stays. A release whose settle the database admitted cannot be
@@ -1728,8 +1728,9 @@ class ContainerIdleReleaseService:
         The switch goes first: turned off, the tick ends the episode, which
         also takes the authority away. An authority that cannot be read is
         ``authority_unavailable``, not a person's act, and neither is
-        unfinished execution work of a job that is otherwise as recorded:
-        that is ``completion_open``.
+        open work of a job that is otherwise as recorded: that is
+        ``completion_open`` for its own unfinished execution work and
+        ``shared_child`` for a child on its Pod.
         """
         if not container_idle_release_enabled():
             return "switch_off"
@@ -1747,7 +1748,9 @@ class ContainerIdleReleaseService:
                     job_id,
                     open_work,
                 )
-                return "completion_open"
+                return (
+                    "shared_child" if open_work == "shared_child" else "completion_open"
+                )
         except Exception:
             logger.warning(
                 "Idle release authority of job %s could not be read",

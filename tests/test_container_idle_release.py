@@ -778,6 +778,11 @@ def _open_work_during_capture(world):
     world.open_work = "command"
 
 
+def _child_before_quiesce(world):
+    world.authority = [False]
+    world.open_work = "shared_child"
+
+
 def _capture_failed(world):
     world.capture_result = False
     world.capture_writes = {"status": "capture_failed", "error": "rc=2"}
@@ -954,6 +959,12 @@ ABANDON_CASES = {
     "completion_open_before_quiesce": (
         _open_work_before_quiesce,
         "completion_open",
+        AFTER_IDENTITY + ["authority"],
+        set(),
+    ),
+    "shared_child_before_quiesce": (
+        _child_before_quiesce,
+        "shared_child",
         AFTER_IDENTITY + ["authority"],
         set(),
     ),

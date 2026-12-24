@@ -1077,6 +1077,34 @@ async def test_the_authority_ends_with_open_work(db, work):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shares", ["by_the_flag", "by_the_pod_name"])
+async def test_the_authority_ends_with_a_child_on_the_pod(db, shares):
+    job_id, record = await recorded_job(db)
+    release = {"job_id": job_id, "release_id": record.release_id}
+    context = INHERITS
+    if shares == "by_the_pod_name":
+        workspace = (await job_row(db, job_id))["context"]["workspace_container"]
+        context = {"workspace_container": {"pod_name": workspace["pod_name"]}}
+    child = await insert_job(db, parent_id=job_id, context=context, status="completed")
+    # Neither a child that has ended nor one on a Pod of its own holds it.
+    await insert_job(
+        db, parent_id=job_id, context={"workspace_container": {"pod_name": "its-own"}}
+    )
+    assert await idle_release_authority(db, **release) is True
+
+    await set_status(db, child, "paused")
+    assert await idle_release_authority(db, **release) is False
+    assert await idle_release_stopped_by_open_work(db, **release) == "shared_child"
+
+    # The job's own work is named first, as when the release is recorded.
+    await start_work(db, job_id, "parked")
+    assert await idle_release_stopped_by_open_work(db, **release) == "command"
+    await remove_work(db, job_id)
+    await set_status(db, child, "cancelled")
+    assert await idle_release_authority(db, **release) is True
+
+
+@pytest.mark.asyncio
 async def test_open_work_is_not_the_reason_once_a_person_acted(db):
     # The job was resumed and a worker runs it: the work came with the act.
     job_id, record = await recorded_job(db)

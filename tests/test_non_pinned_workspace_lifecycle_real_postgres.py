@@ -4604,16 +4604,63 @@ async def test_the_settle_is_admitted_once_the_work_is_gone(db, monkeypatch, wor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("work", ["claim", "command"])
+@pytest.mark.parametrize("shares", ["by_the_flag", "by_the_pod_name"])
+async def test_the_settle_is_refused_over_a_child_on_the_pod(db, monkeypatch, shares):
+    from tests.test_container_idle_release_store_real_postgres import (
+        INHERITS,
+        insert_job,
+    )
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    context = INHERITS
+    if shares == "by_the_pod_name":
+        workspace = await _workspace_of(db, job_id)
+        context = {"workspace_container": {"pod_name": workspace["pod_name"]}}
+    await insert_job(db, parent_id=job_id, context=context)
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", ["completed", "failed", "cancelled"])
+async def test_the_settle_is_admitted_over_a_child_that_has_ended(
+    db, monkeypatch, ended
+):
+    from tests.test_container_idle_release_store_real_postgres import (
+        INHERITS,
+        insert_job,
+    )
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    await insert_job(db, parent_id=job_id, context=INHERITS, status=ended)
+
+    intent = await _prepare_idle_release_intent(
+        db,
+        job_id,
+        record.runtime_incarnation,
+        _fence_of(record),
+        require_idle_owner=True,
+    )
+    assert intent is not None and intent["target_disposition"] == "suspended"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", ["claim", "command", "child"])
 async def test_the_settle_waits_for_work_that_is_just_being_written(
     db, monkeypatch, work
 ):
     """Two connections overlap: a control claims the job (or a report is
-    accepted) in a transaction that is still open when the settle asks. The
-    settle waits for the job's row, sees the work once it is committed, and
-    is refused."""
+    accepted, or a child on its Pod is created) in a transaction that is still
+    open when the settle asks. The settle waits for the job's row, sees the
+    work once it is committed, and is refused."""
     from orchestrator.services.completion_control import CompletionControl
-    from tests.test_container_idle_release_store_real_postgres import add_command
+    from tests.test_container_idle_release_store_real_postgres import (
+        INHERITS,
+        add_command,
+        insert_job,
+    )
 
     job_id, record = await _idle_release_job(db, monkeypatch)
     async with db.acquire() as conn:
@@ -4633,6 +4680,9 @@ async def test_the_settle_waits_for_work_that_is_just_being_written(
                 expected_status="pending_review",
                 expected_lane="pinned",
             )
+        elif work == "child":
+            # The foreign key holds the parent's row until the child is there.
+            await insert_job(conn, parent_id=job_id, context=INHERITS)
         else:
             # As accept_completion_command: the job's row first.
             await conn.fetchrow("SELECT id FROM jobs WHERE id=$1 FOR UPDATE", job_id)
