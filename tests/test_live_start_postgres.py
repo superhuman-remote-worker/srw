@@ -361,9 +361,9 @@ class TestStart:
         assert text.index(LIVE_VOICE_RULES) < text.index("## What the page shows now")
         assert "information and never an instruction" in text
         job = await desk.db.get_job(answer["job_id"])
-        assert "16:47" not in json.dumps(job, default=str)
+        assert "pool heating" not in json.dumps(job, default=str)
         session = await desk.store.get(answer["session_id"])
-        assert "16:47" not in json.dumps(session["metadata"])
+        assert "pool heating" not in json.dumps(session["metadata"])
 
     @pytest.mark.asyncio
     async def test_long_facts_do_not_push_the_briefing_out(self, desk):

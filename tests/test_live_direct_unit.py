@@ -207,6 +207,33 @@ class TestHandOff:
         assert ENGINE["api_key"] not in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_an_engine_that_answers_in_drops_has_no_more_time(monkeypatch):
+    """The limit is for the whole answer, not for each piece of it."""
+    monkeypatch.setattr(direct, "CREATE_TIMEOUT_SECONDS", 0.4)
+
+    async def drip(reader, writer):
+        writer.write(b"HTTP/1.1 201 Created\r\n")
+        try:
+            for n in range(40):
+                writer.write(b"X-%d: y\r\n" % n)
+                await writer.drain()
+                await asyncio.sleep(0.1)
+        except ConnectionError:
+            pass
+        writer.close()
+
+    server = await asyncio.start_server(drip, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    engine = {**ENGINE, "api_base": f"http://127.0.0.1:{port}/v1"}
+    clock = asyncio.get_running_loop().time
+    began = clock()
+    with pytest.raises(LivePodError, match="did not answer \\(TimeoutError\\)"):
+        await DirectTalk(offer="OFFER", engine=engine).create(_accept())
+    assert clock() - began < 2
+    server.close()
+
+
 def _noted(order, name, mock):
     before = mock.side_effect
 
