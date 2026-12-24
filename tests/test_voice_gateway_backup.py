@@ -812,8 +812,18 @@ async def test_instructions_the_first_voice_has_no_room_for(monkeypatch):
         assert switch["message"].startswith("talking model: no room for the instr")
 
 
+async def _hang_up(talk: TwoVoiceTalk) -> None:
+    engine, clock = talk.engine, asyncio.get_running_loop().time
+    asked = clock()
+    assert await talk.post("hangup", {}) == 200
+    assert clock() - asked < 2
+    await asyncio.sleep(1.0)
+    assert talk.session.close_reason == "close_requested"
+    assert engine._switch.done() and engine.now._task.done()
+
+
 @pytest.mark.asyncio
-async def test_a_hangup_during_the_switch_ends_the_talk(monkeypatch):
+async def test_a_hangup_while_the_backup_loads_ends_the_talk(monkeypatch):
     async with two_voices(monkeypatch) as talk:
         slow_to_load(monkeypatch, 0.8)
         await talk.begin(talk.push)
@@ -821,15 +831,23 @@ async def test_a_hangup_during_the_switch_ends_the_talk(monkeypatch):
         talk.first.always["llm"] = 401
         await talk.speak()
         await talk.until(talk.switches)
-        engine = talk.engine
-        started = asyncio.get_running_loop().time()
-        assert await talk.post("hangup", {}) == 200
-        assert asyncio.get_running_loop().time() - started < 3
-        await asyncio.sleep(1.0)
-        assert talk.session.close_reason == "close_requested"
-        assert engine._switch.done() and engine.now._task.done()
+        await _hang_up(talk)
         assert talk.errors() == ["voice_switched"]
         assert not talk.backup.llm_requests
+
+
+@pytest.mark.asyncio
+async def test_a_hangup_while_the_first_voice_finishes_ends_the_talk(monkeypatch):
+    async with two_voices(monkeypatch) as talk:
+        talk.first.always["llm"] = 401  # found while the greeting is said
+        await talk.begin(talk.push)
+        await talk.append("instructions", GREETING.replace(WELCOME, LONG))
+        await talk.until(lambda: talk.port.played_ms() > 500)
+        assert talk.engine.now._leaving
+        await _hang_up(talk)
+        # The talk was over before the backup began.
+        assert talk.errors() == []
+        assert not talk.backup.prewarms
 
 
 @pytest.mark.asyncio
