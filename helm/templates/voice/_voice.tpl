@@ -177,8 +177,7 @@ sources:
     listen: 0.0.0.0:18442
     public_url: {{ include "srw.voiceAudioSocketUrl" . | quote }}
     allowed_origins:
-      - {{ include "srw.cockpitUrl" . | quote }}
-      {{- range $gateway.audioSocket.allowedOrigins }}
+      {{- range prepend $gateway.audioSocket.allowedOrigins (include "srw.cockpitUrl" .) | uniq }}
       - {{ . | quote }}
       {{- end }}
 {{- else }}
