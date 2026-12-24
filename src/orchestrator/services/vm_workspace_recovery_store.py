@@ -360,6 +360,21 @@ RETIRING_VM_STATUSES = frozenset({"retiring_process_zero", "deleting", "deleted"
 # disk. The second is from the recovery of an older version: PostgreSQL does not
 # let a Delete purge a disk that was kept under it.
 VM_RECYCLE_SOURCES = ("dispatcher_vm_recycle", "legacy_vm_recovery_release")
+# During an update an orchestrator of that older version may still be at it, and it
+# ends what it began. So its clean-up is only taken over or back when it is older
+# than this. {0} is the row of the clean-up.
+_RECYCLE_WAS_LEFT_SQL = (
+    f"({{0}}.source<>'{VM_RECYCLE_SOURCES[1]}' "
+    "OR {0}.admitted_at<clock_timestamp()-interval '15 minutes')"
+)
+# PostgreSQL lets the Delete of a Job purge a disk only when each clean-up that
+# kept it had one of these sources (validate_vm_job_retained_disk_purge).
+KEEPS_THAT_DELETE_ACCEPTS = (
+    "dispatcher_vm_recycle",
+    "lifecycle_vm_reap",
+    "job_terminal_vm_release",
+    "public_vm_delete",
+)
 # The dispatcher does not repeat a recycle any more: its Job has ended, or the
 # VM's record says that it is done.
 _RECYCLE_LEFT_OPEN_SQL = (
@@ -2008,7 +2023,8 @@ class VMWorkspaceRecoveryStore:
 
         One from the recovery of an older version becomes the dispatcher's in the
         same transaction, so that a Delete may purge the disk later. None when it
-        is of another VM, is done or may not go on now, or when its Job goes on.
+        is of another VM, is done or may not go on now, when its Job goes on, or
+        when that older version may still be at it.
         """
         async with self.db.acquire() as conn, conn.transaction():
             # The lock order of admission: owner, disk, owner row, admission.
@@ -2041,7 +2057,7 @@ class VMWorkspaceRecoveryStore:
                 "JOIN unnest($2::text[],$3::uuid[],$4::text[]) AS r(source,request_id,"
                 "digest) ON a.source=r.source AND a.request_id=r.request_id "
                 "AND a.intent_digest=r.digest WHERE a.id=$1 AND a.completed_at IS NULL "
-                "FOR UPDATE OF a",
+                f"AND {_RECYCLE_WAS_LEFT_SQL.format('a')} FOR UPDATE OF a",
                 admission_id,
                 list(asked),
                 [identities[2] for identities in asked.values()],
@@ -2073,15 +2089,15 @@ class VMWorkspaceRecoveryStore:
             return permit if permit.allowed else None
 
     async def has_old_vm_recovery(self, job_id: str, identity: Any) -> bool:
-        """See :meth:`take_over_old_vm_recovery`."""
+        """See :meth:`take_over_old_vm_recovery`. Not one that may still go on."""
         owner_id, _pvc_uid, request_id, _digest, _intent = _old_vm_recovery(
             job_id, identity
         )
         async with self.db.acquire() as conn:
             return await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a "
                 "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
-                "AND completed_at IS NULL)",
+                f"AND completed_at IS NULL AND {_RECYCLE_WAS_LEFT_SQL.format('a')})",
                 owner_id,
                 request_id,
             )
@@ -2396,10 +2412,10 @@ class VMWorkspaceRecoveryStore:
         admitted. Its VM is retiring by then, so it gets no farther than a new
         recycle, and the next Delete takes that back too.
 
-        False when nothing is open, or when a child of the controller or a proof
-        refers to it. Also for a cancelled Job of the shared pool: PostgreSQL
-        admits no new clean-up there but the one that keeps the disk, so the open
-        one is finished first.
+        False when nothing is open, when a child of the controller or a proof
+        refers to it, or when an older version may still be at it. Also for a
+        cancelled Job of the shared pool: PostgreSQL admits no new clean-up there
+        but the one that keeps the disk, so the open one is finished first.
         """
         owner_id = UUID(str(job_id))
         requests = []
@@ -2449,7 +2465,7 @@ class VMWorkspaceRecoveryStore:
                     "ON a.request_id=r.request_id AND a.intent_digest=r.digest "
                     "WHERE a.owner_kind='job' AND a.owner_id=$1 "
                     "AND a.parent_admission_id IS NULL AND a.completed_at IS NULL "
-                    "FOR UPDATE OF a",
+                    f"AND {_RECYCLE_WAS_LEFT_SQL.format('a')} FOR UPDATE OF a",
                     owner_id,
                     [request_id for request_id, _digest in requests],
                     [digest for _request_id, digest in requests],

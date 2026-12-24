@@ -1953,6 +1953,19 @@ async def _recycles(db, controller, owner):
     assert controller.deletes == [{"purge_disk": False}]
 
 
+async def _was_admitted_before(db, owner, minutes):
+    """The open clean-ups of the Job are that old."""
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE vm_workspace_cleanup_admissions SET admitted_at="
+            "admitted_at-make_interval(mins=>$2) "
+            "WHERE owner_id=$1 AND completed_at IS NULL",
+            owner,
+            minutes,
+        )
+
+
 async def _vm_admissions(db, owner):
     return [
         found
@@ -2211,6 +2224,7 @@ async def _delete_after_an_old_recovery(db, monkeypatch, lane, then, *, charged)
         **vm_cleanup_kwargs(cleanup),
     )
     assert outcome.disposition == "process_zero_unproven" and not controller.deletes
+    await _was_admitted_before(db, owner, 60)
     # Nobody but the dispatcher acts while it may start the Job.
     await _background(db, controller, owner, reconciler)
     assert await _vm_admissions(db, owner) == [("legacy_vm_recovery_release", None)]
@@ -2359,6 +2373,7 @@ async def test_a_recycle_that_cannot_be_finished_stays_open(
             purge_disk=False,
         )
         assert cleanup.allowed
+        await _was_admitted_before(db, owner, 60)
     await _set_status(db, owner, "failed")
     deletes = list(controller.deletes)
     if machine == "another":
@@ -2520,7 +2535,8 @@ async def test_nobody_is_told_to_delete_a_job_that_delete_refuses(
     assert "elete the Job" not in warning
     with pytest.raises(HTTPException) as refused:
         await _delete_by_person(db, controller, owner)
-    assert refused.value.status_code == 503
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "job_disk_delete_needs_update"
     assert controller.disk_present
 
 

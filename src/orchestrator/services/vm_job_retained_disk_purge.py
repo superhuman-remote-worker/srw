@@ -14,6 +14,8 @@ from uuid import UUID
 from shared.vm_resource_admission import ResourceAdmissionError
 
 from orchestrator.services.vm_workspace_recovery_store import (
+    _ENDED_JOB_STATUSES,
+    WAITING_JOB_STATUSES,
     CleanupPermit,
     bind_vm_cleanup_permit,
     cleanup_intent_digest,
@@ -123,12 +125,32 @@ async def _exact_controller_purge_child_open(store, permit, candidate):
         )
 
 
-async def acquire_job_retained_disk_purge(store, *, job_id: str, identity):
+async def end_waiting_job_on_conn(store, conn, owner: UUID) -> None:
+    """Cancel a Job that waits, in the transaction that admits the Delete's purge.
+
+    It must not start again on a disk that goes, and PostgreSQL lets only the disk
+    of an ended Job go. The caller has locked the rows of the queue and the Job,
+    in this order. Raises when the Job may not end, so that nothing is changed.
+    """
+    status = await conn.fetchval("SELECT status::text FROM jobs WHERE id=$1", owner)
+    if status in _ENDED_JOB_STATUSES:
+        return
+    if status not in WAITING_JOB_STATUSES or not await store.db.cancel_job_on_conn(
+        conn, owner
+    ):
+        raise ResourceAdmissionError("job_not_ended")
+
+
+async def acquire_job_retained_disk_purge(
+    store, *, job_id: str, identity, with_job: bool = False
+):
     """Return None only when this Job has no typed retained physical stop.
 
     A recognized but incomplete chain returns a refusal or raises, never
     falls through to generic cleanup. The SQL validator owns all predecessor,
     workspace and charge authority checks under the same locks.
+
+    ``with_job``: see :func:`end_waiting_job_on_conn`.
     """
 
     try:
@@ -158,6 +180,10 @@ async def acquire_job_retained_disk_purge(store, *, job_id: str, identity):
             "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
             f"workspace-recovery-pvc:{pvc}",
         )
+        if with_job:
+            await conn.fetchrow(
+                "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", owner
+            )
         if (
             await conn.fetchrow("SELECT id FROM jobs WHERE id=$1 FOR UPDATE", owner)
             is None
@@ -256,6 +282,8 @@ async def acquire_job_retained_disk_purge(store, *, job_id: str, identity):
         )
         if not permit.allowed:
             return permit
+        if with_job:
+            await end_waiting_job_on_conn(store, conn, owner)
         bound = bind_vm_cleanup_permit(permit, request_id=request_id, intent=intent)
         if permit.completed_outcome is not None:
             # A completed historical parent without our immutable receipt is

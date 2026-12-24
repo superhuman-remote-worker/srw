@@ -476,6 +476,13 @@ class JobControlOperations:
         )
         return result
 
+    async def _resume_refused(self, job_id: str, detail: str) -> HTTPException:
+        """The answer when the write of a Resume was refused."""
+        if await self.dependencies.store.ended_job_vm_cleanup_open(job_id):
+            # The next Delete finishes it. Until then the job can get no VM.
+            detail = "Workspace cleanup is still pending"
+        return HTTPException(status_code=409, detail=detail)
+
     async def retry_workspace_recovery(
         self,
         job_id: str,
@@ -1688,12 +1695,10 @@ class JobControlOperations:
                     completion_commands_enabled=self.dependencies.completion_commands_enabled(),
                 )
                 if not acknowledged:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            "The redispatch circuit changed or is under completion "
-                            "control; no acknowledgement was applied."
-                        ),
+                    raise await self._resume_refused(
+                        job_id,
+                        "The redispatch circuit changed or is under completion "
+                        "control; no acknowledgement was applied.",
                     )
                 self.dependencies.logger.warning(
                     "Redispatch-livelock circuit acknowledged for job %s by %s",
@@ -1839,9 +1844,8 @@ class JobControlOperations:
                             "concurrent resume; job queued for auto-dispatch",
                             "job_id": job_id,
                         }
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Job changed while it was being queued for resume",
+                    raise await self._resume_refused(
+                        job_id, "Job changed while it was being queued for resume"
                     )
                 if reset_held_restore:
                     # A dispatcher pass that finds the job queued before this

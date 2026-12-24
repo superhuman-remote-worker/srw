@@ -33,6 +33,7 @@ from orchestrator.services.ssh_helpers import orchestrator_can_reach
 from orchestrator.services.vm_workspace_recovery_store import (
     _REAPABLE_JOB_STATUSES,
     CHILD_USES_VM,
+    CleanupPermit,
     acquire_vm_cleanup_permit,
     complete_vm_cleanup_permit,
     completed_cleanup_outcome,
@@ -423,7 +424,7 @@ async def save_is_there(
 
 
 async def admit_job_disk_purge(
-    recovery_store: Any, *, job_id: str, identity: Any
+    recovery_store: Any, *, job_id: str, identity: Any, with_job: bool = False
 ) -> tuple[Any, bool]:
     """Ask for the purge that a person's delete makes, saved or not.
 
@@ -431,28 +432,56 @@ async def admit_job_disk_purge(
     earlier clean-up kept. The reaper's own clean-up of this VM is taken back
     when it was never sent: it would hold this one, for good if its disk may
     not go.
+
+    ``with_job``: the disk was kept and the Job is deleted too. One that waits is
+    cancelled in the transaction that admits the purge. A refusal, and an error,
+    leaves it as it was, its conversation included.
     """
     from orchestrator.services.vm_job_retained_disk_purge import (
         acquire_job_retained_disk_purge,
+        end_waiting_job_on_conn,
     )
 
     await recovery_store.withdraw_unsent_job_vm_delete(job_id, identity)
     retained = await acquire_job_retained_disk_purge(
-        recovery_store, job_id=job_id, identity=identity
+        recovery_store, job_id=job_id, identity=identity, with_job=with_job
     )
     if retained is not None:
         return retained, True
-    return (
-        await acquire_vm_cleanup_permit(
-            recovery_store,
-            owner_kind="job",
-            owner_id=job_id,
-            identity=identity,
-            source="public_vm_delete",
-            purge_disk=True,
-        ),
-        False,
+    asked = dict(
+        owner_kind="job",
+        owner_id=job_id,
+        identity=identity,
+        source="public_vm_delete",
+        purge_disk=True,
     )
+    if not with_job:
+        return await acquire_vm_cleanup_permit(recovery_store, **asked), False
+    owner = UUID(job_id)
+    async with recovery_store.db.acquire() as conn, conn.transaction():
+        # The lock order of admission: owner, disk, queue, owner row, admission.
+        for lock_key in (
+            f"workspace-recovery:job:{owner}",
+            f"workspace-recovery-pvc:{identity.rootdisk_pvc_uid}",
+        ):
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lock_key
+            )
+        await conn.fetchrow(
+            "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", owner
+        )
+        kept_by = await conn.fetchval(
+            "SELECT context->'vm'->>'provision_generation' FROM jobs WHERE id=$1 "
+            "FOR UPDATE",
+            owner,
+        )
+        if kept_by is None or kept_by != identity.provision_generation:
+            # Resumed meanwhile: the disk is for the next VM.
+            return CleanupPermit(allowed=False, reason="vm_record_changed"), False
+        permit = await acquire_vm_cleanup_permit(recovery_store, **asked, _conn=conn)
+        if permit.allowed:
+            await end_waiting_job_on_conn(recovery_store, conn, owner)
+    return permit, False
 
 
 async def purge_job_vm_disk(

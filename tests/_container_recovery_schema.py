@@ -47,6 +47,9 @@ async def create_empty_container_recovery_ledger(conn):
 async def create_undischarged_pinned_cancel_retention_ledger(conn):
     """Model the pending policy-4 CAS dependency in partial Job schemas.
 
+    And the empty table of VM clean-ups, where a Resume looks for the open delete
+    of a kept disk.
+
     The production discharge proof lives in migration 0528. These fixtures
     exercise unrelated resume/context writes and only need its conservative
     undischarged state; full-chain tests cover actual settlement/discharge.
@@ -57,6 +60,14 @@ async def create_undischarged_pinned_cancel_retention_ledger(conn):
             cleanup_admission_id uuid PRIMARY KEY,
             job_id uuid NOT NULL,
             policy_version integer NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS vm_workspace_cleanup_admissions (
+            id uuid PRIMARY KEY,
+            owner_kind text NOT NULL,
+            owner_id uuid NOT NULL,
+            source text NOT NULL,
+            parent_admission_id uuid,
+            completed_at timestamptz
         );
         CREATE OR REPLACE FUNCTION public.vm_job_cancel_retention_discharged(uuid)
         RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;

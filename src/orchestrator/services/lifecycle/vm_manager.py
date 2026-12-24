@@ -67,6 +67,7 @@ from orchestrator.services.vm_provisioner import (
 )
 from orchestrator.services.vm_provisioning_cleanup import GUEST_SILENCE_KEY
 from orchestrator.services.vm_workspace_recovery_store import (
+    KEEPS_THAT_DELETE_ACCEPTS,
     RETIRING_VM_STATUSES,
     VM_RECYCLE_SOURCES,
     VMWorkspaceRecoveryStore,
@@ -135,14 +136,6 @@ _PARKED_VM_STATUSES = frozenset({"failed"})
 # A strict save can take minutes and the reaper makes one after the other, so one
 # pass makes at most this many for Jobs that wait. Ended Jobs have their pauses.
 _WHOLE_SAVES_PER_PASS = 2
-# PostgreSQL lets the Delete of a Job purge a disk only when each clean-up that
-# kept it had one of these sources (validate_vm_job_retained_disk_purge).
-_KEEPS_THAT_DELETE_ACCEPTS = (
-    "dispatcher_vm_recycle",
-    "lifecycle_vm_reap",
-    "job_terminal_vm_release",
-    "public_vm_delete",
-)
 
 
 def expected_vm_shas() -> set[str]:
@@ -1834,7 +1827,7 @@ class VMInstanceManager:
                     ["", *_TORN_DOWN_VM_STATUSES, *_PARKED_VM_STATUSES],
                     after,
                     WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
-                    list(_KEEPS_THAT_DELETE_ACCEPTS),
+                    list(KEEPS_THAT_DELETE_ACCEPTS),
                 )
             found += page or []
             if len(page or []) < 100:

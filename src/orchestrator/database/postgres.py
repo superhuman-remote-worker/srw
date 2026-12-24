@@ -556,6 +556,21 @@ _VM_DELETE_COUNTS_REMOVED_NODE_SQL = (
     "?& ARRAY['deleted_by_person', 'removed_at'])"
 )
 
+#: The clean-ups of an ended Job's VM or disk that its Resume waits for.
+#: ``public_vm_delete``: a person deletes the disk. No other VM can take it, so the
+#: Job cannot go on before that delete is repeated and done.
+_RESUME_WAITS_FOR_CLEANUPS = ("public_vm_delete",)
+# One of them is open. Read it with the Job's row locked: they are admitted under
+# that lock.
+_ENDED_JOB_VM_CLEANUP_OPEN_SQL = (
+    "(status::text IN ('completed', 'failed', 'cancelled') AND EXISTS ("
+    "SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
+    "WHERE vm_cleanup.owner_kind='job' AND vm_cleanup.owner_id=jobs.id "
+    f"AND vm_cleanup.source IN ({', '.join(map(repr, _RESUME_WAITS_FOR_CLEANUPS))}) "
+    "AND vm_cleanup.parent_admission_id IS NULL "
+    "AND vm_cleanup.completed_at IS NULL))"
+)
+
 
 #: A held Job is offered to the dispatcher only while its old VM is replaced.
 _NOT_HELD_OR_VM_REPLACED_SQL = (
@@ -6328,13 +6343,14 @@ class PostgresDB:
                 )
             )
 
-    async def cancel_job(self, job_id: str) -> bool:
+    async def cancel_job(self, job_id: str, *, prune_checkpoints: bool = True) -> bool:
         """Cancel a job by setting its status to 'cancelled'.
 
         Clears assigned_agent_id so the agent is no longer associated with this job.
 
         Args:
             job_id: Job UUID as string
+            prune_checkpoints: False when the caller does that itself, later
 
         Returns:
             True if cancelled, False if not found or already completed/cancelled
@@ -6344,53 +6360,55 @@ class PostgresDB:
         except ValueError:
             return False
 
-        async with self.acquire() as conn:
-            async with conn.transaction():
-                # Access admission takes queue -> Job before inserting a lease.
-                # Lock both rows first, then read leases in a fresh statement:
-                # an UPDATE blocked on Job would otherwise retain a snapshot
-                # from before the winning admission committed.
-                await conn.fetchrow(
-                    "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE",
-                    uuid_val,
-                )
-                job = await conn.fetchrow(
-                    "SELECT status::text AS status FROM jobs WHERE id=$1 FOR UPDATE",
-                    uuid_val,
-                )
-                if job is None or job["status"] in {"completed", "cancelled"}:
-                    return False
-                if await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
-                    "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-                    "AND expires_at>clock_timestamp())",
-                    uuid_val,
-                ):
-                    return False
-                result = await conn.execute(
-                    "UPDATE jobs SET status='cancelled', assigned_agent_id=NULL, "
-                    f"error_message={_error_message_after_cancel_sql()}, "
-                    "updated_at=CURRENT_TIMESTAMP WHERE id=$1 "
-                    "AND status NOT IN ('completed','cancelled')",
-                    uuid_val,
-                )
-                if result == "UPDATE 1":
-                    from orchestrator.services.connector_credential_leases import (
-                        revoke_execution_leases,
-                    )
-
-                    await revoke_execution_leases(
-                        conn, job_id=uuid_val, reason="job_cancelled"
-                    )
-
-        cancelled = result == "UPDATE 1"
-        if cancelled:
+        async with self.acquire() as conn, conn.transaction():
+            cancelled = await self.cancel_job_on_conn(conn, uuid_val)
+        if cancelled and prune_checkpoints:
             # Terminal → prune the LangGraph checkpoint (no-op on sqlite backend).
             try:
                 await self.delete_checkpoint_thread(job_id)
             except Exception as e:
                 logger.debug("checkpoint prune skipped for %s: %s", job_id, e)
         return cancelled
+
+    async def cancel_job_on_conn(self, conn, job_uuid: UUID) -> bool:
+        """The write of :meth:`cancel_job`, in the transaction of the caller.
+
+        It takes the row of the queue and then that of the Job.
+        """
+        # Access admission takes queue -> Job before inserting a lease.
+        # Lock both rows first, then read leases in a fresh statement:
+        # an UPDATE blocked on Job would otherwise retain a snapshot
+        # from before the winning admission committed.
+        await conn.fetchrow(
+            "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", job_uuid
+        )
+        job = await conn.fetchrow(
+            "SELECT status::text AS status FROM jobs WHERE id=$1 FOR UPDATE", job_uuid
+        )
+        if job is None or job["status"] in {"completed", "cancelled"}:
+            return False
+        if await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
+            "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
+            "AND expires_at>clock_timestamp())",
+            job_uuid,
+        ):
+            return False
+        result = await conn.execute(
+            "UPDATE jobs SET status='cancelled', assigned_agent_id=NULL, "
+            f"error_message={_error_message_after_cancel_sql()}, "
+            "updated_at=CURRENT_TIMESTAMP WHERE id=$1 "
+            "AND status NOT IN ('completed','cancelled')",
+            job_uuid,
+        )
+        if result != "UPDATE 1":
+            return False
+        from orchestrator.services.connector_credential_leases import (
+            revoke_execution_leases,
+        )
+
+        await revoke_execution_leases(conn, job_id=job_uuid, reason="job_cancelled")
+        return True
 
     async def linearize_pinned_cancel(
         self,
@@ -15231,11 +15249,53 @@ class PostgresDB:
             f" AND ($2::text <> 'workspace_container' OR NOT {container_creation_in_flight_sql('context')})"
             f" AND NOT {worker_execution_held_sql('context')}"
             f" AND ($2::text <> 'vm' OR NOT {_VM_DELETE_COUNTS_REMOVED_NODE_SQL})"
+            f" AND ($2::text <> 'vm' OR NOT {_ENDED_JOB_VM_CLEANUP_OPEN_SQL})"
         )
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
+            # The lock first: a purge that is admitted while this waits is then
+            # seen by the write.
+            await conn.fetchrow(
+                "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE", uuid_val
+            )
             result = await conn.execute(query, uuid_val, key)
 
         return result == "UPDATE 1"
+
+    async def kept_disk_needs_update(self, job_id: str) -> bool:
+        """Whether PostgreSQL lets no Delete purge the disk that the Job kept yet."""
+        from orchestrator.services.vm_workspace_recovery_store import (
+            KEEPS_THAT_DELETE_ACCEPTS,
+        )
+
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM jobs j "
+                    "JOIN vm_workspace_cleanup_admissions a "
+                    "ON a.owner_kind='job' AND a.owner_id=j.id "
+                    "AND a.pvc_uid::text=j.context->'vm'->>'rootdisk_pvc_uid' "
+                    "JOIN vm_resource_cleanup_stop_receipts s "
+                    "ON s.cleanup_admission_id=a.id "
+                    "WHERE j.id=$1::uuid AND a.source<>ALL($2::text[]) "
+                    "AND s.stop_evidence->>'pvc_disposition'='retained')",
+                    UUID(job_id),
+                    list(KEEPS_THAT_DELETE_ACCEPTS),
+                )
+            )
+
+    async def ended_job_vm_cleanup_open(self, job_id: str) -> bool:
+        """Whether a clean-up of this ended Job's VM or disk is still open.
+
+        Then its Resume is refused, see ``_RESUME_WAITS_FOR_CLEANUPS``.
+        """
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    f"SELECT {_ENDED_JOB_VM_CLEANUP_OPEN_SQL} FROM jobs "
+                    "WHERE id=$1::uuid",
+                    UUID(job_id),
+                )
+            )
 
     async def merge_vm_context_if_current(
         self,
@@ -39683,6 +39743,7 @@ class PostgresDB:
                    updated_at = CURRENT_TIMESTAMP
              WHERE id = $1{lane_guard}{lifecycle_guard}{status_guard}{route_guard}{completion_guard}{control_guard}{trip_guard}{retirement_guard}{pinned_retention_guard}{hold_guard}
                AND NOT {_VM_DELETE_COUNTS_REMOVED_NODE_SQL}
+               AND NOT {_ENDED_JOB_VM_CLEANUP_OPEN_SQL}
                AND NOT EXISTS (
                    SELECT 1 FROM vm_idle_operations idle
                    WHERE idle.owner_kind='job' AND idle.owner_id=jobs.id
@@ -40034,6 +40095,7 @@ class PostgresDB:
                AND execution_lane = 'pinned'
                AND context->'{_LEASE_RECOVERY_CONTEXT_KEY}'->>'state' = 'tripped'
                AND context->'{_LEASE_RECOVERY_CONTEXT_KEY}'->>'generation' = $4::text
+               AND NOT {_ENDED_JOB_VM_CLEANUP_OPEN_SQL}
                {completion_guard}
                {control_guard}
             RETURNING id
@@ -40045,14 +40107,16 @@ class PostgresDB:
             generation,
             json.dumps(actor),
         )
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
             if completion_commands_enabled:
-                async with conn.transaction():
-                    if await self._completion_resume_blocked_on_conn(conn, job_uuid):
-                        return False
-                    row = await conn.fetchrow(query, *args)
+                if await self._completion_resume_blocked_on_conn(conn, job_uuid):
+                    return False
             else:
-                row = await conn.fetchrow(query, *args)
+                # The lock first, as in queue_job_for_resume.
+                await conn.fetchrow(
+                    "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE", job_uuid
+                )
+            row = await conn.fetchrow(query, *args)
         return row is not None
 
     async def queue_stateless_job_for_resume(

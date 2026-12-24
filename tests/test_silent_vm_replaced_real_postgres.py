@@ -58,6 +58,7 @@ from tests.test_job_vm_final_save_real_postgres import (
     _context,
     _delete_by_person,
     _start,
+    _was_admitted_before,
 )
 from tests.test_vm_creation_configuration import controller as creation_controller
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
@@ -1473,6 +1474,7 @@ async def _left_open(db, monkeypatch, *, disk="stays"):
     assert outcome.disposition == "process_zero_unproven"
     vm = await _vm(db, owner)
     assert vm["status"] == "retiring_process_zero"
+    await _was_admitted_before(db, owner, 60)
     # The dispatcher of that version was refused again and again.
     await _set_vm(
         db,
@@ -1509,6 +1511,20 @@ async def test_a_job_that_stood_still_before_the_update_comes_free(
         assert 180 <= stopped_after <= 180 + 2 * TICK_S
     await _ticks_until(_freed(db, owner), dispatcher)
 
+    await _is_replaced(db, owner, controller)
+
+
+@pytest.mark.asyncio
+async def test_an_old_recovery_that_may_still_go_on_is_left_alone(db, monkeypatch):
+    """During an update the older version may still be at it, for 15 minutes."""
+    owner, controller, _guest, dispatcher = await _left_open(db, monkeypatch)
+    await _was_admitted_before(db, owner, -50)
+
+    await _for(300, dispatcher)
+
+    assert await _open_admissions(db, owner) == [(OLD_RECOVERY, None)]
+    await _was_admitted_before(db, owner, 10)
+    await _ticks_until(_freed(db, owner), dispatcher)
     await _is_replaced(db, owner, controller)
 
 

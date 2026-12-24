@@ -503,6 +503,7 @@ async def test_concurrent_resume_of_the_same_hold_is_idempotent(
     store.get_job = AsyncMock(
         return_value={**_operator_paused_job(), "context": refreshed_context}
     )
+    store.ended_job_vm_cleanup_open = AsyncMock(return_value=False)
     operations = _operations(tmp_path, store=store, completion_commands_enabled=True)
     request = job_controls_module.JobResumeRequest(feedback=feedback)
 

@@ -79,6 +79,12 @@ _RELEASING_WORKSPACE_DELETE_MESSAGE = (
     "The job's workspace is still being released. "
     "Try deleting the job again in a minute."
 )
+# KEEPS_THAT_DELETE_ACCEPTS: nothing a person or an operator does helps here.
+_DISK_NEEDS_UPDATE_DELETE_MESSAGE = (
+    "This job cannot be deleted yet: its disk was kept when its VM was stopped, and "
+    "this version of SRW cannot delete such a disk. Nothing was deleted and the job "
+    "is unchanged. Delete it again after an update of SRW."
+)
 # The guest of the job's VM does not answer. The VM is stopped from outside,
 # which goes on in the background too, or somebody must do something first.
 _VM_STOP_UNPROVEN_MESSAGE = (
@@ -515,6 +521,7 @@ class JobControlOperations:
                 raise HTTPException(
                     status_code=409, detail="Job has child jobs; delete them first"
                 )
+            await self._refuse_delete_of_a_disk_that_needs_an_update(job_id, job)
             if job.get("status") not in _TEARDOWN_TERMINAL_STATUSES:
                 # A job that is not finished (one waiting for review above
                 # all) keeps its workspace, and nothing below releases it for
@@ -777,6 +784,34 @@ class JobControlOperations:
             raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    async def _refuse_delete_of_a_disk_that_needs_an_update(
+        self, job_id: str, job: Mapping[str, Any]
+    ) -> None:
+        """Answer 409 when PostgreSQL would not let the job's kept disk go.
+
+        Asked before anything is done. The purge itself is refused as well, and
+        then the job is as before too, but nobody could say why.
+        """
+        context = job.get("context") or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+        vm = context.get("vm")
+        if (
+            not isinstance(vm, dict)
+            or vm.get("rootdisk") != "kept"
+            or vm_needs_release(vm)
+        ):
+            return
+        ask = getattr(self.dependencies.store, "kept_disk_needs_update", None)
+        if ask is not None and await ask(job_id) is True:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "job_disk_delete_needs_update",
+                    "message": _DISK_NEEDS_UPDATE_DELETE_MESSAGE,
+                },
+            )
 
     async def _refuse_delete_of_kept_workspace(self, job_id: str) -> None:
         """Answer 409 or 503 when the row delete would refuse the workspace."""
