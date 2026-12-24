@@ -3950,6 +3950,7 @@ class ContainerProvisioner:
             return False
 
         expected_retained_pvc_uid = None
+        claim_must_be_new = False
         if owner.kind == "job":
             previous = await self._db.get_job(owner.id)
             previous_context = (previous or {}).get("context") or {}
@@ -3996,7 +3997,9 @@ class ContainerProvisioner:
                         accepted or claim_there == saved_claim
                     ):
                         expected_retained_pvc_uid = claim_there
-                    elif not (accepted and claim_state == "gone"):
+                    elif accepted and claim_state == "gone":
+                        claim_must_be_new = True
+                    else:
                         return False
             elif accepted_volume_loss(previous_context) is not None:
                 await drop_accepted_volume_loss(self._db, job_id=owner.id)
@@ -4193,12 +4196,7 @@ class ContainerProvisioner:
                 )
                 if not pvc_status:
                     return False
-                if (
-                    pvc_status == "reused"
-                    and expected_retained_pvc_uid is None
-                    and owner.kind == "job"
-                    and _creation_reservation.get("operation_kind") == "restore"
-                ):
+                if pvc_status == "reused" and claim_must_be_new:
                     # The new claim of a job that goes on without its own was
                     # to be made; another one got the name first.
                     logger.warning(
