@@ -1059,12 +1059,10 @@ async def test_a_file_that_is_staged_in_half_a_checkout_does_not_finish_it(
 
 def commit_a_file(home):
     (home / "plan.md").write_text("somebody's plan\n")
-    git(home, "add", "plan.md")
+    (home / "own.txt").write_text("somebody's\n")
+    git(home, "add", "plan.md", "own.txt")
     git(home, "commit", "-q", "-m", "my plan")
-
-
-def commit_nothing(home):
-    git(home, "commit", "-q", "--allow-empty", "-m", "nothing")
+    return git(home, "rev-parse", "HEAD").strip()
 
 
 def commit_and_push(home):
@@ -1079,64 +1077,197 @@ def commit_without_an_upstream(home):
     commit_a_file(home)
 
 
-def commit_and_leave_the_branch(home):
-    """HEAD is where it was, and the job's own branch is not."""
-    git(home, "branch", "other")
+def commit_everything_with_a_file_cut_short(home):
+    long = home / "long.txt"
+    long.write_text(long.read_text()[:4096])
+    git(home, "add", "-A")
     commit_a_file(home)
-    git(home, "symbolic-ref", "HEAD", "refs/heads/other")
+
+
+async def half_a_checkout(monkeypatch, work, remote, home, folder, library=None):
+    """All files are there but the one in ``folder``. Returns the next resume."""
+    (work / folder).mkdir()
+    (work / folder / "ü *'a.md").write_text("a\n")
+    (work / "long.txt").write_text("a line of the job\n" * 500)
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "more files")
+    git(work, "push", "-q", "origin", BRANCH)
+    (home / folder).mkdir(mode=0o555)
+
+    async def resume():
+        await Setup(monkeypatch, home, remote, library=library).run()
+
+    with pytest.raises(RuntimeError, match="could not be checked out"):
+        await resume()
+    assert not (home / ".git/index").exists()
+    return resume
+
+
+NOT_AS_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root may write everywhere")
 
 
 @pytest.mark.asyncio
 @IN_A_PROJECT
-@pytest.mark.skipif(os.geteuid() == 0, reason="root may write everywhere")
+@NOT_AS_ROOT
+@pytest.mark.parametrize("folder", ["docs", "zz-last"])
 @pytest.mark.parametrize(
     "act",
     [
         commit_a_file,
-        commit_nothing,
         commit_and_push,
         commit_without_an_upstream,
-        commit_and_leave_the_branch,
+        commit_everything_with_a_file_cut_short,
     ],
 )
-async def test_a_commit_in_half_a_checkout_is_neither_taken_for_whole_nor_lost(
-    monkeypatch, work, remote, library, home, project, act
+async def test_a_commit_in_half_a_checkout_stays_and_the_files_come_back(
+    tmp_path, monkeypatch, caplog, work, remote, library, home, project, folder, act
 ):
     """The commit has only the files that somebody staged, so for Git all the
-    others are deleted, and the next push would delete them on the branch."""
-    (work / "docs").mkdir()
-    (work / "docs/a.md").write_text("a\n")
-    git(work, "add", "-A")
-    git(work, "commit", "-q", "-m", "docs")
-    git(work, "push", "-q", "origin", BRANCH)
-    (home / "docs").mkdir(mode=0o555)
-
-    async def resume():
-        await Setup(
-            monkeypatch, home, remote, library=library if project else None
-        ).run()
-
-    with pytest.raises(RuntimeError, match="could not be checked out"):
-        await resume()
-    (home / "docs").chmod(0o755)
+    others are deleted, and a push deletes them on the branch."""
+    resume = await half_a_checkout(
+        monkeypatch, work, remote, home, folder, library if project else None
+    )
+    cloned = git(home, "rev-parse", "HEAD").strip()
+    (home / folder).chmod(0o755)
     act(home)
-    commit = git(home, "rev-parse", BRANCH)
+    commit = git(home, "rev-parse", "HEAD")
+    noted = (home / MARKER).read_text()
+    os.link(home / MARKER, tmp_path / "mark")
+    caplog.clear()
+
+    await resume()
+
+    assert git(home, "rev-parse", "HEAD", "--abbrev-ref", "HEAD") == (
+        f"{commit}{BRANCH}\n"
+    )
+    assert not (home / MARKER).exists()
+    # Never emptied: a cut there would leave a mark that says nothing.
+    assert (tmp_path / "mark").read_text() == noted
+    [warning] = [r for r in caplog.records if "these files are back" in r.getMessage()]
+    assert warning.levelname == "WARNING"
+    names = warning.getMessage().rsplit(": ", 1)[1].split(", ")
+    cut = ["long.txt"] if act is commit_everything_with_a_file_cut_short else []
+    assert names == sorted([f"{folder}/ü *'a.md", *cut])
+
+    # What the job does next, and what somebody then gets from the repository.
+    git(home, "add", "-A")
+    git(home, "commit", "-q", "-m", "next")
+    git(home, "push", "-q", "origin", f"HEAD:{BRANCH}")
+    git(tmp_path, "clone", "-q", "-b", BRANCH, str(remote), "whole")
+    for root in (home, tmp_path / "whole"):
+        assert (root / "own.txt").read_text() == "somebody's\n"
+        assert (root / "plan.md").read_text() == "somebody's plan\n"
+    assert (
+        git(
+            tmp_path / "whole",
+            "diff",
+            "--name-status",
+            "--diff-filter=DM",
+            cloned,
+            "HEAD",
+        )
+        == "M\tplan.md\n"
+    )
+
+
+@pytest.mark.asyncio
+@NOT_AS_ROOT
+async def test_files_that_cannot_be_brought_back_are_no_whole_checkout(
+    monkeypatch, work, remote, home
+):
+    resume = await half_a_checkout(monkeypatch, work, remote, home, "docs")
+    commit_a_file(home)
+    commit = git(home, "rev-parse", "HEAD")
+
+    with pytest.raises(RuntimeError, match="could not bring the missing files back"):
+        await resume()
+    assert git(home, "rev-parse", "HEAD") == commit and (home / MARKER).exists()
+
+    (home / "docs").chmod(0o755)
+    await resume()
+    assert git(home, "rev-parse", "HEAD") == commit
+    assert (home / "docs/ü *'a.md").read_text() == "a\n"
+
+
+def leave_the_branch(home):
+    """To the commit that was cloned, and on no branch, like ``git checkout``."""
+    cloned = (home / MARKER).read_text().split()[0]
+    git(home, "update-ref", "--no-deref", "HEAD", cloned)
+
+
+def commit_on_another_branch(home):
+    git(home, "branch", "other")
+    git(home, "symbolic-ref", "HEAD", "refs/heads/other")
+    return commit_a_file(home)
+
+
+def commit_on_no_branch(home):
+    leave_the_branch(home)
+    return commit_a_file(home)
+
+
+def commit_and_leave_the_branch(home):
+    commit = commit_a_file(home)
+    leave_the_branch(home)
+    return commit
+
+
+def commit_on_the_renamed_branch(home):
+    git(home, "branch", "-m", "mine")
+    return commit_a_file(home)
+
+
+def rewrite_the_last_commit(home):
+    (home / "own.txt").write_text("somebody's\n")
+    git(home, "add", "own.txt")
+    git(home, "commit", "-q", "--amend", "-m", "mine")
+    return git(home, "rev-parse", "HEAD").strip()
+
+
+@pytest.mark.asyncio
+@NOT_AS_ROOT
+@pytest.mark.parametrize(
+    "act",
+    [
+        commit_on_another_branch,
+        commit_on_no_branch,
+        commit_and_leave_the_branch,
+        commit_on_the_renamed_branch,
+        rewrite_the_last_commit,
+    ],
+)
+async def test_other_work_with_git_in_half_a_checkout_is_refused_and_kept(
+    monkeypatch, work, remote, home, act
+):
+    resume = await half_a_checkout(monkeypatch, work, remote, home, "docs")
+    (home / "docs").chmod(0o755)
+    commit = act(home)
+    refs = git(home, "rev-parse", "HEAD") + git(home, "for-each-ref")
     before = files_in(home)
 
     for _ in range(2):
-        with pytest.raises(RuntimeError, match="somebody committed") as refused:
+        with pytest.raises(RuntimeError, match="No file was lost") as refused:
             await resume()
-        assert git(home, "rev-parse", BRANCH) == commit
+        assert git(home, "rev-parse", "HEAD") + git(home, "for-each-ref") == refs
         assert files_in(home) == before and (home / MARKER).exists()
 
-    # What a person can do, word for word, and that it works.
-    advice = re.search(r"run: (git .+)\. Then resume", str(refused.value))[1]
-    subprocess.run(["sh", "-c", advice], cwd=home, check=True)
+    # The job has failed then: its workspace is saved and deleted, and the next
+    # resume clones again.
+    text = str(refused.value)
+    assert f"({commit[:12]}) is in the saved files of this job" in text
+    assert f"pushed to the branch {BRANCH}, revert it there first" in text
+    assert "shell" not in text and "git " not in text
+
+    # The guide, for a workspace that is still there.
+    guide = (Path(__file__).parents[1] / "docs/troubleshooting.md").read_text()
+    [commands] = re.findall(r"```bash\n(git branch kept-1\n.*?)```", guide, re.S)
+    subprocess.run(["sh", "-c", commands], cwd=home)
     await resume()
 
     assert_goes_on_from_git(home)
-    assert (home / "docs/a.md").read_text() == "a\n"
-    assert git(home, "rev-parse", "my-commit") == commit
+    assert (home / "docs/ü *'a.md").read_text() == "a\n"
+    kept = git(home, "for-each-ref", "--format=%(objectname)", "refs/heads/kept-*")
+    assert commit in kept.split()
 
 
 @pytest.mark.asyncio

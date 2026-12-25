@@ -1290,6 +1290,38 @@ what the Job's Git repository holds:
 be brought back from Git. To look at a Job's uncommitted files, open its IDE
 while the Job still waits for its review, before you approve it.
 
+## A Job says the clone of its repository was cut off
+
+**Symptom.** After a **Resume** a Job fails with **The clone of the job's repository
+was cut off before all its files were there, and then somebody committed or
+switched the branch in the workspace.**
+
+**Cause.** The workspace pod went away while the Job's repository was being cloned,
+and somebody used Git in the workspace before the Job went on. For Git, a commit
+there deletes every file that was missing. When the commit is on top of the Job's
+branch, the Job brings the files back by itself and names them in its log. It stops
+when the commit is on another branch or on none, when the branch was renamed or its
+history rewritten, or when the files could not be written.
+
+**Fix.** Open the Job's IDE and copy what you need: a resumed Job starts in a new
+workspace from its Git repository, without the saved files. If the commit was pushed
+to the Job's branch, revert it in the repository, or the missing files stay deleted
+there. Then press **Resume**.
+
+A Job that is still **Paused** has its workspace. If you see there that you committed
+in half a clone, put the Job's branch back before you press **Resume**, in a terminal
+of the IDE and in the folder of the repository:
+
+```bash
+git branch kept-1
+git symbolic-ref HEAD "$(sed -n 2p .git/srw-setup-unfinished)"
+git branch kept-2
+git reset --soft "$(sed -n 1p .git/srw-setup-unfinished)"
+```
+
+Your commits are on the branches `kept-1` and `kept-2` then. When the Job's branch
+was renamed, the third command prints an error that does no harm.
+
 ## The volume of an ended Job stays
 
 **Symptom.** A Job on a volume (`workspace.pvcEnabled`) has completed, failed or was

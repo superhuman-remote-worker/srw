@@ -50,13 +50,18 @@ _CLONE_POLL_INTERVAL_SECONDS = 10.0
 # ``.git`` is a sign of that: a person makes an index by staging a file, moves
 # HEAD by a commit, and the upstream too by a push.
 SETUP_UNFINISHED = ".git/srw-setup-unfinished"
+# By a rename: emptied first and then cut off, the mark would say nothing.
+_DONE = f"echo done > {SETUP_UNFINISHED}.new && mv -f -- {SETUP_UNFINISHED}.new {SETUP_UNFINISHED}"
 
 # How many files in the way of a clone the refusal names.
 _FILES_NAMED = 10
 _IN_THE_WAY = re.compile(r"^srw-in-the-way: (.+)$", re.MULTILINE)
 _REPLACED = re.compile(r"^srw-replaced: (.+)$", re.MULTILINE)
+_BROUGHT_BACK = re.compile(r"^srw-brought-back: (.+)$", re.MULTILINE)
+# The commit and the branch that were cloned, where HEAD is and where the branch.
 _HEAD_MOVED = re.compile(
-    r"^srw-head-moved-from: ([0-9a-f]{12})[0-9a-f]* (refs/heads/.+)$", re.MULTILINE
+    r"^srw-head-moved: ([0-9a-f]+) refs/heads/(\S+) ([0-9a-f]+) ([0-9a-f]+|none)\b",
+    re.MULTILINE,
 )
 
 
@@ -65,22 +70,32 @@ def _named(files: Sequence[str]) -> str:
     return names + (" and more" if len(files) > _FILES_NAMED else "")
 
 
+# Whether Git was cut off while it wrote file $2 of commit $1: the file is empty,
+# or the beginning of that version and ends at a block of 4096 bytes. A full disk
+# and a kill leave files like that, a person hardly ever does.
+_CUT_SHORT = r"""
+cut_short() {
+  [ -f "./$2" ] && [ ! -L "./$2" ] && n=$(stat -c %s -- "./$2")
+    && [ $((n % 4096)) = 0 ]
+    && git cat-file blob "$1:$2" 2>/dev/null | head -c "$n" | cmp -s - "./$2"; };
+"""
+
 # See ``GitManager._checkout_command``. Git itself names what is in the way,
 # ignored files too, and then writes nothing. The ``.git`` goes out of the root
 # before anything else, so that the next try cannot take the refusal for a
 # checkout that was cut off. A file (a link by its target) whose content the
 # repository has is deleted and named, because no content is lost with it, and
-# Git tries again. So is an empty one, and the beginning of HEAD's version that
-# ends at a block of 4096 bytes: a full disk cuts files short like that.
+# Git tries again. So is one that Git cut short.
 # ``git checkout`` ends with 0 also when it could not write a file, so one with
 # an error does not count as done.
 _CHECKOUT = r"""
 ( cd @TARGET || exit 1; b=@CLONE;
 [ "$(cat @MARK)" = done ] && exit 0;
+@CUT_SHORT
 while :; do
   out=$(LC_ALL=C git checkout -q --no-overwrite-ignore 2>&1)
     && case "$out" in *"error: "*) false;; esac
-    && echo done > @MARK && exit 0;
+    && @DONE && exit 0;
   case "$out" in
     *"would be overwritten"*|*"would lose untracked"*) ;;
     *) printf "%s\n" "$out"; exit 1;;
@@ -100,11 +115,7 @@ while :; do
       && git cat-file --batch-check < "$b/blobs" | paste -d " " - "$b/files"
          | sed "/^[0-9a-f]* blob [0-9]* /d; s|^[^/]*/||" > "$b/unknown"
       && while IFS= read -r f; do
-           [ -f "./$f" ] && [ ! -L "./$f" ] && n=$(stat -c %s -- "./$f")
-             && [ $((n % 4096)) = 0 ]
-             && git cat-file blob "HEAD:$f" 2>/dev/null
-                | head -c "$n" | cmp -s - "./$f"
-             || printf "%s\n" "$f";
+           cut_short HEAD "$f" || printf "%s\n" "$f";
          done < "$b/unknown" > "$b/left"
     ) && [ -s "$b/files" ] && [ ! -s "$b/left" ];
   then
@@ -125,15 +136,38 @@ done )
 
 # See ``GitManager.complete_checkout``. A lock that a killed Git left would stop
 # every later one; it stays while a Git process works in the root.
+# ``bring_back`` writes the files of commit $1 that are missing or cut short, and
+# over no other: ``checkout-index`` without -f never does. The index gets the
+# files of $1, the person's version of each that HEAD has, and what was written.
 _COMPLETE_CHECKOUT = r"""
 ( cd @TARGET || exit 1; root=$(pwd -P);
 ( for f in $(grep -lx git /proc/[0-9]*/comm 2>/dev/null); do
     case "$(readlink -- "${f%comm}cwd")/" in "$root"/*) exit 1;; esac;
   done ) && rm -f -- .git/index.lock;
 set -- $(cat @MARK); [ "$1" = done ] && exit 0;
-now="$(git rev-parse --verify HEAD) $(git rev-parse --verify "$2")" || exit 1;
-[ "$now" = "$1 $1" ] || { echo "srw-head-moved-from: $1 $2"; exit 1; };
-rm -f -- .git/index; git reset -q --hard && echo done > @MARK )
+was=$(git rev-parse --verify --short=12 "$1") || exit 1;
+head=$(git rev-parse --verify --short=12 HEAD) || exit 1;
+at=$(git rev-parse -q --verify --short=12 "$2") || at=none;
+@CUT_SHORT
+bring_back() {
+  l=.git/srw-brought-back; rm -f -- .git/index;
+  git read-tree "$1" || return 1;
+  git update-index -q --refresh >/dev/null;
+  git -c core.quotePath=false diff-files --diff-filter=M --name-only
+    | while IFS= read -r f; do cut_short "$1" "$f" && rm -f -- "./$f"; done;
+  git ls-files -d -z > $l && git checkout-index -z --stdin < $l
+    && git ls-tree -r -z HEAD > $l.head
+    && git update-index -z --replace --index-info < $l.head
+    && git update-index -z --add --stdin < $l
+    && tr "\0" "\n" < $l | sed -n "s/^/srw-brought-back: /; 1,@NAMEDp"
+    && rm -f -- $l $l.head; };
+if [ "$head $at" = "$was $was" ]; then
+  rm -f -- .git/index; git reset -q --hard || exit 1;
+else
+  [ "$(git symbolic-ref -q HEAD)" = "$2" ] && git merge-base --is-ancestor "$1" HEAD
+    && bring_back "$1"
+    || { echo "srw-head-moved: $was $2 $head $at"; exit 1; };
+fi; @DONE )
 """
 
 # Fixed markers from shell_manager's STILL_RUNNING_*/COLLIDING_COMMAND
@@ -170,17 +204,26 @@ class FilesInTheWay(RuntimeError):
 
 
 class HeadMoved(RuntimeError):
-    """Somebody committed before every file of the clone was there."""
+    """Git was used before every file of the clone was there, and not only for
+    commits on top of the job's branch.
 
-    def __init__(self, commit: str, branch: str):
+    The job fails with this text, so its workspace is saved and deleted before
+    anybody reads it, and the next resume clones again.
+    """
+
+    def __init__(self, cloned: str, branch: str, head: str, branch_at: str):
+        commits = dict.fromkeys((head, branch_at))
+        named = ", ".join(c for c in commits if c not in (cloned, "none"))
         super().__init__(
             "The clone of the job's repository was cut off before all its files "
-            "were there, and then somebody committed in the workspace or switched "
-            "to another commit. For Git the missing files are deleted now, so the "
-            "job did not go on. No file was lost. In a shell in the workspace, "
-            f"run: git symbolic-ref HEAD {shlex.quote(branch)} "
-            f"&& git branch my-commit && git reset --soft {commit}. Then resume "
-            "the job. Your commit stays on the branch my-commit."
+            "were there, and then somebody committed or switched the branch in the "
+            "workspace. The job could not bring the missing files back by itself. "
+            f"No file was lost: what was committed{f' ({named})' if named else ''} "
+            "is in the saved files of this job, and in its repository if it was "
+            "pushed. Open the job's IDE and copy what you need before you resume. "
+            f"If it was pushed to the branch {branch}, revert it there first, "
+            "because for Git it deletes the missing files. Then resume the job: it "
+            "gets a new workspace with the files of its repository."
         )
 
 
@@ -1991,13 +2034,14 @@ class GitManager:
         over one whose content the repository does not have. ``clone`` is the
         folder beside the root (both are quoted paths), free for its notes.
         """
-        script = _CHECKOUT.replace("@CLONE", clone)
-        return cls._one_line(script.replace("@NAMED", str(_FILES_NAMED + 1)), target)
+        return cls._one_line(_CHECKOUT.replace("@CLONE", clone), target)
 
     @staticmethod
     def _one_line(script: str, target: str) -> str:
         """On more lines the shell tab runs it as a script it cannot watch."""
-        script = script.replace("@TARGET", target).replace("@MARK", SETUP_UNFINISHED)
+        script = script.replace("@CUT_SHORT", _CUT_SHORT).replace("@TARGET", target)
+        script = script.replace("@MARK", SETUP_UNFINISHED).replace("@DONE", _DONE)
+        script = script.replace("@NAMED", str(_FILES_NAMED + 1))
         return " ".join(line.strip() for line in script.strip().splitlines())
 
     @staticmethod
@@ -2023,10 +2067,16 @@ class GitManager:
         Waits for a command that an earlier agent left running in the tab.
         Returns whether the files are there now.
 
+        A person's commit in half a checkout has only the files that were
+        staged: for Git the others are deleted, and a push deletes them on the
+        branch. When it is on top of the clone, on the branch that was cloned,
+        it stays, and the missing files are brought back for the next commit.
+        One that the person deleted on purpose comes back too.
+
         Raises:
-            HeadMoved: HEAD or the branch that was cloned is at another commit.
-                Checked out now, the missing files would count as deleted.
-                Nothing was changed.
+            HeadMoved: HEAD or the branch is somewhere else, or the files could
+                not be brought back. No commit was changed, and no file of a
+                person's.
         """
         root = shlex.quote(self._backend.root.rstrip("/"))
         command = self._one_line(_COMPLETE_CHECKOUT, root)
@@ -2041,10 +2091,16 @@ class GitManager:
                 break
             time.sleep(_CLONE_POLL_INTERVAL_SECONDS)
         if output.startswith("Exit code: 0"):
+            if files := _BROUGHT_BACK.findall(output):
+                logger.warning(
+                    "Somebody committed in the workspace before the clone was "
+                    "complete. The commit stays, and these files are back, which "
+                    f"it had as deleted: {_named(files)}"
+                )
             return True
         logger.warning(f"Could not check the workspace's files out: {output}")
         if moved := _HEAD_MOVED.search(output):
-            raise HeadMoved(moved[1], moved[2])
+            raise HeadMoved(*moved.groups())
         return False
 
     @staticmethod

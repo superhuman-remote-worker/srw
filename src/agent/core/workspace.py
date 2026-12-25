@@ -753,7 +753,7 @@ class WorkspaceManager:
 
         None when it could not be cloned. Raises RuntimeError when the clone is
         there and its files could not be checked out (HeadMoved when somebody
-        committed in between), and FilesInTheWay (see :meth:`GitManager.clone`),
+        used Git in between), and FilesInTheWay (see :meth:`GitManager.clone`),
         which writes nothing.
         """
         repo_url = str(self.config.git_remote_url)
