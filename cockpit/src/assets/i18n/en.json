@@ -1139,6 +1139,7 @@
       "resyncCloudFolder": "Re-sync cloud folder",
       "exported": "Exported",
       "approveRequest": "Approve request",
+      "openParent": "Open parent job",
       "downloadRunRecord": "Download run record"
     },
     "tooltip": {
@@ -1201,6 +1202,7 @@
         "volumeReplaced": "The storage of this workspace was replaced. Ask an administrator before you delete it.",
         "volumeUnchecked": "SRW can't check yet whether the storage of this workspace is still there. It asks again until it can. If this stays, contact your administrator.",
         "lastVolumeBusy": "The storage of the last run is still being released. The job starts by itself after that. If this stays, contact your administrator.",
+        "lastPodStopping": "The last workspace of this job has not stopped yet. The job goes on by itself after that. If this stays, contact your administrator.",
         "clusterRefused": "The cluster did not accept the workspace; SRW tries again by itself.",
         "releaseFailed": "Saving the workspace failed several times. An administrator may have to look at it; messages you send wait until it works.",
         "storeUnreachable": "The workspace could not be saved because the snapshot store cannot be reached. Please contact your administrator. Messages you send wait until the store is back.",
@@ -1292,6 +1294,8 @@
       "heldForReview": "Held for review",
       "pausedReason": "Why it is paused",
       "projectArchived": "The project of this job is archived. Unarchive the project, then continue the job.",
+      "parentStopped": "The parent job is not running at the moment. This job goes on when the parent job does.",
+      "reportParked": "The server could not process the last report of this job. An administrator has to release it first.",
       "waitingReason": "Why it is waiting",
       "loading": "Loading details…",
       "model": "Model",

@@ -271,8 +271,10 @@ from shared.worker_execution_hold import (
 from shared.operator_pause_hold import (
     HELD_FEEDBACK_REASON,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    STOPPED_PARENT_STATUSES_SQL,
     appended_queued_feedback_sql,
     error_message_without_hold_sql,
+    job_hold,
     joined_queued_feedback,
     operator_pause_held_ancestor_sql,
     operator_pause_hold_jsonb_sql,
@@ -280,6 +282,7 @@ from shared.operator_pause_hold import (
     operator_pause_hold_matches_sql,
     operator_pause_hold_merged_feedback_sql,
     operator_pause_hold_present_sql,
+    stopped_ancestor_sql,
 )
 from shared.vm_replacement import vm_replacement_open_sql
 from shared.workspace_disk import (
@@ -1028,6 +1031,12 @@ class JobQueryResult:
     total: int | None = None
     total_is_capped: bool = False
     has_more: bool = False
+
+
+#: The newest open sudo or VM request of the job ``j``, which its decision ends.
+_OPEN_REQUEST_SQL = """SELECT s.id FROM sudo_approval_requests s
+    WHERE s.job_id = j.id AND s.status = 'pending' AND s.expires_at > NOW()
+    ORDER BY s.requested_at DESC LIMIT 1"""
 
 
 def _completion_sweep_exclusion_clause(
@@ -4969,6 +4978,8 @@ class PostgresDB:
                        (p.main_cloud_folder_handle IS NOT NULL) AS project_has_cloud_folder,
                        (pa.id IS NOT NULL) AS pending_approval,
                        pa.id AS pending_approval_request_id,
+                       j.freeze_data->>'freeze_type' AS freeze_type,
+                       {stopped_ancestor_sql("j")} AS _stopped_ancestor_id,
                        page.id AS display_root_id,
                        (page.id = j.id) AS is_display_root,
                        COALESCE(sc.n, 0) AS subjob_count,
@@ -5011,13 +5022,7 @@ class PostgresDB:
                          WHEN j.context->>'expert_based_on' ~* {expert_id_pattern}
                          THEN (j.context->>'expert_based_on')::uuid END
                 LEFT JOIN subtree_counts sc ON sc.root_id = j.id
-                LEFT JOIN LATERAL (
-                    SELECT s.id FROM sudo_approval_requests s
-                    WHERE s.job_id = j.id AND s.status = 'pending'
-                      AND s.expires_at > NOW()
-                    ORDER BY s.requested_at DESC
-                    LIMIT 1
-                ) pa ON TRUE
+                LEFT JOIN LATERAL ({_OPEN_REQUEST_SQL}) pa ON TRUE
                 LEFT JOIN LATERAL (
                     SELECT jsonb_build_object(
                         'operation_id', r.id,
@@ -5104,6 +5109,7 @@ class PostgresDB:
                     "parent_job_id": row.get("parent_job_id"),
                     "config_override": workspace_config,
                     "context": workspace_context,
+                    "_stopped_ancestor_id": row.get("_stopped_ancestor_id"),
                 }
             )
             # Where the workspace last came from (a snapshot or the Git
@@ -5112,6 +5118,14 @@ class PostgresDB:
                 row["workspace_restored_from"],
                 row["workspace_restored_at"],
             ) = workspace_restored_from(workspace_context)
+            # A parked completion report is not in the row: the list service adds it.
+            row.update(
+                job_hold(
+                    workspace_context,
+                    status=row.get("status"),
+                    stopped_ancestor_id=row.pop("_stopped_ancestor_id", None),
+                )
+            )
             row["snapshot_kept_until"] = snapshot_kept_until(
                 {
                     "status": row.get("status"),
@@ -5233,6 +5247,8 @@ class PostgresDB:
                             AND c.provision_generation::text=j.context->'vm'->>'provision_generation'
                        ) AS _vm_creation,
                        """
+                + f"({_OPEN_REQUEST_SQL}) AS pending_approval_request_id, "
+                + f"{stopped_ancestor_sql('j')} AS _stopped_ancestor_id, "
                 + SETTING_SQL
                 + """
                 FROM jobs j
@@ -42043,7 +42059,7 @@ class PostgresDB:
                       SELECT 1
                       FROM ancestors a2
                       JOIN jobs blocked ON blocked.id = a2.parent_job_id
-                      WHERE blocked.status IN ('paused', 'cancelled', 'failed')
+                      WHERE blocked.status IN {STOPPED_PARENT_STATUSES_SQL}
                   )
                 {page_bounds}
                 ORDER BY j.priority DESC, j.created_at ASC NULLS LAST, j.id ASC
@@ -42129,7 +42145,7 @@ class PostgresDB:
                       SELECT 1
                       FROM ancestors a2
                       JOIN jobs blocked ON blocked.id = a2.parent_job_id
-                      WHERE blocked.status IN ('paused', 'cancelled', 'failed')
+                      WHERE blocked.status IN {STOPPED_PARENT_STATUSES_SQL}
                   )
                 {page_bounds}
                 ORDER BY j.priority DESC, j.created_at ASC NULLS LAST, j.id ASC

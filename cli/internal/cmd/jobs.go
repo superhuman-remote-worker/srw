@@ -612,12 +612,29 @@ func (a *App) waitVerdict(id string, seen *progress, flags waitFlags, quiet bool
 	return false, nil
 }
 
+// refusesResume says why the server refuses to resume a held job; empty for a
+// hold that a resume lifts.
+func refusesResume(heldBy string) string {
+	switch heldBy {
+	case "completion_report_parked":
+		return "the server could not process its last report; an administrator has to release it"
+	case "worker_execution_outcome_unknown":
+		return "nobody knows whether its last command finished, so it can't be resumed"
+	}
+	return ""
+}
+
 func waitingFor(id string, seen *progress) string {
 	switch seen.Status {
 	case "pending_review":
 		return fmt.Sprintf("the job stopped for review; approve it with `srw approve job/%s`, or send it back with `srw resume job/%s --feedback …`", id, id)
 	case "waiting_for_reply":
 		return "the job waits for a reply; answer it in the Cockpit"
+	}
+	if seen.HeldBy != nil {
+		if why := refusesResume(*seen.HeldBy); why != "" {
+			return "the job is paused: " + why
+		}
 	}
 	return fmt.Sprintf("the job is paused and waits for someone; continue it with `srw resume job/%s`", id)
 }
@@ -1196,7 +1213,11 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 		fmt.Fprintf(table, "State:\t%s\n", line)
 	}
 	if held := text(seen, "held_by"); held != "" {
-		fmt.Fprintf(table, "Held by:\t%s (continues only with `srw resume job/%s`)\n", held, id)
+		how := refusesResume(held)
+		if how == "" {
+			how = "continues only with `srw resume job/" + id + "`"
+		}
+		fmt.Fprintf(table, "Held by:\t%s (%s)\n", held, how)
 	}
 	// Left out when the server does not say (an older job, another harness).
 	if phases, known := job["phases"].(bool); known {

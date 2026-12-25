@@ -49,7 +49,9 @@ import {ViewportService} from '../../core/services/viewport.service';
 import {
   canResumeFromJobsList,
   effectiveJobStatus,
+  heldCopy,
   isTerminalJobStatus,
+  jobBadgeKey,
   jobStatusTone as sharedJobStatusTone,
 } from '../../core/util/job-status';
 import {JobListParams} from '../../core/models/audit.model';
@@ -407,7 +409,11 @@ export type {JobCloudAction};
                         {{ 'jobs.failureReason' | transloco }}: {{ row.job.error_message }}
                       </div>
                     }
-                    @if (!row.job.workspace_creation && pausedReason(row.job); as paused) {
+                    @if (heldCopy(row.job); as held) {
+                      <div class="job-error" [style.padding-left.px]="row.isChild ? 16 : 0">
+                        {{ 'jobs.detail.pausedReason' | transloco }}: {{ held.key | transloco }}
+                      </div>
+                    } @else if (!row.job.workspace_creation && pausedReason(row.job); as paused) {
                       <div class="job-error" [style.padding-left.px]="row.isChild ? 16 : 0" [title]="paused">
                         {{ 'jobs.detail.pausedReason' | transloco }}: {{ paused }}
                       </div>
@@ -435,7 +441,7 @@ export type {JobCloudAction};
                         </app-badge>
                       } @else {
                         <app-badge [tone]="jobStatusTone(effectiveJobStatus(row.job))" size="sm">
-                          {{ 'jobs.status.' + effectiveJobStatus(row.job) | transloco }}
+                          {{ (jobBadgeKey(row.job) ?? 'jobs.status.' + effectiveJobStatus(row.job)) | transloco }}
                         </app-badge>
                       }
                       @if (row.job.status === 'waiting' && row.hasChildren) {
@@ -1265,6 +1271,8 @@ export class JobListComponent implements OnInit, OnDestroy {
   readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
   readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
   readonly pausedReason = pausedReason;
+  readonly heldCopy = heldCopy;
+  readonly jobBadgeKey = jobBadgeKey;
   readonly waitingReason = waitingReason;
   private readonly api = inject(ApiService);
   private readonly liveSessionService = inject(LiveSessionService);

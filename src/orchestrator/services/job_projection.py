@@ -321,6 +321,8 @@ def redact_job_config_override(
     # is not part of the public Job projection.
     job.pop("workspace_idle_episode", None)
     job.pop("workspace_idle_revision", None)
+    # Read by the view above and by the job's progress, which says who holds it.
+    job.pop("_stopped_ancestor_id", None)
     if (
         not isinstance(job.get("workspace_contract"), dict)
         or "state" not in job["workspace_contract"]

@@ -32,6 +32,8 @@ from orchestrator.services.job_workspace_restore_record import (
 )
 from orchestrator.services import job_final_save
 from orchestrator.services import job_workspace_wake as wake_module
+from orchestrator.services.ide_session import ide_workspace_wake_state
+from orchestrator.services.job_projection import redact_job_config_override
 from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
@@ -449,6 +451,31 @@ def test_a_workspace_that_waits_for_its_last_pod_says_so():
     )
 
 
+def test_a_job_that_something_else_stops_does_not_wait_for_its_last_pod():
+    """The text of that reason says that the job goes on by itself."""
+    waits = {"attempts": 1, "last_error": RESTORE_WAITS_FOR_LAST_POD, "held": False}
+    asleep_only = shown("suspended", since=SUSPENDED_AT)
+
+    for hold in (
+        {"_operator_pause_hold": {"source": "public_pause"}},
+        {"_worker_execution_hold": {"version": 1}},
+    ):
+        assert view(job(ws=asleep(), workspace_restore=waits, **hold)) == asleep_only
+    below = {
+        **job(ws=asleep(), workspace_restore=waits),
+        "_stopped_ancestor_id": PARENT_ID,
+    }
+    assert view(below) == asleep_only
+    # The single job is projected from the same row.
+    single = redact_job_config_override(
+        below,
+        vm_mode=lambda: "external",
+        runtime_incarnation_key="_runtime_incarnation",
+        redact_config_override=lambda config: config,
+    )
+    assert single["workspace_lifecycle"] == asleep_only
+
+
 def test_a_job_that_waits_for_its_last_volume_says_so_until_it_has_a_workspace():
     waits = {"attempts": 0, "last_error": RESTORE_WAITS_FOR_LAST_VOLUME, "held": False}
 
@@ -456,6 +483,10 @@ def test_a_job_that_waits_for_its_last_volume_says_so_until_it_has_a_workspace()
         assert view(job(ws=ws, workspace_restore=waits)) == shown(
             "waking", reason_code="last_volume_busy"
         )
+        # Not below a stopped job; its IDE never asks for this wait.
+        below = {**job(ws=ws, workspace_restore=waits), "_stopped_ancestor_id": "p"}
+        assert view(below) is None
+        assert ide_workspace_wake_state(job(ws=ws, workspace_restore=waits)) is None
     assert view(job(ws=workspace("ready"), workspace_restore=waits)) is None
     assert view(job(status="cancelled", workspace_restore=waits)) is None
 

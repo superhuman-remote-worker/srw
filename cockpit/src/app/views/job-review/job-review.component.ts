@@ -14,7 +14,7 @@ import {
   WritableSignal,
 } from '@angular/core';
 import {NgTemplateOutlet} from '@angular/common';
-import {Observable, tap, timeout} from 'rxjs';
+import {forkJoin, Observable, of, tap, timeout} from 'rxjs';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {MarkdownComponent} from 'ngx-markdown';
@@ -25,7 +25,7 @@ import {JobArtifactService} from '../../core/services/job-artifact.service';
 import {UserService} from '../../core/services/user.service';
 import {WorkspaceFileDownloadService} from '../../core/services/workspace-file-download.service';
 import {WorkspaceFileLinkDirective} from '../../core/markdown/workspace-file-link.directive';
-import {Datasource, Job, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
+import {Datasource, Job, JobProgress, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
 import type {JobResult, JobResultCheck, JobResultCheckStatus} from '../../core/models/job-result.model';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
@@ -61,7 +61,8 @@ import {
   canResumeFromJobsList,
   canResumeJob,
   effectiveJobStatus,
-  jobStatusLabelKey,
+  heldCopy,
+  jobBadgeKey,
   jobStatusTone as sharedJobStatusTone,
   pausedCopy,
   pausedWait,
@@ -88,6 +89,12 @@ const RESULT_TIMEOUT_MS = 15_000;
 const FOLLOW_MS = 8_000;
 /** A second click this soon is the end of a double click, not an answer. */
 const DOUBLE_CLICK_MS = 600;
+
+type JobHold = Partial<Pick<JobProgress, 'held_by' | 'held_by_job_id'>>;
+
+function holdOf(progress: JobProgress): JobHold {
+  return {held_by: progress.held_by ?? null, held_by_job_id: progress.held_by_job_id};
+}
 
 /** What was being written about a job, by its ID, for as long as the app is open. */
 @Injectable({providedIn: 'root'})
@@ -279,6 +286,9 @@ export function deliverableFilePath(deliverable: string): string | null {
         <app-vm-creation-wait [creation]="creation" />
       } @else if (waitCopy(); as copy) {
         <p class="verdict-line" data-testid="result-waits">{{ copy.key | transloco: copy.params }}</p>
+        @if (stoppedParent()) {
+          <app-button variant="secondary" size="sm" (clicked)="openParent()" data-testid="review-open-parent">{{ 'jobs.action.openParent' | transloco }}</app-button>
+        }
       } @else {
         <p class="verdict-line reason" data-testid="result-reason">@for (part of reason(); track $index) {@if (part.code) {<code>{{ part.text }}</code>} @else {{{ part.text }}}}</p>
       }
@@ -1099,30 +1109,28 @@ export class JobReviewComponent {
   readonly failed = computed(() => this.job()?.status === 'failed');
   /**
    * Who holds a paused job, which its progress says. Null: not known yet;
-   * without `by` the answer did not come.
+   * without `held_by` the answer did not come.
    */
-  private readonly hold = signal<{by?: string | null} | null>(null);
+  private readonly hold = signal<JobHold | null>(null);
+  private readonly standing = computed(() => {
+    const job = this.job();
+    return job && {...job, ...this.hold()};
+  });
   private readonly paused = computed(() => !!this.job() && effectiveJobStatus(this.job()) === 'paused');
   readonly holdUnknown = computed(() => this.paused() && this.hold() === null);
   /** What a paused job waits for; null for any other. */
-  readonly waitsFor = computed(() => this.paused() && this.hold() ? pausedWait(this.job()!, this.hold()!.by) : null);
-  readonly badgeKey = computed(() => {
-    switch (this.waitsFor()) {
-      case 'agent': return 'jobResult.queued';
-      case 'workspace': return 'jobs.lifecycle.state.waking';
-      case 'decision': return 'jobs.status.waiting_approval';
-      default: return jobStatusLabelKey(effectiveJobStatus(this.job()));
-    }
-  });
-  readonly waitCopy = computed(() => (this.waitsFor() ? pausedCopy(this.job()!) : null));
-  /** The wait for its VM, as the jobs list shows it. */
+  readonly waitsFor = computed(() => this.paused() && this.hold() ? pausedWait(this.standing()!) : null);
+  readonly badgeKey = computed(() => jobBadgeKey(this.standing()));
+  readonly waitCopy = computed(() => (this.waitsFor() ? pausedCopy(this.standing()!) : null));
+  readonly stoppedParent = computed(() => (this.waitsFor() === 'parent' ? this.hold()!.held_by_job_id : null));
+  /** The wait for its VM, as the jobs list shows it, unless something else stops the job. */
   readonly vmWait = computed(() => {
-    const creation = this.waitsFor() ? this.job()!.vm_creation : null;
+    const creation = this.waitsFor() && !heldCopy(this.standing()) ? this.job()!.vm_creation : null;
     return creation?.wait ? creation : null;
   });
   readonly hasWhy = computed(() => !!this.vmWait() || !!this.waitCopy() || this.reason().length > 0);
   /** A job that stopped can go on, by the rules of the jobs list. */
-  readonly restartable = computed(() => !this.holdUnknown() && canResumeFromJobsList(this.job(), this.hold()?.by));
+  readonly restartable = computed(() => !this.holdUnknown() && canResumeFromJobsList(this.standing()));
   readonly takesFeedback = computed(() => canResumeJob(this.job()));
   /** The stop of a phase stays on a job that was cancelled there: the server
    *  then lets it go on only with feedback. */
@@ -1381,11 +1389,15 @@ export class JobReviewComponent {
   private follow(): void {
     const job = this.job();
     if (!job || !this.underway() || document.hidden) return;
-    this.api.getJob(job.id).subscribe((now) => {
+    // That a paused job is not held any more, or its parent goes on, is not in the job.
+    const progress = job.status === 'paused' ? this.api.getJobProgress(job.id) : of(null);
+    forkJoin([this.api.getJob(job.id), progress]).subscribe(([now, progress]) => {
       if (!now || this.job() !== job) return;
-      const stands = (at: Job) =>
-        [at.status, statedReason(at), pausedWait(at, this.hold()?.by), pausedCopy(at)?.key].join();
-      if (stands(now) === stands(job)) return;
+      const stands = (at: Job, hold: JobHold | null) => {
+        const standing = {...at, ...hold};
+        return [at.status, statedReason(at), pausedWait(standing), pausedCopy(standing)?.key, hold?.held_by_job_id].join();
+      };
+      if (stands(now, progress ? holdOf(progress) : this.hold()) === stands(job, this.hold())) return;
       if (resultPhase(now.status) !== this.phase()) {
         // The message goes, and the way on beside it: whoever stood there is
         // taken to the top, where the new state is.
@@ -1446,14 +1458,20 @@ export class JobReviewComponent {
 
   /** The request for a VM is answered in the inbox, as the jobs list leads there. */
   openRequest(): void {
-    void this.router.navigate(['/inbox']);
+    const request = this.job()?.pending_approval_request_id;
+    void this.router.navigate(['/inbox'], {queryParams: request ? {sudo: request} : undefined});
+  }
+
+  openParent(): void {
+    void this.router.navigate(['/jobs/review'], {queryParams: {job: this.stoppedParent()}});
   }
 
   /** An answer that does not come leaves the job as paused, which offers more. */
   private loadHold(jobId: string): void {
     const read = this.reading;
     this.api.getJobProgress(jobId).subscribe((progress) => {
-      if (read === this.reading) this.hold.set({by: progress ? (progress.held_by ?? null) : undefined});
+      if (read !== this.reading) return;
+      this.hold.set(progress ? holdOf(progress) : {});
     });
   }
 

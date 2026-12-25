@@ -2838,6 +2838,8 @@ export interface Job {
    * JSONB-may-be-a-string caveat as `context`.
    */
   freeze_data?: Record<string, any> | string | null;
+  /** The newest open sudo or VM request, for `/inbox?sudo=<id>`. */
+  pending_approval_request_id?: string | null;
   /** Mode A diff-review state (job_cloud_export.md). NULL = no diff captured. */
   diff_status?: 'pending' | 'accepted' | 'rejected' | null;
   /** Mode A baseline commit hash for project-folder diff. Internal; only set if attached to project. */
@@ -3388,8 +3390,10 @@ export interface JobProgress {
   state: JobLivenessState;
   /** Human-readable reasons behind `state` (may be empty, never invented). */
   reasons: string[];
-  /** Who or what holds a paused job; null when the dispatcher will resume it. */
+  /** Who or what holds a paused job; null when nobody does. */
   held_by?: string | null;
+  /** The stopped job above this one that it waits for. */
+  held_by_job_id?: string | null;
   /** Last observed real activity (audit/heartbeat), or null when unknown. */
   last_activity_at: string | null;
   /** When the server computed this verdict. */

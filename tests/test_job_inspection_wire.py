@@ -570,6 +570,14 @@ async def test_progress_preserves_extensions_and_honest_terminal_liveness(
         # Presence alone holds, whatever the value's shape.
         ({"_operator_pause_hold": True}, "unknown"),
         ({"_worker_execution_hold": {}}, "worker_execution_outcome_unknown"),
+        # A person's earlier pause does not hide it: a Resume is refused.
+        (
+            {
+                "_operator_pause_hold": {"source": "public_pause", "hold_id": "h"},
+                "_worker_execution_hold": {},
+            },
+            "worker_execution_outcome_unknown",
+        ),
         ('{"_operator_pause_hold": {"source": "operator"}}', "operator"),
         ({"queued_feedback": "x"}, None),
         (None, None),
@@ -580,10 +588,78 @@ async def test_progress_says_when_a_job_waits_for_an_explicit_resume(
 ):
     """A paused job without a hold is picked up again by the dispatcher, so
     only this field tells "waiting for a person" from "waiting for capacity"."""
-    inspection_wire.job["context"] = context
+    inspection_wire.job.update(status="paused", context=context)
     response = await get(inspection_wire, f"{JOB_PATH}/progress")
     assert response.status_code == 200, response.text
     assert response.json()["held_by"] == held_by
+    assert response.json()["held_by_job_id"] is None
+    # A cancel leaves the hold in the row, and nothing is held any more.
+    for status in ("created", "processing", "cancelled"):
+        inspection_wire.job["status"] = status
+        response = await get(inspection_wire, f"{JOB_PATH}/progress")
+        assert response.json()["held_by"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context", "held_by", "held_by_job_id"),
+    [
+        # ``held_by`` stays empty: an installed ``srw`` takes any value of it for
+        # "a person has to resume this job", and a Resume is not what it waits for.
+        ({}, None, PROJECT),
+        # A Resume lifts the job's own hold first.
+        ({"_operator_pause_hold": {"source": "public_pause"}}, "public_pause", None),
+    ],
+)
+async def test_progress_names_the_stopped_job_above_a_job(
+    inspection_wire, context, held_by, held_by_job_id
+):
+    inspection_wire.job.update(
+        status="paused", context=context, _stopped_ancestor_id=UUID(PROJECT)
+    )
+    payload = (await get(inspection_wire, f"{JOB_PATH}/progress")).json()
+    assert (payload["held_by"], payload["held_by_job_id"]) == (held_by, held_by_job_id)
+
+
+@pytest.mark.asyncio
+async def test_progress_says_that_the_report_of_a_job_is_parked(tmp_path):
+    """Only an administrator moves it on; a Resume is refused, whatever else holds."""
+    from dataclasses import replace
+
+    wire = _inspection_wire(tmp_path)
+    wire.job.update(
+        status="paused",
+        context={"_operator_pause_hold": {"source": "public_pause"}},
+        _stopped_ancestor_id=UUID(PROJECT),
+    )
+    wire.db.parked_completion_commands_for_jobs = AsyncMock(
+        return_value={JOB: {"command_id": THREAD, "attempts": 5, "error_code": None}}
+    )
+    dependencies = job_inspection.JobInspectionDependencies(
+        store=wire.db,
+        audit_reader=wire.audit,
+        user_visible_project_ids=AsyncMock(),
+        mcp_scope_project_id=Mock(),
+        active_job_statuses=(),
+        completion_commands_enabled=True,
+    )
+    for enabled, held_by in (
+        (True, "completion_report_parked"),
+        (False, "public_pause"),
+    ):
+        payload = await job_inspection.get_job_progress(
+            job_id=JOB,
+            authorized_job=copy.deepcopy(wire.job),
+            dependencies=replace(dependencies, completion_commands_enabled=enabled),
+        )
+        assert (payload["held_by"], payload["held_by_job_id"]) == (held_by, None)
+    # As in the job list: only a paused job is held by it.
+    payload = await job_inspection.get_job_progress(
+        job_id=JOB,
+        authorized_job={**wire.job, "status": "processing"},
+        dependencies=dependencies,
+    )
+    assert payload["held_by"] is None
 
 
 @pytest.mark.asyncio

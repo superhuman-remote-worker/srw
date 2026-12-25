@@ -26,8 +26,9 @@ func jobRoute(suffix string) string { return "/api/jobs/" + jobID + suffix }
 // progressOf answers the progress route with these statuses in turn; the
 // last one repeats. A status may carry ":held" for a job held by a person.
 // progressOf scripts the answers to the progress route, one per poll; the
-// last one repeats. "status:held" is held by a person. "away:<how>" is a
-// server that does not answer as itself (see awayAnswer).
+// last one repeats. "status:held" is held by a person, "status:below" waits
+// for a stopped job above it. "away:<how>" is a server that does not answer as
+// itself (see awayAnswer).
 func progressOf(h *harness, statuses ...string) *int {
 	polls := 0
 	h.handle("GET "+jobRoute("/progress"), func(w http.ResponseWriter, _ *http.Request) {
@@ -40,6 +41,9 @@ func progressOf(h *harness, statuses ...string) *int {
 		answer := map[string]any{"status": status, "state": "running", "reasons": []string{}, "held_by": nil}
 		if name, found := strings.CutSuffix(status, ":held"); found {
 			answer["status"], answer["held_by"] = name, "operator"
+		}
+		if name, found := strings.CutSuffix(status, ":below"); found {
+			answer["status"], answer["held_by_job_id"] = name, "bbbbbbbb-0000-4000-8000-000000000002"
 		}
 		if status == "cancelled:blocked" {
 			answer["status"], answer["completion_outcome_kind"] = "cancelled", "blocked_undelivered"
@@ -195,6 +199,7 @@ func TestWaitExitsByTheOutcome(t *testing.T) {
 		{"paused by a person", []string{"processing", "paused:held"}, nil, exit.WaitNeedsPerson, "paused"},
 		// A pause without a hold is the system's: the job is picked up again.
 		{"paused by the system", []string{"paused", "paused", "processing", "completed"}, nil, exit.OK, "completed"},
+		{"paused below a stopped job", []string{"paused:below", "processing", "completed"}, nil, exit.OK, "completed"},
 		{"a status srw does not know", []string{"reticulating", "completed"}, nil, exit.OK, "completed"},
 		{"--for reached", []string{"processing", "pending_review"}, []string{"--for", "status=pending_review"}, exit.OK, "pending_review"},
 		{"--for one of two", []string{"paused"}, []string{"--for", "status=completed,paused"}, exit.OK, "paused"},
@@ -219,6 +224,36 @@ func TestWaitExitsByTheOutcome(t *testing.T) {
 			// The status that ends the wait is printed in one place.
 			if strings.Contains(errOut, strings.TrimSpace(out)+"\n") {
 				t.Errorf("the last status is on stderr too: %q", errOut)
+			}
+		})
+	}
+}
+
+// Some holds are not lifted by a resume: the server refuses it.
+func TestAHoldThatAResumeDoesNotLift(t *testing.T) {
+	for held, why := range map[string]string{
+		"completion_report_parked":         "an administrator has to release it",
+		"worker_execution_outcome_unknown": "nobody knows whether its last command finished",
+	} {
+		t.Run(held, func(t *testing.T) {
+			h := newHarness(t)
+			h.login()
+			h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "paused", "held_by": held})
+			_, errOut, code := h.run("", "wait", jobID)
+			if code != exit.WaitNeedsPerson {
+				t.Fatalf("code %d: %s", code, errOut)
+			}
+			h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "title": "Summary"})
+			for _, facet := range []string{"/todos", "/frozen", "/completion-report"} {
+				h.record("GET "+jobRoute(facet), 200, map[string]any{})
+			}
+			described, _, _ := h.run("", "describe", "job", jobID)
+			want(t, described, held)
+			for _, text := range []string{errOut, described} {
+				want(t, text, why)
+				if strings.Contains(text, "srw resume") {
+					t.Errorf("names a command that is refused:\n%s", text)
+				}
 			}
 		})
 	}

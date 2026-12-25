@@ -16,6 +16,8 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from shared.operator_pause_hold import job_hold
+
 
 #: The existing public list cap prevents an unbounded offset scan.
 JOBS_MAX_OFFSET = 50_000
@@ -90,6 +92,9 @@ class JobQueryDependencies:
     #: The name of the Expert a row runs as, for a row the query left unnamed
     #: (``job_projection.job_expert_display_name``); ``None`` when unknown.
     expert_name: Callable[[dict[str, Any]], str | None] = lambda job: None
+    #: The jobs among these whose completion report waits for an administrator;
+    #: ``None`` where jobs have no such reports.
+    parked_completions: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -346,6 +351,15 @@ async def list_jobs(
                 name = dependencies.expert_name(job)
                 if name:
                     job["expert_display_name"] = name
+
+        paused = [str(job["id"]) for job in jobs if job.get("status") == "paused"]
+        if paused and dependencies.parked_completions is not None:
+            parked = await dependencies.parked_completions(paused)
+            for job in jobs:
+                if str(job["id"]) in parked:
+                    job.update(
+                        job_hold(None, status="paused", completion_report_parked=True)
+                    )
 
         return {
             "jobs": [dependencies.project_job(job) for job in jobs],

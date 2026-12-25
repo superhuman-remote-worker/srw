@@ -25,6 +25,7 @@ describe('workspaceLifecycleReasonKey', () => {
     expect(workspaceLifecycleReasonKey('workspace_unreachable')).toBe('jobs.lifecycle.reason.workspaceUnreachable');
     expect(workspaceLifecycleReasonKey('volume_being_deleted')).toBe('jobs.lifecycle.reason.volumeBeingDeleted');
     expect(workspaceLifecycleReasonKey('last_volume_busy')).toBe('jobs.lifecycle.reason.lastVolumeBusy');
+    expect(workspaceLifecycleReasonKey('last_pod_stopping')).toBe('jobs.lifecycle.reason.lastPodStopping');
   });
 
   it('keeps the VM reasons', () => {

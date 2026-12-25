@@ -15,7 +15,7 @@ from fastapi import HTTPException
 
 from orchestrator.services.job_projection import shown_error
 from orchestrator.services.subagent_projection import subagent_thread_payload
-from shared.operator_pause_hold import explicit_resume_hold_source
+from shared.operator_pause_hold import job_hold
 
 
 ME_ACTIVE_JOB_STATUSES = {"created", "processing", "paused", "pending_review"}
@@ -77,6 +77,7 @@ async def get_job_progress(
     from orchestrator.services.job_liveness import (
         compute_job_elapsed_seconds,
         compute_job_liveness,
+        names_parked_completion,
     )
     from orchestrator.services.job_projection import workspace_recovery_projection
     from orchestrator.services.session_state_snapshot import task_item
@@ -105,10 +106,14 @@ async def get_job_progress(
                 task_item(row)
                 for row in await dependencies.store.list_job_tasks(job_id)
             ],
-            # A paused job is resumed by the dispatcher unless it is held.
-            # Null: not held. Otherwise the job waits for an explicit resume,
-            # and the value says who or what set the hold.
-            "held_by": explicit_resume_hold_source(authorized_job.get("context")),
+            # A paused job is resumed by the dispatcher unless it is held, or
+            # a job above it is stopped.
+            **job_hold(
+                authorized_job.get("context"),
+                status=authorized_job.get("status"),
+                stopped_ancestor_id=authorized_job.get("_stopped_ancestor_id"),
+                completion_report_parked=names_parked_completion(liveness["reasons"]),
+            ),
         }
     except HTTPException:
         raise

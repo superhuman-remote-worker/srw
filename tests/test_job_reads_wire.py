@@ -298,6 +298,19 @@ async def test_project_array_publishes_no_workspace_binding_or_ide_session(
 
 
 @pytest.mark.asyncio
+async def test_detail_names_the_open_request_and_no_private_column(reads_wire):
+    """The Job page opens that request; who holds the job says its progress."""
+    reads_wire.state.job.update(
+        status="paused",
+        pending_approval_request_id=UUID(CHILD),
+        _stopped_ancestor_id=UUID(PROJECT),
+    )
+    body = (await get(reads_wire, DETAIL)).json()
+    assert body["pending_approval_request_id"] == CHILD
+    assert "_stopped_ancestor_id" not in body
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("path", [DETAIL, PROJECT_JOBS])
 async def test_the_error_of_a_job_carries_no_credential(reads_wire, path):
     """Only the credential is gone: the rest of the answer is the same."""

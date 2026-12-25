@@ -166,6 +166,26 @@ class PublicJobListItem(BaseModel):
     project_name: str | None
     pending_approval: bool
     pending_approval_request_id: UUID | None
+    held_by: str | None = Field(
+        description=(
+            "Who or what holds a paused job; null when nobody does, and for "
+            "every other job. completion_report_parked and "
+            "worker_execution_outcome_unknown: a Resume is refused. "
+            "Anything else, such as public_pause, waits for a Resume."
+        )
+    )
+    held_by_job_id: UUID | None = Field(
+        description=(
+            "The job above this one that is paused, failed or cancelled, and that "
+            "a created or paused job waits for. Null while held_by says something."
+        )
+    )
+    freeze_type: str | None = Field(
+        description=(
+            "Why the job stopped at a point of its own, for example "
+            "project_archived; null when it did not."
+        )
+    )
     display_root_id: UUID
     is_display_root: bool
     subjob_count: int = Field(

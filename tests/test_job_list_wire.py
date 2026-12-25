@@ -6,6 +6,7 @@ Real SQL pagination is exercised in test_job_subjob_roster_real_postgres.py.
 """
 
 import copy
+import dataclasses
 import json
 import re
 from contextlib import asynccontextmanager
@@ -28,6 +29,7 @@ from orchestrator.security import access as access_module
 from orchestrator.security import auth as auth_module
 from orchestrator.services import job_queries as job_queries_module
 from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_WAITS_FOR_LAST_POD,
     RESTORE_WAITS_FOR_LAST_VOLUME,
 )
 import functools
@@ -77,6 +79,9 @@ def row(**fields):
         "project_has_cloud_folder": False,
         "pending_approval": False,
         "pending_approval_request_id": None,
+        "held_by": None,
+        "held_by_job_id": None,
+        "freeze_type": None,
         "display_root_id": UUID(JOB),
         "is_display_root": True,
         "subjob_count": 1,
@@ -186,6 +191,41 @@ async def test_shared_cockpit_fixture_is_actual_serialized_list_json(wire):
         "offset": 2,
         "include_total": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_a_paused_row_says_who_holds_it(wire, monkeypatch, enabled):
+    """A parked report is only asked for where completion commands are on."""
+    resources = main.app.state.resources
+    monkeypatch.setattr(
+        resources,
+        "settings",
+        dataclasses.replace(resources.settings, completion_commands_enabled=enabled),
+    )
+    wire.db.parked_completion_commands_for_jobs = AsyncMock(
+        return_value={CHILD: {"command_id": OTHER_PROJECT}}
+    )
+    wire.result.jobs = [
+        row(status="paused", held_by="public_pause", freeze_type="project_archived"),
+        row(
+            id=UUID(CHILD),
+            status="paused",
+            held_by=None,
+            held_by_job_id=UUID(JOB),
+        ),
+    ]
+
+    first, second = (await get(wire)).json()["jobs"]
+
+    assert (first["held_by"], first["freeze_type"]) == (
+        "public_pause",
+        "project_archived",
+    )
+    assert (second["held_by"], second["held_by_job_id"]) == (
+        ("completion_report_parked", None) if enabled else (None, JOB)
+    )
+    assert wire.db.parked_completion_commands_for_jobs.await_count == int(enabled)
 
 
 @pytest.mark.asyncio
@@ -600,13 +640,15 @@ def sql_row(job_id, *, status, context, config=None):
     selected = row(
         id=UUID(job_id), status=status, display_root_id=UUID(job_id), subjob_count=0
     )
-    del selected["workspace_contract"]
+    for computed in ("workspace_contract", "held_by", "held_by_job_id"):
+        del selected[computed]
     return {
         **selected,
         "_workspace_context": json.dumps(context),
         "_workspace_config_override": None if config is None else json.dumps(config),
         "_workspace_recovery": None,
         "_vm_creation": None,
+        "_stopped_ancestor_id": None,
     }
 
 
@@ -741,7 +783,33 @@ async def test_a_held_job_is_not_listed_as_one_that_starts_by_itself(wire, list_
         "next_retry_at": None,
     }
     assert held["jobs"][0].pop("workspace_lifecycle") is None
+    assert waiting["jobs"][0].pop("held_by") is None
+    assert held["jobs"][0].pop("held_by") == "public_pause"
     assert held == waiting
+
+
+@pytest.mark.asyncio
+async def test_a_job_below_a_stopped_one_is_not_listed_as_one_that_goes_on(
+    wire, list_store
+):
+    """Its last Pod can still be stopping, but it goes on with the job above it."""
+    waits = released_context(
+        workspace_restore={"last_error": RESTORE_WAITS_FOR_LAST_POD, "held": False}
+    )
+
+    async def listed(above):
+        selected = sql_row(ASLEEP_JOB, status="paused", context=waits)
+        list_store.fetch.return_value = [{**selected, "_stopped_ancestor_id": above}]
+        (listed,) = (await get(wire, {"as_of": WATERMARK})).json()["jobs"]
+        assert listed["held_by"] is None
+        return (
+            listed["held_by_job_id"],
+            listed["workspace_lifecycle"]["state"],
+            listed["workspace_lifecycle"]["reason_code"],
+        )
+
+    assert await listed(None) == (None, "suspended", "last_pod_stopping")
+    assert await listed(UUID(HELD_JOB)) == (HELD_JOB, "suspended", None)
 
 
 @pytest.mark.asyncio
@@ -765,6 +833,7 @@ async def test_the_list_leaks_no_record_and_nothing_the_view_read(wire, list_sto
         "_snapshot_restore_required",
         "_workspace_context",
         "_workspace_config_override",
+        "_stopped_ancestor_id",
     ):
         assert private not in text, private
     for job in response.json()["jobs"]:

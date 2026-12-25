@@ -244,6 +244,42 @@ describe('typed workspace creation on job rows', () => {
     expect(api.resumeJob).not.toHaveBeenCalled();
   });
 
+  it('says on a paused job who holds it, and offers Resume only where the server takes it', async () => {
+    const paused = (id: string, extra: Partial<JobSummary>) => job(id, {status: 'paused', ...extra});
+    const {fixture, component, api} = mountLogic({rendered: true, api: {
+      getJobsPage: vi.fn().mockReturnValue(of(page([
+        paused('held', {held_by: 'public_pause'}),
+        paused('queued', {held_by: null}),
+        paused('unknown', {held_by: 'worker_execution_outcome_unknown', error_message: 'The outcome is unknown.'}),
+        paused('parked', {held_by: 'completion_report_parked', error_message: 'An older reason.'}),
+        paused('below', {held_by: null, held_by_job_id: 'held'}),
+        paused('archived', {held_by: null, freeze_type: 'project_archived'}),
+      ]))),
+    }});
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    const rows = new Map([...(fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row)')]
+      .map((row) => [row.querySelector('.job-id')?.textContent?.trim() ?? '', row] as const)
+      .filter(([id]) => id));
+    const offers = (selector: string) => [...rows].filter(([, row]) =>
+      [...row.querySelectorAll(selector)].some((item) => item.textContent?.includes('jobs.action.resume'))).map(([id]) => id);
+    expect(offers('app-button')).toEqual(['held', 'archived']);
+    expect(offers('app-menu-item')).toEqual(['held', 'archived']);
+    for (const id of rows.keys()) component.resumeJob(id);
+    expect(vi.mocked(api.resumeJob).mock.calls.map(([id]) => id)).toEqual(['held', 'archived']);
+
+    const badges = [...rows].map(([, row]) => row.querySelector('.status-cell-inner app-badge')?.textContent?.trim());
+    expect(badges).toEqual(['jobs.status.paused', 'jobResult.queued', ...Array(4).fill('jobs.status.paused')]);
+    const text = (id: string) => rows.get(id)!.querySelector('.prompt-cell')!.textContent;
+    expect(text('unknown')).toContain('The outcome is unknown.');
+    expect(text('parked')).toContain('jobs.detail.reportParked');
+    expect(text('parked')).not.toContain('An older reason.');
+    expect(text('below')).toContain('jobs.detail.parentStopped');
+    expect(text('archived')).toContain('jobs.detail.projectArchived');
+    expect(text('queued')).not.toContain('jobs.detail.pausedReason');
+  });
+
   it('names the exit code when a Job container exited before it was ready', async () => {
     const {fixture} = mountLogic({rendered: true, api: {
       getJobsPage: vi.fn().mockReturnValue(of(page([job('exited', {

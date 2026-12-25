@@ -29,7 +29,7 @@ import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.co
 import {AppBadgeComponent, BadgeTone} from '../../ui/badge';
 import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
-import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
+import {asRecord, heldCopy, isTerminalJobStatus, jobStatusTone, pausedWait} from '../../core/util/job-status';
 import {jobRunsInVm, unsavedFilesAreKept, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
 import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
@@ -643,16 +643,18 @@ export function failureReason(
           <span>{{ failed }}</span>
         </section>
       }
-      @if (!workspaceCreation() && pausedReason(job()); as paused) {
+      @if (heldCopy(standing()); as held) {
+        <section class="recovery-detail attention held-detail">
+          <strong>{{ 'jobs.detail.pausedReason' | transloco }}</strong>
+          <span>{{ held.key | transloco }}</span>
+          @if (stoppedParent(); as parent) {
+            <a routerLink="/jobs/review" [queryParams]="{job: parent}">{{ 'jobs.action.openParent' | transloco }}</a>
+          }
+        </section>
+      } @else if (!workspaceCreation() && pausedReason(job()); as paused) {
         <section class="recovery-detail attention held-detail">
           <strong>{{ 'jobs.detail.pausedReason' | transloco }}</strong>
           <span>{{ paused }}</span>
-        </section>
-      }
-      @if (projectArchived()) {
-        <section class="recovery-detail attention held-detail">
-          <strong>{{ 'jobs.detail.pausedReason' | transloco }}</strong>
-          <span>{{ 'jobs.detail.projectArchived' | transloco }}</span>
         </section>
       }
       @if (!workspaceCreation() && waitingReason(job()); as waiting) {
@@ -1384,11 +1386,12 @@ export class JobDetailPanelComponent {
   protected readonly heldForReviewReason = heldForReviewReason;
   protected readonly failureReason = failureReason;
   protected readonly pausedReason = pausedReason;
-  /** The stop of a project that was archived is only on the full job. */
-  protected readonly projectArchived = computed(
-    () => this.job().status === 'paused'
-      && asRecord(this.data()?.detail?.freeze_data)?.['freeze_type'] === 'project_archived',
-  );
+  protected readonly heldCopy = heldCopy;
+  /** The row of an older server does not say why the job was frozen; the full job does. */
+  protected readonly standing = computed(() => ({...this.job(), freeze_data: this.data()?.detail?.freeze_data}));
+  /** The job above this one that has to go on first. */
+  protected readonly stoppedParent = computed(() =>
+    pausedWait(this.standing()) === 'parent' ? this.job().held_by_job_id : null);
   protected readonly waitingReason = waitingReason;
   protected readonly formatUsd = formatUsd;
   protected readonly shortId = shortJobId;

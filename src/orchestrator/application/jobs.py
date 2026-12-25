@@ -358,6 +358,11 @@ def job_reads_dependencies(
             job,
             bundled_name=functools.partial(bundled_job_expert_name, resources),
         ),
+        parked_completions=(
+            (lambda ids: store.parked_completion_commands_for_jobs(ids))
+            if resources.settings.completion_commands_enabled
+            else None
+        ),
     )
     reads = job_reads.JobReadDependencies(
         store=store,

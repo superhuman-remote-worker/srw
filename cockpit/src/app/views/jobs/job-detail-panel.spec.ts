@@ -696,13 +696,23 @@ describe('paused reason', () => {
       expect(text).toContain("Resume raises the job's memory limit to 8 GiB.");
     });
 
-    it('says that the project was archived, which only the full job knows', () => {
-      const detail = {freeze_data: JSON.stringify({freeze_type: 'project_archived'})};
-      const text = panelText({}, {loading: true, detail});
+    it.each([
+      ['its project was archived', {freeze_type: 'project_archived'}, en.jobs.detail.projectArchived],
+      ['its last report is parked', {held_by: 'completion_report_parked'}, en.jobs.detail.reportParked],
+      ['its parent is stopped', {held_by: null, held_by_job_id: 'parent-1'}, en.jobs.detail.parentStopped],
+    ] as [string, Partial<JobSummary>, string][])('says why a job is paused: %s', (_what, held, why) => {
+      const text = panelText({error_message: reason, ...held}, null);
       expect(text).toContain('Why it is paused');
-      expect(text).toContain(en.jobs.detail.projectArchived);
+      expect(text).toContain(why);
+      expect(text).not.toContain(reason);
+      expect(text.includes(en.jobs.action.openParent)).toBe('held_by_job_id' in held);
       TestBed.resetTestingModule();
-      expect(panelText({status: 'processing'}, {loading: true, detail})).not.toContain('Why it is paused');
+      expect(panelText({...held, status: 'processing'}, null)).not.toContain('Why it is paused');
+    });
+
+    it('reads an archived project from the full job where the row has no field for it', () => {
+      const detail = {freeze_data: JSON.stringify({freeze_type: 'project_archived'})};
+      expect(panelText({}, {loading: true, detail})).toContain(en.jobs.detail.projectArchived);
     });
   });
 });

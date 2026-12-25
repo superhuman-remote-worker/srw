@@ -93,7 +93,8 @@ def container_job_lifecycle_view(
     3. No Kubernetes ``workspace_container``, or a ``deleted`` one:
        ``waking``, with the reason ``last_volume_busy``, while a resumed job's
        new workspace waits until the volume of its last run is free. Not while
-       a hold leaves the job to a Resume. Otherwise None without one.
+       a hold leaves the job to a Resume, or a stopped job above it
+       (``_stopped_ancestor_id``) keeps it. Otherwise None without one.
     4. ``retiring_process_zero``, whatever the marker and with or without a
        release record: ``releasing``, since the ``recorded_at`` of an open
        release record of the current Pod
@@ -101,7 +102,7 @@ def container_job_lifecycle_view(
        else None.
     5. ``suspended`` with the restore marker: ``suspended`` since
        ``suspended_at``, with the reason ``last_pod_stopping`` while the wake
-       waits until the last Pod has stopped.
+       waits until the last Pod has stopped, under the same two conditions.
     6. The marker with a status the wake restores from: ``waking``.
     7. The marker with any other status but ``deleted``, or ``suspended`` or
        ``restoring`` without it: ``wake_held``, ``restore_failed``; the wake
@@ -147,10 +148,16 @@ def container_job_lifecycle_view(
     held = isinstance(restore, dict) and restore.get("held") is True
     workspace = context.get("workspace_container")
     kubernetes = isinstance(workspace, dict) and workspace.get("provisioner") == "k8s"
+    # What the job's page says about the last Pod and the last volume ends with
+    # "goes on by itself".
+    goes_on_by_itself = (
+        explicit_resume_hold_source(context) is None
+        and job.get("_stopped_ancestor_id") is None
+    )
     waits_for_volume = (
         isinstance(restore, dict)
         and restore.get("last_error") == RESTORE_WAITS_FOR_LAST_VOLUME
-        and explicit_resume_hold_source(context) is None
+        and goes_on_by_itself
     )
     if not held and not kubernetes and not waits_for_volume:
         return None
@@ -184,6 +191,7 @@ def container_job_lifecycle_view(
             waits = (
                 isinstance(restore, dict)
                 and restore.get("last_error") == RESTORE_WAITS_FOR_LAST_POD
+                and goes_on_by_itself
             )
             return _view(
                 "suspended",

@@ -267,6 +267,7 @@ describe('JobReviewComponent delivery section', () => {
   // What the job handed in; null is the server's 404.
   let handedIn: JobResult | null = null;
   let heldBy: string | null = null;
+  let heldByJob: string | null = null;
   let frozen: Record<string, unknown> = {summary: 'Theme delivered'};
   // Whether the caller may complete a job whose pull request is not merged.
   let mayCompleteUnmergedPr = true;
@@ -283,6 +284,7 @@ describe('JobReviewComponent delivery section', () => {
     memberships = [];
     handedIn = null;
     heldBy = null;
+    heldByJob = null;
     frozen = {summary: 'Theme delivered'};
     mayCompleteUnmergedPr = true;
   });
@@ -319,7 +321,7 @@ describe('JobReviewComponent delivery section', () => {
         thread_id: 'thread-review',
         status: 'created',
       })),
-      getJobProgress: vi.fn().mockReturnValue(of({held_by: heldBy})),
+      getJobProgress: vi.fn().mockReturnValue(of({held_by: heldBy, held_by_job_id: heldByJob})),
       getJobDatasources: vi
         .fn()
         .mockReturnValue(
@@ -1336,6 +1338,7 @@ describe('JobReviewComponent delivery section', () => {
   it('leads a job that asks for a VM to its request', async () => {
     const root = await render({}, OPEN_STATUS, undefined, {
       status: 'paused', freeze_data: JSON.stringify({freeze_type: 'vm_upgrade_required', command: 'sudo dnf install gcc'}),
+      pending_approval_request_id: 'request-1',
     });
     expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobs.status.waiting_approval);
     const request = root.querySelector('[data-testid="review-vm-upgrade"]')!;
@@ -1343,7 +1346,82 @@ describe('JobReviewComponent delivery section', () => {
     expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
     expect(root.querySelector('[data-testid="review-without-vm"]')).toBeNull();
     request.querySelector('[data-testid="review-open-request"]')!.dispatchEvent(new CustomEvent('clicked'));
-    expect(router.navigate).toHaveBeenCalledWith(['/inbox']);
+    expect(router.navigate).toHaveBeenCalledWith(['/inbox'], {queryParams: {sudo: 'request-1'}});
+  });
+
+  it('takes a request for a root command for no question about a VM', async () => {
+    heldBy = 'public_pause';
+    const root = await render({}, OPEN_STATUS, undefined, {status: 'paused', error_message: null, pending_approval_request_id: 'request-1'});
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobs.status.paused);
+    expect(root.querySelector('[data-testid="review-vm-upgrade"]')).toBeNull();
+    expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
+  });
+
+  it('notices that the parent of a subjob goes on, and asks for no progress of a job that runs', async () => {
+    vi.useFakeTimers();
+    try {
+      const waits = {status: 'paused', error_message: null} as const;
+      heldByJob = 'parent-1';
+      const root = await render({}, null, undefined, waits);
+      const said = () => root.querySelector('[data-testid="result-waits"]')?.textContent;
+      const parent = () => {
+        root.querySelector('[data-testid="review-open-parent"]')!.dispatchEvent(new CustomEvent('clicked'));
+        return router.navigate.mock.lastCall![1].queryParams.job;
+      };
+      const next = (progress: unknown) => {
+        api['getJobProgress'].mockReturnValue(of(progress));
+        vi.advanceTimersByTime(8_000);
+        fixture.detectChanges();
+      };
+      expect([said(), parent()]).toEqual([en.jobs.detail.parentStopped, 'parent-1']);
+      next({held_by: null, held_by_job_id: 'grandparent-1'});
+      expect([said(), parent()]).toEqual([en.jobs.detail.parentStopped, 'grandparent-1']);
+      // An answer that does not come changes nothing on the page.
+      next(null);
+      expect(said()).toBe(en.jobs.detail.parentStopped);
+      next({held_by: null, held_by_job_id: null});
+      expect(said()).toBeUndefined();
+      expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobResult.queued);
+
+      api['getJob'].mockReturnValue(of(reviewJob({}, {status: 'processing'})));
+      next({held_by: null});
+      const asked = api['getJobProgress'].mock.calls.length;
+      vi.advanceTimersByTime(60_000);
+      expect(api['getJobProgress']).toHaveBeenCalledTimes(asked);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leads a subjob that waits for a stopped parent to that parent', async () => {
+    heldByJob = 'parent-1';
+    // Also while its VM waits for a place, which it can have only after that.
+    const root = await render({}, OPEN_STATUS, undefined, {status: 'paused', error_message: null, parent_job_id: 'middle-1', vm_creation: {
+      state: 'reconciling', message: 'Waiting for VM capacity.', resumable: false, wait: {kind: 'resource', since: null},
+    } as Job['vm_creation']});
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobs.status.paused);
+    expect(root.querySelector('[data-testid="result-waits"]')?.textContent).toBe(en.jobs.detail.parentStopped);
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+    root.querySelector('[data-testid="review-open-parent"]')!.dispatchEvent(new CustomEvent('clicked'));
+    expect(router.navigate).toHaveBeenCalledWith(['/jobs/review'], {queryParams: {job: 'parent-1'}});
+  });
+
+  it('says that an administrator has to release a report that is parked', async () => {
+    heldBy = 'completion_report_parked';
+    const root = await render({}, OPEN_STATUS, undefined, {status: 'paused', error_message: 'An older reason.'});
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobs.status.paused);
+    expect(root.querySelector('[data-testid="result-waits"]')?.textContent).toBe(en.jobs.detail.reportParked);
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+    expect(root.querySelector('[data-testid="review-open-parent"]')).toBeNull();
+  });
+
+  it('says that the last workspace of a job has not stopped yet', async () => {
+    const root = await render({}, OPEN_STATUS, undefined, {
+      status: 'paused', error_message: null, workspace_lifecycle: {state: 'suspended', reason_code: 'last_pod_stopping'},
+    });
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobs.lifecycle.state.waking);
+    expect(root.querySelector('[data-testid="result-waits"]')?.textContent).toBe(en.jobs.lifecycle.reason.lastPodStopping);
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
   });
 
   it('offers no Continue while nobody knows what the last command did', async () => {
