@@ -838,6 +838,13 @@ class VMCreationRetryStore:
             or operation["wake_request_id"] != request_id
             or job["status"] not in {"waiting_for_reply", "pending_review", "paused"}
             or job["assigned_agent_id"] is not None
+            # A pinned Job keeps the name of its agent while it waits. That agent was
+            # proven to be stopped before the VM was.
+            and not (
+                job["execution_lane"] == "pinned"
+                and job["assigned_agent_id"] == operation["pinned_agent_id"]
+                and operation["pinned_stop_verified_at"] is not None
+            )
             or vm.get("idle_wake_operation_id") != operation_id
             or vm.get("provision_generation") != str(generation)
             or old.get("provision_generation") != str(operation["provision_generation"])
