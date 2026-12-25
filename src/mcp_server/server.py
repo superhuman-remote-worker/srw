@@ -2576,6 +2576,8 @@ async def deny_sudo_request(
 async def list_officers(project_id: str | None = None) -> str:
     """List a project's officers and their wake and worker automations.
 
+    New officers use centurion-wake for checks and centurion for work and Talk.
+
     Args:
         project_id: Project UUID. Omit for the legacy roster of standing posts.
     """

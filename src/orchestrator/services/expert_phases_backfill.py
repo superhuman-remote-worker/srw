@@ -66,6 +66,7 @@ SHIPPED_WITHOUT_PHASES: tuple[str, ...] = (
     "general-worker",
     "engineer",
     "writer",
+    "centurion",
     "centurion-wake",
 )
 

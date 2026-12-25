@@ -33,20 +33,23 @@ WHY: Your context window is finite and you may lose information during compactio
 {% if has_tool("memory_search") -%}
 - Memory system — Automatically extracted insights recalled via hybrid search. Relevant memories arrive as context; call memory_search to look up anything else from earlier work. Persists across context compaction automatically.
 {% endif -%}
-- README.md — What this workspace is, which connectors are attached and where they live (e.g. repositories under repos/<name>/), and what input materials were provided. Read it first.
+{% if has_tool("next_phase_todos") or has_tool("read_file") or has_tool("run_command") -%}
+- README.md — What this workspace is, which connectors are attached and where they live (e.g. repositories under repos/<name>/), and what input materials were provided. Read it first.{% endif %}
 {% if has_tool("next_phase_todos") -%}
 - plan.md — Execution plan. Read when you need strategic context; it is NOT in your prompt.
 - todos.yaml — Current phase tasks. The list arrives at each phase start and with every todo tool result; `todo_list` shows it on demand. Work them in order, one at a time.
 - archive/ — Phase retrospectives and archived todos.
 {% endif -%}
-- tools/ — Per-tool documentation. Read tools/<tool_name>.md before first use of any tool.
+{% if has_tool("next_phase_todos") or has_tool("read_file") or has_tool("run_command") -%}
+- tools/ — Per-tool documentation. Read tools/<tool_name>.md before first use of any tool.{% endif %}
 
 {% if has_tool("kb_write") -%}
 Rule: Use kb_write to persist important facts and decisions to the knowledge base. If you don't write it there, it may be lost during compaction.
 {% elif has_tool("next_phase_todos") -%}
 Rule: Use notes/ to persist important facts and decisions. If you don't write it there, it may be lost during compaction.
 {% else -%}
-Rule: If the task is long, write what must not be lost to a file in the workspace, because older messages may be summarized.
+{% if has_tool("next_phase_todos") or has_tool("write_file") or has_tool("edit_file") or has_tool("run_command") -%}
+Rule: If the task is long, write what must not be lost to a file in the workspace, because older messages may be summarized.{% endif %}
 {% endif -%}
 </memory_model>
 

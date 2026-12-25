@@ -332,3 +332,22 @@ class TestPhaseInstructionHeader:
             "skills/direct-task/SKILL.md", "BODY", "strategic", "0:strategic"
         )
         assert message.additional_kwargs == default.additional_kwargs
+
+
+class TestJobsWithoutFiles:
+    def test_kickoff_does_not_point_to_an_unreadable_file(self, workspace, config):
+        content, _ = TestKickoff()._first_message(workspace, config, ["job_complete"])
+        assert BRIEF in content
+        assert "Do the task in the brief now." in content
+        assert "task_brief.md" not in content
+
+    @pytest.mark.asyncio
+    async def test_feedback_does_not_point_to_an_unreadable_file(
+        self, workspace, config
+    ):
+        _, banner = await TestFeedbackMessage()._banner(
+            workspace, config, ["job_complete"]
+        )
+        assert "Add a second line." in banner
+        assert "feedback.md" not in banner
+        assert "call `job_complete`" in banner

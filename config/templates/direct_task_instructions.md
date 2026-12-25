@@ -12,7 +12,11 @@
 
 ## Output
 
+{% if has_tool("write_file") or has_tool("edit_file") or has_tool("run_command") -%}
 - Write deliverables as files in `output/`, in the format the task asks for: a PDF, an Excel workbook, a slide deck, a Word document, an image, code or Markdown.
 - When the task names no format, choose what its reader expects (a report for a person: PDF; numbers to work with: xlsx; notes for another agent or a repository: Markdown) and name the choice in your summary.
 - Name files by what they hold, for example `output/board_update_q3.pdf` or `output/event_budget.xlsx`.
+{% else -%}
+- Put the result in your closing summary.
+{% endif -%}
 - Before you finish, check the result against what the task asked for.

@@ -264,7 +264,7 @@ autonomous jobs against one goal.
 
 ### Officers
 
-An [officer](api.md#project-officers) looks after recurring work. For example,
+An [officer](api.md#project-officers) looks after recurring work. New officers use Centurion for their jobs and Talk sessions. For example,
 a wake check can read a mailbox every 15 minutes. A worker then handles new
 requests and saves the message IDs it has processed. A quiet check ends
 without starting a worker. Checks wait while a worker has unfinished work.
