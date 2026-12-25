@@ -1539,6 +1539,29 @@ class KnowledgeStore:
             kb_id,
         )
 
+    async def has_notes_without_body_line(self, kb_id: uuid.UUID) -> bool:
+        """Whether some note was stored before ``body_line`` existed."""
+        return bool(
+            await self.db.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM knowledge_index "
+                "WHERE kb_id = $1 AND path IS NOT NULL AND body_line IS NULL)",
+                kb_id,
+            )
+        )
+
+    async def store_body_line(
+        self, kb_id: uuid.UUID, path: str, blob_sha: str, line: int
+    ) -> None:
+        """Say where the text begins in a file whose header says nothing else."""
+        await self.db.execute(
+            "UPDATE knowledge_index SET body_line = $4 "
+            "WHERE kb_id = $1 AND path = $2 AND blob_sha = $3",
+            kb_id,
+            path,
+            blob_sha,
+            line,
+        )
+
     async def has_notes_without_change_date(self, kb_id: uuid.UUID) -> bool:
         """Whether some note's last change is not known yet."""
         return bool(

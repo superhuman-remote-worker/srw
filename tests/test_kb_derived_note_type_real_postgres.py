@@ -431,6 +431,35 @@ async def test_an_indexed_vault_gets_its_headers_once(pool):
 
 
 @pytest.mark.asyncio
+async def test_a_vault_whose_headers_were_read_learns_where_its_texts_begin(pool):
+    """The mark was set before the column existed; nothing in Git has changed."""
+    vault = Vault(
+        pool,
+        {
+            "knowledge/a.md": "---\ntitle: A\n---\n# A\n",
+            "knowledge/lenient.md": "# L\n",
+        },
+    )
+    await vault.reindex()
+    # A file an earlier reader took in and this one would not.
+    vault.files["knowledge/lenient.md"] = "---\na: 1\na: 2: 3\n---\n# L\n"
+    await pool.execute(
+        "UPDATE knowledge_index SET body_line = NULL, blob_sha = CASE WHEN path = $2 "
+        "THEN $3 ELSE blob_sha END WHERE kb_id = $1",
+        vault.kb,
+        "knowledge/lenient.md",
+        vault.sha("knowledge/lenient.md"),
+    )
+    assert (await vault.reindex())["upserted"] == 0
+    assert vault.embedded == 0
+    rows = await pool.fetch(
+        "SELECT path, body_line FROM knowledge_index WHERE kb_id = $1", vault.kb
+    )
+    assert dict(rows) == {"knowledge/a.md": 4, "knowledge/lenient.md": 5}
+    assert (await vault.reindex())["status"] == "up-to-date"
+
+
+@pytest.mark.asyncio
 async def test_a_type_in_the_file_ends_the_derived_one(pool):
     path = "knowledge/issues/crash.md"
     vault = Vault(pool, {path: "---\ntags: [issue]\n---\n# Crash\n"})
