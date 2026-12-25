@@ -627,3 +627,56 @@ class TestProgressAndSummaryHonesty:
         assert "Liveness ===" in output or "=== Liveness ===" in output
         # Never render the summary itself as an empty/failed read.
         assert "Status: pending_review" in output or "pending_review" in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["list_job_files", "get_job_file"])
+async def test_virtual_job_files_do_not_claim_a_git_revision(tool):
+    paths = []
+
+    async def handler(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/repo/file"):
+            return httpx.Response(
+                200,
+                json={
+                    "path": "output/report.md",
+                    "content": "# Report",
+                    "encoding": "utf-8",
+                    "size": 8,
+                },
+            )
+        if request.url.path.endswith("/repo/contents"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "name": "report.md",
+                        "path": "output/report.md",
+                        "type": "file",
+                        "size": 8,
+                    }
+                ],
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": JOB_ID,
+                "workspace_contract": {
+                    "assigned_backend": "virtual",
+                    "effective_backend": "virtual",
+                },
+            },
+        )
+
+    client = _client(handler)
+    try:
+        args = {"job_id": JOB_ID}
+        if tool == "get_job_file":
+            args["file_path"] = "output/report.md"
+        output = await _invoke(tool, client)(**args)
+    finally:
+        await client.close()
+    assert "current virtual workspace; no Git revision" in output
+    assert not any(path.endswith("/repo/commits") for path in paths)
+    assert "[repo head:" not in output

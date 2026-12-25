@@ -17,8 +17,17 @@ guarantee.
 
 from __future__ import annotations
 
+import asyncio
 import os
-from typing import Any, Mapping, Optional
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Mapping, Optional, TypeVar
+
+
+if TYPE_CHECKING:
+    from shared.runtime.core.backends.rclone import RcloneObjectStore
+
+_T = TypeVar("_T")
+_WORKSPACE_READ_SLOTS = asyncio.Semaphore(8)
 
 
 def virtual_workspace_rclone_spec() -> dict[str, Any] | None:
@@ -130,3 +139,55 @@ __all__ = [
     "object_store_startup_warning",
     "virtual_workspace_rclone_spec",
 ]
+
+
+async def with_virtual_workspace_store(
+    operation: Callable[[RcloneObjectStore], _T],
+) -> _T:
+    """Run a bounded operation against deployment-owned workspace storage."""
+    from fastapi import HTTPException
+
+    from orchestrator.services.blocking_effect import joined_blocking_call
+    from shared.runtime.core.backends.rclone import (
+        RcloneObjectStore,
+        RcloneSizeLimitExceeded,
+    )
+
+    spec = virtual_workspace_rclone_spec()
+    if not spec or spec["type"] == "memory":
+        raise HTTPException(503, "Durable workspace storage is unavailable")
+
+    def run() -> _T:
+        store = RcloneObjectStore(
+            remote_type=spec["type"],
+            config=spec.get("config") or {},
+            root=spec.get("root") or "",
+            transfer_timeout=45,
+            meta_timeout=15,
+            strict_missing_errors=True,
+        )
+        try:
+            return operation(store)
+        finally:
+            store.close()
+
+    try:
+        # Joining keeps the slot occupied until the subprocess has exited,
+        # including when the request is cancelled.
+        async with asyncio.timeout(5):
+            await _WORKSPACE_READ_SLOTS.acquire()
+    except TimeoutError:
+        raise HTTPException(503, "Workspace storage is busy") from None
+    try:
+        return await joined_blocking_call(run)
+    except RcloneSizeLimitExceeded:
+        raise HTTPException(413, "File is too large") from None
+    except FileNotFoundError:
+        raise HTTPException(404, "File not found") from None
+    except HTTPException:
+        raise
+    except Exception:
+        # Transport errors can contain private object coordinates.
+        raise HTTPException(503, "Workspace storage is unavailable") from None
+    finally:
+        _WORKSPACE_READ_SLOTS.release()

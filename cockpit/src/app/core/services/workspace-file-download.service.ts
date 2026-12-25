@@ -62,20 +62,15 @@ export class WorkspaceFileDownloadService {
     }
   }
 
-  /** Save one file of a Job, read from the Git repository its workspace is committed to. */
+  /** Save one job file from its workspace store or committed Git branch. */
   async downloadFromJob(jobId: string, path: string): Promise<boolean> {
-    const file = await firstValueFrom(this.api.getRepoFile(jobId, path));
-    // The Git server sends a file above its size limit without content.
-    if (!file?.content) {
-      this.toast.danger(this.transloco.translate('canvas.workspaceFile.downloadFailed', {path}));
+    try {
+      saveBlob(await firstValueFrom(this.api.downloadJobFile(jobId, path)), path);
+      return true;
+    } catch (error) {
+      this.toast.danger(this.transloco.translate(downloadErrorKey(error), {path}));
       return false;
     }
-    const content =
-      file.encoding === 'base64'
-        ? Uint8Array.from(atob(file.content), (char) => char.charCodeAt(0))
-        : file.content;
-    saveBlob(new Blob([content]), path);
-    return true;
   }
 
   /**

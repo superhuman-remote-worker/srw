@@ -932,6 +932,10 @@
     "legacyHeld": "Checking an older workspace creation; completion evidence is unavailable."
   },
   "jobs": {
+    "files": {
+      "empty": "No files here yet.",
+      "unavailable": "Files could not be loaded. Try again."
+    },
     "liveSessions": {
       "title": "Live sessions",
       "to": "to",

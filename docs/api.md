@@ -1146,3 +1146,49 @@ This token needs `jobs:read` and `jobs:write`.
 
 If an endpoint behaves differently from this page or the reference, please
 [open an issue](https://github.com/superhuman-remote-worker/srw/issues).
+
+
+## Job files
+
+`GET /api/jobs/{id}/repo/contents?path=output` lists a job's files.
+`GET /api/jobs/{id}/repo/file?path=output/report.md` reads one file as
+`{path, content, encoding, size}`. `encoding` is `utf-8` for text or
+`base64` for binary data. Text sizes keep the existing character count;
+binary sizes count bytes. Listings keep `{name, path, type, size}` entries.
+The existing job access and project scope rules apply to both routes.
+
+The job's workspace selects the source. A virtual job reads current files
+from object storage. A job with Git reads its last pushed commit. A job that
+upgraded from virtual to a container keeps the Git view, including the files
+copied into the container. Git jobs accept `ref` as before; virtual jobs
+reject it with HTTP 400 because their files have no Git revisions.
+
+Add `download=true` to the file route for an attachment. It sends
+`application/octet-stream`, `nosniff`, a sandbox CSP and `private, no-store`.
+The Cockpit uses this for deliverables and relative summary links such as
+`[report](output/report.md)`. The files view, MCP `list_job_files` /
+`get_job_file`, and `srw files` / `srw cp` use these same routes.
+
+Virtual paths must use relative POSIX syntax, without parent segments,
+backslashes, control characters or repeated separators. Framework scratch,
+transport files and files excluded by the standard job commit rules stay
+hidden. Reads are capped at 50 MiB, including when a file grows during the
+read. Missing files return 404, oversized files 413, and unavailable storage
+503. An empty listing means no visible files; it does not mean storage failed.
+
+Virtual files are individual objects at
+`<VIRTUAL_WORKSPACE_RCLONE_ROOT>/jobs/<job-uuid>/<relative-path>`.
+The root comes from `virtualWorkspace.rclone.root`, or the bundled
+`garage.buckets.workspaces` bucket (`srw-workspaces` by default).
+Credentials come from deployment configuration, never the job or the request.
+Files remain after job completion, failure or cancellation, with no age-based
+expiry from SRW. External bucket lifecycle rules still apply. They are still available a day or a month later while the job and
+its durable store remain. This follows the Git file lifetime; snapshot
+retention does not shorten it. Snapshots normally use a separate bucket,
+`srw-snapshots`. Keep those storage roots separate.
+
+Deleting the job removes API access to its files. The existing job deletion
+path does not purge the virtual prefix, so orphaned objects may remain in the
+store. This read surface does not change that cleanup behavior. The development
+`memory` store has no durable files for the orchestrator to read: these routes
+report it as unavailable.
