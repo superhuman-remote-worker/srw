@@ -1588,7 +1588,7 @@ class TestSendSessionAttachPayload:
             patch.object(
                 session_config_resolution_module,
                 "resolve_session_config",
-                AsyncMock(return_value=None),
+                AsyncMock(return_value={"agent": {}}),
             ),
         ):
             payload = await session_attach_payload.assemble_session_attach_payload(
@@ -1607,12 +1607,10 @@ class TestSendSessionAttachPayload:
         )
 
     @pytest.mark.asyncio
-    async def test_attach_materializes_scalars_in_legacy_config_fallback(self):
-        thread = self._thread(
-            user_id="owner-1",
-            permission_mode="auto_accept",
-            narration_mode="auto",
-        )
+    async def test_attach_without_a_resolved_configuration_is_refused(self):
+        """A resolver that says nothing at all is no permission to deliver the
+        session's own settings, which nobody checked."""
+        thread = self._thread(user_id="owner-1")
         with (
             patch.object(
                 orch_main.app.state.resources.postgres_db,
@@ -1653,11 +1651,7 @@ class TestSendSessionAttachPayload:
                 ),
             )
 
-        assert payload["resolved_config"] is None
-        assert payload["config_override"]["interactive"] == {
-            "permission_mode": "auto_accept",
-            "narration_mode": "auto",
-        }
+        assert payload is None
 
     @pytest.mark.asyncio
     async def test_virtual_binding_generation_is_not_a_physical_attach_identity(self):
@@ -1706,7 +1700,7 @@ class TestSendSessionAttachPayload:
             patch.object(
                 session_config_resolution_module,
                 "resolve_session_config",
-                AsyncMock(return_value=None),
+                AsyncMock(return_value={"agent": {}}),
             ),
         ):
             payload = await session_attach_payload.assemble_session_attach_payload(
@@ -1727,9 +1721,9 @@ class TestSendSessionAttachPayload:
         self, monkeypatch, backend
     ):
         """/prepare's warm attach sends ``{}`` (dev, 2026-10-18). A virtual
-        Session must still reach its agent with its object-store mounts, in the
-        resolver's input and in the fallback override alike; any other tier
-        stays as the caller sent it."""
+        Session must still reach its agent with its object-store mounts, which
+        the resolver gets as its input; any other tier stays as the caller
+        sent it."""
         monkeypatch.setattr(
             "orchestrator.services.virtual_workspace.virtual_workspace_rclone_spec",
             lambda: {"type": "s3", "root": "srw-workspaces", "config": {}},
@@ -1746,7 +1740,7 @@ class TestSendSessionAttachPayload:
                 },
             },
         )
-        resolve = AsyncMock(return_value=None)
+        resolve = AsyncMock(return_value={"agent": {}})
         with (
             patch.object(
                 orch_main.app.state.resources.postgres_db,
@@ -1772,7 +1766,7 @@ class TestSendSessionAttachPayload:
                 session_config_resolution_module, "resolve_session_config", resolve
             ),
         ):
-            payload = await session_attach_payload.assemble_session_attach_payload(
+            await session_attach_payload.assemble_session_attach_payload(
                 self.thread_id,
                 config_override={},
                 dependencies=preparation_composition.session_attach_payload_dependencies(
@@ -1787,7 +1781,6 @@ class TestSendSessionAttachPayload:
         (mount,) = sent["workspace"]["mounts"]
         assert mount["prefix"] == f"threads/{self.thread_id}/"
         assert sent["workspace"]["backend"] == "virtual"
-        assert payload["config_override"]["workspace"]["mounts"] == [mount]
 
     @pytest.mark.asyncio
     async def test_remote_binding_still_requires_a_physical_runtime_pair(self):
@@ -1833,7 +1826,7 @@ class TestSendSessionAttachPayload:
             patch.object(
                 session_config_resolution_module,
                 "resolve_session_config",
-                AsyncMock(return_value=None),
+                AsyncMock(return_value={"agent": {}}),
             ),
         ):
             payload = await session_attach_payload.assemble_session_attach_payload(

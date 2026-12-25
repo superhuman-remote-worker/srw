@@ -1489,6 +1489,92 @@ async def test_pushed_pool_advertisement_beats_the_workspace(monkeypatch):
     assert session.kwargs["subagent_batch_settle_contract"] is True
 
 
+def _configured(model: str, *, backend: str = "sandbox") -> dict[str, Any]:
+    """The orchestrator's answer: the checked configuration, and beside it the
+    flat copy, which still has the shell tools the check struck out."""
+    return _workspace(
+        pod_ip="10.0.0.5",
+        resolved_config={
+            "agent": {
+                "agent_id": "session_base",
+                "display_name": "Session",
+                "llm": {"model": model},
+                "workspace": {"backend": backend},
+                "tools": {"shell": []},
+            }
+        },
+        config_override={
+            "llm": {"model": "flat-model"},
+            "workspace": {"backend": backend},
+            "tools": {"shell": ["run_command"]},
+        },
+    )
+
+
+def _answers(monkeypatch, *answers: Any) -> None:
+    """Each workspace read gets the next answer, and then none any more."""
+    import shared.runtime.core.loader as loader
+
+    queue = list(answers)
+
+    async def read(thread_id, **_kwargs):
+        item = queue.pop(0) if queue else None
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    client = _client(generation=G1, attach_token=T1, contract=True)
+    client.get_thread_workspace = read
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    monkeypatch.setattr(loader, "create_llm", MagicMock())
+    # An attach that fails here fails at once. Its clean-up repeats until the
+    # workspace is proven empty, and there is none in this test.
+    patch_cleanup_step(monkeypatch, AsyncMock(return_value=None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_read", [None, RuntimeError("no answer")])
+@pytest.mark.parametrize("backend, reads", [("sandbox", 2), ("none", 1)])
+async def test_a_failed_last_read_leaves_the_checked_configuration(
+    monkeypatch, backend, reads, last_read
+):
+    ready = _configured("checked-model", backend=backend)
+    _answers(monkeypatch, *[ready] * reads, last_read)
+
+    await attach(thread_id=TA)
+
+    (session,) = FakeSession.instances
+    assert session.config.llm.model == "checked-model"
+    assert session.config.tools.shell == []
+
+
+@pytest.mark.asyncio
+async def test_the_last_read_has_the_newest_configuration(monkeypatch):
+    earlier, newest = _configured("earlier-model"), _configured("newest-model")
+    _answers(monkeypatch, earlier, earlier, newest)
+
+    await attach(thread_id=TA)
+
+    (session,) = FakeSession.instances
+    assert session.config.llm.model == "newest-model"
+
+
+@pytest.mark.asyncio
+async def test_a_ready_vm_hands_on_the_checked_configuration():
+    from agent.api.session_workspace import poll_workspace_ready
+
+    ready = _configured("checked-model", backend="vm")
+    ready.update(vm_status="ready", vm_ssh_host="10.0.0.6")
+    client = SimpleNamespace(get_thread_workspace=AsyncMock(return_value=ready))
+
+    polled = await poll_workspace_ready(
+        client, TA, timeout=5, require_vm=True, session_runtime_generation=G1
+    )
+
+    assert polled["backend"] == "vm"
+    assert polled["resolved_config"] == ready["resolved_config"]
+
+
 # ---------------------------------------------------------------------------
 # G. Dual /session/attach reaches the same identity
 # ---------------------------------------------------------------------------

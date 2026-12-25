@@ -1421,8 +1421,7 @@ class SessionAttachCoordinator:
         # Apply config overrides, project_ids, and datasources from thread metadata
         if not config_override:
             config_override = (workspace_override or {}).get("config_override")
-        if resolved_config is None:
-            resolved_config = (workspace_override or {}).get("resolved_config")
+        polled_config = (workspace_override or {}).get("resolved_config")
         if not project_ids:
             project_ids = (workspace_override or {}).get("project_ids") or []
         cloud_mount_cfg = (
@@ -1521,6 +1520,12 @@ class SessionAttachCoordinator:
                     raise ProtectedCloudUnavailable(
                         "protected-cloud workspace revalidation failed"
                     )
+
+        # The last read has the newest checked configuration. Without its answer
+        # the one an earlier read of this attach brought counts, never the flat
+        # copy alone: that one still has what the check struck out.
+        if resolved_config is None:
+            resolved_config = polled_config or _rc
 
         # config_override is final here (request > workspace_override > ws_info)
         # and caller-authored on every one of those routes. Strip loader-owned

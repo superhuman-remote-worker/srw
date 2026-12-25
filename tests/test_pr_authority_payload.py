@@ -358,7 +358,7 @@ async def test_persistent_reattach_payload_uses_resolved_repository_uuid():
         patch.object(
             session_config_resolution_module,
             "resolve_session_config",
-            AsyncMock(return_value=None),
+            AsyncMock(return_value={"agent": {}}),
         ),
         patch.object(
             runtime_actor_module,

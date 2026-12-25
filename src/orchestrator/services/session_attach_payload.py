@@ -36,7 +36,6 @@ from fastapi import HTTPException
 
 from shared.permission_modes import DEFAULT_PERMISSION_MODE, normalize_permission_mode
 from shared.personal_memory import GRANT_KEY
-from orchestrator.services.config_overrides import deep_merge_dicts as _deep_merge_dicts
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
 )
@@ -361,10 +360,12 @@ async def assemble_session_attach_payload(
         )
         return _refusal(exc)
     # The resolver can also report an error without raising. With experts off
-    # it resolves and checks the base configuration (``_capture_manifest``).
-    if _sess_status.get("state") == "error":
+    # it resolves and checks the base configuration (``_capture_manifest``), so
+    # an attach without a resolved configuration was never checked.
+    if resolved_config is None:
         logger.warning(
-            "Session attach: resolve errored for thread %s; refusing (fail closed)",
+            "Session attach: no resolved configuration for thread %s; "
+            "refusing (fail closed)",
             thread_id,
         )
         if _sess_status.get("outage"):
@@ -372,11 +373,11 @@ async def assemble_session_attach_payload(
         return None
 
     # Control-inbox scalar persistence is first-class on ``threads``. Overlay
-    # materialized values at the final delivery edge for BOTH resolution modes
-    # so a handoff cannot resurrect an older config value. Narration remains
-    # NULL for legacy rows whose value is inherited through an expert/account
-    # layer that migration SQL cannot resolve; those rows keep the resolved
-    # value until creation/control materializes one.
+    # materialized values at the final delivery edge so a handoff cannot
+    # resurrect an older config value. Narration remains NULL for legacy rows
+    # whose value is inherited through an expert/account layer that migration
+    # SQL cannot resolve; those rows keep the resolved value until
+    # creation/control materializes one.
     interactive_scalars = {
         "permission_mode": normalize_permission_mode(
             str(_thread.get("permission_mode") or DEFAULT_PERMISSION_MODE)
@@ -384,17 +385,12 @@ async def assemble_session_attach_payload(
     }
     if _thread.get("narration_mode") is not None:
         interactive_scalars["narration_mode"] = str(_thread["narration_mode"])
-    if resolved_config is not None:
-        resolved_config = dict(resolved_config)
-        resolved_agent = dict(resolved_config.get("agent") or {})
-        resolved_interactive = dict(resolved_agent.get("interactive") or {})
-        resolved_interactive.update(interactive_scalars)
-        resolved_agent["interactive"] = resolved_interactive
-        resolved_config["agent"] = resolved_agent
-    else:
-        config_override = _deep_merge_dicts(
-            dict(config_override or {}), {"interactive": interactive_scalars}
-        )
+    resolved_config = dict(resolved_config)
+    resolved_agent = dict(resolved_config.get("agent") or {})
+    resolved_interactive = dict(resolved_agent.get("interactive") or {})
+    resolved_interactive.update(interactive_scalars)
+    resolved_agent["interactive"] = resolved_interactive
+    resolved_config["agent"] = resolved_agent
 
     try:
         runtime_actor = await mint_thread_runtime_actor(
@@ -625,9 +621,7 @@ async def assemble_session_attach_payload(
         )
         return None
 
-    resolved_config, config_override = with_delivered_network(
-        resolved_config, config_override, network
-    )
+    resolved_config, _ = with_delivered_network(resolved_config, None, network)
     if run_record is not None:
         # The generation delivered: the snapshot row the resolution (or this
         # attach's first capture) read, else the reference the blob names.
@@ -638,9 +632,8 @@ async def assemble_session_attach_payload(
         run_record_capture.note_delivery(
             run_record,
             resolved_config=resolved_config,
-            config_override=config_override,
+            config_override=None,
             network=network,
-            stored_override=(_meta.get("config_override") or None),
         )
     return {
         "thread_id": thread_id,
@@ -665,7 +658,8 @@ async def assemble_session_attach_payload(
         # can echo this exact tuple while proving that setup never began.
         "workspace_generation": final_workspace_generation,
         "workspace_runtime_incarnation": final_workspace_runtime,
-        "config_override": None if resolved_config else config_override,
+        # Agents take it only when there is no resolved configuration.
+        "config_override": None,
         "resolved_config": resolved_config,
         "project_ids": project_ids,
         "datasources": datasources,
