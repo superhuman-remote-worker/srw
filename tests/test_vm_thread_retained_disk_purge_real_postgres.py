@@ -49,6 +49,20 @@ class RetainedDisk(PhysicalStop):
         self.purged = True
         return VMTeardownResult("completed", True)
 
+    async def what_is_left_of_job_vm(self, owner, _generation):
+        """Its VM is gone. The disk that this VM was made with stays until the purge."""
+        assert self.stopped and owner == str(self.case["thread_id"])
+        return {
+            "machine": False,
+            "stranger": None,
+            "pvc_uid": None if self.purged else self.case["pvc_uid"],
+            "made_by": str(self.case["generation"]),
+            "made_at": None,
+            "maker_known": True,
+            "going": False,
+            "takes_disk": False,
+        }
+
     async def attest_vm_cleanup_stop(self, candidate):
         self.observations.append(candidate)
         return await super().attest_vm_cleanup_stop(candidate)
