@@ -200,11 +200,9 @@ jobs:
           python-version: '3.12'
       # asyncpg drives the standalone runner. The remaining packages support
       # the focused Canvas lifecycle checks, which import the application DB
-      # layer and its encryption/main-cloud value objects later in this job; that layer
-      # reads Kubernetes quantities, hence the client.
+      # layer and its encryption/main-cloud value objects later in this job.
       - run: >-
-          pip install --quiet --constraint requirements/constraints.txt
-          asyncpg cryptography httpx kubernetes tenacity
+          pip install --quiet asyncpg cryptography httpx tenacity
           'pydantic>=2.10' pytest pytest-asyncio 'testcontainers[postgres]>=4.0'
       - run: pip install --quiet --no-deps -e .
       - name: Create the vector database
