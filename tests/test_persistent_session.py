@@ -8,6 +8,7 @@ swap_backend(), get_workspace_content(), cleanup().
 
 import asyncio
 import os
+import re
 import threading
 import time
 import uuid
@@ -1757,9 +1758,11 @@ class TestAttachExistingWorkspaceGuard:
         assert (tmp_path / "upload.pdf").read_text() == "doc"
         assert (tmp_path / "output").is_dir()
         # The clone is refused here. All it may delete is its own folder beside
-        # the root, never the root or anything in it.
-        beside = f"rm -rf -- {tmp_path.parent}/.{tmp_path.name}.srw-clone"
-        assert not any("rm -rf" in c.replace(beside, "") for c in backend.shell_calls)
+        # the root and the .git it brought, never the root or a file in it.
+        beside = f"{tmp_path.parent}/.{tmp_path.name}.srw-clone"
+        deleted = re.findall(r"rm -rf -- ([^ ;]+)", " ".join(backend.shell_calls))
+        assert set(deleted) <= {beside, '"$b"', '"$b/.git"', ".git"}
+        assert len(deleted) == " ".join(backend.shell_calls).count("rm -rf")
 
     def test_probe_failure_fails_safe_to_preserve(self, tmp_path):
         """A broken probe must NOT fall through to the destructive init."""

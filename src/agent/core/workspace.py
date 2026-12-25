@@ -773,17 +773,18 @@ class WorkspaceManager:
         )
 
     def refuse_files_a_snapshot_would_replace(self) -> None:
-        """Raise FilesInTheWay if a file of the phase snapshot, or of a new
-        repository, would replace one in this root.
+        """Raise FilesInTheWay if the job's last phase snapshot on this agent
+        would replace a file in this root with other content.
 
         For a resume whose repository did not answer: Git could not say whose
         files these are.
         """
-        from agent.core.phase_snapshot import SNAPSHOT_FILES
+        from agent.core.phase_snapshot import PhaseSnapshotManager
         from agent.managers.git_manager import FilesInTheWay
 
-        names = (".gitignore", *SNAPSHOT_FILES, "archive")
-        files = [name for name in names if self._backend.exists(name)]
+        snapshots = PhaseSnapshotManager(self.job_id, workspace_backend=self._backend)
+        latest = snapshots.get_latest_snapshot()
+        files = latest and snapshots.files_it_would_replace(latest.phase_number)
         if files:
             raise FilesInTheWay(
                 files,
@@ -829,9 +830,18 @@ class WorkspaceManager:
 
         git_mgr = GitManager(self._workspace_path, backend=self._backend)
         if self.setup_unfinished and not git_mgr.complete_checkout():
+            from agent.core.backends.seed import SEEDED_MARKER
+
+            # With the marker, which the checkout may have brought, a root counts
+            # as the job's own and no clone goes into it.
+            leftovers = f"the folder .git and the file {SEEDED_MARKER}"
+            if not self.config.resumed:
+                leftovers = "everything"
             raise RuntimeError(
                 f"The clone of job repo '{repo_name}' was cut off and its files "
-                "could not be checked out."
+                "could not be checked out. Look at the free space and the "
+                f"permissions in the workspace. If this stays, delete {leftovers} "
+                "there in the IDE or a shell, then resume the job: it is cloned again."
             )
         origin = git_mgr.remote_url("origin")
         same_origin = bool(

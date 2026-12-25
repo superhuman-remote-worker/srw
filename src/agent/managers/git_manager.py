@@ -15,6 +15,7 @@ Usage:
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import logging
 import posixpath
@@ -48,11 +49,53 @@ SETUP_UNFINISHED = ".git/srw-setup-unfinished"
 
 # How many files in the way of a clone the refusal names.
 _FILES_NAMED = 10
-_IN_THE_WAY = re.compile(
-    r"^(?:srw-in-the-way: (?P<file>.+)"
-    r"|error: (?:Untracked working tree file|Updating) '(?P<path>.+)' would .+)$",
-    re.MULTILINE,
-)
+_IN_THE_WAY = re.compile(r"^srw-in-the-way: (.+)$", re.MULTILINE)
+
+# See ``GitManager._checkout_command``. Git itself names what is in the way,
+# ignored files too, and then writes nothing. The ``.git`` goes out of the root
+# before anything else, so that the next try cannot take the refusal for a
+# checkout that was cut off. A file (a link by its target) whose content the
+# repository has is deleted, because nothing is lost with it, and Git tries
+# again. An empty file has no content to lose.
+# ``git checkout`` ends with 0 also when it could not write a file, on a full
+# disk for example. So one with an error does not count, and it has an index of
+# its own: without ``.git/index``, ``complete_checkout`` finishes it.
+_CHECKOUT = r"""
+( @NO_COMMIT && exit 0;
+cd @TARGET || exit 1; b=@CLONE; i="$PWD/.git/srw-index";
+while :; do
+  out=$(LC_ALL=C GIT_INDEX_FILE="$i" git checkout -q --no-overwrite-ignore 2>&1)
+    && case "$out" in *"error: "*) false;; esac
+    && mv -- "$i" .git/index && exit 0;
+  rm -f -- "$i" "$i.lock";
+  case "$out" in
+    *"would be overwritten"*|*"would lose untracked"*) ;;
+    *) printf "%s\n" "$out"; exit 1;;
+  esac;
+  mkdir -p -- "$b" && mv -T -- .git "$b/.git" || { rm -rf -- .git; exit 1; };
+  printf "%s\n" "$out" | sed -n "s/^\t//p" | sort -u > "$b/names";
+  sed "s|^|./|" "$b/names" | tr "\n" "\0" > "$b/args";
+  if [ -s "$b/names" ] && (
+      export GIT_DIR="$b/.git"; git hash-object -w --stdin < /dev/null > /dev/null
+      && xargs -0 -r sh -c 'find "$@" -type f' sh < "$b/args" > "$b/files"
+      && xargs -0 -r sh -c 'find "$@" ! -type f ! -type d' sh < "$b/args" > "$b/links"
+      && git hash-object --no-filters --stdin-paths < "$b/files" > "$b/blobs"
+      && while IFS= read -r f; do
+           [ -L "$f" ] && readlink -n -- "$f" | git hash-object --stdin || echo none;
+         done < "$b/links" >> "$b/blobs"
+      && cat "$b/links" >> "$b/files"
+      && git cat-file --batch-check < "$b/blobs" | paste -d " " - "$b/files"
+         | sed "/^[0-9a-f]* blob [0-9]* /d; s|^[^/]*/||" > "$b/left"
+    ) && [ -s "$b/files" ] && [ ! -s "$b/left" ]
+    && tr "\n" "\0" < "$b/files" | xargs -0 -r rm -f --;
+  then mv -T -- "$b/.git" .git && rm -rf -- "$b" || exit 1;
+  else
+    rm -rf -- "$b/.git"; [ -s "$b/left" ] || cp -- "$b/names" "$b/left";
+    sed "s/^/srw-in-the-way: /" "$b/left" | head -n @NAMED > "$b/refused";
+    cat "$b/refused"; exit 1;
+  fi;
+done )
+"""
 
 # Fixed markers from shell_manager's STILL_RUNNING_*/COLLIDING_COMMAND
 # templates. Neither matches the blocked-on-interactive-prompt template,
@@ -290,7 +333,7 @@ class GitManager:
             self._run_git(["config", "user.email", "agent@workspace.local"])
             self._run_git(["config", "user.name", "Agent"])
 
-            # Create .gitignore with sensible defaults
+            # Create .gitignore with sensible defaults, unless there is one
             gitignore_content = "\n".join(self.DEFAULT_IGNORE_PATTERNS) + "\n"
             if self._use_backend:
                 gitignore_path = (
@@ -298,10 +341,12 @@ class GitManager:
                     if self._remote_cwd
                     else ".gitignore"
                 )
-                self._backend.write_file(gitignore_path, gitignore_content)
+                if not self._backend.exists(gitignore_path):
+                    self._backend.write_file(gitignore_path, gitignore_content)
             else:
                 gitignore_path = self._workspace_path / ".gitignore"
-                gitignore_path.write_text(gitignore_content)
+                if not gitignore_path.exists():
+                    gitignore_path.write_text(gitignore_content)
 
             # Stage all files
             result = self._run_git(["add", "-A"])
@@ -1723,7 +1768,8 @@ class GitManager:
             branch: The branch a clone into the backend's root checks out; the
                 repository's default one when it has no such branch.
             keep_files: The backend's root may hold files. The clone goes in
-                beside them, unless it would write over one.
+                beside them, unless it would write over one whose content the
+                repository does not have.
             beside: Clone ``remote_cwd`` in a folder beside it and rename that
                 when it is done: a clone that is killed leaves no part of it.
                 The root always goes that way.
@@ -1733,7 +1779,7 @@ class GitManager:
 
         Raises:
             FilesInTheWay: With ``keep_files``, when the clone would write over
-                a file. Nothing was changed.
+                a file that the repository does not have. Nothing was changed.
         """
         masked = cls._mask_url_static(url)
         use_backend = backend is not None and getattr(backend, "supports_shell", False)
@@ -1767,28 +1813,32 @@ class GitManager:
                     cmd, timeout=_CLONE_SHELL_TIMEOUT_SECONDS, tab_name=shell_tab
                 )
 
-                first_line = output.split("\n", 1)[0].strip()
-                waited = False
-                if not first_line.startswith("Exit code: 0"):
-                    if cls._clone_in_flight(output):
-                        waited = True
-                        if not cls._wait_for_remote_clone(
-                            backend, remote_target, masked, shell_tab=shell_tab
-                        ):
-                            return None
-                    else:
-                        logger.warning(f"git clone failed for {masked}: {output}")
-                        files = [
-                            match["file"] or match["path"]
-                            for match in _IN_THE_WAY.finditer(output)
-                        ]
-                        if files and backend.exists(SETUP_UNFINISHED):
-                            # Saved after the look and before the checkout, so
-                            # Git wrote nothing: take the ``.git`` out again.
-                            backend.delete_directory(".git")
-                        if keep_files and files:
+                cloned = output.split("\n", 1)[0].strip().startswith("Exit code: 0")
+                waited = not cloned and cls._clone_in_flight(output)
+                folder = cls._folder_beside(remote_target.rstrip("/"))
+                if waited:
+                    cloned = cls._wait_for_remote_clone(
+                        backend, remote_target, masked, shell_tab=shell_tab
+                    )
+                    if not cloned and keep_files:
+                        # What it would have answered.
+                        output = backend.shell_run(
+                            f"cat -- {folder}/refused", timeout=60, tab_name=shell_tab
+                        )
+                elif not cloned:
+                    logger.warning(f"git clone failed for {masked}: {output}")
+                if not cloned:
+                    files = [] if remote_cwd else _IN_THE_WAY.findall(output)
+                    if files:
+                        # Only its notes are left there, and the next clone
+                        # deletes them too.
+                        with contextlib.suppress(Exception):
+                            backend.shell_run(
+                                f"rm -rf -- {folder}", timeout=60, tab_name=shell_tab
+                            )
+                        if keep_files:
                             raise FilesInTheWay(files, "The job's repository")
-                        return None
+                    return None
 
                 mgr = cls(
                     target_path,
@@ -1845,8 +1895,7 @@ class GitManager:
         one rename brings the ``.git`` in. The files are checked out last;
         :meth:`complete_checkout` repeats that if it was cut off. The root
         itself stays the same folder: open shells and the IDE stand in it, so a
-        file may be saved there while the clone runs. The rename comes only if
-        none is in the way, and the checkout writes over none.
+        file may be saved there while the clone runs.
         """
         root = root.rstrip("/")
         beside = cls._folder_beside(root)
@@ -1867,33 +1916,23 @@ class GitManager:
             f"&& {clone} "
             f"&& : > {beside}/{SETUP_UNFINISHED} "
             f"&& mkdir -p -- {target} "
-            f"&& {{ {cls._way_is_free_command(beside, target)} "
-            f"|| {{ rm -rf -- {beside}; false; }}; }} "
             f"&& mv -T -- {beside}/.git {target}/.git "
             f"&& rm -rf -- {beside} "
-            f"&& {{ {cls._no_commit_command(target)} "
-            f"|| git -C {target} read-tree -m -u HEAD; }}; fi"
+            f"&& {cls._checkout_command(target, beside)}; fi"
         )
 
     @classmethod
-    def _way_is_free_command(cls, clone: str, target: str) -> str:
-        """The shell command that fails, and names the files, if a checkout of
-        ``clone`` in ``target`` would write over any (both are quoted paths).
-
-        Git answers that itself (``read-tree -n``), but for the first file
-        only, and it writes over an ignored one without a word. So the files of
-        HEAD are looked up in ``target`` first.
+    def _checkout_command(cls, target: str, clone: str) -> str:
+        """The shell command that checks HEAD out in ``target``, a root that may
+        hold files. It fails, and takes the ``.git`` out again, if it would write
+        over one whose content the repository does not have. ``clone`` is the
+        folder beside the root (both are quoted paths), free for its notes.
         """
-        return (
-            f"( {cls._no_commit_command(clone)} && exit 0; "
-            f"files=$(git -C {clone} ls-tree -r -z --name-only HEAD "
-            f"| (cd {target} && xargs -0 ls -dp -- 2>/dev/null) "
-            f"| grep -v '/$' | head -n {_FILES_NAMED + 1}); "
-            '[ -z "$files" ] || '
-            "{ printf '%s\\n' \"$files\" | sed 's/^/srw-in-the-way: /'; exit 1; }; "
-            f"LC_ALL=C git -C {target} --git-dir={clone}/.git --work-tree={target} "
-            "read-tree -n -m -u HEAD )"
-        )
+        script = _CHECKOUT.replace("@TARGET", target).replace("@CLONE", clone)
+        script = script.replace("@NO_COMMIT", cls._no_commit_command(target))
+        script = script.replace("@NAMED", str(_FILES_NAMED + 1))
+        # On one line, or the shell tab runs it as a script it cannot watch.
+        return " ".join(line.strip() for line in script.strip().splitlines())
 
     @staticmethod
     def _no_commit_command(target: str) -> str:

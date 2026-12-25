@@ -353,6 +353,98 @@ async def test_a_home_with_foreign_files_is_refused_untouched(
     assert_refused_untouched(home, before, refused, "README.md, plan.md")
 
 
+def as_in_the_repository(home):
+    (home / "result.txt").write_text("work\n")
+
+
+def as_in_an_older_commit(home):
+    (home / "plan.md").write_text("plan, first\n")
+
+
+def empty_files(home):
+    for name in ("result.txt", "a file"):
+        (home / name).write_text("")
+
+
+def a_folder_of_known_files(home):
+    (home / "plan.md/deep/empty").mkdir(parents=True)
+    (home / "plan.md/deep/a b.txt").write_text("work\n")
+
+
+def the_same_link(home):
+    (home / "link").symlink_to("result.txt")
+
+
+@pytest.mark.asyncio
+@IN_A_PROJECT
+@pytest.mark.parametrize(
+    "known",
+    [
+        as_in_the_repository,
+        as_in_an_older_commit,
+        empty_files,
+        a_folder_of_known_files,
+        the_same_link,
+    ],
+)
+async def test_a_file_that_the_repository_has_is_not_in_the_way(
+    monkeypatch, work, remote, library, home, project, known
+):
+    """The ``initialize`` steps of a VM template write their files again on every
+    new VM, and the job pushed them long ago. Nothing is lost with them."""
+    (work / "link").symlink_to("result.txt")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "a link")
+    git(work, "push", "-q", "origin", BRANCH)
+    known(home)
+    (home / "beside.txt").write_text("somebody's\n")
+
+    await Setup(monkeypatch, home, remote, library=library if project else None).run()
+
+    assert_goes_on_from_git(home)
+    assert (home / "link").is_symlink() and not (home / "plan.md").is_symlink()
+    assert (home / "beside.txt").read_text() == "somebody's\n"
+    assert git(home, "status", "--porcelain", "result.txt", "plan.md") == ""
+
+
+@pytest.mark.asyncio
+async def test_one_file_in_the_way_keeps_the_known_ones_too(monkeypatch, remote, home):
+    (home / "result.txt").write_text("work\n")
+    (home / "plan.md").write_text("somebody's plan\n")
+    before = files_in(home)
+
+    with pytest.raises(RuntimeError) as refused:
+        await Setup(monkeypatch, home, remote).run()
+
+    assert_refused_untouched(home, before, refused, "plan.md")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write everywhere")
+async def test_a_folder_that_cannot_be_written_does_not_count_as_checked_out(
+    monkeypatch, work, remote, home
+):
+    """``git checkout`` ends with 0 when it could not write a file, on a full disk
+    too, and the next commit would delete that file."""
+    (work / "docs").mkdir()
+    (work / "docs/a.md").write_text("a\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "docs")
+    git(work, "push", "-q", "origin", BRANCH)
+    (home / "docs").mkdir(mode=0o555)
+    try:
+        with pytest.raises(RuntimeError, match="could not be checked out"):
+            await Setup(monkeypatch, home, remote).run()
+        assert (home / MARKER).exists() and not (home / ".git/index").exists()
+    finally:
+        (home / "docs").chmod(0o755)
+
+    await Setup(monkeypatch, home, remote).run()
+
+    assert_goes_on_from_git(home)
+    assert (home / "docs/a.md").read_text() == "a\n"
+
+
 def assert_refused_untouched(home, before, refused, names):
     assert files_in(home) == before
     assert not (home / ".git").exists()
@@ -362,9 +454,28 @@ def assert_refused_untouched(home, before, refused, names):
 
 
 def ignored_file(home):
-    """Git writes over an ignored file without a word."""
+    """Git writes over an ignored file without a word, if it may."""
     (home / ".gitignore").write_text("*.md\n")
     (home / "plan.md").write_text("somebody's plan\n")
+
+
+def ignored_file_for_a_folder(home):
+    (home / ".gitignore").write_text("/docs\n")
+    (home / "docs").write_text("somebody's notes\n")
+
+
+def ignored_folder_for_a_file(home):
+    (home / ".gitignore").write_text("plan.md/a.txt\n")
+    folder_for_a_file(home)
+
+
+def link(home):
+    (home / "plan.md").symlink_to("nowhere")
+
+
+def a_folder_with_one_new_file(home):
+    folder_for_a_file(home)
+    (home / "plan.md/b.txt").write_text("plan, first\n")
 
 
 def file_for_a_folder(home):
@@ -373,7 +484,7 @@ def file_for_a_folder(home):
 
 def folder_for_a_file(home):
     (home / "plan.md").mkdir()
-    (home / "plan.md/a.txt").write_text("a\n")
+    (home / "plan.md/a.txt").write_text("somebody's\n")
 
 
 @pytest.mark.asyncio
@@ -381,8 +492,12 @@ def folder_for_a_file(home):
     "foreign, name",
     [
         (ignored_file, "plan.md"),
+        (ignored_file_for_a_folder, "docs"),
+        (ignored_folder_for_a_file, "plan.md/a.txt"),
         (file_for_a_folder, "docs"),
-        (folder_for_a_file, "plan.md"),
+        (folder_for_a_file, "plan.md/a.txt"),
+        (a_folder_with_one_new_file, "plan.md/a.txt"),
+        (link, "plan.md"),
     ],
 )
 async def test_every_kind_of_file_in_the_way_is_refused(
@@ -446,6 +561,61 @@ async def test_a_snapshot_does_not_write_over_foreign_files_either(
 
 
 @pytest.mark.asyncio
+async def test_what_the_snapshot_would_write_as_it_is_there_is_not_refused(
+    tmp_path, monkeypatch, remote, home
+):
+    """The last try got this far while the repository was away. A file that the
+    snapshot does not have is not touched either."""
+    (home / "plan.md").write_text("plan, first\n")
+    (home / "workspace.md").write_text("somebody's\n")
+    (home / ".gitignore").write_text("somebody's\n")
+    (home / "archive").mkdir()
+    (home / "archive/a.md").write_text("one\ntwo\n")
+    (home / "archive/b.md").write_text("somebody's\n")
+    before = files_in(home)
+    snapshot = hold_snapshot(
+        tmp_path,
+        {"plan.md": "plan, first\n", "todos.yaml": "t\n", "archive/a.md": ""},
+    )
+    (snapshot / "archive/a.md").write_bytes(b"one\r\ntwo\r\n")
+
+    await Setup(monkeypatch, home, remote + "-gone").run()
+
+    now = files_in(home)
+    assert {name: now[name] for name in before} == before
+    assert now["todos.yaml"] == "t\n"
+
+
+@pytest.mark.asyncio
+async def test_without_a_snapshot_the_files_of_a_home_are_in_nobodys_way(
+    monkeypatch, remote, home
+):
+    for name in ("plan.md", ".gitignore"):
+        (home / name).write_text("somebody's\n")
+    before = files_in(home)
+
+    await Setup(monkeypatch, home, remote + "-gone").run()
+
+    now = files_in(home)
+    assert {name: now[name] for name in before} == before
+
+
+@pytest.mark.asyncio
+async def test_a_file_in_the_archive_is_not_written_over_by_a_snapshot(
+    tmp_path, monkeypatch, remote, home
+):
+    (home / "archive").mkdir()
+    (home / "archive/a.md").write_text("somebody's\n")
+    before = files_in(home)
+    hold_snapshot(tmp_path, {"plan.md": "p\n", "archive/a.md": "a\n"})
+
+    with pytest.raises(RuntimeError) as refused:
+        await Setup(monkeypatch, home, remote + "-gone").run()
+
+    assert_refused_untouched(home, before, refused, "archive/a.md")
+
+
+@pytest.mark.asyncio
 @IN_A_PROJECT
 async def test_beside_other_files_an_unreachable_repository_is_as_on_an_empty_home(
     tmp_path, monkeypatch, remote, library, home, project
@@ -493,18 +663,23 @@ async def test_a_file_that_is_saved_while_the_clone_runs_is_kept(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("how", [("rm", "-q"), ("rm", "-q", "--cached")])
 async def test_a_file_that_was_deleted_in_git_does_not_come_back(
-    tmp_path, monkeypatch, work, remote, home
+    tmp_path, monkeypatch, work, remote, home, how, caplog
 ):
-    git(work, "rm", "-q", "plan.md")
+    git(work, *how, "plan.md")
     git(work, "commit", "-q", "-m", "no plan any more")
     git(work, "push", "-q", "origin", BRANCH)
     hold_snapshot(tmp_path, {"plan.md": "plan, first\n", "todos.yaml": "todos: []\n"})
 
-    await Setup(monkeypatch, home, remote).run()
+    with caplog.at_level(logging.INFO):
+        await Setup(monkeypatch, home, remote).run()
 
     assert not (home / "plan.md").exists()
     assert (home / "todos.yaml").read_text() == "todos: []\n"
+    # The history has it, also where only Git was told to forget it.
+    (line,) = [r.getMessage() for r in caplog.records if "left out" in r.getMessage()]
+    assert "phase 0" in line and "plan.md" in line and "todos.yaml" not in line
 
 
 def push_moved_plan(work):
@@ -556,9 +731,7 @@ async def test_without_an_answer_from_git_nothing_is_left_out_or_claimed(
     setup = Setup(monkeypatch, home, remote)
     run = setup.backend.shell_run
     setup.backend.shell_run = lambda command, *args, **kwargs: (
-        silence()
-        if "cat-file" in command or "git log" in command
-        else run(command, *args, **kwargs)
+        silence() if "cat-file -e" in command else run(command, *args, **kwargs)
     )
 
     await setup.run()
@@ -677,8 +850,8 @@ async def test_a_file_that_is_saved_right_before_the_checkout_is_kept(
     run = setup.backend.shell_run
 
     def save_a_file(command, *args, **kwargs):
-        late = command.replace("&& mv -T", "&& echo mine > plan.md && mv -T")
-        assert late != command or "clone" not in command
+        late = command.replace("&& mv -T", "&& echo mine > plan.md && mv -T", 1)
+        assert late != command or "git clone" not in command
         return run(late, *args, **kwargs)
 
     setup.backend.shell_run = save_a_file
@@ -686,6 +859,65 @@ async def test_a_file_that_is_saved_right_before_the_checkout_is_kept(
         with pytest.raises(RuntimeError) as refused:
             await setup.run()
         assert_refused_untouched(home, {"plan.md": "mine\n"}, refused, "plan.md")
+
+
+@pytest.mark.asyncio
+async def test_a_clone_is_refused_also_when_nobody_waits_for_its_answer(
+    monkeypatch, remote, home
+):
+    """It took longer than one call, or the connection broke."""
+    monkeypatch.setattr("agent.managers.git_manager._CLONE_POLL_INTERVAL_SECONDS", 0)
+    (home / "plan.md").write_text("somebody's plan\n")
+    before = files_in(home)
+    setup = Setup(monkeypatch, home, remote)
+    run, calls = setup.backend.shell_run, []
+
+    def outlives_its_call(command, *args, **kwargs):
+        calls.append(command)
+        output = run(command, *args, **kwargs)
+        if len(calls) > 1:
+            return output
+        assert "Exit code: 0" not in output and not (home / ".git").exists()
+        return STILL_RUNNING
+
+    setup.backend.shell_run = outlives_its_call
+
+    with pytest.raises(RuntimeError) as refused:
+        await setup.run()
+
+    assert_refused_untouched(home, before, refused, "plan.md")
+
+
+@pytest.mark.asyncio
+async def test_a_file_in_the_way_is_found_in_every_language(
+    tmp_path, monkeypatch, remote, home
+):
+    """A stand-in for a translated Git: this machine may have no other language."""
+    real = shutil.which("git")
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    (folder / "git").write_text(
+        f"""#!/bin/sh
+out=$({real} "$@" 2>&1); rc=$?
+[ "$LC_ALL" = C ] || out=$(printf '%s\\n' "$out" | sed 's/^error:/Fehler:/')
+[ -z "$out" ] || printf '%s\\n' "$out"
+exit $rc
+"""
+    )
+    (folder / "git").chmod(0o755)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    setup = Setup(monkeypatch, home, remote)
+    run = setup.backend.shell_run
+
+    def in_german(command, *args, **kwargs):
+        late = command.replace("&& mv -T", "&& echo mine > plan.md && mv -T", 1)
+        return run(f"PATH={folder}:$PATH; {late}", *args, **kwargs)
+
+    setup.backend.shell_run = in_german
+    with pytest.raises(RuntimeError) as refused:
+        await setup.run()
+
+    assert_refused_untouched(home, {"plan.md": "mine\n"}, refused, "plan.md")
 
 
 async def die_in_the_checkout(tmp_path, monkeypatch, home, remote):
@@ -727,10 +959,16 @@ async def test_a_damaged_clone_is_no_repository_without_a_commit(
     await die_in_the_checkout(tmp_path, monkeypatch, home, remote)
     (home / ".git/refs/heads" / BRANCH).write_text("")
 
-    with pytest.raises(RuntimeError, match="could not be checked out"):
+    with pytest.raises(RuntimeError, match="could not be checked out") as refused:
         await Setup(monkeypatch, home, remote).run()
 
     assert (home / MARKER).exists()
+    # What a person can do, and that it works.
+    assert "delete the folder .git and the file .srw_seeded" in str(refused.value)
+    shutil.rmtree(home / ".git")
+    (home / ".srw_seeded").unlink()
+    await Setup(monkeypatch, home, remote).run()
+    assert_goes_on_from_git(home)
 
 
 def full_disk(tmp_path) -> dict[str, str]:
