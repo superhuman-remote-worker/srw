@@ -434,6 +434,13 @@ _RECYCLE_LEFT_OPEN_SQL = (
 )
 
 
+_JOB_VM_IS_CHARGED_SQL = (
+    "EXISTS(SELECT 1 FROM vm_resource_reservations r "
+    "JOIN vm_creation_retries c USING(request_id) "
+    "WHERE c.job_id=jobs.id AND r.state<>'released')"
+)
+
+
 def _lifecycle_owner_refusal(
     owner_kind: str, owner: Any, *, ended_only: bool
 ) -> str | None:
@@ -2071,6 +2078,24 @@ class VMWorkspaceRecoveryStore:
                 is True
             )
 
+    async def job_vm_is_charged(self, job_id: str) -> bool:
+        """Whether CPU and memory are still reserved for a VM of this Job."""
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                f"SELECT {_JOB_VM_IS_CHARGED_SQL} FROM jobs WHERE id=$1", UUID(job_id)
+            )
+
+    async def open_job_vm_recycle(self, job_id: str) -> Any | None:
+        async with self.db.acquire() as conn:
+            return await conn.fetchrow(
+                "SELECT id,source,pvc_uid::text AS pvc_uid "
+                "FROM vm_workspace_cleanup_admissions WHERE owner_kind='job' "
+                "AND owner_id=$1 AND source=ANY($2::text[]) "
+                "AND completed_at IS NULL AND parent_admission_id IS NULL",
+                UUID(job_id),
+                list(VM_RECYCLE_SOURCES),
+            )
+
     async def recycle_kept_disk(self, job_id: str, pvc_uid: Any) -> bool:
         """Whether the last clean-up of this Job's disk was a finished recycle.
 
@@ -2103,7 +2128,13 @@ class VMWorkspaceRecoveryStore:
             )
 
     async def take_over_job_vm_recycle(
-        self, admission_id: UUID, job_id: str, identity: Any, *, any_vm: bool = False
+        self,
+        admission_id: UUID,
+        job_id: str,
+        identity: Any,
+        *,
+        any_vm: bool = False,
+        current: bool = False,
     ) -> CleanupPermit | None:
         """The open recycle of exactly this VM, when the dispatcher has left it.
 
@@ -2115,6 +2146,9 @@ class VMWorkspaceRecoveryStore:
         ``any_vm``: the Job's record does not say which VM it is of, and the caller
         has proven that none is left. Not while a charge of the Job is open: only the
         exact clean-up gives that back.
+
+        ``current``: it is of the Job's current VM, so the dispatcher may go on with it
+        too.
         """
         async with self.db.acquire() as conn, conn.transaction():
             # The lock order of admission: owner, disk, owner row, admission.
@@ -2126,14 +2160,14 @@ class VMWorkspaceRecoveryStore:
                     "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lock_key
                 )
             if not await conn.fetchval(
-                f"SELECT {_RECYCLE_LEFT_OPEN_SQL.format('jobs', '$2')} "
-                "AND (NOT $3 OR NOT EXISTS(SELECT 1 FROM vm_resource_reservations r "
-                "JOIN vm_creation_retries c USING(request_id) "
-                "WHERE c.job_id=jobs.id AND r.state<>'released')) "
+                f"SELECT ({_RECYCLE_LEFT_OPEN_SQL.format('jobs', '$2')} "
+                "OR $4::text=jobs.context->'vm'->>'provision_generation') "
+                f"AND (NOT $3 OR NOT {_JOB_VM_IS_CHARGED_SQL}) "
                 "FROM jobs WHERE id=$1 FOR UPDATE",
                 UUID(job_id),
                 sorted(_ENDED_JOB_STATUSES),
                 any_vm,
+                identity.provision_generation if current else None,
             ):
                 return None
             asked = {

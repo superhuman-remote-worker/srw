@@ -97,6 +97,20 @@ class VmAndDiskGone:
     async def attest_vm_cleanup_stop(self, candidate):
         return await VMProvisioner.attest_vm_cleanup_stop(self, candidate)
 
+    async def vm_takes_its_disk(self, owner, identity):
+        return await VMProvisioner.vm_takes_its_disk(self, owner, identity)
+
+    async def rootdisk_went_with_vm(self, entity_type, owner):
+        return await VMProvisioner.rootdisk_went_with_vm(self, entity_type, owner)
+
+    async def _current_vm_context(self, entity_type, owner):
+        assert entity_type == "thread"
+        return json.loads(
+            await self.db.fetchval(
+                "SELECT metadata->'vm' FROM threads WHERE id=$1", UUID(owner)
+            )
+        )
+
     async def _current_provision_generation(self, owner_kind, owner_id):
         assert owner_kind == "thread"
         return await self.db.fetchval(

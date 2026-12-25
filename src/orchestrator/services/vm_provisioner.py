@@ -42,7 +42,18 @@ from orchestrator.services.vm_lifecycle_auth import (
     unsigned_payload,
     verify_payload,
 )
+from orchestrator.services.vm_kept_disk import (
+    VOLUME_MISSING,
+    KeptDisk,
+    KeptDiskNotThere,
+    KeptDiskUnchecked,
+    got_another_disk,
+    namespace_of,
+    refuse_without_its_disk,
+    tell_session,
+)
 from orchestrator.services.vm_rootdisk_use import (
+    KEPT_DISK_NOT_THERE_KEY,
     ROOTDISK_FOUND_KEY,
     DiskThatStays,
     of_its_maker,
@@ -162,6 +173,8 @@ class _VMTeardownProbe:
     # does not say it.
     rootdisk_maker_known: bool = False
     rootdisk_going: bool = False
+    # Where the controller looked, when it says so.
+    namespace: str | None = None
     # What has the name of the VM or of its disk and is not of this creation:
     # ``kind``, ``name`` and ``uid``, for the person who has to look for it.
     stranger: Mapping[str, Any] | None = None
@@ -759,7 +772,8 @@ class VMProvisioner:
             return False
         updates: dict[str, Any] = {}
         for key in ("vm_name", "namespace"):
-            if isinstance(data.get(key), str):
+            # Where nothing was found is not where the VM was.
+            if isinstance(data.get(key), str) and data.get("status") != "not_found":
                 updates[key] = data[key]
         vm_uid = _safe_vm_uid(data.get("vm_uid"))
         if vm_uid is not None:
@@ -1451,6 +1465,7 @@ class VMProvisioner:
                         or vm.get("idle_wake_operation_id") is not None
                     ):
                         raise VMCreationRetryConflict("idle_wake_unproven")
+                    await self._its_kept_disk("job", job_id)
                     current_storage = None
                     if (
                         previous
@@ -1544,6 +1559,7 @@ class VMProvisioner:
             # not leave a durable row pretending an unusable VM is pending.
             logger.warning("VM create refused: %s", self.unavailable_reason)
             return False
+        disk = await self._its_kept_disk("job", job_id)
         if protocol_enabled:
             fresh_context = self._fresh_provision_ctx()
             network_tier = await self._resolve_network_tier(job_id, "job")
@@ -1620,7 +1636,7 @@ class VMProvisioner:
             )
 
         if self._http_available:
-            return await self._create_http(
+            created = await self._create_http(
                 job_id=job_id,
                 agent_config=agent_config,
                 vm_image=vm_image,
@@ -1643,6 +1659,13 @@ class VMProvisioner:
                 set_provisioning=fresh,
                 provision_generation=generation,
             )
+            if (
+                got_another_disk(created, disk, "job", job_id)
+                and self.answers_are_signed
+            ):
+                # The disk went after it was looked for.
+                raise KeptDiskNotThere(disk, VOLUME_MISSING)
+            return created
 
         # Docker Compose mode: assign from QEMU-in-Docker pool
         if self._docker_available:
@@ -1743,6 +1766,8 @@ class VMProvisioner:
                     rootdisk_uid is not None
                     and probe.rootdisk_identity_known
                     and rootdisk_uid != probed_rootdisk_uid
+                    # The disk of a VM that is gone may be gone too.
+                    and (probed_rootdisk_uid or probe.disposition != "absent")
                 ):
                     raise RuntimeError("VM teardown immutable identity changed")
                 if vm_uid is None:
@@ -1902,6 +1927,7 @@ class VMProvisioner:
             "rootdisk_maker_known": result.get("rootdisk_maker_known") is True,
             "rootdisk_going": result.get("rootdisk_going") is True,
         }
+        namespace = result.get("namespace")
         if status == "not_found":
             return _VMTeardownProbe(
                 "absent",
@@ -1913,6 +1939,7 @@ class VMProvisioner:
                 launcher_absent=result.get("launcher_absent") is True,
                 retained_rootdisk=result.get("retained_rootdisk"),
                 stranger=result.get("rootdisk_stranger"),
+                namespace=namespace if isinstance(namespace, str) else None,
                 **contact,
                 guest_stop=_guest_stop(result.get("guest_stop")),
                 **machine,
@@ -2220,8 +2247,23 @@ class VMProvisioner:
             or not probe.runtime_absence_known
             or not probe.vmi_absent
             or not probe.launcher_absent
-            or probe.identity.rootdisk_pvc_uid
-            != (fields["pvc_uid"] if pvc_disposition == "retained" else None)
+        ):
+            return None
+        if (
+            pvc_disposition == "retained"
+            and owner_kind == "thread"
+            and fields["pvc_uid"]
+            not in {
+                probe.identity.rootdisk_pvc_uid,
+                (probe.stranger or {}).get("uid"),
+            }
+            and await self._looked_where_it_was(fields[owner_key], probe)
+        ):
+            # The disk that this End was to keep is gone, whatever has its name now.
+            # The VM has stopped anyway.
+            pvc_disposition = "missing"
+        elif probe.identity.rootdisk_pvc_uid != (
+            fields["pvc_uid"] if pvc_disposition == "retained" else None
         ):
             return None
         retained = {}
@@ -2256,6 +2298,16 @@ class VMProvisioner:
             "pvc_disposition": pvc_disposition,
             "controller_authenticated": True,
         }
+
+    async def _looked_where_it_was(
+        self, thread_id: str, probe: _VMTeardownProbe
+    ) -> bool:
+        """Whether this answer is about the namespace that the Session's VM was in."""
+        if self._db is None or probe.namespace is None:
+            return False
+        vm = await self._current_vm_context("thread", thread_id)
+        async with self._db.acquire() as conn:
+            return probe.namespace == await namespace_of(conn, "thread", thread_id, vm)
 
     async def _request_pre_ssh_stop(
         self, payload: Mapping[str, Any]
@@ -2827,6 +2879,28 @@ class VMProvisioner:
             return False
         return self._owns_disk(probe)
 
+    async def vm_never_ran(
+        self, entity_type: str, owner_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """Whether this VM is there and no guest of it ever ran, as for want of a node.
+        Its disk can still be one that an earlier VM has used."""
+        generation = _provision_generation(identity.provision_generation)
+        if generation is None:
+            return False
+        probe = await self._probe_vm_teardown_identity(owner_id, generation)
+        if (
+            probe.disposition != "present"
+            or probe.identity is None
+            or probe.identity.vm_uid != identity.vm_uid
+        ):
+            return False
+        record = await self._keep_seen_machine(entity_type, owner_id, identity, probe)
+        return (
+            record.saved
+            and record.marker is None
+            and _never_ran(record.context, record.note, probe)
+        )
+
     async def _record_gone_disk(
         self,
         entity_type: str,
@@ -2846,6 +2920,10 @@ class VMProvisioner:
         if probe.identity is None or probe.identity.rootdisk_pvc_uid is not None:
             return
         if not purge_disk:
+            vm = await self._current_vm_context(entity_type, job_id)
+            if entity_type == "thread" and vm.get("rootdisk") == "kept":
+                # It had outlived its VM. The Session's next VM still has to miss it.
+                return
             if identity.rootdisk_pvc_uid is not None:
                 await self._note_owned_disk(entity_type, job_id, identity)
         elif entity_type == "job":
@@ -3241,6 +3319,7 @@ class VMProvisioner:
         stop_without_guest: bool = False,
         when_silent: Callable[[], Awaitable[bool]] | None = None,
         disk_may_be_gone: bool = False,
+        files_given_up: bool = False,
     ) -> VMTeardownResult:
         """Best-effort archive, then release only the captured VM incarnation.
 
@@ -3265,6 +3344,10 @@ class VMProvisioner:
         released when its stop is proven. The caller says then that the disk is gone.
         Otherwise the clean-up stays open.
 
+        ``files_given_up=True``, for a clean-up that keeps the disk: nothing will be
+        saved from this VM (``session_vm_final_save.files_can_be_lost``). One that owns
+        its disk is stopped from outside too then, and takes the disk along.
+
         The Delete of a Job by a person is remembered in the VM's record until
         its clean-up ends or the Job goes on. So a pass of the background that
         finishes the same clean-up may do what the person asked for.
@@ -3273,7 +3356,7 @@ class VMProvisioner:
         same_cluster = self.mode == "same-cluster"
         # Read before the storage binding may turn a purge into a keep.
         kept = purge_disk is False
-        deleted_for_good = stop_without_guest and not kept
+        deleted_for_good = stop_without_guest and (files_given_up or not kept)
         binding = await self._storage_context(job_id) if entity_type == "job" else None
         if binding is not None:
             # That disk outlives its Job, whoever deletes it.
@@ -3392,6 +3475,15 @@ class VMProvisioner:
             identity,
             purge_disk=purge_disk,
         )
+        if (
+            classification == "superseded"
+            and entity_type == "thread"
+            and disk_may_be_gone
+            and probe.disposition == "absent"
+        ):
+            # The VM is gone and so is its disk: another one has the name. That one is
+            # not this Session's, and it is left alone.
+            classification = "completed"
         if classification == "superseded":
             return VMTeardownResult("identity_superseded", False)
         policy1_retention = "other"
@@ -4231,7 +4323,7 @@ class VMProvisioner:
                 return unproven
         accepted = deleted or await self._delete_vm_with_identity(
             entity_id,
-            purge_disk=owns_disk,
+            purge_disk=owns_disk and purge_disk,
             provision_generation=generation,
             expected_vm_uid=identity.vm_uid,
             expected_rootdisk_pvc_uid=identity.rootdisk_pvc_uid,
@@ -4489,6 +4581,7 @@ class VMProvisioner:
         ``going``: Kubernetes deletes the disk already.
         ``takes_disk``: a VM is there and its delete deletes the disk too. None: it is
         not known whether.
+        ``namespace``: where nothing was found. An older controller does not say it.
         """
         seen = await self._probe_vm_teardown_identity(
             job_id, generation, any_generation=True
@@ -4504,6 +4597,7 @@ class VMProvisioner:
             "maker_known": seen.rootdisk_maker_known,
             "going": seen.rootdisk_going,
             "takes_disk": seen.disposition == "present" and self._owns_disk(seen),
+            "namespace": seen.namespace,
         }
         if left["machine"] or left["stranger"]:
             return left
@@ -5701,6 +5795,30 @@ class VMProvisioner:
             "provisioned_at": time.time(),
         }
 
+    @property
+    def answers_are_signed(self) -> bool:
+        """Whether the controller can prove what it says about a disk."""
+        return self._lifecycle_hmac_secret is not None and bool(
+            self._nats_available or self._http_available
+        )
+
+    async def _its_kept_disk(self, entity_type: str, entity_id: str) -> KeptDisk | None:
+        """The disk that the next VM of this owner has to get. Raises when it is not
+        there, or when nobody can say it now."""
+        if self._db is None:
+            return None
+        if entity_type == "thread":
+            document = (await self._db.get_thread(entity_id) or {}).get("metadata")
+        else:
+            document = (await self._db.get_job(entity_id) or {}).get("context")
+        return await refuse_without_its_disk(
+            self,
+            self._db,
+            owner_kind=entity_type,
+            owner_id=entity_id,
+            document=document,
+        )
+
     async def _of_the_jobs_vm_before(self, job_id: str) -> dict[str, Any]:
         """What the next record keeps: a Resume may have put the last one aside,
         and a try that was cut off before it asked for the VM is gone on with."""
@@ -5909,6 +6027,15 @@ class VMProvisioner:
         )
         if retained is not None and not durable_creation:
             return False
+        disk = None
+        if not (durable_creation and poll):
+            try:
+                disk = await self._its_kept_disk("thread", thread_id)
+            except (KeptDiskNotThere, KeptDiskUnchecked) as refused:
+                await tell_session(self._db, thread_id, refused)
+                return False
+            if (expected_vm_context or {}).get(KEPT_DISK_NOT_THERE_KEY):
+                fresh_context[KEPT_DISK_NOT_THERE_KEY] = None
         creation_source = None
         if durable_creation:
             # A claimed immutable source is the only route to a v3 effect. A
@@ -6167,6 +6294,7 @@ class VMProvisioner:
             )
         else:
             result = False
+        got_another_disk(result, disk, "thread", thread_id)
         if not result and not await start_was_refused(
             self._db, owner_kind="thread", owner_id=thread_id
         ):

@@ -1054,14 +1054,8 @@ async def test_a_recycle_that_an_older_resume_left_open_is_closed(
 ):
     owner, controller, clock, old = await _put_aside(db, monkeypatch, lane, how)
     if now == "another VM":
-        fresh = controller._fresh_provision_ctx()
-        await _unchecked(
-            db,
-            "UPDATE jobs SET context=context||jsonb_build_object('vm',$2::jsonb) "
-            "WHERE id=$1",
-            owner,
-            json.dumps(old | fresh | {"status": "deleted"}),
-        )
+        record = old | controller._fresh_provision_ctx() | {"status": "deleted"}
+        await _next_vm(db, owner, monkeypatch, controller, **record)
 
     with caplog.at_level(logging.WARNING):
         await Reaper(db, clock, controller).tick()
@@ -1374,17 +1368,7 @@ async def test_such_a_recycle_stays_open_while_something_may_be_left(
             owner,
         )
     elif why == "a charge":
-        # Only the exact clean-up of a VM gives it back.
-        await _unchecked(
-            db,
-            "INSERT INTO vm_resource_reservations(id,request_id,revision,cluster_id,"
-            "policy_digest,node_uid,node_name,cpu_millicores,memory_bytes,kvm_devices,"
-            "snapshot_id,snapshot_digest) SELECT gen_random_uuid(),request_id,1,'c',"
-            "'sha256:'||repeat('a',64),gen_random_uuid(),'n',1,1,1,gen_random_uuid(),"
-            "'sha256:'||repeat('a',64) FROM vm_creation_retries WHERE job_id=$1",
-            owner,
-        )
-        assert await db.fetchval("SELECT count(*) FROM vm_resource_reservations") == 1
+        await _has_a_charge(db, owner)
 
     for _ in range(2):
         await reaper.tick()
@@ -1430,6 +1414,208 @@ async def test_the_recycle_of_the_current_vm_is_not_taken_for_one_without_the_ui
         await _for(600, dispatcher)
     controller.before_delete = None
     await _ends(db, owner, "failed")
+    await _an_earlier_vm(db, owner)
+    controller.vm_present = False
+    ask = controller._query_http
+
+    async def answer(job_id, timeout=5.0, provision_generation=None, **asked):
+        seen = await ask(job_id, timeout, controller.identity["generation"], **asked)
+        return seen | {"provision_generation": provision_generation}
+
+    monkeypatch.setattr(controller, "_query_http", answer)
+
+    await Reaper(db, dispatcher.clock, controller).tick()
+
+    assert await _admissions(db, owner) == [(RECYCLE, "completed")]
+    vm = await _vm(db, owner)
+    assert (vm["status"], vm["retirement_cleanup_pending"]) == ("deleted", False)
+
+
+async def _is_not_named(db, owner, missing):
+    """The same for the VM that the Job has now."""
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=context#-ARRAY['vm',$2::text] WHERE id=$1",
+        owner,
+        missing,
+    )
+
+
+UIDS = ["vm_uid", "rootdisk_pvc_uid", "identity_authenticated"]
+STATE = pytest.mark.parametrize("ended", [False, True], ids=["waits", "ended"])
+
+
+@pytest.mark.asyncio
+@STATE
+@BOTH
+@pytest.mark.parametrize("missing", UIDS)
+async def test_a_vm_that_is_slow_to_go_is_known_until_it_is_gone(
+    db, monkeypatch, tmp_path, lane, ended, missing
+):
+    """Which VM it was is read from the controller when its clean-up is admitted. Once
+    it is gone nobody can say it."""
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    await _no_worker_has_it(db, owner)
+    await _is_not_named(db, owner, missing)
+    guest.says, controller.terminating = "stops", 3
+    await _ticks_until(_stopped(controller), dispatcher)
+    assert await _open_admissions(db, owner) == [(RECYCLE, None)]
+    if ended:
+        await _ends(db, owner, "failed")
+
+    await _ticks_until(
+        _settled(db, owner),
+        dispatcher,
+        Reaper(db, dispatcher.clock, controller),
+        limit_s=1800,
+    )
+
+    vm = await _vm(db, owner)
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    assert vm["rootdisk_pvc_uid"] == controller.identity["pvc_uid"]
+    assert not vm["retirement_cleanup_pending"]
+    assert controller.deletes == [KEEP]
+    if ended:
+        assert (await _click_resume(db, tmp_path, owner))["status"] == "queued"
+    else:
+        await _is_replaced(db, owner, controller)
+
+
+async def _stuck(db, monkeypatch, lane, missing="vm_uid", *, disk="stays"):
+    """The same with a version that did not write down which VM it was."""
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    await _no_worker_has_it(db, owner)
+    controller.owns_disk = disk == "goes"
+    guest.says, controller.terminating = "stops", 10**6
+    await _ticks_until(_stopped(controller), dispatcher)
+    await _is_not_named(db, owner, missing)
+    controller.terminating = 0
+    return owner, controller, dispatcher
+
+
+@pytest.mark.asyncio
+@STATE
+@BOTH
+@pytest.mark.parametrize("disk", ["stays", "goes"])
+async def test_a_job_whose_vm_nobody_can_name_any_more_comes_free(
+    db, monkeypatch, tmp_path, caplog, lane, ended, disk
+):
+    owner, controller, dispatcher = await _stuck(db, monkeypatch, lane, disk=disk)
+    if ended:
+        await _ends(db, owner, "failed")
+
+    with caplog.at_level(logging.ERROR):
+        await _ticks_until(
+            _settled(db, owner),
+            dispatcher,
+            Reaper(db, dispatcher.clock, controller),
+            limit_s=1800,
+        )
+
+    assert await _admissions(db, owner) == [(RECYCLE, "completed")]
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    vm = await _vm(db, owner)
+    assert vm["status"] == "deleted" and not vm["retirement_cleanup_pending"]
+    assert not vm["retirement_last_result"]
+    if disk == "stays":
+        assert vm["rootdisk"] == "kept"
+        assert vm["rootdisk_pvc_uid"] == controller.identity["pvc_uid"]
+    else:
+        assert vm["rootdisk"] == "gone"
+    if ended:
+        assert (await _click_resume(db, tmp_path, owner))["status"] == "queued"
+    elif disk == "stays":
+        assert str(owner) in await _offered(db)
+        assert await dispatcher.decision() == dispatch_guards.VM_PROVISION
+    else:
+        await _waits_for_its_person(db, owner)
+
+
+@pytest.mark.asyncio
+@STATE
+@pytest.mark.parametrize("why", ["its machine", "another VM", "no answer", "no proof"])
+async def test_it_waits_while_something_of_that_vm_may_be_left(
+    db, monkeypatch, why, ended
+):
+    owner, controller, dispatcher = await _stuck(db, monkeypatch, "pinned")
+    if why == "its machine":
+        controller.terminating = 10**6
+    elif why == "no answer":
+        controller.hides = {"_identity_authenticated"}
+    elif why == "no proof":
+        await _unchecked(
+            db,
+            "DELETE FROM managed_repository_process_zero_receipts WHERE owner_id=$1",
+            owner,
+        )
+    elif why == "another VM":
+        ask = controller._query_http
+        there = {"provision_generation": str(uuid4()), "vm_uid": str(uuid4())}
+
+        async def answer(*args, any_generation=False, **asked):
+            return await ask(*args, **asked) | (there if any_generation else {})
+
+        monkeypatch.setattr(controller, "_query_http", answer)
+    if ended:
+        await _ends(db, owner, "failed")
+
+    await _for(1800, dispatcher, Reaper(db, dispatcher.clock, controller))
+
+    assert await _open_admissions(db, owner) == [(RECYCLE, None)]
+    assert (await _vm(db, owner)).get("rootdisk") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "current", ["one answer is missing", "its stop is not proven", "it is gone"]
+)
+async def test_the_recycle_of_the_current_vm_is_not_closed_as_an_earlier_one(
+    db, monkeypatch, current
+):
+    """The Job had an earlier VM that nobody can name either."""
+    owner, controller, dispatcher = await _stuck(db, monkeypatch, "pinned")
+    generation = controller.identity["generation"]
+    await _ends(db, owner, "failed")
+    if current == "its stop is not proven":
+        await _unchecked(
+            db,
+            "DELETE FROM managed_repository_process_zero_receipts WHERE owner_id=$1",
+            owner,
+        )
+    earlier = await _an_earlier_vm(db, owner)
+    ask, silent = controller._query_http, [True]
+
+    async def answer(job_id, timeout=5.0, provision_generation=None, **asked):
+        if (
+            current == "one answer is missing"
+            and provision_generation == generation
+            and silent
+        ):
+            silent.clear()
+            return None
+        seen = await ask(job_id, timeout, generation, **asked)
+        return seen | {"provision_generation": provision_generation}
+
+    monkeypatch.setattr(controller, "_query_http", answer)
+    before = await _vm(db, owner)
+    reaper = Reaper(db, dispatcher.clock, controller)
+
+    await reaper.tick()
+
+    if current != "it is gone":
+        assert await _open_admissions(db, owner) == [(RECYCLE, None)]
+        assert await _vm(db, owner) == before
+    if current == "its stop is not proven":
+        return
+    await reaper.tick()
+    assert await _admissions(db, owner) == [(RECYCLE, "completed")]
+    vm = await _vm(db, owner)
+    assert (vm["status"], vm["retirement_cleanup_pending"]) == ("deleted", False)
+    assert (await _context(db, owner))["last_vm"]["provision_generation"] == earlier
+
+
+async def _an_earlier_vm(db, owner):
+    """Its record has no UID, and its processes stopped."""
     earlier = str(uuid4())
     await _unchecked(
         db,
@@ -1446,20 +1632,47 @@ async def test_the_recycle_of_the_current_vm_is_not_taken_for_one_without_the_ui
         owner,
         json.dumps({"status": "deleted", "provision_generation": earlier}),
     )
+    return earlier
+
+
+async def _has_a_charge(db, owner):
+    """Only the exact clean-up of a VM gives it back."""
+    await _unchecked(
+        db,
+        "INSERT INTO vm_resource_reservations(id,request_id,revision,cluster_id,"
+        "policy_digest,node_uid,node_name,cpu_millicores,memory_bytes,kvm_devices,"
+        "snapshot_id,snapshot_digest) SELECT gen_random_uuid(),request_id,1,'c',"
+        "'sha256:'||repeat('a',64),gen_random_uuid(),'n',1,1,1,gen_random_uuid(),"
+        "'sha256:'||repeat('a',64) FROM vm_creation_retries WHERE job_id=$1",
+        owner,
+    )
+    assert await db.fetchval("SELECT count(*) FROM vm_resource_reservations") == 1
+
+
+@pytest.mark.asyncio
+async def test_nobody_is_sent_to_delete_a_vm_that_is_gone(
+    db, monkeypatch, tmp_path, caplog
+):
+    """What is still open then is its CPU and memory."""
+    owner, controller, reaper = await _is_still_there(
+        db, monkeypatch, "pinned", "never sent"
+    )
+    await _the_answer_was_lost(db, owner, "vm_uid")
+    await _has_a_charge(db, owner)
     controller.vm_present = False
-    ask = controller._query_http
+    await _is_an_hour_old(db, owner)
+    caplog.clear()
 
-    async def answer(job_id, timeout=5.0, provision_generation=None, **asked):
-        seen = await ask(job_id, timeout, controller.identity["generation"], **asked)
-        return seen | {"provision_generation": provision_generation}
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            await reaper.tick()
 
-    monkeypatch.setattr(controller, "_query_http", answer)
-
-    await Reaper(db, dispatcher.clock, controller).tick()
-
-    assert await _admissions(db, owner) == [(RECYCLE, "completed")]
-    vm = await _vm(db, owner)
-    assert (vm["status"], vm["retirement_cleanup_pending"]) == ("deleted", False)
+    [line] = _warnings(caplog, str(owner))
+    assert "CPU and memory" in line and "by hand" not in line
+    with pytest.raises(HTTPException) as refused:
+        await _click_resume(db, tmp_path, owner)
+    assert refused.value.status_code == 409
+    assert refused.value.detail == vm_provisioning_cleanup.OLD_VM_IS_COUNTED
 
 
 @pytest.mark.asyncio
@@ -2337,7 +2550,7 @@ async def _begin_next_vm(db, owner):
 @pytest.mark.parametrize(
     "record",
     [
-        {"rootdisk": None},
+        {"rootdisk": None, "rootdisk_goes_with_vm": None},
         {"rootdisk": "kept"},
         {"rootdisk": "gone", "rootdisk_goes_with_vm": None},
         {"rootdisk": "gone", "rootdisk_goes_with_vm": str(uuid4())},

@@ -182,17 +182,6 @@ export function jobModelNotices(detail: Job | null): JobModelNotice[] {
   });
 }
 
-/**
- * Whether the files of the VM before the job's rebuild are still in the snapshot
- * store. The next save of the job replaces that copy.
- */
-export function oldVmIsSaved(detail: Job | null): boolean {
-  const snapshot = asRecord(asRecord(detail?.context)?.['snapshot']);
-  if (detail?.workspace_restored_from !== 'git' || snapshot?.['status'] !== 'available'
-    || snapshot['source_type'] !== 'vm') return false;
-  return Date.parse(String(snapshot['created_at'])) < Date.parse(detail.workspace_restored_at ?? '');
-}
-
 /** Framework roots a job stores as `config_name` when its Expert is not a bundled one. */
 const STRUCTURAL_CONFIG_NAMES: ReadonlySet<string> = new Set([
   'worker_base',
@@ -638,7 +627,7 @@ export function failureReason(
       @if (job().workspace_restored_from === 'git') {
         <section class="recovery-detail" role="status">
           <span>{{ 'jobs.lifecycle.rebuiltFromGit' | transloco: {time: (job().workspace_restored_at | date:'short')} }}</span>
-          @if (oldVmIsSaved(data()?.detail ?? null)) {
+          @if (data()?.detail?.workspace_saved_copy) {
             <span>{{ 'jobs.lifecycle.rebuiltSavedCopy' | transloco }}</span>
           }
         </section>
@@ -1394,7 +1383,6 @@ export class JobDetailPanelComponent {
   protected readonly formatCount = formatCount;
   protected readonly heldForReviewReason = heldForReviewReason;
   protected readonly failureReason = failureReason;
-  protected readonly oldVmIsSaved = oldVmIsSaved;
   protected readonly pausedReason = pausedReason;
   /** The stop of a project that was archived is only on the full job. */
   protected readonly projectArchived = computed(

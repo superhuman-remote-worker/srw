@@ -121,45 +121,21 @@ def test_the_git_notice_text():
 
 
 @pytest.mark.parametrize(
-    ("restore", "snapshot", "said"),
+    ("restore", "said"),
     [
-        ({}, {}, True),
-        # The one that the Job saved since then is of the new workspace.
-        ({}, {"created_at": "2026-12-24T10:00:01+00:00"}, False),
-        ({}, {"status": "failed"}, False),
-        ({}, {"source_type": "container"}, False),
-        ({}, {"created_at": None}, False),
-        ({}, None, False),
-        # A container Job, and a workspace that did not come from Git.
-        ({"disk": None}, {}, False),
-        ({"source": "volume"}, {}, False),
+        ({"source": "git", "saved_copy": True}, GIT_NOTICE + SAVED_COPY_NOTICE),
+        ({"source": "git", "saved_copy": False}, GIT_NOTICE),
+        ({"source": "git"}, GIT_NOTICE),
+        ({"source": "volume", "saved_copy": True}, VOLUME_NOTICE),
     ],
 )
-def test_the_git_notice_of_a_vm_names_the_saved_copy(restore, snapshot, said):
-    context = {
-        "workspace_restore": {
-            "source": "git",
-            "disk": "d7a5c0de-0000-4000-8000-000000000001",
-            "restored_at": "2026-12-24T10:00:00+00:00",
-            "notice_pending": True,
-            "notice_id": NOTICE_ID,
-        }
-        | restore,
-        "snapshot": None
-        if snapshot is None
-        else {
-            "status": "available",
-            "source_type": "vm",
-            "created_at": "2026-12-24T09:00:00+00:00",
-        }
-        | snapshot,
-    }
+def test_the_git_notice_of_a_vm_names_the_saved_copy(restore, said):
+    pending = {"notice_pending": True, "notice_id": NOTICE_ID}
+    # Whatever the Job has saved since then is of the new workspace.
+    snapshot = {"status": "available", "source_type": "vm", "created_at": "later"}
+    context = {"workspace_restore": restore | pending, "snapshot": snapshot}
 
-    text = pending_notice_fields(context)["workspace_notice"]
-
-    assert text.endswith(SAVED_COPY_NOTICE) is said
-    if restore.get("source") != "volume":
-        assert text == GIT_NOTICE + SAVED_COPY_NOTICE * said
+    assert pending_notice_fields(context)["workspace_notice"] == said
 
 
 def test_pending_notice_fields_are_the_two_keys_an_agent_reads():

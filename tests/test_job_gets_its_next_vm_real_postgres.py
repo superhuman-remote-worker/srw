@@ -136,8 +136,9 @@ def _started(job, vm, before, disk):
 # --- after a VM that was replaced --------------------------------------------
 
 
-async def _does_not_boot(job, dispatcher, disk="kept", **seen_before):
-    """Its first VM waits for a node, until the dispatcher takes it away."""
+async def _is_taken_away(job, dispatcher, **seen_before):
+    """Its first VM waits for a node, until the dispatcher deletes it. Its machine
+    is still there."""
     first = await dispatcher.passes()
     name = f"agent-vm-{job.owner}"
     machine = job.cluster.put("virtualmachineinstances", name)["metadata"]["uid"]
@@ -156,6 +157,11 @@ async def _does_not_boot(job, dispatcher, disk="kept", **seen_before):
     )
     assert (await dispatcher.passes())["retirement_cleanup_pending"] is True
     assert ("virtualmachines", name) not in job.cluster.objects
+    return first
+
+
+async def _does_not_boot(job, dispatcher, disk="kept", **seen_before):
+    first = await _is_taken_away(job, dispatcher, **seen_before)
     job.cluster.machines_stop()
     freed = await dispatcher.passes(after_s=100)
     assert (freed["status"], freed["retirement_cleanup_pending"]) == ("deleted", False)

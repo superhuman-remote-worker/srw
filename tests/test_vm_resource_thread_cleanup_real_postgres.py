@@ -90,6 +90,12 @@ class PhysicalStop:
         self.stopped = False
         self.purged = None
 
+    async def vm_takes_its_disk(self, _owner, _identity):
+        return False
+
+    async def rootdisk_went_with_vm(self, _kind, _owner):
+        return False
+
     async def release_vm_captured(self, owner, identity, **kwargs):
         assert owner == str(self.case["thread_id"])
         assert identity.vm_uid == self.case["vm_uid"]

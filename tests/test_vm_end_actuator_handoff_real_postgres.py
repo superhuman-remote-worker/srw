@@ -234,6 +234,8 @@ async def scenario(
     vm_provider = NS(
         lifecycle_available=True,
         release_vm_captured=release_vm,
+        # Its disk outlives it, so its End saves nothing.
+        vm_takes_its_disk=AsyncMock(return_value=False),
         rootdisk_went_with_vm=AsyncMock(return_value=False),
     )
     monkeypatch.setattr(vm_provider_module, "vm_provisioner", vm_provider)

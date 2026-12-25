@@ -1,0 +1,430 @@
+"""The next VM gets the disk that was kept, or none is made.
+
+The controller makes a disk anew when none has the name. So whoever asks for a VM
+asks first whether the kept disk is there. A missing one is proven only by a signed
+answer that nothing has its name, in the namespace where it was. A disk with the
+name and another UID may have the files, as after a restore from a backup: it is
+neither used nor deleted.
+
+A disk that went on purpose is not this case (``disk_is_gone``).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from typing import Any, Literal, NamedTuple
+from uuid import UUID, uuid4
+
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_KEY,
+    RESTORE_VOLUME_MISSING,
+    RESTORE_VOLUME_REPLACED,
+    note_kept_copy,
+    reset_restore_hold_on_conn,
+    vm_disk_hold,
+)
+from orchestrator.services.job_vm_final_save import (
+    _is_whole_vm_save,
+    _was_made_between,
+    archive_has_all_of,
+)
+from orchestrator.services.vm_creation_retry_store import (
+    KEPT_DISK_MISSING_SOURCE,
+    VMCreationRetryConflict,
+    disk_is_gone,
+)
+from orchestrator.services.vm_rootdisk_use import (
+    KEPT_DISK_NOT_THERE_KEY as _NOT_THERE,
+    disk_that_was_kept,
+)
+from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
+
+logger = logging.getLogger(__name__)
+
+#: Why a VM is not made, as the reasons of a wake and of the page.
+VOLUME_MISSING = "volume_missing"
+VOLUME_REPLACED = "volume_replaced"
+VOLUME_UNCHECKED = "volume_unchecked"
+
+#: The same as the ``last_error`` of a Job that is held for it.
+ERROR_OF_HOLD = {
+    VOLUME_MISSING: RESTORE_VOLUME_MISSING,
+    VOLUME_REPLACED: RESTORE_VOLUME_REPLACED,
+}
+
+#: An outage that is only short is over by then.
+UNCHECKED_FOR_S = 600
+
+DiskState = Literal["there", "gone", "replaced", "unknown"]
+
+
+class KeptDisk(NamedTuple):
+    """``generation`` and ``vm_uid``: the last VM on it. ``asked_for``: the creation
+    that is asked for now, or was asked for last."""
+
+    pvc_uid: str
+    generation: str
+    vm_uid: str | None
+    namespace: str | None
+    asked_for: str
+
+
+class KeptDiskNotThere(VMCreationRetryConflict):
+    """The disk is missing, or another one has its name: only a person can go on."""
+
+    def __init__(self, disk: KeptDisk, reason: str):
+        self.disk = disk
+        super().__init__(reason)
+
+
+class KeptDiskUnchecked(VMCreationRetryConflict):
+    """Nobody can say now whether the disk is there. Ask again."""
+
+    def __init__(self, disk: KeptDisk):
+        self.disk = disk
+        super().__init__(VOLUME_UNCHECKED)
+
+
+def _object(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        value = json.loads(value)
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+async def namespace_of(
+    conn: Any, owner_kind: str, owner_id: str, vm: Mapping[str, Any]
+) -> str | None:
+    """Where this VM and its disk were made."""
+    return vm.get("namespace") or await conn.fetchval(
+        "SELECT controller_configuration->>'namespace' FROM vm_creation_retries "
+        f"WHERE {owner_kind}_id=$1 AND provision_generation=$2",
+        UUID(owner_id),
+        UUID(vm["provision_generation"]),
+    )
+
+
+async def kept_disk(
+    db: Any,
+    *,
+    owner_kind: str,
+    owner_id: str,
+    document: Any,
+    pvc_uid: str | None = None,
+) -> KeptDisk | None:
+    """The disk that the owner's next VM has to get, by its records (``document``:
+    the context of a Job, the metadata of a Session).
+
+    ``pvc_uid``: this one, also when a newer record names another disk.
+    """
+    document = _object(document)
+    vm, last_vm = _object(document.get("vm")), _object(document.get("last_vm"))
+    record = disk_that_was_kept(vm, last_vm, pvc_uid=pvc_uid)
+    if record is None:
+        return None
+    generation, pvc_uid = record["provision_generation"], record["rootdisk_pvc_uid"]
+    async with db.acquire() as conn:
+        if owner_kind == "job" and await disk_is_gone(conn, UUID(owner_id), record):
+            return None
+        namespace = await namespace_of(conn, owner_kind, owner_id, record)
+    return KeptDisk(
+        pvc_uid,
+        generation,
+        record.get("vm_uid"),
+        namespace,
+        vm.get("provision_generation") or generation,
+    )
+
+
+async def state_of(provisioner: Any, owner_id: str, disk: KeptDisk) -> DiskState:
+    """Where the disk is, as the controller signs it now."""
+    left = await provisioner.what_is_left_of_job_vm(owner_id, disk.asked_for)
+    if left is None:
+        return "unknown"
+    if (
+        left["pvc_uid"] not in {None, disk.pvc_uid}
+        and left["made_by"] == disk.asked_for != disk.generation
+    ):
+        # There was none when this creation came, so it made one.
+        return "gone"
+    if (
+        left["machine"]
+        and left["pvc_uid"] in {None, disk.pvc_uid}
+        or ((left["stranger"] or {}).get("kind") == "VirtualMachine")
+    ):
+        # Its disk cannot go before it does. The controller makes no VM beside it.
+        return "there"
+    if left["pvc_uid"] == disk.pvc_uid:
+        return "unknown" if left["going"] else "there"
+    in_its_namespace = disk.namespace and left.get("namespace") == disk.namespace
+    if left["pvc_uid"] is not None or left["stranger"]:
+        return "replaced"
+    return "gone" if in_its_namespace else "unknown"
+
+
+async def refuse_without_its_disk(
+    provisioner: Any, db: Any, *, owner_kind: str, owner_id: str, document: Any
+) -> KeptDisk | None:
+    """Raise unless the next VM of this owner can get its kept disk.
+
+    The disk, or None when none was kept, so that the caller can compare it with the
+    one that the VM got.
+    """
+    disk = await kept_disk(
+        db, owner_kind=owner_kind, owner_id=owner_id, document=document
+    )
+    if disk is None or not provisioner.answers_are_signed:
+        return disk
+    state = await state_of(provisioner, owner_id, disk)
+    if state == "unknown":
+        raise KeptDiskUnchecked(disk)
+    if state != "there":
+        raise KeptDiskNotThere(
+            disk, VOLUME_MISSING if state == "gone" else VOLUME_REPLACED
+        )
+    return disk
+
+
+def got_another_disk(
+    answer: Any, disk: KeptDisk | None, owner_kind: str, owner_id: str
+) -> bool:
+    """Whether a new VM did not get the disk that was kept for it. The log says it,
+    also where the answers of the controller are not signed."""
+    made = answer.get("rootdisk_pvc_uid") if isinstance(answer, Mapping) else None
+    if disk is None or made in {None, disk.pvc_uid}:
+        return False
+    logger.warning(
+        "The new VM of %s %s is on the new disk %s: the kept disk %s was not there, "
+        "and its files are lost",
+        owner_kind,
+        owner_id,
+        made,
+        disk.pvc_uid,
+    )
+    return True
+
+
+async def tell_session(
+    db: Any, thread_id: str, refused: KeptDiskNotThere | KeptDiskUnchecked
+) -> None:
+    """Keep in the VM's record why the Session gets no VM. Its next VM ends that."""
+    row = await db.get_thread(thread_id) or {}
+    known = _object(_object(_object(row.get("metadata")).get("vm")).get(_NOT_THERE))
+    note = {"pvc_uid": refused.disk.pvc_uid, "reason": refused.reason}
+    if all(known.get(key) == value for key, value in note.items()):
+        return
+    await db.merge_thread_vm_context(
+        thread_id, {_NOT_THERE: note | {"at": time.time()}}
+    )
+    logger.warning(
+        "Session %s gets no VM: its disk %s %s",
+        thread_id,
+        refused.disk.pvc_uid,
+        "could not be checked, it is asked for again"
+        if refused.reason == VOLUME_UNCHECKED
+        else f"is not there ({refused.reason})",
+    )
+
+
+def why_session_has_no_vm(vm: Mapping[str, Any]) -> str | None:
+    """Of :func:`tell_session`, in the VM's record."""
+    return _object(vm.get(_NOT_THERE)).get("reason")
+
+
+def not_there_view(
+    owner_kind: str, context: Mapping[str, Any], *, now: float | None = None
+) -> dict[str, Any] | None:
+    """What the page says of a VM that is not made because of its kept disk. That the
+    disk could not be checked is said only when it lasts."""
+    if owner_kind == "job":
+        hold = vm_disk_hold(context)
+        reason = next(
+            (r for r, e in ERROR_OF_HOLD.items() if hold and e == hold[1]), ""
+        )
+        return {"state": "wake_held", "reason_code": reason} if reason else None
+    note = _object(_object(context.get("vm")).get(_NOT_THERE))
+    if note.get("reason") == VOLUME_UNCHECKED:
+        lasts = (time.time() if now is None else now) - note["at"] >= UNCHECKED_FOR_S
+        return {"state": "waking"} | (
+            {"reason_code": VOLUME_UNCHECKED} if lasts else {}
+        )
+    if note.get("reason"):
+        return {"state": "wake_held", "reason_code": note["reason"]}
+    return None
+
+
+async def lost_disk_of_job(db: Any, job: Mapping[str, Any]) -> str | None:
+    """The disk that this Job waits for, held or asleep. Its next step is a Resume."""
+    context = _object(job.get("context"))
+    if (hold := vm_disk_hold(context)) is not None:
+        return hold[0]
+    if _object(context.get("vm")).get("status") != "suspended":
+        return None
+    async with db.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT pvc_uid::text FROM vm_idle_operations WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL AND phase='wake_held' "
+            "AND reason=ANY($2::text[])",
+            UUID(str(job["id"])),
+            list(ERROR_OF_HOLD),
+        )
+
+
+def saved_copy_of(
+    context: Mapping[str, Any], pvc_uid: str
+) -> Literal["whole", "older"] | None:
+    """Whether the Job's archive has the files of this disk: all that the Job did on
+    it, or less."""
+    vm, snapshot = _object(context.get("vm")), _object(context.get("snapshot"))
+    record = disk_that_was_kept(vm, _object(context.get("last_vm")), pvc_uid=pvc_uid)
+    if not _is_whole_vm_save(snapshot):
+        return None
+    if record and archive_has_all_of(context, record):
+        return "whole"
+    if vm.get("rootdisk_pvc_uid") not in {None, pvc_uid} and not _was_made_between(
+        snapshot["created_at"],
+        datetime.min.replace(tzinfo=timezone.utc),
+        datetime.fromtimestamp(vm.get("provisioned_at") or 0, timezone.utc),
+    ):
+        # It may be of the new disk.
+        return None
+    return "older"
+
+
+async def keep_saved_copy(
+    db: Any, job_id: str, context: Any, pvc_uid: str | None = None
+) -> Literal["whole", "older"] | None:
+    """What the snapshot store has of a disk that is missing, and goes on having.
+
+    SRW did not delete this disk, so its files are only in the Job's own archive,
+    and the saves of the next disk push that out. A copy is put aside, once. None:
+    there is nothing, or it could not be put aside now.
+
+    Without ``pvc_uid``: of the disk that the Job is held for, if it is.
+    """
+    from orchestrator.services.snapshot_service import snapshot_service
+
+    context = _object(context)
+    snapshot = _object(context.get("snapshot"))
+    held_for = (vm_disk_hold(context) or (None,))[0]
+    pvc_uid = pvc_uid or held_for
+    if pvc_uid is None:
+        return None
+    if pvc_uid == held_for and (has := context[RESTORE_KEY].get("kept_copy")):
+        # The retention sweep takes it with the archive.
+        return None if snapshot.get("status") in {"deleted", "gc_deleted"} else has
+    has = saved_copy_of(context, pvc_uid)
+    if has is None or not await snapshot_service.keep_archive_of_volume(
+        job_id, pvc_uid, checksum_sha256=str(snapshot.get("checksum_sha256"))
+    ):
+        return None
+    await note_kept_copy(db, job_id=job_id, vm_disk=pvc_uid, has=has)
+    return has
+
+
+async def needs_its_disk(db: Any, job_id: str) -> bool:
+    """A cancelled Job whose disk was kept for its Resume: PostgreSQL lets its next VM
+    start on that disk only."""
+    async with db.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM vm_job_cancel_retention_authorities a "
+            "WHERE a.job_id=$1 AND NOT "
+            "public.vm_job_cancel_retention_discharged(a.cleanup_admission_id))",
+            UUID(job_id),
+        )
+
+
+async def go_on_without(db: Any, job_id: str, disk: KeptDisk) -> bool:
+    """A person accepted that this disk is missing. The next VM gets a new one.
+
+    A sleep that waited for the disk ends with it. False: the Job is not what it was
+    when the disk was looked for, and nothing is written.
+    """
+    async with db.acquire() as conn, conn.transaction():
+        # The lock order of a clean-up: owner, disk, owner row.
+        for lock_key in (
+            f"workspace-recovery:job:{job_id}",
+            f"workspace-recovery-pvc:{disk.pvc_uid}",
+        ):
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lock_key
+            )
+        context = _object(
+            await conn.fetchval(
+                "SELECT context FROM jobs WHERE id=$1 FOR UPDATE", UUID(job_id)
+            )
+        )
+        vm = _object(context.get("vm"))
+        record = disk_that_was_kept(
+            vm, _object(context.get("last_vm")), pvc_uid=disk.pvc_uid
+        )
+        if (
+            record is None
+            or record["provision_generation"] != disk.generation
+            or vm.get("provision_generation") not in {None, disk.asked_for}
+            or await disk_is_gone(conn, UUID(job_id), record)
+        ):
+            return False
+        if vm.get("status") == "suspended":
+            closed = await conn.fetchval(
+                "UPDATE vm_idle_operations SET phase='superseded',reason=$3,"
+                "closed_at=clock_timestamp(),last_progress_at=clock_timestamp(),"
+                "retry_after=NULL,claimed_by=NULL,claim_expires_at=NULL "
+                "WHERE owner_kind='job' AND owner_id=$1 AND pvc_uid=$2 "
+                "AND closed_at IS NULL AND phase='wake_held' RETURNING true",
+                UUID(job_id),
+                UUID(disk.pvc_uid),
+                VOLUME_MISSING,
+            )
+            if not closed:
+                return False
+            vm["status"] = "deleted"
+            vm.pop("_suspend_remote_io_closed", None)
+            context["vm"] = vm
+            await conn.execute(
+                "UPDATE jobs SET context=$2::jsonb WHERE id=$1",
+                UUID(job_id),
+                json.dumps(context),
+            )
+        await reset_restore_hold_on_conn(conn, UUID(job_id))
+        await record_missing_on_conn(conn, job_id, disk)
+    logger.warning(
+        "Job %s goes on without its files: a person accepted that its disk %s is "
+        "missing",
+        job_id,
+        disk.pvc_uid,
+    )
+    return True
+
+
+async def record_missing_on_conn(conn: Any, job_id: str, disk: KeptDisk) -> None:
+    """The Job goes on without this disk: a signed answer said that it is missing,
+    and a person accepted that. In the transaction that lets the Job go on.
+
+    It is what a Delete of the Job says later about this disk. Nothing is deleted by
+    it, also when a disk with this UID turns up again.
+    """
+    intent = {
+        "owner_kind": "job",
+        "owner_id": job_id,
+        "provision_generation": disk.generation,
+        "vm_uid": disk.vm_uid,
+        "pvc_uid": disk.pvc_uid,
+        "purge_disk": False,
+        "resource": "vm_workspace",
+        "source": KEPT_DISK_MISSING_SOURCE,
+    }
+    await conn.execute(
+        "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,pvc_uid,"
+        "source,request_id,intent_digest,completed_at,outcome) "
+        "VALUES($1,'job',$2,$3,$4,$5,$6,clock_timestamp(),'missing')",
+        uuid4(),
+        UUID(job_id),
+        UUID(disk.pvc_uid),
+        KEPT_DISK_MISSING_SOURCE,
+        uuid4(),
+        cleanup_intent_digest(intent),
+    )

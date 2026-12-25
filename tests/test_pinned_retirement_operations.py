@@ -457,6 +457,7 @@ async def test_idle_soft_retirement_stops_captured_pod_before_vm_effect() -> Non
             "runtime_retirement_permanent": False,
         }
     )
+    store.fetchval = AsyncMock(return_value=True)
     actor = MagicMock()
     actor.is_available = True
 

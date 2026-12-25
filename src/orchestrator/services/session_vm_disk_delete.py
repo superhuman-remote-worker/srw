@@ -47,6 +47,7 @@ __all__ = [
     "takes_the_disk",
     "vm_changed_meanwhile",
     "wait_for_the_vm_of_a_found_disk",
+    "what_is_in_the_way",
 ]
 
 #: The record of a VM that is gone, and whose disk may be there.
@@ -91,23 +92,35 @@ def _say_daily(thread_id: str, key: Any, message: str, *args: Any) -> None:
 
 
 def _unknown(
-    thread_id: str, why: str, then: str = "Delete it again in a few minutes."
+    thread_id: str,
+    why: str,
+    then: str = "Delete it again in a few minutes.",
+    *,
+    ending: bool = False,
 ) -> HTTPException:
-    _say_daily(thread_id, why, "Session %s is not deleted: %s", thread_id, why)
+    done = "ended" if ending else "deleted"
+    _say_daily(thread_id, why, "Session %s is not %s: %s", thread_id, done, why)
+    message = (
+        "The session was not deleted: it could not be checked whether its VM "
+        f"and its disk are gone. {then}"
+    )
+    if ending:
+        message = (
+            "The session was not ended: it could not be checked whose disk its VM "
+            f"agent-vm-{thread_id} runs on. End it again in a few minutes. If it stays "
+            "so, an administrator has to look at that VM and its disk."
+        )
     return HTTPException(
-        status_code=503,
-        detail={
-            "code": "vm_check_failed",
-            "message": (
-                "The session was not deleted: it could not be checked whether its VM "
-                f"and its disk are gone. {then}"
-            ),
-        },
+        status_code=503, detail={"code": "vm_check_failed", "message": message}
     )
 
 
 async def _found(
-    thread: Mapping[str, Any] | None, *, store: Any, vm_provisioner: Any
+    thread: Mapping[str, Any] | None,
+    *,
+    store: Any,
+    vm_provisioner: Any,
+    ending: bool = False,
 ) -> dict[str, Any] | None:
     """What has the name of this Session's VM or disk and is not its own.
 
@@ -128,12 +141,15 @@ async def _found(
             "VMs are switched off (VM_MODE), so nobody can ask what is left of its VM",
             "VMs are switched off on this server. An administrator has to switch them "
             "on. Then delete the session again.",
+            ending=ending,
         )
     if getattr(vm_provisioner, "lifecycle_available", False):
         seen = await vm_provisioner.what_is_left_of_job_vm(thread_id, str(generation))
     if seen is None:
         raise _unknown(
-            thread_id, "the VM controller does not say what is left of its VM"
+            thread_id,
+            "the VM controller does not say what is left of its VM",
+            ending=ending,
         )
     never_made = not vm.get("vm_uid") and vm.get("status") not in _AT_REST
     if stranger := seen["stranger"]:
@@ -159,7 +175,7 @@ async def _found(
         # Kubernetes deletes it already, so nobody has to look at it.
         if seen["machine"]:
             return None
-        raise _unknown(thread_id, "its disk is still being deleted")
+        raise _unknown(thread_id, "its disk is still being deleted", ending=ending)
     goes_with_vm, name = seen["takes_disk"], f"agent-vm-{thread_id}-rootdisk"
     # The disk of a VM has a DataVolume, which says who made it. A claim that somebody
     # put there may have none.
@@ -173,6 +189,7 @@ async def _found(
             f"agent-vm-{thread_id} and the claim",
             "Delete it again in a few minutes. If it stays so, an administrator has to "
             f"look at the volume claim {name} and delete it, with its VM.",
+            ending=ending,
         )
     return {
         "kind": "PersistentVolumeClaim",
@@ -182,17 +199,20 @@ async def _found(
     }
 
 
-def _refusal(thread_id: str, found: Mapping[str, Any]) -> HTTPException:
-    """Why the Delete changes nothing, for the person and in the log."""
+def _refusal(
+    thread_id: str, found: Mapping[str, Any], *, ending: bool = False
+) -> HTTPException:
+    """Why the Delete, or the End, changes nothing: for the person and in the log."""
     name, uid = found["name"], found["uid"]
     if found.get("goes_with_vm"):
         _say_daily(
             thread_id,
             uid,
-            "Session %s cannot be deleted: its VM agent-vm-%s is on the volume claim %s "
+            "Session %s cannot be %s: its VM agent-vm-%s is on the volume claim %s "
             "(UID %s), and no record says that this disk is of the session. It would be "
             "deleted with the VM, so neither is. Copy the files out and delete the VM",
             thread_id,
+            "ended" if ending else "deleted",
             thread_id,
             name,
             uid,
@@ -234,19 +254,40 @@ async def refuse_over_a_found_disk(
     return _vm(thread)
 
 
-async def wait_for_the_vm_of_a_found_disk(
+async def what_is_in_the_way(
     thread_id: str, *, store: Any, vm_provisioner: Any
+) -> HTTPException | None:
+    """A Delete has begun, and the disk that it should delete is another one now:
+    somebody has put a claim there after the last question. The answer names it. The
+    clean-up has to stay open, or the Delete could not go on once that claim is gone."""
+    try:
+        await refuse_over_a_found_disk(
+            thread_id, store=store, vm_provisioner=vm_provisioner
+        )
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            detail = {**exc.detail, "code": "pinned_retirement_retry_pending"}
+            return HTTPException(status_code=503, detail=detail)
+        return exc
+    return None
+
+
+async def wait_for_the_vm_of_a_found_disk(
+    thread_id: str, *, store: Any, vm_provisioner: Any, ending: bool = True
 ) -> None:
-    """Before the End that comes ahead of the Delete of an account.
+    """Before an End, and again before its VM goes.
 
     The End of a VM that would take such a disk along would delete it. An operator has
-    to delete that VM first. Raises until then, and changes nothing."""
+    to delete that VM first. Raises until then, and changes nothing. ``ending`` False:
+    the End comes ahead of the Delete of an account."""
     thread = await store.get_thread(thread_id)
     if not _is_there(_vm(thread)):
         return
-    found = await _found(thread, store=store, vm_provisioner=vm_provisioner)
+    found = await _found(
+        thread, store=store, vm_provisioner=vm_provisioner, ending=ending
+    )
     if found is not None and found.get("goes_with_vm"):
-        raise _refusal(thread_id, found)
+        raise _refusal(thread_id, found, ending=ending)
 
 
 async def leave_a_found_disk(

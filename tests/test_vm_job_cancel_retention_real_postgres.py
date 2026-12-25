@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from testcontainers.postgres import PostgresContainer
 
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
@@ -765,18 +769,75 @@ async def test_policy1_selector_distinguishes_absent_and_exact_authority(db):
         vm_uid=state["frozen"]["vm_uid"],
         pvc_uid=state["frozen"]["pvc_uid"],
     )
+    # The VM can be gone before anybody knew its UID.
+    unnamed = {**args, "vm_uid": None}
     assert await current_policy1_retention_parent(db, None, **args) == "other"
+    assert await current_policy1_retention_parent(db, None, **unnamed) == "other"
     permit = await acquire(state)
     assert (
         await current_policy1_retention_parent(db, permit.parent_cleanup, **args)
         == "open"
     )
-    assert (
-        await current_policy1_retention_parent(
-            db, permit.parent_cleanup, **{**args, "vm_uid": str(uuid4())}
+    for other in ({**args, "vm_uid": str(uuid4())}, unnamed):
+        assert (
+            await current_policy1_retention_parent(db, permit.parent_cleanup, **other)
+            is None
         )
-        is None
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_job_cannot_go_on_without_its_kept_disk(db, tmp_path):
+    """PostgreSQL lets its next VM start on that disk only."""
+    from orchestrator.services.job_controls import (
+        _NEEDS_ITS_STORAGE_MESSAGE,
+        JobControlOperations,
     )
+    from orchestrator.services.job_workspace_restore_record import (
+        RESTORE_VOLUME_MISSING,
+        hold_restore_for_volume,
+    )
+    from orchestrator.services.vm_kept_disk import needs_its_disk
+    from tests.test_job_control_operations import _operations
+
+    state = await cancelled(db, old=False)
+    owner, disk = state["job_id"], state["frozen"]["pvc_uid"]
+    assert not await needs_its_disk(db, owner)
+    assert (await acquire(state)).allowed
+    assert await needs_its_disk(db, owner)
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{vm,rootdisk}','\"kept\"') "
+        "WHERE id=$1",
+        UUID(owner),
+    )
+    await hold_restore_for_volume(
+        db, job_id=owner, error=RESTORE_VOLUME_MISSING, vm_disk=disk
+    )
+    gone = {
+        "machine": False,
+        "stranger": None,
+        "pvc_uid": None,
+        "made_by": None,
+        "going": False,
+        "namespace": "workers",
+    }
+    provisioner = SimpleNamespace(what_is_left_of_job_vm=AsyncMock(return_value=gone))
+    controls = JobControlOperations(
+        replace(
+            _operations(tmp_path, store=db).dependencies, vm_provisioner=provisioner
+        )
+    )
+    before = await authority_rows(db, state)
+
+    with pytest.raises(HTTPException) as refused:
+        await controls._go_on_without_the_vm_disk(
+            owner, await db.get_job(owner), person_resumes=True
+        )
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        409,
+        _NEEDS_ITS_STORAGE_MESSAGE,
+    )
+    assert await authority_rows(db, state) == before
 
 
 @pytest.mark.asyncio

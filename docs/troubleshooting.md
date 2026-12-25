@@ -864,6 +864,28 @@ orchestrator asks again on its own. The orchestrator's warning
 ended with it, and a stopped pod stays until the session is deleted. Copy what
 is under `threads/<session>/history/` first if somebody needs it.
 
+## A session on a VM stays on "ending"
+
+**Symptom.** A session on a VM was ended, but it does not finish, and its VM is still
+there. End answers **The session is still ending** with the reason, Resume answers 409,
+and the orchestrator warns once `VM agent-vm-<id> of ending session <id> stays`.
+
+**Cause.** `vmController.persistentRootdisk` is off, so the disk is deleted with the VM.
+End therefore saves the files to the snapshot store first, and keeps the VM while that
+fails. It tries again after one minute, then after two, four and so on, up to six hours.
+
+**Fix.** The warning names the reason:
+
+- `its files could not be saved`: check that the snapshot store answers from the
+  orchestrator and that its key may write. The next attempt then finishes the End.
+- `nobody has reached it over SSH`: the VM never came up, so nothing can be saved from
+  it. Look at the VM.
+
+If nobody needs the files, delete the session. That needs no save.
+
+Without a snapshot store nothing is saved: End deletes the VM and its disk, and the
+orchestrator warns that `no snapshot store is configured`.
+
 ## Saved files were deleted after the retention period
 
 **Symptom.** Resume of a session answers **This Session's saved files were
@@ -949,12 +971,26 @@ with exit code 69, connect again. A message that was set aside in the meantime
 
 A Job goes on itself, so step 3 is not needed. After steps 1 and 2 let it continue
 in the app: with feedback if it waits for a review, otherwise with **Resume**. The
-Job goes on from its Git repository, without the files that were never committed.
+Job goes on from its Git repository, without the files that were never pushed.
 Only a signed-in person can accept that loss. Any other resume is refused with
 `409`, and the Job keeps waiting. Resume is also refused with `409` while another
 claim has the name of the Job's own, and with `503` while the claim is still being
 deleted. If the Job's own claim is there again, Resume brings the Job back with its
 files. Cancel and Delete of a Job leave another claim where it is.
+
+For a Job or a session on a VM the same is said of the VM's disk when that was kept
+and is not there for the next VM. Its claim is named `agent-vm-<id of the Job or
+session>-rootdisk`, in the namespace of the VMs. The orchestrator's log names the UID
+that SRW wants (`gets no VM`). Steps 1 to 3 are the same, but a disk is a DataVolume
+with a claim of the same name, so delete the DataVolume in step 2. If the disk with
+the UID that SRW wants is there again, press **Resume**, or open the session again: the
+VM starts on it. A Job that was cancelled can need its old disk. **Resume** then says
+that it can't go on, and a new Job is needed.
+
+**SRW can't check yet whether the storage of this workspace is still there** means that
+the VM controller gave no signed answer about the disk. SRW makes no VM until it does.
+Look at the log of the VM controller, at its right to read claims, and that it has the
+same version and the same lifecycle secret as the orchestrator.
 
 ## A VM does not start: its disk can't be used
 
@@ -1386,7 +1422,7 @@ Volumes that stay count against `workspace.resourceQuota`. When it is used up, n
 workspaces cannot start.
 
 Do not delete the claim of a Job whose files are not saved: it can hold the only copy of
-files that were never committed. If nobody needs them, delete the Job; that deletes the
+files that were never pushed. If nobody needs them, delete the Job; that deletes the
 volume without a save.
 
 ## Still stuck

@@ -95,6 +95,13 @@ from orchestrator.services.job_delete_check import (
     has_no_charge,
     vm_was_never_sent_for,
 )
+from orchestrator.services.session_vm_final_save import (
+    SessionVMSaveDue,
+    delete_the_archive_of_the_end,
+    give_the_files_up,
+    held_end,
+    why_it_is_held,
+)
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -2995,9 +3002,49 @@ async def _end_thread_flow_owned(
             if jobs:
                 return _officer_jobs_and_files(jobs, thread_metadata_object(thread))
             raise cloud_uploads_pending([], record=not_uploaded)
-    if ahead_of_permanent_delete and not stateless:
+    if permanent and not stateless:
+        held = await postgres_db.get_thread(thread_id)
+        if token := held_end(held):
+            # What an End has begun cannot become a Delete. So that End is finished
+            # first, without a save. The detector goes on with both.
+            await give_the_files_up(postgres_db, held, token, then_delete=True)
+            ended: dict[str, Any] = {}
+            try:
+                ended = await _end_thread_flow_owned(
+                    thread_id,
+                    held,
+                    permanent=False,
+                    force=True,
+                    dependencies=dependencies,
+                    _workspace_lock_held=_workspace_lock_held,
+                )
+            except HTTPException as exc:
+                if exc.status_code != 503:
+                    raise
+            if ended.get("status") != "ended":
+                return {
+                    "status": "ending",
+                    "retirement_disposition": "ended",
+                    "retirement_permanent": True,
+                }
+            thread = await postgres_db.get_thread(thread_id) or thread
+            initial_status = thread.get("status")
+    if (
+        not permanent
+        and not stateless
+        and (
+            ahead_of_permanent_delete
+            # A person's. One that the server or the agent begins has stopped the
+            # runtime already: it is held at its VM (``save_before_the_end``).
+            or expected_runtime_generation is None
+            and thread.get("runtime_retirement_token") is None
+        )
+    ):
         await wait_for_the_vm_of_a_found_disk(
-            thread_id, store=postgres_db, vm_provisioner=vm_provisioner
+            thread_id,
+            store=postgres_db,
+            vm_provisioner=vm_provisioner,
+            ending=not ahead_of_permanent_delete,
         )
     if not stateless and permanent:
         terminal_join = await postgres_db.reserve_pinned_thread_idle_terminal_end(
@@ -3482,6 +3529,15 @@ async def _end_thread_flow_owned(
             authoritative_thread = (
                 await postgres_db.get_thread(thread_id) or authoritative_thread
             )
+            if ahead_of_permanent_delete:
+                # The account goes, so nobody comes back for the files of a VM that is
+                # still there, and nobody could answer a hold.
+                await give_the_files_up(
+                    postgres_db,
+                    authoritative_thread,
+                    str(retirement["token"]),
+                    then_delete=False,
+                )
 
             runtime_exposed = _retirement_context_runtime_exposed(retirement)
             local_quiescence = _retirement_has_exact_local_quiescence(
@@ -3618,10 +3674,12 @@ async def _end_thread_flow_owned(
                             ),
                         },
                     )
+                held_message = why_it_is_held(authoritative_thread)
                 return {
                     "status": "ending",
                     "retirement_disposition": settle_status,
                     "retirement_permanent": bool(permanent),
+                    **({"message": held_message} if held_message else {}),
                 }
 
             if require_physical_agent_stop and local_runtime_quiesced:
@@ -3842,6 +3900,9 @@ async def _end_thread_flow_owned(
                         raise RuntimeError(
                             "The old virtual workspace's cleanup remains retryable"
                         )
+                    await delete_the_archive_of_the_end(
+                        postgres_db, snapshot_service, thread_id
+                    )
                     await _delete_auxiliary_state(authoritative_thread)
                     await postgres_db.delete_thread(
                         thread_id,
@@ -3870,6 +3931,15 @@ async def _end_thread_flow_owned(
                         )
             except HTTPException:
                 raise
+            except SessionVMSaveDue as exc:
+                # It has told the log what an operator has to know.
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "pinned_retirement_retry_pending",
+                        "message": str(exc),
+                    },
+                ) from exc
             except Exception as exc:
                 logger.exception(
                     "Pinned retirement remains retryable for thread %s", thread_id

@@ -41,7 +41,16 @@ from orchestrator.services.session_workspace_view import (
     projected_idle_release,
     session_container_lifecycle,
 )
-from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY
+from orchestrator.services.job_vm_final_save import FINAL_SAVE_KEY
+from orchestrator.services.session_vm_final_save import (
+    FILES_GIVEN_UP_KEY,
+    HELD_END_KEY,
+    delete_goes_on,
+)
+from orchestrator.services.vm_rootdisk_use import (
+    KEPT_DISK_NOT_THERE_KEY,
+    ROOTDISK_FOUND_KEY,
+)
 from shared.hidden_credentials import hide_transport_credentials
 from shared.pinned_vm_creation_retirement import REPLACED_VM_KEY
 from shared.session_retirement import (
@@ -132,6 +141,10 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
             md = {}
     if not isinstance(md, dict):
         md = {}
+    if isinstance(md.get("vm"), dict) and delete_goes_on({**thread, "metadata": md}):
+        # A person has deleted it while its End waited for its VM.
+        retirement_pending = retirement_permanent = True
+        retirement_disposition = "ended"
     thread = dict(thread)
     # The non-secret life identifier is already public on lifecycle events
     # and /connection. Expose it while starting/ended too so an owner can
@@ -211,6 +224,10 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         VM_UPGRADE_SOURCE_KEY,
         REPLACED_VM_KEY,
         ROOTDISK_FOUND_KEY,
+        KEPT_DISK_NOT_THERE_KEY,
+        FINAL_SAVE_KEY,
+        HELD_END_KEY,
+        FILES_GIVEN_UP_KEY,
     )
     vm = md.get("vm")
     if isinstance(vm, dict) and any(key in vm for key in internal_vm_keys):

@@ -22,6 +22,7 @@ from orchestrator.services.vm_resource_waiter_maintenance import (
     VMResourceWaiterMaintenance,
 )
 from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
+from shared.vm_creation_issuance import canonical_configuration_digest
 from tests.test_job_vm_final_save_real_postgres import (
     _all_admissions,
     _background,
@@ -311,14 +312,21 @@ async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_ends_a_recovery_that_is_paused(charged_db, monkeypatch):
-    """The text names that way out."""
+@SWITCH
+async def test_a_paused_recovery_names_no_way_out_that_leads_to_an_update(
+    charged_db, monkeypatch, switch
+):
+    """The Delete works after the Cancel only when somebody gives the VM back."""
     db = charged_db
-    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "true")
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", switch)
     owner, controller, _reconciler = await _runs(db, monkeypatch, "paused")
     await _on(db, owner, "stateless")
     await _recovery(db, owner, "paused_attention")
-    await Person(db, controller, owner).is_refused(RECOVERY_PAUSED)
+    person = Person(db, controller, owner)
+    if switch == "false":
+        await person.is_refused(VM_NEEDS_AN_UPDATE)
+        return
+    await person.is_refused(CANCEL_FIRST)
 
     assert (await db.cancel_stateless_job(str(owner)))[0]
 
@@ -577,6 +585,9 @@ async def _waits_for_its_first_vm(db, monkeypatch, lane):
             owner,
         )
     await _has_talked(db, owner)
+    monkeypatch.setenv(
+        "VM_RESOURCE_ADMISSION_CONFIG", json.dumps(policy.policy_document)
+    )
     archive, vm = actual_archive(db, VMWorkspaceRecoveryStore(db), monkeypatch)
     vm.vm_present = vm.disk_present = False
     person = Person(db, vm, owner)
@@ -590,6 +601,13 @@ async def _waits_for_its_first_vm(db, monkeypatch, lane):
             await VMCreationRetryStore(db).settle_never_issued(request_id=request_id)
         return seen
 
+    async def admits():
+        """There is room for it now, and nothing is sent yet."""
+        request_id = str(retry["request_id"])
+        assert (await policy.admit(request_id=request_id))["action"] == "admitted"
+        return request_id
+
+    maintenance.admits = admits
     return owner, person, maintenance
 
 
@@ -618,6 +636,313 @@ async def test_a_job_of_the_shared_pool_that_never_started_is_deleted(
     assert await db.get_job(str(owner)) is None
     assert person.took == ["snapshot", "repository"]
     assert all(outcome for _source, outcome in await _all_admissions(db, owner))
+
+
+async def _by_hand(db, sql, *args):
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(sql, *args)
+
+
+async def _was_asked_without_room_admission(db, owner):
+    """``creationRetryEnabled`` without ``vm.resourceAdmission``: nobody waits for
+    room, and the configuration of the creation is of the first version."""
+    retry = await db.fetchrow(
+        "SELECT * FROM vm_creation_retries WHERE job_id=$1", owner
+    )
+    configuration = json.loads(retry["controller_configuration"])
+    configuration["version"] = 1
+    configuration.pop("resource_admission", None)
+    digest = canonical_configuration_digest(configuration)
+    await _by_hand(db, "DELETE FROM vm_resource_waiters WHERE job_id=$1", owner)
+    await _by_hand(db, "DELETE FROM vm_resource_admission_policy")
+    await _by_hand(
+        db,
+        "UPDATE vm_creation_retries SET controller_configuration=$2::jsonb,"
+        "controller_configuration_digest=$3 WHERE job_id=$1",
+        owner,
+        json.dumps(configuration),
+        digest,
+    )
+    context = json.loads(
+        await db.fetchval("SELECT context FROM jobs WHERE id=$1", owner)
+    )
+    context["vm"]["creation_request"].update(
+        controller_configuration=configuration, controller_configuration_digest=digest
+    )
+    await _by_hand(
+        db,
+        "UPDATE jobs SET context=$2::jsonb WHERE id=$1",
+        owner,
+        json.dumps(context),
+    )
+
+
+UNSENT = pytest.mark.parametrize("status", ["created", "paused", "cancelled"])
+
+
+async def _is_now(db, owner, status):
+    if status == "cancelled":
+        assert (await db.cancel_stateless_job(str(owner)))[0]
+    else:
+        await _set_status(db, owner, status)
+
+
+@pytest.mark.asyncio
+@UNSENT
+async def test_without_room_admission_a_first_vm_cannot_be_given_up(
+    db, monkeypatch, status
+):
+    """PostgreSQL knows "it was never asked for" only from a VM that waited for room.
+    A click would cancel the Job, and no later one would end it."""
+    owner, person, _maintenance = await _waits_for_its_first_vm(
+        db, monkeypatch, "stateless"
+    )
+    await _was_asked_without_room_admission(db, owner)
+    monkeypatch.delenv("VM_RESOURCE_ADMISSION_CONFIG")
+    await _is_now(db, owner, status)
+
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+
+
+@pytest.mark.asyncio
+@UNSENT
+async def test_room_admission_that_was_turned_off_gives_no_first_vm_up(
+    db, monkeypatch, status
+):
+    """The pass over the waiting creations stands still. It goes on when room
+    admission is on again."""
+    owner, person, maintenance = await _waits_for_its_first_vm(
+        db, monkeypatch, "stateless"
+    )
+    await _is_now(db, owner, status)
+    with monkeypatch.context() as off:
+        off.delenv("VM_RESOURCE_ADMISSION_CONFIG")
+        await person.is_refused(VM_NEEDS_AN_UPDATE)
+    await _by_hand(db, "UPDATE vm_resource_admission_policy SET mode='off'")
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    await _by_hand(db, "UPDATE vm_resource_admission_policy SET mode='enforce'")
+
+    assert await person.click() == IS_GIVEN_UP
+    assert (await maintenance())["action"] == "cancelled"
+    assert await person.click() == "deleted"
+
+
+async def _is_claimed(db, request_id):
+    [claim] = await VMCreationRetryStore(db).claim_due(limit=1)
+    assert str(claim["request_id"]) == request_id
+    return claim
+
+
+async def _is_admitted_at_the_controller(db, owner, claim):
+    allowed = await VMCreationRetryStore(db).authorize_controller(
+        request_id=str(claim["request_id"]),
+        claim_token=str(claim["claim_token"]),
+        observed={
+            "job_id": str(owner),
+            "provision_generation": str(claim["provision_generation"]),
+            "request_digest": claim["request_digest"],
+            "controller_configuration_digest": claim["controller_configuration_digest"],
+            "expected_pvc_uid": None,
+        },
+    )
+    assert allowed["allowed"]
+    assert await db.fetchval(
+        "SELECT count(*) FROM vm_workspace_cleanup_admissions WHERE owner_id=$1 "
+        "AND source='controller_vm_create' AND completed_at IS NULL",
+        owner,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize("status", ["created", "paused"])
+async def test_a_first_vm_that_has_its_room_is_waited_for(
+    db, monkeypatch, status, lane
+):
+    """It is made next, and its room would stay in the way of the proof."""
+    owner, person, maintenance = await _waits_for_its_first_vm(db, monkeypatch, lane)
+    request_id = await maintenance.admits()
+    await _set_status(db, owner, status)
+
+    await person.is_refused(IN_USE)
+
+    await _is_admitted_at_the_controller(db, owner, await _is_claimed(db, request_id))
+
+    await person.is_refused(IN_USE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize("admitted", [False, True])
+async def test_a_first_vm_whose_creation_has_stopped_is_not_waited_for(
+    db, monkeypatch, admitted, lane
+):
+    """No pass goes on with it, so "in a minute" would be said for good."""
+    owner, person, maintenance = await _waits_for_its_first_vm(db, monkeypatch, lane)
+    request_id = await maintenance.admits()
+    claim = await _is_claimed(db, request_id)
+    if admitted:
+        await _is_admitted_at_the_controller(db, owner, claim)
+    store = VMCreationRetryStore(db)
+    assert await store.apply_observation(
+        request_id=request_id,
+        claim_token=str(claim["claim_token"]),
+        expected_revision=await db.fetchval(
+            "SELECT revision FROM vm_creation_retries WHERE job_id=$1", owner
+        ),
+        observation={"outcome": "blocked"},
+    )
+    await _set_status(db, owner, "paused")
+    assert await store.claim_due(limit=5) == []
+
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+
+
+@pytest.mark.asyncio
+async def test_a_first_vm_whose_room_came_before_the_cancel_needs_an_update(
+    db, monkeypatch
+):
+    """The Cancel gives the room back, and the record of it stays."""
+    owner, person, maintenance = await _waits_for_its_first_vm(
+        db, monkeypatch, "stateless"
+    )
+    await maintenance.admits()
+    await _is_now(db, owner, "cancelled")
+
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("had", ["a_vm", "a_container", "a_worker"])
+async def test_a_job_that_has_run_cannot_give_its_next_vm_up_like_a_first_one(
+    db, monkeypatch, had
+):
+    """A Resume asked for another VM, or somebody moved the Job to one."""
+    owner, person, _maintenance = await _waits_for_its_first_vm(
+        db, monkeypatch, "stateless"
+    )
+    if had == "a_vm":
+        await _by_hand(
+            db, "UPDATE vm_creation_retries SET origin='resume' WHERE job_id=$1", owner
+        )
+    elif had == "a_container":
+        await _marks(db, owner, "workspace_container", {"status": "deleted"})
+    else:
+        await _by_hand(
+            db,
+            "INSERT INTO worker_batch_attempts(job_id,lease_token,claimed_attempt,"
+            "bundle_authorized_at,authority_digest) VALUES($1,7,1,now(),'sha256:it')",
+            owner,
+        )
+    await _set_status(db, owner, "paused")
+
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+
+
+#: What is left of a repository, a container or an IDE of the Job, or of another
+#: workspace. ``$1`` is the Job.
+LEFT_BEHIND = {
+    "a_key_of_its_repository": (
+        "INSERT INTO managed_repository_authorities(repository_owner,repo_name,"
+        "authority_kind,authority_id,access_mode,clean_repo_url,public_key,"
+        "public_key_fingerprint,private_key_ciphertext,status) VALUES('srw','it','job',"
+        "$1,'write','https://git.example/srw/it','key','print','v1:it','revoking')"
+    ),
+    "a_start_of_a_container": (
+        "INSERT INTO managed_repository_workspace_creation_reservations(owner_kind,"
+        "owner_id,scope,claimed_by,desired_manifest_digest,expires_at) VALUES('job',$1,"
+        "'workspace_container','it',repeat('0',64),now()+interval '1 minute')"
+    ),
+    "a_clean_up_of_a_container": (
+        "INSERT INTO managed_repository_workspace_cleanup_intents(owner_kind,owner_id,"
+        "scope,runtime_incarnation,target_disposition,pod_uid) SELECT 'job',$1,"
+        "'workspace_container',pod,'deleted',pod FROM gen_random_uuid() pod"
+    ),
+    "the_end_of_an_ide": (
+        "INSERT INTO managed_repository_process_zero_receipts(owner_kind,owner_id,scope,"
+        "provisioner,runtime_incarnation) "
+        "VALUES('job',$1,'ide','k8s',gen_random_uuid()::text)"
+    ),
+    "a_workspace_of_its_own": (
+        "INSERT INTO srw_execution_workspace_bindings(execution_id,instance_id) "
+        "SELECT execution_id,gen_random_uuid() FROM vm_creation_retries WHERE job_id=$1"
+    ),
+}
+
+
+async def _its_repository_was_asked_for(db, owner, status):
+    """``jobs.repo_name`` is written only when the repository is there."""
+    intent = await db.reserve_managed_repository_creation_intent(
+        repository_owner="srw",
+        repo_name=f"job-{str(owner)[:8]}",
+        authority_kind="job",
+        authority_id=str(owner),
+        project_id=None,
+        access_mode="write",
+    )
+    if status == "conflicted":
+        await db.conflict_managed_repository_creation_intent(str(intent["id"]))
+    else:
+        await db.fail_managed_repository_creation_intent(
+            str(intent["id"]), failure_class="forge_create_or_adopt"
+        )
+    if status == "deleted":
+        await _by_hand(
+            db,
+            "UPDATE managed_repository_creation_intents "
+            "SET status='deleted',deleted_at=now() WHERE id=$1",
+            intent["id"],
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "why",
+    ["a_parent", "pending", "conflicted", "a_repository_of_somebody", *LEFT_BEHIND],
+)
+async def test_a_first_vm_whose_job_is_no_plain_one_cannot_be_given_up(
+    db, monkeypatch, why
+):
+    """The rest of what ``job_vm_never_issued_repository_safe`` wants. No Cancel
+    changes it, so the click must not cancel the Job."""
+    owner, person, maintenance = await _waits_for_its_first_vm(
+        db, monkeypatch, "stateless"
+    )
+    if why == "a_parent":
+        parent = await db.fetchval(
+            "INSERT INTO jobs(description,status) VALUES('p','processing') RETURNING id"
+        )
+        await _by_hand(
+            db, "UPDATE jobs SET parent_job_id=$2 WHERE id=$1", owner, parent
+        )
+    elif why in ("pending", "conflicted"):
+        await _its_repository_was_asked_for(db, owner, why)
+    elif why == "a_repository_of_somebody":
+        await _marks(db, owner, "git_remote_url", "https://git.example/they/it")
+    else:
+        await _by_hand(db, LEFT_BEHIND[why], owner)
+    await _set_status(db, owner, "paused")
+
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+
+    # It still gets its VM when there is room.
+    assert (await maintenance())["reason"] == "authority_current"
+
+
+@pytest.mark.asyncio
+async def test_a_first_vm_is_given_up_when_the_repository_of_its_job_is_gone(
+    db, monkeypatch
+):
+    owner, person, maintenance = await _waits_for_its_first_vm(
+        db, monkeypatch, "stateless"
+    )
+    await _its_repository_was_asked_for(db, owner, "deleted")
+    await _set_status(db, owner, "paused")
+
+    assert await person.click() == IS_GIVEN_UP
+    assert (await maintenance())["action"] == "cancelled"
+    assert await person.click() == "deleted"
 
 
 @pytest.mark.asyncio

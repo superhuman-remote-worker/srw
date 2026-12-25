@@ -62,7 +62,10 @@ from orchestrator.services.job_workspace_runtime import stateless_worker_workspa
 from orchestrator.services.job_workspace_runtime import (
     scholar_provision_parent_id as _scholar_provision_parent_id,
 )
-from orchestrator.services.job_workspace_restore_record import arm_git_rebuild_notice
+from orchestrator.services.job_workspace_restore_record import (
+    arm_git_rebuild_notice,
+    hold_restore_for_volume,
+)
 from orchestrator.services.job_workspace_wake import (
     WakeState,
     job_workspace_needs_wake,
@@ -80,9 +83,16 @@ from orchestrator.services.session_runtime_identity import (
 )
 from orchestrator.services.vm_creation_dispatch import handle_creation_pending
 from orchestrator.services.vm_creation_retry_store import LastVMUnproven, NoNextVM
+from orchestrator.services.vm_kept_disk import (
+    ERROR_OF_HOLD,
+    KeptDiskNotThere,
+    KeptDiskUnchecked,
+    keep_saved_copy,
+)
 from orchestrator.services.vm_provisioning_cleanup import (
     disk_is_proven_now,
     handle_provisioning_wait,
+    tell_disk_is_unchecked,
     tell_disk_is_unproven,
 )
 from orchestrator.services.vm_workspace_config import vm_provisioning_options
@@ -751,6 +761,51 @@ async def _give_up(
     await dependencies.fail_vm_parked_job(job_id, error)
 
 
+async def _ask_for_vm(
+    job_id: str,
+    job: dict[str, Any],
+    *,
+    dependencies: JobDispatchDependencies,
+    **poll: Any,
+) -> bool | dict[str, Any] | None:
+    """What ``create_vm`` says. None: nothing proves that the Job's files come along,
+    so it waits, or a person has to go on."""
+    config_override = job.get("config_override") or {}
+    if isinstance(config_override, str):
+        config_override = json.loads(config_override)
+    vm_options = await vm_provisioning_options(
+        dependencies.store, "Job", job, fallback=config_override
+    )
+    try:
+        return await dependencies.vm_provisioner.create_vm(
+            job_id=job_id,
+            agent_config=canonical_config_name(job.get("config_name", "worker_base")),
+            **vm_options,
+            description=job.get("description", ""),
+            **poll,
+        )
+    except KeptDiskNotThere as refused:
+        told = await hold_restore_for_volume(
+            dependencies.store,
+            job_id=job_id,
+            error=ERROR_OF_HOLD[refused.reason],
+            vm_disk=refused.disk.pvc_uid,
+        )
+        if told is not None:
+            logger.warning(
+                "Dispatcher: job %s gets no VM: its disk %s is not there (%s). It "
+                "is held until a person resumes it",
+                job_id,
+                refused.disk.pvc_uid,
+                refused.reason,
+            )
+    except KeptDiskUnchecked as refused:
+        await tell_disk_is_unchecked(dependencies.store, job, refused.disk.pvc_uid)
+    except LastVMUnproven as refused:
+        await tell_disk_is_unproven(dependencies.store, job, refused.reason)
+    return None
+
+
 async def _preflight_job(
     job: dict[str, Any], *, dependencies: JobDispatchDependencies, mutation: bool
 ) -> dict[str, Any] | None:
@@ -973,6 +1028,8 @@ async def _preflight_job(
     if job_workspace_needs_wake(job):
         wake = await wake_job_workspace(job_id, dependencies=dependencies, inline=True)
         if wake.state is not WakeState.READY:
+            # Held for the missing disk of its VM: before a VM on a new disk is saved.
+            await keep_saved_copy(dependencies.store, job_id, job.get("context"))
             if wake.state is WakeState.UNAVAILABLE:
                 # No status write and no failed job: the job stays queued,
                 # and nothing will wake it without a person.
@@ -1102,23 +1159,8 @@ async def _preflight_job(
                     ),
                 )
                 return None
-            config_override = job.get("config_override") or {}
-            if isinstance(config_override, str):
-                config_override = json.loads(config_override)
-            vm_options = await vm_provisioning_options(
-                dependencies.store, "Job", job, fallback=config_override
-            )
-            try:
-                ok = await dependencies.vm_provisioner.create_vm(
-                    job_id=job_id,
-                    agent_config=canonical_config_name(
-                        job.get("config_name", "worker_base")
-                    ),
-                    **vm_options,
-                    description=job.get("description", ""),
-                )
-            except LastVMUnproven as refused:
-                await tell_disk_is_unproven(dependencies.store, job, refused.reason)
+            ok = await _ask_for_vm(job_id, job, dependencies=dependencies)
+            if ok is None:
                 return None
             await disk_is_proven_now(dependencies.store, job)
             protocol_pending = (
@@ -1185,21 +1227,11 @@ async def _preflight_job(
                     job_id,
                     {wait_anchor: time.time()},
                 )
-            config_override = job.get("config_override") or {}
-            if isinstance(config_override, str):
-                config_override = json.loads(config_override)
-            vm_options = await vm_provisioning_options(
-                dependencies.store, "Job", job, fallback=config_override
-            )
-            await dependencies.vm_provisioner.create_vm(
-                job_id=job_id,
-                agent_config=canonical_config_name(
-                    job.get("config_name", "worker_base")
-                ),
-                **vm_options,
-                description=job.get("description", ""),
-                fresh=False,
-            )
+            if (
+                await _ask_for_vm(job_id, job, dependencies=dependencies, fresh=False)
+                is None
+            ):
+                return None
             if vm_decision == VM_PREPARATION_POLL:
                 logger.info(
                     "Dispatcher: job %s waiting on workspace preparation",
@@ -1268,21 +1300,11 @@ async def _preflight_job(
                     job_id,
                     {"headscale_wait_started_at": time.time()},
                 )
-            config_override = job.get("config_override") or {}
-            if isinstance(config_override, str):
-                config_override = json.loads(config_override)
-            vm_options = await vm_provisioning_options(
-                dependencies.store, "Job", job, fallback=config_override
-            )
-            await dependencies.vm_provisioner.create_vm(
-                job_id=job_id,
-                agent_config=canonical_config_name(
-                    job.get("config_name", "worker_base")
-                ),
-                **vm_options,
-                description=job.get("description", ""),
-                fresh=False,
-            )
+            if (
+                await _ask_for_vm(job_id, job, dependencies=dependencies, fresh=False)
+                is None
+            ):
+                return None
             logger.info(
                 "Dispatcher: job %s waiting on Headscale (%s) — polling",
                 job_id,

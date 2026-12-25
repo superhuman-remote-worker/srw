@@ -31,6 +31,7 @@ from orchestrator.services.job_final_save import CONTAINER_SNAPSHOT_KEY, FINAL_S
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
     RESTORE_KEY,
+    old_files_are_saved,
     workspace_restored_from,
 )
 from orchestrator.services.snapshot_retention import (
@@ -337,6 +338,9 @@ def redact_job_config_override(
     job["workspace_restored_from"] = restored_from
     job["workspace_restored_at"] = restored_at
     job["snapshot_kept_until"] = kept_until
+    if "context" in job:
+        # Not in a list row, which has no context.
+        job["workspace_saved_copy"] = old_files_are_saved(job["context"])
     job = redact_nested_workspace_state(
         job, field="context", runtime_incarnation_key=runtime_incarnation_key
     )

@@ -220,7 +220,7 @@ export interface IdeSessionStatus {
   requires_activation?: boolean;
   workspace_lifecycle?: WorkspaceLifecycleView | null;
   /** The IDE was opened from the Git repository: files that were never
-   *  committed are missing. */
+   *  pushed are missing. */
   git_fallback?: boolean;
     gitea_url?: string | null;
   snapshot_type?: string;

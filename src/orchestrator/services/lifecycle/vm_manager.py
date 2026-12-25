@@ -71,6 +71,9 @@ from orchestrator.services.vm_provisioning_cleanup import (
     DISK_STAYS_KEY,
     GUEST_SILENCE_KEY,
     NOT_ASKED_KEY,
+    names_its_vm,
+    names_of,
+    take_over_unnamed_recycle,
     warn_that_a_disk_stays,
 )
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -111,6 +114,9 @@ _NOT_OF_THIS_VM = (
     + _ASK_AN_OPERATOR
 )
 _NO_ANSWER = "the VM controller did not say whether its VM is gone. " + _ASK_AN_OPERATOR
+_STILL_CHARGED = (
+    "its VM is gone, and SRW still reserves CPU and memory for it. " + _ASK_AN_OPERATOR
+)
 
 
 # 'reviewing' is the verification-enabled twin of 'pending_review'. By *status*
@@ -1439,12 +1445,33 @@ class VMInstanceManager:
                 return False
             if outcome.disposition == "completed":
                 if not purge_disk:
+                    if await self._its_disk_stays(owner_kind, bound, identity):
+                        if isinstance(permit, LifecycleActionPermit):
+                            permit.skip("vm_retirement_retry_pending", settled=True)
+                        return False
                     await self._record_kept_disk(owner_kind, bound, identity)
                 await self._complete_destructive_cleanup(cleanup, outcome="completed")
             return bool(outcome.deleted)
         except Exception:
             logger.exception("Failed to delete VM %s", inst.id)
             return False
+
+    async def _its_disk_stays(
+        self, owner_kind: str, owner_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """The disk of this Job's VM was to go with it, and is not gone yet.
+
+        That was noted before the delete was sent. The next VM needs the name of
+        the disk, so the clean-up stays open, and the next pass asks again.
+        """
+        return (
+            owner_kind == "job"
+            and await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
+            is True
+            and not await self._provisioner.captured_vm_and_disk_are_gone(
+                owner_id, identity
+            )
+        )
 
     async def _record_kept_disk(
         self,
@@ -1638,8 +1665,20 @@ class VMInstanceManager:
                     cleanup = await store.take_over_job_vm_recycle(
                         row["id"], job_id, identity
                     )
+                    if cleanup is None:
+                        async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
+                            taken = await take_over_unnamed_recycle(
+                                job_id,
+                                identity,
+                                provisioner=self._provisioner,
+                                recovery_store=store,
+                            )
+                        if taken is not None:
+                            identity, cleanup, _old = taken
+                    if cleanup is not None and (named := names_of(identity)):
+                        await self._merge_vm_record("job", job_id, identity, named)
             if cleanup is None:
-                stuck = await self._close_recycle_of_an_earlier_vm(row)
+                stuck = await self._close_recycle_of_an_earlier_vm(row, answered)
                 if stuck is None:
                     return True
                 if stuck == _NOT_OF_THIS_VM and not answered:
@@ -1673,29 +1712,33 @@ class VMInstanceManager:
             disk_may_be_gone=row["owner_status"] in _TERMINAL_JOB_STATUSES,
         )
 
-    async def _close_recycle_of_an_earlier_vm(self, row: Any) -> str | None:
+    async def _close_recycle_of_an_earlier_vm(
+        self, row: Any, answered: bool
+    ) -> str | None:
         """Close a recycle whose VM is not the Job's current one, and is proven gone.
 
         The receipt says that its processes stopped, and it is written before the
         delete is sent. So the controller has to say that the VM is not there. Its
         disk needs no word: the Job's next VM took it, or will. Where the record does
         not say which VM it was, no VM at all may be there. Ask for the current one
-        first: its record has to say that it is over.
+        first (``answered``): its record has to say that it is over.
 
         None: it is closed. Otherwise why it is not, and what a person can do.
         """
         job_id, store = row["owner_id"], self._workspace_recovery_store
         job, stuck = await self._db.get_job(job_id) or {}, _NOT_OF_THIS_VM
-        for record in vm_records(as_object(job.get("context"))):
+        context = as_object(job.get("context"))
+        current = as_object(context.get("vm"))
+        of_the_current = current.get(
+            "retirement_cleanup_pending"
+        ) is True and not names_its_vm(current)
+        for record in vm_records(context):
             generation, uid = record.get("provision_generation"), record.get("vm_uid")
             if generation in {None, row["job_vm_generation"]}:
                 continue
-            # Without them the answer to its create was lost.
-            exact = (
-                uid is not None
-                and record.get("rootdisk_pvc_uid") is not None
-                and record.get("identity_authenticated") is True
-            )
+            exact = names_its_vm(record)
+            if not exact and of_the_current:
+                continue
             if not await store.job_vm_processes_stopped(job_id, generation):
                 continue
             async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
@@ -1725,7 +1768,7 @@ class VMInstanceManager:
                     identity = await self._provisioner.capture_vm_teardown_identity(
                         job_id, record=record
                     )
-                elif other.get("kind") == "VirtualMachine":
+                elif other.get("kind") == "VirtualMachine" or not answered:
                     continue
                 else:
                     identity = VMTeardownIdentity(generation, None, row["pvc_uid"])
@@ -1735,6 +1778,8 @@ class VMInstanceManager:
             if cleanup is not None:
                 await self._complete_destructive_cleanup(cleanup, outcome="completed")
                 return None
+            if not exact and await store.job_vm_is_charged(job_id):
+                stuck = _STILL_CHARGED
         return stuck
 
     def _report_stuck_recycle(self, row: Any, why: str | None) -> None:
@@ -1814,20 +1859,16 @@ class VMInstanceManager:
             if outcome.disposition != "completed":
                 await self._recycle_is_open(row, identity, outcome.disposition)
                 return False
+            if not purge_disk and await self._its_disk_stays(
+                owner_kind, owner_id, identity
+            ):
+                await self._recycle_is_open(row, identity, DISK_STAYS_KEY)
+                return False
             disk_is_gone = (
                 disk_may_be_gone
                 and await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
                 is True
             )
-            if (
-                disk_is_gone
-                and not await self._provisioner.captured_vm_and_disk_are_gone(
-                    owner_id, identity
-                )
-            ):
-                # That was noted before the delete was sent. The next pass asks again.
-                await self._recycle_is_open(row, identity, DISK_STAYS_KEY)
-                return False
         if purge_disk:
             await self._merge_vm_record(
                 owner_kind, owner_id, identity, {"status": "deleted", "rootdisk": None}

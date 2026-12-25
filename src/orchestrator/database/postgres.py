@@ -6296,6 +6296,18 @@ class PostgresDB:
                         prepared_stateless=prepared_stateless,
                         vm_proof=vm_proof,
                     )
+                    # Of a Job that was approved while its VM slept. The decision
+                    # names the command of the review, and that goes with this row.
+                    # PostgreSQL allows it only here (guard_vm_idle_terminal_decision).
+                    await conn.execute(
+                        "UPDATE vm_idle_operations SET terminal_source_command_id=NULL,"
+                        "terminal_decided_at=NULL,storage_disposition=NULL,"
+                        "terminal_publication=NULL,terminal_published_at=NULL,"
+                        "terminal_publication_retry_after=NULL "
+                        "WHERE owner_kind='job' AND owner_id=$1 "
+                        "AND terminal_source_command_id IS NOT NULL",
+                        uuid_val,
+                    )
                     # Deletion is never a release. This update and the jobs
                     # DELETE share the transaction, so a fault cannot leave an
                     # audit tombstone for a job row that survived (or erase the
@@ -41441,6 +41453,7 @@ class PostgresDB:
         expected_status: str,
         completion_control_claim_id: str,
         lift_operator_pause_hold: str | None = None,
+        append_queued_feedback_reason: str | None = None,
     ) -> bool:
         """Atomically shed stale workspace state and consume a control claim.
 
@@ -41519,6 +41532,7 @@ class PostgresDB:
                         completion_commands_enabled=True,
                         completion_control_claim_id=claim_id,
                         lift_operator_pause_hold=lift_operator_pause_hold,
+                        append_queued_feedback_reason=append_queued_feedback_reason,
                     )
                     if queued is None:
                         raise _ResumeCASLostError
@@ -50784,6 +50798,19 @@ class PostgresDB:
                 if row is None:
                     raise RuntimeError(
                         "pinned retirement settlement lost exact authority"
+                    )
+                if final_status == "ended":
+                    # Ended in its sleep, or before its wake had a VM. An open sleep
+                    # would refuse the Delete and the next Resume.
+                    await conn.execute(
+                        "UPDATE vm_idle_operations SET phase='superseded',"
+                        "reason='session_ended',closed_at=clock_timestamp(),"
+                        "last_progress_at=clock_timestamp(),retry_after=NULL,"
+                        "claimed_by=NULL,claim_expires_at=NULL "
+                        "WHERE owner_kind='thread' AND owner_id=$1 "
+                        "AND release_kind='pinned_thread' AND closed_at IS NULL "
+                        "AND phase IN ('suspended','waking','wake_held')",
+                        parsed_thread_id,
                     )
                 if warm_release_id is not None:
                     warm_changed = await conn.execute(

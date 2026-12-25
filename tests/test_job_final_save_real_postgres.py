@@ -75,7 +75,10 @@ from tests.test_job_end_during_wake_real_postgres import (
     past_the_snapshot_hold,
 )
 from tests.test_job_end_snapshot_hold_real_postgres import S36Snapshots, the_request
-from tests.test_job_restore_creation_real_postgres import refuse_pod_creations
+from tests.test_job_restore_creation_real_postgres import (
+    refuse_pod_creations,
+    short_ready_wait,
+)
 from tests.test_job_workspace_wake_real_postgres import (
     FakeExtract,
     a_claim,
@@ -894,6 +897,84 @@ async def test_a_resumed_job_without_a_workspace_can_be_deleted(
     assert (await delete(db, w, await controls_of(db, w)))["status"] == "deleted"
 
     assert w.cluster.resources == {}
+
+
+def its_next_pod_exits_before_ready(w):
+    """The Pod's own process stops with an error before SRW ever reached it."""
+    create = w.provisioner._core_api.create_namespaced_pod
+    running = create.side_effect
+
+    def exiting(**kwargs):
+        create.side_effect = running
+        pod = running(**kwargs)
+        stop_every_container(pod, exit_code=17)
+        pod.spec.restart_policy, pod.spec.node_name = "Never", "test-worker"
+        for status in pod.status.container_statuses:
+            status.container_id = "containerd://exited-workspace"
+        return pod
+
+    create.side_effect = exiting
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["fails", "cancel", "cancel_after_a_restart"])
+@pytest.mark.parametrize("kept", ["for_its_save", "by_the_timer"])
+@pytest.mark.parametrize(
+    ("lane", "stages"), [("pinned", "true"), ("stateless", "false")]
+)
+async def test_a_start_that_exits_on_the_volume_of_an_earlier_run_loses_no_file(
+    db, monkeypatch, tmp_path, lane, stages, kept, end
+):
+    """Nobody worked in this Pod, but in the one before it. The volume goes only
+    after its files were saved, and stays while they cannot be."""
+    if kept == "for_its_save":
+        w = await ended_asleep(db, monkeypatch, lane=lane)
+    else:
+        w = await job_on_a_volume(db, monkeypatch, lane=lane)
+        await loses_its_pod_to_the_timer(w)
+    w.snapshots = w.provisioner._snapshot_service = VolumeSnapshots(db)
+    record_events(w, monkeypatch)
+    monkeypatch.setenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", stages)
+    await _resume(db, tmp_path, w)
+    controls = await controls_of(db, w)
+    its_next_pod_exits_before_ready(w)
+    short_ready_wait(w, monkeypatch)
+    with monkeypatch.context() as patch:
+        if end == "cancel_after_a_restart":
+            killed = AsyncMock(side_effect=Killed)
+            patch.setattr(w.provisioner, "_wait_for_ready", killed)
+        try:
+            await w.provisioner.create_workspace(w.owner, fail_on_exited_container=True)
+        except Killed:
+            pass
+    assert w.cluster.resources["pod"].metadata.uid != w.runtime
+    if end == "fails":
+        await db.update_job_status(str(w.job_id), status="failed", error_message="17")
+    else:
+        await cancel(db, w, controls)
+
+    with monkeypatch.context() as patch:
+        no_copy = AsyncMock(return_value=False)
+        patch.setattr(w.snapshots, "capture_vm_snapshot", no_copy)
+        for _ in range(3):
+            await past_the_open_call(db, w)
+            await past_the_snapshot_hold(db, w)
+            await sweep(w)
+            await a_round(service_of(db, w))
+    save = await record_of(db, w)
+    assert (save.state, save.pvc_uid) == ("due", w.claim)
+    assert save.last_error == SAVE_FAILURES["capture_false"]
+    assert await open_cleanups(db, w) == 0
+    assert set(w.cluster.resources) == {"pvc"} and "volume delete" not in w.events
+
+    w.events.clear()
+    await the_pause_is_over(db, w)
+    assert await a_round(service_of(db, w)) == 1
+    assert w.events[-3:] == ["saved", "save pod delete", "volume delete"]
+    copy = f"jobs/{w.job_id}/history/volume-{w.claim}/env.tar.zst"
+    assert w.snapshots.stored[copy] == b"never pushed: notes.txt"
+    assert w.cluster.resources == {}
+    assert (await delete(db, w, controls))["status"] == "deleted"
 
 
 @pytest.mark.asyncio

@@ -31,6 +31,12 @@ from orchestrator.services.pinned_agent_authority import (
 from orchestrator.services.session_vm_disk_delete import (
     say_what_is_left,
     takes_the_disk,
+    what_is_in_the_way,
+)
+from orchestrator.services.session_vm_final_save import (
+    files_can_be_lost,
+    save_before_the_end,
+    say_what_was_lost,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -123,10 +129,29 @@ class PinnedRetirementOperations:
         *,
         purge_disk: bool,
         retirement: Mapping[str, Any],
+        agent_has_stopped: bool = False,
     ) -> Any | None:
-        if not purge_disk and await self._idle_release_owns_vm_stop(
+        """Raises :class:`SessionVMSaveDue` while an End waits for the save of a VM
+        that takes its disk along. ``agent_has_stopped``: the caller has just proved
+        it. Otherwise the receipt of the agent counts."""
+        idle = not purge_disk and await self._idle_release_owns_vm_stop(
             thread_id, retirement
-        ):
+        )
+        if not (idle or purge_disk or retirement.get("permanent")):
+            await save_before_the_end(
+                self.dependencies.store,
+                self.dependencies.vm_provisioner,
+                thread_id=thread_id,
+                identity=identity,
+                retirement=retirement,
+                agent_has_stopped=agent_has_stopped
+                or not self._retirement_context_runtime_exposed(retirement)
+                or self._retirement_has_exact_local_quiescence(
+                    retirement,
+                    await self.dependencies.store.get_thread(thread_id) or {},
+                ),
+            )
+        if idle:
             # Sleep keeps the disk, so a VM that may take it along is not stopped.
             if (
                 await self.dependencies.vm_provisioner.vm_takes_its_disk(
@@ -288,16 +313,53 @@ class PinnedRetirementOperations:
                 provisioner=self.dependencies.vm_provisioner,
             )
 
-    @staticmethod
-    def _delete_options(permanent: bool, purge_disk: bool) -> dict[str, bool]:
-        """A Delete also stops a VM that does not answer. A disk that it leaves is not
-        the Session's own, so nothing waits for it to be there."""
-        if not permanent:
+    async def _another_disk(
+        self, thread_id: str, outcome: str, purge_disk: bool
+    ) -> Exception | None:
+        if not purge_disk or outcome != "identity_superseded":
+            return None
+        return await what_is_in_the_way(
+            thread_id,
+            store=self.dependencies.store,
+            vm_provisioner=self.dependencies.vm_provisioner,
+        )
+
+    async def _release_options(
+        self, thread_id: str, retirement: Mapping[str, Any], purge_disk: bool
+    ) -> dict[str, bool]:
+        """A Delete also stops a VM that does not answer, and so does an End that saves
+        nothing (``files_can_be_lost``). A disk that a Delete leaves is not the
+        Session's own, so nothing waits for it to be there. An End does not wait for it
+        either: when the VM and its disk are gone, somebody has deleted them. Sleep
+        needs the disk."""
+        if retirement.get("permanent"):
+            return {
+                "stop_without_guest": True,
+                **({} if purge_disk else {"disk_may_be_gone": True}),
+            }
+        if await self._idle_release_owns_vm_stop(thread_id, retirement):
             return {}
+        given_up = files_can_be_lost(
+            await self.dependencies.store.get_thread(thread_id), retirement.get("token")
+        )
         return {
-            "stop_without_guest": True,
-            **({} if purge_disk else {"disk_may_be_gone": True}),
+            "disk_may_be_gone": True,
+            **(
+                {"stop_without_guest": True, "files_given_up": True} if given_up else {}
+            ),
         }
+
+    async def _say_what_was_lost(
+        self, thread_id: str, retirement: Mapping[str, Any], outcome: str
+    ) -> None:
+        ends = (retirement.get("context") or {}).get("settle_status") == "ended"
+        if outcome == "completed" and ends and not retirement.get("permanent"):
+            await say_what_was_lost(
+                self.dependencies.store,
+                self.dependencies.vm_provisioner,
+                thread_id,
+                retirement,
+            )
 
     async def _record_kept_disk(
         self,
@@ -2202,7 +2264,9 @@ class PinnedRetirementOperations:
         source = context.get("vm_creation_source")
         if not isinstance(source, Mapping) or not source.get("request_id"):
             return False
-        if retirement.get("permanent") and not takes_the_disk(context.get("vm")):
+        # Begin writes the record of a durable creation into its source.
+        vm = context.get("vm") or source.get("captured_vm")
+        if retirement.get("permanent") and not takes_the_disk(vm):
             # Everything below takes the disk, and the database lets the Session go
             # only after that. So no Delete begins like this (``leave_a_found_disk``).
             return False
@@ -2234,15 +2298,16 @@ class PinnedRetirementOperations:
                             entity_type="thread",
                             purge_disk=bool(retirement.get("permanent")),
                             capture_snapshot=False,
-                            **(
-                                {"stop_without_guest": True}
-                                if retirement.get("permanent")
-                                else {}
+                            **await self._release_options(
+                                thread_id,
+                                retirement,
+                                bool(retirement.get("permanent")),
                             ),
                             **vm_cleanup_kwargs(cleanup),
                         )
                     )
                     disposition = stopped.disposition
+                    await self._say_what_was_lost(thread_id, retirement, disposition)
                 await self._complete_vm_cleanup(cleanup, disposition)
                 if disposition != "completed":
                     return False
@@ -2617,6 +2682,7 @@ class PinnedRetirementOperations:
                     captured_vm_identity,
                     purge_disk=purge_disk,
                     retirement=retirement,
+                    agent_has_stopped=True,
                 )
                 if cleanup is None:
                     return False
@@ -2631,14 +2697,19 @@ class PinnedRetirementOperations:
                             purge_disk=purge_disk,
                             entity_type="thread",
                             capture_snapshot=False,
-                            **self._delete_options(permanent, purge_disk),
+                            **await self._release_options(
+                                thread_id, retirement, purge_disk
+                            ),
                             **vm_cleanup_kwargs(cleanup),
                         )
                     )
                     disposition = vm_result.disposition
+                    await self._say_what_was_lost(thread_id, retirement, disposition)
                 await self._record_kept_disk(
                     thread_id, context.get("vm"), disposition, permanent, purge_disk
                 )
+                if await self._another_disk(thread_id, disposition, purge_disk):
+                    return False
                 await self._complete_vm_cleanup(cleanup, disposition)
                 if disposition != "completed":
                     self.dependencies.logger.warning(
@@ -3075,13 +3146,16 @@ class PinnedRetirementOperations:
                     purge_disk=purge_disk,
                     entity_type="thread",
                     capture_snapshot=False,
-                    **self._delete_options(permanent, purge_disk),
+                    **await self._release_options(thread_id, retirement, purge_disk),
                     **vm_cleanup_kwargs(cleanup),
                 )
                 disposition = vm_result.disposition
+                await self._say_what_was_lost(thread_id, retirement, disposition)
             await self._record_kept_disk(
                 thread_id, vm, disposition, permanent, purge_disk
             )
+            if refused := await self._another_disk(thread_id, disposition, purge_disk):
+                raise refused
             await self._complete_vm_cleanup(cleanup, disposition)
             if disposition != "completed":
                 raise RuntimeError("exact VM cleanup is retryable")

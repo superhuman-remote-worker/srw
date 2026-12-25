@@ -3729,6 +3729,7 @@ class VMController:
             return {
                 "job_id": job_id,
                 "status": "not_found",
+                "namespace": VM_NAMESPACE,
                 "provision_generation": _provision_generation(provision_generation),
                 "rootdisk_identity_known": rootdisk_known,
                 "vmi_absent": vmi_absent,

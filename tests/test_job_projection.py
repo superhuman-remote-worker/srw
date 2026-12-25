@@ -766,12 +766,13 @@ def _restore(source):
 @pytest.mark.parametrize(
     ("record", "expected"),
     [
-        (_restore("git"), ("git", RESTORED_AT)),
-        (_restore("snapshot"), ("snapshot", RESTORED_AT)),
-        (_restore("kept"), (None, None)),
-        (None, (None, None)),
+        (_restore("git"), ("git", RESTORED_AT, False)),
+        (_restore("git") | {"saved_copy": True}, ("git", RESTORED_AT, True)),
+        (_restore("snapshot"), ("snapshot", RESTORED_AT, False)),
+        (_restore("kept"), (None, None, False)),
+        (None, (None, None, False)),
     ],
-    ids=["git", "snapshot", "kept", "no_record"],
+    ids=["git", "git_saved", "snapshot", "kept", "no_record"],
 )
 def test_public_job_says_where_its_workspace_came_from(as_text, record, expected):
     source = (
@@ -785,6 +786,7 @@ def test_public_job_says_where_its_workspace_came_from(as_text, record, expected
     assert (
         result["workspace_restored_from"],
         result["workspace_restored_at"],
+        result["workspace_saved_copy"],
     ) == expected
     public = json.loads(result["context"]) if as_text else result["context"]
     assert "workspace_restore" not in public
@@ -799,6 +801,7 @@ def test_public_job_says_where_its_workspace_came_from(as_text, record, expected
         redact(list_row)["workspace_restored_from"],
         redact(list_row)["workspace_restored_at"],
     ) == ("git", RESTORED_AT)
+    assert "workspace_saved_copy" not in redact(list_row)
 
 
 VM_STATE = {"state": "warm", "idle_expires_at": "2026-12-02T04:15:00+00:00"}

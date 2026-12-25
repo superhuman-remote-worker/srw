@@ -2129,7 +2129,7 @@ class TestPodManifest:
 
         # Probes
         assert container["readinessProbe"]["tcpSocket"]["port"] == 30022
-        assert container["livenessProbe"]["tcpSocket"]["port"] == 30022
+        assert "livenessProbe" not in container
 
     def test_manifest_volumes(self):
         """Pod has workspace emptyDir and SSH public key secret volumes."""
@@ -2272,8 +2272,8 @@ class TestPodManifest:
 
         Without it the readiness probe finds the port only on its 5 s beat
         and after its start delay, which kept a started container unready
-        for about 7 s. Readiness and liveness wait for the startup probe, so
-        a start delay on them would only add that wait back.
+        for about 7 s. Readiness waits for the startup probe, so a start
+        delay on it would only add that wait back.
         """
         from orchestrator.services.container_provisioner import (
             ContainerProvisioner,
@@ -2301,7 +2301,10 @@ class TestPodManifest:
             "failureThreshold": 120,
         }
         assert workspace["readinessProbe"] == {**ssh, "periodSeconds": 5}
-        assert workspace["livenessProbe"] == {**ssh, "periodSeconds": 30}
+        # A liveness probe could only kill the Pod for good: a stalled node or
+        # network looks the same to it as a dead sshd, and a dead sshd ends
+        # the container by itself (docker/workspace-entrypoint.sh).
+        assert "livenessProbe" not in workspace
 
         # The kubelet gives up on a container that never listens only after
         # the time a create is given to become Ready.

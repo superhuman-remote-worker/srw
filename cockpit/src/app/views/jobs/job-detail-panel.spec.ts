@@ -381,22 +381,14 @@ describe('workspace rebuilt from Git', () => {
     expect(fact(renderRestored({snapshot_kept_until: null}))).toBeUndefined();
   });
 
-  it.each([
-    ['the files of the VM before', {}, true],
-    ['a save that came later', {created_at: '2026-12-07T11:00:00Z'}, false],
-    ['a save that failed', {status: 'failed'}, false],
-    ['the files of a container', {source_type: 'container'}, false],
-    ['no time', {created_at: undefined}, false],
-  ])('says whether the old files were saved: %s', (_what, snapshot, said) => {
+  it.each([true, false, undefined])('says whether the old files were saved: %s', saved => {
     const text = textOf(renderRestored({
       workspace_restored_from: 'git',
       workspace_restored_at: '2026-12-07T10:00:00Z',
-    }, {context: {snapshot: {
-      status: 'available', source_type: 'vm', created_at: '2026-12-07T09:00:00Z', ...snapshot,
-    }}} as Partial<Job>));
+    }, {workspace_saved_copy: saved}));
     expect(text).toContain('Workspace rebuilt from Git on');
     expect(text.includes('A saved copy of the old files is in the snapshot store. It was not put back.'))
-      .toBe(said);
+      .toBe(saved === true);
   });
 
   it('shows nothing for a snapshot restore', () => {

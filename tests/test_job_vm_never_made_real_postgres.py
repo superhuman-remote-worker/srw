@@ -139,7 +139,7 @@ class Job(Session):
     async def background(self):
         await self.controls().reconcile_terminal_vm_cleanups(limit=50)
 
-    async def resume(self, tmp_path):
+    def resume_controls(self, tmp_path):
         runtime = SimpleNamespace(
             dependencies=SimpleNamespace(
                 commands_enabled=lambda: self.commands,
@@ -153,7 +153,7 @@ class Job(Session):
             completion_commands_enabled=self.commands,
             completion_control=CompletionControlBoundary(runtime),
         )
-        operations = JobControlOperations(
+        return JobControlOperations(
             dataclasses.replace(
                 base.dependencies,
                 resume_missing_workspace=functools.partial(
@@ -166,8 +166,10 @@ class Job(Session):
                 get_vm_context=job_workspace_runtime.get_vm_context,
             )
         )
+
+    async def resume(self, tmp_path):
         try:
-            answer = await operations.resume_job_internal(
+            answer = await self.resume_controls(tmp_path).resume_job_internal(
                 self.owner, user={"id": str(uuid4())}, job=await self.row()
             )
         except HTTPException as refused:

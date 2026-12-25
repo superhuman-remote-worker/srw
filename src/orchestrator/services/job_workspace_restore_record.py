@@ -24,6 +24,11 @@ container workspace and carries a one-time notice for the job's agent:
   restore then makes a new, empty claim. The write that finishes the restore
   removes it (``complete_managed_repository_workspace_restore_work``), and so
   do a new hold for the volume and a new workspace.
+- ``vm_disk``: the disk that the job's next VM was to get, when the job is held
+  because it is not there (:func:`vm_disk_hold`).
+- ``kept_copy``: what the snapshot store has of that disk, ``"whole"`` or
+  ``"older"``, once a copy is put aside that later saves do not push out. It goes
+  with the hold.
 - ``notice_pending``, ``notice_id`` and ``source``: the agent is told once
   that its workspace was restored from a snapshot (``source="snapshot"``) or
   came back on its own volume (``source="volume"``), that its processes were
@@ -31,7 +36,8 @@ container workspace and carries a one-time notice for the job's agent:
   rebuilt from the Git repository (``source="git"``,
   :func:`arm_git_rebuild_notice`, or a restore after an accepted volume loss).
   ``disk`` is the UID of the new disk when that workspace is a VM: the notice
-  is given once for each.
+  is given once for each. The disk of a job's first start is only written down.
+  ``saved_copy``: the files of the old disk were saved, as the job left them.
   ``restored_at`` is the last successful restore; the public job carries it
   with its source (:func:`workspace_restored_from`).
 
@@ -107,6 +113,10 @@ RESTORE_VOLUME_MISSING = "workspace volume is gone"
 #: of the job's own, as after a restore from a backup. The files may be in it:
 #: nobody goes on without them by a Resume.
 RESTORE_VOLUME_REPLACED = "workspace volume was replaced"
+#: What a person is told who asks for the VM of a job whose kept disk is not there.
+VOLUME_GONE_MESSAGE = (
+    "The storage of this job is gone. Resume lets the job go on from Git."
+)
 #: What a person is told of such a claim: by a Resume, or as the error of the
 #: job whose new workspace was not made on it.
 VOLUME_REPLACED_MESSAGE = (
@@ -314,7 +324,7 @@ async def _end_wait_on_conn(conn, job_id: str, error: str) -> None:
 
 
 async def hold_restore_for_volume(
-    pool, *, job_id: str, error: str
+    pool, *, job_id: str, error: str, vm_disk: str | None = None
 ) -> Literal["first", "again"] | None:
     """Hold a restore whose volume claim is not there (``error`` is one of
     :data:`RESTORE_VOLUME_HOLDS`): one counted attempt, held at once.
@@ -324,6 +334,10 @@ async def hold_restore_for_volume(
     first. ``"again"``: this reason was recorded before, and a Resume lifted
     the hold since. The hold ends an accepted loss
     (:func:`accepted_volume_loss`).
+
+    ``vm_disk``: the UID of the disk that the job's next VM did not get. Such a
+    job has no container to restore, and starts no VM while it is held
+    (:func:`vm_disk_hold`).
     """
     job_uuid = _job_uuid(job_id)
     async with pool.acquire() as conn, conn.transaction():
@@ -335,13 +349,17 @@ async def hold_restore_for_volume(
             job_uuid,
             WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
         )
-        if row is None or not row["unrestored"]:
+        if row is None or not (row["unrestored"] or vm_disk):
             return None
         record = {**_ZERO_RECORD, **(_stored(row["record"]) or {})}
-        told = record["last_error"] == error
+        told = record["last_error"] == error and record.get("vm_disk") == vm_disk
         if told and record["held"] is True:
             return None
         record.pop("volume_loss_accepted", None)
+        if record.pop("vm_disk", None) != vm_disk:
+            record.pop("kept_copy", None)
+        if vm_disk:
+            record["vm_disk"] = vm_disk
         previous = record["attempts"]
         record.update(
             attempts=(previous if type(previous) is int and previous > 0 else 0) + 1,
@@ -353,14 +371,43 @@ async def hold_restore_for_volume(
         return "again" if told else "first"
 
 
+def vm_disk_hold(
+    context: Mapping[str, Any] | str | None,
+) -> tuple[str, str] | None:
+    """The disk that a VM job is held for, and the ``last_error`` that says why."""
+    record = _context_mapping(context).get(RESTORE_KEY)
+    if not isinstance(record, Mapping) or record.get("held") is not True:
+        return None
+    disk, error = record.get("vm_disk"), record.get("last_error")
+    return (disk, error) if disk and error in RESTORE_VOLUME_HOLDS else None
+
+
+async def note_kept_copy(
+    pool, *, job_id: str, vm_disk: str, has: Literal["whole", "older"]
+) -> None:
+    """Write down that a copy of what was on ``vm_disk`` is put aside. Nothing is
+    written when the job is not held for that disk any more."""
+    job_uuid = _job_uuid(job_id)
+    async with pool.acquire() as conn, conn.transaction():
+        row = await _locked_record(conn, job_uuid)
+        record = _stored(row["record"]) if row is not None else None
+        if record and record.get("held") is True and record.get("vm_disk") == vm_disk:
+            await _write_record(conn, job_uuid, {**record, "kept_copy": has})
+
+
 async def record_restore_success(
-    pool, *, job_id: str, source: str = "snapshot", disk: str | None = None
+    pool,
+    *,
+    job_id: str,
+    source: str = "snapshot",
+    disk: str | None = None,
+    saved_copy: bool = False,
 ) -> None:
     """Record a finished restore and arm the agent's notice.
 
     The record becomes the zero record with ``restored_at``,
     ``notice_pending=True``, a new ``notice_id``, ``source`` and, for a VM on
-    a new disk, ``disk``. A release
+    a new disk, ``disk`` and, if so, ``saved_copy``. A release
     record in phase ``released`` is removed with it (its last attempt stays
     in ``last_idle_release``); an open release record is never removed.
     """
@@ -376,6 +423,7 @@ async def record_restore_success(
             "notice_id": str(uuid4()),
             "source": source,
             **({"disk": disk} if disk is not None else {}),
+            **({"saved_copy": True} if saved_copy else {}),
         }
         await conn.execute(
             """
@@ -390,6 +438,16 @@ async def record_restore_success(
             job_uuid,
             json.dumps(record),
         )
+
+
+async def _record_first_disk(pool, *, job_id: str, disk: str) -> None:
+    """Write down the disk that the job starts on. Its agent is told nothing."""
+    job_uuid = _job_uuid(job_id)
+    async with pool.acquire() as conn, conn.transaction():
+        row = await _locked_record(conn, job_uuid)
+        if row is not None:
+            record = {**_ZERO_RECORD, **(_stored(row["record"]) or {}), "disk": disk}
+            await _write_record(conn, job_uuid, record)
 
 
 async def record_kept_after_release_on_conn(conn, *, job_id: str) -> None:
@@ -442,9 +500,10 @@ async def reset_restore_hold(
     """Start counting failed restores again; True when the record was held.
 
     Sets ``attempts=0``, ``held=False`` and ``held_at=None`` on the record
-    under ``key`` and keeps the rest. A job without that record is left as it
-    is (False). ``accept_lost_volume`` is the UID of the volume claim a person
-    goes on without: it is stored as ``volume_loss_accepted``.
+    under ``key``, drops ``vm_disk`` and keeps the rest. A job without that
+    record is left as it is (False). ``accept_lost_volume`` is the UID of the
+    volume claim a person goes on without: it is stored as
+    ``volume_loss_accepted``.
     """
     key = _record_key(key)
     try:
@@ -452,27 +511,43 @@ async def reset_restore_hold(
     except ValueError:
         return False
     async with pool.acquire() as conn, conn.transaction():
-        row = await _locked_record(conn, job_uuid, key)
-        stored = _stored(row["record"]) if row is not None else None
-        if stored is None:
-            return False
-        await _write_record(
-            conn,
-            job_uuid,
-            {
-                **stored,
-                "attempts": 0,
-                "held": False,
-                "held_at": None,
-                **(
-                    {"volume_loss_accepted": accept_lost_volume}
-                    if accept_lost_volume is not None
-                    else {}
-                ),
-            },
-            key,
+        return await reset_restore_hold_on_conn(
+            conn, job_uuid, key=key, accept_lost_volume=accept_lost_volume
         )
-        return stored.get("held") is True
+
+
+async def reset_restore_hold_on_conn(
+    conn,
+    job_uuid: UUID,
+    *,
+    key: str = RESTORE_KEY,
+    accept_lost_volume: str | None = None,
+) -> bool:
+    """:func:`reset_restore_hold` in the caller's transaction."""
+    row = await _locked_record(conn, job_uuid, key)
+    stored = _stored(row["record"]) if row is not None else None
+    if stored is None:
+        return False
+    held = stored.get("held") is True
+    stored.pop("vm_disk", None)
+    stored.pop("kept_copy", None)
+    await _write_record(
+        conn,
+        job_uuid,
+        {
+            **stored,
+            "attempts": 0,
+            "held": False,
+            "held_at": None,
+            **(
+                {"volume_loss_accepted": accept_lost_volume}
+                if accept_lost_volume is not None
+                else {}
+            ),
+        },
+        key,
+    )
+    return held
 
 
 def accepted_volume_loss(context: Mapping[str, Any] | str | None) -> str | None:
@@ -667,26 +742,26 @@ def git_rebuild_expected(job: Mapping[str, Any], *, volume_lost: bool = False) -
 def vm_rebuilt_from_git(job: Mapping[str, Any]) -> str | None:
     """The new disk (its UID) on which the job's VM starts from Git, or None.
 
-    An earlier VM of the job ran on another disk, which this one did not get: it
-    was deleted at the job's end, or lost. ``repo_name`` is what the agent clones
+    The job worked on another disk before, which this VM did not get: it was
+    deleted at the job's end, or lost. ``repo_name`` is what the agent clones
     on the new one. None on the disk that the VM had before, and once the record
-    names the new one: the agent was told.
+    names the new one: the agent was told, or the job began on it.
     """
     from orchestrator.services.job_workspace_runtime import job_needs_vm
-    from orchestrator.services.vm_rootdisk_use import ran_before
+    from orchestrator.services.vm_rootdisk_use import last_used_disk
 
     context = _context_mapping(job.get("context"))
     vm = context.get("vm")
     if not isinstance(vm, Mapping) or not job_needs_vm(dict(job)):
         return None
-    disk, before = vm.get("rootdisk_pvc_uid"), ran_before(context)
+    disk, before = vm.get("rootdisk_pvc_uid"), last_used_disk(context)
     told = context.get(RESTORE_KEY)
     if (
         not disk
         or not vm.get("vm_uid")
         or vm.get("status") == "deleted"
         or before is None
-        or before.get("rootdisk_pvc_uid") in (None, disk)
+        or before[0] == disk
         or not job.get("repo_name")
         or isinstance(told, Mapping)
         and told.get("disk") == disk
@@ -705,7 +780,9 @@ async def arm_git_rebuild_notice(
     workspace, or the provisioner calls it with ``volume_lost=True`` after it
     made a new, empty volume claim for the job's lost one. For a VM the
     dispatcher calls it at every pass; the record names the disk, so each new one
-    is told once. When :func:`vm_rebuilt_from_git` names a disk, or
+    is told once. A VM job that is ``created`` starts for the first time, or is a
+    child in its parent's VM: the other disk was never its own, so this one is
+    only written down. When :func:`vm_rebuilt_from_git` names a disk, or
     :func:`git_rebuild_expected` (with ``volume_lost``) holds and the row's
     record is not already a pending Git notice (``source == "git"`` and
     ``notice_pending is True``), logs the use of ``path``
@@ -717,9 +794,13 @@ async def arm_git_rebuild_notice(
     job_id = str(job.get("id"))
     try:
         disk = vm_rebuilt_from_git(job)
+        if disk is not None and _job_status(job) == "created":
+            await _record_first_disk(pool, job_id=job_id, disk=disk)
+            return False
         if disk is None and not git_rebuild_expected(job, volume_lost=volume_lost):
             return False
-        stored = _context_mapping(job.get("context")).get(RESTORE_KEY)
+        context = _context_mapping(job.get("context"))
+        stored = context.get(RESTORE_KEY)
         if (
             disk is None
             and isinstance(stored, Mapping)
@@ -732,7 +813,14 @@ async def arm_git_rebuild_notice(
         # restored; this path stays until Git restore is reviewed again. See
         # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         log_git_restore(path, owner=job_id)
-        await record_restore_success(pool, job_id=job_id, source="git", disk=disk)
+        await record_restore_success(
+            pool,
+            job_id=job_id,
+            source="git",
+            disk=disk,
+            saved_copy=disk is not None
+            and await _old_disk_is_saved(pool, job_id, context),
+        )
         return True
     except Exception:
         logger.warning(
@@ -742,6 +830,30 @@ async def arm_git_rebuild_notice(
             exc_info=True,
         )
         return False
+
+
+async def _old_disk_is_saved(pool, job_id: str, context: Mapping[str, Any]) -> bool:
+    """Whether the job's snapshot was made after the last thing that it did on that
+    disk, and stays. An older one does not count."""
+    from orchestrator.services.job_vm_final_save import archive_has_all_of
+    from orchestrator.services.vm_kept_disk import keep_saved_copy
+    from orchestrator.services.vm_rootdisk_use import last_used_disk
+
+    before = last_used_disk(context)
+    if before is None:
+        return False
+    pvc_uid, vm = before
+    if vm.get("rootdisk") == "kept":
+        # A disk that SRW deletes has its copy before. This one may just be missing.
+        return await keep_saved_copy(pool, job_id, context, pvc_uid) == "whole"
+    return archive_has_all_of(context, vm)
+
+
+def old_files_are_saved(context: Mapping[str, Any] | str | None) -> bool:
+    """Whether a copy of the files from before the rebuild exists, for the public
+    job: what the agent is told too."""
+    restore = _context_mapping(context).get(RESTORE_KEY)
+    return isinstance(restore, Mapping) and restore.get("saved_copy") is True
 
 
 def workspace_restored_from(
@@ -765,25 +877,6 @@ def workspace_restored_from(
     return source, restored_at if isinstance(restored_at, str) else None
 
 
-def _old_vm_is_saved(context: Mapping[str, Any]) -> bool:
-    """Whether the files of the VM before the rebuild are in the snapshot store."""
-    snapshot, restore = context.get("snapshot"), context.get(RESTORE_KEY)
-    if not (
-        isinstance(snapshot, Mapping)
-        and snapshot.get("status") == "available"
-        and snapshot.get("source_type") == "vm"
-        and isinstance(restore, Mapping)
-        and restore.get("disk")
-    ):
-        return False
-    try:
-        return datetime.fromisoformat(snapshot["created_at"]) < datetime.fromisoformat(
-            restore["restored_at"]
-        )
-    except (KeyError, TypeError, ValueError):
-        return False
-
-
 def pending_notice_fields(context: Any) -> dict[str, str]:
     """The two keys an agent reads for the job's pending notice.
 
@@ -798,9 +891,7 @@ def pending_notice_fields(context: Any) -> dict[str, str]:
             return {}
     if not isinstance(context, Mapping):
         return {}
-    notice = workspace_notice(
-        context.get(RESTORE_KEY), saved_copy=_old_vm_is_saved(context)
-    )
+    notice = workspace_notice(context.get(RESTORE_KEY))
     if notice is None:
         return {}
     notice_id, text = notice
@@ -865,5 +956,6 @@ __all__ = [
     "record_restore_success",
     "reset_restore_hold",
     "vm_rebuilt_from_git",
+    "old_files_are_saved",
     "workspace_restored_from",
 ]

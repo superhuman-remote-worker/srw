@@ -59,6 +59,7 @@ from orchestrator.services.job_workspace_restore_record import (
     claim_of_a_held_job,
     hold_restore_for_volume,
     reset_restore_hold,
+    vm_disk_hold,
 )
 from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
@@ -100,6 +101,14 @@ from orchestrator.services.job_vm_final_save import (
     purge_job_vm_disk,
 )
 from orchestrator.services.unsaved_workspace import discard_unsaved_workspace
+from orchestrator.services.vm_kept_disk import (
+    go_on_without,
+    keep_saved_copy,
+    kept_disk,
+    lost_disk_of_job,
+    needs_its_disk,
+    state_of,
+)
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
 from orchestrator.services.vm_provisioning_cleanup import (
     DISK_DELETE_LEFT_OPEN,
@@ -140,6 +149,22 @@ CASE WHEN jsonb_typeof(context->'vm')='object'
 #: on. It says what was observed, not that somebody deleted the storage.
 WORKSPACE_VOLUME_GIVEN_UP_MESSAGE = (
     "The storage of this job is gone — queued; the job goes on from Git"
+)
+#: Added to it when there is a snapshot of the job's VM, with all that the job did on
+#: that disk or with less.
+_SAVED_COPY_MESSAGE = (
+    ". A saved copy of the old files is in the snapshot store. It was not put back."
+)
+_OLDER_COPY_MESSAGE = (
+    ". An older copy of its files is in the snapshot store. It was not put back."
+)
+#: A cancelled job whose disk was kept for its Resume starts on that disk only.
+_NEEDS_ITS_STORAGE_MESSAGE = (
+    "The storage of this job is gone. It was cancelled, so it can't go on without it. "
+    "Start a new job instead."
+)
+_ONLY_A_PERSON_MESSAGE = (
+    "Only a person can decide this, in the app: Resume there goes on from Git."
 )
 
 
@@ -218,9 +243,11 @@ def _held_restore_of_a_deleted_workspace(job_id: str, job: Mapping[str, Any]) ->
     and waits as such a job does until the cleanup sweep has settled the end
     of its last Pod. The held branch would queue it at once, and the
     dispatcher would then fail it."""
-    if not job_workspace_needs_wake({**job, "id": job_id}):
-        return False
     context = _job_context(job)
+    if vm_disk_hold(context) is not None or not job_workspace_needs_wake(
+        {**job, "id": job_id}
+    ):
+        return False
     restore = context.get(RESTORE_KEY)
     workspace = context.get("workspace_container")
     return (
@@ -1192,6 +1219,8 @@ class JobControlOperations:
         (``person_resumes``) lets the job go on from Git, and the loss of
         exactly that claim is accepted once the write won. Every other answer
         is an error and leaves the job held (:meth:`_volume_the_job_lost`).
+        A job held for the disk of its VM is only queued here:
+        :meth:`_go_on_without_the_vm_disk` has asked for that disk before.
 
         The caller handles a lost write in its own way and triggers the
         dispatcher. ``job`` is updated in place when the row moved to the
@@ -1201,7 +1230,7 @@ class JobControlOperations:
             return None
         store = self.dependencies.store
         lost_volume: str | None = None
-        if resume_control:
+        if resume_control and vm_disk_hold(_job_context(job)) is None:
             restore = _job_context(job).get(RESTORE_KEY)
             if isinstance(restore, dict) and restore.get("held") is True:
                 if restore.get("last_error") in RESTORE_VOLUME_HOLDS:
@@ -1228,33 +1257,9 @@ class JobControlOperations:
                 completion_owner_command_id, completion_owner, control_claim
             )
         )
-        if job.get("execution_lane") == "stateless":
-            queued = await store.prepare_stateless_job_for_workspace_resume(
-                job_id,
-                "workspace_container",
-                context_merge,
-                keep_workspace_container=True,
-                **fences,
-            )
-            if not queued:
-                # A legacy/operator-created VM row may be repaired to the
-                # pinned lane while this request waits for the queue lock.
-                # Refresh exactly once and retry the pinned write; its status
-                # CAS still prevents a concurrent terminal control from being
-                # resurrected.
-                refreshed = await store.get_job(job_id)
-                if (
-                    refreshed
-                    and refreshed.get("execution_lane") == "pinned"
-                    and str(refreshed.get("status") or "") == expected_status
-                ):
-                    queued = await store.queue_job_for_resume(
-                        job_id, context_merge, **fences
-                    )
-                    if queued:
-                        job.update(refreshed)
-        else:
-            queued = await store.queue_job_for_resume(job_id, context_merge, **fences)
+        queued = await self._queue_with_its_workspace(
+            job_id, job, context_merge, **fences
+        )
         if queued and lost_volume is not None:
             # A dispatcher pass before this write finds the job held.
             await reset_restore_hold(
@@ -1302,14 +1307,98 @@ class JobControlOperations:
         if state != "gone":
             raise _volume_refusal(state)
         if not person_resumes:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "Only a person can decide this, in the app: "
-                    "Resume there goes on from Git."
-                ),
-            )
+            raise HTTPException(status_code=409, detail=_ONLY_A_PERSON_MESSAGE)
         return claim
+
+    async def _queue_with_its_workspace(
+        self,
+        job_id: str,
+        job: dict[str, Any],
+        context_merge: dict[str, Any] | None,
+        *,
+        expected_status: str,
+        **fences: Any,
+    ) -> bool:
+        """Queue a job for the dispatcher's preflight, and keep the records of its
+        workspace. ``job`` is updated in place when the row moved to the pinned lane
+        while this ran."""
+        store = self.dependencies.store
+        fences["expected_status"] = expected_status
+        if job.get("execution_lane") != "stateless":
+            return await store.queue_job_for_resume(job_id, context_merge, **fences)
+        if await store.prepare_stateless_job_for_workspace_resume(
+            job_id,
+            "workspace_container",
+            context_merge,
+            keep_workspace_container=True,
+            **fences,
+        ):
+            return True
+        # A legacy/operator-created VM row may be repaired to the pinned lane
+        # while this request waits for the queue lock. Refresh exactly once and
+        # retry the pinned write; its status CAS still prevents a concurrent
+        # terminal control from being resurrected.
+        refreshed = await store.get_job(job_id)
+        if (
+            not refreshed
+            or refreshed.get("execution_lane") != "pinned"
+            or str(refreshed.get("status") or "") != expected_status
+            or not await store.queue_job_for_resume(job_id, context_merge, **fences)
+        ):
+            return False
+        job.update(refreshed)
+        return True
+
+    async def _go_on_without_the_vm_disk(
+        self, job_id: str, job: Mapping[str, Any], *, person_resumes: bool
+    ) -> str | None:
+        """The same for a job whose VM was not made because its kept disk is not
+        there (``vm_kept_disk``): the answer when it goes on without it, None when
+        the job does not wait for a disk any more, or the disk is back.
+        """
+        store = self.dependencies.store
+        pvc_uid = await lost_disk_of_job(store, {**job, "id": job_id})
+        if pvc_uid is None:
+            return None
+        context = _job_context(job)
+        disk = await kept_disk(
+            store,
+            owner_kind="job",
+            owner_id=job_id,
+            document=context,
+            pvc_uid=pvc_uid,
+        )
+        state = (
+            "there"
+            if disk is None
+            else await state_of(self.dependencies.vm_provisioner, job_id, disk)
+        )
+        if state == "there":
+            await reset_restore_hold(store, job_id=job_id)
+            return None
+        if state == "replaced":
+            await hold_restore_for_volume(
+                store, job_id=job_id, error=RESTORE_VOLUME_REPLACED, vm_disk=pvc_uid
+            )
+        if state != "gone":
+            raise _volume_refusal(state)
+        if await needs_its_disk(store, job_id):
+            raise HTTPException(status_code=409, detail=_NEEDS_ITS_STORAGE_MESSAGE)
+        if not person_resumes:
+            raise HTTPException(status_code=409, detail=_ONLY_A_PERSON_MESSAGE)
+        copy = await keep_saved_copy(store, job_id, context, disk.pvc_uid)
+        if not await go_on_without(store, job_id, disk):
+            raise await self._resume_refused(
+                job_id, "Job changed while it was being queued for resume"
+            )
+        return (
+            WORKSPACE_VOLUME_GIVEN_UP_MESSAGE
+            + {
+                None: "",
+                "whole": _SAVED_COPY_MESSAGE,
+                "older": _OLDER_COPY_MESSAGE,
+            }[copy]
+        )
 
     async def _refuse_beside_another_volume(
         self, job_id: str, job: Mapping[str, Any]
@@ -1819,6 +1908,10 @@ class JobControlOperations:
                     context_merge = stamp_pinned_resume_input_ids(context_merge)
                 return context_merge
 
+            given_up: str | None = None
+            #: A Job that was held for its disk keeps what came while it waited.
+            keeps_feedback: dict[str, str] = {}
+
             async def _queued_answer(
                 message: str,
                 queued: bool,
@@ -1883,7 +1976,11 @@ class JobControlOperations:
                     f"{job['status']}, feedback: {bool(feedback)})"
                 )
                 self.dependencies.trigger_dispatch()
-                return {"status": "queued", "message": message, "job_id": job_id}
+                return {
+                    "status": "queued",
+                    "message": given_up or message,
+                    "job_id": job_id,
+                }
 
             async def _queue_for_dispatch(
                 message: str,
@@ -1918,6 +2015,7 @@ class JobControlOperations:
                         context_merge,
                         expected_status=expected_status,
                         lift_operator_pause_hold=operator_pause_lift,
+                        **keeps_feedback,
                         **(
                             {"owner_resume_user_id": user.get("id") if user else None}
                             if workspace_context_key == "vm"
@@ -1946,6 +2044,7 @@ class JobControlOperations:
                             expected_status=expected_status,
                             completion_control_claim_id=str(control_claim.claim_id),
                             lift_operator_pause_hold=operator_pause_lift,
+                            **keeps_feedback,
                         )
                     except Exception:
                         await self.dependencies.completion_control.abort(control_claim)
@@ -1958,6 +2057,7 @@ class JobControlOperations:
                         context_merge,
                         expected_status=expected_status,
                         lift_operator_pause_hold=operator_pause_lift,
+                        **keeps_feedback,
                         **self.dependencies.completion_control.resume_guard_kwargs(),
                     )
                 if not queued and job.get("execution_lane") == "stateless":
@@ -1996,6 +2096,7 @@ class JobControlOperations:
                                         fallback_claim.claim_id
                                     ),
                                     lift_operator_pause_hold=operator_pause_lift,
+                                    **keeps_feedback,
                                 )
                             except Exception:
                                 await self.dependencies.completion_control.abort(
@@ -2023,6 +2124,7 @@ class JobControlOperations:
                                 context_merge,
                                 expected_status=expected_status,
                                 lift_operator_pause_hold=operator_pause_lift,
+                                **keeps_feedback,
                                 **self.dependencies.completion_control.resume_guard_kwargs(),
                             )
                         if queued:
@@ -2033,6 +2135,37 @@ class JobControlOperations:
                     control_claim=control_claim,
                     reset_held_restore=reset_held_restore,
                 )
+
+            given_up = await self._go_on_without_the_vm_disk(
+                job_id, job, person_resumes=user is not None
+            )
+            if given_up is not None or vm_disk_hold(_job_context(job)) is not None:
+                # It is not held any more: a person accepted, or its disk is there.
+                job = dict(await self.dependencies.store.get_job(job_id) or job)
+                resume_context = _job_context(job)
+                keeps_feedback = {
+                    "append_queued_feedback_reason": QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON
+                }
+            if given_up is not None:
+                if self.dependencies.get_vm_context(job).get("status") not in {
+                    None,
+                    "deleted",
+                    "failed",
+                }:
+                    # Its VM is there or on its way, with a new disk: the old one
+                    # went after the dispatcher had looked for it.
+                    return await _queued_answer(
+                        given_up,
+                        await self._queue_with_its_workspace(
+                            job_id,
+                            job,
+                            _resume_context_merge(),
+                            expected_status=str(job["status"]),
+                            lift_operator_pause_hold=operator_pause_lift,
+                            **keeps_feedback,
+                            **self.dependencies.completion_control.resume_guard_kwargs(),
+                        ),
+                    )
 
             if job.get("execution_lane") in {"stateless", "pinned"} and (
                 os.getenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false").lower() == "true"

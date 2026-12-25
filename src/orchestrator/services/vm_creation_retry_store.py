@@ -143,13 +143,24 @@ def _creation_intent(row):
     }
 
 
+#: The source of the row that says of a kept disk: a signed answer said that it is
+#: missing, and a person let the Job go on without it (``vm_kept_disk``).
+KEPT_DISK_MISSING_SOURCE = "job_kept_disk_missing"
+
+
 async def disk_is_gone(conn, job_id: UUID, old: dict) -> bool:
     """Whether the disk of this VM is proven gone.
 
     Either a delete of exactly this disk is complete: then it does not matter that
-    an earlier clean-up kept it. Or the VM owned it and is gone, as on every
-    installation without persistent disks. Should Kubernetes still be at it, the
-    controller starts no VM on a disk that this creation did not make.
+    an earlier clean-up kept it. Or it was found missing, and a person accepted that
+    (``KEPT_DISK_MISSING_SOURCE``). Or the VM owned it, as on every installation
+    without persistent disks. Then the clean-up was to keep the disk and could not.
+
+    The mark ``rootdisk_goes_with_vm`` names the disk that the VM was seen to own.
+    It is written before the delete is sent, so alone it proves only that. A
+    ``rootdisk`` of None says that nothing was kept, and with the mark that this
+    disk was seen gone: every keep of a Job looks for it before it is complete
+    (``captured_vm_and_disk_are_gone``). None without the mark proves nothing.
     """
     from orchestrator.services.vm_provisioner import rootdisk_went
 
@@ -166,9 +177,11 @@ async def disk_is_gone(conn, job_id: UUID, old: dict) -> bool:
     cleanups = await conn.fetch(
         "SELECT source,intent_digest FROM vm_workspace_cleanup_admissions "
         "WHERE owner_kind='job' AND owner_id=$1 AND pvc_uid=$2 "
-        "AND completed_at IS NOT NULL AND outcome='completed'",
+        "AND completed_at IS NOT NULL "
+        "AND outcome=CASE WHEN source=$3 THEN 'missing' ELSE 'completed' END",
         job_id,
         UUID(old["rootdisk_pvc_uid"]),
+        KEPT_DISK_MISSING_SOURCE,
     )
     return any(
         cleanup["intent_digest"]
@@ -185,7 +198,13 @@ async def disk_is_gone(conn, job_id: UUID, old: dict) -> bool:
             }
         )
         for cleanup in cleanups
-        for purge_disk in ((True, False) if went_with_vm else (True,))
+        for purge_disk in (
+            (False,)
+            if cleanup["source"] == KEPT_DISK_MISSING_SOURCE
+            else (True, False)
+            if went_with_vm
+            else (True,)
+        )
     )
 
 
@@ -825,6 +844,19 @@ class VMCreationRetryStore:
             operation_uuid,
             job["id"],
         )
+        # A pinned Job keeps the name of its agent while it waits. That agent was
+        # proven to be stopped before the VM was.
+        only_its_name = False
+        if operation is not None and job["assigned_agent_id"] is not None:
+            from orchestrator.services.vm_idle_lifecycle import (
+                _pinned_stop_valid_on_conn,
+            )
+
+            only_its_name = bool(
+                job["execution_lane"] == "pinned"
+                and job["assigned_agent_id"] == operation["pinned_agent_id"]
+                and await _pinned_stop_valid_on_conn(conn, operation)
+            )
         if (
             operation is None
             or operation["phase"] not in {"waking", "wake_held"}
@@ -832,7 +864,7 @@ class VMCreationRetryStore:
             or operation["wake_generation"] != generation
             or operation["wake_request_id"] != request_id
             or job["status"] not in {"waiting_for_reply", "pending_review", "paused"}
-            or job["assigned_agent_id"] is not None
+            or (job["assigned_agent_id"] is not None and not only_its_name)
             or vm.get("idle_wake_operation_id") != operation_id
             or vm.get("provision_generation") != str(generation)
             or old.get("provision_generation") != str(operation["provision_generation"])

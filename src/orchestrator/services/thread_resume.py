@@ -51,6 +51,7 @@ from orchestrator.services.session_runtime_admission import (
     thread_runtime_authority,
     thread_runtime_refusal_detail,
 )
+from orchestrator.services.session_vm_final_save import why_it_is_held
 from orchestrator.services.snapshot_retention import SessionArchiveExpired
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.thread_retirement import (
@@ -410,7 +411,8 @@ async def resume_thread(
                 status_code=409,
                 detail={
                     "code": "session_ending",
-                    "message": (
+                    "message": why_it_is_held(thread)
+                    or (
                         "This session is still finishing protected runtime "
                         "cleanup. Resume becomes available after settlement."
                     ),

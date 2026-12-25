@@ -20271,8 +20271,12 @@ class ContainerProvisioner:
                         # readiness probe alone found the port only on its
                         # 5 s beat. It gives a slow start 120 s, which is the
                         # budget a create has, and then hands over: readiness
-                        # and liveness run only after it has passed, so they
-                        # need no start delay of their own.
+                        # runs only after it has passed, so it needs no start
+                        # delay of its own.
+                        # There is no liveness probe: this Pod never restarts,
+                        # so one could only kill a workspace for good when its
+                        # node or network stalls. A dead sshd ends the
+                        # container by itself (docker/workspace-entrypoint.sh).
                         "startupProbe": {
                             "tcpSocket": {"port": 30022},
                             "periodSeconds": 1,
@@ -20281,10 +20285,6 @@ class ContainerProvisioner:
                         "readinessProbe": {
                             "tcpSocket": {"port": 30022},
                             "periodSeconds": 5,
-                        },
-                        "livenessProbe": {
-                            "tcpSocket": {"port": 30022},
-                            "periodSeconds": 30,
                         },
                     }
                 ],

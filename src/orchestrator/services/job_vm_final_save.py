@@ -175,6 +175,16 @@ def job_vm_is_saved(context: Mapping[str, Any], others: Any = None) -> bool:
     )
 
 
+def archive_has_all_of(context: Mapping[str, Any], vm: Mapping[str, Any]) -> bool:
+    """Whether the Job's archive holds what it did up to its last claim, in this VM."""
+    mark, snapshot = _object(vm.get(FINAL_SAVE_KEY)), _object(context.get("snapshot"))
+    return (
+        _is_whole_vm_save(snapshot)
+        and mark.get("saved_at") == snapshot["created_at"]
+        and mark.get("claim") == claim_digest(context)
+    )
+
+
 def only_the_archive_has_the_vm(job: Mapping[str, Any] | None) -> bool:
     """Whether the work of this Job's VM is in its archive and nowhere else.
 
@@ -183,13 +193,10 @@ def only_the_archive_has_the_vm(job: Mapping[str, Any] | None) -> bool:
     """
     context = _object((job or {}).get("context"))
     vm = _object(context.get("vm"))
-    mark, snapshot = _object(vm.get(FINAL_SAVE_KEY)), _object(context.get("snapshot"))
     return (
         vm.get("status") == "deleted"
         and vm.get("rootdisk") != "kept"
-        and _is_whole_vm_save(snapshot)
-        and mark.get("saved_at") == snapshot["created_at"]
-        and mark.get("claim") == claim_digest(context)
+        and archive_has_all_of(context, vm)
     )
 
 
@@ -311,15 +318,17 @@ def failed_whole_save(claim: str | None, *, now: float) -> dict[str, Any]:
     return {"whole_save_retry_at": now + 3600, "whole_save_claim": claim or "none"}
 
 
-def failed_save(tries: int, claim: str | None, *, now: float) -> dict[str, Any]:
-    """What a failed save of an ended Job adds to its VM's record.
+def save_pause_s(tries: int) -> float:
+    """After a failed save the next one waits 1, 2, 4, 8 minutes, at most 6 hours."""
+    return 60 * min(2 ** min(tries, 10), 360)
 
-    The next try waits 1, 2, 4, 8 minutes, and at most 6 hours.
-    """
+
+def failed_save(tries: int, claim: str | None, *, now: float) -> dict[str, Any]:
+    """What a failed save of an ended Job adds to its VM's record."""
     return {
         "snapshot_attempts": tries + 1,
         "snapshot_attempts_claim": claim or "none",
-        "save_retry_at": now + 60 * min(2 ** min(tries, 10), 360),
+        "save_retry_at": now + save_pause_s(tries),
         "save_under_way": None,
     }
 
@@ -961,6 +970,16 @@ async def _release_admitted_vm(
             # Before the clean-up is closed: nothing else names a disk that was
             # kept.
             kept = not await end.provisioner.rootdisk_went_with_vm("job", end.job_id)
+            if not (
+                kept
+                or by_person
+                or await end.provisioner.captured_vm_and_disk_are_gone(
+                    end.job_id, end.identity
+                )
+            ):
+                # That was noted before the delete was sent. The clean-up stays open
+                # until then: after a Resume the next VM needs the name of the disk.
+                return FreedJobVM("retry_pending", outcome)
             claim = claim_digest(context)
             if not await end.note(
                 {

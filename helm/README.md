@@ -1358,9 +1358,9 @@ was cancelled does not use that snapshot: the Job gets a new workspace from
 its Git repository, unless its volume has not been deleted yet: then it goes on
 with the files on it. The IDE of an ended Job opens from the Git repository
 when the Job has no snapshot that can be used. In both cases files that were
-never committed are missing, and SRW says so. The agent is told at the
+never pushed are missing, and SRW says so. The agent is told at the
 Resume, the Job's panel shows **Workspace rebuilt from Git on …**, the IDE
-shows **Opened from the Git repository. Files that were never committed are
+shows **Opened from the Git repository. Files that were never pushed are
 missing.**, and the API carries it in `workspace_restored_from` and
 `git_fallback` (see [API](../docs/api.md#follow-and-control-a-job)).
 
