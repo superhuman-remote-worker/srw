@@ -2865,7 +2865,7 @@ async def test_the_ide_says_gone_only_of_storage_that_resume_looks_for(
 
     assert result["status"] == "failed"
     if refusal is None:
-        assert "go on from Git" in result["error"]
+        assert "goes on from Git" in result["error"]
     else:
         assert result["error"] == _volume_refusal(refusal).detail
         assert "code" not in result

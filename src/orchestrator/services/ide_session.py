@@ -223,7 +223,7 @@ IDE_WORKSPACE_HELD_ERROR = (
 _IDE_VOLUME_HELD: dict[str, tuple[str, str]] = {
     RESTORE_VOLUME_MISSING: (
         "volume_missing",
-        "The storage of this job is gone. Resume the job to go on from Git.",
+        "The storage of this job is gone. When the job continues, it goes on from Git.",
     ),
     RESTORE_VOLUME_REPLACED: ("volume_replaced", VOLUME_REPLACED_MESSAGE),
 }

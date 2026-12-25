@@ -3694,6 +3694,7 @@ async def test_resume_that_cannot_check_the_volume_changes_nothing(
 async def test_a_reply_to_a_job_held_for_its_volume_leaves_it_held(
     db, monkeypatch, tmp_path, lane
 ):
+    """The person's Resume after it needs no second text, and keeps the first."""
     w = await volume_job(db, monkeypatch, lane=lane)
     lose_the_claim(w, "gone")
     service = suspension_for(db, w, FakeExtract(db))
@@ -3708,6 +3709,10 @@ async def test_a_reply_to_a_job_held_for_its_volume_leaves_it_held(
         WakeState.HELD, VOLUME_MISSING
     )
     await assert_held_for_its_volume(db, w)
+
+    assert await person_resumes(db, tmp_path, monkeypatch, w) == GOES_ON_FROM_GIT
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused" and row["context"]["queued_feedback"] == REPLY
 
 
 async def cancelled_and_deleted(db, w, monkeypatch, *, commands_on=False):

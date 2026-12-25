@@ -947,14 +947,14 @@ message or SSH connection starts its workspace. If one SSH connection still fail
 with exit code 69, connect again. A message that was set aside in the meantime
 (**This message couldn't be processed**) needs **Retry**.
 
-A Job goes on itself, so step 3 is not needed. After steps 1 and 2 press **Resume**
-in the app: the Job goes on from its Git repository, without the files that were
-never committed. Only a signed-in person can accept that loss. Any other resume is
-refused with `409`, and the Job keeps waiting. Resume is also refused with `409`
-while another claim has the name of the Job's own, and with `503` while the claim
-is still being deleted. If the Job's own claim is there again, Resume brings the
-Job back with its files. Cancel and Delete of a Job leave another claim where it
-is.
+A Job goes on itself, so step 3 is not needed. After steps 1 and 2 let it continue
+in the app: with feedback if it waits for a review, otherwise with **Resume**. The
+Job goes on from its Git repository, without the files that were never committed.
+Only a signed-in person can accept that loss. Any other resume is refused with
+`409`, and the Job keeps waiting. Resume is also refused with `409` while another
+claim has the name of the Job's own, and with `503` while the claim is still being
+deleted. If the Job's own claim is there again, Resume brings the Job back with its
+files. Cancel and Delete of a Job leave another claim where it is.
 
 ## A VM does not start: its disk can't be used
 
@@ -1121,13 +1121,15 @@ failure:
 | `volume_replaced` | Another volume claim has the name of the Job's own, as after a restore from a backup. The files may be in it. |
 
 **Fix.** Remove the cause, then press **Resume**: it tries again. A Job that
-still waits for a review has no plain Resume; approving it or continuing it
-with feedback tries again too. For `snapshot_store_unavailable`, check that the store answers from the
+still waits for a review has no plain Resume; continuing it with feedback tries
+again too. An approval does not: after the approval of a phase the Job is
+**Paused** and still held, until somebody presses **Resume** or opens its IDE.
+For `snapshot_store_unavailable`, check that the store answers from the
 orchestrator. For `workspace_start_failed`, after the attempt limit the Job's
 pod is gone, so look at the namespace's events, not at the pod:
 `kubectl -n srw get events --sort-by=.lastTimestamp` shows a full node, a
 quota, or an image that cannot be pulled. For `volume_missing` and
-`volume_replaced`, look for the claim before anybody presses **Resume**: see
+`volume_replaced`, look for the claim before anybody lets the Job continue: see
 [The storage of a workspace is gone or was replaced](#the-storage-of-a-workspace-is-gone-or-was-replaced).
 The Job can be cancelled while it is held.
 
