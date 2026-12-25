@@ -579,26 +579,34 @@ _KEEPS_A_WANTED_VM_SQL = (
     "THEN jsonb_set(context,'{vm,status}','null'::jsonb)"
 )
 
-#: The clean-ups of a Job's VM or disk that its Resume waits for.
-#: ``public_vm_delete``: a person deletes the disk. No other VM can take it, so the
-#: Job cannot go on before that delete is repeated and done, also one that waits.
-#: The others: the Job ended while its VM was replaced. The VM may still run, and
-#: the reaper finishes it by the record that a Resume would drop. Also of a Job that
-#: waits, when an older version has dropped that record: no next VM can start before.
-_RESUME_WAITS_FOR_CLEANUPS = (
-    "public_vm_delete",
-    "dispatcher_vm_recycle",
-    "legacy_vm_recovery_release",
+# A person deletes the VM or the disk of this Job, and that is not finished. The
+# Job's own end has the same source as a Delete of the VM, so that one counts only
+# with the note that the Delete writes with it (``job_vm_final_save``).
+_JOB_VM_DELETE_OPEN_SQL = (
+    "EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions by_person "
+    "WHERE by_person.owner_kind='job' AND by_person.owner_id=jobs.id "
+    "AND by_person.parent_admission_id IS NULL AND by_person.completed_at IS NULL "
+    "AND (by_person.source='public_vm_delete' "
+    "OR by_person.source='job_terminal_vm_release' AND COALESCE("
+    "jobs.context #>> '{vm,deleted_by_person}', "
+    "jobs.context #>> '{vm,stop_without_guest,deleted_by_person}') IS NOT NULL))"
 )
-# One of them is open, or an agent of a cancelled Job still works in the VM: a
-# second one would write in it beside the first. Read it with the Job's row locked:
-# they are admitted under that lock.
+#: The other clean-ups of a Job's VM or disk that its Resume waits for: the Job ended
+#: while its VM was replaced. The VM may still run, and the reaper finishes it by the
+#: record that a Resume would drop. Also of a Job that waits, when an older version
+#: has dropped that record: no next VM can start before.
+_RESUME_WAITS_FOR_CLEANUPS = ("dispatcher_vm_recycle", "legacy_vm_recovery_release")
+# One of them is open, or a person's delete: no other VM can take that disk, so the
+# Job cannot go on before the delete is repeated and done, also one that waits. Or an
+# agent of a cancelled Job still works in the VM: a second one would write in it
+# beside the first. Read it with the Job's row locked: they are admitted under that
+# lock.
 _ENDED_JOB_VM_CLEANUP_OPEN_SQL = (
-    "(EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
+    f"({_JOB_VM_DELETE_OPEN_SQL} "
+    "OR EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
     "WHERE vm_cleanup.owner_kind='job' AND vm_cleanup.owner_id=jobs.id "
     f"AND vm_cleanup.source IN ({', '.join(map(repr, _RESUME_WAITS_FOR_CLEANUPS))}) "
-    "AND (vm_cleanup.source='public_vm_delete' "
-    "OR jobs.status::text IN ('completed', 'failed', 'cancelled') "
+    "AND (jobs.status::text IN ('completed', 'failed', 'cancelled') "
     "OR jobs.context->'vm'->>'provision_generation' IS NULL) "
     "AND vm_cleanup.parent_admission_id IS NULL "
     "AND vm_cleanup.completed_at IS NULL) "
@@ -15743,22 +15751,11 @@ class PostgresDB:
     async def job_vm_delete_open(self, job_id: str) -> bool:
         """Whether a person's Delete of this Job has begun with its VM or disk and
         is not finished.
-
-        The Job's end has the same source as a Delete, so that one counts only with
-        the Delete's note in the VM's record.
         """
         async with self.acquire() as conn:
             return bool(
                 await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a "
-                    "JOIN jobs j ON j.id=a.owner_id "
-                    "WHERE a.owner_kind='job' AND a.owner_id=$1::uuid "
-                    "AND a.parent_admission_id IS NULL AND a.completed_at IS NULL "
-                    "AND (a.source='public_vm_delete' "
-                    "OR (a.source='job_terminal_vm_release' AND COALESCE("
-                    "j.context #>> '{vm,deleted_by_person}', "
-                    "j.context #>> '{vm,stop_without_guest,deleted_by_person}') "
-                    "IS NOT NULL)))",
+                    f"SELECT {_JOB_VM_DELETE_OPEN_SQL} FROM jobs WHERE id=$1::uuid",
                     UUID(job_id),
                 )
             )
@@ -15777,9 +15774,9 @@ class PostgresDB:
 
     async def ended_job_vm_cleanup_open(self, job_id: str) -> bool:
         """Whether a clean-up of this ended Job's VM or disk is still open, or one of a
-        Job that waits: a person's delete of its disk, or of a VM it has no record of.
+        Job that waits: a person's delete, or that of a VM it has no record of.
 
-        Then its Resume is refused, see ``_RESUME_WAITS_FOR_CLEANUPS``.
+        Then its Resume is refused, see ``_ENDED_JOB_VM_CLEANUP_OPEN_SQL``.
         """
         async with self.acquire() as conn:
             return bool(

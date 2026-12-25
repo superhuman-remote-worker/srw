@@ -17,7 +17,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-import asyncpg
 import pytest
 from fastapi import HTTPException
 
@@ -2998,23 +2997,37 @@ async def test_a_job_whose_delete_counted_a_removed_node_does_not_go_on(
 
 
 @pytest.mark.asyncio
-async def test_a_job_that_goes_on_after_a_refused_delete_loses_the_mark(
-    db, monkeypatch
-):
-    """In the write of the Resume itself: nothing has to look at the VM first."""
+async def test_a_job_does_not_go_on_while_its_delete_is_open(db, monkeypatch):
+    """Only the record of its VM can finish that, and a Resume would drop it."""
     owner, *_, controller, _manager, _reconciler, _control, click = await _clicked(
         db, monkeypatch
     )
     controller.accepts = False
     await click()
-    before = await _marker(db, owner)
-    assert before["deleted_by_person"]
+    before = await _vm(db, owner)
+    assert before["stop_without_guest"]["deleted_by_person"]
+
+    assert not await db.shed_workspace_context(str(owner), "vm")
+    assert not await db.queue_job_for_resume(str(owner), {"note": "goes on"})
+
+    assert await _vm(db, owner) == before
+    assert (await db.get_job(str(owner)))["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_job_that_goes_on_loses_the_mark_of_a_delete(db, monkeypatch):
+    """In the write of the Resume itself: nothing has to look at the VM first. That
+    clean-up is not open any more, and something else kept the Job."""
+    owner, *_ = await _unreachable(db, monkeypatch)
+    await _set_status(db, owner, "completed")
+    marker = {"sent_at": 1.0, "deleted_by_person": str(uuid4())}
+    await _set_vm(db, owner, deleted_by_person="none", stop_without_guest=marker)
 
     assert await db.queue_job_for_resume(str(owner), {"note": "goes on"})
 
-    assert await _marker(db, owner) == {
-        key: value for key, value in before.items() if key != "deleted_by_person"
-    }
+    vm = await _vm(db, owner)
+    assert vm["stop_without_guest"] == {"sent_at": 1.0}
+    assert "deleted_by_person" not in vm
     context = (await db.get_job(str(owner)))["context"]
     context = json.loads(context) if isinstance(context, str) else context
     assert context["note"] == "goes on"
@@ -3025,9 +3038,9 @@ async def test_a_job_that_goes_on_after_a_refused_delete_loses_the_mark(
 async def test_a_resume_by_a_person_is_refused_after_a_refused_delete(
     db, monkeypatch, tmp_path, owns_disk
 ):
-    """The database refuses to take the record of a VM away that may still run.
+    """Its VM may still run, and only the VM's record can finish the Delete.
 
-    So the Job stays as it is, and its Delete can still finish.
+    So the Job stays as it is, and the person is told what to do.
     """
     from orchestrator.services import job_workspace_runtime
     from tests.test_job_control_operations import _operations
@@ -3060,9 +3073,11 @@ async def test_a_resume_by_a_person_is_refused_after_a_refused_delete(
     )
     job = {**await db.get_job(str(owner)), "execution_harness_adapter": None}
 
-    with pytest.raises(asyncpg.CheckViolationError, match="process-zero"):
+    with pytest.raises(HTTPException) as refused:
         await operations.resume_job_internal(str(owner), user=None, job=job)
 
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "job_disk_being_deleted"
     assert await _vm(db, owner) == before
     assert (await db.get_job(str(owner)))["status"] == "failed"
     await click()

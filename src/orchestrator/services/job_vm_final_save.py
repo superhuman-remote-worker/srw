@@ -741,11 +741,29 @@ class _End:
                 permit = await acquire_vm_cleanup_permit(
                     self.recovery_store, **asked, _conn=conn
                 )
+                if permit.allowed and by_person and purge_disk:
+                    # With the clean-up: only the note says that it is a Delete, and
+                    # so refuses a Resume.
+                    await self._note_the_delete(conn)
             if permit.reason != "workspace_cleanup_already_admitted":
                 return permit
-            # That one is open, so there is no Resume. One that an older version left
-            # is taken over in a transaction of its own.
+            # One that an older version left is taken over in a transaction of its own.
         return await acquire_vm_cleanup_permit(self.recovery_store, **asked)
+
+    async def _note_the_delete(self, conn: Any) -> None:
+        context = _object(
+            await conn.fetchval(
+                "SELECT context FROM jobs WHERE id=$1 FOR UPDATE", UUID(self.job_id)
+            )
+        )
+        await conn.execute(
+            "UPDATE jobs SET context=jsonb_set(context,'{vm,deleted_by_person}',"
+            "to_jsonb($2::text)),updated_at=CURRENT_TIMESTAMP "
+            "WHERE id=$1 AND context #>> '{vm,provision_generation}'=$3",
+            UUID(self.job_id),
+            claim_digest(context) or "none",
+            self.identity.provision_generation,
+        )
 
     async def later(self, before: Mapping[str, Any], why: str) -> JobVMSaveDue:
         """The usual pause for something that is no failed save. ``before`` is
@@ -967,7 +985,8 @@ async def free_ended_job_vm(
     ):
         raise RuntimeError("terminal Job VM cleanup admission changed")
     if by_person and not keep:
-        # The background finishes this Delete if it is not done now.
+        # The background finishes this Delete if it is not done now. On the pinned lane
+        # the note is there already, except for a clean-up that was taken over.
         await end.note({"deleted_by_person": claim_digest(context) or "none"})
     return await _release_admitted_vm(
         end, cleanup, context, keep=keep, by_person=by_person, saved_elsewhere=keep_disk

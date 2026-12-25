@@ -191,7 +191,7 @@ class AsItWas:
 
     async def check(self, conn: Any, disk: str | None = None) -> None:
         """Refuse when the Job was resumed since. Until the caller commits it cannot
-        be, and an admitted clean-up refuses a Resume."""
+        be, and then the Delete's clean-up refuses a Resume."""
         job_id = UUID(str(self.job["id"]))
         await _lock(conn, job_id, disk)
         await conn.fetchrow(

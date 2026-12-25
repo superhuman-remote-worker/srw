@@ -22,6 +22,7 @@ import pytest
 from kubernetes.client.exceptions import ApiException
 
 from orchestrator.security.vm_guest import VmGuestIdentity
+from orchestrator.services import job_vm_final_save
 from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services.job_vm_without_charge import JobVMWithoutCharge
 from orchestrator.services.lifecycle.reconciler import InstanceLifecycleReconciler
@@ -606,6 +607,60 @@ async def test_a_resume_while_a_pinned_job_is_cleaned_up_wins(
     assert (job.disk_uid, job.vm_there) == (disk, left == "vm")
     assert not await job.open_clean_ups()
     assert await checkpoint_row_counts(db, UUID(job.owner)) != (0, 0, 0)
+
+
+@pytest.mark.asyncio
+@INSTALLATION
+@pytest.mark.parametrize("status", ["paused", "failed"])
+@pytest.mark.parametrize("guest", ["answers", "silent"])
+async def test_a_resume_is_refused_once_the_delete_has_the_vm(
+    db, made, tmp_path, lasting, status, guest
+):
+    """Its disk goes with that clean-up, and only the VM's record can finish it."""
+    job = await made("pinned", lasting)
+    await job.gets_a_vm()
+    if guest == "answers":
+        await job.its_vm_was_reached()
+    await db.execute("UPDATE jobs SET status=$1::text", status)
+    assert (await job.answer())[0] == 503
+    assert "job_terminal_vm_release" in await job.open_clean_ups()
+    before = await job.as_it_is()
+
+    answered, detail = await job.resume(tmp_path)
+
+    assert (answered, detail["code"]) == (409, "job_disk_being_deleted")
+    text = {"queued_feedback": "one more page"}
+    assert not await db.queue_job_for_resume(job.owner, text)
+    assert not await db.shed_workspace_context(job.owner, "vm")
+    assert await job.as_it_is() == before
+    await job.deletes()
+
+
+@pytest.mark.asyncio
+@INSTALLATION
+@pytest.mark.parametrize("status", ["paused", "failed"])
+async def test_no_resume_comes_between_the_clean_up_and_its_note(
+    db, made, monkeypatch, lasting, status
+):
+    """The clean-up of a Delete has the source of a Job's own end. The note tells
+    them apart, so it is there from the same moment."""
+    job = await made("pinned", lasting)
+    await job.gets_a_vm()
+    await job.its_vm_was_reached()
+    await db.execute("UPDATE jobs SET status=$1::text", status)
+    admit, resumes = job_vm_final_save._End.admit, []
+
+    async def and_a_resume(self, **asked):
+        permit = await admit(self, **asked)
+        text = {"queued_feedback": "one more page"}
+        resumes.append(await db.queue_job_for_resume(job.owner, text))
+        return permit
+
+    monkeypatch.setattr(job_vm_final_save._End, "admit", and_a_resume)
+
+    await job.deletes()
+
+    assert resumes and not any(resumes)
 
 
 # --- a Resume beside a VM that was never ready -------------------------------
