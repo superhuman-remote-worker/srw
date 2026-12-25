@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -489,7 +490,8 @@ async def test_a_folder_that_cannot_be_written_does_not_count_as_checked_out(
     try:
         with pytest.raises(RuntimeError, match="could not be checked out"):
             await Setup(monkeypatch, home, remote).run()
-        assert (home / MARKER).read_text() == ""
+        head = git(home, "rev-parse", "HEAD")
+        assert (home / MARKER).read_text() == f"{head}refs/heads/{BRANCH}\n"
     finally:
         (home / "docs").chmod(0o755)
 
@@ -527,6 +529,10 @@ def link(home):
     (home / "plan.md").symlink_to("nowhere")
 
 
+def a_file_somebody_shortened(home):
+    (home / "plan.md").write_text("plan, sec")
+
+
 def a_folder_with_one_new_file(home):
     folder_for_a_file(home)
     (home / "plan.md/b.txt").write_text("plan, first\n")
@@ -552,6 +558,7 @@ def folder_for_a_file(home):
         (folder_for_a_file, "plan.md/a.txt"),
         (a_folder_with_one_new_file, "plan.md/a.txt"),
         (link, "plan.md"),
+        (a_file_somebody_shortened, "plan.md"),
     ],
 )
 async def test_every_kind_of_file_in_the_way_is_refused(
@@ -1007,9 +1014,14 @@ async def test_a_checkout_waits_for_the_command_an_earlier_agent_left_running(
 
 @pytest.mark.asyncio
 async def test_a_damaged_clone_is_no_repository_without_a_commit(
-    tmp_path, monkeypatch, remote, home
+    tmp_path, monkeypatch, work, remote, home
 ):
     """Taken for one, the next commit would delete every file of the job."""
+    long = "a line of the job\n" * 500
+    (work / "long.txt").write_text(long)
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "a long file")
+    git(work, "push", "-q", "origin", BRANCH)
     await die_in_the_checkout(tmp_path, monkeypatch, home, remote)
     (home / ".git/refs/heads" / BRANCH).write_text("")
 
@@ -1021,10 +1033,11 @@ async def test_a_damaged_clone_is_no_repository_without_a_commit(
     assert "delete the folder .git and the file .srw_seeded" in str(refused.value)
     shutil.rmtree(home / ".git")
     (home / ".srw_seeded").unlink()
-    # Git may have cut this one short, on a full disk for example.
-    (home / "result.txt").write_text("wo")
+    # Git may have cut this one short: a full disk ends a file at a block.
+    (home / "long.txt").write_text(long[:4096])
     await Setup(monkeypatch, home, remote).run()
     assert_goes_on_from_git(home)
+    assert (home / "long.txt").read_text() == long
 
 
 @pytest.mark.asyncio
@@ -1042,6 +1055,139 @@ async def test_a_file_that_is_staged_in_half_a_checkout_does_not_finish_it(
 
     assert_goes_on_from_git(home)
     assert (home / "notes.txt").read_text() == "somebody's\n"
+
+
+def commit_a_file(home):
+    (home / "plan.md").write_text("somebody's plan\n")
+    git(home, "add", "plan.md")
+    git(home, "commit", "-q", "-m", "my plan")
+
+
+def commit_nothing(home):
+    git(home, "commit", "-q", "--allow-empty", "-m", "nothing")
+
+
+def commit_and_push(home):
+    """What "Sync" in the IDE does: the upstream is no witness any more."""
+    commit_a_file(home)
+    git(home, "push", "-q", "origin", f"HEAD:{BRANCH}")
+    assert git(home, "rev-parse", "HEAD") == git(home, "rev-parse", "@{u}")
+
+
+def commit_without_an_upstream(home):
+    git(home, "branch", "--unset-upstream")
+    commit_a_file(home)
+
+
+def commit_and_leave_the_branch(home):
+    """HEAD is where it was, and the job's own branch is not."""
+    git(home, "branch", "other")
+    commit_a_file(home)
+    git(home, "symbolic-ref", "HEAD", "refs/heads/other")
+
+
+@pytest.mark.asyncio
+@IN_A_PROJECT
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write everywhere")
+@pytest.mark.parametrize(
+    "act",
+    [
+        commit_a_file,
+        commit_nothing,
+        commit_and_push,
+        commit_without_an_upstream,
+        commit_and_leave_the_branch,
+    ],
+)
+async def test_a_commit_in_half_a_checkout_is_neither_taken_for_whole_nor_lost(
+    monkeypatch, work, remote, library, home, project, act
+):
+    """The commit has only the files that somebody staged, so for Git all the
+    others are deleted, and the next push would delete them on the branch."""
+    (work / "docs").mkdir()
+    (work / "docs/a.md").write_text("a\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "docs")
+    git(work, "push", "-q", "origin", BRANCH)
+    (home / "docs").mkdir(mode=0o555)
+
+    async def resume():
+        await Setup(
+            monkeypatch, home, remote, library=library if project else None
+        ).run()
+
+    with pytest.raises(RuntimeError, match="could not be checked out"):
+        await resume()
+    (home / "docs").chmod(0o755)
+    act(home)
+    commit = git(home, "rev-parse", BRANCH)
+    before = files_in(home)
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="somebody committed") as refused:
+            await resume()
+        assert git(home, "rev-parse", BRANCH) == commit
+        assert files_in(home) == before and (home / MARKER).exists()
+
+    # What a person can do, word for word, and that it works.
+    advice = re.search(r"run: (git .+)\. Then resume", str(refused.value))[1]
+    subprocess.run(["sh", "-c", advice], cwd=home, check=True)
+    await resume()
+
+    assert_goes_on_from_git(home)
+    assert (home / "docs/a.md").read_text() == "a\n"
+    assert git(home, "rev-parse", "my-commit") == commit
+
+
+@pytest.mark.asyncio
+async def test_half_a_checkout_is_finished_without_an_upstream(
+    tmp_path, monkeypatch, remote, home
+):
+    """The clone wrote down which commit it is, so nothing else is asked."""
+    await die_in_the_checkout(tmp_path, monkeypatch, home, remote)
+    git(home, "branch", "--unset-upstream")
+
+    await Setup(monkeypatch, home, remote).run()
+
+    assert_goes_on_from_git(home)
+
+
+@pytest.mark.asyncio
+async def test_without_a_note_of_the_commit_half_a_checkout_is_refused(
+    tmp_path, monkeypatch, remote, home
+):
+    await die_in_the_checkout(tmp_path, monkeypatch, home, remote)
+    (home / MARKER).write_text("")
+
+    with pytest.raises(RuntimeError, match="could not be checked out"):
+        await Setup(monkeypatch, home, remote).run()
+
+    assert (home / MARKER).read_text() == "" and not (home / "result.txt").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [False, True], ids=["left", "in-use"])
+async def test_a_lock_that_was_left_goes_away_before_the_job_goes_on(
+    monkeypatch, remote, home, running
+):
+    """Killed in a Git command between the checkout and the end of the setup."""
+    await Setup(monkeypatch, home, remote).run()
+    (home / MARKER).write_text("done\n")
+    lock = home / ".git/index.lock"
+    lock.write_text("")
+    somebody = running and subprocess.Popen(
+        ["git", "cat-file", "--batch"], cwd=home, stdin=subprocess.PIPE
+    )
+    try:
+        await Setup(monkeypatch, home, remote).run()
+        assert lock.exists() == running
+    finally:
+        if somebody:
+            somebody.communicate()
+
+    if not running:
+        git(home, "add", "-A")
+        assert_goes_on_from_git(home)
 
 
 def full_disk(tmp_path) -> dict[str, str]:

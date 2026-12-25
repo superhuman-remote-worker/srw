@@ -44,15 +44,20 @@ _CLONE_POLL_INTERVAL_SECONDS = 10.0
 # Left in the ``.git`` of a workspace root that was cloned on a backend, from
 # the moment the ``.git`` is there until the caller has set the workspace up
 # (``WorkspaceManager.finish_setup``). A workspace that still has it was cut
-# off in between: the steps after the clone may be missing. While it is empty,
-# files are missing too; the command that has checked them all out writes a word
-# into it. An index is no sign of that: a person makes one by staging a file.
+# off in between: the steps after the clone may be missing. It holds the commit
+# and the branch that were cloned, and files are missing too, until the command
+# that has checked them all out writes "done" into it. Nothing else in the
+# ``.git`` is a sign of that: a person makes an index by staging a file, moves
+# HEAD by a commit, and the upstream too by a push.
 SETUP_UNFINISHED = ".git/srw-setup-unfinished"
 
 # How many files in the way of a clone the refusal names.
 _FILES_NAMED = 10
 _IN_THE_WAY = re.compile(r"^srw-in-the-way: (.+)$", re.MULTILINE)
 _REPLACED = re.compile(r"^srw-replaced: (.+)$", re.MULTILINE)
+_HEAD_MOVED = re.compile(
+    r"^srw-head-moved-from: ([0-9a-f]{12})[0-9a-f]* (refs/heads/.+)$", re.MULTILINE
+)
 
 
 def _named(files: Sequence[str]) -> str:
@@ -65,13 +70,13 @@ def _named(files: Sequence[str]) -> str:
 # before anything else, so that the next try cannot take the refusal for a
 # checkout that was cut off. A file (a link by its target) whose content the
 # repository has is deleted and named, because no content is lost with it, and
-# Git tries again. So is an empty one, and the beginning of HEAD's version: a
-# full disk cuts files short.
+# Git tries again. So is an empty one, and the beginning of HEAD's version that
+# ends at a block of 4096 bytes: a full disk cuts files short like that.
 # ``git checkout`` ends with 0 also when it could not write a file, so one with
 # an error does not count as done.
 _CHECKOUT = r"""
 ( cd @TARGET || exit 1; b=@CLONE;
-@NO_COMMIT && echo done > @MARK && exit 0;
+[ "$(cat @MARK)" = done ] && exit 0;
 while :; do
   out=$(LC_ALL=C git checkout -q --no-overwrite-ignore 2>&1)
     && case "$out" in *"error: "*) false;; esac
@@ -95,9 +100,10 @@ while :; do
       && git cat-file --batch-check < "$b/blobs" | paste -d " " - "$b/files"
          | sed "/^[0-9a-f]* blob [0-9]* /d; s|^[^/]*/||" > "$b/unknown"
       && while IFS= read -r f; do
-           [ -f "./$f" ] && [ ! -L "./$f" ]
+           [ -f "./$f" ] && [ ! -L "./$f" ] && n=$(stat -c %s -- "./$f")
+             && [ $((n % 4096)) = 0 ]
              && git cat-file blob "HEAD:$f" 2>/dev/null
-                | head -c "$(stat -c %s -- "./$f")" | cmp -s - "./$f"
+                | head -c "$n" | cmp -s - "./$f"
              || printf "%s\n" "$f";
          done < "$b/unknown" > "$b/left"
     ) && [ -s "$b/files" ] && [ ! -s "$b/left" ];
@@ -115,6 +121,19 @@ while :; do
   sed "s/^/srw-in-the-way: /" "$b/left" | head -n @NAMED > "$b/refused";
   cat "$b/refused"; exit 1;
 done )
+"""
+
+# See ``GitManager.complete_checkout``. A lock that a killed Git left would stop
+# every later one; it stays while a Git process works in the root.
+_COMPLETE_CHECKOUT = r"""
+( cd @TARGET || exit 1; root=$(pwd -P);
+( for f in $(grep -lx git /proc/[0-9]*/comm 2>/dev/null); do
+    case "$(readlink -- "${f%comm}cwd")/" in "$root"/*) exit 1;; esac;
+  done ) && rm -f -- .git/index.lock;
+set -- $(cat @MARK); [ "$1" = done ] && exit 0;
+now="$(git rev-parse --verify HEAD) $(git rev-parse --verify "$2")" || exit 1;
+[ "$now" = "$1 $1" ] || { echo "srw-head-moved-from: $1 $2"; exit 1; };
+rm -f -- .git/index; git reset -q --hard && echo done > @MARK )
 """
 
 # Fixed markers from shell_manager's STILL_RUNNING_*/COLLIDING_COMMAND
@@ -147,6 +166,21 @@ class FilesInTheWay(RuntimeError):
             f"{writer} would write over files that are in the workspace: "
             f"{_named(files)}. No file was lost. Move them away in the IDE or a "
             "shell, then resume the job."
+        )
+
+
+class HeadMoved(RuntimeError):
+    """Somebody committed before every file of the clone was there."""
+
+    def __init__(self, commit: str, branch: str):
+        super().__init__(
+            "The clone of the job's repository was cut off before all its files "
+            "were there, and then somebody committed in the workspace or switched "
+            "to another commit. For Git the missing files are deleted now, so the "
+            "job did not go on. No file was lost. In a shell in the workspace, "
+            f"run: git symbolic-ref HEAD {shlex.quote(branch)} "
+            f"&& git branch my-commit && git reset --soft {commit}. Then resume "
+            "the job. Your commit stays on the branch my-commit."
         )
 
 
@@ -1940,7 +1974,10 @@ class GitManager:
             "and is not an empty directory. >&2; false; "
             f"else rm -rf -- {beside} "
             f"&& {clone} "
-            f"&& : > {beside}/{SETUP_UNFINISHED} "
+            f"&& {{ {{ git -C {beside} rev-parse -q --verify HEAD "
+            f"&& {{ git -C {beside} symbolic-ref -q HEAD || :; }}; }} "
+            f"|| {{ {cls._no_commit_command(beside)} && echo done; }}; }} "
+            f"> {beside}/{SETUP_UNFINISHED} "
             f"&& mkdir -p -- {target} "
             f"&& mv -T -- {beside}/.git {target}/.git "
             f"&& rm -rf -- {beside} "
@@ -1954,11 +1991,13 @@ class GitManager:
         over one whose content the repository does not have. ``clone`` is the
         folder beside the root (both are quoted paths), free for its notes.
         """
-        script = _CHECKOUT.replace("@TARGET", target).replace("@CLONE", clone)
-        script = script.replace("@NO_COMMIT", cls._no_commit_command(target))
-        script = script.replace("@NAMED", str(_FILES_NAMED + 1))
-        script = script.replace("@MARK", SETUP_UNFINISHED)
-        # On one line, or the shell tab runs it as a script it cannot watch.
+        script = _CHECKOUT.replace("@CLONE", clone)
+        return cls._one_line(script.replace("@NAMED", str(_FILES_NAMED + 1)), target)
+
+    @staticmethod
+    def _one_line(script: str, target: str) -> str:
+        """On more lines the shell tab runs it as a script it cannot watch."""
+        script = script.replace("@TARGET", target).replace("@MARK", SETUP_UNFINISHED)
         return " ".join(line.strip() for line in script.strip().splitlines())
 
     @staticmethod
@@ -1980,20 +2019,17 @@ class GitManager:
 
         Only for a workspace that still has :data:`SETUP_UNFINISHED`: the last
         file of such a checkout may be cut short, so it writes over what is
-        there. Waits for a command that an earlier agent left running in the
-        tab. Returns whether the files are there now.
+        there. Without the index it keeps a file that only a person staged.
+        Waits for a command that an earlier agent left running in the tab.
+        Returns whether the files are there now.
+
+        Raises:
+            HeadMoved: HEAD or the branch that was cloned is at another commit.
+                Checked out now, the missing files would count as deleted.
+                Nothing was changed.
         """
         root = shlex.quote(self._backend.root.rstrip("/"))
-        mark = f"{root}/{SETUP_UNFINISHED}"
-        # Without the index, ``reset`` keeps a file that only a person staged.
-        # Alone it takes a HEAD it cannot read for an empty tree.
-        command = (
-            f"{{ [ -s {mark} ] "
-            f"|| {{ rm -f -- {root}/.git/index.lock {root}/.git/index; "
-            f"{{ {self._no_commit_command(root)} "
-            f"|| {{ git -C {root} rev-parse -q --verify HEAD >/dev/null "
-            f"&& git -C {root} reset -q --hard; }}; }} && echo done > {mark}; }}; }}"
-        )
+        command = self._one_line(_COMPLETE_CHECKOUT, root)
         deadline = time.monotonic() + _CLONE_WAIT_DEADLINE_SECONDS
         while True:
             output = self._backend.shell_run(
@@ -2007,6 +2043,8 @@ class GitManager:
         if output.startswith("Exit code: 0"):
             return True
         logger.warning(f"Could not check the workspace's files out: {output}")
+        if moved := _HEAD_MOVED.search(output):
+            raise HeadMoved(moved[1], moved[2])
         return False
 
     @staticmethod

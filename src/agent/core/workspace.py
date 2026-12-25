@@ -752,8 +752,9 @@ class WorkspaceManager:
         new clone, or an earlier one that was cut off and is finished now.
 
         None when it could not be cloned. Raises RuntimeError when the clone is
-        there and its files could not be checked out, and FilesInTheWay (see
-        :meth:`GitManager.clone`), which writes nothing.
+        there and its files could not be checked out (HeadMoved when somebody
+        committed in between), and FilesInTheWay (see :meth:`GitManager.clone`),
+        which writes nothing.
         """
         repo_url = str(self.config.git_remote_url)
         if not self.setup_unfinished:
