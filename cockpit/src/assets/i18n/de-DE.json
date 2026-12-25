@@ -1216,7 +1216,7 @@
       "rebuiltSavedCopy": "Eine gesicherte Kopie der alten Dateien liegt im Snapshot-Speicher. Sie wurde nicht zurückgespielt."
     },
     "ide": {
-      "fromGit": "Aus dem Git-Repository geöffnet. Nicht committete Dateien fehlen."
+      "fromGit": "Aus dem Git-Repository geöffnet. Nicht gepushte Dateien fehlen."
     },
     "delegationChildren": "{{count}} Unteraufträge",
     "promote": {

@@ -41,6 +41,7 @@ import {JobResultContentService} from './job-result-content.service';
 import {JobResultDeskComponent} from './job-result-desk.component';
 import {JobResultTaskComponent} from './job-result-task.component';
 import {
+  cannotStart,
   checkCounts,
   codeSpans,
   DeskItem,
@@ -68,7 +69,7 @@ import {
   workspaceContractWarns as warnsForWorkspaceContract,
 } from '../../core/util/workspace-contract-presentation';
 import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
-import {jobRunsInVm, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
+import {jobRunsInVm, waitsForLastVolume, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {jobHeading} from '../../core/util/job-name';
 import {
@@ -310,7 +311,9 @@ export function deliverableFilePath(deliverable: string): string | null {
                 }
                 @if (phase() !== 'waiting' && !holdUnknown()) {
                   <app-badge [tone]="jobStatusTone(effectiveJobStatus(job()!))" size="sm">
-                    @if (queued()) {
+                    @if (waitsForStorage()) {
+                      {{ 'jobs.lifecycle.state.waking' | transloco }}
+                    } @else if (queued()) {
                       {{ 'jobResult.queued' | transloco }}
                     } @else if (jobStatusLabelKey(effectiveJobStatus(job()!)); as statusKey) {
                       {{ statusKey | transloco }}
@@ -366,7 +369,9 @@ export function deliverableFilePath(deliverable: string): string | null {
                   <app-icon class="verdict-mark" size="lg">{{ verdictIcon() }}</app-icon>
                   <div>
                     <h3 class="verdict-title">{{ verdictTitle() | transloco }}</h3>
-                    @if (reason().length) {
+                    @if (waitsForStorage()) {
+                      <p class="verdict-line" data-testid="result-waits">{{ 'jobs.lifecycle.reason.lastVolumeBusy' | transloco }}</p>
+                    } @else if (reason().length) {
                       <p class="verdict-line reason" data-testid="result-reason">@for (part of reason(); track $index) {@if (part.code) {<code>{{ part.text }}</code>} @else {{{ part.text }}}}</p>
                     }
                     @if (phase() === 'working' && sentFeedback(); as text) {
@@ -400,7 +405,9 @@ export function deliverableFilePath(deliverable: string): string | null {
                   <app-icon class="verdict-mark" size="lg">{{ underway() ? 'hourglass_empty' : failed() ? 'close' : 'remove' }}</app-icon>
                   <div>
                     <h3 class="verdict-title">{{ 'jobResult.none.' + (underway() ? 'title' : failed() ? 'titleFailed' : 'titleEnded') | transloco }}</h3>
-                    @if (reason().length) {
+                    @if (waitsForStorage()) {
+                      <p class="verdict-line" data-testid="result-waits">{{ 'jobs.lifecycle.reason.lastVolumeBusy' | transloco }}</p>
+                    } @else if (reason().length) {
                       <p class="verdict-line reason" data-testid="result-reason">@for (part of reason(); track $index) {@if (part.code) {<code>{{ part.text }}</code>} @else {{{ part.text }}}}</p>
                     } @else {
                       <p class="verdict-line">{{ (underway() ? 'jobResult.none.text' : 'jobResult.none.textEnded') | transloco }}</p>
@@ -1081,7 +1088,9 @@ export class JobReviewComponent {
   private readonly held = signal<boolean | null>(null);
   private readonly paused = computed(() => !!this.job() && effectiveJobStatus(this.job()) === 'paused');
   readonly holdUnknown = computed(() => this.paused() && this.held() === null);
-  readonly queued = computed(() => this.paused() && this.held() === false);
+  readonly queued = computed(() => this.paused() && this.held() === false && !cannotStart(this.job()));
+  /** What a resumed job waits for before an agent can take it. */
+  readonly waitsForStorage = computed(() => this.queued() && waitsForLastVolume(this.job()));
   /** A job that stopped can go on, by the rules of the jobs list. */
   readonly restartable = computed(() => canResumeFromJobsList(this.job()) && !this.queued() && !this.holdUnknown());
   readonly takesFeedback = computed(() => canResumeJob(this.job()));
@@ -1338,13 +1347,17 @@ export class JobReviewComponent {
   }
 
   /** An open page keeps up with a job that runs, up to the next result, and
-   *  with what a job that has not started waits for. */
+   *  with what a job that starts, or starts again, waits for. */
   private follow(): void {
     const job = this.job();
     if (!job || !this.underway() || document.hidden) return;
     this.api.getJob(job.id).subscribe((now) => {
       if (!now || this.job() !== job) return;
-      if (now.status === job.status && statedReason(now) === statedReason(job)) return;
+      if (
+        now.status === job.status &&
+        statedReason(now) === statedReason(job) &&
+        waitsForLastVolume(now) === waitsForLastVolume(job)
+      ) return;
       if (resultPhase(now.status) !== this.phase()) {
         // The message goes, and the way on beside it: whoever stood there is
         // taken to the top, where the new state is.

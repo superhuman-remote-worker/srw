@@ -31,6 +31,7 @@ import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.co
 import {
   JobDetailPanelComponent,
   type JobDetailState,
+  pausedReason,
   waitingReason,
 } from './job-detail-panel.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -406,9 +407,9 @@ export type {JobCloudAction};
                         {{ 'jobs.failureReason' | transloco }}: {{ row.job.error_message }}
                       </div>
                     }
-                    @if (row.job.status === 'paused' && row.job.error_message && !row.job.vm_creation && !row.job.workspace_creation && !row.job.workspace_recovery) {
-                      <div class="job-error" [style.padding-left.px]="row.isChild ? 16 : 0" [title]="row.job.error_message">
-                        {{ 'jobs.detail.pausedReason' | transloco }}: {{ row.job.error_message }}
+                    @if (!row.job.workspace_creation && pausedReason(row.job); as paused) {
+                      <div class="job-error" [style.padding-left.px]="row.isChild ? 16 : 0" [title]="paused">
+                        {{ 'jobs.detail.pausedReason' | transloco }}: {{ paused }}
                       </div>
                     }
                     @if (!row.job.workspace_creation && waitingReason(row.job); as waiting) {
@@ -1263,6 +1264,7 @@ export type {JobCloudAction};
 export class JobListComponent implements OnInit, OnDestroy {
   readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
   readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
+  readonly pausedReason = pausedReason;
   readonly waitingReason = waitingReason;
   private readonly api = inject(ApiService);
   private readonly liveSessionService = inject(LiveSessionService);

@@ -361,7 +361,7 @@ describe('workspace rebuilt from Git', () => {
       workspace_restored_at: '2026-12-07T10:00:00Z',
     }));
     expect(text).toContain('Workspace rebuilt from Git on');
-    expect(text).toContain('Files that were never pushed were not kept.');
+    expect(text).toContain('Files that were never pushed were not carried over.');
     const time = formatDate('2026-12-07T10:00:00Z', 'short', 'en-US').replace(/\s+/g, ' ');
     expect(text).toContain(`Workspace rebuilt from Git on ${time}.`);
   });
@@ -398,7 +398,15 @@ describe('workspace rebuilt from Git', () => {
       workspace_restored_at: '2026-12-07T10:00:00Z',
     }));
     expect(text).not.toContain('Workspace rebuilt from Git on');
-    expect(text).not.toContain('Files that were never pushed were not kept.');
+    expect(text).not.toContain('Files that were never pushed were not carried over.');
+  });
+
+  it.each([['en', en], ['de-DE', de]])('says the same of the IDE that opened from Git (%s)', (_lang, {jobs}) => {
+    expect(jobs.lifecycle.rebuiltFromGit).toMatch(/pushed|gepusht/);
+    expect(jobs.ide.fromGit).toMatch(/pushed|gepusht/);
+    expect(jobs.ide.fromGit).not.toMatch(/commit/);
+    // The next sentence may be that a copy was saved.
+    expect(jobs.lifecycle.rebuiltFromGit).not.toMatch(/not kept/);
   });
 
   it('shows the line beside the lifecycle block, not inside it', () => {
@@ -626,6 +634,13 @@ describe('paused reason', () => {
     expect(pausedReason({status: 'failed', error_message: reason})).toBeNull();
     expect(pausedReason({status: 'processing', error_message: reason})).toBeNull();
     expect(pausedReason(null)).toBeNull();
+    // From before the Resume: the job starts by itself, and its lifecycle says when.
+    expect(pausedReason({
+      status: 'paused', error_message: reason, workspace_lifecycle: {state: 'waking', reason_code: 'last_volume_busy'},
+    })).toBeNull();
+    expect(pausedReason({
+      status: 'paused', error_message: reason, workspace_lifecycle: {state: 'wake_held', reason_code: 'restore_failed'},
+    })).toBe(reason);
   });
 
   it('defers to the VM-creation and workspace recovery blocks', () => {

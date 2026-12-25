@@ -29,6 +29,16 @@ export function workspaceLifecycleReasonKey(reason: string): string {
 }
 
 /**
+ * Whether a resumed job waits until the storage of its last run is free. It then
+ * starts by itself, and its `error_message` is from before the Resume.
+ */
+export function waitsForLastVolume(
+  job: {workspace_lifecycle?: WorkspaceLifecycleView | null} | null | undefined,
+): boolean {
+  return job?.workspace_lifecycle?.reason_code === 'last_volume_busy';
+}
+
+/**
  * Whether the workspace waits for storage that is gone or was replaced:
  * nothing starts then, whatever the state says, until a person finds it.
  */

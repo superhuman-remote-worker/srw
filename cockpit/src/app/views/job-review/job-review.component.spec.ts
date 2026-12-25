@@ -1298,6 +1298,36 @@ describe('JobReviewComponent delivery section', () => {
     expect(root.querySelector('[data-testid="result-reason"]')).toBeNull();
   });
 
+  it('says that a resumed job waits for the storage of its last run, not for an agent', async () => {
+    vi.useFakeTimers();
+    try {
+      // The old error is still on the row: a Resume does not remove it.
+      const resumed = {status: 'paused', error_message: 'The model cannot be used.'} as const;
+      const root = await render({}, null, undefined, resumed);
+      const badge = () => root.querySelector('.byline app-badge')!.textContent!.trim();
+      expect(badge()).toBe(en.jobResult.queued);
+
+      api['getJob'].mockReturnValue(of(reviewJob({}, {
+        ...resumed, workspace_lifecycle: {state: 'waking', reason_code: 'last_volume_busy'},
+      })));
+      vi.advanceTimersByTime(8_000);
+      fixture.detectChanges();
+      expect(badge()).toBe(en.jobs.lifecycle.state.waking);
+      expect(root.querySelector('[data-testid="result-waits"]')?.textContent).toBe(en.jobs.lifecycle.reason.lastVolumeBusy);
+      expect(root.textContent).not.toContain('The model cannot be used.');
+      expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows a resumed job that cannot start as paused, with the reason', async () => {
+    const why = "This job can't start: SRW can't confirm whether the disk of its last VM was kept or deleted. An operator has to look at it.";
+    const root = await render({}, null, undefined, {status: 'paused', error_message: why});
+    expect(root.querySelector('.byline app-badge')!.textContent).not.toContain(en.jobResult.queued);
+    expect(root.querySelector('[data-testid="result-reason"]')?.textContent).toBe(why);
+  });
+
   it('offers no way on for a job that cannot be resumed', async () => {
     const root = await render(undefined, OPEN_STATUS, undefined, {
       status: 'failed', completion_outcome_kind: 'blocked_undelivered',
@@ -1700,7 +1730,7 @@ describe('JobReviewComponent delivery section', () => {
         expect(opened).toHaveBeenCalledWith('u', '_blank');
         expect(fixture.componentInstance.resultMessage()).toBe(en.jobs.ide.fromGit);
         expect(fixture.componentInstance.resultMessage())
-          .toBe('Opened from the Git repository. Files that were never committed are missing.');
+          .toBe('Opened from the Git repository. Files that were never pushed are missing.');
         expect(fixture.componentInstance.resultIsError()).toBe(false);
       } finally {
         opened.mockRestore();
