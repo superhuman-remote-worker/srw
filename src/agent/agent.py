@@ -4142,6 +4142,7 @@ class UniversalAgent:
             ManagedRepositoryMaterializationError,
             materialize_managed_repository_credentials,
             repository_url_has_credentials,
+            runtime_project_repositories,
         )
         from urllib.parse import urlparse
 
@@ -4179,33 +4180,11 @@ class UniversalAgent:
                         "managed_repository_transport_mismatch"
                     )
                 metadata["git_remote_url"] = runtime_repository_urls[primary_name]
-        rendered_repositories: list[dict[str, Any]] = []
-        for raw_repository in metadata.get("repositories") or []:
-            repository = dict(raw_repository)
-            repo_url = repository.get("repo_url")
-            if repository.get("is_managed") and repository_url_has_credentials(
-                repo_url
-            ):
-                raise ManagedRepositoryMaterializationError(
-                    "credentialed_managed_repository_url_refused"
-                )
-            if repository.get("is_managed"):
-                repo_name = str(repository.get("name") or "")
-                role = str(repository.get("role") or "")
-                runtime_url = runtime_repository_urls.get(repo_name)
-                if runtime_url is not None:
-                    repository["repo_url"] = runtime_url
-                elif role not in {"knowledge", "jobs"}:
-                    # Source/reference repositories are cloned into the agent
-                    # workspace, so a managed row without its exact scoped
-                    # runtime authority must fail closed. Knowledge and the
-                    # project jobs ledger are server-side planes that
-                    # WorkspaceManager deliberately does not clone.
-                    raise ManagedRepositoryMaterializationError(
-                        "managed_repository_transport_mismatch"
-                    )
-                repository["credentials"] = None
-            rendered_repositories.append(repository)
+        rendered_repositories = runtime_project_repositories(
+            metadata.get("repositories"),
+            runtime_repository_urls,
+            clones=bool(getattr(workspace_backend, "supports_shell", False)),
+        )
         if rendered_repositories:
             metadata["repositories"] = rendered_repositories
 

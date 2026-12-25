@@ -8,7 +8,6 @@ pre-E1 S1/S2 output — that gate deliberately does not apply here.
 
 from __future__ import annotations
 
-import json
 import inspect
 from datetime import datetime, timedelta, timezone
 from typing import get_args
@@ -664,10 +663,7 @@ async def test_virtual_job_files_do_not_claim_a_git_revision(tool, upgraded):
             200,
             json={
                 "id": JOB_ID,
-                # The API answers the context as JSON text.
-                "context": json.dumps(
-                    {"workspace_container": {"state": "released"}} if upgraded else {}
-                ),
+                "file_source": "git" if upgraded else "storage",
                 "workspace_contract": {
                     "assigned_backend": "virtual",
                     "effective_backend": "virtual",

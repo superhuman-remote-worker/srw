@@ -1160,7 +1160,8 @@ If an endpoint behaves differently from this page or the reference, please
 binary sizes count bytes. Listings keep `{name, path, type, size}` entries.
 The existing job access and project scope rules apply to both routes.
 
-The job's workspace selects the source. A virtual job reads current files
+The job's workspace selects the source; the job's `file_source` names it
+(`storage` or `git`). A virtual job reads current files
 from object storage. A job with Git reads its last pushed commit. A job that
 upgraded from virtual to a container keeps the Git view, including the files
 copied into the container. Git jobs accept `ref` as before; virtual jobs

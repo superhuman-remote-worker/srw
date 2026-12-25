@@ -608,3 +608,27 @@ class TestRedactJobWorkspaceAuthority:
         assert "private-sandbox" not in rendered
         assert "/run/private" not in rendered
         assert "SHA256:" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("assigned", "records", "source"),
+    [
+        ("virtual", {}, "storage"),
+        ("virtual", {"workspace_container": {"state": "released"}}, "git"),
+        ("virtual", {"vm": {"name": "vm-1"}}, "git"),
+        ("sandbox", {}, "git"),
+    ],
+)
+def test_a_job_says_where_its_files_come_from(assigned, records, source):
+    """As the file route decides, without the records it decides on."""
+    contract = {
+        "version": 1,
+        "assigned_backend": assigned,
+        "assignment_source": "request",
+        "requested_backend": assigned,
+    }
+    out = jobs_composition.redact_job_config_override(
+        {"id": "j", "context": {"_workspace_contract": contract, **records}}
+    )
+    assert out["file_source"] == source
+    assert not {"workspace_container", "vm"} & set(out["context"])

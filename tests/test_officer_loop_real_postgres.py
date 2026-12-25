@@ -2365,18 +2365,19 @@ class TestReplyReviewRegressions:
             )
 
         officer, job = await _reply_home(db, home, status="paused")
-        await _person_reply(db, job, "take the recycled one", urgent=True)
+        await _person_reply(db, job, "recycled", urgent=True)
         if read_first:
             await start()
         await _end(db, job, "paused")
-        await _person_reply(db, job, "and order ten boxes", urgent=True)
+        # The words of the first answer inside the second are not the first.
+        await _person_reply(db, job, "ten recycled boxes", urgent=True)
         await start()
         await _end(db, job, "failed")
         assert await officer_loop.officer_pass(db) == (0 if read_first else 1)
         if not read_first:
             kickoff = (await _jobs(db, officer.worker))[-1]["description"]
-            assert "take the recycled one" in kickoff
-            assert "ten boxes" not in kickoff
+            assert '"answer": "recycled"' in kickoff
+            assert "ten recycled boxes" not in kickoff
 
     @pytest.mark.asyncio
     async def test_an_email_without_a_sender_is_no_signed_in_answer(self, db, home):

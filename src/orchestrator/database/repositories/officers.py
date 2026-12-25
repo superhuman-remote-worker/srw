@@ -32,6 +32,8 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+from shared.operator_pause_hold import joined_queued_feedback
+
 ROLE_WAKE = "wake"
 ROLE_WORKER = "worker"
 
@@ -434,7 +436,7 @@ async def settle_earlier_feedback(
                     "SELECT message FROM message_log WHERE id = $1",
                     UUID(ref["message_id"]),
                 )
-                if text and text not in queued:
+                if text and joined_queued_feedback(queued, text) != queued:
                     ref = {**ref, "overwritten": True}
         settled.append(ref)
     return settled

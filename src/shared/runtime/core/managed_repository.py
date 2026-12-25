@@ -1258,6 +1258,44 @@ def materialize_managed_repository_credentials(
         _wipe_validated_private_keys(validated)
 
 
+def runtime_project_repositories(
+    repositories: Iterable[Mapping[str, Any]] | None,
+    runtime_urls: Mapping[str, str],
+    *,
+    clones: bool,
+) -> list[dict[str, Any]]:
+    """The project's repositories with the clean remotes this run can use.
+
+    ``clones`` says whether the workspace can clone at all. Only then must a
+    managed source or reference repository come with its exact runtime
+    authority: a Virtual or workspace-less job is sent none and clones none.
+    """
+
+    rendered: list[dict[str, Any]] = []
+    for raw_repository in repositories or []:
+        repository = dict(raw_repository)
+        if repository.get("is_managed"):
+            if repository_url_has_credentials(repository.get("repo_url")):
+                raise ManagedRepositoryMaterializationError(
+                    "credentialed_managed_repository_url_refused"
+                )
+            runtime_url = runtime_urls.get(str(repository.get("name") or ""))
+            if runtime_url is not None:
+                repository["repo_url"] = runtime_url
+            elif clones and str(repository.get("role") or "") not in {
+                "knowledge",
+                "jobs",
+            }:
+                # Knowledge and the project jobs ledger are server-side planes
+                # that WorkspaceManager deliberately does not clone.
+                raise ManagedRepositoryMaterializationError(
+                    "managed_repository_transport_mismatch"
+                )
+            repository["credentials"] = None
+        rendered.append(repository)
+    return rendered
+
+
 __all__ = [
     "ManagedRepositoryMaterializationError",
     "RESERVED_SSH_HOST_PREFIX",
@@ -1270,4 +1308,5 @@ __all__ = [
     "materialize_managed_repository_credentials",
     "render_ssh_identity_config",
     "repository_url_has_credentials",
+    "runtime_project_repositories",
 ]

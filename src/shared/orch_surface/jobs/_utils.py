@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 from uuid import UUID
@@ -126,19 +125,7 @@ async def repo_head_line(
     """
     try:
         job = await client.get_job(job_id)
-        workspace = job.get("workspace_contract") or {}
-        context = job.get("context")
-        if isinstance(context, str):
-            context = json.loads(context)
-        # An upgraded job reads from Git, as the file route decides.
-        upgraded = isinstance(context, dict) and (
-            context.get("workspace_container") or context.get("vm")
-        )
-        if (
-            workspace.get("assigned_backend") == "virtual"
-            and workspace.get("effective_backend") in {None, "virtual"}
-            and not upgraded
-        ):
+        if job.get("file_source") == "storage":
             return "[files: current virtual workspace; no Git revision]"
     except Exception:
         pass  # The file read remains useful when the optional label lookup fails.
