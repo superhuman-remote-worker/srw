@@ -5759,9 +5759,13 @@ class TestStrictStatelessWorkspaceCreation:
             "read-error",
         ],
     )
-    async def test_pvc_name_collision_never_reaches_one_shot_pod_claim(self, drift):
+    # 403: the quota is full, and Kubernetes checks that before the name.
+    @pytest.mark.parametrize("answer", [409, 403])
+    async def test_pvc_name_collision_never_reaches_one_shot_pod_claim(
+        self, answer, drift
+    ):
         class _Conflict(Exception):
-            status = 409
+            status = answer
 
         class _ReadError(Exception):
             status = 503
@@ -5806,9 +5810,10 @@ class TestStrictStatelessWorkspaceCreation:
         p._create_seed_configmap.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_exact_reused_pvc_owner_is_accepted_before_pod_claim(self):
+    @pytest.mark.parametrize("answer", [409, 403])
+    async def test_exact_reused_pvc_owner_is_accepted_before_pod_claim(self, answer):
         class _Conflict(Exception):
-            status = 409
+            status = answer
 
         p = self._provisioner()
         p._core_api.create_namespaced_persistent_volume_claim.side_effect = _Conflict()
@@ -5824,6 +5829,62 @@ class TestStrictStatelessWorkspaceCreation:
             )
             == "reused"
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", [409, 403])
+    @pytest.mark.parametrize("still_ours", [True, False])
+    async def test_a_claim_that_is_there_is_reused_only_with_the_authority(
+        self, answer, still_ours, caplog
+    ):
+        p = self._provisioner()
+        core = p._core_api
+        core.create_namespaced_persistent_volume_claim.side_effect = ApiException(
+            status=answer
+        )
+        claim = self._claim(p)
+        claim.spec.resources = SimpleNamespace(requests={"storage": "10Gi"})
+        core.read_namespaced_persistent_volume_claim.return_value = claim
+        authority = AsyncMock(side_effect=[True, still_ours])
+
+        with caplog.at_level("WARNING"):
+            status = await p._create_pvc(
+                f"pvc-ws-thread-{self.THREAD_ID[:12]}",
+                size="40Gi",
+                expected_owner=self._owner(),
+                mutation_authority=authority,
+            )
+
+        assert status == ("reused" if still_ours else None)
+        assert authority.await_count == 2
+        assert core.create_namespaced_persistent_volume_claim.call_count == 1
+        assert ("never resized" in caplog.text) is still_ours
+        assert ("Refusing stateless PVC reuse" in caplog.text) is not still_ours
+        assert "capacity quota exceeded" not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owned", [True, False])
+    @pytest.mark.parametrize("read", [404, 403, 503])
+    async def test_a_full_quota_refuses_a_claim_that_nobody_saw(
+        self, read, owned, caplog
+    ):
+        p = self._provisioner()
+        core = p._core_api
+        core.create_namespaced_persistent_volume_claim.side_effect = ApiException(
+            status=403
+        )
+        core.read_namespaced_persistent_volume_claim.side_effect = ApiException(
+            status=read
+        )
+
+        with caplog.at_level("WARNING"):
+            status = await p._create_pvc(
+                f"pvc-ws-thread-{self.THREAD_ID[:12]}",
+                expected_owner=self._owner() if owned else None,
+            )
+
+        assert status is None
+        assert "capacity quota exceeded" in caplog.text
+        assert ("Could not read whether PVC" in caplog.text) is (read != 404)
 
     @pytest.mark.asyncio
     async def test_cancellation_after_attempt_submission_retains_seed(self):
@@ -7379,6 +7440,9 @@ class TestCreateWorkspacePvc:
         core.create_namespaced_persistent_volume_claim = MagicMock(
             side_effect=_QuotaExc()
         )
+        core.read_namespaced_persistent_volume_claim = MagicMock(
+            side_effect=ApiException(status=404)
+        )
         p._core_api = core
 
         with caplog.at_level(logging.ERROR):
@@ -7391,9 +7455,36 @@ class TestCreateWorkspacePvc:
         assert "capacity quota exceeded" in caplog.text.lower()
 
     @pytest.mark.asyncio
+    async def test_a_full_quota_does_not_keep_a_session_from_its_volume(self):
+        p = self._provisioner(pvc_enabled=True)
+        pod_body, pvc_body = {}, {}
+        p._core_api = self._capture_core(pod_body, pvc_body)
+
+        def quota_is_full(**kw):
+            # The claim that is there was made with the same manifest.
+            pvc_body.update(kw["body"])
+            raise ApiException(status=403, reason="Forbidden")
+
+        p._core_api.create_namespaced_persistent_volume_claim = quota_is_full
+
+        with patch.object(p, "_wait_for_ready", new_callable=AsyncMock) as w:
+            w.return_value = "10.42.0.100"
+            result = await p.create_workspace(
+                WorkspaceOwner.session("abcdef123456-thread-uuid")
+            )
+
+        assert result is True
+        vols = {v["name"]: v for v in pod_body["spec"]["volumes"]}
+        assert (
+            vols["workspace-data"]["persistentVolumeClaim"]["claimName"]
+            == "pvc-ws-thread-abcdef123456"
+        )
+
+    @pytest.mark.asyncio
     async def test_create_pvc_returns_status_created_reused_none(self):
         # The recreate path keys the single-replica fallback on this: "reused"
-        # (409) = a reattach (can wedge on a dead node), "created" = fresh.
+        # (409, or 403 with a claim there) = a reattach (can wedge on a dead
+        # node), "created" = fresh.
         p = self._provisioner(pvc_enabled=True)
 
         class _Exc(Exception):
@@ -7409,6 +7500,10 @@ class TestCreateWorkspacePvc:
         assert await p._create_pvc("pvc-x") == "reused"
         p._core_api.create_namespaced_persistent_volume_claim = MagicMock(
             side_effect=_Exc(403)
+        )
+        assert await p._create_pvc("pvc-x") == "reused"
+        p._core_api.read_namespaced_persistent_volume_claim = MagicMock(
+            side_effect=_Exc(404)
         )
         assert await p._create_pvc("pvc-x") is None
         p._core_api.create_namespaced_persistent_volume_claim = MagicMock(

@@ -17936,7 +17936,8 @@ class ContainerProvisioner:
         """Create a PVC for workspace data. Idempotent.
 
         Returns ``"created"`` for a new volume, ``"reused"`` if the PVC already
-        existed (409 — i.e. a reattach), or ``None`` on failure.
+        existed (409, or 403 on a full quota — i.e. a reattach), or ``None`` on
+        failure.
         """
         if not self._k8s_available:
             return None
@@ -18048,7 +18049,12 @@ class ContainerProvisioner:
             )
             return "created"
         except Exception as e:
-            if hasattr(e, "status") and e.status == 409:
+            exists = hasattr(e, "status") and e.status == 409
+            if hasattr(e, "status") and e.status == 403:
+                # Kubernetes checks the quota before the name. When it is full, the
+                # answer is 403 also for a claim that is there.
+                exists = await self._pvc_exists(pvc_name)
+            if exists:
                 if expected_owner is not None:
                     try:
                         existing = await self._bounded_kubernetes_call(
@@ -18099,9 +18105,10 @@ class ContainerProvisioner:
                         )
                 logger.debug("PVC already exists: %s", pvc_name)
                 return "reused"
-            # A 403 here is the workspace capacity guard (Phase 3a): the
-            # orchestrator SA is allowed to create PVCs, so the only Forbidden
-            # it hits is a ResourceQuota "exceeded quota" rejection. Surface it
+            # A 403 here is the workspace capacity guard (Phase 3a) for a claim
+            # that is not there, or that could not be read: the orchestrator SA
+            # is allowed to create PVCs, so the only Forbidden it hits is a
+            # ResourceQuota "exceeded quota" rejection. Surface it
             # distinctly so an operator/alert can tell "fleet at capacity" from a
             # genuine infra failure. The caller still fails closed (no emptyDir
             # fallback) — capacity exhaustion must not silently drop durability.
@@ -18116,6 +18123,22 @@ class ContainerProvisioner:
                 return None
             logger.error("Failed to create PVC %s: %s", pvc_name, e)
             return None
+
+    async def _pvc_exists(self, pvc_name: str) -> bool:
+        """Whether a claim has this name. False also when that can't be read."""
+        try:
+            await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=pvc_name,
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                logger.warning(
+                    "Could not read whether PVC %s exists: %s", pvc_name, error
+                )
+            return False
+        return True
 
     def _require_stateless_pvc_identity(
         self,
