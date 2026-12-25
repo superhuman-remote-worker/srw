@@ -649,6 +649,40 @@ class SessionAttachCoordinator:
                 raise
             raise outcome from ending
 
+    def _files_put_aside(self) -> list[dict[str, Any]]:
+        """What this attach moved out of detached cloud folders."""
+        folders = getattr(self._session, "cloud_files_put_aside", None)
+        return folders if isinstance(folders, list) else []
+
+    def _report_files_put_aside(self) -> None:
+        """Have the orchestrator keep them for the Session, in the background.
+        They were moved whether or not this attach comes up. Never raises."""
+        folders = self._files_put_aside()
+        thread_id = self._identity.thread_id
+        client = self._client
+        if not (folders and thread_id and client is not None):
+            return
+
+        async def send() -> None:
+            try:
+                if await client.report_cloud_files_put_aside(
+                    str(thread_id), folders=folders
+                ):
+                    return
+                why = "refused"
+            except Exception as exc:
+                why = type(exc).__name__
+            self._logger.warning(
+                "The orchestrator did not keep where the files of a detached "
+                "cloud folder are (thread=%s): %s",
+                thread_id,
+                why,
+            )
+
+        task = asyncio.create_task(send(), name="cloud-files-put-aside-report")
+        self._report_tasks.add(task)
+        task.add_done_callback(self._report_tasks.discard)
+
     async def _report_sidecar_mounts(
         self, watcher: Any, report: list[dict[str, Any]]
     ) -> None:
@@ -1903,10 +1937,12 @@ class SessionAttachCoordinator:
                     thread_id,
                     type(exc).__name__,
                 )
+            self._report_files_put_aside()
             await self.cleanup_failed_attach(
                 thread_id, restore_thread_id=prior_thread_id
             )
             raise
+        self._report_files_put_aside()
         self._logger.info(
             "attach step: session.setup %.2fs", time.perf_counter() - _t_step
         )
@@ -2267,6 +2303,9 @@ class SessionAttachCoordinator:
                 "cloud_mount.error",
                 {"message": self._session.cloud_mount_error, "degraded": True},
             )
+        put_aside = self._files_put_aside()
+        if put_aside:
+            self._ports.broadcast("cloud_mount.files_put_aside", {"folders": put_aside})
         # The watcher stays on the session when a protected session runs
         # without its cloud (decision 42): its state is reported all the same.
         sidecar_mounts = (

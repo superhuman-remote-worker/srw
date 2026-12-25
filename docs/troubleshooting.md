@@ -775,8 +775,8 @@ no cloud folder attached any more; otherwise only End does.
 **Fix.** Nothing uploads these files, also not when the folder is attached
 again: the cloud may have newer versions by now. Look through them in the
 session's terminal and copy what is still wanted, for example into the attached
-folder. The warning names the directory. An ended session has no terminal:
-resume it first.
+folder. The warning names the directory, and so does **Cloud folders** in the
+session. An ended session has no terminal: resume it first.
 
 - A name that ends in `.incomplete` marks a file that may not be whole: only a
   part of it was in the workspace, or it was still being written.

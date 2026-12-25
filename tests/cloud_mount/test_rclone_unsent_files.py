@@ -27,7 +27,11 @@ import pytest
 import shared.runtime.services.cloud_mount as cloud_mount
 from orchestrator.services import stateless_session_retirement
 from shared.runtime.services.cloud_mount import RcloneMountManager
-from shared.runtime.services.cloud_mount.pending_uploads import CloudUploadsWaiting
+from shared.runtime.services.cloud_mount.pending_uploads import (
+    UPLOADS_LOST,
+    CloudUploadsWaiting,
+    read_uploads,
+)
 from tests.cloud_mount import test_rclone_mount_manager as r
 
 REMOTE = "srw-thread-1-docs"
@@ -258,6 +262,37 @@ async def test_the_answer_of_an_end_says_where_the_files_are_now(folder, way):
         (name,) = aside(folder.home)
         entry["kept_in"] = f"~/unsent-cloud-files/{name}"
     assert manager.lost_uploads == [entry]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_holds_where_the_files_are_now(folder):
+    """What the agent says in the Session, and says once."""
+    cached(folder.base, "draft.odt", dirty=True)
+    cached(folder.base, "read.pdf", dirty=False)
+    manager = folder.manager(folder.claiming)
+
+    assert manager.retire_unplanned_sync([]) is True
+
+    (name,) = aside(folder.home)
+    assert manager.lost_uploads == [
+        {
+            "folder": "docs",
+            "count": 1,
+            "files": ["draft.odt"],
+            "kept_in": f"~/unsent-cloud-files/{name}",
+        }
+    ]
+    again = folder.manager(folder.claiming)
+    assert again.retire_unplanned_sync([]) is True
+    assert again.lost_uploads == []
+
+
+def test_a_name_that_is_no_text_can_be_stored():
+    """A file's name can be any bytes, and the store takes only text."""
+    line = json.dumps({"folder": "docs", "count": 2, "files": ["a\udcff.txt", "b\0"]})
+    assert read_uploads(f"{UPLOADS_LOST} {line}", UPLOADS_LOST) == [
+        {"folder": "docs", "count": 2, "files": ["a?.txt", "b?"]}
+    ]
 
 
 @pytest.mark.asyncio

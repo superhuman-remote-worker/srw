@@ -53,6 +53,11 @@ finds them. Nothing uploads them. A Delete removes them with the Session. An End
 that answered 409 may have moved such files already: the next End names them, and
 so does the question before a Delete.
 
+A message can move such files too: the Session's next message after a detach
+stops the folder's client, gives it a short while to upload, and puts the rest
+in the same directory. The **Cloud folders** list of the running Session then
+names the files and the directory, and the next End names them again.
+
 ## Access levels
 
 | Level | Of | What it lets through | What enforces it |

@@ -1860,6 +1860,20 @@ class TestGetThreadWorkspace:
         }
 
     @pytest.mark.asyncio
+    async def test_reports_the_files_a_detached_cloud_folder_left(self, client):
+        folders = [{"folder": "docs", "count": 1, "files": ["a"], "kept_in": "~/x"}]
+        with patch.object(client, "_client", AsyncMock()) as mock_http:
+            mock_http.post = AsyncMock(return_value=MagicMock(status_code=200))
+            assert await client.report_cloud_files_put_aside("tid-1", folders=folders)
+            mock_http.post.side_effect = RuntimeError("down")
+            assert not await client.report_cloud_files_put_aside("tid-1", folders=[])
+        url, kwargs = mock_http.post.await_args_list[0]
+        assert url == (
+            "http://localhost:8085/api/agents/threads/tid-1/cloud-files-put-aside",
+        )
+        assert kwargs["json"] == {"folders": folders}
+
+    @pytest.mark.asyncio
     async def test_returns_parsed_json_on_200(self, client):
         """Returns parsed JSON dict on 200."""
         workspace_data = {

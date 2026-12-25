@@ -2125,6 +2125,38 @@ class TestStatelessCloudMountClaimSetup:
         assert "ENOTCONN" in session.cloud_mount_error
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("way", ("mounts", "mount_fails", "no_folder_left"))
+    async def test_setup_keeps_what_a_detached_folder_did_not_upload(self, way):
+        """The attach says it in the Session, also when no folder came up."""
+        aside = [
+            {
+                "folder": "docs",
+                "count": 1,
+                "files": ["draft.odt"],
+                "kept_in": "~/unsent-cloud-files/docs-20261225T010000Z",
+            }
+        ]
+        session = _make_session(
+            workspace_manager=SimpleNamespace(path="/workspace", backend=MagicMock())
+        )
+        assert session.cloud_files_put_aside == []
+        manager = MagicMock(mounts=[], lost_uploads=[*aside, {"folder": "elsewhere"}])
+        manager.start_all = AsyncMock(
+            side_effect=RuntimeError("no mount") if way == "mount_fails" else None
+        )
+
+        with patch(
+            "shared.runtime.services.cloud_mount.RcloneMountManager",
+            return_value=manager,
+        ):
+            await session._setup_cloud_mount(
+                None if way == "no_folder_left" else {"driver": "rclone", "mounts": []}
+            )
+
+        # Only what has a place: the rest is in the log.
+        assert session.cloud_files_put_aside == aside
+
+    @pytest.mark.asyncio
     async def test_exactly_rolled_back_optional_mount_degrades_stateless_setup(self):
         from shared.runtime.services.cloud_mount import RcloneMountCleanFailure
 

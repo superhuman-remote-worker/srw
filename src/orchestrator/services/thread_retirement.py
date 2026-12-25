@@ -451,7 +451,8 @@ def final_memory_extraction_pending() -> HTTPException:
     )
 
 
-#: ``threads.metadata`` key: the files a forced End gave up, by folder.
+#: ``threads.metadata`` key: the files that were not uploaded, by folder: an
+#: End gave them up, or they were put aside in the home folder.
 CLOUD_UPLOADS_LOST_KEY = "cloud_uploads_lost"
 
 

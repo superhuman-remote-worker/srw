@@ -44,6 +44,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from orchestrator.services.cloud_mount_sidecar import UNAVAILABLE_REASONS
+from shared.runtime.services.cloud_mount import UNSENT_FILES_DIR
+from shared.runtime.services.cloud_mount.pending_uploads import folder_uploads
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +138,32 @@ def report_entries(
             "reported_by": "agent",
             "updated_at": stamp,
         }
+    return entries
+
+
+def put_aside_entries(reports: Any) -> list[dict[str, Any]]:
+    """The entries of an agent's report on files it moved into the home folder.
+
+    Raises ``ValueError`` for a list that is empty or too long, and for an
+    entry without a place below :data:`UNSENT_FILES_DIR`.
+    """
+    if not isinstance(reports, list) or not 0 < len(reports) <= 64:
+        raise ValueError("folders must be a list")
+    entries = []
+    for report in reports:
+        place = report.get("kept_in") if isinstance(report, Mapping) else None
+        if (
+            not isinstance(place, str)
+            or not place.isprintable()
+            or len(place) > 320
+            or not place.startswith(f"~/{UNSENT_FILES_DIR}/")
+            or ".." in place.split("/")
+        ):
+            raise ValueError("an entry must name a place in the home folder")
+        entry = folder_uploads(
+            report.get("folder"), report.get("count"), report.get("files")
+        )
+        entries.append({**entry, "kept_in": place})
     return entries
 
 

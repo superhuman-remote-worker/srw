@@ -1,4 +1,5 @@
 import { ChangeDetectionStrategy, Component, computed, inject, input, output } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
 import { RouterLink } from '@angular/router';
 import { TranslocoPipe } from '@jsverse/transloco';
 import { AppIconComponent } from '../../../ui/icon';
@@ -32,9 +33,9 @@ import { ChatPreferencesService } from '../../../core/services/chat-preferences.
   selector: 'app-cloud-folders-notice',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [TranslocoPipe, AppIconComponent, RouterLink],
+  imports: [NgTemplateOutlet, TranslocoPipe, AppIconComponent, RouterLink],
   template: `
-    @if (folders().length || problems().length || agentOutdated() || lostUploads().length) {
+    @if (folders().length || problems().length || agentOutdated() || lostUploads().length || putAside().length) {
       <div
         class="cfn"
         [class.cfn--ok]="!warns()"
@@ -141,6 +142,15 @@ import { ChatPreferencesService } from '../../../core/services/chat-preferences.
           @if (agentOutdated() && !folded()) {
             <p class="cfn__meta">{{ 'chat.cloudFolders.agentOutdated' | transloco }}</p>
           }
+          @for (folder of putAside(); track $index) {
+            <!-- Folded too: nothing uploads them, and the person may want them. -->
+            <p class="cfn__meta" data-testid="cloud-files-put-aside">
+              {{ 'sessions.uploads.putAside' | transloco: { folder: folder.folder, place: folder.keptIn } }}
+            </p>
+            <ul class="cfn__list">
+              <ng-container *ngTemplateOutlet="names; context: { $implicit: folder }" />
+            </ul>
+          }
           @if (lostUploads().length) {
             <!-- Folded too: the person must learn which files did not make it. -->
             <p class="cfn__meta" data-testid="cloud-uploads-lost">
@@ -148,16 +158,7 @@ import { ChatPreferencesService } from '../../../core/services/chat-preferences.
             </p>
             <ul class="cfn__list">
               @for (folder of lostUploads(); track $index) {
-                @for (file of folder.files; track $index) {
-                  <li class="cfn__name">{{ folder.folder }}/{{ file }}</li>
-                }
-                @if (folder.count === null) {
-                  <li>{{ 'sessions.uploads.unknownIn' | transloco: { folder: folder.folder } }}</li>
-                } @else if (folder.count > folder.files.length) {
-                  <li>
-                    {{ 'chat.cloudFolders.moreFiles' | transloco: { folder: folder.folder, count: folder.count - folder.files.length } }}
-                  </li>
-                }
+                <ng-container *ngTemplateOutlet="names; context: { $implicit: folder }" />
                 @if (folder.keptIn) {
                   <li data-testid="cloud-uploads-kept">{{ 'sessions.uploads.keptIn' | transloco: { folder: folder.folder, place: folder.keptIn } }}</li>
                 }
@@ -167,6 +168,18 @@ import { ChatPreferencesService } from '../../../core/services/chat-preferences.
         </div>
       </div>
     }
+    <ng-template #names let-folder>
+      @for (file of folder.files; track $index) {
+        <li class="cfn__name">{{ folder.folder }}/{{ file }}</li>
+      }
+      @if (folder.count === null) {
+        <li>{{ 'sessions.uploads.unknownIn' | transloco: { folder: folder.folder } }}</li>
+      } @else if (folder.count > folder.files.length) {
+        <li>
+          {{ 'chat.cloudFolders.moreFiles' | transloco: { folder: folder.folder, count: folder.count - folder.files.length } }}
+        </li>
+      }
+    </ng-template>
   `,
   styleUrl: './cloud-folders-notice.component.scss',
 })
@@ -180,8 +193,15 @@ export class CloudFoldersNoticeComponent {
   agentOutdated = input<boolean>(false);
   /** Files a forced End went on without. */
   lostUploads = input<CloudUploads[]>([]);
+  /** Files of detached folders that are in the home folder of a session that
+   *  runs (`keptIn`). */
+  putAside = input<CloudUploads[]>([]);
   readonly warns = computed(
-    () => !!this.problems().length || this.agentOutdated() || !!this.lostUploads().length,
+    () =>
+      !!this.problems().length ||
+      this.agentOutdated() ||
+      !!this.lostUploads().length ||
+      !!this.putAside().length,
   );
   /** The protected folder's link to its review: the host points at the
    *  review banner, the one place the review opens from. */

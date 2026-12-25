@@ -51,7 +51,7 @@ function sessionState() {
   for (const key of ['turns', 'visibleTurns', 'pendingAttachments', 'pendingPermissions',
     'pendingQuestions', 'tasks',
     'outbox', 'draftDatasourceIds', 'runningTools', 'cloudFolderProblems',
-    'cloudFolders', 'cloudUploadsLost']) state[key] = signal([]);
+    'cloudFolders', 'cloudUploadsLost', 'cloudFilesPutAside']) state[key] = signal([]);
   for (const key of ['turnClock', 'currentStreamingTurn', 'compaction', 'rewindPrefill', 'rewindPreview', 'pendingWorkspaceOffer',
     'currentUsage', 'queueState', 'verifiedProjectFolder', 'cloudSessionUrl', 'ncSessionFolder',
     'cloudDiffProbe', 'cloudStagedAt', 'attachmentError', 'error', 'endedAt', 'draftDefaultsError',

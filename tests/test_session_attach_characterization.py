@@ -912,6 +912,47 @@ async def test_lifecycle_cas_refusal_aborts_before_queue_publication(monkeypatch
     assert [name for name, _ in EVENTS] == []
 
 
+PUT_ASIDE = [
+    {
+        "folder": "docs",
+        "count": 1,
+        "files": ["draft.odt"],
+        "kept_in": "~/unsent-cloud-files/docs-20261225T010000Z",
+    }
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ("attached", "setup_fails", "report_fails"))
+async def test_files_of_a_detached_folder_are_said_in_the_session(monkeypatch, ends):
+    """The Cockpit hears of them at once, the orchestrator keeps them, and a
+    failed attach still reports what it moved."""
+    client = _client()
+    client.report_cloud_files_put_aside = AsyncMock(
+        side_effect=RuntimeError("down") if ends == "report_fails" else None,
+        return_value=True,
+    )
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    _poll(monkeypatch, _workspace())
+    said: list[tuple[str, dict]] = []
+    patch_collaborator(
+        monkeypatch, "_broadcast", lambda name, payload: said.append((name, payload))
+    )
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", PUT_ASIDE, raising=False)
+
+    if ends == "setup_fails":
+        FakeSession.fail_setup = RuntimeError("setup refused")
+        with pytest.raises(RuntimeError, match="setup refused"):
+            await _exact_attach(monkeypatch)
+    else:
+        await _exact_attach(monkeypatch)
+    await asyncio.gather(*pa._session_attach._report_tasks)
+
+    client.report_cloud_files_put_aside.assert_awaited_once_with(TA, folders=PUT_ASIDE)
+    told = [payload for name, payload in said if name == "cloud_mount.files_put_aside"]
+    assert told == ([] if ends == "setup_fails" else [{"folders": PUT_ASIDE}])
+
+
 @pytest.mark.asyncio
 async def test_restore_failure_after_recovery_tears_down_input_and_generation(
     monkeypatch,

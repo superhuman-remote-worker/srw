@@ -98,6 +98,7 @@ import {
 } from '../util/cloud-mount-status';
 import {
   type CloudUploads,
+  cloudFilesPutAside,
   cloudUploadsFrom,
   cloudUploadsLost,
   cloudUploadsPending,
@@ -1578,6 +1579,8 @@ export class PersistentChatService {
   readonly cloudFoldersProtected = signal(false);
   /** Files a forced End went on without: they were not uploaded. */
   readonly cloudUploadsLost = signal<CloudUploads[]>([]);
+  /** Files of detached folders in the home folder of a session that runs. */
+  readonly cloudFilesPutAside = signal<CloudUploads[]>([]);
   readonly cloudChangesCount = signal(0);
   readonly protectedMountName = signal<string | null>(null);
   /** ISO timestamp the current staged diff was captured at (the summary's
@@ -2945,6 +2948,7 @@ export class PersistentChatService {
         this.cloudFoldersAgentOutdated.set(false);
         this.cloudFoldersProtected.set(false);
         this.cloudUploadsLost.set([]);
+        this.cloudFilesPutAside.set([]);
         this.cloudChangesCount.set(0);
         this.protectedMountName.set(null);
         this.cloudStagedAt.set(null);
@@ -3674,8 +3678,11 @@ export class PersistentChatService {
         this.cloudFolders.set(folders.folders);
         this.cloudFoldersAgentOutdated.set(folders.agentOutdated);
         this.cloudFoldersProtected.set(folders.protected);
-        this.cloudUploadsLost.set(
-          thread.status === 'ended' ? cloudUploadsLost(thread.metadata) : [],
+        const ended = thread.status === 'ended';
+        this.cloudUploadsLost.set(ended ? cloudUploadsLost(thread.metadata) : []);
+        // What an event said stays: this read can be older than its record.
+        this.cloudFilesPutAside.update((known) =>
+          ended ? [] : cloudFilesPutAside(thread.metadata?.cloud_uploads_lost?.folders, known),
         );
         if (this._protectedCloud()) {
           void this.refreshCloudDiffCount();
@@ -6093,6 +6100,7 @@ export class PersistentChatService {
       this.cloudFoldersAgentOutdated.set(false);
       this.cloudFoldersProtected.set(false);
       this.cloudUploadsLost.set([]);
+      this.cloudFilesPutAside.set([]);
       this.cloudChangesCount.set(0);
       this.protectedMountName.set(null);
       this.cloudStagedAt.set(null);
@@ -6333,6 +6341,7 @@ export class PersistentChatService {
       lost_uploads?: unknown;
     } | null;
     this.cloudUploadsLost.set(cloudUploadsFrom(body?.lost_uploads));
+    this.cloudFilesPutAside.set([]);
     // The owner endpoint is asynchronous for a live pinned runtime: `ending`
     // proves admission is closed, not that cleanup/staging settled. Never
     // manufacture endedAt/Resume from that acknowledgement. A terminal SSE
@@ -10132,6 +10141,13 @@ export class PersistentChatService {
         this.cloudFolders.set(folders.folders);
         this.cloudFoldersProtected.set(folders.protected);
         this.cloudFoldersAgentOutdated.set(folders.agentOutdated);
+        break;
+      }
+
+      case 'cloud_mount.files_put_aside': {
+        // A message stopped the client of a folder that was detached: what it
+        // had not uploaded is in the home folder, and nothing uploads it.
+        this.cloudFilesPutAside.update((known) => cloudFilesPutAside(params['folders'], known));
         break;
       }
 

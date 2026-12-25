@@ -1100,9 +1100,10 @@ echo "{_OK}"
         ``planned`` does not name: its rclone process (given a short while
         to upload what it holds), its mount, its link under workspace/cloud
         and its state directory, rclone.conf with its credential included.
-        Files it did not get to upload are put aside in the home folder.
-        A folder detached, revoked or renamed since an earlier claim mounted
-        it is then gone from the workspace, not left running beside the set.
+        Files it did not get to upload are put aside in the home folder, and
+        ``self.lost_uploads`` says where. A folder detached, revoked or
+        renamed since an earlier claim mounted it is then gone from the
+        workspace, not left running beside the set.
 
         Best effort at a claim (a resident that would not stop is retried at
         the next claim and at End, whose own pass is strict); True when the
@@ -1131,6 +1132,9 @@ echo "{_OK}"
             )
             return False
         warn_of_unsent_files(self.thread_id, output)
+        lost = read_uploads(output, UPLOADS_LOST)
+        _say_where_they_are(lost, output)
+        self.lost_uploads += lost
         if _OK not in output:
             logger.warning(
                 "rclone residents outside the planned set were not retired: "

@@ -18297,9 +18297,9 @@ class PostgresDB:
         """Set top-level ``threads.metadata`` keys of a session's cloud
         folders (main cloud slices 3 and 6.1): ``cloud_mount_rule``,
         ``cloud_outbox``, ``cloud_mount_delivered``, ``cloud_mount_names``
-        and ``cloud_uploads_lost`` (the files a forced End gave up), each
-        replaced whole. Any other key is
-        refused.
+        and ``cloud_uploads_lost`` (the files that were not uploaded; see
+        :meth:`add_thread_cloud_files_put_aside`), each replaced whole. Any
+        other key is refused.
 
         Returns True if the thread was updated, False if not found.
         """
@@ -18318,6 +18318,41 @@ class PostgresDB:
                 "|| $2::jsonb WHERE id = $1",
                 uuid_val,
                 json_module.dumps(patch),
+            )
+        return result == "UPDATE 1"
+
+    async def add_thread_cloud_files_put_aside(
+        self, thread_id: str, folders: List[Dict[str, Any]]
+    ) -> bool:
+        """Add the files a running session has in its home folder, of cloud
+        folders that were detached, to ``metadata.cloud_uploads_lost``: one
+        entry for each place (``kept_in``), whoever reports it again. The next
+        End adds its own, and a Resume after it drops them.
+
+        Returns True if the thread was updated, False if not found.
+        """
+        import json as json_module
+
+        try:
+            uuid_val = UUID(thread_id)
+        except ValueError:
+            return False
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE threads SET metadata = jsonb_set("
+                "  COALESCE(metadata, '{}'::jsonb), '{cloud_uploads_lost}', "
+                "  jsonb_build_object('at', $3::text, 'folders', "
+                "    COALESCE(metadata->'cloud_uploads_lost'->'folders', '[]') "
+                "    || (SELECT COALESCE(jsonb_agg(entry), '[]') "
+                "          FROM jsonb_array_elements($2::jsonb) entry "
+                "         WHERE NOT COALESCE("
+                "           metadata->'cloud_uploads_lost'->'folders', '[]') "
+                "           @> jsonb_build_array(jsonb_build_object("
+                "                'kept_in', entry->'kept_in'))))"
+                ") WHERE id = $1",
+                uuid_val,
+                json_module.dumps(folders),
+                datetime.now(timezone.utc).isoformat(),
             )
         return result == "UPDATE 1"
 

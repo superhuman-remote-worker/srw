@@ -9935,6 +9935,43 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     }
   });
 
+  it('says in a running session where the files of a detached folder are', async () => {
+    const aside = (name: string) => ({
+      folder: 'docs', count: 1, files: ['a.txt'], kept_in: `~/unsent-cloud-files/${name}`,
+    });
+    const shown = (name: string) => ({
+      folder: 'docs', count: 1, files: ['a.txt'], keptIn: `~/unsent-cloud-files/${name}`,
+    });
+    const ctx = createService();
+    let status = 'active';
+    ctx.mockHttp.get.mockImplementation(
+      sessionGetWithMeta(() => ({
+        execution_lane: 'stateless',
+        status,
+        metadata: { cloud_uploads_lost: { folders: [aside('docs-1'), ...uploads] } },
+      })),
+    );
+    // A page that opens later reads them from the thread.
+    await ctx.service.connect('thread-put-aside');
+    fireSseOpen(ctx.sseInstances[0]);
+    expect(ctx.service.cloudFilesPutAside()).toEqual([shown('docs-1')]);
+    expect(ctx.service.cloudUploadsLost()).toEqual([]);
+
+    fireSseMessage(
+      ctx.sseInstances[0],
+      { method: 'cloud_mount.files_put_aside', params: { folders: [aside('docs-1'), aside('docs-2')] } },
+      '1:1',
+    );
+    expect(ctx.service.cloudFilesPutAside()).toEqual([shown('docs-1'), shown('docs-2')]);
+
+    // The End names all of them, with the way back.
+    status = 'ended';
+    ctx.mockHttp.delete.mockReturnValue(of({ status: 'ended', lost_uploads: [aside('docs-1'), aside('docs-2')] }));
+    await expect(ctx.service.endSession()).resolves.toBe('done');
+    expect(ctx.service.cloudUploadsLost()).toEqual([shown('docs-1'), shown('docs-2')]);
+    expect(ctx.service.cloudFilesPutAside()).toEqual([]);
+  });
+
   it('leaves a busy stateless session running, never retrying, when the user declines', async () => {
     const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
     try {

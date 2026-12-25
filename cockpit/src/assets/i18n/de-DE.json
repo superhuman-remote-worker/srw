@@ -846,7 +846,8 @@
       "andMore": "{{list}} und {{count}} weitere",
       "files": "{{count}} Datei(en)",
       "unknownIn": "eine unbekannte Zahl von Dateien in {{folder}}",
-      "keptIn": "Dateien aus {{folder}}, die nicht hochgeladen wurden, sind in {{place}} im Home-Ordner der Sitzung. Setzen Sie die Sitzung fort, um sie zu holen."
+      "keptIn": "Dateien aus {{folder}}, die nicht hochgeladen wurden, sind in {{place}} im Home-Ordner der Sitzung. Setzen Sie die Sitzung fort, um sie zu holen.",
+      "putAside": "Dateien aus {{folder}}, die nicht hochgeladen wurden, sind in {{place}} im Home-Ordner der Sitzung."
     },
     "turnsOne": "Zug",
     "turnsMany": "Züge",

@@ -3,6 +3,7 @@ import de from '../../../assets/i18n/de-DE.json';
 import en from '../../../assets/i18n/en.json';
 import {
   cloudUploadsFrom,
+  cloudFilesPutAside,
   cloudUploadsLost,
   cloudUploadsPending,
   cloudUploadsQuestionKey,
@@ -69,6 +70,20 @@ describe('cloud uploads at the end of a session', () => {
       expect(sessions.uploads.keptIn).toContain('{{folder}}');
       expect(sessions.uploads.keptIn).toContain('{{place}}');
     }
+  });
+
+  it('names while a session runs only what its home folder has', () => {
+    const kept = {folder: 'docs', count: 1, files: ['a.txt'], kept_in: '~/unsent-cloud-files/docs-1'};
+    const gone = {folder: 'photos', count: 1, files: ['b.jpg']};
+    const shown = {folder: 'docs', count: 1, files: ['a.txt'], keptIn: '~/unsent-cloud-files/docs-1'};
+    expect(cloudFilesPutAside([kept, gone])).toEqual([shown]);
+    // A report that comes again names nothing twice.
+    const later = {...kept, kept_in: '~/unsent-cloud-files/docs-2'};
+    expect(cloudFilesPutAside([kept, later], [shown])).toEqual([
+      shown,
+      {...shown, keptIn: '~/unsent-cloud-files/docs-2'},
+    ]);
+    expect(cloudFilesPutAside(undefined, [shown])).toEqual([shown]);
   });
 
   it('says what it can when a folder gave no names', () => {

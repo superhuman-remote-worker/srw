@@ -1264,6 +1264,35 @@ async def test_a_resume_drops_the_files_that_an_end_has_named(
 
 
 @pytest.mark.asyncio
+async def test_files_put_aside_at_a_message_are_named_until_the_next_resume(
+    database, actor, monkeypatch
+):
+    """The agent reports them while the Session runs, an End names them too."""
+    case = await idle_session(database, actor, monkeypatch, pvc_enabled=True)
+    with_deletable_snapshots(case)
+    monkeypatch.setattr(
+        initial, "retirement_dependencies", lambda *_: case.dependencies
+    )
+    later = {**PUT_ASIDE, "kept_in": "~/unsent-cloud-files/old-20261225T020000Z"}
+    before = metadata(await database.get_thread(case.thread_id))
+    for report in ([PUT_ASIDE], [PUT_ASIDE, later], [later]):
+        assert await database.add_thread_cloud_files_put_aside(case.thread_id, report)
+    assert not await database.add_thread_cloud_files_put_aside(str(uuid4()), [later])
+
+    after = metadata(await database.get_thread(case.thread_id))
+    assert after.pop("cloud_uploads_lost")["folders"] == [PUT_ASIDE, later]
+    assert after == before
+
+    answer = await end_resume.end(case, database)
+    assert answer == {"status": "ended", "lost_uploads": [PUT_ASIDE, later]}
+    await end_resume.resume_until_ready(case, database, actor)
+    assert await lost_uploads(database, case) is None
+    # The next one starts a new list.
+    assert await database.add_thread_cloud_files_put_aside(case.thread_id, [later])
+    assert await lost_uploads(database, case) == [later]
+
+
+@pytest.mark.asyncio
 async def test_a_delete_is_one_once_nothing_can_refuse_it_for_uploads(
     database, actor, monkeypatch
 ):

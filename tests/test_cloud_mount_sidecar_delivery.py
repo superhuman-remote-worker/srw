@@ -1188,6 +1188,67 @@ async def test_the_agents_report_is_kept_only_for_this_pods_plan():
     assert len(merges) == 1
 
 
+def _put_aside(name="docs-20261225T010000Z", **changed) -> dict:
+    return {
+        "folder": "docs",
+        "count": 1,
+        "files": ["draft.odt"],
+        "kept_in": f"~/unsent-cloud-files/{name}",
+        **changed,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_agent_reports_what_a_detached_folder_did_not_upload():
+    from fastapi import HTTPException
+
+    from orchestrator.routers.agent_thread_workspace import (
+        agent_report_cloud_files_put_aside,
+    )
+
+    kept: list = []
+
+    class _Store:
+        known = True
+
+        async def add_thread_cloud_files_put_aside(self, thread_id, folders):
+            kept.append((thread_id, folders))
+            return self.known
+
+    store = _Store()
+    body = {"folders": [_put_aside(), _put_aside("b", count=None, files=[], more=1)]}
+    assert await agent_report_cloud_files_put_aside(
+        _Request(body, store), THREAD_ID
+    ) == {"ok": True}
+    # The entry of an End, and nothing else the agent sent.
+    assert kept == [
+        (THREAD_ID, [_put_aside(), _put_aside("b", count=None, files=[])]),
+    ]
+    for refused_body in (
+        {"folders": []},
+        {"folders": "docs"},
+        {"folders": ["docs"]},
+        {"folders": [_put_aside(str(i)) for i in range(65)]},
+        {"folders": [_put_aside(kept_in=None)]},
+        {"folders": [_put_aside(kept_in="/etc/passwd")]},
+        {"folders": [_put_aside("../.ssh")]},
+        {"folders": [_put_aside("a\nb")]},
+        {"folders": [_put_aside("x" * 400)]},
+        ["docs"],
+        ValueError("not json"),
+    ):
+        with pytest.raises(HTTPException) as refused:
+            await agent_report_cloud_files_put_aside(
+                _Request(refused_body, store), THREAD_ID
+            )
+        assert refused.value.status_code == 422, refused_body
+    assert len(kept) == 1
+    store.known = False
+    with pytest.raises(HTTPException) as refused:
+        await agent_report_cloud_files_put_aside(_Request(body, store), THREAD_ID)
+    assert refused.value.status_code == 404
+
+
 @pytest.mark.asyncio
 async def test_a_sandbox_upgraded_to_a_vm_gets_the_vms_folders_not_the_pods(
     monkeypatch,

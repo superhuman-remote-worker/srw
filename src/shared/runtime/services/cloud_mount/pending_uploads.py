@@ -61,15 +61,22 @@ if count != 0:
 """
 
 
+def _as_text(name: Any) -> str:
+    """A name that can be sent and stored: a file's name can be any bytes."""
+    return str(name).encode("utf-8", "replace").decode().replace("\0", "?")
+
+
 def folder_uploads(folder: Any, count: Any, files: Any = None) -> dict[str, Any]:
     """One folder's entry, as the End response and the thread's record
     carry it."""
     known = type(count) is int and count >= 0
     names = files if isinstance(files, list) else []
     return {
-        "folder": str(folder or ""),
+        "folder": _as_text(folder or ""),
         "count": count if known else None,
-        "files": [str(name) for name in names if isinstance(name, str)][:LISTED_FILES],
+        "files": [_as_text(name) for name in names if isinstance(name, str)][
+            :LISTED_FILES
+        ],
     }
 
 

@@ -141,8 +141,41 @@ async def agent_report_cloud_mount_status(
     return {"ok": True}
 
 
+@router.post("/api/agents/threads/{thread_id}/cloud-files-put-aside")
+async def agent_report_cloud_files_put_aside(
+    request: Request, thread_id: str
+) -> dict[str, Any]:
+    """The agent reports the files it moved into the home folder when it
+    stopped the client of a cloud folder that was detached. **Internal**
+    (P4b) — requires ``X-Internal-Key``. Ingress strips this path.
+
+    Added to what the Session's ends did not upload
+    (``metadata.cloud_uploads_lost``), so the Session names them while it runs
+    and its next End names them too. True of the home folder whichever
+    executor reports it, so the report names no claim.
+    """
+    dependencies = get_thread_workspace_dependencies(request)
+    await dependencies.require_internal(request)
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="body must be JSON") from None
+    try:
+        folders = cloud_mount_status.put_aside_entries(
+            body.get("folders") if isinstance(body, dict) else None
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    if not await dependencies.store.add_thread_cloud_files_put_aside(
+        thread_id, folders
+    ):
+        raise HTTPException(status_code=404, detail="thread not found")
+    return {"ok": True}
+
+
 __all__ = [
     "agent_get_thread_workspace",
+    "agent_report_cloud_files_put_aside",
     "agent_report_cloud_mount_status",
     "get_thread_workspace_dependencies",
     "router",

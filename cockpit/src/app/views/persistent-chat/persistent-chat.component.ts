@@ -1498,6 +1498,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         [protectedCloud]="chat.cloudFoldersProtected()"
         [agentOutdated]="chat.cloudFoldersAgentOutdated()"
         [lostUploads]="chat.cloudUploadsLost()"
+        [putAside]="chat.cloudFilesPutAside()"
         (showReview)="showCloudReview()"
       />
 

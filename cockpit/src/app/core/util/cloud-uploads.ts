@@ -4,7 +4,9 @@
  * End waits for them: it answers `409 cloud_uploads_pending` with their names
  * until they are uploaded, or until the person ends the session anyway
  * (`force=true`). What a forced End went on without is in its answer
- * (`lost_uploads`) and on the thread (`metadata.cloud_uploads_lost`).
+ * (`lost_uploads`) and on the thread (`metadata.cloud_uploads_lost`). So is,
+ * while the session runs, what a message put aside of a folder that was
+ * detached.
  */
 export interface CloudUploads {
   /** The folder's name under `cloud/`. */
@@ -13,9 +15,9 @@ export interface CloudUploads {
   count: number | null;
   /** The first of their names, inside the folder. */
   files: string[];
-  /** Where the home folder still has them after an End: a folder that was
-   *  detached before has its files put aside there. A Delete takes the home
-   *  folder too, and its answer may still name the place. */
+  /** Where the home folder still has them: the files of a folder that was
+   *  detached are put aside there. A Delete takes the home folder too, and its
+   *  answer may still name the place. */
   keptIn?: string;
 }
 
@@ -66,6 +68,17 @@ export function cloudUploadsLost(metadata: unknown): CloudUploads[] {
   const record = (metadata as { cloud_uploads_lost?: { folders?: unknown } } | null | undefined)
     ?.cloud_uploads_lost;
   return cloudUploadsFrom(record?.folders);
+}
+
+/** What a session that runs has in its home folder: a message put the files of
+ *  a detached folder aside there. `known` and what is new in `value` (the
+ *  thread's record, or a `cloud_mount.files_put_aside` event), each place once. */
+export function cloudFilesPutAside(value: unknown, known: CloudUploads[] = []): CloudUploads[] {
+  const places = new Set(known.map(({ keptIn }) => keptIn));
+  return [
+    ...known,
+    ...cloudUploadsFrom(value).filter(({ keptIn }) => keptIn && !places.has(keptIn)),
+  ];
 }
 
 /** "docs/a.txt, docs/sub/b.txt and 3 more". */
