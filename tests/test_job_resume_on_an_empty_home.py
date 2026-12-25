@@ -353,6 +353,38 @@ async def test_a_home_with_foreign_files_is_refused_untouched(
     assert not (home / ".git").exists()
 
 
+@pytest.mark.asyncio
+async def test_a_file_that_was_deleted_in_git_does_not_come_back(
+    tmp_path, monkeypatch, work, remote, home
+):
+    git(work, "rm", "-q", "plan.md")
+    git(work, "commit", "-q", "-m", "no plan any more")
+    git(work, "push", "-q", "origin", BRANCH)
+    hold_snapshot(tmp_path, {"plan.md": "plan, first\n", "todos.yaml": "todos: []\n"})
+
+    await Setup(monkeypatch, home, remote).run()
+
+    assert not (home / "plan.md").exists()
+    assert (home / "todos.yaml").read_text() == "todos: []\n"
+
+
+@pytest.mark.asyncio
+async def test_a_version_that_was_never_pushed_is_named_in_the_log(
+    tmp_path, monkeypatch, remote, home, caplog
+):
+    """The last push did not get through, so the snapshot has the newer plan.
+    Git's stays in the tree; the log says where the other one is."""
+    folder = hold_snapshot(tmp_path, {"plan.md": "plan, third\n"}, phase=3)
+
+    with caplog.at_level(logging.WARNING):
+        await Setup(monkeypatch, home, remote).run()
+
+    assert_goes_on_from_git(home)
+    (line,) = [r.getMessage() for r in caplog.records if "no pushed" in r.getMessage()]
+    assert "phase 3" in line and "plan.md" in line and str(folder) in line
+    assert (folder / "plan.md").read_text() == "plan, third\n"
+
+
 # --- A crash in between ---
 
 

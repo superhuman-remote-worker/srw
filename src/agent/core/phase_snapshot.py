@@ -23,6 +23,7 @@ from typing import List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from agent.core.workspace import WorkspaceManager
+    from agent.managers.git_manager import GitManager
 
 logger = logging.getLogger(__name__)
 
@@ -538,7 +539,10 @@ class PhaseSnapshotManager:
 
         For a workspace that was just cloned from the job's repository: the
         clone is what the job pushed last, so nothing in it is replaced, and
-        the checkpoint DB is not touched. Never raises.
+        the checkpoint DB is not touched. A file that a commit deleted stays
+        away. A version that is in no pushed commit (the last push did not get
+        through) is not used either, but the log names it and where it is.
+        Never raises.
 
         Returns:
             The workspace-relative paths that were written.
@@ -557,10 +561,19 @@ class PhaseSnapshotManager:
             )
 
         added: List[str] = []
+        unpushed: List[str] = []
+        git = self._workspace_git() if remote else None
         for name in names:
             try:
                 if remote:
-                    if self._backend.exists(name):
+                    content = (snapshot_dir / name).read_bytes()
+                    there = self._backend.exists(name)
+                    if there or (git and git.paths_in_history([name]) != set()):
+                        same = there and (
+                            self._backend.read_file(name, binary=True) == content
+                        )
+                        if git and not same and not git.has_file_version(content):
+                            unpushed.append(name)
                         continue
                     if "/" in name:
                         self._backend.mkdir(name.rsplit("/", 1)[0])
@@ -580,12 +593,26 @@ class PhaseSnapshotManager:
                     f"[{self.job_id}] Could not add {name} from the phase "
                     f"{phase_number} snapshot: {e}"
                 )
+        if unpushed:
+            logger.warning(
+                f"[{self.job_id}] The phase {phase_number} snapshot has versions "
+                f"that are in no pushed commit: {unpushed}. The job goes on with "
+                f"the repository's; the copies stay in {snapshot_dir} on this "
+                "agent until that phase ends again or the agent is replaced"
+            )
         if added:
             logger.info(
                 f"[{self.job_id}] Added {len(added)} file(s) the workspace did not "
                 f"have from the phase {phase_number} snapshot: {added}"
             )
         return added
+
+    def _workspace_git(self) -> Optional["GitManager"]:
+        """Git in the remote workspace, or None when it has no repository."""
+        from agent.managers.git_manager import GitManager
+
+        git = GitManager(Path(self._backend.root), backend=self._backend)
+        return git if git.is_active else None
 
     def delete_snapshots_after(self, phase_number: int) -> int:
         """Delete all snapshots after a given phase number.
