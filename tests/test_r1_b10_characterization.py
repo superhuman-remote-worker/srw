@@ -21,7 +21,7 @@ import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -104,6 +104,44 @@ def _history_client(monkeypatch, *, vector_store, gate):
         },
     )
     return TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.mark.parametrize("query", ["", "?limit=50", "?before=2026-12-25T04:00:00Z"])
+def test_a_saved_turn_error_is_shown_without_a_credential(query):
+    """Only the ``error`` rows: what a person or the model wrote stays."""
+    text = "401: Incorrect API key provided: Zq81mRt5vKw0. Check it."
+    rows = [
+        {"role": role, "content": text, "tool_calls": None}
+        for role in ("human", "ai", "tool", "error")
+    ]
+    conn = MagicMock()
+    conn.fetchrow = AsyncMock(
+        return_value={"events_epoch": 1, "conversation_revision": 1}
+    )
+    store = MagicMock()
+    store.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+    store.get_thread_messages_history = AsyncMock(return_value=rows)
+    store.get_thread_messages_page = AsyncMock(return_value=(rows, False))
+    store.get_thread_message_count = AsyncMock(return_value=4)
+    app = mount_router(
+        thread_history.router,
+        factories={
+            "thread_history_dependencies_factory": (
+                lambda: thread_history.ThreadHistoryDependencies(
+                    store=store, vector_db=None, require_thread_owner=_owner_gate()
+                )
+            )
+        },
+    )
+
+    answer = TestClient(app).get(f"/api/persistent/threads/{THREAD_ID}/messages{query}")
+
+    assert [m["content"] for m in answer.json()["messages"]] == [
+        text,
+        text,
+        text,
+        "401: Incorrect API key provided: [REDACTED] Check it.",
+    ]
 
 
 def _permission_client(monkeypatch, *, store, gate, notifier, wake):

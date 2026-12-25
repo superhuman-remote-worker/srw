@@ -79,6 +79,7 @@ from orchestrator.services.stateless_workspace_upgrade import (
 )
 from orchestrator.services.vm_provisioner import vm_provisioner
 from orchestrator.services.workspace_tier_policy import LiteWorkspaceConfigError
+from shared.content_redaction import sanitize_text
 from shared.runtime.core.loader import canonical_config_name
 from shared.personal_memory import GRANT_KEY as PERSONAL_MEMORY_GRANT_KEY
 from shared.session_pending_memory import (
@@ -1187,7 +1188,7 @@ async def _assemble_claim_bundle(
                 await _refuse_worker_start(
                     unit_id,
                     reason="connector_bind_refused",
-                    message=str(refused.cause)[:1000],
+                    message=sanitize_text(str(refused.cause), limit=1000),
                     lease_token=lease_token,
                     job=job,
                     attestation=initial_attestation,

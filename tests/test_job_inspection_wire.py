@@ -634,6 +634,34 @@ async def test_both_rosters_publish_one_sanitized_spawn_shape(inspection_wire, a
 
 
 @pytest.mark.asyncio
+async def test_the_error_of_a_subagent_carries_no_credential(inspection_wire):
+    """The panel lists the subagents of a job and of a session with their errors."""
+    row = {
+        "id": UUID(THREAD),
+        "parent_job_id": UUID(JOB),
+        "status": "ended",
+        "subagent_status": "error",
+        "subagent_error": "401: Incorrect API key provided: Zq81mRt5vKw0. Check it.",
+        "created_at": STAMP,
+    }
+    db = inspection_wire.db
+    for rows in (db.list_subagent_threads, db.list_session_subagent_threads):
+        rows.side_effect = None
+        rows.return_value = [row, {**row, "subagent_error": None}]
+
+    for path in (
+        f"{JOB_PATH}/subagents",
+        f"/api/persistent/threads/{THREAD}/subagents",
+    ):
+        response = await get(inspection_wire, path)
+        assert response.status_code == 200, response.text
+        assert [child["error"] for child in response.json()["subagents"]] == [
+            "401: Incorrect API key provided: [REDACTED] Check it.",
+            None,
+        ]
+
+
+@pytest.mark.asyncio
 async def test_the_error_of_a_subjob_carries_no_credential(inspection_wire):
     """The panel lists the subjobs with their errors."""
     raw = "clone of https://oauth2:9f86d081884c7d659a2feaa0c55ad015@git.local/r failed"

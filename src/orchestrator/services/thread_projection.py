@@ -35,6 +35,7 @@ from orchestrator.services.container_provisioner import (
 from orchestrator.services.job_projection import (
     public_snapshot_record,
     redact_nested_workspace_state,
+    shown_error,
 )
 from orchestrator.services.session_workspace_view import (
     projected_idle_release,
@@ -271,6 +272,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # A row from before managed repositories had credential-free URLs holds
     # the Git server's password in ``workspace_container.git_remote_url``.
     thread["metadata"] = strip_url_userinfo(md)
+    # The page of a subagent shows why it stopped.
+    if thread.get("subagent_error"):
+        thread["subagent_error"] = shown_error(thread["subagent_error"])
     # These are internal capabilities or immutable physical cleanup evidence,
     # not owner API fields.  Never let a broad SELECT * list/detail response
     # leak them.  Cockpit gets only the durable, non-secret lifecycle shape.

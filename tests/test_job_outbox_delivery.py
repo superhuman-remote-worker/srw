@@ -270,3 +270,18 @@ async def test_no_main_cloud_for_the_owner_is_a_recorded_refusal():
 
     assert (result["state"], result["reason"]) == ("failed", "backend_unavailable")
     assert _record(store)["reason"] == "backend_unavailable"
+
+
+def test_the_record_of_a_failed_copy_has_no_half_credential():
+    """The detail is cut at 500 characters, here in the middle of the token."""
+    error = job_export.JobOutboxError(
+        "backend_unavailable",
+        503,
+        "x" * 476 + " https://oauth2:9f86d081884c7d65@git.local/r failed",
+    )
+
+    detail = job_export.outbox_record(error=error, trigger="completion")["detail"]
+
+    assert detail.startswith("x" * 476)
+    assert "9f86" not in detail
+    assert len(detail) <= 500

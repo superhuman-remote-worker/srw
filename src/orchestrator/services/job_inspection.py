@@ -13,6 +13,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from orchestrator.services.job_projection import shown_error
 from orchestrator.services.subagent_projection import subagent_thread_payload
 from shared.operator_pause_hold import explicit_resume_hold_source
 
@@ -155,6 +156,13 @@ async def get_job_subjobs(
     }
 
 
+def _shown_subagent(row: dict[str, Any]) -> dict[str, Any]:
+    """A spawn as people see it. Not in the shared projection: the agent reads
+    that one too, and settles a child again with the very text of the row."""
+    payload = subagent_thread_payload(row)
+    return {**payload, "error": shown_error(payload["error"])}
+
+
 async def get_job_subagents(
     *, job_id: str, dependencies: JobInspectionDependencies
 ) -> dict[str, Any]:
@@ -167,7 +175,7 @@ async def get_job_subagents(
     return {
         "job_id": job_id,
         "count": len(rows),
-        "subagents": [subagent_thread_payload(row) for row in rows],
+        "subagents": [_shown_subagent(row) for row in rows],
     }
 
 
@@ -187,7 +195,7 @@ async def get_session_subagents(
     return {
         "parent_thread_id": thread_id,
         "count": len(rows),
-        "subagents": [subagent_thread_payload(row) for row in rows],
+        "subagents": [_shown_subagent(row) for row in rows],
     }
 
 

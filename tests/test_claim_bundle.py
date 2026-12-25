@@ -1653,6 +1653,42 @@ async def test_a_bind_refused_in_the_claim_transaction_fails_the_job(
         scrub.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_the_message_of_a_refused_bind_has_no_half_credential(monkeypatch, scrub):
+    """The error is cut at 1000 characters, here in the middle of the token."""
+    from orchestrator import main as orch_main
+    from orchestrator.services import connector_bind_time, connector_credential_leases
+
+    built = job_runtime_module.JobStartRequest(job_id=UNIT_ID, description="work")
+    _db, _attest, refuse, dependencies = _refusing_worker_claim(
+        monkeypatch, orch_main, built, checkpoint=False
+    )
+    error = "x" * 976 + " https://oauth2:9f86d081884c7d65@git.local/r failed"
+    monkeypatch.setattr(
+        connector_credential_leases, "prepare_lease_delivery", AsyncMock()
+    )
+    monkeypatch.setattr(connector_credential_leases, "needs_leases", lambda _e: True)
+    monkeypatch.setattr(
+        connector_credential_leases,
+        "deliver_connector_leases",
+        AsyncMock(side_effect=connector_bind_time.BindTimeRefused(error)),
+    )
+
+    with pytest.raises(HTTPException):
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            dependencies=dependencies,
+        )
+
+    message = refuse.await_args.kwargs["message"]
+    assert message.startswith("x" * 976)
+    assert "9f86" not in message
+    assert len(message) <= 1000
+
+
 def test_the_claim_bundle_routes_refusals_to_the_completion_ledger():
     from orchestrator import main as orch_main
     from orchestrator.services import job_completion

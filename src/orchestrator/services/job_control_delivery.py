@@ -57,6 +57,7 @@ from orchestrator.services.stored_config_check import (
 from orchestrator.services.workspace_tier_policy import LiteWorkspaceConfigError
 from shared.backend_kinds import LITE_BACKENDS
 from shared.connectors.builtin import needs_knowledge_profile
+from shared.content_redaction import sanitize_text
 from shared.runtime.core.loader import canonical_config_name
 from shared.workspace_contract import WORKSPACE_RUNTIME_CONTEXT_KEY
 from shared.workspace_restore_notice import NOTICE_ID_KEY
@@ -1384,7 +1385,7 @@ async def resume_job_on_agent(
                 await _refuse_resume(
                     job,
                     reason="connector_bind_refused",
-                    message=str(exc)[:1000],
+                    message=sanitize_text(str(exc), limit=1000),
                     agent_id=agent_id,
                     workspace_authority=workspace_authority,
                     dependencies=dependencies,

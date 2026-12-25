@@ -1189,6 +1189,29 @@ async def test_a_refused_resume_fails_the_job_through_the_completion_ledger(
 
 
 @pytest.mark.asyncio
+async def test_the_message_of_a_refused_bind_has_no_half_credential(monkeypatch):
+    """The error is cut at 1000 characters, here in the middle of the token."""
+    from orchestrator.services import connector_bind_time, connector_credential_leases
+
+    dependencies, _message = _resume_refusal(
+        "connector_bind_refused", commands_on=True, monkeypatch=monkeypatch
+    )
+    error = "x" * 976 + " https://oauth2:9f86d081884c7d65@git.local/r failed"
+    monkeypatch.setattr(
+        connector_credential_leases,
+        "deliver_connector_leases_with",
+        AsyncMock(side_effect=connector_bind_time.BindTimeRefused(error)),
+    )
+
+    assert not await _resume(dependencies)
+
+    message = dependencies.refuse_job_start.await_args.kwargs["message"]
+    assert message.startswith("x" * 976)
+    assert "9f86" not in message
+    assert len(message) <= 1000
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", RESUME_REFUSALS)
 async def test_with_completion_commands_off_a_refused_resume_is_written(
     case, monkeypatch

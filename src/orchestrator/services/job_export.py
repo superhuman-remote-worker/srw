@@ -55,6 +55,7 @@ from orchestrator.services.cloud import (
 )
 from orchestrator.services.cloud.retry import BucketFull, bounded_wait
 from orchestrator.services.gitea import MAX_FILE_COPY_BYTES
+from shared.content_redaction import sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -578,7 +579,9 @@ def outbox_record(
     }
     if error is not None:
         record.update(
-            state="failed", reason=error.reason, detail=str(error.detail)[:500]
+            state="failed",
+            reason=error.reason,
+            detail=sanitize_text(str(error.detail), limit=500),
         )
         if error.handle:
             record["handle"] = error.handle

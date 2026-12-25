@@ -148,6 +148,21 @@ def test_detail_route_hides_the_record_of_the_vm_before() -> None:
     assert body["metadata"]["vm"] == {"status": "provisioning"}
 
 
+def test_detail_route_shows_the_error_of_a_subagent_without_a_credential() -> None:
+    row = {
+        **_raw_row(),
+        "kind": "subagent",
+        "subagent_error": "401: Incorrect API key provided: Zq81mRt5vKw0. Check it.",
+    }
+
+    body = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}").json()
+
+    assert (
+        body["subagent_error"]
+        == "401: Incorrect API key provided: [REDACTED] Check it."
+    )
+
+
 def test_detail_route_projects_settled_permanent_cleanup_as_ending() -> None:
     row = {
         **_raw_row(),

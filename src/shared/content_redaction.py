@@ -100,9 +100,10 @@ _KEEP_PASSWORD = r"(?!(?:" + _PLACEHOLDER + r"|\[REDACTED\])@)"
 # global `(?i)` the all-caps placeholder shapes would match any lowercase word.
 #
 # The name may end a longer one (`GITEA_TOKEN=`, `OPENAI_API_KEY=`): `_` is a
-# word character, so `\b` in front of it saw no name there.
+# word character, so `\b` in front of it saw no name there. `API key provided`
+# is how a provider quotes the key it refuses.
 _SECRET_NAMES = (
-    r"authorization|api[_-]?key|secret|client[_-]?secret|password|passwd"
+    r"authorization|api[ _-]?key(?: provided)?|secret|client[_-]?secret|password|passwd"
     r"|token|access[_-]?key|private[_-]?key|refresh[_-]?token"
 )
 # An HTTP auth scheme word, taken with the credential it introduces
@@ -119,6 +120,22 @@ _KV_SECRET = re.compile(
     + _AUTH_SCHEME
     + r"?[^\s\"',}{)]{1,4096})"
 )
+
+# What a secret-ish name may carry in plain view: a word about the value
+# (`DB_PASSWORD: is not set`, `has_token=false`) is the cause that a reader
+# needs, and a bare number under a token is a count or a fence
+# (`max_token=4096`). Under any other name a number can be the password.
+_VALUE_WORD = re.compile(
+    r"(?i:true|false|none|null|missing|not|is|unset|empty|required)[.;:\]>]*"
+)
+_NUMBER = re.compile(r"[0-9]+[.;:\]>]*")
+
+
+def _no_secret(name: str, value: str) -> bool:
+    if _VALUE_WORD.fullmatch(value):
+        return True
+    return name.lower().endswith("token") and _NUMBER.fullmatch(value) is not None
+
 
 # A JWT, bounded on the left by a character outside its own alphabet. `\b`
 # was not enough: `-` is a word boundary AND a JWT character, so `eyJ-eyJ-…`
@@ -374,10 +391,12 @@ def _redact(text: str, secrets: Sequence[str], *, presentation: bool) -> Redacti
         result, n = _PEM_HEADER.subn(REDACTED, result)
         count += n
 
-        def _kv(match: re.Match[str]) -> str:
-            return f"{match.group(1)}{match.group(2)}{REDACTED}"
-
-        result, n = _KV_SECRET.subn(_kv, result)
+        result, n = _sub(
+            _KV_SECRET,
+            result,
+            lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}",
+            lambda m: _no_secret(m.group(1), m.group(3)),
+        )
         count += n
 
     if not presentation:
@@ -478,6 +497,7 @@ def sanitize_data(value: Any, *, secrets: Sequence[str] = ()) -> DataRedaction:
                 and len(key) <= 256
                 and _SECRET_KEY.search(key)
                 and not re.fullmatch(_PLACEHOLDER, item)
+                and not _no_secret(key, item)
             ):
                 out[key] = REDACTED
                 count += 1

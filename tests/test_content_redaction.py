@@ -174,6 +174,70 @@ class TestFalsePositives:
         assert sanitize(text).text == text
 
 
+class TestWhatIsNoSecret:
+    """A word about a value is the cause that the reader needs."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "DB_PASSWORD: is not set",
+            "GITEA_TOKEN: missing",
+            "GITEA_TOKEN: missing.",
+            "has_token=false",
+            "lease_token: None, retry",
+            "client_secret = 'required'",
+            "API key: not configured",
+            '{"password": "", "token": null}',
+            "max_token=4096",
+            "claim_token=12, lease_token: 7.",
+        ],
+    )
+    def test_stays_readable(self, text):
+        assert sanitize(text).text == text
+        assert not sanitize(text).redacted
+
+    @pytest.mark.parametrize(
+        ("text", "shown"),
+        [
+            # A password can be a number, and it can begin with such a word.
+            ("DB_PASSWORD=4096", "DB_PASSWORD=[REDACTED]"),
+            ("client_secret: 12", "client_secret: [REDACTED]"),
+            ("API key: 4096", "API key: [REDACTED]"),
+            ("password: nothing-to-see", "password: [REDACTED]"),
+            ("password=true-blue7", "password=[REDACTED]"),
+            ("token=4096a", "token=[REDACTED]"),
+            # Code looks like a value; telling them apart would be a guess.
+            (
+                "page_token = response.next_page_token",
+                "page_token = [REDACTED]",
+            ),
+            (
+                "Incorrect API key provided: Zq81mRt5vKw0",
+                "Incorrect API key provided: [REDACTED]",
+            ),
+            ("Received API Key = Zq81mRt5vKw0", "Received API Key = [REDACTED]"),
+        ],
+    )
+    def test_stays_hidden(self, text, shown):
+        assert sanitize(text).text == shown
+
+    def test_the_same_under_a_json_key(self):
+        value = {
+            "gitea_token": "missing",
+            "lease_token": "12",
+            "password": "12",
+            "secret": "not-a-word",
+            "api key": "Zq81mRt5vKw0",
+        }
+        assert sanitize_data(value).value == {
+            "gitea_token": "missing",
+            "lease_token": "12",
+            "password": "[REDACTED]",
+            "secret": "[REDACTED]",
+            "api key": "[REDACTED]",
+        }
+
+
 class TestReporting:
     def test_count_lets_a_surface_say_something_was_withheld(self):
         r = sanitize("a=1 password: one api_key=two")
