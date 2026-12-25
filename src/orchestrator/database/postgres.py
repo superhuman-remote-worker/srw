@@ -33722,8 +33722,15 @@ class PostgresDB:
         job_id: str | None = None,
         operation: str | None = None,
         lease_seconds: int = 300,
+        expected_blob_sha: str | None = None,
+        write_mode: str | None = None,
     ) -> Dict[str, Any]:
-        """Persist and lease retry intent before the canonical git mutation."""
+        """Persist and lease retry intent before the canonical git mutation.
+
+        A caller asks now, so only an attempt in flight stands in its way: a
+        write refused earlier, or one that waits for its next repeat, is taken
+        up again at once, with this caller's version and mode.
+        """
         project_uuid = UUID(project_id)
         job_uuid = UUID(job_id) if job_id else None
         attempt_token = uuid4()
@@ -33757,11 +33764,12 @@ class PostgresDB:
                         (project_id, note_id, content, content_hash, job_id,
                          canonical_state, projection_state, retry_state,
                          attempts, attempt_token, lease_expires_at,
-                         last_attempted_at, next_retry_at, operation, updated_at)
+                         last_attempted_at, next_retry_at, operation,
+                         expected_blob_sha, write_mode, updated_at)
                     VALUES ($1, $2, $3, $4, $5, 'pending_sync', 'pending',
                             'retryable', 1, $6,
                             now() + make_interval(secs => $8::double precision),
-                            now(), now(), $7, now())
+                            now(), now(), $7, $9, $10, now())
                     ON CONFLICT (project_id, note_id, content_hash)
                         WHERE canonical_state IN ('pending_sync', 'failed')
                     DO NOTHING
@@ -33775,6 +33783,8 @@ class PostgresDB:
                     attempt_token,
                     operation,
                     float(lease_seconds),
+                    expected_blob_sha,
+                    write_mode,
                 )
                 if row is None:
                     row = await conn.fetchrow(
@@ -33783,6 +33793,10 @@ class PostgresDB:
                            SET content = $3,
                                job_id = COALESCE($5, job_id),
                                operation = COALESCE($7, operation),
+                               expected_blob_sha = $9,
+                               write_mode = $10,
+                               canonical_state = 'pending_sync',
+                               retry_state = 'retryable',
                                attempts = attempts + 1,
                                attempt_token = $6,
                                lease_expires_at = now() + make_interval(
@@ -33793,8 +33807,6 @@ class PostgresDB:
                          WHERE project_id = $1 AND note_id = $2
                            AND content_hash = $4
                            AND canonical_state IN ('pending_sync', 'failed')
-                           AND retry_state = 'retryable'
-                           AND COALESCE(next_retry_at, now()) <= now()
                            AND COALESCE(lease_expires_at, 'epoch') <= now()
                         RETURNING *
                         """,
@@ -33806,6 +33818,8 @@ class PostgresDB:
                         attempt_token,
                         operation,
                         float(lease_seconds),
+                        expected_blob_sha,
+                        write_mode,
                     )
                 if row is None:
                     row = await conn.fetchrow(
@@ -33841,7 +33855,12 @@ class PostgresDB:
         operation: str | None = None,
         retry_after_seconds: int = 60,
         attempt_token: str | None = None,
+        expected_blob_sha: str | None = None,
+        write_mode: str | None = None,
     ) -> Optional[Dict[str, Any]]:
+        """Settle one attempt. ``expected_blob_sha`` and ``write_mode`` are what
+        the attempt found when its caller named neither; a repeat is held to
+        them."""
         canonical_state = (
             "canonical" if canonical else ("failed" if permanent else "pending_sync")
         )
@@ -33868,6 +33887,8 @@ class PostgresDB:
                        branch = COALESCE($9, branch),
                        path = COALESCE($10, path),
                        operation = COALESCE(operation, $11),
+                       expected_blob_sha = COALESCE(expected_blob_sha, $14),
+                       write_mode = COALESCE(write_mode, $15),
                        updated_at = now()
                  WHERE id = $1
                    AND ($13::uuid IS NULL OR attempt_token = $13::uuid)
@@ -33886,6 +33907,8 @@ class PostgresDB:
                 operation,
                 float(retry_after_seconds),
                 UUID(attempt_token) if attempt_token else None,
+                expected_blob_sha,
+                write_mode,
             )
         return dict(row) if row else None
 

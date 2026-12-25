@@ -102,6 +102,14 @@ def _knowledge_deps(
 _ADMIN_CALLER = ({"id": "u-admin", "is_admin": True}, {"id": "p-1"})
 
 
+@pytest.fixture(autouse=True)
+def _no_pause():
+    with patch(
+        "orchestrator.services.kb_materialize._pause_before_attempt", AsyncMock()
+    ):
+        yield
+
+
 def _blob_sha(text: str) -> str:
     data = text.encode("utf-8")
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
@@ -305,24 +313,18 @@ class TestMaterializeCreate:
         assert g.change_files.await_args.kwargs["message"] == f"kb: {SLUG}"
 
     @pytest.mark.asyncio
-    async def test_unreadable_tree_still_attempts_a_create(self):
-        """An empty/unreadable tree is a guess, not a stop — the flip-retry
-        below is what covers a wrong guess."""
-        g = _make_gitea(tree_ok=False)
+    @pytest.mark.parametrize("unreadable", [{"tree_ok": False}, {"tree_raises": True}])
+    async def test_without_the_tree_nothing_is_written(self, unreadable):
+        """Nobody knows then whether the note exists or in which folder: a
+        guessed create could put a second file with its id beside it."""
+        g = _make_gitea(**unreadable)
 
         result, _, _ = await _run(g)
 
-        assert result["status"] == "committed"
-        assert result["operation"] == "create"
-
-    @pytest.mark.asyncio
-    async def test_tree_probe_raising_does_not_fail_the_write(self):
-        g = _make_gitea(tree_raises=True)
-
-        result, _, _ = await _run(g)
-
-        assert result["status"] == "committed"
-        assert result["operation"] == "create"
+        assert result["status"] == "failed"
+        assert result["reason"] == "tree-unreadable"
+        assert result["retry_state"] == "retryable"
+        g.change_files.assert_not_awaited()
 
 
 class TestMaterializeUpdate:
@@ -397,35 +399,6 @@ class TestMaterializeUpdate:
 
         assert result["status"] == "committed"
         assert result["operation"] == "update"
-
-
-class TestOperationFlipRetry:
-    @pytest.mark.asyncio
-    async def test_refused_create_is_retried_as_update(self):
-        """Concurrent writer (or an unreadable tree) landed the path between
-        the probe and the commit: the 422 is recovered, not lost."""
-        g = _make_gitea(change_results=[False, True])
-
-        result, _, _ = await _run(g)
-
-        assert result["status"] == "committed"
-        assert result["operation"] == "update"
-        assert g.change_files.await_count == 2
-        ops = [c.args[2][0]["operation"] for c in g.change_files.await_args_list]
-        assert ops == ["create", "update"]
-
-    @pytest.mark.asyncio
-    async def test_refused_update_is_retried_as_create(self):
-        g = _make_gitea(
-            tree_paths={PATH: "stale" + "0" * 35}, change_results=[False, True]
-        )
-
-        result, _, _ = await _run(g)
-
-        assert result["status"] == "committed"
-        assert result["operation"] == "create"
-        ops = [c.args[2][0]["operation"] for c in g.change_files.await_args_list]
-        assert ops == ["update", "create"]
 
 
 # =============================================================================
@@ -589,21 +562,6 @@ class TestCompareAndSwap:
         assert result["reason"] == "tree-unreadable"
         assert result["retry_state"] == "retryable"
         g.change_files.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_forge_refusal_of_a_conditional_write_is_precondition_failed(self):
-        """E4 S2: two writers whose tree probes both preceded either commit.
-        The probe passes for both; the forge (given the SHA) refuses the
-        second. That refusal is final — no flip to `create`, no retry."""
-        current = _blob_sha(BODY)
-        g = _make_gitea(tree_paths={PATH: current}, change_results=[False, False])
-        result, db = await self._write(g, expected=current)
-        assert result["status"] == "failed"
-        assert result["reason"] == "precondition-failed"
-        assert result["retry_state"] == "permanent"
-        assert g.change_files.await_count == 1  # no opposite-operation retry
-        sent = g.change_files.await_args.args[2][0]
-        assert sent["sha"] == current and sent["operation"] == "update"
 
     @pytest.mark.asyncio
     async def test_no_token_keeps_last_writer_wins(self):
@@ -824,44 +782,6 @@ class TestMaterializeDelete:
         assert result["row_deleted"] is False
 
     @pytest.mark.asyncio
-    async def test_a_previously_refused_identical_delete_reports_the_refusal(self):
-        """E6 run 3: the purge lane re-asked with the same stale token; the
-        ledger held a permanent intent for that payload and the op said
-        `attempt-in-progress`. It must say what actually happened."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
-        g.delete_path = AsyncMock(return_value="deleted")
-        db = _ledger_db()
-
-        async def _begin(**kwargs):
-            return {
-                "id": uuid.uuid4(),
-                "canonical_state": "failed",
-                "projection_state": "pending",
-                "retry_state": "permanent",
-                "attempt_claimed": False,
-                "last_error": "precondition-failed",
-                "path": PATH,
-            }
-
-        db.begin_knowledge_materialization.side_effect = _begin
-        store = self._store()
-        with _patch_resolve(_ref()):
-            result = await materialize_knowledge_note_delete(
-                postgres_db=db,
-                gitea_client=g,
-                project_id=PROJECT,
-                slug=SLUG,
-                expected_blob_sha="0" * 40,
-                store=store,
-            )
-        assert result["status"] == "failed"
-        assert result["reason"] == "precondition-failed"
-        assert result["retry_state"] == "permanent"
-        assert result["row_deleted"] is False
-        g.delete_path.assert_not_awaited()
-        store.delete_kb_note.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_retry_dispatch_routes_a_delete_intent(self):
         from orchestrator.services.kb_materialize import (
             retry_knowledge_materialization_intent,
@@ -877,6 +797,8 @@ class TestMaterializeDelete:
             "job_id": JOB,
             "operation": "delete",
             "content": '{"reason": "stale", "expected_blob_sha": null}',
+            # What the first attempt found; the caller had named no version.
+            "expected_blob_sha": _blob_sha(BODY),
             "attempt_token": uuid.uuid4(),
         }
         with _patch_resolve(_ref()):
@@ -1164,16 +1086,18 @@ class TestFailures:
         assert "canonical_ready_at" not in result
 
     @pytest.mark.asyncio
-    async def test_both_operations_refused_reports_commit_refused(self):
-        g = _make_gitea(change_results=[False, False])
+    async def test_a_forge_that_keeps_refusing_is_a_retryable_failure(self):
+        """The note is as it was, so nobody was faster: this is not a conflict."""
+        g = _make_gitea(change_results=[False] * 9)
 
         result, _, _ = await _run(g)
 
         assert result["status"] == "failed"
-        assert result["reason"] == "commit-refused"
+        assert result["reason"] == "commit-error"
+        assert result["retry_state"] == "retryable"
         assert result["repo"] == REPO
         assert result["path"] == PATH
-        assert g.change_files.await_count == 2
+        assert g.change_files.await_count == 5
 
     @pytest.mark.asyncio
     async def test_raising_gitea_reports_commit_error(self):

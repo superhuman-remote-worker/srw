@@ -1224,6 +1224,13 @@ def _repo_db(**roles):
     return db
 
 
+# What the vault holds in the tests below, as the forge lists it.
+_VAULT_TREE = [
+    {"path": f"knowledge/{note}.md", "type": "blob", "sha": f"sha-{note}"}
+    for note in ("feature-x", "decision-verdict-1")
+]
+
+
 class TestCloseBacklogTicket:
     @pytest.mark.asyncio
     async def test_already_canonical_without_snapshot_fails_before_projection(self):
@@ -1276,6 +1283,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
         permits = 0
 
         async def authority_check():
@@ -1326,6 +1334,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
 
         ok = await close_backlog_ticket(
             vector_db,
@@ -1441,6 +1450,7 @@ class TestCloseBacklogTicket:
         gitea.get_file_content = AsyncMock(return_value=None)
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
 
         with caplog.at_level(
             logging.INFO, logger="orchestrator.services.project_backlog"
@@ -1549,6 +1559,7 @@ class TestCloseBacklogTicket:
             return_value="---\nid: decision-verdict-1\ntype: decision\nstatus: active\n---\n# T\n"
         )
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
 
         with caplog.at_level(
             logging.WARNING, logger="orchestrator.services.project_backlog"
@@ -1594,6 +1605,7 @@ class TestCloseBacklogTicket:
             return_value="---\nid: issue-real-ticket\ntype: issue\nstatus: active\n---\n# T\n"
         )
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
 
         with caplog.at_level(
             logging.WARNING, logger="orchestrator.services.project_backlog"
@@ -1638,6 +1650,7 @@ class TestCloseBacklogTicket:
         gitea.get_file_content = AsyncMock(return_value="# Just a heading\n\nbody\n")
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
 
         ok = await close_backlog_ticket(
             vector_db,
@@ -1676,6 +1689,7 @@ class TestCloseBacklogTicket:
         gitea.get_file_content = AsyncMock(return_value="# Just a heading\n\nbody\n")
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
 
         with caplog.at_level(
             logging.WARNING, logger="orchestrator.services.project_backlog"
@@ -1723,6 +1737,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
 
         with caplog.at_level(
             logging.WARNING, logger="orchestrator.services.project_backlog"
@@ -1773,6 +1788,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
 
         ok = await close_backlog_ticket(
             vector_db,
@@ -1820,6 +1836,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
         # The metadata write finds the note's file in the tree first.
         gitea.list_tree = AsyncMock(
             return_value=[
@@ -1881,6 +1898,7 @@ class TestCloseBacklogTicketRepoResolution:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
         return vector_db, gitea, conn
 
     async def _close(self, postgres_db):

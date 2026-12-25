@@ -1109,12 +1109,19 @@ class GiteaClient:
             message: Commit message.
 
         Returns:
-            True on success, False otherwise.
+            True on success, False otherwise: also when a path would not stay
+            in the repository (the same rules as for reading a file).
         """
         if not self._initialized:
             return False
         if not files:
             return True
+        try:
+            for f in files:
+                encode_repo_path(f["path"])
+        except GiteaPathError as e:
+            logger.warning(f"change_files refused for {repo_name}@{branch}: {e}")
+            return False
 
         client = self._get_client()
         payload = {
@@ -1170,7 +1177,8 @@ class GiteaClient:
 
         * ``deleted`` — commit landed.
         * ``absent`` — no such path on the branch (already gone: success).
-        * ``conflict`` — the forge refused the SHA (409/422): re-read first.
+        * ``conflict`` — the forge refused the SHA (409/422, and 400 "sha does
+          not match" from Gitea 1.22): re-read first.
         * ``error`` — transport/auth/other failure: retryable.
         """
         if not self._initialized:
@@ -1201,7 +1209,9 @@ class GiteaClient:
                 return "deleted"
             if resp.status_code == 404:
                 return "absent"
-            if resp.status_code in (409, 422):
+            if resp.status_code in (409, 422) or (
+                resp.status_code == 400 and "sha does not match" in resp.text
+            ):
                 logger.info(
                     f"delete_path refused for {repo_name}@{branch}:{path} "
                     f"(status {resp.status_code}): {resp.text[:200]}"
@@ -1396,8 +1406,11 @@ class GiteaClient:
         ``text`` is None, and the forge refuses with 422 when the file has
         moved. The caller chooses create or update from its own read: an
         update of a missing path is answered 500, which is never read as
-        "missing". Unlike :meth:`change_files` the forge's answer is kept.
+        "missing". Unlike :meth:`change_files` the forge's answer is kept, and
+        a path that would not stay in the repository raises
+        :class:`GiteaPathError`, as in :meth:`read_text_file`.
         """
+        encode_repo_path(path)
         if not self._initialized:
             return FileCommit("unknown", detail="forge not initialised")
         if text is None and not blob_sha:
