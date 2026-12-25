@@ -6,9 +6,12 @@ import json
 import logging
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from orchestrator.services.vm_workspace_recovery_store import (
+    VM_RECYCLE_SOURCES,
+    VMWorkspaceRecoveryStore,
     acquire_vm_cleanup_permit,
     complete_vm_cleanup_permit,
     completed_cleanup_outcome,
@@ -110,6 +113,36 @@ OLD_VM_IS_LEFT = {
     "code": "job_old_vm_left",
     "message": "An operator has to delete the old VM of this job; then Resume works.",
 }
+#: The same when its record does not say which VM that was: only the clean-up of
+#: exactly this VM gives back what is reserved for it.
+OLD_VM_IS_COUNTED = {
+    "code": "job_old_vm_counted",
+    "message": "SRW still reserves CPU and memory for the old VM of this job. An "
+    "operator has to look at it; then Resume works.",
+}
+
+
+def names_its_vm(record: Mapping[str, Any]) -> bool:
+    """Whether the record says which VM it is of, and which disk that had. It does not
+    when the answer to the create was lost."""
+    return bool(
+        record.get("vm_uid")
+        and record.get("rootdisk_pvc_uid")
+        and record.get("identity_authenticated") is True
+    )
+
+
+def names_of(identity: Any) -> dict[str, Any]:
+    """The same for the record, before the VM goes: nobody can say it any more then,
+    and a clean-up goes on only for exactly the VM that it was admitted for."""
+    if identity.vm_uid is None or identity.rootdisk_pvc_uid is None:
+        return {}
+    return {
+        "vm_uid": identity.vm_uid,
+        "rootdisk_pvc_uid": identity.rootdisk_pvc_uid,
+        "identity_authenticated": True,
+        "identity_provision_generation": identity.provision_generation,
+    }
 
 
 def silent_vm_text(provisioner: Any) -> str:
@@ -207,6 +240,10 @@ async def open_cleanup_text(db: Any, job_id: str) -> str | dict[str, str]:
         "retiring_process_zero",
         "delete_failed",
     }:
+        if not names_its_vm(last_vm) and (
+            await VMWorkspaceRecoveryStore(db).job_vm_is_charged(job_id)
+        ):
+            return OLD_VM_IS_COUNTED
         return OLD_VM_IS_LEFT
     result = (vm or last_vm).get("retirement_last_result")
     return _TEXT_OF_RESULT.get(result) or (
@@ -354,7 +391,15 @@ async def recycle_provisioning_vm(
                 purge_disk=False,
             )
             cleanup = await acquire_vm_cleanup_permit(recovery_store, **admission)
-            if cleanup.reason == "workspace_cleanup_already_admitted":
+            held = cleanup.reason == "workspace_cleanup_already_admitted"
+            taken = held and await take_over_unnamed_recycle(
+                job_id, identity, provisioner=provisioner, recovery_store=recovery_store
+            )
+            if taken:
+                identity, cleanup, old = taken
+                admission["identity"] = identity
+                old_recovery = "taken_over" if old else None
+            elif held:
                 old_recovery = await _take_over_old_recovery(
                     job_id,
                     identity,
@@ -410,6 +455,10 @@ async def recycle_provisioning_vm(
         else:
             replayed = disposition = completed_cleanup_outcome(cleanup)
             if replayed is None:
+                if (named := names_of(identity)) and not names_its_vm(vm):
+                    await db.merge_vm_context_if_provision_generation(
+                        job_id, generation, named
+                    )
                 outcome = await provisioner.release_vm_captured(
                     job_id,
                     identity,
@@ -618,6 +667,42 @@ async def _recorded_silence(db: Any, job_id: str) -> dict[str, Any] | None:
     if isinstance(context, str):
         context = json.loads(context)
     return (context.get("vm") or {}).get(GUEST_SILENCE_KEY)
+
+
+async def take_over_unnamed_recycle(
+    job_id: str, identity: Any, *, provisioner: Any, recovery_store: Any
+) -> tuple[Any, Any, bool] | None:
+    """Go on with the open recycle of the Job's VM when its record does not name it.
+
+    ``identity`` is what the record and the controller say now. It misses the VM or
+    the disk that is gone, so it does not match the clean-up. That nothing is left of
+    this VM is enough: its processes stopped, and no VM has the name.
+
+    None: the record names it, or something may be left. Otherwise the identity to go
+    on with, the permit, and whether an older version had begun it.
+    """
+    if names_of(identity):
+        return None
+    generation = identity.provision_generation
+    if not await recovery_store.job_vm_processes_stopped(job_id, generation):
+        return None
+    left = await provisioner.what_is_left_of_job_vm(job_id, generation)
+    if (
+        left is None
+        or left["machine"]
+        or (left["stranger"] or {}).get("kind") == "VirtualMachine"
+    ):
+        return None
+    recycle = await recovery_store.open_job_vm_recycle(job_id)
+    if recycle is None or identity.rootdisk_pvc_uid not in (None, recycle["pvc_uid"]):
+        return None
+    identity = replace(identity, rootdisk_pvc_uid=recycle["pvc_uid"])
+    permit = await recovery_store.take_over_job_vm_recycle(
+        recycle["id"], job_id, identity, any_vm=True, current=True
+    )
+    if permit is None:
+        return None
+    return identity, permit, recycle["source"] != VM_RECYCLE_SOURCES[0]
 
 
 async def _take_over_old_recovery(

@@ -765,18 +765,20 @@ async def test_policy1_selector_distinguishes_absent_and_exact_authority(db):
         vm_uid=state["frozen"]["vm_uid"],
         pvc_uid=state["frozen"]["pvc_uid"],
     )
+    # The VM can be gone before anybody knew its UID.
+    unnamed = {**args, "vm_uid": None}
     assert await current_policy1_retention_parent(db, None, **args) == "other"
+    assert await current_policy1_retention_parent(db, None, **unnamed) == "other"
     permit = await acquire(state)
     assert (
         await current_policy1_retention_parent(db, permit.parent_cleanup, **args)
         == "open"
     )
-    assert (
-        await current_policy1_retention_parent(
-            db, permit.parent_cleanup, **{**args, "vm_uid": str(uuid4())}
+    for other in ({**args, "vm_uid": str(uuid4())}, unnamed):
+        assert (
+            await current_policy1_retention_parent(db, permit.parent_cleanup, **other)
+            is None
         )
-        is None
-    )
 
 
 @pytest.mark.asyncio

@@ -271,8 +271,6 @@ async def current_policy1_retention_parent(
     try:
         owner = _uuid(job_id)
         incarnation = _uuid(generation)
-        expected_vm = _uuid(vm_uid)
-        expected_pvc = _uuid(pvc_uid)
         async with db.acquire() as conn:
             if not await _installed(conn):
                 return None
@@ -295,6 +293,8 @@ async def current_policy1_retention_parent(
                 )
             if row["policy_version"] != 1:
                 return "other"
+            # Only here: the VM can be gone before anybody knew its UID.
+            expected_vm, expected_pvc = _uuid(vm_uid), _uuid(pvc_uid)
             # An outer transaction makes a newly admitted stop intent
             # savepoint-local. Refuse policy-1 physical effects in that scope.
             if conn.is_in_transaction():

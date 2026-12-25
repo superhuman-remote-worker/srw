@@ -1743,6 +1743,8 @@ class VMProvisioner:
                     rootdisk_uid is not None
                     and probe.rootdisk_identity_known
                     and rootdisk_uid != probed_rootdisk_uid
+                    # The disk of a VM that is gone may be gone too.
+                    and (probed_rootdisk_uid or probe.disposition != "absent")
                 ):
                     raise RuntimeError("VM teardown immutable identity changed")
                 if vm_uid is None:
