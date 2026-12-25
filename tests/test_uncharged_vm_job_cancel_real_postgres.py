@@ -11,6 +11,7 @@ minute, the reaper, Resume and Delete are the real ones.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -128,16 +129,15 @@ class Job(DeletedJob):
 
     async def resume(self, tmp_path):
         """The real Resume."""
-        return await never_made.Job.resume(
-            SimpleNamespace(
-                commands=self.commands,
-                db=self.db,
-                owner=str(self.owner),
-                provisioner=self.controller,
-                row=self.row,
-            ),
-            tmp_path,
+        job = SimpleNamespace(
+            commands=self.commands,
+            db=self.db,
+            owner=str(self.owner),
+            provisioner=self.controller,
+            row=self.row,
         )
+        job.resume_controls = functools.partial(never_made.Job.resume_controls, job)
+        return await never_made.Job.resume(job, tmp_path)
 
     async def how_it_ended(self):
         """What is left of its VM, whoever ended the Job."""
