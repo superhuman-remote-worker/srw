@@ -1054,14 +1054,8 @@ async def test_a_recycle_that_an_older_resume_left_open_is_closed(
 ):
     owner, controller, clock, old = await _put_aside(db, monkeypatch, lane, how)
     if now == "another VM":
-        fresh = controller._fresh_provision_ctx()
-        await _unchecked(
-            db,
-            "UPDATE jobs SET context=context||jsonb_build_object('vm',$2::jsonb) "
-            "WHERE id=$1",
-            owner,
-            json.dumps(old | fresh | {"status": "deleted"}),
-        )
+        record = old | controller._fresh_provision_ctx() | {"status": "deleted"}
+        await _next_vm(db, owner, monkeypatch, controller, **record)
 
     with caplog.at_level(logging.WARNING):
         await Reaper(db, clock, controller).tick()
