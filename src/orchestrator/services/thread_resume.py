@@ -43,6 +43,7 @@ from orchestrator.services.session_cloud_preparation import (
     ensure_new_outbox_folder,
     outbox_selected,
 )
+from orchestrator.services.session_class_policy import require_stateless_end_workspace
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_admission import (
     protected_cloud_marker_state,
@@ -52,7 +53,10 @@ from orchestrator.services.session_runtime_admission import (
 )
 from orchestrator.services.snapshot_retention import SessionArchiveExpired
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
-from orchestrator.services.thread_retirement import ThreadRetirementOperations
+from orchestrator.services.thread_retirement import (
+    ThreadRetirementOperations,
+    cloud_uploads_pending,
+)
 from orchestrator.services.vm_thread_initial import (
     session_vm_failed_message,
     session_vm_failure,
@@ -276,6 +280,16 @@ async def thread_config_drift(
     )
 
 
+def _gate_before_resume(
+    thread: dict[str, Any], gate: Callable[..., Any]
+) -> Callable[..., Any]:
+    if thread.get("status") == "ended" and (
+        "_stateless_workspace_retirement_pending" in thread_metadata_object(thread)
+    ):
+        return require_stateless_end_workspace
+    return gate
+
+
 async def resume_thread(
     thread_id: str,
     user: dict[str, Any],
@@ -345,8 +359,10 @@ async def resume_thread(
     if execution_lane == LANE_STATELESS:
         # Resume is topology-neutral for a queue-served thread: validate the
         # workspace/class before mutating, then reset lifecycle state without
-        # binding or provisioning a dedicated agent below.
-        _require_stateless_workspace(thread)
+        # binding or provisioning a dedicated agent below. An End that is not
+        # finished left its workspace retiring: Resume finishes it first, under
+        # the End's own gate, and asks this one then.
+        _gate_before_resume(thread, _require_stateless_workspace)(thread)
     elif execution_lane != LANE_PINNED:
         # Unknown future lanes must never inherit either current control plane.
         raise HTTPException(
@@ -507,7 +523,9 @@ async def resume_thread(
                 locked_thread = await postgres_db.get_thread(thread_id)
                 if not locked_thread:
                     raise HTTPException(status_code=404, detail="Thread not found")
-                _require_stateless_workspace(locked_thread)
+                _gate_before_resume(locked_thread, _require_stateless_workspace)(
+                    locked_thread
+                )
                 locked_metadata = thread_metadata_object(locked_thread)
                 if locked_thread.get("status") != "ended":
                     raise HTTPException(
@@ -531,11 +549,22 @@ async def resume_thread(
                 # in-progress markers. Legacy/pre-protocol rows may be ended
                 # while a Ready workspace and shell still exist; reopening one
                 # without a terminal ACK would bypass the lifecycle fence.
-                await _reconcile_stateless_thread_retirement(
-                    thread_id,
-                    force=True,
-                    permanent=False,
-                )
+                try:
+                    await _reconcile_stateless_thread_retirement(
+                        thread_id,
+                        force=True,
+                        permanent=False,
+                    )
+                except HTTPException as refused:
+                    detail = refused.detail
+                    if (
+                        isinstance(detail, dict)
+                        and detail.get("code") == "cloud_uploads_pending"
+                    ):
+                        raise cloud_uploads_pending(
+                            detail["folders"], resumes=True
+                        ) from refused
+                    raise
                 locked_thread = await postgres_db.get_thread(thread_id)
                 if not locked_thread:
                     raise HTTPException(status_code=404, detail="Thread not found")
@@ -545,6 +574,7 @@ async def resume_thread(
                         status_code=503,
                         detail="Stateless workspace retirement remains incomplete",
                     )
+                _require_stateless_workspace(locked_thread)
                 settled = locked_metadata.get("_stateless_workspace_retirement_settled")
                 if isinstance(settled, dict) and "initial_creation" in settled:
                     if not await container_provisioner.validate_retained_initial_workspace_storage(

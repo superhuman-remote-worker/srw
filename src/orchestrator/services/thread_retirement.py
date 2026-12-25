@@ -442,17 +442,25 @@ def final_memory_extraction_pending() -> HTTPException:
 CLOUD_UPLOADS_LOST_KEY = "cloud_uploads_lost"
 
 
-def cloud_uploads_pending(folders: list[dict[str, Any]]) -> HTTPException:
-    """End waits: files written to a cloud folder are not uploaded yet."""
+def cloud_uploads_pending(
+    folders: list[dict[str, Any]], *, resumes: bool = False
+) -> HTTPException:
+    """End waits: files written to a cloud folder are not uploaded yet. A
+    Resume (``resumes``) first finishes the End it finds, and waits with it."""
+    message = (
+        "This session was ended, and files in a cloud folder are not uploaded "
+        "yet. Resume it again in a moment. To resume it without these files, "
+        "end it first with force=true: they are listed then and may be lost."
+        if resumes
+        else "Files in a cloud folder are not uploaded yet. Try again in a "
+        "moment, or end the session anyway with force=true: files that "
+        "are not uploaded by then are listed and may be lost."
+    )
     return HTTPException(
         status_code=409,
         detail={
             "code": "cloud_uploads_pending",
-            "message": (
-                "Files in a cloud folder are not uploaded yet. Try again in a "
-                "moment, or end the session anyway with force=true: files that "
-                "are not uploaded by then are listed and may be lost."
-            ),
+            "message": message,
             "folders": folders,
         },
     )
@@ -814,7 +822,8 @@ async def reconcile_stateless_thread_retirement(
     them and records which ones (:func:`_record_lost_uploads`). It is what a
     person's forced End asks for, never what ``force`` alone means: the
     system retries an End with ``force`` too, and must not drop files nobody
-    gave up.
+    gave up. A Delete that can still be refused so has only ended the Session:
+    Resume and End go on from there, as after a refused End.
     """
 
     if disposition not in ("ended", "suspended"):
@@ -1173,6 +1182,17 @@ async def reconcile_stateless_thread_retirement(
             detail="Retained startup attention supports normal soft End only",
         )
 
+    def _uploads_may_refuse() -> bool:
+        # A Delete whose person was not asked yet about files that are not
+        # uploaded, and can still keep the Session then. A workspace that never
+        # started has none.
+        return (
+            permanent
+            and not abandon_uploads
+            and initial_creation is None
+            and unpublished_creation is None
+        )
+
     async def _begin_retirement(*, requested_force: bool) -> dict[str, Any]:
         try:
             if idle_release:
@@ -1208,6 +1228,7 @@ async def reconcile_stateless_thread_retirement(
                     if volume_missing_for is not None
                     else {}
                 ),
+                **({"uploads_may_refuse": True} if _uploads_may_refuse() else {}),
             )
         except RuntimeError as exc:
             raise HTTPException(
@@ -1319,14 +1340,24 @@ async def reconcile_stateless_thread_retirement(
             status_code=503,
             detail="Stateless retirement could not close its queue",
         )
-    if closure.get("retry") and closure.get("permanent") is not permanent:
+
+    def _refuse_another_intent() -> None:
         # A soft End does not take a Delete back. Begin already made a soft
         # End the Delete's, wherever it stopped, unless its workspace never
         # started or the clean-up works on its Pod right now.
-        raise HTTPException(
-            status_code=409,
-            detail="A different stateless retirement intent is still pending",
-        )
+        if closure.get("retry") and closure.get("permanent") is not permanent:
+            raise HTTPException(
+                status_code=409,
+                detail="A different stateless retirement intent is still pending",
+            )
+
+    # Until its residents are retired, such a Delete is an End.
+    if (
+        not _uploads_may_refuse()
+        or not closure.get("resident_cleanup_required")
+        or closure.get("resident_acknowledged")
+    ):
+        _refuse_another_intent()
 
     raw_terminal_token = closure.get("terminal_token")
     if raw_terminal_token is None:
@@ -1776,6 +1807,7 @@ async def reconcile_stateless_thread_retirement(
                 detail="Workspace resident runtime authority changed or is ambiguous",
             )
         closure = await _begin_retirement(requested_force=True)
+        _refuse_another_intent()
 
     if closure.get("shell_retirement_required") and not closure.get(
         "remote_acknowledged"

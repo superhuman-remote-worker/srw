@@ -52596,6 +52596,7 @@ class PostgresDB:
         retained_startup_attention: dict[str, Any] | None = None,
         unpublished_creation: dict[str, Any] | None = None,
         volume_missing_for: str | None = None,
+        uploads_may_refuse: bool = False,
         disposition: Literal["ended", "suspended"] = "ended",
         idle_wait_seconds: int | None = None,
     ) -> Dict[str, Any]:
@@ -52627,6 +52628,11 @@ class PostgresDB:
         snapshot. A Pod that is gone without one settles it. An End of a
         workspace that never started keeps its intent, and so does one the
         clean-up works on right now: the caller refuses the Delete.
+
+        ``uploads_may_refuse``: the residents stage of this Delete can still
+        answer that files of a cloud folder are not uploaded, and the person
+        may then keep the Session. So it is an End (``permanent`` False in the
+        answer) until its residents are retired; Begin is asked again then.
 
         ``volume_missing_for`` names the released Pod whose files were on a
         volume that is gone, so that no restore of it can run. An End of a
@@ -52989,6 +52995,9 @@ class PostgresDB:
                         "retry": True,
                     }
 
+                def _permanent_now(residents_left: bool) -> bool:
+                    return permanent and not (uploads_may_refuse and residents_left)
+
                 if marker_pending:
                     if queue is not None and str(queue["state"] or "") != "done":
                         raise RuntimeError(
@@ -53034,6 +53043,7 @@ class PostgresDB:
                             "pending stateless retirement claimant proof disagrees "
                             "with the unresolved-loss ledger"
                         )
+                    permanent_now = _permanent_now(not retirement["residents_retired"])
                     if disposition == "ended" and pending_disposition == "suspended":
                         # End or Delete takes a pending idle release over and
                         # continues from the acknowledgements it recorded.
@@ -53045,11 +53055,11 @@ class PostgresDB:
                                 return _busy(work)
                         retirement = (
                             await self._take_over_stateless_idle_release_on_conn(
-                                conn, thread_id, metadata, permanent=permanent
+                                conn, thread_id, metadata, permanent=permanent_now
                             )
                         )
                     elif (
-                        permanent
+                        permanent_now
                         and retirement["permanent"] is False
                         # An End of a workspace that never started has no
                         # cloud folder and no snapshot, and the reaper
@@ -53394,6 +53404,7 @@ class PostgresDB:
                 # residents before either snapshot or destructive pod/PVC
                 # deletion; exact runtime absence is the only shortcut.
                 resident_cleanup_required = shell_retirement_required
+                permanent_now = _permanent_now(resident_cleanup_required)
                 marker = {
                     "terminal_token": terminal_token,
                     "previous_lease_token": (
@@ -53407,7 +53418,7 @@ class PostgresDB:
                     "resident_cleanup_required": resident_cleanup_required,
                     "residents_retired": not resident_cleanup_required,
                     "remote_retired": not shell_retirement_required,
-                    "permanent": bool(permanent),
+                    "permanent": bool(permanent_now),
                     "workspace_absence_proven": bool(workspace_absence_proven),
                     "workspace_generation": binding.get("generation"),
                     "runtime_incarnation": runtime_incarnation,
@@ -53440,7 +53451,7 @@ class PostgresDB:
                         "ssh_host_key_fingerprint": marker["host_key_fingerprint"],
                         "recorded_at": recorded_at.isoformat(),
                     }
-                if not permanent and disposition == "ended":
+                if not permanent_now and disposition == "ended":
                     await self._terminalize_live_session_subagents_for_retirement(
                         conn,
                         parent_thread_id=thread_id,
@@ -53576,7 +53587,7 @@ class PostgresDB:
                     "resident_cleanup_required": resident_cleanup_required,
                     "resident_acknowledged": marker["residents_retired"],
                     "remote_acknowledged": marker["remote_retired"],
-                    "permanent": bool(permanent),
+                    "permanent": bool(permanent_now),
                     "workspace_absence_proven": bool(workspace_absence_proven),
                     "retry": False,
                     "queue_state": queue_state,

@@ -1010,9 +1010,14 @@ async def test_delete_takes_over_a_pending_idle_release(database, actor, monkeyp
     assert result == {"status": "deleted"}
     kwargs, closure, status, authority, records = seen[0]
     assert kwargs["permanent"] is True
-    assert closure["terminal_token"] == token and closure["permanent"] is True
+    # Files that are not uploaded can still refuse it: it is an End until the
+    # clients of its cloud folders are gone.
+    assert closure["terminal_token"] == token and closure["permanent"] is False
     assert status == "ended"
-    assert authority["permanent"] is True and authority["disposition"] == "ended"
+    assert authority["permanent"] is False and authority["disposition"] == "ended"
+    _, closure, _, authority, _ = seen[1]
+    assert closure["terminal_token"] == token and closure["permanent"] is True
+    assert authority["permanent"] is True and authority["residents_retired"] is True
     assert records["idle_release"] is None
     assert records["last_idle_release"]["outcome"] == "ended"
     assert await database.get_thread(case.thread_id) is None
@@ -1020,15 +1025,16 @@ async def test_delete_takes_over_a_pending_idle_release(database, actor, monkeyp
     case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
 
 
-def with_an_upload_that_never_finishes(monkeypatch):
+def with_an_upload_that_never_finishes(monkeypatch, *, uploaded=()):
     """The residents stage of a Session whose detached cloud folder never
-    uploads its files: refused until they are given up."""
+    uploads its files (or does, once ``uploaded`` has something in it):
+    refused until they are given up."""
     residents = protocol.retire_stateless_workspace_residents
     given_up = []
 
     async def stage(thread, *, terminal_token, abandon_uploads=False, **_):
         given_up.append(abandon_uploads)
-        if not abandon_uploads:
+        if not abandon_uploads and not uploaded:
             raise protocol.CloudUploadsUnfinished(
                 [{"folder": "docs", "count": 1, "files": ["a.txt"]}]
             )
@@ -1111,10 +1117,11 @@ async def test_delete_takes_over_a_soft_end_that_waits_for_an_upload(
     with_deletable_snapshots(case)
     seen = watch_begin(database, monkeypatch)
 
-    # The Delete takes the End over and waits for the files like it.
+    # The Delete waits for the files like the End, and leaves it an End.
     assert await end_refused(database, case, permanent=True) == refusal
-    assert await database.get_thread(case.thread_id) is not None
+    assert await marker(database, case) == pending
     assert "pod" in case.cluster.objects
+    seen.clear()
     assert await delete(database, case) == {"status": "deleted"}
 
     _, closure, status, authority, _ = seen[0]
@@ -1126,6 +1133,94 @@ async def test_delete_takes_over_a_soft_end_that_waits_for_an_upload(
     assert given_up == [False, False, True]
     assert await database.get_thread(case.thread_id) is None
     assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("volume", (False, True))
+@pytest.mark.parametrize("then", ("resume", "end", "delete"))
+async def test_a_delete_that_waits_for_an_upload_can_be_taken_back(
+    database, actor, monkeypatch, volume, then
+):
+    """A person sees which files would be lost, and keeps the Session."""
+    case = await idle_session(database, actor, monkeypatch, pvc_enabled=volume)
+    with_deletable_snapshots(case)
+    monkeypatch.setattr(
+        initial, "retirement_dependencies", lambda *_: case.dependencies
+    )
+    uploaded = []
+    with_an_upload_that_never_finishes(monkeypatch, uploaded=uploaded)
+
+    refusal = await end_refused(database, case, permanent=True)
+
+    assert refusal["code"] == "cloud_uploads_pending"
+    pending = await marker(database, case)
+    assert (pending["permanent"], pending["residents_retired"]) == (False, False)
+    assert await open_cleanup(database, case) == ("preserve", False, None)
+    if then == "resume":
+        with pytest.raises(HTTPException) as waits:
+            await initial.resume_case(database, case, actor)
+        assert waits.value.status_code == 409
+        assert waits.value.detail["code"] == "cloud_uploads_pending"
+        assert waits.value.detail["folders"] == refusal["folders"]
+        # It says what this person can do, not what one who ends it can.
+        assert waits.value.detail["message"] != refusal["message"]
+        assert "Resume it again" in waits.value.detail["message"]
+    uploaded.append(True)
+    if then == "delete":
+        answer = await end_resume.delete(case, database)
+        assert answer == {"status": "deleted"}
+    else:
+        if then == "resume":
+            await end_resume.resume_until_ready(case, database, actor)
+        else:
+            assert await end_resume.end(case, database) == {"status": "ended"}
+        assert ("pvc" in case.cluster.objects) is volume
+        # What is not uploaded by then is given up now.
+        uploaded.clear()
+        assert await delete(database, case) == {"status": "deleted"}
+
+    assert await database.get_thread(case.thread_id) is None
+    assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_a_delete_is_one_once_nothing_can_refuse_it_for_uploads(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch, pvc_enabled=True)
+    with_a_shell_that_does_not_answer(monkeypatch, times=1)
+
+    await end_refused(database, case, permanent=True, status=503)
+
+    pending = await marker(database, case)
+    assert (pending["permanent"], pending["residents_retired"]) == (True, True)
+    assert await open_cleanup(database, case) == (
+        "terminal_reclaim",
+        True,
+        pending["terminal_token"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_delete_stops_when_the_clean_up_works_on_its_pod(
+    database, actor, monkeypatch
+):
+    """That finishes the End, and the next Delete goes on from there."""
+    case = await idle_session(database, actor, monkeypatch, pvc_enabled=True)
+    with_deletable_snapshots(case)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            database,
+            "_make_stateless_end_permanent_on_conn",
+            AsyncMock(return_value=None),
+        )
+        await end_refused(database, case, permanent=True)
+    pending = await marker(database, case)
+    assert (pending["permanent"], pending["residents_retired"]) == (False, True)
+    assert (await database.get_thread(case.thread_id))["status"] == "ended"
+    assert "pvc" in case.cluster.objects
+
+    assert await end_resume.delete(case, database) == {"status": "deleted"}
 
 
 def with_a_shell_that_does_not_answer(monkeypatch, *, times):
