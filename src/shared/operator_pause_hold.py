@@ -50,6 +50,15 @@ OPERATOR_PAUSE_HOLD_CONTEXT_KEY = "_operator_pause_hold"
 OPERATOR_PAUSE_HOLD_VERSION = 1
 LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY = "last_operator_pause_hold"
 
+#: The holds that a job's workspace is the reason for.
+WORKSPACE_HOLD_SOURCES = frozenset(
+    {
+        "workspace_recovery_unavailable",
+        "workspace_recovery_exhausted",
+        "workspace_disk_full",
+    }
+)
+
 
 def operator_pause_hold_present_sql(context_expression: str = "context") -> str:
     """SQL predicate: the row carries an operator pause hold of any shape."""

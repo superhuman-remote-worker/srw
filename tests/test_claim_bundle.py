@@ -1996,7 +1996,10 @@ async def test_worker_bundle_rejects_rotated_repository_authority(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_worker_bundle_rejects_workspace_drift_after_slow_assembly(monkeypatch):
+@pytest.mark.parametrize("commands_on", [False, True])
+async def test_worker_bundle_rejects_workspace_drift_after_slow_assembly(
+    monkeypatch, commands_on
+):
     from orchestrator import main as orch_main
 
     row = dict(LEASED_ROW, unit_kind="worker_batch")
@@ -2042,13 +2045,22 @@ async def test_worker_bundle_rejects_workspace_drift_after_slow_assembly(monkeyp
             lease_token=7,
             pod_name=POD_NAME,
             pod_uid=POD_UID,
-            dependencies=sessions_composition.unit_claim_bundle_dependencies(
-                orch_main.app.state.resources
+            dependencies=dataclasses.replace(
+                sessions_composition.unit_claim_bundle_dependencies(
+                    orch_main.app.state.resources
+                ),
+                completion_commands_enabled=lambda: commands_on,
             ),
         )
 
     assert exc.value.status_code == 409
-    assert exc.value.detail == "Stateless worker workspace authority unavailable"
+    # Without durable reports nothing could hold the Job for its workspace.
+    message = "Stateless worker workspace authority unavailable"
+    assert exc.value.detail == (
+        {"code": "workspace_unavailable", "message": message}
+        if commands_on
+        else message
+    )
     db.conn.fetchval.assert_not_awaited()
 
 

@@ -724,7 +724,10 @@ async def handle_pod_workspace_recovery(
     Everything else keeps the runtime under a no-cleanup attention hold: a port
     that answers does not establish that an interrupted tool had no effects,
     and one that is silent does not establish that the workspace is over. If it
-    ends later, the lifecycle tick retires it, and Resume starts a new one.
+    ends later, Resume finds that and starts a new one
+    (``ContainerProvisioner.retire_ended_workspace``). With
+    ``WORKSPACE_CLEANUP_RECONCILIATION_ENABLED`` the lifecycle tick has often
+    retired it before that.
 
     A runtime the lifecycle reconciler already retired (``status: deleted``
     after an exact preserve cleanup) is held the same way without a probe:

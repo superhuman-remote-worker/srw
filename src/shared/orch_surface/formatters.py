@@ -338,15 +338,6 @@ def format_job_detail(job: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-_WORKSPACE_HOLD_SOURCES = frozenset(
-    {
-        "workspace_recovery_unavailable",
-        "workspace_recovery_exhausted",
-        "workspace_disk_full",
-    }
-)
-
-
 def _job_context(job: dict[str, Any]) -> dict[str, Any] | None:
     context = job.get("context")
     if isinstance(context, str):
@@ -359,11 +350,12 @@ def _job_context(job: dict[str, Any]) -> dict[str, Any] | None:
 
 def _workspace_hold_clause(job: dict[str, Any]) -> str | None:
     """What a workspace hold kept and what is gone, from its recorded facts."""
+    from shared.operator_pause_hold import WORKSPACE_HOLD_SOURCES
     from shared.workspace_disk import recorded_workspace_kept_clause
 
     context = _job_context(job)
     hold = context.get("_operator_pause_hold") if context else None
-    if not isinstance(hold, dict) or hold.get("source") not in _WORKSPACE_HOLD_SOURCES:
+    if not isinstance(hold, dict) or hold.get("source") not in WORKSPACE_HOLD_SOURCES:
         return None
     return recorded_workspace_kept_clause(hold.get("attention"))
 

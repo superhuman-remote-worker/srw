@@ -1147,6 +1147,49 @@ quota, or an image that cannot be pulled. For `volume_missing` and
 [The storage of a workspace is gone or was replaced](#the-storage-of-a-workspace-is-gone-or-was-replaced).
 The Job can be cancelled while it is held.
 
+## A Job is held because its workspace does not answer
+
+**Symptom.** A Job is paused and does not go on by itself. Its error text says
+`workspace transport lost` or `worker reported exhausted workspace retries`, and then
+`Nothing was removed`. After a **Resume** it is held again a few minutes later
+with such a text.
+
+**Cause.** The agent lost its connection to the workspace, and the orchestrator
+could not reach it either. That is no proof that the workspace is over: a node or
+a network that stalls for a moment looks the same. So SRW deletes nothing and waits
+for a person. The files are still in the workspace pod or on its volume. Without a
+volume (`workspace.pvcEnabled: false`, the default) the pod holds the only copy of
+what the agent has not pushed.
+
+A Job on the stateless executors (`agent.stateless.worker.enabled`) can only be held
+with `orchestrator.completionCommandsEnabled` on; both are off by default. With the
+executors on and the commands off, such a Job ends as `failed`, and its workspace is
+cleaned up like that of every ended Job, or it stays in `processing`. Turn the
+commands on before the executors take Jobs.
+
+**Fix.** Press **Resume**. If the workspace answers again, the Job goes on in the
+same pod, with its files. If the pod has stopped by then, SRW removes it and starts a
+new one: files on a volume are there again, files without one are gone.
+
+If the Job is held again and again, the pod still runs but does not answer. SRW does not
+replace it, because of the files in it. The pod is named `workspace-<first 12
+characters of the Job's id>`:
+
+1. Copy what somebody needs out of the pod. The files are under
+   `/home/agent-host`. On a volume they stay, and there is nothing to copy.
+2. Delete the pod:
+
+   ```bash
+   kubectl -n <workspace-namespace> delete pod <pod> --wait=false
+   ```
+
+   It stays in the list until SRW has recorded that it stopped. **Do not remove its
+   finalizer.** Without that record SRW cannot tell whether the old workspace still
+   runs, and Resume starts no new one.
+3. Press **Resume**: the Job gets a new workspace. If the answer is that the last
+   workspace is still being cleaned up, or if the Job is held once more, the pod had
+   not stopped yet. Press it again a minute later.
+
 ## A Job stays on "Workspace asleep" after a Resume
 
 **Symptom.** A Job whose workspace was asleep was resumed. The Job's panel still

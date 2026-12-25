@@ -9312,10 +9312,13 @@ class PostgresDB:
                 hold = f"({hold} || jsonb_build_object('attention',$3::jsonb))"
                 # A requeue ($10) is the runnable paused shape admission picks
                 # up: no hold, and the job's error message stays as it was.
+                # The lost leases before this write are settled by it: the
+                # next run counts its own.
                 changed = await conn.fetchval(
                     f"""UPDATE jobs SET status='paused', assigned_agent_id=NULL,
                         context=jsonb_set(
-                            COALESCE(context,'{{}}'::jsonb)
+                            (COALESCE(context,'{{}}'::jsonb)
+                             - '{_LEASE_RECOVERY_CONTEXT_KEY}')
                             || CASE WHEN freeze_data IS NULL THEN '{{}}'::jsonb
                                ELSE jsonb_build_object('last_freeze_data',freeze_data) END
                             || CASE WHEN $10::boolean THEN '{{}}'::jsonb

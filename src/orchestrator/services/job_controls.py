@@ -64,6 +64,7 @@ from orchestrator.services.manifest_runtime_ownership import (
 )
 from shared.operator_pause_hold import (
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    WORKSPACE_HOLD_SOURCES,
     operator_pause_lift_already_consumed,
     operator_pause_lift_token,
 )
@@ -107,7 +108,10 @@ from orchestrator.services.vm_thread_legacy_absence import (
     job_without_failed_vm,
 )
 from shared.runtime.core.tool_policy import ToolPolicyError
-from shared.workspace_contract import resolve_workspace_contract
+from shared.workspace_contract import (
+    WorkspaceContractError,
+    resolve_workspace_contract,
+)
 
 # How long an approval waits for the controller's word about a VM's disk.
 _DISK_ANSWER_SECONDS = 10
@@ -1071,6 +1075,48 @@ class JobControlOperations:
         knowledge-history/done/worker_pod_state_zombie_on_cancel.md.
         """
         return resume_reject_should_requeue(status_code)
+
+    async def _retire_the_workspace_of_a_hold(
+        self, job_id: str, job: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The Job as this Resume goes on with it, after a look at its Pod.
+
+        A Job is held for its workspace while nobody knows whether that still
+        runs. When it is over by now, it is cleaned up as the recovery would
+        have done, and the Resume starts a new one. Otherwise the Job goes on
+        in the workspace that it has.
+        """
+        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+        hold = _job_context(job).get(OPERATOR_PAUSE_HOLD_CONTEXT_KEY)
+        workspace = self.dependencies.get_container_context(job)
+        if (
+            not isinstance(hold, Mapping)
+            or hold.get("source") not in WORKSPACE_HOLD_SOURCES
+            or workspace.get("provisioner") != "k8s"
+            or workspace.get("status") != "ready"
+        ):
+            return job
+        try:
+            if resolve_workspace_contract(job).assigned_backend != "sandbox":
+                return job
+        except WorkspaceContractError:
+            return job
+        retired = await self.dependencies.container_provisioner.retire_ended_workspace(
+            WorkspaceOwner.job(job_id), workspace
+        )
+        if retired is None:
+            return job
+        if not retired:
+            raise HTTPException(
+                409,
+                {
+                    "code": "workspace_cleanup_pending",
+                    "message": "The job's last workspace has ended and is still "
+                    "being cleaned up. Try Resume again in a moment.",
+                },
+            )
+        return await self.dependencies.store.get_job(job_id) or job
 
     async def _resume_during_workspace_creation(
         self,
@@ -2250,6 +2296,8 @@ class JobControlOperations:
                         "job_id": job_id,
                     }
 
+            job = await self._retire_the_workspace_of_a_hold(job_id, job)
+            resume_context = _job_context(job)
             (
                 workspace_action,
                 job,

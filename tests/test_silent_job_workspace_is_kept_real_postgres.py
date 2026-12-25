@@ -28,7 +28,10 @@ from orchestrator.services import (
     job_workspace_runtime,
 )
 from orchestrator.services.completion_finalizer import CompletionFinalizer
-from orchestrator.services.job_controls import JobControlOperations
+from orchestrator.services.job_controls import (
+    JobControlOperations,
+    JobResumeRequest,
+)
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.worker_queue import claim_worker_batch
 from shared.workspace_disk import workspace_kept_clause
@@ -182,12 +185,16 @@ async def silent_report(db, w):
         if w.lane == "stateless"
         else retention.accepted_recovery(db, w.job)
     )
-    runner = await accept
+    return await recovered(db, w, await accept, report_cases.REPORT)
+
+
+async def recovered(db, w, runner, error):
+    """The recovery arm of an accepted report, and its end."""
     workspace = w.job["context"]["workspace_container"]
     outcome = await completion.handle_pod_workspace_recovery(
         w.job,
         str(w.job_id),
-        report_cases.REPORT,
+        error,
         db=db,
         delete_workspace=AsyncMock(side_effect=AssertionError("untyped deletion")),
         cleanup_service=w.provisioner,
@@ -221,8 +228,9 @@ async def held_and_kept(db, w, outcome):
     return held
 
 
-async def resume(db, tmp_path, w):
-    """A person's Resume, with the deployment's test of a missing workspace."""
+async def resume(db, tmp_path, w, *, job=None, feedback=None):
+    """A person's Resume, with the deployment's test of a missing workspace.
+    ``job``: the row as this request has read it, if not just now."""
     base = report_cases._job_controls(db, tmp_path, w.provisioner)
     operations = JobControlOperations(
         dataclasses.replace(
@@ -232,38 +240,50 @@ async def resume(db, tmp_path, w):
                 dependencies=SimpleNamespace(vm_mode=lambda: "external"),
             ),
             workspace_context_keys=job_workspace_runtime.WORKSPACE_CONTEXT_KEYS,
+            container_provisioner=w.provisioner,
         )
     )
     answer = await operations.resume_job_internal(
-        w.owner.id, user={"id": str(uuid4())}, job=await current_job(db, w.job_id)
+        w.owner.id,
+        user={"id": str(uuid4())},
+        job=job or await current_job(db, w.job_id),
+        request=JobResumeRequest(feedback=feedback),
     )
     assert answer["status"] == "queued"
     operations.dependencies.resume_job_on_agent.assert_not_awaited()
     queued = await current_job(db, w.job_id)
     assert "_operator_pause_hold" not in queued["context"]
+    return answer
+
+
+async def dispatcher_pass(db, w, monkeypatch):
+    """One pass of the real dispatcher on the Job's lane. The Job after it."""
+    monkeypatch.setattr(w.provisioner, "_in_cluster", True)
+    suspension = AsyncMock(side_effect=AssertionError("nothing sleeps here"))
+    dispatcher = await dispatcher_for(db, w, suspension, monkeypatch)
+    deps = dispatcher.deps
+    if w.lane == "stateless":
+        deps = dataclasses.replace(
+            deps, auto_assign_enabled=False, stateless_worker_enabled=True
+        )
+    try:
+        await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+    finally:
+        await deps.state.drain()
+    await started(db, w)
+    job = await current_job(db, w.job_id)
+    if job["status"] == "processing":
+        assert str(job["assigned_agent_id"]) == dispatcher.agent_id
+    return job
 
 
 async def dispatched(db, w, monkeypatch):
-    """Passes of the real dispatcher, until the Job is at work again on its
-    lane. The workspace it was given."""
-    monkeypatch.setattr(w.provisioner, "_in_cluster", True)
-    suspension = AsyncMock(side_effect=AssertionError("nothing sleeps here"))
+    """Passes of the dispatcher, until the Job is at work again on its lane.
+    The workspace it was given."""
     # A pass makes the Pod, a later one hands the Job over.
     for _ in range(3):
-        dispatcher = await dispatcher_for(db, w, suspension, monkeypatch)
-        deps = dispatcher.deps
-        if w.lane == "stateless":
-            deps = dataclasses.replace(
-                deps, auto_assign_enabled=False, stateless_worker_enabled=True
-            )
-        try:
-            await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
-        finally:
-            await deps.state.drain()
-        await started(db, w)
-        job = await current_job(db, w.job_id)
+        job = await dispatcher_pass(db, w, monkeypatch)
         if job["status"] == "processing":
-            assert str(job["assigned_agent_id"]) == dispatcher.agent_id
             break
     if w.lane == "stateless":
         await claimed(db, w.job_id)
@@ -311,13 +331,14 @@ async def test_a_silent_workspace_goes_on_in_the_same_pod_after_resume(
     assert await report_cases._intents(db, w.job_id) == []
 
 
-async def tick(db, w):
-    """The lifecycle tick takes a Pod that is over away and settles it."""
+async def tick(db, w, *, status="paused"):
+    """The lifecycle tick takes a Pod that is over away and settles it.
+    ``status``: the Job's, which the tick leaves alone."""
     stats = await report_cases._reconciler(db, w.provisioner).tick()
     assert stats["workspace"]["unhealthy"] == 1
     assert "pod" not in w.cluster.objects
     held = await current_job(db, w.job_id)
-    assert held["status"] == "paused"
+    assert held["status"] == status
     assert held["context"]["workspace_container"]["status"] == "deleted"
 
 
@@ -352,31 +373,31 @@ async def test_a_silent_workspace_that_ends_later_is_made_again_after_resume(
 @pytest.mark.asyncio
 @LANES
 @VOLUME
-async def test_a_resume_before_the_tick_does_not_wait_for_ever(
-    db, monkeypatch, tmp_path, lane, volume
+@pytest.mark.parametrize("later", ["stopped", "deleted_from_outside"])
+async def test_resume_itself_finds_that_the_workspace_is_over(
+    db, monkeypatch, tmp_path, lane, volume, later
 ):
-    """The Pod stopped a moment ago and nobody has noticed: the Job is given
-    it once more. The agent's next report finds the proof, and the Resume after
-    that starts a new Pod."""
+    """Without automatic clean-up, which is off in the chart, no tick retires a
+    Pod that ended after the hold. Resume looks again and starts a new one."""
     w = await job_at_work(db, monkeypatch, lane=lane, volume=volume)
+    w.provisioner._workspace_cleanup_reconciliation_enabled = False
     claim = w.cluster.objects.get("pvc")
     await held_and_kept(db, w, await silent_report(db, w))
-    ended(w.cluster.objects["pod"])
-    await resume(db, tmp_path, w)
-    given = await dispatched(db, w, monkeypatch)
-    assert given["_runtime_incarnation"] == w.runtime
+    if later == "stopped":
+        ended(w.cluster.objects["pod"])
+    else:
+        w.cluster.delete_namespaced_pod(name=w.owner.pod_name)
 
-    outcome = await silent_report(db, w)
-
-    assert outcome["held_for_resume"] is True
-    assert outcome["cleanup_pending"] is False
-    assert "pod" not in w.cluster.objects
     await resume(db, tmp_path, w)
     workspace = await dispatched(db, w, monkeypatch)
+
     await assert_it_runs(w, workspace)
     assert workspace["_runtime_incarnation"] != w.runtime
     assert w.cluster.pods_created == 2
     assert w.cluster.objects.get("pvc") is claim
+    (intent,) = await report_cases._intents(db, w.job_id)
+    assert (intent["resource_policy"], intent["runtime"]) == ("preserve", w.runtime)
+    assert intent["result_kind"] == "settled"
 
 
 @pytest.mark.asyncio

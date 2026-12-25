@@ -16071,6 +16071,44 @@ class ContainerProvisioner:
             or _pod_has_exact_process_zero(pod)
         )
 
+    async def retire_ended_workspace(
+        self, owner: "WorkspaceOwner", record: Mapping[str, Any]
+    ) -> bool | None:
+        """Clean up the Pod of this record when it is there and proven over.
+
+        The exact preserve clean-up of the recovery arm and the lifecycle tick,
+        for a Resume: a volume stays, and the record becomes ``deleted``.
+
+        True: done, read the record again. False: still open, and the
+        lifecycle loop finishes it. None: nothing was done, because the Pod still
+        runs, the cluster did not answer, or it has no Pod of this record any
+        more. The clean-up of a Pod that is gone could not settle: nobody can
+        prove any more that its processes stopped.
+        """
+        if await self.workspace_has_ended(owner, record) is not True:
+            return None
+        runtime = str(record[WORKSPACE_RUNTIME_INCARNATION_KEY])
+        try:
+            pod = await self.read_workspace_pod(owner)
+        except Exception:
+            return None
+        if pod is None or pod.runtime_incarnation != runtime:
+            return None
+        intent = await self.prepare_workspace_cleanup_intent(
+            owner,
+            expected_runtime_incarnation=runtime,
+            target_disposition="deleted",
+            reclaim_shared_resources=False,
+        )
+        if not isinstance(intent, dict):
+            return False
+        cleanup = await self.reconcile_workspace_cleanup_intent(
+            owner,
+            expected_runtime_incarnation=runtime,
+            intent_generation=int(intent["intent_generation"]),
+        )
+        return not cleanup.retryable
+
     async def read_workspace_pod(
         self, owner: "WorkspaceOwner"
     ) -> WorkspacePodObservation | None:
