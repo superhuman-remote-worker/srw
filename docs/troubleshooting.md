@@ -1090,6 +1090,25 @@ kubectl -n <workspace-namespace> delete pod <pod> --force --grace-period=0 --wai
 kubectl -n <workspace-namespace> patch pod <pod> -p '{"metadata":{"finalizers":null}}'
 ```
 
+## A resumed Job stays on "Starting workspace…"
+
+**Symptom.** The Job's panel shows **Starting workspace…** with **The storage of the
+last run is still being released.**, and `GET /api/jobs/{id}` reports the
+`reason_code` `last_volume_busy` in `workspace_lifecycle`.
+
+**Cause.** The volume claim of the Job's last run is being deleted and is not gone
+yet, the pod that saved its files has not stopped, or the cluster does not answer.
+The orchestrator's log says which (`waits for its workspace`), once when the wait
+begins and then once an hour.
+
+**Fix.** Usually none: the Job goes on by itself, and it can be cancelled until then.
+A claim that stays in `Terminating` is held by a pod that still mounts it, or by a
+finalizer. This names both:
+
+```bash
+kubectl -n <workspace-namespace> describe pvc <claim>
+```
+
 ## The IDE says it opened from the Git repository
 
 **Symptom.** The IDE of a Job that has ended shows **Opened from the Git

@@ -948,6 +948,9 @@ class JobFinalSaveService:
         )
         if state == "unknown":
             return _NotSaved("its volume could not be read")
+        if (state, there) == ("deleting", save.pvc_uid):
+            # Not gone yet: a job that is resumed now must not start on it.
+            return _NotSaved("its volume is being deleted")
         if state != "present" or there != save.pvc_uid:
             return _VOLUME_IS_GONE
         if (save.over_limit_bytes or 0) >= _snapshot_archive_max_bytes():

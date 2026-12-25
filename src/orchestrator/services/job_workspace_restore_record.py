@@ -13,9 +13,11 @@ container workspace and carries a one-time notice for the job's agent:
   some of them apart (:data:`RESTORE_STORE_UNAVAILABLE`,
   :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`,
   :data:`RESTORE_POD_START_TIMED_OUT`, :data:`RESTORE_VOLUME_MISSING`,
-  :data:`RESTORE_VOLUME_REPLACED`, :data:`RESTORE_WAITS_FOR_LAST_POD`).
+  :data:`RESTORE_VOLUME_REPLACED`, :data:`RESTORE_WAITS_FOR_LAST_POD`,
+  :data:`RESTORE_WAITS_FOR_LAST_VOLUME`).
 - ``wait_told_at``: when an administrator was last told that a restore waits
-  for the job's last Pod (:func:`note_wait_for_last_pod`).
+  for the job's last Pod (:func:`note_wait_for_last_pod`), or its new workspace
+  for the job's last volume (:func:`note_wait_for_last_volume`).
 - ``volume_loss_accepted``: the UID of the volume claim a person gave up when
   they resumed a job held for :data:`RESTORE_VOLUME_MISSING`. Only that
   claim's loss is accepted, and only while no other claim has its name; the
@@ -128,6 +130,9 @@ RESTORE_POD_START_TIMED_OUT = "workspace pod did not start in time"
 #: ``last_error`` of a restore that waits until its last Pod, which was given
 #: up, has stopped. No failure: it is not counted.
 RESTORE_WAITS_FOR_LAST_POD = "the last workspace pod has not stopped"
+#: The same of a resumed job whose new workspace cannot start yet, because the
+#: volume of its last run is being deleted, still in use or could not be read.
+RESTORE_WAITS_FOR_LAST_VOLUME = "the last workspace volume is not free"
 
 _ERROR_MAX_CHARS = 300
 _ZERO_RECORD = {"attempts": 0, "last_error": None, "held": False, "held_at": None}
@@ -239,21 +244,41 @@ async def note_wait_for_last_pod(pool, *, job_id: str) -> bool:
     stopped. True when somebody is to be told: the wait begins, or it was
     told an hour ago. The wait ends with the creation that made the Pod
     (:func:`end_wait_for_last_pod_on_conn`)."""
+    return await _note_wait(
+        pool,
+        job_id,
+        RESTORE_WAITS_FOR_LAST_POD,
+        "context->'workspace_container'->>'status'='suspended'",
+    )
+
+
+async def note_wait_for_last_volume(pool, *, job_id: str) -> bool:
+    """The same of a resumed job whose new workspace waits until the volume of
+    its last run is free (:func:`end_wait_for_last_volume`)."""
+    return await _note_wait(
+        pool,
+        job_id,
+        RESTORE_WAITS_FOR_LAST_VOLUME,
+        "status::text NOT IN ('completed','failed','cancelled')",
+    )
+
+
+async def _note_wait(pool, job_id: str, error: str, waits: str) -> bool:
     async with pool.acquire() as conn:
         return (
             await conn.fetchval(
-                "UPDATE jobs SET context=jsonb_set(context,'{workspace_restore}',"
+                "UPDATE jobs SET context=jsonb_set(COALESCE(context,'{}'::jsonb),"
+                "'{workspace_restore}',"
                 "$2::jsonb||COALESCE(context->'workspace_restore','{}'::jsonb)||"
                 "jsonb_build_object('last_error',$3::text,'wait_told_at',now())) "
-                "WHERE id=$1 "
-                "AND context->'workspace_container'->>'status'='suspended' "
+                f"WHERE id=$1 AND {waits} "
                 "AND (context->'workspace_restore'->>'last_error' "
                 "IS DISTINCT FROM $3::text "
                 "OR (context->'workspace_restore'->>'wait_told_at')::timestamptz "
                 "<= now() - interval '1 hour') RETURNING true",
                 _job_uuid(job_id),
                 json.dumps(_ZERO_RECORD),
-                RESTORE_WAITS_FOR_LAST_POD,
+                error,
             )
             is True
         )
@@ -262,12 +287,22 @@ async def note_wait_for_last_pod(pool, *, job_id: str) -> bool:
 async def end_wait_for_last_pod_on_conn(conn, *, job_id: str) -> None:
     """The creation whose Pod a restore waited for has ended, in the caller's
     transaction: nothing waits any more."""
+    await _end_wait_on_conn(conn, job_id, RESTORE_WAITS_FOR_LAST_POD)
+
+
+async def end_wait_for_last_volume(pool, *, job_id: str) -> None:
+    """The volume that a new workspace waited for is free, or gone."""
+    async with pool.acquire() as conn:
+        await _end_wait_on_conn(conn, job_id, RESTORE_WAITS_FOR_LAST_VOLUME)
+
+
+async def _end_wait_on_conn(conn, job_id: str, error: str) -> None:
     await conn.execute(
         "UPDATE jobs SET context=jsonb_set(context #- '{workspace_restore,wait_told_at}',"
         "'{workspace_restore,last_error}','null'::jsonb) "
         "WHERE id=$1 AND context->'workspace_restore'->>'last_error'=$2",
         _job_uuid(job_id),
-        RESTORE_WAITS_FOR_LAST_POD,
+        error,
     )
 
 
@@ -736,6 +771,7 @@ __all__ = [
     "RESTORE_VOLUME_MISSING",
     "RESTORE_VOLUME_REPLACED",
     "RESTORE_WAITS_FOR_LAST_POD",
+    "RESTORE_WAITS_FOR_LAST_VOLUME",
     "VOLUME_NOT_CHECKED_MESSAGE",
     "VOLUME_REPLACED_MESSAGE",
     "VOLUME_UNNAMED_MESSAGE",
@@ -749,9 +785,11 @@ __all__ = [
     "delivered_notice_ids",
     "drop_accepted_volume_loss",
     "end_wait_for_last_pod_on_conn",
+    "end_wait_for_last_volume",
     "git_rebuild_expected",
     "hold_restore_for_volume",
     "note_wait_for_last_pod",
+    "note_wait_for_last_volume",
     "pending_notice_fields",
     "read_restore_record",
     "record_kept_after_release",

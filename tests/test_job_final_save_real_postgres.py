@@ -30,6 +30,7 @@ from orchestrator.schemas.job_create import JobCreate
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import job_final_save, thread_retirement
 from orchestrator.services.container_idle_release import ReleaseOutcome
+from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
 from orchestrator.services.job_final_save import JobFinalSaveService
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.job_workspace_restore_record import git_rebuild_expected
@@ -1783,15 +1784,34 @@ async def assert_starts_empty_and_is_told(db, w):
     assert await record_of(db, w) is None
     restore = (await context_of(db, w))["workspace_restore"]
     assert (restore["source"], restore["notice_pending"]) == ("git", True)
+    assert restore["last_error"] is None and "wait_told_at" not in restore
+
+
+async def what_the_page_shows(db, w):
+    """The workspace of the Job, on its own page and in the list."""
+    view = container_job_lifecycle_view(await db.get_job(str(w.job_id)))
+    rows = {str(row["id"]): row for row in (await db.query_jobs()).jobs}
+    assert rows[str(w.job_id)]["workspace_lifecycle"] == view
+    return view and (view["state"], view["reason_code"])
+
+
+def waits_told(caplog, w):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and f"Job {w.job_id} waits for its workspace" in record.getMessage()
+    ]
 
 
 @pytest.mark.asyncio
 @LANES
 async def test_a_resumed_job_waits_for_its_volume_that_is_going(
-    db, monkeypatch, tmp_path, no_dispatcher_error, lane
+    db, monkeypatch, tmp_path, no_dispatcher_error, lane, caplog
 ):
     """The cluster took the delete, but the claim is there until its volume is
-    let go. A Pod on it would never start."""
+    let go. A Pod on it would never start. The page says why the Job waits, and
+    the log once an hour."""
     w = await ended_with_a_repository(db, monkeypatch, lane)
     monkeypatch.setattr(provisioner_module, "_TERMINAL_PVC_ABSENCE_WAIT_SECONDS", 0)
     api = w.provisioner._core_api
@@ -1805,17 +1825,58 @@ async def test_a_resumed_job_waits_for_its_volume_that_is_going(
     await _resume(db, tmp_path, w)
     w.events.clear()
 
-    for _ in range(2):
-        if lane == "pinned":
-            await dispatch_once(
-                db, w, suspension_for(db, w, FakeExtract(db)), monkeypatch
-            )
-        else:
-            with pytest.raises(WorkspaceVolumeInUse):
-                await w.provisioner.create_workspace(w.owner)
+    assert await what_the_page_shows(db, w) is None
+
+    async def two_passes():
+        for _ in range(2):
+            if lane == "pinned":
+                await dispatch_once(
+                    db, w, suspension_for(db, w, FakeExtract(db)), monkeypatch
+                )
+            else:
+                with pytest.raises(WorkspaceVolumeInUse):
+                    await w.provisioner.create_workspace(w.owner)
+
+    await two_passes()
     assert w.events == [] and w.new_claims == []
     assert (await db.get_job(str(w.job_id)))["status"] == "paused"
     assert (await record_of(db, w)).state == "saved"
+    assert await what_the_page_shows(db, w) == ("waking", "last_volume_busy")
+    [told] = waits_told(caplog, w)
+    assert "is being deleted" in told
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{workspace_restore,wait_told_at}',"
+        "to_jsonb(now() - interval '61 minutes')) WHERE id=$1",
+        w.job_id,
+    )
+    await two_passes()
+    assert len(waits_told(caplog, w)) == 2
+
+    del w.cluster.resources["pvc"]
+    await assert_starts_empty_and_is_told(db, w)
+    assert await what_the_page_shows(db, w) is None
+
+
+@pytest.mark.asyncio
+async def test_a_volume_that_is_going_unsaved_is_not_gone_yet(
+    db, monkeypatch, tmp_path
+):
+    """Somebody deleted the claim before its files were saved. The Job that is
+    resumed, cancelled and resumed again meanwhile waits until it is gone."""
+    w = await ended_with_a_repository(db, monkeypatch)
+    w.cluster.resources["pvc"].metadata.deletion_timestamp = datetime.now(timezone.utc)
+
+    for _ in range(2):
+        await _resume(db, tmp_path, w)
+        with pytest.raises(WorkspaceVolumeInUse):
+            await w.provisioner.create_workspace(w.owner)
+        assert await cancel(db, w, await controls_of(db, w)) == {"status": "cancelled"}
+        assert await what_the_page_shows(db, w) is None
+        await the_pause_is_over(db, w)
+        assert await service_of(db, w).save(str(w.job_id)) == "failed"
+        assert (await record_of(db, w)).last_error == "its volume is being deleted"
+    await _resume(db, tmp_path, w)
+    assert w.save_pods == {} and w.new_claims == []
 
     del w.cluster.resources["pvc"]
     await assert_starts_empty_and_is_told(db, w)
@@ -1872,9 +1933,11 @@ async def test_a_resumed_job_waits_while_the_cluster_does_not_name_its_volume(
         await w.provisioner.create_workspace(w.owner)
 
     assert (await record_of(db, w)).state == "saved"
+    assert await what_the_page_shows(db, w) == ("waking", "last_volume_busy")
     read.side_effect = works
     assert await w.provisioner.create_workspace(w.owner)
     assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    assert (await context_of(db, w))["workspace_restore"]["last_error"] is None
 
 
 @pytest.mark.asyncio
