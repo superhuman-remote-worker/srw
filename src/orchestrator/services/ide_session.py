@@ -3166,8 +3166,8 @@ class IdeSessionService:
         """Download S3 snapshot and extract into the IDE pod via SSH.
 
         False, and the caller may open the IDE from Git: the archive is missing or
-        broken, or could not be unpacked. A store that is away raises
-        :class:`SnapshotStoreUnreachable`: its files are still there.
+        broken, or could not be unpacked. Any other failed download raises
+        :class:`SnapshotStoreUnreachable`: the files are still in the store.
         """
         from orchestrator.services.snapshot_service import (
             SnapshotStoreUnreachable,
@@ -3199,14 +3199,8 @@ class IdeSessionService:
         with downloaded_archive_file(prefix=f"restore_{job_id[:8]}_") as tar_path:
             try:
                 ok = await self._snapshot_service.download_snapshot(
-                    job_id, tar_path, raise_unreachable=True
+                    job_id, tar_path, raise_unreachable=True, raise_refused=True
                 )
-                if not ok:
-                    # False also stands for a read that the store refused, as while
-                    # it starts. The manifest's read tells: it raises then.
-                    await self._snapshot_service.get_manifest(
-                        job_id, raise_unreachable=True
-                    )
             except Exception as exc:
                 await fail(IDE_STORE_AWAY_ERROR)
                 raise SnapshotStoreUnreachable(IDE_STORE_AWAY_ERROR) from exc

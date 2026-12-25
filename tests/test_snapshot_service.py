@@ -2463,6 +2463,26 @@ class TestStoreUnreachable:
         assert reads == ["manifest.json"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("refused", ["manifest.json", "env.tar.zst"])
+    async def test_a_refused_read_is_raised_only_to_who_asks_for_it(
+        self, svc, tmp_path, refused
+    ):
+        """The restore of a job counts it as a failed try. The IDE must not take it
+        for a missing archive."""
+        answers = {"manifest.json": self._manifest(), "env.tar.zst": self._ARCHIVE}
+        self._answers(svc, **{**answers, refused: self._refused("AccessDenied")})
+        dest = tmp_path / "restore.tar.zst"
+
+        assert not await svc.download_snapshot(
+            self._JOB_ID, str(dest), raise_unreachable=True
+        )
+        with pytest.raises(ClientError):
+            await svc.download_snapshot(
+                self._JOB_ID, str(dest), raise_unreachable=True, raise_refused=True
+            )
+        assert not dest.exists()
+
+    @pytest.mark.asyncio
     async def test_an_archive_the_store_stops_answering(self, svc, tmp_path):
         reads = self._answers(
             svc,

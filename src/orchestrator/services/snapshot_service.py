@@ -1500,6 +1500,7 @@ class SnapshotService:
         *,
         max_bytes: int,
         raise_unreachable: bool = False,
+        raise_refused: bool = False,
     ) -> bool:
         """Stream one S3 object to disk with a hard cap and owned cleanup.
 
@@ -1509,6 +1510,10 @@ class SnapshotService:
         partial file is removed either way. A cancelled download ends with its
         next megabyte: it does not go on to the end of a file that a slow store
         still sends.
+
+        With ``raise_refused`` False means that the object is missing or too large.
+        Everything else is raised: a read that the store refused, a disk of our own
+        that is full.
         """
 
         if not self._available or not key or max_bytes <= 0:
@@ -1518,7 +1523,9 @@ class SnapshotService:
         def _download() -> bool:
             try:
                 response = self._s3.get_object(Bucket=self._bucket, Key=key)
-            except ClientError:
+            except ClientError as exc:
+                if raise_refused and _store_refused_read(exc):
+                    raise
                 return False
             body = response["Body"]
             total = 0
@@ -1549,7 +1556,9 @@ class SnapshotService:
                 raise
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
-                logger.warning("S3 download failed for %s: %s", key, exc)
+                logger.warning(
+                    "S3 download failed for %s to %s: %s", key, local_path, exc
+                )
             try:
                 os.unlink(local_path)
             except FileNotFoundError:
@@ -1560,6 +1569,8 @@ class SnapshotService:
                 raise SnapshotStoreUnreachable(
                     f"snapshot store unreachable reading {key}"
                 ) from exc
+            if raise_refused and not isinstance(exc, ValueError):
+                raise
             return False
 
     async def delete_blob(self, key: str) -> bool:
@@ -2622,6 +2633,7 @@ class SnapshotService:
         require_strict_terminal: bool = False,
         *,
         raise_unreachable: bool = False,
+        raise_refused: bool = False,
     ) -> bool:
         """Download a snapshot tarball from S3.
 
@@ -2633,6 +2645,10 @@ class SnapshotService:
             raise_unreachable: A store that cannot be reached, for the
                 manifest or the archive, raises
                 :class:`SnapshotStoreUnreachable` instead of giving False.
+            raise_refused: False is only given for an archive that is missing or
+                broken; any other error is raised as it is. Needs
+                ``raise_unreachable``. The restore of a job does not ask for it:
+                it counts a refused read as a failed try (ruling W4-27).
 
         Returns:
             True if download succeeded.
@@ -2675,6 +2691,7 @@ class SnapshotService:
                 dest_path,
                 max_bytes=archive_cap,
                 raise_unreachable=raise_unreachable,
+                raise_refused=raise_refused,
             ):
                 return False
             actual_size = await _joined_blocking_call(os.path.getsize, dest_path)
@@ -2725,6 +2742,8 @@ class SnapshotService:
             succeeded = True
             return True
         except ClientError as e:
+            if raise_refused:
+                raise
             logger.error("Failed to download snapshot for job %s: %s", job_id, e)
             return False
         finally:
