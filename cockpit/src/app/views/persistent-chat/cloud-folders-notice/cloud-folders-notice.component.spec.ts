@@ -299,7 +299,7 @@ describe('CloudFoldersNoticeComponent', () => {
     });
     const kept = [...root.querySelectorAll<HTMLElement>('[data-testid="cloud-uploads-kept"]')].map(text);
     expect(kept).toEqual([
-      "The files from docs are not in your cloud, but in ~/unsent-cloud-files/docs-1 in the session's home folder.",
+      "Files from docs that were not uploaded are in ~/unsent-cloud-files/docs-1 in the session's home folder. Resume the session to get them.",
     ]);
   });
 

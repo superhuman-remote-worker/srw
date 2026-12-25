@@ -846,7 +846,7 @@
       "andMore": "{{list}} and {{count}} more",
       "files": "{{count}} file(s)",
       "unknownIn": "an unknown number of files in {{folder}}",
-      "keptIn": "The files from {{folder}} are not in your cloud, but in {{place}} in the session's home folder."
+      "keptIn": "Files from {{folder}} that were not uploaded are in {{place}} in the session's home folder. Resume the session to get them."
     },
     "turnsOne": "turn",
     "turnsMany": "turns",
