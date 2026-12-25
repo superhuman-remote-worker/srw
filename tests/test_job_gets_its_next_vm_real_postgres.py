@@ -434,7 +434,9 @@ async def test_a_try_that_asked_nobody_goes_on(db, monkeypatch, before, where, l
     job = await _job(db, monkeypatch, before, lane)
     disk = job.disk_uid
     begun = [await _is_cut_off(job, monkeypatch, where) for _ in range(2)]
-    assert not job.requests
+    # Each try asks once whether the kept disk is there. None asked for a VM.
+    disk_is_there = ["GET"] if before == "a_disk" else []
+    assert job.requests == disk_is_there * 2
 
     vm = await Dispatcher(monkeypatch, job).passes()
 
@@ -444,7 +446,7 @@ async def test_a_try_that_asked_nobody_goes_on(db, monkeypatch, before, where, l
     assert {one["provision_generation"] for one in [*begun, vm]} == {
         vm["provision_generation"]
     }
-    assert job.requests == ["POST"]
+    assert job.requests == [*disk_is_there * 3, "POST"]
 
 
 @pytest.mark.asyncio

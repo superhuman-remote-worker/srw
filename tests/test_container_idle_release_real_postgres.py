@@ -532,7 +532,14 @@ async def test_the_job_list_hands_the_view_a_decoded_row(db, monkeypatch):
     assert isinstance(row["context"], dict)
     assert row["context"]["workspace_container"]["status"] == "ready"
     assert isinstance(row["config_override"], dict)
-    assert set(row) == {"id", "status", "parent_job_id", "config_override", "context"}
+    assert set(row) == {
+        "id",
+        "status",
+        "parent_job_id",
+        "config_override",
+        "context",
+        "_stopped_ancestor_id",
+    }
 
 
 @pytest.mark.asyncio

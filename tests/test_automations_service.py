@@ -629,6 +629,7 @@ def test_run_now_answers_the_projected_job(monkeypatch, as_text):
         audit_reader=MagicMock(),
         gitea_client=MagicMock(),
         main_cloud_router=MagicMock(),
+        settings=SimpleNamespace(completion_commands_enabled=False),
     )
     # The application's own wiring, with the dispatch nudge made inert.
     dependencies = dataclasses.replace(
