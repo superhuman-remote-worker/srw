@@ -200,6 +200,12 @@ class World:
                 {"job_id": job},
             ),
             ("officer_failing", "automation", self.automation[where], {"job_id": job}),
+            (
+                "officer_wake_failing",
+                "officer_wake",
+                self.automation[where],
+                {"automation_id": self.automation[where]},
+            ),
             ("officer_question", "thread", session, officer),
             ("officer_runtime", "thread", session, officer),
             (

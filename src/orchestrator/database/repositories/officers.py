@@ -108,11 +108,25 @@ async def officers_with_work(conn: Any, now: datetime | None = None) -> list[str
                 (wake.last_job_id IS NOT NULL
                  AND wake.last_job_id::text IS DISTINCT FROM
                      wake.officer_state->>'{STATE_LAST_READ_WAKE_JOB}')
+                OR (wake.enabled AND worker.enabled AND wake.last_job_id IS NOT NULL
+                    AND NOT (wake.officer_state ? 'wake_health'))
                 OR (worker.enabled
                     AND worker.officer_state ? '{STATE_WAITING_TRIGGER}')
                 OR (worker.enabled
                     AND jsonb_array_length(COALESCE(
                         worker.officer_state->'{STATE_PENDING_REPLIES}', '[]'::jsonb)) > 0)
+                OR (wake.enabled AND worker.enabled AND EXISTS (
+                    SELECT 1 FROM jsonb_each_text(jsonb_build_object(
+                        'checks', wake.officer_state->'wake_health'->>'check_job',
+                        'fires', wake.officer_state->'wake_health'->>'fire_slot'
+                    )) alert(problem, streak)
+                    WHERE alert.streak IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM notifications n
+                        WHERE n.recipient_kind = 'user' AND n.recipient_id = wake.owner_id
+                          AND n.dedup_key = 'officer_wake_failing:' || wake.id::text
+                              || ':' || alert.problem || ':' || alert.streak
+                    )
+                ))
                 OR (latest.status = 'failed' AND (
                     SELECT count(*) = 3 AND bool_and(recent.status = 'failed')
                     FROM (
@@ -140,6 +154,57 @@ async def officers_with_work(conn: Any, now: datetime | None = None) -> list[str
         now,
     )
     return [str(row["id"]) for row in rows]
+
+
+async def set_wake_health(conn: Any, wake_id: Any, health: Mapping[str, Any]) -> None:
+    """Merge only this state key; the caller holds the wake row lock."""
+    await conn.execute(
+        """UPDATE automations SET officer_state = officer_state
+               || jsonb_build_object('wake_health', $2::jsonb) WHERE id = $1""",
+        UUID(str(wake_id)),
+        json.dumps(health),
+    )
+
+
+async def last_ended_wake_jobs(conn: Any, wake_id: Any, count: int) -> list[str]:
+    """The newest ended wake checks, newest first. Ids only: what a job
+    answered is read through ``get_job``, because the outcomes it declares
+    are in its execution record and not on the jobs row."""
+    rows = await conn.fetch(
+        f"""SELECT id FROM jobs
+             WHERE automation_id = $1 AND officer_role = 'wake'
+               AND status NOT IN {_UNFINISHED_SQL}
+             ORDER BY created_at DESC, id DESC LIMIT $2""",
+        UUID(str(wake_id)),
+        count,
+    )
+    return [str(row["id"]) for row in rows]
+
+
+async def pending_wake_alerts(
+    conn: Any, wake: Mapping[str, Any]
+) -> list[tuple[str, str]]:
+    """Read the current state after this pass's writes; retry failed notices."""
+    rows = await conn.fetch(
+        """SELECT alert.problem, alert.streak FROM automations wake,
+                LATERAL jsonb_each_text(jsonb_build_object(
+                    'checks', wake.officer_state->'wake_health'->>'check_job',
+                    'fires', wake.officer_state->'wake_health'->>'fire_slot'
+                )) alert(problem, streak)
+            WHERE wake.id = $1 AND wake.enabled
+              AND EXISTS (SELECT 1 FROM automations worker
+                   WHERE worker.project_id = wake.project_id
+                     AND worker.officer = wake.officer
+                     AND worker.officer_role = 'worker' AND worker.enabled)
+              AND alert.streak IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM notifications n
+                 WHERE n.recipient_kind = 'user' AND n.recipient_id = wake.owner_id
+                   AND n.dedup_key = 'officer_wake_failing:' || wake.id::text
+                       || ':' || alert.problem || ':' || alert.streak
+            )""",
+        UUID(str(wake["id"])),
+    )
+    return [(row["problem"], row["streak"]) for row in rows]
 
 
 async def worker_alerts(

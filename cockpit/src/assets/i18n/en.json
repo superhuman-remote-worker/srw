@@ -6767,6 +6767,7 @@
       "officer_woken": "Officer started a job",
       "officer_still_running": "Officer job still running",
       "officer_failing": "Repeated officer job failures",
+      "officer_wake_failing": "Officer wake check needs attention",
       "agent_message": "Agent message",
       "session_wake": "Session",
       "loop_event": "Loop",

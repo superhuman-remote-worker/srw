@@ -440,6 +440,11 @@ def register_notification_actions(
     register_action("officer_still_running", "open")(_open_job)
     register_action("officer_failing", "open")(_open_job)
 
+    @register_action("officer_wake_failing", "open")
+    async def _open_wake_automation(ctx: ActionContext) -> ActionResult:
+        automation_id = str(ctx.params["automation_id"])
+        return _navigate(f"/automations?automation={automation_id}")
+
     async def _open_session(ctx: ActionContext) -> ActionResult:
         return _navigate(f"/sessions/{ctx.params.get('thread_id')}")
 
@@ -576,6 +581,7 @@ def register_notification_actions(
             {"kind": "loop", "loop": {k: loop.get(k) for k in keep if k in loop}}
         )
 
+    @register_source_loader("officer_wake")
     @register_source_loader("automation")
     async def _load_automation(
         db: Any, automation_id: str, user: dict[str, Any]
@@ -630,6 +636,25 @@ def register_notification_actions(
     async def _probe_automation(db: Any, automation_id: str) -> bool:
         row = await db.get_automation(automation_id)
         return True if not row else bool(row.get("enabled"))
+
+    @register_source_probe("officer_wake")
+    async def _probe_wake(db: Any, automation_id: str) -> bool:
+        from orchestrator.database.repositories import officers
+
+        wake = await db.get_automation(automation_id)
+        if not wake or not wake.get("enabled"):
+            return True
+        async with db.acquire() as conn:
+            worker = await conn.fetchrow(
+                """SELECT enabled FROM automations WHERE project_id = $1
+                     AND officer = $2 AND officer_role = 'worker'""",
+                wake["project_id"],
+                wake["officer"],
+            )
+        if not worker or not worker["enabled"]:
+            return True
+        health = officers.officer_state(wake).get("wake_health") or {}
+        return not (health.get("check_job") or health.get("fire_slot"))
 
     @register_source_probe("user")
     async def _probe_user(db: Any, user_id: str) -> bool:

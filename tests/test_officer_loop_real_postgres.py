@@ -1518,6 +1518,151 @@ async def _notices(db, home, category):
 
 class TestOfficerNotices:
     @pytest.mark.asyncio
+    async def test_preexisting_bad_check_history_is_reported(self, db, home, feed):
+        officer = await _officer(db, home)
+        for _ in range(3):
+            check = await _wake_check(db, officer)
+            await _end(db, check, "failed")
+            async with db.acquire() as conn:
+                await store.mark_wake_job_read(conn, officer.wake, check)
+        assert "wake_health" not in await _state(db, officer.wake)
+        assert officer.wake in await _with_work(db)
+        await officer_loop.officer_pass(db)
+        assert len(await _notices(db, home, "officer_wake_failing")) == 1
+
+    @pytest.mark.asyncio
+    async def test_summary_is_only_in_notice_and_kickoff_is_byte_identical(
+        self, db, home, feed
+    ):
+        officer = await _officer(db, home)
+        prompt = "Do what is due.\n\nKeep this exact: ä 🏠"
+        await db.update_automation(officer.worker, prompt=prompt)
+        check = await _wake_check(db, officer)
+        await _end(
+            db,
+            check,
+            "completed",
+            {
+                "status": "job_completed",
+                "outcome": "wake",
+                "summary": "The roof needs repair.",
+            },
+        )
+        assert await officer_loop.officer_pass(db) == 1
+        (notice,) = await _notices(db, home, "officer_woken")
+        assert notice["body"] == "The wake check wrote: The roof needs repair."
+        (job,) = await _jobs(db, officer.worker)
+        assert job["description"].encode() == prompt.encode()
+        assert "roof" not in json.dumps(job["context"])
+
+    @pytest.mark.asyncio
+    async def test_bad_check_streak_resets_and_racing_passes_notify_once(
+        self, db, home, feed
+    ):
+        officer = await _officer(db, home)
+        for outcome, expected in (
+            ("failed", 0),
+            ("cancelled", 0),
+            (None, 1),
+            ("failed", 1),
+            ("no_wake", 1),
+            ("failed", 1),
+            ("cancelled", 1),
+            (None, 2),
+        ):
+            check = await _wake_check(db, officer)
+            if outcome in ("failed", "cancelled"):
+                await _end(db, check, outcome, {"summary": "private error"})
+            else:
+                await _answer(db, check, outcome)
+            await asyncio.gather(
+                officer_loop.officer_pass(db), officer_loop.officer_pass(db)
+            )
+            for job in await _jobs(db, officer.worker):
+                await _end(db, job["id"], "completed")
+            notices = await _notices(db, home, "officer_wake_failing")
+            assert len(notices) == expected
+            if notices:
+                assert "private error" not in notices[-1]["body"]
+                assert notices[-1]["source_id"] == officer.wake
+                assert notices[-1]["steps"] == 0  # high priority sends immediately
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("no_job", [False, True])
+    async def test_refused_due_fires_retry_notice_and_reset_on_good_check(
+        self, db, home, feed, monkeypatch, no_job
+    ):
+        officer = await _officer(db, home)
+        creator = cron_dispatcher.create_job_from_automation
+        record = feed.record_officer_wake_failing
+        failing_record = AsyncMock(side_effect=RuntimeError("feed down"))
+        monkeypatch.setattr(feed, "record_officer_wake_failing", failing_record)
+        for round_number in range(2):
+            monkeypatch.setattr(feed, "record_officer_wake_failing", failing_record)
+            refused = (
+                AsyncMock(return_value=None)
+                if no_job
+                else AsyncMock(
+                    side_effect=HTTPException(409, "expert is gone: private error")
+                )
+            )
+            monkeypatch.setattr(cron_dispatcher, "create_job_from_automation", refused)
+            for count in range(4):
+                await _due(db, officer.wake)
+                # Competing schedulers may claim a due slot only once.
+                await asyncio.gather(
+                    cron_dispatcher._process_one_due_automation(db),
+                    cron_dispatcher._process_one_due_automation(db),
+                )
+                await officer_loop.officer_pass(db)
+                assert (
+                    len(await _notices(db, home, "officer_wake_failing"))
+                    == round_number
+                )
+                assert (await _state(db, officer.wake))["wake_health"]["fires"] == min(
+                    count + 1, 3
+                )
+            assert failing_record.await_count >= 1
+            monkeypatch.setattr(feed, "record_officer_wake_failing", record)
+            await asyncio.gather(
+                officer_loop.officer_pass(db), officer_loop.officer_pass(db)
+            )
+            notices = await _notices(db, home, "officer_wake_failing")
+            assert len(notices) == round_number + 1
+            assert "private error" not in notices[-1]["body"]
+            monkeypatch.setattr(cron_dispatcher, "create_job_from_automation", creator)
+            await _answer(db, await _wake_check(db, officer), "no_wake")
+            await officer_loop.officer_pass(db)
+            assert not (await _state(db, officer.wake))["wake_health"].get("fire_slot")
+
+    @pytest.mark.asyncio
+    async def test_busy_skips_and_held_officer_do_not_alert(
+        self, db, home, feed, monkeypatch
+    ):
+        officer = await _officer(db, home)
+        job = await TestRunNow()._run(db, officer.worker)
+        for _ in range(4):
+            await _due(db, officer.wake)
+            await cron_dispatcher._process_one_due_automation(db)
+        assert not (await _state(db, officer.wake)).get("wake_health", {}).get("fires")
+        await _end(db, job["id"], "completed")
+        for _ in range(3):
+            check = await _wake_check(db, officer)
+            await _end(db, check, "failed")
+            # Keep notification recording unavailable until the officer is held.
+            monkeypatch.setattr(feed, "_available", False)
+            await officer_loop.officer_pass(db)
+            for work in await _jobs(db, officer.worker):
+                await _end(db, work["id"], "completed")
+        await db.execute(
+            "UPDATE automations SET enabled = false WHERE project_id = $1",
+            UUID(home.project),
+        )
+        monkeypatch.setattr(feed, "_available", True)
+        await officer_loop.officer_pass(db)
+        assert not await _notices(db, home, "officer_wake_failing")
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("enabled", [True, False])
     async def test_woken_inbox_only_and_optional(self, db, home, feed, enabled):
         officer = await _officer(db, home)

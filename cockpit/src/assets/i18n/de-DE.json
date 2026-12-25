@@ -6767,6 +6767,7 @@
       "officer_woken": "Offizier hat einen Auftrag gestartet",
       "officer_still_running": "Auftrag des Offiziers läuft noch",
       "officer_failing": "Wiederholte Fehler bei Aufträgen des Offiziers",
+      "officer_wake_failing": "Weckprüfung des Offiziers gestört",
       "agent_message": "Agentennachricht",
       "session_wake": "Sitzung",
       "loop_event": "Loop",

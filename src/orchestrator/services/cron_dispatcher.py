@@ -336,6 +336,8 @@ async def _process_one_due_automation(
                                 ),
                                 reason=skip.reason,
                             )
+                            if skip.reason == officer_loop.VAULT_PENDING:
+                                await officer_loop.record_wake_fire_failure(conn, row)
                         except Exception as exc:
                             kind, reason = classify_fire_error(exc)
                             if kind == "retry":
@@ -366,6 +368,7 @@ async def _process_one_due_automation(
                                 next_run_at=next_run,
                                 reason=reason,
                             )
+                            await officer_loop.record_wake_fire_failure(conn, row)
                         else:
                             if job is None:
                                 # Archived project: skip this fire without
@@ -378,6 +381,7 @@ async def _process_one_due_automation(
                                     automation_id,
                                     next_run_at=next_run,
                                 )
+                                await officer_loop.record_wake_fire_failure(conn, row)
                             else:
                                 _fire_retries.pop(automation_id, None)
                                 await db.advance_automation_after_fire(

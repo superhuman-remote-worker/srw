@@ -110,6 +110,150 @@ class TestReadingAWakeJob:
         assert read_wake_job(_job(status, freeze)) is None
 
 
+class TestWakeNotices:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "trigger, expected",
+        [
+            ("cron", "own schedule"),
+            ("manual", "run request"),
+            ("officer_reply", "an answer"),
+        ],
+    )
+    async def test_start_notice_names_the_trigger(self, monkeypatch, trigger, expected):
+        service = MagicMock(is_available=True, record_officer_woken=AsyncMock())
+        monkeypatch.setattr(officer_loop, "notification_service", service)
+        await officer_loop.notify_worker_started(
+            {"id": "a1", "owner_id": "u1", "officer": "home"},
+            {"id": "j1", "context": {"automation_trigger": trigger}},
+        )
+        assert expected in service.record_officer_woken.call_args.kwargs["body"]
+
+    @pytest.mark.asyncio
+    async def test_history_streak_keeps_its_name_and_good_answer_resets(
+        self, monkeypatch
+    ):
+        from uuid import uuid4
+
+        ids = [str(uuid4()) for _ in range(5)]
+        bad = [{**_job("failed", None), "id": job_id} for job_id in ids]
+        good = {**_job("completed", {"outcome": "no_wake"}), "id": str(uuid4())}
+        rows = [*bad, good]
+
+        async def newest(_conn, _wake_id, count):
+            return [row["id"] for row in rows[:count]]
+
+        # The answer is read through get_job, as the pass itself reads it: the
+        # outcomes a job declares are in its execution record, and the jobs
+        # row it was admitted with has none.
+        db = MagicMock()
+        db.get_job = AsyncMock(
+            side_effect=lambda job_id: next(r for r in rows if r["id"] == job_id)
+        )
+        save = AsyncMock()
+        monkeypatch.setattr(store, "last_ended_wake_jobs", newest)
+        monkeypatch.setattr(store, "set_wake_health", save)
+        wake = {
+            "id": "a1",
+            "officer_state": {"wake_health": {"fires": 3, "fire_slot": "s1"}},
+        }
+        await officer_loop._refresh_wake_health(db, None, wake)
+        streak = {"checks": 3, "check_job": ids[0], "fires": 3, "fire_slot": "s1"}
+        assert save.call_args.args[2] == streak
+        # A longer streak keeps its name, so it is reported once.
+        wake["officer_state"]["wake_health"] = streak
+        rows.insert(0, {**_job("failed", None), "id": str(uuid4())})
+        await officer_loop._refresh_wake_health(db, None, wake)
+        assert save.call_args.args[2] == streak
+        rows.insert(0, good)
+        await officer_loop._refresh_wake_health(db, None, wake)
+        assert save.call_args.args[2] == {"checks": 0}
+
+    @pytest.mark.asyncio
+    async def test_fire_counter_saturates_keeps_streak_key_and_ignores_hold(
+        self, monkeypatch
+    ):
+        save = AsyncMock()
+        worker = {"enabled": True}
+        monkeypatch.setattr(
+            store, "lock_worker_automation", AsyncMock(return_value=worker)
+        )
+        monkeypatch.setattr(store, "set_wake_health", save)
+        wake = {
+            "id": "a1",
+            "officer_role": "wake",
+            "project_id": "p1",
+            "officer": "home",
+            "enabled": True,
+            "next_run_at": datetime.now(timezone.utc),
+            "officer_state": {
+                "wake_health": {"fires": 3, "fire_slot": "first-third-slot"}
+            },
+        }
+        await officer_loop.record_wake_fire_failure(None, wake)
+        assert save.call_args.args[2] == {"fires": 3, "fire_slot": "first-third-slot"}
+        save.reset_mock()
+        worker["enabled"] = False
+        await officer_loop.record_wake_fire_failure(None, wake)
+        save.assert_not_awaited()
+
+    @pytest.mark.parametrize("as_text", [False, True])
+    def test_summary_is_read_from_freeze_not_context(self, as_text):
+        job = _job(
+            "completed",
+            {
+                "status": "job_completed",
+                "outcome": "wake",
+                "summary": "The roof needs repair.",
+            },
+            as_text=as_text,
+        )
+        job["context"] = {"completion_decision": {"summary": "wrong"}}
+        assert (
+            officer_loop.wake_start_notice(job)
+            == "The wake check wrote: The roof needs repair."
+        )
+
+    @pytest.mark.parametrize(
+        "status", ["failed", "cancelled", "pending_review", "completed"]
+    )
+    def test_invalid_answer_never_quotes_error_or_summary(self, status):
+        job = _job(status, {"summary": "private error", "outcome": "maybe"})
+        assert not officer_loop.valid_wake_answer(job)
+        text = officer_loop.wake_start_notice(job)
+        assert "private error" not in text
+        assert "looking for itself" in text
+
+    def test_could_not_do_is_not_a_valid_answer(self):
+        job = _job(
+            "completed",
+            {
+                "status": "job_completed",
+                "outcome": "wake",
+                "task_status": "could_not_do",
+            },
+        )
+        assert not officer_loop.valid_wake_answer(job)
+
+    @pytest.mark.asyncio
+    async def test_optional_notice_text_does_not_change_the_job(self, monkeypatch):
+        import copy
+        from unittest.mock import AsyncMock, MagicMock
+
+        service = MagicMock(is_available=True, record_officer_woken=AsyncMock())
+        monkeypatch.setattr(officer_loop, "notification_service", service)
+        job = {"id": "j1", "description": "Do what is due.", "context": {}}
+        before = copy.deepcopy(job)
+        await officer_loop.notify_worker_started(
+            {"id": "a1", "owner_id": "u1", "officer": "home"}, job, "A person's answer."
+        )
+        assert job == before
+        assert (
+            service.record_officer_woken.call_args.kwargs["body"]
+            == "A person's answer."
+        )
+
+
 class TestAHungWakeJob:
     START = datetime(2026, 12, 14, 10, 7, tzinfo=timezone.utc)
 
