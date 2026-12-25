@@ -876,21 +876,20 @@ _LATER = (
 )
 
 
-async def _left_by_v061(db, monkeypatch, lane, how, by="dispatcher"):
+async def _left_by_v061(
+    db, monkeypatch, lane, how, by="dispatcher", *, cleaned_up=True
+):
     """A VM ran, v0.6.1 asked for the next one, and that did not end well.
 
     ``by``: the dispatcher, which writes over the record of the old VM, or a Resume,
-    which puts that one aside first.
+    which puts that one aside first. ``cleaned_up``: v0.6.1 took that VM away, and has
+    noted it. It does not mark a disk with the creation that made it.
     """
     job = await _job(db, monkeypatch, "a_disk", lane)
     first = await job.record("last_vm")
     volume = job.cluster.objects["datavolumes", f"agent-vm-{job.owner}-rootdisk"]
-    volume["metadata"]["annotations"] = {
-        controller_module._PROVISION_GENERATION_ANNOTATION: first[
-            "provision_generation"
-        ]
-    }
-    # The clean-up that took the VM away and left its disk.
+    volume["metadata"]["annotations"] = {}
+    volume["metadata"]["creationTimestamp"] = "2026-12-01T00:00:00Z"
     freed = {
         "owner_kind": "job",
         "owner_id": job.owner,
@@ -901,17 +900,18 @@ async def _left_by_v061(db, monkeypatch, lane, how, by="dispatcher"):
         "resource": "vm_workspace",
         "source": "lifecycle_vm_reap",
     }
-    await db.execute(
-        "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,pvc_uid,"
-        "source,request_id,intent_digest,completed_at,outcome) VALUES("
-        "$1,'job',$2,$3,$4,$5,$6,clock_timestamp(),'completed')",
-        uuid4(),
-        UUID(job.owner),
-        UUID(job.disk_uid),
-        freed["source"],
-        uuid4(),
-        cleanup_intent_digest(freed),
-    )
+    if cleaned_up:
+        await db.execute(
+            "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,"
+            "pvc_uid,source,request_id,intent_digest,completed_at,outcome) VALUES("
+            "$1,'job',$2,$3,$4,$5,$6,clock_timestamp(),'completed')",
+            uuid4(),
+            UUID(job.owner),
+            UUID(job.disk_uid),
+            freed["source"],
+            uuid4(),
+            cleanup_intent_digest(freed),
+        )
     if how == "failed":
         repaired = job.breaks("vm")
         await job.fails_to_start()
@@ -994,17 +994,38 @@ async def test_with_a_quota_the_page_says_what_becomes_of_such_a_disk(
         assert await job.resume(tmp_path) == (200, "queued")
         await dispatcher.passes()
         await _says(job, "does not know which VM used the disk of this job")
-        await _says(job, "A Delete of the job also deletes its disk")
+        await _says(job, "turn that off, then use Resume. A Delete of the job also ")
+        assert "Use Resume" not in (await job.row())["error_message"]
     assert job.disk_uid == disk and job.requests.count("POST") == asked
 
     if then == "delete":
         assert await job.delete() == (200, "deleted")
         assert job.disk_uid is None and await job.row() is None
         return
-    _durable(monkeypatch, False)
+    _durable(monkeypatch, True)
     assert await job.resume(tmp_path) == (200, "queued")
     vm = await dispatcher.passes()
     assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", disk)
+
+
+@pytest.mark.asyncio
+@lanes
+@hows
+async def test_a_disk_that_no_clean_up_knows_is_not_promised_to_the_delete(
+    db, monkeypatch, tmp_path, how, lane
+):
+    """Somebody removed the old VM by hand, and v0.6.1 wrote over its record."""
+    job, disk = await _left_by_v061(db, monkeypatch, lane, how, cleaned_up=False)
+    _durable(monkeypatch, True, enforced=True)
+
+    assert await job.resume(tmp_path) == (200, "queued")
+    await Dispatcher(monkeypatch, job).passes()
+
+    await _says(job, "an administrator has to look at it before the job can be deleted")
+    assert "also deletes its disk" not in (await job.row())["error_message"]
+    status, detail = await job.delete()
+    assert (status, detail["code"]) == (409, "vm_disk_unknown")
+    assert job.disk_uid == disk
 
 
 @pytest.mark.asyncio

@@ -26,6 +26,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Optional, Protocol
 
+from orchestrator.services.vm_creation_retry_store import DISK_OF_AN_UNKNOWN_VM
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.backend_kinds import LITE_BACKENDS
 from shared.vm_disk_unusable import DISK_UNUSABLE_TEXT
@@ -485,8 +486,10 @@ async def fail_vm_parked_job(
     knowledge-base/knowledge/issues/vm_ssh_readiness_probe_unroutable_from_orchestrator.md.
     """
     error_message = f"VM provisioning failed: {vm_error}"
-    if vm_error != DISK_UNUSABLE_TEXT:
-        # A Resume does not help a disk that an operator has to look at.
+    if vm_error != DISK_UNUSABLE_TEXT and not vm_error.startswith(
+        DISK_OF_AN_UNKNOWN_VM
+    ):
+        # A Resume does not help before an operator has done something.
         error_message += (
             ". Use Resume to retry through guarded workspace cleanup. "
             "If retirement proof is unavailable, operator recovery is required."

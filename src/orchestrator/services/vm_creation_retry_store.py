@@ -43,7 +43,8 @@ class VMCreationRetryConflict(RuntimeError):
 class NoNextVM(VMCreationRetryConflict):
     """No later pass of the dispatcher makes this VM either, so the Job fails.
 
-    The reason is a text for the page, and "Use Resume" follows it.
+    The reason is a text for the page. "Use Resume" follows it, unless it says itself
+    what comes before that.
     """
 
 
@@ -58,14 +59,14 @@ BEGUN_BEFORE_ADMISSION = (
 )
 DISK_OF_AN_UNKNOWN_VM = (
     "SRW does not know which VM used the disk of this job, and while VM resource "
-    "admission is enforced it starts none on such a disk. An administrator can turn "
-    "that off together with creationRetryEnabled. "
+    "admission is enforced it starts none on such a disk. An administrator has to "
+    "turn that off, then use Resume. "
 )
-ITS_DELETE_TAKES_THE_DISK = "A Delete of the job also deletes its disk"
-#: The disk has the name of the Job's, and no Delete takes it: ROOTDISK_FOUND_KEY.
+ITS_DELETE_TAKES_THE_DISK = "A Delete of the job also deletes its disk."
+#: No Delete takes a disk that nothing proves to be the Job's.
 ITS_DELETE_NEEDS_HELP = (
     "It is not proven that the disk is of this job, so an administrator has to look "
-    "at it before the job can be deleted"
+    "at it before the job can be deleted."
 )
 
 
