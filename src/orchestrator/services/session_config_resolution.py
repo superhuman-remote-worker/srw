@@ -15,10 +15,10 @@ snapshots re-resolves the layers.
 
 Properties moved unchanged:
 
-* **Fail closed on grants, fail open on everything else.** ``GrantDenied``
-  escapes the generic ``except`` deliberately — an unvetted override is never
-  delivered — while any other resolve failure logs and returns ``None`` so the
-  agent falls back to ``config_name``. The ``status`` dict carries
+* **An unvetted override is never delivered.** ``GrantDenied`` escapes the
+  generic ``except`` deliberately, while any other resolve failure logs and
+  returns ``None`` with the state ``error``, which the attach refuses. The
+  ``status`` dict carries
   ``disabled`` / ``ok`` / ``denied`` / ``error`` and, on denial, the violation
   list the drift collector reads instead of re-merging.
 * **The grant strip runs INSIDE ``resolve_config``.** :func:`acknowledged_grant_strip`
@@ -531,7 +531,15 @@ async def resolve_session_config(
     imported. ``config_override`` carries authorized transient workspace and
     connector-tool bindings, not a replacement for frozen model/prompt settings.
     """
-    execution = await read_execution(dependencies.store, "Session", str(thread["id"]))
+    try:
+        execution = await read_execution(
+            dependencies.store, "Session", str(thread["id"])
+        )
+    except Exception:
+        # A record that could not be read is not a session without one.
+        if status is not None:
+            status["state"] = "error"
+        raise
     if execution is not None:
         try:
             resolved, policy = srw_snapshot_config(execution)
@@ -841,10 +849,7 @@ async def resolve_session_config(
             )
         raise
     except Exception:
-        logger.exception(
-            "Session resolve failed for thread %s; falling back to config_name",
-            thread.get("id"),
-        )
+        logger.exception("Session resolve failed for thread %s", thread.get("id"))
         if status is not None:
             status["state"] = "error"
         return None
@@ -907,8 +912,8 @@ async def session_grant_violations(
 ) -> list[str]:
     """Pre-flight the capability grants for a session's resolved config.
 
-    Returns the violation messages (``[]`` = allowed, or enforcement off /
-    non-grant resolve error → fail-open, same as the attach path), running the
+    Returns the violation messages (``[]`` = allowed, enforcement off, or a
+    non-grant resolve error, which the attach itself refuses), running the
     SAME PDP as attach (``resolve_session_config`` → ``_enforce_dispatch_grants``)
     but discarding the resolved blob. Lets the provisioning paths
     (``provision_or_assign`` and ``routers/sessions._do_prepare``) reject a
@@ -967,8 +972,8 @@ async def session_endpoint_violations(
     """Pre-flight the model-role transports for a session's resolved config.
 
     Returns per-role reasons (``[]`` = every configured role has a usable
-    transport, or experts off / resolve error → fail-open, same as the attach
-    path). Runs the SAME resolve+inject as attach (``resolve_session_config``,
+    transport, experts are off, or the resolve failed, which the attach itself
+    refuses). Runs the SAME resolve+inject as attach (``resolve_session_config``,
     which credential-injects the delivery blob) and then checks each configured
     role (primary llm, auxiliary, embedding, rerank) against the loader's raise
     conditions (``shared.runtime.core.transport_resolution``). The reranker
@@ -998,8 +1003,7 @@ async def session_endpoint_violations(
     except ModelUnavailable as unavailable:
         return [unavailable.message(where=WHERE_SESSION)]
     except Exception:
-        # Resolve failure → agent falls back to config_name (fail-open), same as
-        # session_grant_violations.
+        # The attach itself refuses what cannot be resolved.
         return []
     if not delivered:
         return []  # experts disabled → no injection → nothing to validate

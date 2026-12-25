@@ -187,8 +187,7 @@ async def assemble_session_attach_payload(
     postgres_db = dependencies.store
     # Orchestrator-resolved config for the warm-pool agent: this is the expert
     # delivery channel the warm path lacked (the 3-minute-stall bug). Re-resolve
-    # on every attach (no freeze). None when experts are off / resolve fails →
-    # the agent uses the config_name + config_override fallback below.
+    # on every attach (no freeze). An attach that cannot resolve it is refused.
     resolved_config: dict[str, Any] | None = None
     _sess_status: dict[str, Any] = {"_capture_manifest": True}
     try:
@@ -338,12 +337,14 @@ async def assemble_session_attach_payload(
         )
         raise
     except Exception:
+        # Whatever the cause: the grant check never ran, so nothing is delivered.
         logger.exception(
-            "Session attach: resolve failed for thread %s; using fallback", thread_id
+            "Session attach: resolve failed for thread %s; refusing (fail closed)",
+            thread_id,
         )
-    # Fail closed: a resolution ERROR (experts on, resolve threw) must not deliver
-    # the unvetted config_override — the grant check never ran. The 'disabled' state
-    # (experts off) intentionally falls through to the legacy fallback below.
+        return None
+    # The resolver can also report an error without raising. With experts off
+    # it resolves and checks the base configuration (``_capture_manifest``).
     if _sess_status.get("state") == "error":
         logger.warning(
             "Session attach: resolve errored for thread %s; refusing (fail closed)",

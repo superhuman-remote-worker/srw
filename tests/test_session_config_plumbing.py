@@ -18,10 +18,11 @@ step 1 (2026-06-11):
 from tests import _b09_control_seams as control_seams
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import asyncpg
 import pytest
 
 from orchestrator.services import (  # noqa: E402
@@ -250,6 +251,64 @@ def _patch_session_runtime_actor_mint():
         "mint_thread_runtime_actor",
         AsyncMock(return_value=actor),
     ):
+        yield
+
+
+@contextmanager
+def _sessions_resolve(*, experts_enabled=True, record=None):
+    """The store answers what the real session resolver asks, which the
+    unconnected application store cannot. ``record`` is the session's stored
+    configuration; without one the resolver builds the bundled base."""
+    from orchestrator.services import grant_enforcement, workspace_defaults_resolution
+    from orchestrator.services.expert_catalog import ExpertCatalogService
+
+    def unchanged(value, *_args, **_kwargs):
+        return value
+
+    answers = [
+        (session_config_resolution_module, "resolve_session_account_defaults", {}),
+        (ExpertCatalogService, "gather_in_scope_skills", {}),
+        (
+            workspace_defaults_resolution,
+            "resolve_workspace_defaults",
+            SimpleNamespace(mode="container"),
+        ),
+        (thread_project_authorization_module, "thread_has_knowledge_scope", False),
+        (grant_enforcement, "user_experts_enabled", True),
+        # An admin's run: checks nothing. A test of the grants sets its own.
+        (grant_enforcement, "resolve_runner_grants", None),
+        (session_config_resolution_module, "read_execution", record),
+    ]
+    with ExitStack() as patches:
+        for owner, name, answer in answers:
+            patches.enter_context(
+                patch.object(owner, name, AsyncMock(return_value=answer))
+            )
+        for name in (
+            "seed_registry_model_overrides",
+            "inject_thread_dispatch_credentials",
+        ):
+            patches.enter_context(
+                patch.object(
+                    dispatch_credentials_module, name, AsyncMock(side_effect=unchanged)
+                )
+            )
+        patches.enter_context(
+            patch.object(
+                preparation_composition,
+                "capture_session_delivery",
+                AsyncMock(
+                    side_effect=lambda _db, _thread, resolved, *_a, **_k: resolved
+                ),
+            )
+        )
+        patches.enter_context(
+            patch.object(
+                deployment_gates_module,
+                "is_experts_db_enabled",
+                return_value=experts_enabled,
+            )
+        )
         yield
 
 
@@ -1288,6 +1347,108 @@ class TestSendSessionAttachPayload:
             else:
                 assert await attach is None
 
+    async def _attach_with_own_model(self, model, *, fault=None, experts_enabled=True):
+        """Attach a session whose own settings name ``model``, with the real
+        resolver and the real grant check. Its owner may use ``allowed-model``
+        only. With experts switched off it has no stored configuration.
+        ``fault`` names one call of the attach and the error it raises."""
+        from uuid import uuid4
+
+        from orchestrator.services import grant_enforcement
+        from orchestrator.services import manifest_execution_snapshot as snapshots
+
+        config = {"llm": {"model": model}, "workspace": {"backend": "sandbox"}}
+        record = snapshots.rendered_srw_snapshot(
+            {"agent": config, "prompts": {}},
+            config,
+            work_kind="Session",
+            work_id=self.thread_id,
+            owner_id="owner-1",
+            project_ids=[],
+            config_name="session_base",
+            description="Session",
+            datasource_ids=[],
+            policy_revisions={},
+            image="installed",
+            dependencies=[],
+        )
+        record.update(id=uuid4(), generation=1)
+        with (
+            _sessions_resolve(
+                experts_enabled=experts_enabled,
+                record=record if experts_enabled else None,
+            ),
+            patch.object(
+                orch_main.app.state.resources.postgres_db,
+                "get_thread",
+                AsyncMock(return_value=self._thread(user_id="owner-1")),
+            ),
+            patch.object(
+                thread_mount_rows_module,
+                "thread_project_ids",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                thread_project_authorization_module,
+                "revalidate_thread_project_ids",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                thread_datasource_authorization_module,
+                "resolve_authorized_thread_datasources",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                grant_enforcement,
+                "resolve_runner_grants",
+                AsyncMock(return_value={"model_selection": ["allowed-model"]}),
+            ),
+            patch.object(fault[0], fault[1], AsyncMock(side_effect=fault[2]))
+            if fault
+            else nullcontext(),
+        ):
+            return await session_attach_payload.assemble_session_attach_payload(
+                self.thread_id,
+                config_override=config,
+                dependencies=preparation_composition.session_attach_payload_dependencies(
+                    orch_main.app.state.resources
+                ),
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            asyncpg.ConnectionDoesNotExistError("connection was closed"),
+            TimeoutError(),
+        ],
+        ids=["connection-lost", "timeout"],
+    )
+    async def test_attach_is_refused_when_the_configuration_cannot_be_read(self, error):
+        """Without the stored configuration nothing was checked, so the
+        session's own settings must not be delivered in its place."""
+        fault = (session_config_resolution_module, "read_execution", error)
+        assert await self._attach_with_own_model("other-model", fault=fault) is None
+
+    @pytest.mark.asyncio
+    async def test_attach_checks_the_model_of_a_configuration_it_can_read(self):
+        """The controls of the refusal above: the same session."""
+        from orchestrator.services.model_availability import ModelUnavailable
+
+        with pytest.raises(ModelUnavailable) as refused:
+            await self._attach_with_own_model("other-model")
+        assert [entry.model for entry in refused.value.entries] == ["other-model"]
+
+        payload = await self._attach_with_own_model("allowed-model")
+        assert payload["resolved_config"]["agent"]["llm"]["model"] == "allowed-model"
+
+    @pytest.mark.asyncio
+    async def test_attach_with_experts_switched_off_is_delivered(self):
+        payload = await self._attach_with_own_model(
+            "allowed-model", experts_enabled=False
+        )
+        assert payload["resolved_config"]["agent"]["llm"]["model"] == "allowed-model"
+
     # The keyword parameters of ``agent.api.persistent_app._attach_session``
     # in the deployed agent images, frozen on purpose. The stateless executor
     # calls ``pa._attach_session(**claim_bundle["attach"])`` and the function
@@ -1621,9 +1782,7 @@ class TestSendSessionAttachPayload:
                 "thread_project_ids",
                 AsyncMock(return_value=[]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
@@ -1684,9 +1843,7 @@ class TestSendSessionAttachPayload:
                 "thread_project_ids",
                 AsyncMock(return_value=[]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             await session_attach_binding_module.send_session_attach(
@@ -1875,9 +2032,7 @@ class TestSendSessionAttachPayload:
                 "resolve_datasources_for_thread",
                 resolver,
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
@@ -1973,9 +2128,7 @@ class TestSendSessionAttachPayload:
                 "resolve_datasources_for_thread",
                 AsyncMock(return_value=[selected_row]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
@@ -2061,9 +2214,7 @@ class TestSendSessionAttachPayload:
                 "resolve_datasources_for_thread",
                 AsyncMock(return_value=[row]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
@@ -2081,7 +2232,7 @@ class TestSendSessionAttachPayload:
         payload = _FakeAsyncClient.calls[0]["json"]
         (entry,) = payload["datasources"]
         assert entry["project_read_only"] is True
-        assert payload["config_override"]["tools"]["sql"] == [
+        assert payload["resolved_config"]["agent"]["tools"]["sql"] == [
             "sql_query",
             "sql_export",
             "sql_schema",
@@ -2135,9 +2286,7 @@ class TestSendSessionAttachPayload:
                 "resolve_authorized_thread_datasources",
                 AsyncMock(return_value=[row]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
         ):
             payload = await session_attach_payload.assemble_session_attach_payload(
                 self.thread_id,
@@ -2148,7 +2297,7 @@ class TestSendSessionAttachPayload:
 
         (entry,) = payload["datasources"]
         assert entry["project_read_only"] is True
-        assert payload["config_override"]["tools"]["webdav"] == [
+        assert payload["resolved_config"]["agent"]["tools"]["webdav"] == [
             "webdav_list",
             "webdav_read",
             "webdav_info",
@@ -3017,9 +3166,7 @@ class TestColdSessionDatasourceDelivery:
                 "resolve_datasources_for_thread",
                 AsyncMock(return_value=[]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
