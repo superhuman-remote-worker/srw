@@ -233,6 +233,9 @@ class VisionHelper:
             self.pin_error = "no vision model is configured for this run"
             self.api_key = ""
         if not self.api_key and not self.pin_error:
+            # The SDK refuses to build a client without a key, so this has to be
+            # an answer of the helper and not an exception of its constructor.
+            self.pin_error = "no VISION_API_KEY or OPENAI_API_KEY is configured"
             logger.warning(
                 "No VISION_API_KEY or OPENAI_API_KEY configured - vision tasks will fail"
             )

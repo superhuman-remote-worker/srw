@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -417,14 +418,20 @@ func TestRunWaitExitsByTheOutcomeAndPrintsTheIdFirst(t *testing.T) {
 }
 
 // lostCreations answers POST /api/jobs, but only from the request after the
-// first `lost` ones on; those are received and their answers are lost.
-func lostCreations(h *harness, lost int) *[]map[string]any {
-	sent := &[]map[string]any{}
+// first `lost` ones on; those are received and their answers are lost. The
+// returned function gives the bodies received so far; it takes a lock because
+// a lost answer is nothing the test waits for.
+func lostCreations(h *harness, lost int) func() []map[string]any {
+	var mu sync.Mutex
+	var sent []map[string]any
 	h.handle("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		*sent = append(*sent, body)
-		if len(*sent) <= lost {
+		mu.Lock()
+		sent = append(sent, body)
+		count := len(sent)
+		mu.Unlock()
+		if count <= lost {
 			if connection, _, err := w.(http.Hijacker).Hijack(); err == nil {
 				connection.Close()
 			}
@@ -433,7 +440,11 @@ func lostCreations(h *harness, lost int) *[]map[string]any {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": jobID})
 	})
-	return sent
+	return func() []map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(sent)
+	}
 }
 
 func TestRunSendsANewKeyEachTime(t *testing.T) {
@@ -467,11 +478,11 @@ func TestRunAsksAgainWithTheSameKeyWhenTheAnswerIsLost(t *testing.T) {
 		t.Fatalf("%d %q %s", code, out, errOut)
 	}
 	want(t, errOut, "The answer did not arrive", "Asking again for the job")
-	if len(*sent) != 3 {
-		t.Fatalf("sent %d times", len(*sent))
+	if len(sent()) != 3 {
+		t.Fatalf("sent %d times", len(sent()))
 	}
-	for _, body := range *sent {
-		if body["idempotency_key"] != (*sent)[0]["idempotency_key"] || body["description"] != "Task" {
+	for _, body := range sent() {
+		if body["idempotency_key"] != sent()[0]["idempotency_key"] || body["description"] != "Task" {
 			t.Errorf("another request was sent: %v", body)
 		}
 	}
@@ -483,10 +494,10 @@ func TestRunGivesUpWithTheKeyThatGetsTheJob(t *testing.T) {
 	h.record("GET /api/version", 200, map[string]any{"release_version": "9.9.9", "job_idempotency_key": true})
 	sent := lostCreations(h, 99)
 	_, errOut, code := h.run("", "run", "Task")
-	if code != exit.Unknown || len(*sent) != 5 {
-		t.Fatalf("%d after %d tries: %s", code, len(*sent), errOut)
+	if code != exit.Unknown || len(sent()) != 5 {
+		t.Fatalf("%d after %d tries: %s", code, len(sent()), errOut)
 	}
-	want(t, errOut, "--idempotency-key "+(*sent)[0]["idempotency_key"].(string), "srw get jobs")
+	want(t, errOut, "--idempotency-key "+sent()[0]["idempotency_key"].(string), "srw get jobs")
 }
 
 // An older server ignores the key: sending the request again would start a
@@ -505,8 +516,8 @@ func TestALostAnswerOfAnOlderServerIsOutcomeUnknown(t *testing.T) {
 		}
 		sent := lostCreations(h, 1)
 		_, errOut, code := h.run("", "run", "Task")
-		if code != exit.Unknown || !strings.Contains(errOut, "srw get jobs") || len(*sent) != 1 {
-			t.Errorf("%s: %d after %d requests: %s", name, code, len(*sent), errOut)
+		if code != exit.Unknown || !strings.Contains(errOut, "srw get jobs") || len(sent()) != 1 {
+			t.Errorf("%s: %d after %d requests: %s", name, code, len(sent()), errOut)
 		}
 	}
 }
@@ -527,8 +538,8 @@ func TestRunWaitsForARestartingServerBeforeItAsksAgain(t *testing.T) {
 	})
 	sent := lostCreations(h, 1)
 	out, errOut, code := h.run("", "run", "Task")
-	if code != exit.OK || out != "job/"+jobID+" created\n" || asked != 2 || len(*sent) != 2 {
-		t.Errorf("%d %q after %d requests: %s", code, out, len(*sent), errOut)
+	if code != exit.OK || out != "job/"+jobID+" created\n" || asked != 2 || len(sent()) != 2 {
+		t.Errorf("%d %q after %d requests: %s", code, out, len(sent()), errOut)
 	}
 }
 

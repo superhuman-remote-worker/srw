@@ -218,7 +218,10 @@ async function bootstrapCatalogAndReadiness(
     await journey.request.get(workspaceDefaultsUrl),
     'personal Project workspace-default inventory',
   );
-  if (!ATTACH_MODE && environment.workspaceBackend === 'sandbox') {
+  // Both choices are stored: left to the installation's Virtual default, a Session
+  // whose Expert uses a shell (the Assistant) starts on a Container instead.
+  const sessionsMode = environment.workspaceBackend === 'sandbox' ? 'container' : 'virtual';
+  if (!ATTACH_MODE) {
     expect(before.can_edit).toBe(true);
     expect(before.managed_by_manifest).toBe(false);
     expect(before.account_templates, 'Only the journey user\'s personal Project may change.').toBe(true);
@@ -235,22 +238,20 @@ async function bootstrapCatalogAndReadiness(
         // PUT replaces the whole record; retain all other Project defaults.
         data: {
           jobs: before.stored.jobs,
-          sessions: 'container',
+          sessions: sessionsMode,
           container: before.stored.container?.ref ?? null,
           vm: before.stored.vm?.ref ?? null,
         },
       }),
       'journey Project workspace-profile selection',
     );
-    expect(updated.effective.sessions.mode).toBe('container');
+    expect(updated.effective.sessions.mode).toBe(sessionsMode);
   }
   const workspaceDefaults = await requireJson<WorkspaceDefaults>(
     await journey.request.get(workspaceDefaultsUrl),
     'journey Project workspace-profile verification',
   );
-  expect(workspaceDefaults.effective.sessions.mode).toBe(
-    environment.workspaceBackend === 'sandbox' ? 'container' : 'virtual',
-  );
+  expect(workspaceDefaults.effective.sessions.mode).toBe(sessionsMode);
 
   const preferences = await requireJson<Record<string, unknown>>(
     await journey.request.get(appUrl('/api/settings/preferences')),
