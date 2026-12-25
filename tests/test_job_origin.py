@@ -244,9 +244,12 @@ class TestOnlyAnAutomationsFireLinksAJobToIt:
         """No UPDATE of jobs sets either column in application code. (The
         migrations' replay step may take a role away; it never gives one.)"""
         setter = re.compile(
-            r"UPDATE\s+jobs\b[^;]*?\bSET\b[^;]*?\b(automation_id|officer_role)\s*=",
+            # Up to the statement's WHERE: what follows it reads, not writes.
+            r"UPDATE\s+jobs(?:\s+(?:AS\s+)?\w+)?\s+SET\b(?:(?!\bWHERE\b)[^;])*?"
+            r"\b(automation_id|officer_role)\s*=",
             re.IGNORECASE | re.DOTALL,
         )
+        assert setter.search("UPDATE jobs AS j SET status = $2, officer_role = $3")
         offenders = [
             str(path.relative_to(ROOT))
             for root in (ORCHESTRATOR, ROOT / "src" / "agent", ROOT / "src" / "shared")
