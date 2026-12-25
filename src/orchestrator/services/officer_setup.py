@@ -59,9 +59,7 @@ NAME_PATTERN = r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
 _NAME_RE = re.compile(NAME_PATTERN)
 
 DEFAULT_WAKE_EXPERT = "centurion-wake"
-#: Keep the current default until existing catalogs have the new Centurion
-#: and the owner has approved the transition.
-DEFAULT_WORKER_EXPERT = "general-worker"
+DEFAULT_WORKER_EXPERT = "centurion"
 
 #: The wake check looks every quarter of an hour, at a minute of its own per
 #: officer so that the officers of an installation do not all fire together.
@@ -367,6 +365,10 @@ async def write_officer(
     # officer back, with the marks its read showed.
     stored = {row["officer_role"]: row.get("config_override") for row in existing}
     for role, half in ((ROLE_WAKE, spec.wake), (ROLE_WORKER, spec.worker)):
+        prior = next((row for row in existing if row["officer_role"] == role), None)
+        if prior and not ({"expert", "expert_id"} & half.model_fields_set):
+            half.expert = prior["expert"]
+            half.expert_id = str(prior["expert_id"]) if prior.get("expert_id") else None
         if half.config and stored.get(role):
             half.config = restore_hidden_config_values(half.config, stored[role])
     halves = {

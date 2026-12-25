@@ -74,7 +74,7 @@ from agent.core.archiver import (
     get_archiver,
     inflight_tool_calls,
 )
-from agent.core.bound_tools import binds_phase_tool, binds_todo_tool
+from agent.core.bound_tools import binds_file_reader, binds_phase_tool, binds_todo_tool
 from agent.core.brief_pointer import brief_pointer_after_compaction
 from shared.runtime.llm.reasoning_chat import record_wire_attempts
 from agent.core.context import (
@@ -897,8 +897,12 @@ def create_init_strategic_todos_node(
             # A job without next_phase_todos does its task in this one phase
             # and ends it with job_complete: no planning, no phases.
             content_parts.append(
-                "Do the task in the brief now. When it is done, call `job_complete`.\n\n"
-                "Your task brief is saved to `task_brief.md` in your workspace for reference."
+                "Do the task in the brief now. When it is done, call `job_complete`."
+                + (
+                    "\n\nYour task brief is saved to `task_brief.md` in your workspace for reference."
+                    if binds_file_reader(tool_names)
+                    else ""
+                )
             )
         else:
             content_parts.append(
@@ -5245,8 +5249,12 @@ def create_restore_from_feedback_node(
         feedback_text = (
             f"[FEEDBACK_RESUME] {resume_reason}\n\n"
             f"## Feedback\n\n{feedback}\n\n"
-            f"The feedback has been saved to feedback.md for reference. "
-            f"{next_step}"
+            + (
+                "The feedback has been saved to feedback.md for reference. "
+                if binds_file_reader(tool_names)
+                else ""
+            )
+            + f"{next_step}"
         )
 
         # Step 4a: Archive any in-flight todos from the checkpoint before the

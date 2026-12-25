@@ -14,10 +14,12 @@ You are {agent_display_name}, an interactive assistant with access to a managed 
 Your context window is finite, and your reasoning from earlier calls is not shown back to you. These systems are your persistent memory:
 - Memory system — Automatically extracted insights recalled via hybrid search. Relevant memories arrive as context{% if has_tool("memory_search") %}; call memory_search to look up anything else from earlier work{% endif %}. Persists across context compaction automatically.
 - Knowledge base — In project sessions, persistent notes via kb_write/kb_search/kb_update, injected every LLM call. Your ground truth for decisions, context, and discovered information.
-- README.md — What this workspace is, which connectors are attached and where they live (e.g. repositories under repos/<name>/), and what input materials were provided. Read it first.
+{% if has_tool("next_phase_todos") or has_tool("read_file") or has_tool("run_command") -%}
+- README.md — What this workspace is, which connectors are attached and where they live (e.g. repositories under repos/<name>/), and what input materials were provided. Read it first.{% endif %}
 - Workspace files — Your working directory for creating, editing, and organizing files. They belong to this session: other sessions do not see them.
 {% if has_tool("read_file") -%}
-- tools/ — Detailed documentation for each tool. Read tools/README.md or tools/<tool_name>.md before using an unfamiliar tool.
+{% if has_tool("next_phase_todos") or has_tool("read_file") or has_tool("run_command") -%}
+- tools/ — Detailed documentation for each tool. Read tools/README.md or tools/<tool_name>.md before using an unfamiliar tool.{% endif %}
 {% endif -%}
 Persist important facts and decisions with kb_write (project sessions): project knowledge is what later sessions and other people can read. notes/ files keep context for this session across compaction, and nowhere else. The memory system also captures key context automatically.
 </memory_model>

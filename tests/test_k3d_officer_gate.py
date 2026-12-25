@@ -163,7 +163,7 @@ class Scripted(gate.Gate):
                     "officer_role": "worker",
                     "trigger_type": "manual",
                     "cron_expr": None,
-                    "expert": "general-worker",
+                    "expert": "centurion",
                     "backend": "virtual",
                     "max_fires_per_day": 48,
                 },
@@ -252,7 +252,7 @@ def test_an_installation_without_the_wake_expert_is_refused(tmp_path, local):
     class NoExpert(Scripted):
         def call(self, method, path, body=None):
             if path == "/api/experts":
-                return 200, [{"name": "general-worker"}]
+                return 200, [{"name": "centurion"}]
             return super().call(method, path, body)
 
     run = NoExpert(_args("--rows", "S"), tmp_path)

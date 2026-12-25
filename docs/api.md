@@ -923,8 +923,9 @@ Setup, changes, hold, release and removal require project ownership or an
 administrator. A personal access token needs `admin` for those actions.
 Setup also requires the `unattended_operations` capability. A body of
 `{}` schedules a check every 15 minutes using `centurion-wake` without a
-workspace. Its worker uses `general-worker` on demand with a virtual
-workspace and a daily limit of 48 starts. For a held officer with a custom
+workspace. Its worker uses `centurion` on demand with a virtual
+workspace and a daily limit of 48 starts. Existing officers keep their expert.
+An edited Catalog Centurion stays as the operator saved it. For a held officer with a custom
 schedule and notices, use a body like this one.
 
 ```json

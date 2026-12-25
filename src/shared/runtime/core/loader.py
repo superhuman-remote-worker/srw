@@ -8661,7 +8661,16 @@ def serialize_resolved_config(config: AgentConfig, model: str = "") -> dict:
                 if pt == "systemprompt_subagent"
                 else prompt_resolver
             )
-            prompts[pt] = resolver.load(pt)
+            persona_type = pt
+            if (
+                pt == "persona"
+                and config.agent_id == "centurion"
+                and (config.officer.enabled or config.officer.conference)
+            ):
+                # Freeze the same standing identity the interactive renderer
+                # selects. A saved operator persona is applied above this text.
+                persona_type = "legacy_persona"
+            prompts[pt] = resolver.load(persona_type)
         except FileNotFoundError:
             prompts[pt] = None
 
