@@ -1,8 +1,8 @@
 """Knowledge search, mutation and projection request contracts."""
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class KnowledgeSearchRequest(BaseModel):
@@ -22,13 +22,47 @@ class KnowledgeNoteUpdate(BaseModel):
     remove_tags: list[str] | None = Field(None, description="Tags to remove")
 
 
+class KnowledgeNoteChange(BaseModel):
+    """What an agent wants changed in an existing note; the rest stays."""
+
+    content: str | None = Field(None, description="New text below the header")
+    append: str | None = Field(None, description="Text for the end of the note")
+    links: list[dict[str, Any]] = Field(
+        default_factory=list, description="Links to add: [{type, target}]"
+    )
+    fields: dict[str, Any] = Field(
+        default_factory=dict, description="Header fields to set; null removes one"
+    )
+    add_tags: list[str] = Field(default_factory=list)
+    remove_tags: list[str] = Field(default_factory=list)
+    release_again: bool = Field(
+        False, description="Grant 'ready' anew although the tag is there"
+    )
+
+    @model_validator(mode="after")
+    def _one_text(self) -> "KnowledgeNoteChange":
+        if self.content is not None and self.append is not None:
+            raise ValueError("content and append exclude each other")
+        return self
+
+
 class KnowledgeMaterializeRequest(BaseModel):
     """Request body for materialising one note into the project's KB repo."""
 
     slug: str = Field(
         ..., description="Note id — becomes knowledge/<slug>.md in the KB repo"
     )
-    content: str = Field(..., description="Fully rendered OKF note markdown")
+    content: str | None = Field(
+        None,
+        description=(
+            "Fully rendered OKF note markdown: the file of a new note. For an "
+            "existing one (agent images from before 2026-12-25) only what "
+            "differs from the file is changed."
+        ),
+    )
+    change: KnowledgeNoteChange | None = Field(
+        None, description="A change to an existing note, instead of content"
+    )
     job_id: str | None = Field(
         None, description="Writing job UUID, for per-job commit attribution"
     )
@@ -58,6 +92,12 @@ class KnowledgeMaterializeRequest(BaseModel):
             "written where it lives, which may be a subfolder."
         ),
     )
+
+    @model_validator(mode="after")
+    def _content_or_change(self) -> "KnowledgeMaterializeRequest":
+        if (self.content is None) == (self.change is None):
+            raise ValueError("send either content or change")
+        return self
 
 
 class KnowledgeDeleteRequest(BaseModel):

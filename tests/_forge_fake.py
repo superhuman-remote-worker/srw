@@ -1,8 +1,9 @@
-"""An in-memory forge for personal memory tests.
+"""An in-memory forge for the tests of notes kept in Git.
 
 It stands in for the ``GiteaClient`` calls the memory service makes
 (``read_text_file``, ``commit_text_file``, ``commit_exists``, ``get_commits``)
-and answers as Gitea 1.22.6 did in the k3d probe of 2026-11-21
+and those of the knowledge base (``list_tree``, ``get_file_content``,
+``change_files``, ``delete_path``), and answers as Gitea 1.22.6 did in the k3d probe of 2026-11-21
 (knowledge-base/knowledge/features/personal_memory.md §4.1, "Measured on
 k3d"):
 
@@ -19,6 +20,7 @@ scripted behaves like a healthy forge.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import itertools
 from collections import deque
@@ -59,6 +61,9 @@ class ForgeFake:
         self._counter = itertools.count(1)
         self.commit_calls: list[dict] = []
         self.reads = 0
+        #: Called once, right before the next commit is judged: somebody else's
+        #: change between the caller's read and its commit.
+        self.before_commit = None
 
     # -- setup ------------------------------------------------------------
 
@@ -220,3 +225,70 @@ class ForgeFake:
             }
             for c in history[start : start + limit]
         ]
+
+    # -- the knowledge base's calls -------------------------------------------
+
+    async def list_tree(self, repo_name, ref):
+        self.reads += 1
+        repo = self.repos.get(repo_name)
+        if self.down or repo is None:
+            return None
+        return [
+            {"path": path, "type": "blob", "sha": blob_id(text), "size": len(text)}
+            for path, text in repo.files.items()
+        ]
+
+    async def get_file_content(self, repo_name, path):
+        repo = self.repos.get(repo_name)
+        return None if self.down or repo is None else repo.files.get(path)
+
+    def _judge(self, repo_name, branch, message, changes) -> int:
+        """One commit of several files, as Gitea's contents route judges it:
+        the status it answers. ``changes`` are ``(operation, path, text, sha)``."""
+        self.commit_calls.append(
+            {"repo": repo_name, "changes": changes, "message": message}
+        )
+        outcome = self._outcomes.popleft() if self._outcomes else "ok"
+        if self.down or outcome == "down":
+            return 0
+        if self.before_commit is not None:
+            hook, self.before_commit = self.before_commit, None
+            hook()
+        repo = self.repos.get(repo_name)
+        if repo is None or branch != repo.branch:
+            return 404
+        if outcome == "collide":
+            return 500
+        files = repo.files
+        for operation, path, text, sha in changes:
+            exists = path in files
+            if operation == "create" and exists:
+                return 422
+            if operation != "create" and not exists:
+                return 404 if operation == "delete" else 500
+            if sha and blob_id(files[path]) != sha:
+                return 400 if operation == "delete" else 422
+            if operation == "delete":
+                files.pop(path)
+            else:
+                files[path] = text
+        self._land(repo_name, message, files)
+        return 500 if outcome == "lose_answer" else 201
+
+    async def change_files(self, repo_name, branch, files, message):
+        changes = [
+            (
+                f.get("operation", "create"),
+                f["path"],
+                base64.b64decode(f["content_b64"]).decode("utf-8"),
+                f.get("sha"),
+            )
+            for f in files
+        ]
+        return self._judge(repo_name, branch, message, changes) == 201
+
+    async def delete_path(self, repo_name, branch, path, message, expected_sha=None):
+        status = self._judge(
+            repo_name, branch, message, [("delete", path, None, expected_sha)]
+        )
+        return {201: "deleted", 404: "absent", 400: "conflict"}.get(status, "error")

@@ -32,6 +32,7 @@ import pytest
 
 from orchestrator.services import kb_materialize as km
 from orchestrator.services.kb_reindex import KbRepoRef
+from shared.runtime.knowledge.note_changes import NoteChange
 from tests._kb_context import KbMockContext
 
 PROJECT = "1a387b4d-0000-0000-0000-000000000000"
@@ -221,12 +222,29 @@ def _row(blob, **over):
     return row
 
 
-def _run_tool(tool_name, args, *, files, index_rows, row=None, kg_note=None, kg=False):
+def _run_tool(
+    tool_name,
+    args,
+    *,
+    files,
+    index_rows,
+    row=None,
+    kg_note=None,
+    kg=False,
+    read_first=False,
+):
     from agent.tools.knowledge import knowledge_tools as kt
 
     forge = FakeForge(files)
     index = FakeIndex(index_rows)
     db = ledger_db()
+
+    common = dict(
+        postgres_db=db,
+        gitea_client=forge,
+        store=index,
+        embedding_service=object(),
+    )
 
     def _post(
         project_id,
@@ -237,21 +255,33 @@ def _run_tool(tool_name, args, *, files, index_rows, row=None, kg_note=None, kg=
         expected_blob_sha=None,
         mode=None,
     ):
-        async def go():
-            return await km.materialize_knowledge_note(
-                postgres_db=db,
-                gitea_client=forge,
+        return asyncio.run(
+            km.materialize_knowledge_note(
+                **common,
                 project_id=project_id,
                 slug=slug,
                 content=content,
                 job_id=job_id,
-                store=index,
-                embedding_service=object(),
                 expected_blob_sha=expected_blob_sha,
                 mode=mode,
             )
+        )
 
-        return asyncio.run(go())
+    def _post_change(project_id, slug, change, job_id, expected_blob_sha=None):
+        return asyncio.run(
+            km.materialize_knowledge_change(
+                **common,
+                project_id=project_id,
+                slug=slug,
+                change=NoteChange.from_json(change.to_json()),
+                job_id=job_id,
+                expected_blob_sha=expected_blob_sha,
+                # As the route finds it, in the index.
+                path_hint=next(
+                    (r["path"] for r in index_rows if r["note_id"] == slug), None
+                ),
+            )
+        )
 
     ctx = KbMockContext()  # the project's knowledge base is attached
     ctx.project_id = PROJECT
@@ -270,11 +300,17 @@ def _run_tool(tool_name, args, *, files, index_rows, row=None, kg_note=None, kg=
     else:
         ctx.knowledge_graph = None
 
-    with patch.object(kt, "_post_vault_file", side_effect=_post):
+    with (
+        patch.object(kt, "_post_vault_file", side_effect=_post),
+        patch.object(kt, "_post_vault_change", side_effect=_post_change),
+    ):
         with patch("agent.tools.knowledge.knowledge_tools.asyncio") as aio:
             aio.get_running_loop.side_effect = RuntimeError("no loop")
             aio.run.side_effect = asyncio.run
             tools = kt.create_kb_tools(ctx)
+        if read_first:
+            read = next(t for t in tools if t.name == "kb_read")
+            read.invoke({"note": args["note"]})
         tool = next(t for t in tools if t.name == tool_name)
         out = tool.invoke(args)
     return out, forge, index
@@ -322,19 +358,33 @@ class TestAgentUpdatesANestedNote:
         assert sorted(forge.files) == [NESTED], out
         assert "status: archived" in forge.files[NESTED]
 
-    def test_a_changed_note_is_still_refused(self):
+    def test_a_line_added_to_a_changed_note_keeps_both(self):
+        """The index still has the older text; the file is what counts."""
         out, forge, _ = _run_tool(
             "kb_update",
             {"note": "foo", "append": "More."},
             files={NESTED: NESTED_TEXT + "edited by a human\n"},
             index_rows=NESTED_INDEX,
+            row=_row(NESTED_SHA),
+        )
+
+        assert out.startswith("Updated **"), out
+        assert forge.files[NESTED] == NESTED_TEXT + "edited by a human\n\nMore.\n"
+
+    def test_a_new_text_over_a_changed_note_is_refused(self):
+        out, forge, _ = _run_tool(
+            "kb_update",
+            {"note": "foo", "content": "All new."},
+            files={NESTED: NESTED_TEXT + "edited by a human\n"},
+            index_rows=NESTED_INDEX,
             row=_row(NESTED_SHA),  # the agent read the older blob
+            read_first=True,
         )
 
         assert "changed (or was removed) since you read it" in out
         assert forge.commits == []
 
-    def test_note_whose_id_is_not_its_filename_is_found_by_its_blob(self):
+    def test_note_whose_id_is_not_its_filename_is_found_by_its_indexed_path(self):
         path = "knowledge/features/README.md"
         text = NESTED_TEXT.replace("id: foo", "id: features-readme")
         sha = blob_sha(text)

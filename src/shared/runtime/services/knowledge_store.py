@@ -37,6 +37,7 @@ Usage:
 """
 
 import hashlib
+import json
 import logging
 import re
 import uuid
@@ -120,6 +121,13 @@ KB_TTL_DEFAULT: Optional[int] = None
 #: alone. ``derived_type`` is what the tag or folder of such a file names. Never
 #: use this expression to decide what is work or what expires.
 SHOWN_NOTE_TYPE_SQL = "COALESCE(derived_type, note_type)"
+
+
+def json_object(value: Any) -> Optional[Dict[str, Any]]:
+    """A ``jsonb`` column's object; asyncpg hands it over as text."""
+    if isinstance(value, str):
+        value = json.loads(value)
+    return value if isinstance(value, dict) else None
 
 
 def shown_note_type(note_type: Optional[str], derived_type: Optional[str]) -> str:
@@ -285,9 +293,9 @@ class KbWatermark:
     error_streak: int = 0
     wedged_since: Optional[datetime] = None
     advisory: Optional[str] = None
-    # When the rows indexed before `derived_type` existed got theirs; None
-    # until then (migration 0031).
-    types_derived_at: Optional[datetime] = None
+    # When the rows indexed before `properties` existed got theirs; None until
+    # then (migration 0032).
+    headers_read_at: Optional[datetime] = None
 
     @classmethod
     def from_row(cls, row: Dict[str, Any]) -> "KbWatermark":
@@ -310,7 +318,7 @@ class KbWatermark:
             error_streak=row.get("error_streak") or 0,
             wedged_since=row.get("wedged_since"),
             advisory=row.get("advisory"),
-            types_derived_at=row.get("types_derived_at"),
+            headers_read_at=row.get("headers_read_at"),
         )
 
 
@@ -1435,6 +1443,7 @@ class KnowledgeStore:
         ready_at: Optional[datetime] = None,
         description: Optional[str] = None,
         derived_type: Optional[str] = None,
+        properties: Optional[Dict[str, Any]] = None,
     ) -> uuid.UUID:
         """Upsert a note-level row keyed by ``(kb_id, path)``.
 
@@ -1522,6 +1531,7 @@ class KnowledgeStore:
 
         ``derived_type`` has no sentinel either: a file that names its type has
         none, so the first write with a ``type:`` line takes the mark away.
+        ``properties``, the header as JSON, is the same: what the file says.
 
         Returns the row id (for the chunk FK).
         """
@@ -1552,14 +1562,14 @@ class KnowledgeStore:
                  status, confidence, tags, keywords, retrieval_messages,
                  blob_sha, embedding_version, superseded_by, invalidated_at,
                  job_id, phase, content_hash, created_at, modified_at, indexed_at,
-                 priority, ready_at, description, derived_type)
+                 priority, ready_at, description, derived_type, properties)
             VALUES
                 ($1, $1, $2, $3, $4, $5, $6,
                  to_tsvector('english', $6),
                  $7, $8, $9, $10, COALESCE($11::text[], '{}'::text[]),
                  $12, $13, $14, $15,
                  $16, $17, $18, $19, $20, NOW(),
-                 COALESCE($21, 1), $22, $23, $24)
+                 COALESCE($21, 1), $22, $23, $24, $25::text::jsonb)
             ON CONFLICT (kb_id, path) WHERE kb_id IS NOT NULL AND path IS NOT NULL
             DO UPDATE SET
                 note_id = $2, title = $4, note_type = $5, content = $6,
@@ -1576,7 +1586,8 @@ class KnowledgeStore:
                 priority = COALESCE($21, knowledge_index.priority),
                 ready_at = COALESCE($22, knowledge_index.ready_at),
                 description = $23,
-                derived_type = $24
+                derived_type = $24,
+                properties = EXCLUDED.properties
             RETURNING id
             """,
             kb_id,
@@ -1603,55 +1614,66 @@ class KnowledgeStore:
             ready_at,
             description,
             derived_type,
+            None if properties is None else json.dumps(properties),
         )
 
-    async def list_learnings_without_derived_type(
+    async def list_notes_without_properties(
         self, kb_id: uuid.UUID
     ) -> Dict[str, Optional[str]]:
-        """``{path: blob_sha}`` of the learnings that carry no derived type.
-
-        A file that says ``type: learning`` and a file without a type both read
-        like this until the reindexer has looked at the file.
-        """
+        """``{path: blob_sha}`` of the notes whose header is not stored yet."""
         rows = await self.db.fetch(
             """
             SELECT path, blob_sha FROM knowledge_index
-            WHERE kb_id = $1 AND path IS NOT NULL
-              AND note_type = 'learning' AND derived_type IS NULL
+            WHERE kb_id = $1 AND path IS NOT NULL AND properties IS NULL
             """,
             kb_id,
         )
         return {r["path"]: r["blob_sha"] for r in rows}
 
-    async def set_derived_types(
-        self, kb_id: uuid.UUID, types: List[Tuple[str, str, str]]
+    async def store_headers(
+        self, kb_id: uuid.UUID, headers: List[Dict[str, Any]]
     ) -> None:
-        """Store ``(path, blob_sha, derived_type)`` for notes already indexed.
+        """Store what the files of already indexed notes say in their headers.
 
-        A row that no longer holds the blob the type was read from is left
-        alone: whoever wrote it since has stored the type of the new file.
+        Each entry is ``note_fields`` with the ``path`` and the ``blob_sha`` it
+        was read from. A row that no longer holds that blob is left alone:
+        whoever wrote it since has stored the new header. A date only fills a
+        gap, because SRW may have changed the note since the file's date.
         """
         await self.db.execute(
             """
             UPDATE knowledge_index AS ki
-               SET derived_type = v.derived_type
-              FROM unnest($2::text[], $3::text[], $4::text[])
-                   AS v(path, blob_sha, derived_type)
+               SET properties = v.properties::jsonb,
+                   title = v.title,
+                   derived_type = v.derived_type,
+                   created_at = COALESCE(ki.created_at, v.created_at),
+                   modified_at = COALESCE(ki.modified_at, v.modified_at)
+              FROM unnest($2::text[], $3::text[], $4::text[], $5::text[],
+                          $6::text[], $7::timestamptz[], $8::timestamptz[])
+                   AS v(path, blob_sha, properties, title, derived_type,
+                        created_at, modified_at)
              WHERE ki.kb_id = $1
                AND ki.path = v.path
                AND ki.blob_sha = v.blob_sha
-               AND ki.note_type = 'learning'
             """,
             kb_id,
-            [t[0] for t in types],
-            [t[1] for t in types],
-            [t[2] for t in types],
+            [h["path"] for h in headers],
+            [h["blob_sha"] for h in headers],
+            [
+                None if h["properties"] is None else json.dumps(h["properties"])
+                for h in headers
+            ],
+            [h["title"] for h in headers],
+            [h["derived_type"] for h in headers],
+            [h["created_at"] for h in headers],
+            [h["modified_at"] for h in headers],
         )
 
-    async def mark_types_derived(self, kb_id: uuid.UUID) -> None:
-        """Record that every row of this KB has been looked at for its type."""
+    async def mark_headers_read(self, kb_id: uuid.UUID) -> None:
+        """Record that every row of this KB has its header."""
         await self.db.execute(
-            "UPDATE kb_index_watermark SET types_derived_at = NOW() WHERE kb_id = $1",
+            "UPDATE kb_index_watermark SET headers_read_at = NOW(), "
+            "types_derived_at = NOW() WHERE kb_id = $1",
             kb_id,
         )
 
@@ -2193,7 +2215,7 @@ class KnowledgeStore:
             SELECT note_id, title, note_type, status, content, confidence,
                    tags, keywords, job_id, phase, created_at, modified_at,
                    priority, ready_at, blob_sha, description, superseded_by,
-                   derived_type
+                   derived_type, properties
             FROM knowledge_index
             WHERE kb_id = $1 AND note_id = $2 AND path IS NOT NULL
             LIMIT 1
@@ -2240,6 +2262,8 @@ class KnowledgeStore:
             "description": r.get("description"),
             # The note that replaced this one, carried the same way.
             "superseded_by": r.get("superseded_by"),
+            # The file's whole header; None when it has not been read yet.
+            "properties": json_object(r.get("properties")),
         }
 
     async def find_note_in_force_by_title(
@@ -2345,6 +2369,7 @@ class KnowledgeStore:
         status: Optional[str] = None,
         job_id: Optional[str] = None,
         limit: int = 50,
+        properties: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """List note summaries in a KB (the kg-less ``kb_list`` backend).
 
@@ -2359,6 +2384,9 @@ class KnowledgeStore:
         vault kept by hand can hold hundreds, which would push the tickets out
         of a limited list. Each summary keeps ``type`` (the file's) and
         ``derived_type`` apart.
+
+        ``properties`` filters by any header field, for equality; a field that
+        holds a list matches when the value is in it.
 
         Files-canonical: only rows a file backs are listed (``path IS NOT NULL``).
         Pathless ghost rows from the DELETE dual-write gap are excluded — a
@@ -2378,6 +2406,13 @@ class KnowledgeStore:
         if tag:
             params.append(tag)
             conditions.append(f"${len(params)} = ANY(tags)")
+        for name, value in (properties or {}).items():
+            # The field holds this value, or a list with it.
+            params.extend((json.dumps({name: value}), json.dumps({name: [value]})))
+            conditions.append(
+                f"(properties @> ${len(params) - 1}::text::jsonb "
+                f"OR properties @> ${len(params)}::text::jsonb)"
+            )
         params.append(limit)
         where = " AND ".join(conditions)
         named_first = "derived_type IS NOT NULL, " if note_type else ""

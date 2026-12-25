@@ -83,8 +83,8 @@ A token with the `admin` scope can be rotated only while you are an admin.
 | `live:start` | Starting [a talk on a live automation](#talk-to-an-automation-from-a-page), and nothing else. `jobs:write` does not include it. |
 | `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
-| `knowledge:read` | Searching knowledge, reading sources and citations. |
-| `knowledge:write` | Creating, changing and deleting knowledge notes and citations. |
+| `knowledge:read` | Listing, reading and searching knowledge notes; reading sources and citations. |
+| `knowledge:write` | Changing the status and tags of knowledge notes, deleting notes and rebuilding the index. |
 | `resources:write` | Applying manifests and deleting stored resources: the configuration of your own account and of projects you can edit. This changes what later jobs run. A manifest that contains a Job also needs `jobs:write`; one that contains a Project also needs `projects:write`. |
 | `projects:write` | Creating, changing and deleting projects through manifests, including what a project's officer may spend. Used together with `resources:write`. |
 | `admin` | Everything above, plus the direct routes that create, change and delete projects, experts, skills, connectors and models, changes to the shared catalog, and administration. Only an admin can create a token with it. |

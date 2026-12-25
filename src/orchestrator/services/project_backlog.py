@@ -21,8 +21,8 @@ work because of it — it only sorts what the agent is shown.
 from __future__ import annotations
 
 import base64
+import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -359,17 +359,6 @@ def render_backlog_block(
     return "\n".join(lines)
 
 
-_STATUS_LINE = re.compile(r"^status:.*$", re.MULTILINE)
-
-# _rewrite_status outcomes. All three can hand back byte-identical markdown, so
-# the returned text alone cannot tell them apart — which is exactly how an
-# idempotent re-close came to be logged as malformed frontmatter
-# (knowledge-history/done/backlog_close_mislabels_idempotent_reclose.md).
-_REWRITTEN = "rewritten"  # the status line changed (or one was inserted)
-_ALREADY_SET = "already_set"  # the line was found and already holds the target
-_NOT_REWRITABLE = "not_rewritable"  # no frontmatter, or no closing `---`
-
-
 def _rowcount(command_status: Any) -> int:
     """Parse asyncpg's ``conn.execute()`` status tag (``"UPDATE 1"``) into a
     row count. Returns -1 (never 0) on anything unparseable, so a shape this
@@ -378,38 +367,6 @@ def _rowcount(command_status: Any) -> int:
         return int(str(command_status).strip().rsplit(" ", 1)[-1])
     except ValueError:
         return -1
-
-
-def _rewrite_status(markdown: str, new_status: str) -> tuple[str, str]:
-    """Replace the frontmatter ``status:`` line, or insert one if absent.
-
-    Returns ``(markdown, outcome)``: ``_REWRITTEN`` (the text differs and wants
-    writing), ``_ALREADY_SET`` (a well-formed status line already holds
-    ``new_status`` — nothing to write, which is a *success*), or
-    ``_NOT_REWRITABLE`` (no frontmatter block at all, or one with no closing
-    ``---``). The outcome is reported by the branch that took it rather than
-    re-derived by the caller from the text, so there stays exactly one
-    frontmatter parser here and nothing to drift out of step with it.
-
-    Deliberately a line rewrite rather than a YAML round-trip: the note is a
-    human-editable document and reserializing it would reformat everything the
-    author wrote.
-    """
-    if not markdown.startswith("---"):
-        return markdown, _NOT_REWRITABLE
-    head, sep, tail = markdown[3:].partition("\n---")
-    if not sep:
-        return markdown, _NOT_REWRITABLE
-    if _STATUS_LINE.search(head):
-        rewritten = _STATUS_LINE.sub(f"status: {new_status}", head, count=1)
-        if rewritten == head:
-            # Byte-identical because the line already reads `status: <target>`
-            # — the frontmatter is present and well-formed, not missing.
-            return markdown, _ALREADY_SET
-        head = rewritten
-    else:
-        head = head.rstrip("\n") + f"\nstatus: {new_status}\n"
-    return "---" + head + sep + tail, _REWRITTEN
 
 
 async def _resolve_note_repo(project_id: str, postgres_db: Any) -> Any | None:
@@ -587,6 +544,7 @@ async def close_backlog_ticket(
         )
         return False
 
+    properties = materialization.get("canonical_properties")
     try:
         await _permit()
         async with vector_db.acquire() as conn:
@@ -596,7 +554,8 @@ async def close_backlog_ticket(
                    SET status = $3, modified_at = NOW(),
                        -- Same blob move as a status change in the Cockpit.
                        blob_sha = CASE WHEN blob_sha = $5::text
-                                       THEN $6::text ELSE blob_sha END
+                                       THEN $6::text ELSE blob_sha END,
+                       properties = $7::text::jsonb
                  WHERE project_id = $1::uuid
                    AND note_id = $2
                    AND note_type = ANY($4::text[])
@@ -607,6 +566,7 @@ async def close_backlog_ticket(
                 list(BACKLOG_NOTE_TYPES),
                 materialization.get("replaced_blob_sha"),
                 materialization.get("blob_sha"),
+                None if properties is None else json.dumps(properties),
             )
             await _permit()
             if _rowcount(result) == 0:

@@ -623,8 +623,8 @@ class TestUpsertKbNoteDescription:
     @pytest.mark.asyncio
     async def test_binds_the_description(self):
         query, params = await self._upsert(description="Why JWT.")
-        assert "ready_at, description, derived_type)" in query
-        assert "$22, $23, $24)" in query
+        assert "ready_at, description, derived_type, properties)" in query
+        assert "$22, $23, $24, $25::text::jsonb)" in query
         assert params[22] == "Why JWT."
 
     @pytest.mark.asyncio

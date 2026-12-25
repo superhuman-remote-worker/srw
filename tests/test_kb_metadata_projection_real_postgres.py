@@ -136,7 +136,8 @@ def _blob_sha(text: str) -> str:
 
 
 def _stateful_gitea(initial: str, *, fail_first: bool = False):
-    state = {"content": initial, "failures": 1 if fail_first else 0}
+    # One write offers its commit five times before it gives up.
+    state = {"content": initial, "failures": 5 if fail_first else 0}
     client = MagicMock()
 
     async def list_tree(_repo, _ref):
@@ -338,7 +339,7 @@ async def test_sweeper_wins_retry_then_client_preserves_exact_canonical_snapshot
     assert row["ready_at"] == canonical_ready
     assert git["content"] == canonical_after_sweep
     assert git["content"].count("ready_at:") == 1
-    assert gitea.change_files.await_count == 2  # one injected fault, one commit
+    assert gitea.change_files.await_count == 6  # five injected faults, one commit
     assert ledger.projection_state == "synced"
 
 

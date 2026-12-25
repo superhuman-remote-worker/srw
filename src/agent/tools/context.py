@@ -245,6 +245,10 @@ class ToolContext:
     )
     datasources: Dict[str, Any] = field(default_factory=dict)
     config: Dict[str, Any] = field(default_factory=dict)
+    # The version (Git blob id) of each knowledge note this runtime has read in
+    # full or written, by (knowledge base, note). Replacing a note's whole text
+    # sends it along, so nobody else's change is overwritten unseen.
+    kb_versions: Dict[tuple[str, str], Optional[str]] = field(default_factory=dict)
     redaction_secrets: tuple = ()  # Credential values to withhold from this context's tool output that its
     # own workspace does not reveal — a worktree child's fresh WorkspaceManager
     # knows none of the parent's repository tokens (tool_output_redaction.py).
