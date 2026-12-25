@@ -24,12 +24,14 @@ Selection logic:
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import shlex
 import tempfile
+import threading
 import unicodedata
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
@@ -1484,11 +1486,14 @@ class SnapshotService:
         With ``raise_unreachable`` a store that cannot be reached
         (:func:`snapshot_store_unreachable`) raises
         :class:`SnapshotStoreUnreachable` instead of returning False; the
-        partial file is removed either way.
+        partial file is removed either way. A cancelled download ends with its
+        next megabyte: it does not go on to the end of a file that a slow store
+        still sends.
         """
 
         if not self._available or not key or max_bytes <= 0:
             return False
+        nobody_waits = threading.Event()
 
         def _download() -> bool:
             try:
@@ -1499,7 +1504,7 @@ class SnapshotService:
             total = 0
             try:
                 with open(local_path, "wb") as output:
-                    while True:
+                    while not nobody_waits.is_set():
                         chunk = body.read(_BLOB_STREAM_CHUNK_BYTES)
                         if not chunk:
                             return True
@@ -1507,13 +1512,21 @@ class SnapshotService:
                         if total > max_bytes:
                             raise ValueError("S3 object exceeds download cap")
                         output.write(chunk)
+                return False
             finally:
                 close = getattr(body, "close", None)
                 if callable(close):
                     close()
 
+        download = asyncio.create_task(_joined_blocking_call(_download))
         try:
-            return bool(await _joined_blocking_call(_download))
+            try:
+                return bool(await asyncio.shield(download))
+            except asyncio.CancelledError:
+                nobody_waits.set()
+                with contextlib.suppress(BaseException):
+                    await download
+                raise
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
                 logger.warning("S3 download failed for %s: %s", key, exc)
