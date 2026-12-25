@@ -275,26 +275,6 @@ async def test_search_chunks_with_query_and_tags_reports_every_arm(vector_pool):
 
 
 @pytest.mark.asyncio
-async def test_search_chunks_without_exact_or_tags_still_runs_the_old_function(
-    vector_pool,
-):
-    """H6 at the seam, against a real server: a plain call must execute
-    knowledge_chunk_hybrid_search — which returns SETOF knowledge_index, an
-    entirely different shape from the new function's (note_row, rrf_score, arms)
-    — and must carry no arm attribution."""
-    kb = uuid.uuid4()
-    n1 = await _seed_returning_id(
-        vector_pool, kb, "plain_note", "Plain", "shared words", tags=["hot"]
-    )
-    await _chunk(vector_pool, n1, kb, "shared words")
-
-    store = KnowledgeStore(db=vector_pool, embedding_service=_NullEmbeddings())
-    recs = await store.search_chunks([kb], "shared words", embedding_version="v1")
-    assert [r.note_id for r in recs] == ["plain_note"]
-    assert recs[0].matched_arms == []
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("missing_service", [False, True])
 async def test_lexical_fallback_with_unreachable_embedder_or_no_service(
     vector_pool,

@@ -30,6 +30,7 @@ from orchestrator.routers.workspace_access import (
     WorkspaceAccessDependencies,
     router,
 )
+from shared.commit_turns import CommitTurns
 from orchestrator.security import auth
 from orchestrator.services import gitea as gitea_mod
 from orchestrator.services import projects as projects_mod
@@ -425,6 +426,7 @@ class TestTheLoginRegrant:
 
 def _gitea(handler) -> gitea_mod.GiteaClient:
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw-admin"

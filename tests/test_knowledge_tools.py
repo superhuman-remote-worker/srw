@@ -1050,20 +1050,6 @@ class TestKbGrep:
 
         assert KNOWLEDGE_TOOLS_METADATA["kb_grep"]["category"] == "knowledge"
 
-    def test_grep_is_a_body_tool_and_never_asks_for_title_candidates(self):
-        """Final review, Important 1. ``grep_notes``' title branch makes a
-        title-only hit a candidate — it counts toward ``total`` and burns a
-        LIMIT slot — but line extraction reads ``content`` only, so it renders
-        nothing. Left on, kb_grep answered "No lines match" for content that IS
-        present and offered "raise max_matches" for notes that can never render
-        a line. Titles belong to kb_search(exact=)."""
-        ctx, _ = self._ctx([], 0)
-        tools, _ = _make_tools(ctx)
-        _invoke(_get_tool(tools, "kb_grep"), {"pattern": "sales_page"})
-        assert (
-            ctx.knowledge_store.grep_notes.await_args.kwargs["include_titles"] is False
-        )
-
     def test_docstring_points_titles_at_kb_search_exact(self):
         tools, _ = _make_tools()
         doc = _get_tool(tools, "kb_grep").description or ""

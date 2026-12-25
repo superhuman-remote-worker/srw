@@ -299,7 +299,11 @@ _DAY_RE = re.compile(r"\d{4}-\d\d-\d\d")
 
 
 def apply_note_change(
-    text: str, change: NoteChange, *, now: Optional[datetime] = None
+    text: str,
+    change: NoteChange,
+    *,
+    base: Optional[str] = None,
+    now: Optional[datetime] = None,
 ) -> str:
     """The file after the change; the same text when nothing would differ.
 
@@ -309,13 +313,18 @@ def apply_note_change(
     the file has such a line, in the form it has there. None of them is ever
     added to a file that had none, except ``ready_at``.
 
+    ``base`` is the file with changes the caller has made to its text already;
+    they count as part of this one.
+
     Raises :class:`shared.runtime.knowledge.note_header.HeaderError` when the
     header cannot be read or not be changed field by field.
     """
     now = now or datetime.now(timezone.utc)
     parts = split_note(text)
     fields = load_header(parts.header)
-    changed = replace(parts, body=changed_body(parts.body, change)).join()
+    changed = base
+    if changed is None:
+        changed = replace(parts, body=changed_body(parts.body, change)).join()
 
     set_fields = {name: v for name, v in change.fields.items() if v is not None}
     remove = [name for name, value in change.fields.items() if value is None]

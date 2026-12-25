@@ -29,6 +29,7 @@ import tarfile
 import tempfile
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from types import TracebackType
 from typing import AsyncContextManager, Protocol
@@ -761,6 +762,10 @@ def _safe_markdown_path(path: str, root_path: str) -> bool:
     return path.startswith(f"{root_path}/")
 
 
+#: How far :meth:`_GiteaSnapshot.last_changes` looks back: 20,000 commits.
+_MAX_COMMIT_PAGES = 400
+
+
 class _GiteaSnapshot:
     """Snapshot over the native ``GiteaClient``.
 
@@ -879,6 +884,30 @@ class _GiteaSnapshot:
                 e,
             )
             return None
+
+    async def last_changes(self, paths: set[str]) -> dict[str, datetime]:
+        """When each of these files last changed, from the commits.
+
+        Walks back from this snapshot until every file is accounted for, so a
+        few changed files cost one request and a whole vault one per 50
+        commits. A file whose commit is not found is left out.
+        """
+        read = getattr(self._client, "get_commits", None)
+        missing, found = set(paths), {}
+        if read is None:
+            return found
+        for page in range(1, _MAX_COMMIT_PAGES + 1):
+            commits = await read(
+                self._repo_name, sha=self._ref, page=page, limit=50, files=True
+            )
+            for commit in commits or []:
+                for path in missing.intersection(commit["files"]):
+                    with contextlib.suppress(ValueError):
+                        found[path] = datetime.fromisoformat(commit["committed_at"])
+                    missing.discard(path)
+            if not missing or not commits:
+                break
+        return found
 
     def close(self) -> None:
         """Release the archive file handle and delete the temp file."""

@@ -17,7 +17,8 @@ def server_version(environment: Mapping[str, str] | None = None) -> dict[str, An
     the API names (``COCKPIT_EXTERNAL_URL``), null when the installation does
     not say. ``job_idempotency_key`` says that ``POST /api/jobs`` honours an
     ``idempotency_key``: an older server ignores the field, so a client asks
-    before it repeats a creation whose answer it lost.
+    before it repeats a creation whose answer it lost. ``knowledge_api`` lists
+    what the routes under ``/api/knowledge`` can do.
     """
     environment = os.environ if environment is None else environment
     cockpit_url = (environment.get("COCKPIT_EXTERNAL_URL") or "").strip().rstrip("/")
@@ -27,4 +28,5 @@ def server_version(environment: Mapping[str, str] | None = None) -> dict[str, An
         "manifest_api_versions": [API_VERSION],
         "cockpit_url": cockpit_url or None,
         "job_idempotency_key": True,
+        "knowledge_api": ["read", "write"],
     }

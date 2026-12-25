@@ -64369,6 +64369,28 @@ class PostgresDB:
         )
         return [r["project_id"] for r in rows]
 
+    async def list_projects_with_role(
+        self, user_id: str, *, every: bool = False
+    ) -> List[Dict[str, Any]]:
+        """The projects a user is a member of, as ``id, name, status, role``.
+
+        ``every``: also those the user is no member of (``role`` None), for an
+        admin. A project whose delete was decided is left out; archived ones
+        are in, because their members keep access.
+        """
+        rows = await self.fetch(
+            """
+            SELECT p.id, p.name, p.status, m.role
+            FROM projects p
+            LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = $1
+            WHERE p.deletion_requested_at IS NULL AND (m.role IS NOT NULL OR $2)
+            ORDER BY p.is_default DESC, LOWER(p.name), p.id
+            """,
+            UUID(str(user_id)),
+            every,
+        )
+        return [dict(row) for row in rows]
+
     async def get_projects_for_user(
         self, user_id: str, limit: int = 100, statuses: List[str] | None = None
     ) -> List[Dict[str, Any]]:

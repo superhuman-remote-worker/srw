@@ -1,16 +1,8 @@
-"""Dispatch tests for ``KnowledgeStore.search_chunks`` (spec WP7, H6).
+"""``KnowledgeStore.search_chunks``: what it asks the search for, and what it
+says when there is no embedding of the query.
 
-``search_chunks`` is the single seam where the new multi-angle SQL function
-(migration 0025) becomes reachable — and therefore the seam where H6 ("no
-ranking change for existing callers") either holds or silently breaks. These
-tests are the H6 proof: a plain ``search_chunks(kb_ids, query)`` must issue
-*exactly* the old ``knowledge_chunk_hybrid_search`` call with *exactly* its nine
-positional parameters while embeddings are healthy. Explicit ``exact``/``tags``
-and embedding failures take the multi-angle path.
-
-Everything here runs against a mocked ``db``/``embedding_service`` — this file
-asserts on which SQL is issued and with what, not on ranking. Ranking lives in
-tests/test_kb_multi_angle_real_postgres.py, which needs a real server.
+The search itself is replaced here; it runs on a real server in
+tests/test_knowledge_queries_real_postgres.py.
 """
 
 import asyncio
@@ -19,392 +11,198 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from shared.runtime.services import knowledge_store
+from shared.runtime.services.knowledge_queries import NoteFilter, SearchHit
 from shared.runtime.services.knowledge_store import KnowledgeRecord, KnowledgeStore
 
-
-def _store(embedding_service: bool = True):
-    db = AsyncMock()
-    db.fetch.return_value = []
-    svc = None
-    if embedding_service:
-        svc = AsyncMock()
-        svc.embed = AsyncMock(return_value=[0.1] * 8)
-    return KnowledgeStore(db=db, embedding_service=svc), db, svc
+KB = uuid.uuid4()
+ACTIVE = NoteFilter(statuses=("active",))
 
 
-def _row(note_row, note_id):
-    """A ``knowledge_index`` row as the second query returns it."""
-    return {
-        "id": note_row,
-        "note_id": note_id,
-        "title": note_id.upper(),
-        "note_type": "learning",
-        "status": "active",
-        "priority": 1,
-        "content": "body",
-    }
+class _Search:
+    """The store with its search and its embedding service in the test's hand."""
+
+    def __init__(self, monkeypatch, service: bool = True):
+        self.run = AsyncMock(return_value=[])
+        monkeypatch.setattr(knowledge_store, "search_notes", self.run)
+        self.db = AsyncMock()
+        self.db.fetch.return_value = []
+        self.svc = AsyncMock() if service else None
+        if service:
+            self.svc.embed.return_value = [0.1] * 8
+        self.store = KnowledgeStore(db=self.db, embedding_service=self.svc)
+
+    def finds(self, *hits, rows=None):
+        """``hits`` are ``(name, arms)``; ``rows`` the names still there."""
+        ids = {name: uuid.uuid4() for name, _ in hits}
+        self.run.return_value = [
+            SearchHit(ids[name], 0.5, list(arms)) for name, arms in hits
+        ]
+        names = list(ids) if rows is None else rows
+        self.db.fetch.return_value = [
+            {
+                "id": ids[name],
+                "note_id": name,
+                "title": name.upper(),
+                "note_type": "learning",
+                "status": "active",
+                "priority": 1,
+                "content": "body",
+            }
+            # Another order than the search's: a table has none.
+            for name in reversed(names)
+        ]
+        return ids
+
+    @property
+    def asked(self):
+        _db, kb_ids, query, vector, note_filter = self.run.await_args.args
+        assert (kb_ids, note_filter) == ([KB], ACTIVE)
+        return query, vector, self.run.await_args.kwargs
 
 
-# =============================================================================
-# H6 — the plain path is untouched
-# =============================================================================
+@pytest.fixture
+def search(monkeypatch):
+    return _Search(monkeypatch)
 
 
-@pytest.mark.asyncio
-async def test_plain_query_calls_the_old_function_unchanged():
-    store, db, _svc = _store()
-    await store.search_chunks(
-        [uuid.uuid4()], "auth", embedding_version="v1", match_count=5
-    )
-    sql = db.fetch.call_args.args[0]
-    assert "knowledge_chunk_hybrid_search(" in sql
-    assert "multi_angle" not in sql
-    # exactly the nine existing params (plus the SQL string itself)
-    assert len(db.fetch.call_args.args) == 1 + 9
-
-
-@pytest.mark.asyncio
-async def test_plain_query_threads_the_nine_params_in_order():
-    store, db, svc = _store()
-    kb_ids = [uuid.uuid4()]
-    await store.search_chunks(
-        kb_ids,
-        "auth",
-        embedding_version="v1",
-        over_fetch=50,
-        rrf_k=60,
-    )
-    args = db.fetch.call_args.args
-    assert args[1:] == (
-        "auth",
-        svc.embed.return_value,
-        kb_ids,
-        "v1",
-        50,
-        0.6,
-        0.3,
-        0.1,
-        60,
-    )
+@pytest.fixture
+def without_service(monkeypatch):
+    return _Search(monkeypatch, service=False)
 
 
 @pytest.mark.asyncio
-async def test_empty_exact_and_tags_still_take_the_plain_path():
-    """Empty/whitespace-only filters are not filters — a caller that passes
-    ``exact=[]`` or ``tags=["  "]`` must keep the old ranking exactly."""
-    store, db, _svc = _store()
-    await store.search_chunks([uuid.uuid4()], "auth", exact=[], tags=["  ", ""])
-    sql = db.fetch.call_args.args[0]
-    assert "knowledge_chunk_hybrid_search(" in sql
-    assert len(db.fetch.call_args.args) == 1 + 9
-
-
-@pytest.mark.asyncio
-async def test_no_kb_ids_short_circuits_before_any_query():
-    store, db, _svc = _store()
-    assert await store.search_chunks([], "auth", exact=["x"]) == []
-    db.fetch.assert_not_called()
-
-
-# =============================================================================
-# The new path — only when exact/tags are supplied
-# =============================================================================
-
-
-@pytest.mark.asyncio
-async def test_exact_only_skips_embedding_and_calls_multi_angle():
-    store, db, svc = _store()
-    await store.search_chunks([uuid.uuid4()], "", exact=["sales_page"])
-    svc.embed.assert_not_awaited()
-    assert "knowledge_chunk_multi_angle_search(" in db.fetch.call_args_list[0].args[0]
-
-
-@pytest.mark.asyncio
-async def test_tags_only_takes_the_multi_angle_path():
-    store, db, _svc = _store()
-    await store.search_chunks([uuid.uuid4()], "", tags=["hot"])
-    assert "knowledge_chunk_multi_angle_search(" in db.fetch.call_args_list[0].args[0]
-
-
-@pytest.mark.asyncio
-async def test_multi_angle_params_are_threaded_in_declared_order():
-    store, db, svc = _store()
-    kb_ids = [uuid.uuid4()]
-    await store.search_chunks(
-        kb_ids,
-        "auth",
-        exact=["ident"],
-        tags=["hot"],
+async def test_what_the_search_is_asked_for(search):
+    await search.store.search_chunks(
+        [KB],
+        " auth ",
+        exact=[" a%b ", "", "  ", None],
+        tags=[" hot_tag ", ""],
         exact_weight=0.7,
-        tag_weight=0.25,
         embedding_version="v1",
         over_fetch=40,
-        rrf_k=42,
+        match_count=3,
     )
-    args = db.fetch.call_args_list[0].args
-    assert args[1:] == (
-        "auth",
-        svc.embed.return_value,
-        kb_ids,
-        "v1",
-        40,
-        0.6,
-        0.3,
-        0.1,
-        ["ident"],
-        0.7,
-        ["hot"],
-        0.25,
-        42,
-    )
+    query, vector, options = search.asked
+    assert (query, vector) == ("auth", [0.1] * 8)
+    # Texts are literal, so their wildcards are escaped; tags are compared whole.
+    assert (options["exact"], options["tags"]) == ([r"a\%b"], ["hot_tag"])
+    assert (options["embedding_version"], options["limit"]) == ("v1", 40)
+    weights = options["weights"]
+    assert (weights.dense, weights.exact, weights.rrf_k) == (0.6, 0.7, 60)
 
 
 @pytest.mark.asyncio
-async def test_exact_terms_are_like_escaped_but_tags_are_not():
-    """The SQL function builds its ILIKE pattern by plain concatenation and does
-    NOT escape, so ``%``/``_``/``\\`` in an ``exact`` term would act as
-    wildcards. Escape at the call site (the same helper ``grep_notes`` uses).
-    Tags go through ``&&`` array containment, which has no wildcards to escape.
-    """
-    store, db, _svc = _store()
-    await store.search_chunks(
-        [uuid.uuid4()], "", exact=["a%b"], tags=["tag_with_underscore"]
-    )
-    args = db.fetch.call_args_list[0].args
-    assert args[9] == ["a\\%b"]
-    assert args[11] == ["tag_with_underscore"]
+async def test_nothing_to_search_for_or_in(search):
+    assert await search.store.search_chunks([], "auth", exact=["x"]) == []
+    assert await search.store.search_chunks([KB], "  ") == []
+    search.run.assert_not_awaited()
+    search.svc.embed.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_terms_are_stripped_and_blanks_dropped():
-    store, db, _svc = _store()
-    await store.search_chunks(
-        [uuid.uuid4()], "", exact=[" ident ", "", "   ", None], tags=[" hot ", ""]
-    )
-    args = db.fetch.call_args_list[0].args
-    assert args[9] == ["ident"]
-    assert args[11] == ["hot"]
+async def test_exact_or_tags_alone_need_no_embedding(search):
+    found = await search.store.search_chunks([KB], "  ", exact=["sales_page"])
+    query, vector, options = search.asked
+    assert (query, vector, options["exact"]) == ("", None, [r"sales\_page"])
+    assert found.lexical_fallback is False
+    search.svc.embed.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_empty_query_passes_a_null_embedding():
-    store, db, svc = _store()
-    await store.search_chunks([uuid.uuid4()], "   ", exact=["ident"])
-    svc.embed.assert_not_awaited()
-    assert db.fetch.call_args_list[0].args[2] is None
-
-
-@pytest.mark.asyncio
-async def test_missing_embedding_service_skips_the_dense_arm():
-    """A caller may hold a store with no embedding service (filter-only usage).
-    A non-empty query must degrade to the lexical arms, not raise."""
-    store, db, _svc = _store(embedding_service=False)
-    await store.search_chunks([uuid.uuid4()], "auth", tags=["hot"])
-    args = db.fetch.call_args_list[0].args
-    assert args[1] == "auth"
-    assert args[2] is None
-
-
-# =============================================================================
-# Attribution + assembly
-# =============================================================================
-
-
-@pytest.mark.asyncio
-async def test_matched_arms_attach_in_the_functions_order():
-    store, db, _svc = _store()
-    a, b = uuid.uuid4(), uuid.uuid4()
-    db.fetch.side_effect = [
-        [
-            {"note_row": a, "rrf_score": 0.9, "arms": ["exact"]},
-            {"note_row": b, "rrf_score": 0.4, "arms": ["sparse", "tag"]},
-        ],
-        # deliberately returned in the OTHER order — the ranking is the
-        # function's, not the second query's.
-        [_row(b, "b"), _row(a, "a")],
+async def test_hits_keep_the_searchs_order_and_say_what_found_them(search):
+    ids = search.finds(("a", ["exact"]), ("gone", ["tag"]), ("b", ["sparse", "tag"]))
+    search.db.fetch.return_value = [
+        r for r in search.db.fetch.return_value if r["note_id"] != "gone"
     ]
-    recs = await store.search_chunks([uuid.uuid4()], "", exact=["x"])
-    assert [r.note_id for r in recs] == ["a", "b"]
-    assert recs[0].matched_arms == ["exact"]
-    assert recs[1].matched_arms == ["sparse", "tag"]
-
-
-@pytest.mark.asyncio
-async def test_second_query_selects_notes_by_row_id():
-    store, db, _svc = _store()
-    a = uuid.uuid4()
-    db.fetch.side_effect = [
-        [{"note_row": a, "rrf_score": 0.9, "arms": ["exact"]}],
-        [_row(a, "a")],
+    found = await search.store.search_chunks([KB], "auth")
+    assert [(r.note_id, r.matched_arms) for r in found] == [
+        ("a", ["exact"]),
+        ("b", ["sparse", "tag"]),
     ]
-    kb = uuid.uuid4()
-    await store.search_chunks([kb], "", exact=["x"])
-    second = db.fetch.call_args_list[1].args
-    assert "knowledge_index" in second[0]
-    assert second[1] == [a]
-    # Final review, M4: the body fetch re-states the caller's scope. The two
-    # queries do not share a snapshot, so trusting the ranking row alone could
-    # hand back a note archived (or re-homed) in between as a live result.
-    assert "status = 'active'" in second[0]
-    assert "kb_id = ANY($2)" in second[0]
-    assert second[2] == [kb]
+    # The rows come from another statement, which repeats the conditions: a
+    # note archived in between must not come back as a live one.
+    statement, wanted, kbs, *values = search.db.fetch.await_args.args
+    assert (wanted, kbs, values) == ([*ids.values()], [KB], [["active"]])
+    assert "ki.status = ANY($3::text[])" in statement
+    # They carry no vector: 16 KB a note that nobody reads.
+    assert "ki.*" not in statement and "ki.embedding," not in statement
 
 
 @pytest.mark.asyncio
-async def test_missing_note_row_is_skipped_not_fatal():
-    """The exact arm can return a note with no current-version chunks; nothing
-    guarantees the second query finds every id (a concurrent delete, say)."""
-    store, db, _svc = _store()
-    a, ghost = uuid.uuid4(), uuid.uuid4()
-    db.fetch.side_effect = [
-        [
-            {"note_row": ghost, "rrf_score": 0.9, "arms": ["exact"]},
-            {"note_row": a, "rrf_score": 0.4, "arms": ["exact"]},
-        ],
-        [_row(a, "a")],
-    ]
-    recs = await store.search_chunks([uuid.uuid4()], "", exact=["x"])
-    assert [r.note_id for r in recs] == ["a"]
+async def test_more_is_ranked_than_returned(search):
+    search.finds(*[(f"n{i}", ["dense"]) for i in range(10)])
+    found = await search.store.search_chunks([KB], "auth", match_count=3)
+    assert [r.note_id for r in found] == ["n0", "n1", "n2"]
 
 
 @pytest.mark.asyncio
-async def test_no_ranked_rows_skips_the_second_query():
-    store, db, _svc = _store()
-    db.fetch.side_effect = [[]]
-    assert await store.search_chunks([uuid.uuid4()], "", exact=["x"]) == []
-    assert db.fetch.call_count == 1
+async def test_no_hit_reads_no_rows(search):
+    assert await search.store.search_chunks([KB], "auth") == []
+    search.db.fetch.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_multi_angle_truncates_to_match_count():
-    store, db, _svc = _store()
-    ids = [uuid.uuid4() for _ in range(10)]
-    db.fetch.side_effect = [
-        [{"note_row": i, "rrf_score": 1.0, "arms": ["exact"]} for i in ids],
-        [_row(i, f"n{ix}") for ix, i in enumerate(ids)],
-    ]
-    recs = await store.search_chunks(
-        [uuid.uuid4()], "", exact=["x"], match_count=3, over_fetch=50
-    )
-    assert [r.note_id for r in recs] == ["n0", "n1", "n2"]
-    # over_fetch, not match_count, is what the SQL function is asked for.
-    assert db.fetch.call_args_list[0].args[5] == 50
-
-
-def test_matched_arms_defaults_empty_and_is_not_read_from_a_row():
-    """``matched_arms`` is attached by ``search_chunks``; ``knowledge_index`` has
-    no such column, so ``from_row`` must never try to read one."""
+def test_matched_arms_is_no_column():
     assert KnowledgeRecord().matched_arms == []
-    assert (
-        KnowledgeRecord.from_row(
-            {"note_id": "n", "priority": 1, "matched_arms": ["exact"]}
-        ).matched_arms
-        == []
-    )
+    row = {"note_id": "n", "priority": 1, "matched_arms": ["exact"]}
+    assert KnowledgeRecord.from_row(row).matched_arms == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [ConnectionError, TimeoutError, RuntimeError])
 @pytest.mark.parametrize("angles", [{}, {"exact": ["known_id"]}, {"tags": ["hot"]}])
-async def test_embedding_failure_returns_lexical_hits(failure, angles, caplog):
-    store, db, svc = _store()
-    svc.embed.side_effect = failure("provider details must not enter the notice")
-    kb_ids = [uuid.uuid4(), uuid.uuid4()]
-    first, second, unrelated = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    db.fetch.side_effect = [
-        [
-            {"note_row": first, "arms": ["sparse", "recency"]},
-            {"note_row": unrelated, "arms": ["recency"]},
-            {"note_row": second, "arms": ["exact"]},
-        ],
-        [_row(second, "second"), _row(first, "first")],
-    ]
-
-    results = await store.search_chunks(
-        kb_ids,
-        "auth",
-        embedding_version="unavailable-model",
-        match_count=1,
-        **angles,
+async def test_a_failed_embedding_leaves_the_words(search, failure, angles, caplog):
+    search.svc.embed.side_effect = failure("provider details stay out of the notice")
+    search.finds(("first", ["sparse", "recency"]), ("new", ["recency"]))
+    found = await search.store.search_chunks([KB], "auth", **angles)
+    # A note that is only new is no answer to a question.
+    assert [r.note_id for r in found] == ["first"]
+    assert found.lexical_fallback is True
+    assert "lexical fallback" in found.notice
+    assert "provider details" not in found.notice + caplog.text
+    search.svc.embed.assert_awaited_once_with("auth")
+    query, vector, options = search.asked
+    assert (query, vector) == ("auth", None)
+    assert options["exact"] == (
+        [r"known\_id", "auth"] if "exact" in angles else ["auth"]
     )
 
-    assert [note.note_id for note in results] == ["first"]
-    assert results[0].matched_arms == ["sparse", "recency"]
-    assert results.lexical_fallback is True
-    assert "lexical fallback" in results.notice
-    assert "provider details" not in results.notice + caplog.text
-    svc.embed.assert_awaited_once_with("auth")
-    sql, *params = db.fetch.call_args_list[0].args
-    assert "knowledge_chunk_multi_angle_search(" in sql
-    assert params[0:5] == ["auth", None, kb_ids, None, 50]
-    assert params[8] == (["known\\_id", "auth"] if "exact" in angles else ["auth"])
-    assert params[10] == angles.get("tags", [])
-    body_sql, body_ids, body_kbs = db.fetch.call_args_list[1].args
-    assert body_ids == [first, second]
-    assert body_kbs == kb_ids
-    assert "status = 'active'" in body_sql and "kb_id = ANY($2)" in body_sql
+
+@pytest.mark.asyncio
+async def test_without_a_service_it_says_so_even_without_hits(without_service):
+    found = await without_service.store.search_chunks([KB], "auth")
+    assert (found, found.lexical_fallback) == ([], True)
+    assert "Embeddings unavailable" in found.notice
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "ranked", [[], [{"note_row": uuid.uuid4(), "arms": ["recency"]}]]
-)
-async def test_no_embedding_service_reports_fallback_even_without_hits(ranked):
-    store, db, _ = _store(embedding_service=False)
-    db.fetch.return_value = ranked
-
-    results = await store.search_chunks([uuid.uuid4()], "auth", embedding_version="v2")
-
-    assert results == []
-    assert results.lexical_fallback is True
-    assert "Embeddings unavailable" in results.notice
-    db.fetch.assert_awaited_once()
-    assert db.fetch.call_args.args[2] is None
-    assert db.fetch.call_args.args[4] is None
+async def test_the_query_as_a_literal_text_is_escaped_and_not_doubled(without_service):
+    await without_service.store.search_chunks([KB], r"a_b%\c.*", exact=[r"a_b%\c.*"])
+    assert without_service.asked[2]["exact"] == [r"a\_b\%\\c.*"]
 
 
 @pytest.mark.asyncio
-async def test_fallback_literal_query_is_escaped_and_not_duplicated():
-    store, db, _ = _store(embedding_service=False)
-    await store.search_chunks([uuid.uuid4()], r"a_b%\c.*", exact=[r"a_b%\c.*"])
-    assert db.fetch.call_args.args[9] == [r"a\_b\%\\c.*"]
-
-
-@pytest.mark.asyncio
-async def test_embedding_cancellation_does_not_trigger_fallback():
-    store, db, svc = _store()
-    svc.embed.side_effect = asyncio.CancelledError()
+async def test_a_cancelled_search_starts_nothing_more(search):
+    search.svc.embed.side_effect = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
-        await store.search_chunks([uuid.uuid4()], "auth")
-    db.fetch.assert_not_awaited()
+        await search.store.search_chunks([KB], "auth")
+    search.run.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("embed_fails", [False, True])
-async def test_database_failure_is_not_swallowed_or_retried(embed_fails):
-    store, db, svc = _store()
+async def test_a_database_error_is_no_reason_to_search_by_words(search, embed_fails):
     if embed_fails:
-        svc.embed.side_effect = ConnectionError("offline")
-    db.fetch.side_effect = RuntimeError("database unavailable")
+        search.svc.embed.side_effect = ConnectionError("offline")
+    search.run.side_effect = RuntimeError("database unavailable")
     with pytest.raises(RuntimeError, match="database unavailable"):
-        await store.search_chunks([uuid.uuid4()], "auth")
-    db.fetch.assert_awaited_once()
+        await search.store.search_chunks([KB], "auth")
+    search.run.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_fallback_metadata_does_not_leak_into_recovered_search():
-    store, db, svc = _store()
-    svc.embed.side_effect = [ConnectionError("offline"), [0.1] * 8]
-    first = await store.search_chunks([uuid.uuid4()], "auth")
-    second = await store.search_chunks([uuid.uuid4()], "auth")
-    assert first.lexical_fallback is True
-    assert not getattr(second, "lexical_fallback", False)
-    assert "knowledge_chunk_hybrid_search(" in db.fetch.call_args.args[0]
-
-
-@pytest.mark.asyncio
-async def test_blank_query_without_filters_does_not_search_or_embed():
-    store, db, svc = _store()
-    assert await store.search_chunks([uuid.uuid4()], "  ") == []
-    db.fetch.assert_not_awaited()
-    svc.embed.assert_not_awaited()
+async def test_the_notice_belongs_to_one_search(search):
+    search.svc.embed.side_effect = [ConnectionError("offline"), [0.1] * 8]
+    first = await search.store.search_chunks([KB], "auth")
+    second = await search.store.search_chunks([KB], "auth")
+    assert (first.lexical_fallback, second.lexical_fallback) == (True, False)

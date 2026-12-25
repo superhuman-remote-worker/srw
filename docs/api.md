@@ -66,8 +66,11 @@ answer carries `credential`: `method` (`pat` for a token), the token's
 installation's `release_version`, `source_revision`, the
 `manifest_api_versions` it accepts and, when set, the Cockpit's address as
 `cockpit_url`. `job_idempotency_key: true` there says that creating a job
-takes an [`idempotency_key`](#repeat-a-creation-safely). `GET /api/users/me/capabilities` returns what its owner may use
-(the resolved grants). These routes work with any token.
+takes an [`idempotency_key`](#repeat-a-creation-safely), and `knowledge_api`
+lists what the [knowledge base routes](#knowledge-bases) can do (`read`,
+`write`); an installation without them has no such field. `GET /api/users/me/capabilities`
+returns what its owner may use (the resolved grants). These routes work with
+any token.
 
 **Rotate** creates a replacement token with the same name, scopes and expiry.
 The old token keeps working for 24 hours so you can switch your tool over.
@@ -83,11 +86,14 @@ A token with the `admin` scope can be rotated only while you are an admin.
 | `live:start` | Starting [a talk on a live automation](#talk-to-an-automation-from-a-page), and nothing else. `jobs:write` does not include it. |
 | `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
-| `knowledge:read` | Listing, reading and searching knowledge notes; reading sources and citations. |
-| `knowledge:write` | Changing the status and tags of knowledge notes, deleting notes and rebuilding the index. |
+| `knowledge:read` | Listing, reading and searching [knowledge notes](#knowledge-bases); reading sources and citations. |
+| `knowledge:write` | Creating, changing and deleting [knowledge notes](#write-notes), and rebuilding the index. |
 | `resources:write` | Applying manifests and deleting stored resources: the configuration of your own account and of projects you can edit. This changes what later jobs run. A manifest that contains a Job also needs `jobs:write`; one that contains a Project also needs `projects:write`. |
 | `projects:write` | Creating, changing and deleting projects through manifests, including what a project's officer may spend. Used together with `resources:write`. |
 | `admin` | Everything above, plus the direct routes that create, change and delete projects, experts, skills, connectors and models, changes to the shared catalog, and administration. Only an admin can create a token with it. |
+
+`knowledge:read:<id>` and `knowledge:write:<id>` open one knowledge base and
+nothing else, see [A token for one knowledge base](#a-token-for-one-knowledge-base).
 
 `write` does not include `read`: a tool that creates jobs and then checks on
 them needs `jobs:read` and `jobs:write`. A request whose token lacks the
@@ -999,6 +1005,252 @@ the new job running. It needs its own review when configured for review.
 
 See [Project manifests](../examples/manifests/README.md#project-officers)
 for the corresponding `spec.officers` mapping.
+
+## Knowledge bases
+
+A project keeps its notes as Markdown files in a Git repository. Other
+repositories can be connected to read from. Both are knowledge bases, and all
+routes for them start with `/api/knowledge`. A project's knowledge base has the
+project's ID, a connected one the connector's.
+
+| Request | Does |
+|---|---|
+| `GET /api/knowledge/bases` | Your knowledge bases, with your `role` in each. |
+| `GET /api/knowledge/bases/{id}` | One of them: the state of its index, and its types, statuses and tags with the number of notes. |
+| `GET /api/knowledge/bases/{id}/notes` | Its notes, filtered and sorted. |
+| `GET /api/knowledge/bases/{id}/notes/{note}` | One note with its text. |
+| `POST /api/knowledge/bases/{id}/notes` | [Create a note](#write-notes). |
+| `PATCH`, `DELETE /api/knowledge/bases/{id}/notes/{note}` | Change or delete one. |
+| `GET /api/knowledge/bases/{id}/files` | Every file in the repository's knowledge folder. |
+| `GET`, `PUT`, `DELETE /api/knowledge/bases/{id}/files/{path}` | [A note's Markdown file](#notes-as-files) as it is. |
+| `POST /api/knowledge/search` | Search one, several or all of your knowledge bases. |
+| `POST /api/knowledge/bases/{id}/reindex` | Look at the repository now. Needs `knowledge:write`. |
+
+Reading needs `knowledge:read`, everything that changes something
+`knowledge:write`. The notes of a project are visible to its members; editors
+and the owner may change them. Connected knowledge bases can only be read. One
+you cannot reach answers `404`, as if it did not exist.
+
+### A note
+
+```json
+{
+  "id": "summer-party",
+  "kb_id": "0b0c…",
+  "path": "knowledge/family/summer-party.md",
+  "title": "Summer party",
+  "type": "plan",
+  "type_derived": false,
+  "status": "active",
+  "superseded_by": null,
+  "description": "What we need and who comes",
+  "tags": ["family"],
+  "aliases": [],
+  "properties": {"type": "plan", "tags": ["family"], "due": "2027-06-12"},
+  "body": "# Summer party\n\n…",
+  "version": "aba1b18f84b1…",
+  "created_at": null,
+  "modified_at": "2026-12-25T10:00:00+00:00",
+  "links": {"out": 2, "in": 1, "open": 0},
+  "index": {"text": "ready", "embedding": "ready"},
+  "access": {"can_edit": true, "can_delete": true}
+}
+```
+
+- `body` is everything below the header of the file, unchanged.
+- `properties` is the file's whole header, with every field as it is written
+  there. `status` and `type` beside it are what SRW understands: a file with
+  `status: proposal` reads `"status": "active"` and
+  `"properties": {"status": "proposal"}`. `type_derived` is true when the file
+  names no type and SRW took it from a tag or the folder.
+- `version` changes when the file changes.
+- `modified_at` is when the file last changed in Git, not what its header says.
+  In a connected knowledge base it is the date in the header, or when SRW first
+  saw the note.
+- `index.embedding` is `ready`, `pending`, `failed` (with `error` and
+  `next_attempt_at`), or `off` when the installation has no embedding model. A
+  note is found by its words as soon as it is stored, and by its meaning once
+  this is `ready`.
+- `include=links` adds the names of the notes on both ends: `outgoing`,
+  `incoming`, and `unresolved` for links that lead to no note.
+
+### List notes
+
+| Parameter | Meaning |
+|---|---|
+| `type`, `status`, `tag` | Only these. Each can be repeated. `tag_mode=all` asks for notes with all the tags instead of any. |
+| `path_prefix` | Only notes whose path begins with this, for example `knowledge/recipes/`. |
+| `modified_after`, `modified_before` | Only notes changed since, or before, this time. |
+| `property.<name>` | A header field with this value, or a list that holds it: `property.person=anna`. |
+| `property.<name>.gte`, `.lte` | A range: `property.due.lte=2027-01-31`. Numbers are compared as numbers and everything else as text, so write the dates of a field in one form. |
+| `property.<name>.exists` | `true` or `false`. |
+| `sort`, `order` | `modified_at` (the default, newest first), `created_at`, `title`, `path` or `property.<name>`; `asc` or `desc`. Notes without the value come last. |
+| `include` | `body`, `links`, or both with a comma. Without `body` each note has the first 300 characters as `preview`. |
+| `limit`, `cursor` | 50 notes by default, at most 500. Send the answer's `cursor` with the same filters for the next page; it is `null` on the last one. |
+
+The answer has `notes`, `total`, `cursor`, and `unknown_properties`: fields you
+asked for that no note has, which is usually a typing error. A parameter that
+does not exist is refused with `422`.
+
+```bash
+curl -G "$SRW/api/knowledge/bases/$KB/notes" -H "Authorization: Bearer $TOKEN" \
+     -d tag=family -d property.due.lte=2027-01-31 -d sort=property.due
+```
+
+### Search
+
+```bash
+curl "$SRW/api/knowledge/search" -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"query": "how do we renew certificates", "limit": 5}'
+```
+
+| Field | Meaning |
+|---|---|
+| `query` | What to search for. |
+| `mode` | `hybrid` (the default) by meaning and words, as SRW's agents search; `words`; `exact` for a text and `regex` for a regular expression, both line by line and in any upper or lower case. |
+| `bases` | IDs of the knowledge bases to search, at most 16. Leave it out for all of yours. |
+| `type`, `status`, `tag`, `tag_mode`, `path_prefix`, `modified_after`, `modified_before` | As for the list. Without `status` only active notes are searched. |
+| `properties` | Header fields: `{"person": "anna", "due": {"lte": "2027-01-31"}}`. |
+| `limit` | 20 by default, at most 50. |
+| `context` | Neighbouring lines for `exact` and `regex`, 1 by default. |
+
+Each entry of `hits` has the `note` without its text. For `hybrid` and `words`
+it also has the `score`, the `section` and a `snippet`; for `exact` and `regex`
+the `line` in the file, its `text`, and the lines `before` and `after`. Those
+two also answer `total`, the number of matching lines.
+
+`mode` in the answer is the one that ran. When the search by meaning is not
+available it is `words`, and `notice` says why. `pending` counts the notes that
+cannot be found by meaning yet.
+
+### Write notes
+
+Create a note with `POST …/notes`:
+
+```bash
+curl "$SRW/api/knowledge/bases/$KB/notes" -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"title": "Summer party", "body": "- [ ] Invite the neighbours\n",
+          "type": "plan", "tags": ["family"], "properties": {"due": "2027-06-12"}}'
+```
+
+Only `title` is needed. `body` is stored as you send it. `type`, `status`,
+`description`, `tags`, `aliases` and `superseded_by` are fields SRW understands;
+everything else goes into `properties`. The note's id is made from the title and
+its file is `knowledge/<id>.md`, unless you send `id`, `folder` or `path`. If a
+note has that id, the answer is `409 id_exists` with that note in it. A note
+that is archived or superseded does not hold its title: the new one gets an id
+of its own.
+
+Change a note with `PATCH …/notes/{note}`. Send only what should change:
+
+| Field | Meaning |
+|---|---|
+| `title`, `type`, `status`, `description`, `aliases`, `superseded_by` | Set it. `null` removes the last three. |
+| `tags`, or `tags_add` and `tags_remove` | Replace all tags, or add and remove some. |
+| `properties` | Set your own fields; `null` removes one. Fields you do not name stay. |
+| `edits` | A list of `{"old": …, "new": …}`. `old` must stand in the text once; `"all": true` replaces it everywhere. With `"whole_line": true` both are complete lines, and an empty `new` removes the line. |
+| `append`, `prepend` | Text for the end, or for the place below the title, on lines of its own. With `section`, the name of a heading, it goes there. |
+| `body` | Replace the whole text. Needs `version`. |
+
+All of it is applied together or not at all, to the newest text. What somebody
+else changed since you read the note stays. To tick an item in a list, say just
+that:
+
+```json
+{"edits": [{"old": "- [ ] Milk", "new": "- [x] Milk", "whole_line": true}]}
+```
+
+If the line reads like that already, the answer is success with
+`"already_applied": true`.
+
+**The version you read.** Replacing the whole `body` needs `version`, or the
+header `If-Match`. If the note has another version by now, nothing is written,
+and the answer is `412 version_changed` with the current note in
+`detail.note`: apply your change to it and send it again. `"*"` replaces
+whatever is there. You can name a version with any other change too.
+
+**The answer** is the note as it is afterwards, also for a token that has only
+`knowledge:write`, with `commit`, `previous_version`, `repeated` and
+`already_applied`. It comes when the change
+is in Git and can be found by its words, never after waiting for an embedding.
+When the repository does not answer, it is `503 storage_unavailable` with
+`Retry-After`, and the message says whether the change may have been made. SRW
+does not try it again later on its own.
+
+`DELETE …/notes/{note}` deletes a note, with `If-Match` only if it still has
+that version. Its text stays in the history of the repository, and members of
+the project can read it there.
+
+**Only the project's owner** may add or remove the tags `ready` and
+`parallel-safe`, which release a ticket for work, and change or delete the
+charter. Others get `403 owner_only`.
+
+#### Repeat a write safely
+
+When a connection breaks, you cannot know whether the change was made. Send an
+`idempotency_key` of your choice with a creation or a change. The same request
+with the same key is done once, and a repeat answers with the note and
+`"repeated": true`. The same key with another request gets
+`409 idempotency_key_reused`. A key belongs to your user and is kept for 30
+days. A delete needs none: the second one answers `404`.
+
+`message` sets the commit message. SRW adds lines that say which account made
+the change and through which door.
+
+### Notes as files
+
+An editor that keeps whole files can work with them directly. `GET
+…/files/knowledge/recipes/soup.md` returns the exact bytes, with the version as
+`ETag`. `PUT` stores what you send, header included, and answers with the note:
+
+| Header | Meaning |
+|---|---|
+| `If-Match: "<version>"` | Replace only this version, else `412`. |
+| `If-None-Match: *` | Only create. |
+| `If-Match: *` | Replace whatever is there. |
+
+Without one of them an existing file is not replaced (`428 version_required`).
+A path begins with `knowledge/` and ends with `.md`. A header that cannot be
+read is refused, and so is one that gives the note another `id`. A note holds
+at most 1 MB.
+
+`GET /api/knowledge/bases/{id}/files` lists what is in Git now: `path`, `size`,
+`version`, and `kind` (`note` or `file`). A note has its `note_id`. When a
+Markdown file could not be read as a note, `error` says why; `pending` is true
+while the index has not seen this version. A connected knowledge base answers
+`501`.
+
+### A token for one knowledge base
+
+Give an application its own token, and let it open only what it needs: tick
+`knowledge:read` or `knowledge:write` in **Settings → API Keys** and choose
+**Only the ones I choose**. The token then carries `knowledge:read:<id>` or
+`knowledge:write:<id>`, which includes reading. It opens these knowledge bases
+and the few routes that work with any token, and nothing else, also when it
+belongs to an administrator. You must be a member of the project, and the token
+loses the knowledge base when you leave it.
+
+An application for several people keeps one such token on its server. Never put
+a token into a web page.
+
+### What an error looks like
+
+`{"detail": {"code": "not_found", "message": "…"}}`. The codes:
+
+| Status | Codes |
+|---|---|
+| `403` | `read_only`, `owner_only` |
+| `404` | `not_found` |
+| `409` | `id_exists`, `path_exists`, `archived` (the project), `no_repository`, `idempotency_key_reused` |
+| `412`, `428` | `version_changed`, `version_required` |
+| `413` | `note_too_large` |
+| `422` | `invalid_parameter`, `invalid_cursor`, `invalid_pattern`, `search_too_slow`, `edit_no_match`, `edit_not_unique`, `section_not_found`, `section_not_unique`, `invalid_header`, `invalid_text`, `invalid_path`, `invalid_id`, `id_fixed`, `reserved_field` |
+| `501`, `503` | `not_supported_here`, `storage_unavailable` |
+
+ A token without the scope, or limited to other knowledge bases, gets a plain
+text in `detail`, as everywhere.
 
 ## Your legion
 

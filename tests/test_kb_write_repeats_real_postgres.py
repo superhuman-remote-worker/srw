@@ -104,7 +104,7 @@ def forge():
     fake.add_repo(REPO)
     with (
         patch.object(km, "resolve_kb_repo", AsyncMock(return_value=REF)),
-        patch.object(km, "_pause_before_attempt", AsyncMock()),
+        patch.object(km, "pause_before_attempt", AsyncMock()),
     ):
         yield fake
 

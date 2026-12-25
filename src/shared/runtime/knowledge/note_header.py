@@ -93,6 +93,11 @@ def split_note(text: str) -> NoteParts:
     return NoteParts("", "", "", text)
 
 
+def body_line(text: str) -> int:
+    """The line of the file on which its text begins, counted from 1."""
+    return text.count("\n", 0, len(text) - len(split_note(text).body)) + 1
+
+
 class _Loader(yaml.SafeLoader):
     """YAML 1.2 core values on PyYAML's parser."""
 

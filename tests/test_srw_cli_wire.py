@@ -653,3 +653,181 @@ def test_officer_memory_wire_uses_its_own_scope_and_shared_file(
     assert saved.code == 0, saved.err
     note = srw(reader, "memory", "list", "--officer", target)
     assert note.code == 0 and "Check invoices" in note.out, note.err
+
+
+@pytest.fixture
+def knowledge(installation, user):
+    """A project's notes and a connected knowledge base, both of ``user``."""
+    from orchestrator.services.kb_reindex import index_single_note, reindex_kb
+    from shared.runtime.services.knowledge_store import KnowledgeStore
+
+    store = KnowledgeStore(db=installation.vector, embedding_service=None)
+    vault = f"vault-{uuid4().hex[:8]}"
+    installation.forge.add_repo(vault)
+    for path, text in (
+        ("knowledge/shopping.md", SHOPPING),
+        ("knowledge/party.md", "---\ntype: plan\n---\n# Party\n\nMilk.\n"),
+    ):
+        installation.forge.write_outside(vault, path, text)
+
+    async def seed():
+        project = await installation.db.fetchval(
+            "INSERT INTO projects(name) VALUES('Home') RETURNING id"
+        )
+        await installation.db.execute(
+            "INSERT INTO project_members(project_id,user_id,role) "
+            "VALUES($1,$2::uuid,'editor')",
+            project,
+            user,
+        )
+        await installation.db.execute(
+            "INSERT INTO project_repositories"
+            "(project_id,name,repo_url,branch,role,is_managed) "
+            "VALUES($1,$2,'','main','knowledge',true)",
+            project,
+            vault,
+        )
+        connector = await installation.db.fetchval(
+            "INSERT INTO datasources(name,type,connection_url,created_by) "
+            "VALUES('Handbook','kb','https://example.test/x.git',$1::uuid) RETURNING id",
+            user,
+        )
+        done = await reindex_kb(
+            gitea_client=installation.forge,
+            store=store,
+            embedding_service=None,
+            kb_id=project,
+            repo_name=vault,
+        )
+        assert done["upserted"] == 2
+        await index_single_note(
+            store=store,
+            kb_id=connector,
+            path="guide.md",
+            text="# Guide\n\nWhere the milk is.\n",
+            blob_sha=uuid4().hex,
+            embedding_stamp=None,
+        )
+        return str(project), str(connector)
+
+    return installation.run(seed())
+
+
+SHOPPING = (
+    "---\ntype: plan\ntags: [family]\ndue: 2027-01-02\n---\n"
+    "# Shopping\n\n- [ ] Milk\n- [x] Bread\n"
+)
+
+
+def test_knowledge_bases_are_listed_read_and_searched(
+    srw, installation, user, knowledge
+):
+    project, connector = knowledge
+    token = installation.token(user, "knowledge:read")
+    listed = srw(token, "kb", "list")
+    assert listed.code == 0, listed.err
+    rows = [line.split() for line in listed.out.splitlines()]
+    assert rows[1] == ["Home", "project", "editor", "2", "ready", project]
+    assert rows[2] == ["Handbook", "connected", "owner", "1", "pending", connector]
+
+    notes = srw(token, "kb", "list", "Home", "--property", "due<=2027-02-01")
+    assert notes.code == 0, notes.err
+    assert [line.split()[0] for line in notes.out.splitlines()] == ["NOTE", "shopping"]
+    text = srw(token, "kb", "get", "Home", "shopping")
+    assert text.out == "# Shopping\n\n- [ ] Milk\n- [x] Bread\n"
+    missing = srw(token, "kb", "get", "Home", "nothing")
+    assert missing.code == 4 and "no note 'nothing'" in missing.err
+
+    found = srw(token, "kb", "search", "milk")
+    assert found.code == 0, found.err
+    assert "no embedding model" in found.err
+    assert {w for w in ("shopping", "party", "guide") if w in found.out} == {
+        "shopping",
+        "party",
+        "guide",
+    }
+    lines = srw(token, "kb", "search", "[ ] milk", "--mode", "exact", "--kb", "Home")
+    assert lines.out == "shopping:8: - [ ] Milk\n"
+
+
+def test_a_token_for_one_knowledge_base_opens_no_other(
+    srw, installation, user, knowledge
+):
+    project, connector = knowledge
+    token = installation.token(user, f"knowledge:read:{project}")
+    listed = srw(token, "kb", "list", "-o", "name")
+    assert listed.out == f"kb/{project}\n"
+    assert srw(token, "kb", "get", project, "shopping").code == 0
+    assert "guide" not in srw(token, "kb", "search", "milk").out
+    refused = srw(token, "kb", "list", connector)
+    assert refused.code == 3 and "limited to other knowledge bases" in refused.err
+    assert srw(token, "legion").code == 3
+
+
+def test_notes_are_created_changed_and_deleted(srw, installation, user, knowledge):
+    project, connector = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+
+    made = srw(
+        token,
+        "kb",
+        "create",
+        "Home",
+        "Summer party",
+        "-f",
+        "-",
+        "--type",
+        "plan",
+        "--set",
+        "due=2027-06-12",
+        "--tag",
+        "family",
+        stdin="Bring a cake.\n",
+    )
+    assert made.code == 0, made.err
+    assert made.out == "note/summer-party created (knowledge/summer-party.md)\n"
+    again = srw(token, "kb", "create", "Home", "Summer party")
+    assert again.code == 5 and "already" in again.err
+
+    edited = srw(
+        token,
+        "kb",
+        "edit",
+        "Home",
+        "shopping",
+        "--old",
+        "- [ ] Milk",
+        "--new",
+        "- [x] Milk",
+        "--line",
+        "--append",
+        "- [ ] Soap",
+        "--set",
+        "due=",
+    )
+    assert edited.code == 0, edited.err
+    note = json.loads(srw(token, "kb", "get", "Home", "shopping", "-o", "json").out)
+    assert note["body"] == "# Shopping\n\n- [x] Milk\n- [x] Bread\n- [ ] Soap\n"
+    assert "due" not in note["properties"]
+    stale = srw(
+        token,
+        "kb",
+        "edit",
+        "Home",
+        "shopping",
+        "-f",
+        "-",
+        "--version",
+        "0" * 40,
+        stdin="New",
+    )
+    assert stale.code == 5 and "Somebody changed this" in stale.err
+
+    gone = srw(token, "kb", "rm", "Home", "note/shopping", "--yes")
+    assert gone.code == 0, gone.err
+    assert srw(token, "kb", "get", "Home", "shopping").code == 4
+    # A connected knowledge base can only be read, and another needs its scope.
+    assert srw(token, "kb", "create", connector, "x").code == 3
+    reader = installation.token(user, "knowledge:read")
+    refused = srw(reader, "kb", "create", "Home", "x")
+    assert refused.code == 3 and "knowledge:write" in refused.err

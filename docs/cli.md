@@ -297,6 +297,32 @@ officer's remit.
 Use a token with `memory:read` for listing and `memory:write` for edits.
 Resolving a project name also needs `jobs:read`. A project ID works directly.
 
+## Knowledge bases
+
+```bash
+srw kb list                                             # the ones you can reach
+srw kb list Home --tag family --sort title              # the notes of one
+srw kb list Home --property 'due<=2027-01-31' --sort property.due
+srw kb get Home shopping                                # a note's text
+srw kb search 'how do we renew certificates'            # by meaning and words
+srw kb search --mode exact --kb Home '- [ ]'            # every open item, with its line
+
+srw kb create Home 'Summer party' --type plan --set due=2027-06-12 -f party.md
+srw kb edit Home shopping --old '- [ ] Milk' --new '- [x] Milk' --line
+srw kb edit Home shopping --append '- [ ] Soap' --section Drugstore
+srw kb rm Home shopping
+```
+
+An edit changes only what it names, in the newest text. `-f` replaces the whole
+text and needs `--version` or `--overwrite`.
+
+A knowledge base is named by its name or its ID, a note by its ID. `--property`
+filters by any field of the notes' headers. A field that no note has is named on
+stderr, and so is a search that could only compare words because the embedding
+model did not answer. A token can be limited to one knowledge base
+(`knowledge:read:<id>`); see
+[A token for one knowledge base](api.md#a-token-for-one-knowledge-base).
+
 ## Everything else
 
 `srw api PATH` sends a request with your token to any path of the API and
@@ -338,8 +364,8 @@ format never depends on whether the output goes to a terminal.
 | 10 | `wait`: the job stopped and needs a person |
 | 130 | Interrupted |
 
-`srw validate`, `srw preview` and `srw export` change nothing, so they never
-end with code 6: a lost connection is tried again, and then it is code 7.
+`srw validate`, `srw preview`, `srw export` and `srw kb search` change nothing,
+so they never end with code 6: a lost connection is tried again, and then it is code 7.
 
 Errors go to standard error: one line for a person, or
 `{"error": {...}}` when the command's output is JSON.
@@ -352,6 +378,8 @@ Errors go to standard error: one line for a person, or
 | `get`, `describe`, `logs`, `wait`, `files`, `cp`, `record`, `validate`, `preview`, `export`, `cache list` | `jobs:read` |
 | `get sessions`, `record session/ID` | `chat:read` |
 | `record --project … --kind session` | `jobs:read` and `chat:read` |
+| `kb list`, `kb get`, `kb search` | `knowledge:read`, or `knowledge:read:ID` for one knowledge base |
+| `kb create`, `kb edit`, `kb rm` | `knowledge:write`, or `knowledge:write:ID`; also `knowledge:read` to name a knowledge base by its name |
 | `legion` | `jobs:read`; your sessions show only with `chat:read` as well |
 | `run`, `cancel`, `pause`, `resume`, `approve`, `delete job` | `jobs:write`; also `jobs:read` for names, id prefixes and `delete job` |
 | `apply`, `delete` of a stored resource | `resources:write` |

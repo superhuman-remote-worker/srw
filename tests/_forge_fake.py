@@ -27,6 +27,7 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from orchestrator.services.gitea import FileCommit, FileRead
+from shared.runtime.services.forge import FilesCommit
 
 
 def blob_id(text: str) -> str:
@@ -115,9 +116,19 @@ class ForgeFake:
         out = []
         previous: dict[str, str] = {}
         for commit in self.repos[name].commits:
-            if path is None or commit.files.get(path) != previous.get(path):
+            changed = [
+                p
+                for p in sorted({*commit.files, *previous})
+                if commit.files.get(p) != previous.get(p)
+            ]
+            if path is None or path in changed:
                 out.append(
-                    {"sha": commit.sha, "message": commit.message, "date": commit.date}
+                    {
+                        "sha": commit.sha,
+                        "message": commit.message,
+                        "date": commit.date,
+                        "files": changed,
+                    }
                 )
             previous = commit.files
         return list(reversed(out))
@@ -209,7 +220,9 @@ class ForgeFake:
             return False
         return any(c.sha == sha for c in repo.commits)
 
-    async def get_commits(self, repo_name, sha="main", page=1, limit=20, path=None):
+    async def get_commits(
+        self, repo_name, sha="main", page=1, limit=20, path=None, files=False
+    ):
         if self.down:
             return None
         if repo_name not in self.repos:
@@ -222,6 +235,8 @@ class ForgeFake:
                 "message": c["message"],
                 "author": "srw-admin",
                 "date": c["date"],
+                "committed_at": c["date"],
+                **({"files": c["files"]} if files else {}),
             }
             for c in history[start : start + limit]
         ]
@@ -238,7 +253,11 @@ class ForgeFake:
             for path, text in repo.files.items()
         ]
 
-    async def get_file_content(self, repo_name, path):
+    async def get_branch_head_sha(self, repo_name, branch):
+        repo = self.repos.get(repo_name)
+        return None if self.down or repo is None else repo.commits[-1].sha
+
+    async def get_file_content(self, repo_name, path, ref=None):
         repo = self.repos.get(repo_name)
         return None if self.down or repo is None else repo.files.get(path)
 
@@ -274,6 +293,26 @@ class ForgeFake:
                 files[path] = text
         self._land(repo_name, message, files)
         return 500 if outcome == "lose_answer" else 201
+
+    async def commit_files(self, repo_name, branch, files, message):
+        changes = [
+            (
+                f["operation"],
+                f["path"],
+                None
+                if f["operation"] == "delete"
+                else base64.b64decode(f["content_b64"]).decode("utf-8"),
+                f.get("sha"),
+            )
+            for f in files
+        ]
+        status = self._judge(repo_name, branch, message, changes)
+        if status == 201:
+            return FilesCommit("committed", self.repos[repo_name].commits[-1].sha)
+        if status == 0:
+            return FilesCommit("unanswered")
+        refused = status in (400, 404, 409, 422)
+        return FilesCommit("refused" if refused else "unknown", detail=str(status))
 
     async def change_files(self, repo_name, branch, files, message):
         changes = [

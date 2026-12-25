@@ -80,6 +80,7 @@ from orchestrator.routers import (
     job_repo as job_repo_routes,
     job_review as job_review_routes,
     knowledge as knowledge_routes,
+    knowledge_bases as knowledge_bases_routes,
     loop_plan as loop_plan_routes,
     main_cloud_settings as main_cloud_settings_routes,
     manifests as manifest_routes,
@@ -246,6 +247,9 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     )
     app.state.knowledge_dependencies_factory = (
         lambda: projects_composition.knowledge_dependencies(resources)
+    )
+    app.state.knowledge_bases_dependencies_factory = (
+        lambda: projects_composition.knowledge_bases_dependencies(resources)
     )
     app.state.citations_dependencies_factory = (
         lambda: projects_composition.citations_dependencies(resources)
@@ -530,6 +534,7 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(connector_drivers_routes.router)
     app.include_router(projects_routes.router)
     app.include_router(knowledge_routes.router)
+    app.include_router(knowledge_bases_routes.router)
     app.include_router(citations_routes.router)
     app.include_router(media_routes.router)
     app.include_router(ide_routes.router)

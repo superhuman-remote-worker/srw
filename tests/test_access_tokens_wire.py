@@ -27,7 +27,7 @@ this file was committed.
 
 import hashlib
 from datetime import datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -696,6 +696,61 @@ async def test_every_non_admin_scope_is_accepted(harness, scope):
         dependencies=harness.dependencies,
     )
     assert result["scopes"] == [scope]
+
+
+@pytest.mark.asyncio
+async def test_a_pat_for_chosen_knowledge_bases(harness):
+    """The owner must be a member: an admin's reach does not go into a token, so
+    the limit would open nothing."""
+    harness.user = {"id": USER_ID, "is_admin": True, "real_is_admin": True}
+    mine, seen, strange = uuid4(), uuid4(), uuid4()
+
+    async def _roles(user_id, *, every):
+        assert every is False
+        return [
+            {"id": mine, "name": "Mine", "status": "active", "role": "owner"},
+            {"id": seen, "name": "Seen", "status": "active", "role": "viewer"},
+        ]
+
+    async def _members(user_id):
+        return [mine, seen]
+
+    async def _none(**kwargs):
+        return []
+
+    async def _create(**kwargs):
+        return _pat_row(scopes=kwargs["scopes"])
+
+    harness.store.set("list_projects_with_role", _roles)
+    harness.store.set("list_member_project_ids", _members)
+    harness.store.set("list_datasources", _none)
+    harness.store.set("create_api_key", _create)
+
+    async def mint(*scopes):
+        return await access_token_routes.create_api_key(
+            request=object(),
+            body=ApiKeyCreate(name="k", scopes=list(scopes)),
+            dependencies=harness.dependencies,
+        )
+
+    made = await mint(
+        f"knowledge:write:{str(mine).upper()}", f"knowledge:read:{seen}", "jobs:read"
+    )
+    assert made["scopes"] == sorted(
+        ["jobs:read", f"knowledge:write:{mine}", f"knowledge:read:{seen}"]
+    )
+    for scopes, reason in (
+        ([f"knowledge:read:{strange}"], "no member"),
+        ([f"knowledge:write:{seen}"], "only read"),
+        ([f"knowledge:read:{mine}", "knowledge:read"], "already opens every"),
+        ([f"knowledge:read:{mine}", "admin"], "already opens every"),
+        (["knowledge:read:mine"], "Unknown scopes"),
+        ([f"jobs:read:{mine}"], "Unknown scopes"),
+    ):
+        with pytest.raises(HTTPException) as excinfo:
+            await mint(*scopes)
+        assert excinfo.value.status_code == 400
+        assert reason in excinfo.value.detail
 
 
 @pytest.mark.asyncio

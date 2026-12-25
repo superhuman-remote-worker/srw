@@ -1,5 +1,8 @@
 """MCP and personal access token request contracts."""
 
+import re
+from uuid import UUID
+
 from pydantic import BaseModel, Field
 
 
@@ -93,13 +96,32 @@ VALID_PAT_SCOPES = {
 }
 
 
+#: ``knowledge:read:<id>`` / ``knowledge:write:<id>``: one knowledge base and
+#: nothing else (features/knowledge_base_api.md §5.12).
+_KNOWLEDGE_LIMIT = re.compile(r"knowledge:(read|write):([0-9a-fA-F-]{36})")
+
+
+def knowledge_limit(scope: str) -> tuple[str, UUID] | None:
+    """``("read" | "write", knowledge base)`` of a limited scope, else None."""
+    match = _KNOWLEDGE_LIMIT.fullmatch(scope)
+    if match is None:
+        return None
+    try:
+        return match.group(1), UUID(match.group(2))
+    except ValueError:
+        return None
+
+
 class ApiKeyCreate(BaseModel):
     """Request body for creating a Personal Access Token."""
 
     name: str = Field(..., min_length=1, max_length=100, description="Display name")
     scopes: list[str] = Field(
         default_factory=lambda: ["jobs:read", "chat:read"],
-        description="Action scopes — see VALID_PAT_SCOPES",
+        description=(
+            "Action scopes — see VALID_PAT_SCOPES. knowledge:read:<id> and "
+            "knowledge:write:<id> open one knowledge base only"
+        ),
     )
     expires_in_days: int | None = Field(
         365,

@@ -30,6 +30,13 @@ of every other scope. Internal agent routes, credential management (SRW API
 keys, MCP tokens, SSH keys — the short-lived SSH attach exchange aside),
 browser-only surfaces and WebSockets refuse PATs outright.
 
+A token can also be limited to chosen knowledge bases: ``knowledge:read:<id>``
+or ``knowledge:write:<id>`` (which includes reading) instead of the general
+scope. It opens the ``/api/knowledge`` routes, and of those with an id in the
+path only its own; the two that reach several bases (:data:`KNOWLEDGE_MANY`)
+ask :func:`knowledge_limits`. No other route knows these scopes, so the token
+opens nothing else, and a server from before them refuses it everywhere.
+
 Manifests are the one catalog surface a token without ``admin`` may write.
 Validating, previewing and exporting a manifest are POST-shaped reads
 (``jobs:read``). Applying one and deleting a stored resource need
@@ -47,10 +54,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from fastapi import HTTPException
 
-from orchestrator.schemas.tokens import VALID_PAT_SCOPES
+from orchestrator.schemas.tokens import VALID_PAT_SCOPES, knowledge_limit
 
 PAT_AUTH_METHOD = "pat"
 ADMIN_SCOPE = "admin"
@@ -187,6 +195,14 @@ READS_THAT_WRITE: dict[str, str] = {
 #: document; it is not listed because routes decide it too.
 CONTENT_SCOPES: frozenset[str] = frozenset({"projects:write"})
 
+#: The knowledge base API (features/knowledge_base_api.md §5).
+KNOWLEDGE_BASES = "/api/knowledge/bases"
+KNOWLEDGE_BASE = f"{KNOWLEDGE_BASES}/{{kb_id}}"
+KNOWLEDGE_SEARCH = "/api/knowledge/search"
+#: Its routes without an id in the path: they answer for every knowledge base
+#: the caller reaches, and leave out those a limited token does not open.
+KNOWLEDGE_MANY = frozenset({KNOWLEDGE_BASES, KNOWLEDGE_SEARCH})
+
 # First match wins: exact and narrow rules precede the prefix they refine.
 _RULES: tuple[_Rule, ...] = (
     # -- PATs never ---------------------------------------------------------
@@ -256,6 +272,8 @@ _RULES: tuple[_Rule, ...] = (
     _exact(f"{_PROJECT}/personal-memory", _MEMORY),
     _prefix(f"{_PROJECT}/officers/{{name}}/memory", _MEMORY),
     # -- Knowledge ----------------------------------------------------------
+    _exact(KNOWLEDGE_SEARCH, _KNOWLEDGE_READ),
+    _prefix(KNOWLEDGE_BASES, _KNOWLEDGE),
     _exact(f"{_PROJECT}/knowledge/search", _KNOWLEDGE_READ),
     _exact(f"{_PROJECT}/knowledge/export", _KNOWLEDGE_READ),
     _prefix(f"{_PROJECT}/knowledge", _KNOWLEDGE),
@@ -395,6 +413,41 @@ def _held_scopes(user: dict[str, Any]) -> set[str]:
     return {scope for scope in user.get("scopes") or [] if isinstance(scope, str)}
 
 
+def knowledge_limits(user: dict[str, Any]) -> dict[UUID, str] | None:
+    """The knowledge bases a token is limited to, with ``read`` or ``write``.
+
+    None for every caller without such a limit; then role and membership
+    decide alone.
+    """
+    if user.get("auth_method") != PAT_AUTH_METHOD:
+        return None
+    held = _held_scopes(user)
+    if held & {ADMIN_SCOPE, "knowledge:read", "knowledge:write"}:
+        return None
+    limits: dict[UUID, str] = {}
+    for scope in held:
+        limit = knowledge_limit(scope)
+        if limit is not None and limits.get(limit[1]) != "write":
+            limits[limit[1]] = limit[0]
+    return limits or None
+
+
+def _limit_admits(request: Any, user: dict[str, Any], path: str, needed: str) -> bool:
+    """Whether a token's limit opens this ``/api/knowledge`` route."""
+    limits = knowledge_limits(user)
+    if limits is None:
+        return False
+    if path in KNOWLEDGE_MANY:
+        return needed == "knowledge:read"
+    if path != KNOWLEDGE_BASE and not path.startswith(KNOWLEDGE_BASE + "/"):
+        return False
+    try:
+        level = limits.get(UUID(str(request.path_params["kb_id"])))
+    except (KeyError, ValueError):
+        return False
+    return level == "write" or (level == "read" and needed == "knowledge:read")
+
+
 def holds_scopes(user: dict[str, Any], *needed: str) -> bool:
     """Whether :func:`require_scopes` would admit ``user`` for ``needed``."""
     if user.get("auth_method") != PAT_AUTH_METHOD:
@@ -458,7 +511,15 @@ def enforce_route_scopes(request: Any, user: dict[str, Any]) -> str:
     if decision == ANY:
         require_scopes(user)
     elif decision in VALID_PAT_SCOPES:
-        require_scopes(user, decision)
+        path = identity[1]
+        if not _limit_admits(request, user, path, decision):
+            if path.startswith("/api/knowledge/") and knowledge_limits(user):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"{INSUFFICIENT_SCOPE}: this token is limited to other "
+                    "knowledge bases, or to reading this one",
+                )
+            require_scopes(user, decision)
     else:
         raise HTTPException(
             status_code=403,
@@ -473,6 +534,7 @@ __all__ = [
     "ANY",
     "CONTENT_SCOPES",
     "INSUFFICIENT_SCOPE",
+    "KNOWLEDGE_MANY",
     "PAT_AUTH_METHOD",
     "READS_THAT_WRITE",
     "REFUSED",
@@ -480,6 +542,7 @@ __all__ = [
     "classify_route",
     "enforce_route_scopes",
     "holds_scopes",
+    "knowledge_limits",
     "require_scopes",
     "route_identity",
     "tethers_session",

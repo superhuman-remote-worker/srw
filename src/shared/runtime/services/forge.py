@@ -161,6 +161,22 @@ class ForgeRepo:
         validate_forge_name(self.repo)
 
 
+@dataclass(frozen=True)
+class FilesCommit:
+    """The outcome of one commit of one or more files.
+
+    ``committed`` (with the forge's commit id), ``refused`` (a version is not
+    the current one any more, or a new file exists already; nothing landed),
+    ``unknown`` (a 5xx: it may or may not have landed, so the caller reads
+    again) or ``unanswered`` (a timeout or a broken connection: it may even
+    land later).
+    """
+
+    status: str
+    commit_sha: Optional[str] = None
+    detail: str = ""
+
+
 class GitHubClient:
     """KB-sized GitHub API client with the native Gitea client's call shape.
 
@@ -330,6 +346,74 @@ class GitHubClient:
             return True
         logger.warning("GitHub KB write failed (HTTP %s)", response.status_code)
         return False
+
+    async def commit_files(
+        self, repo_name: str, branch: str, files: list[dict], message: str
+    ) -> FilesCommit:
+        """Commit one file, as :meth:`GiteaClient.commit_files` does several.
+
+        The Contents API takes one file per commit; more than one is refused
+        without asking.
+        """
+        if not self._matches_repo(repo_name) or len(files) != 1:
+            return FilesCommit("refused", detail="one file per commit on GitHub")
+        (file,) = files
+        path = self._content_path(str(file["path"]))
+        if path is None:
+            return FilesCommit("refused", detail="unusable path")
+        body = {"message": message, "branch": branch}
+        if file.get("sha"):
+            body["sha"] = file["sha"]
+        if file["operation"] != "delete":
+            body["content"] = file["content_b64"]
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
+                response = await client.request(
+                    "DELETE" if file["operation"] == "delete" else "PUT",
+                    f"{self._repo_api()}/contents/{path}",
+                    headers=self._headers(),
+                    json=body,
+                )
+            answer = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            return FilesCommit("unanswered", detail=type(exc).__name__)
+        if response.status_code in (200, 201):
+            commit = answer.get("commit") if isinstance(answer, dict) else None
+            return FilesCommit("committed", commit_sha=(commit or {}).get("sha"))
+        # 409: the version moved. 422: a create over an existing file.
+        refused = response.status_code in (404, 409, 422)
+        return FilesCommit(
+            "refused" if refused else "unknown",
+            detail=f"status {response.status_code}",
+        )
+
+    async def get_commits(
+        self, repo_name: str, sha: str = "main", page: int = 1, limit: int = 20
+    ) -> list[dict] | None:
+        """The branch's commits, newest first, as ``GiteaClient.get_commits``."""
+        if not self._matches_repo(repo_name):
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
+                response = await client.get(
+                    f"{self._repo_api()}/commits",
+                    params={"sha": sha, "page": page, "per_page": limit},
+                    headers=self._headers(),
+                )
+            if response.status_code != 200:
+                return None
+            return [
+                {
+                    "sha": commit["sha"],
+                    "message": commit["commit"]["message"],
+                    "author": (commit["commit"].get("author") or {}).get("name", ""),
+                    "date": (commit["commit"].get("author") or {}).get("date", ""),
+                }
+                for commit in response.json()
+            ]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("GitHub KB commit list failed: %s", exc)
+            return None
 
     async def delete_path(
         self,

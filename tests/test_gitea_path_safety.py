@@ -25,6 +25,7 @@ import pytest
 os.environ.setdefault("VECTOR_DB_URL", "postgresql://test@localhost/test")
 
 from orchestrator.application import http as http_composition  # noqa: E402
+from shared.commit_turns import CommitTurns
 from orchestrator.application import workspace as workspace_composition  # noqa: E402
 from orchestrator.routers import job_repo as job_repo_routes  # noqa: E402
 from orchestrator.services import gitea as gitea_mod  # noqa: E402
@@ -72,6 +73,7 @@ def _client() -> tuple[gitea_mod.GiteaClient, list[httpx.Request]]:
         return httpx.Response(200, json=FILE_BODY)
 
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = BASE
     gc._user = "srw"

@@ -106,7 +106,7 @@ _ADMIN_CALLER = ({"id": "u-admin", "is_admin": True}, {"id": "p-1"})
 @pytest.fixture(autouse=True)
 def _no_pause():
     with patch(
-        "orchestrator.services.kb_materialize._pause_before_attempt", AsyncMock()
+        "orchestrator.services.kb_materialize.pause_before_attempt", AsyncMock()
     ):
         yield
 
@@ -308,7 +308,7 @@ class TestMaterializeCreate:
         message = g.change_files.await_args.kwargs["message"]
         assert message.startswith(f"kb: {SLUG} (job {JOB[:8]})")
         # Full UUID in the body keeps attribution machine-recoverable.
-        assert f"job: {JOB}" in message
+        assert f"SRW-Job: {JOB}" in message
 
     @pytest.mark.asyncio
     async def test_commit_message_without_a_job(self):

@@ -150,7 +150,7 @@ func codeFor(status int) int {
 		return exit.Auth
 	case http.StatusNotFound:
 		return exit.NotFound
-	case http.StatusConflict:
+	case http.StatusConflict, http.StatusPreconditionFailed:
 		return exit.Conflict
 	}
 	return exit.Failed
