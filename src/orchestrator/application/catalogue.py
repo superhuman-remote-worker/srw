@@ -83,6 +83,7 @@ def provider_catalog_dependencies(
             discovery=discovery_service,
             probe=llm_endpoint_probe.probe_endpoint_models,
             subscriptions=subscription_discovery,
+            page_talks=resources.settings.live_audio_socket_enabled,
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
     )

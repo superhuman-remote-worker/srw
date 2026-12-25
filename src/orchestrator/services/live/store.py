@@ -152,9 +152,10 @@ class LiveSessionStore:
         request_id: str | None = None,
     ) -> dict[str, Any] | None:
         """:meth:`ensure_session` for a caller that must know whether it was
-        the first: ``None`` when the session has its row already. One that SRW
-        records before its engine has named it (:meth:`name_at_engine`) is found
-        again by its ``request_id``, kept where a webhook's id stands."""
+        the first: ``None`` when the session has its row already. A request that
+        may come again finds its session by ``request_id``, kept where a webhook's
+        id stands: the engine names some later than SRW records them
+        (:meth:`name_at_engine`), and one may move to another line."""
         return record(
             await conn.fetchrow(
                 """INSERT INTO live_sessions(connector_id, provider_session_id,
@@ -209,17 +210,39 @@ class LiveSessionStore:
             )
         )
 
-    async def find_request(
-        self, conn: Any, connector_id: Any, request_id: str
-    ) -> dict[str, Any] | None:
-        """The session a request with this id made (:meth:`create_session`)."""
+    async def find_request(self, conn: Any, request_id: str) -> dict[str, Any] | None:
+        """The session a request with this id made (:meth:`create_session`), on
+        whichever line it is now (:meth:`move`)."""
         return record(
             await conn.fetchrow(
-                "SELECT * FROM live_sessions WHERE connector_id=$1 AND webhook_id=$2",
-                UUID(str(connector_id)),
-                request_id,
+                "SELECT * FROM live_sessions WHERE webhook_id=$1", request_id
             )
         )
+
+    async def move(
+        self,
+        session_id: Any,
+        *,
+        connector_id: str,
+        provider_session_id: str,
+        transport: str,
+    ) -> dict[str, Any] | None:
+        """A talk that could not begin on its line rings on another one, from now
+        on (``other_line.py``). ``None``: it does not ring any more, or a job has
+        it."""
+        async with self.db.acquire() as conn:
+            return record(
+                await conn.fetchrow(
+                    """UPDATE live_sessions SET connector_id=$2,
+                        provider_session_id=$3, transport=$4, created_at=now()
+                    WHERE id=$1 AND status='ringing' AND job_id IS NULL
+                    RETURNING *""",
+                    UUID(str(session_id)),
+                    UUID(connector_id),
+                    provider_session_id,
+                    transport,
+                )
+            )
 
     async def get(self, session_id: Any, *, job_id: Any = None) -> dict | None:
         async with self.db.acquire() as conn:

@@ -237,18 +237,45 @@ def _sound(engine: Mapping[str, Any], default_voice: str | None, page: bool) -> 
     return model, engine.get("voice") or default_voice or DEFAULT_VOICE
 
 
-async def _lines_it_helps(db: Any, backup: NamedVoice) -> list[dict[str, Any]]:
+async def _lines_it_helps(
+    db: Any, backup: NamedVoice, *, page_talks: bool
+) -> list[dict[str, Any]]:
     """Every line, and when the backup can go on there: ``always``, only at the
     ``start`` of a talk, or ``never``, with the reason. A voice that a job or its
-    expert has is not looked at, nor is a gateway asked what it can do."""
+    expert has is not looked at, nor is a gateway asked what it can do.
+    ``page_talks``: whether the voice gateway takes talks from a page."""
     answers: dict[str, tuple[str, str | None]] = {}
+    rows = await db.list_datasources(ds_type=GPT_LIVE_SIP_SPEC.legacy_type, limit=500)
+    rows = sorted(rows, key=lambda row: (str(row["name"]), str(row["id"])))
+
+    async def speaks_there(line_model: str, page: bool) -> NamedVoice:
+        return await usable_voice(
+            db,
+            backup,
+            user_id=None,
+            project_id=None,
+            line_model=line_model,
+            grants=None,
+            from_page=page,
+        )
+
+    async def gateway_line() -> str | None:
+        """The name of a line where a page's talk can begin with the backup when
+        GPT-Live cannot hold it (``other_line.py``)."""
+        for row in rows if page_talks else ():
+            line_model = str((row.get("config") or {}).get("model") or "")
+            if line_model and not is_gpt_live(line_model):
+                try:
+                    await speaks_there(line_model, True)
+                except VoiceRefused:
+                    continue
+                return str(row["name"])
+        return None
 
     async def problem_with(line_model: str, page: bool) -> str | None:
         line = {"line_model": line_model, "grants": None, "from_page": page}
         try:
-            usable = await usable_voice(
-                db, backup, user_id=None, project_id=None, **line
-            )
+            usable = await speaks_there(line_model, page)
         except VoiceRefused as exc:
             return str(exc)
         speaks = await primary_voice(db, **line)
@@ -278,11 +305,19 @@ async def _lines_it_helps(db: Any, backup: NamedVoice) -> list[dict[str, Any]]:
             )
         if page is not None and call is None:
             return "start", f"Only in a phone call. {page}"
-        return ("start", None) if page is None else ("never", page)
+        if page is None:
+            return "start", None
+        if not is_gpt_live(backup.voice.engine.get("model")):
+            if (other := await gateway_line()) is not None:
+                return "start", (
+                    "Only in a talk from a page. It then begins on a line of the "
+                    "voice gateway that the automation's owner may use, for example "
+                    f"{other!r}."
+                )
+        return "never", page
 
     found = []
-    rows = await db.list_datasources(ds_type=GPT_LIVE_SIP_SPEC.legacy_type, limit=500)
-    for row in sorted(rows, key=lambda row: (str(row["name"]), str(row["id"]))):
+    for row in rows:
         model = str((row.get("config") or {}).get("model") or "")
         if model not in answers:
             answers[model] = await answer(model)
@@ -298,7 +333,7 @@ async def _lines_it_helps(db: Any, backup: NamedVoice) -> list[dict[str, Any]]:
     return found
 
 
-async def default_voices(db: Any) -> dict[str, Any]:
+async def default_voices(db: Any, *, page_talks: bool) -> dict[str, Any]:
     """What Admin → Defaults shows of the two: who speaks, why one cannot, which
     lines the backup can help, and in how many talks of the last seven days it had
     to go on."""
@@ -325,7 +360,9 @@ async def default_voices(db: Any) -> dict[str, Any]:
         }
         if kind == BACKUP:
             shown[kind]["lines"] = (
-                await _lines_it_helps(db, voice) if voice is not None else []
+                await _lines_it_helps(db, voice, page_talks=page_talks)
+                if voice is not None
+                else []
             )
     helped = await LiveSessionStore(db).backup_spoke_since(HELPED_DAYS)
     return {**shown, "backup_helped_7_days": helped}

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -18,7 +19,12 @@ import pytest
 
 from orchestrator.services.live import direct, gateway, inbound, pods, start
 from orchestrator.services.live.admission import LiveAdmission, hand_off
-from orchestrator.services.live.direct import DirectTalk, create_request
+from orchestrator.services.live.direct import (
+    DirectTalk,
+    MadeTalk,
+    TalkNotMade,
+    create_request,
+)
 from orchestrator.services.live.inbound import LiveTaskRegistry
 from orchestrator.services.live.instructions import LiveVoice
 from orchestrator.services.live.pods import LivePodClient, LivePodError
@@ -107,7 +113,9 @@ def live():
         # The same words, which the pod sends again when the voice stays silent.
         assert handoff["greeting_instruction"] == PAGE_HANDOFF["greeting_instruction"]
         talk.answer = "ANSWER"
-        return PAGE_HANDOFF["provider_session_id"]
+        return MadeTalk(
+            PAGE_HANDOFF["provider_session_id"], "ANSWER", datetime.now(timezone.utc)
+        )
 
     talk.create = AsyncMock(side_effect=create)
     talk.hang_up = AsyncMock()
@@ -240,6 +248,64 @@ async def test_an_engine_that_answers_in_drops_has_no_more_time(monkeypatch):
         await DirectTalk(offer="OFFER", engine=engine).create(_accept())
     assert clock() - began < 2
     server.close()
+
+
+class TestAskedBeforeThereIsAJob:
+    @pytest.fixture
+    def talk(self, monkeypatch):
+        """Its engine makes ``live_1``, ``live_2`` and so on, or refuses."""
+        talk = DirectTalk(offer="OFFER", engine=ENGINE)
+        asked = []
+
+        async def ask(request):
+            asked.append(request)
+            if talk.refusal is not None:
+                raise talk.refusal
+            n = len(asked)
+            return MadeTalk(f"live_{n}", f"ANSWER {n}", datetime.now(timezone.utc))
+
+        talk.refusal, talk.asked = None, asked
+        monkeypatch.setattr(talk, "_ask", ask)
+        monkeypatch.setattr(talk, "hang_up", AsyncMock())
+        return talk
+
+    @pytest.mark.asyncio
+    async def test_the_handoff_takes_the_talk_there_is(self, talk):
+        assert await talk.ask_first(_accept()) is None
+        assert talk.answer is None  # nobody has the talk yet
+        made = await talk.create(_accept())
+        assert (made.session_id, talk.answer) == ("live_1", "ANSWER 1")
+        await talk.abandon()
+        assert len(talk.asked) == 1
+        talk.hang_up.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_is_told_once_more_and_not_asked_again(self, talk):
+        talk.refusal = TalkNotMade("refused it", status=401, code="c")
+        assert await talk.ask_first(_accept()) is talk.refusal
+        with pytest.raises(TalkNotMade) as told:
+            await talk.create(_accept())
+        assert told.value is talk.refusal and len(talk.asked) == 1
+        # Another voice is another question.
+        talk.refusal = None
+        made = await talk.create(_accept(voice="marin"))
+        assert made.session_id == "live_2"
+        talk.hang_up.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_texts_the_job_froze_count(self, talk):
+        await talk.ask_first(_accept())
+        made = await talk.create(_accept(instructions="TELL ANOTHER"))
+        assert made.session_id == "live_2"
+        talk.hang_up.assert_awaited_once_with("live_1")
+        assert talk.asked[-1]["session"]["instructions"] == "TELL ANOTHER"
+
+    @pytest.mark.asyncio
+    async def test_no_job_took_it(self, talk):
+        await talk.ask_first(_accept())
+        await talk.abandon()
+        await talk.abandon()
+        talk.hang_up.assert_awaited_once_with("live_1")
 
 
 def _noted(order, name, mock):

@@ -182,8 +182,15 @@ class TestWhoMayStandThere:
 
         own = await helps(model=SECOND)
         assert own["gateway"] == ("always", None)
-        assert own["openai"][0] == "never"
-        assert "This line runs at OpenAI" in own["openai"][1]
+        # A talk from a page can begin on the other line, a phone call cannot.
+        assert own["openai"][0] == "start"
+        assert own["openai"][1].startswith("Only in a talk from a page. It then")
+        assert "may use, for example 'line-" in own["openai"][1]
+        settings = place.app.state.resources.settings
+        settings.live_audio_socket_enabled = False
+        closed = (await helps(model=SECOND))["openai"]
+        assert closed[0] == "never" and "This line runs at OpenAI" in closed[1]
+        settings.live_audio_socket_enabled = True
 
         gpt = await office.shared(_voice(model=GPT, voice="cedar"))
         other = await helps(expert=str(gpt["id"]))
@@ -212,7 +219,8 @@ class TestWhoMayStandThere:
 
         # What the line speaks with anyway, by itself or as the primary voice.
         same = "Talks on this line speak with it already"
-        assert (await helps(model=VOICE))["gateway"][0] == "never"
+        spoken = await helps(model=VOICE)
+        assert spoken["gateway"][0] == "never" and spoken["openai"][0] == "start"
         assert (await helps(model=GPT))["openai"][1].startswith(same)
         await office.choose(model=SECOND)
         assert (await helps(model=SECOND))["gateway"][1].startswith(same)

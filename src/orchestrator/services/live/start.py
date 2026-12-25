@@ -17,6 +17,11 @@ A line whose model is GPT-Live has no gateway: its page talks to OpenAI directly
 and must send its connection's ``offer`` (§4.15). Nothing rings then. The talk is
 recorded under an id of SRW's own, and the job's handoff asks the engine for it
 (``services/live/direct.py``).
+
+When OpenAI cannot hold such a talk and the installation's backup voice runs in the
+voice gateway, the talk begins on a line of the gateway (``other_line.py``): the page
+that sent an offer gets the address and the ticket of a gateway. For that the engine
+is asked before there is a job, and only where such a backup is set.
 """
 
 from __future__ import annotations
@@ -47,8 +52,22 @@ from orchestrator.services.live.inbound import (
     admit_session,
     live_connector,
 )
-from orchestrator.services.live.admission import line_model_of
-from orchestrator.services.live.instructions import is_gpt_live, talk_model
+from orchestrator.services.live.admission import (
+    line_model_of,
+    page_talk,
+    refusal_text,
+)
+from orchestrator.services.live.backup import both_failed, without_backup
+from orchestrator.services.live.instructions import (
+    LiveVoice,
+    is_gpt_live,
+    talk_model,
+)
+from orchestrator.services.live.other_line import (
+    backup_needs_a_gateway,
+    on_line,
+    other_line,
+)
 from orchestrator.services.live.pods import LivePodError, pod_endpoint
 from orchestrator.services.live.saved_voice import (
     EXPERT_UNAVAILABLE,
@@ -66,14 +85,23 @@ logger = logging.getLogger(__name__)
 
 MAX_PLACE_CHARS = 80
 #: How long a repeated request waits for the first one with its key to be
-#: decided: at the longest the provider's 10 s for a page's own talk, the pod's 14
-#: for its handoff and 5 to end a talk no pod took.
-REPEAT_WAIT_SECONDS = 30.0
+#: decided: at the longest the provider's 10 s for a page's own talk, the 10 of a
+#: gateway that takes it instead, the pod's 14 for its handoff and 5 to end a talk
+#: no pod took.
+REPEAT_WAIT_SECONDS = 40.0
 REPEAT_POLL_SECONDS = 0.25
 
 #: Why a gateway gives the voice of a talk no place, where another voice may have
 #: one: its servers are full, or its configuration does not name it.
 _ANOTHER_MAY = ("busy", "no_live_voice_model")
+#: Why a GPT-Live line cannot take a page's talk at all, where another line may:
+#: its voice, its model's key or its pod. What a page did wrong is told to it.
+_ANOTHER_LINE_MAY = (
+    "voice_refused",
+    "no_live_voice_model",
+    "line_not_ready",
+    "webrtc_unavailable",
+)
 
 _NOT_READY = "The line's connector pod is not ready. Try again soon."
 
@@ -103,6 +131,8 @@ class PageStart:
 @dataclass(frozen=True)
 class _Line:
     connector: dict[str, Any]
+    #: What the job is made from: the automation, with this line in it.
+    automation: Mapping[str, Any]
     #: The gateway's address and key, which belong to the line's own model. A
     #: job's voice stands at the same gateway (``voices.check_engine``).
     engine: dict[str, Any] = field(repr=False)
@@ -113,6 +143,12 @@ class _Line:
     rings_for: tuple[str | None, ...] = ()
     #: The page talks to the engine itself; there is no gateway.
     direct: bool = False
+    #: The voice of such a talk, where the engine is asked before there is a job:
+    #: the backup voice needs another line.
+    asks_first: LiveVoice | None = None
+    #: Why the talk is not on the automation's own line: it begins with the
+    #: backup voice.
+    failed_voice: str = ""
 
 
 def _refusal(status: int, code: str, message: str, **details: Any) -> HTTPException:
@@ -161,12 +197,60 @@ async def _ready_line(
     connector = await live_connector(db, automation.get("trigger_connector_id"))
     if connector is None:
         raise _refusal(409, "no_line", "The automation's line does not exist any more")
+    try:
+        return await _own_line(automation, connector, start, dependencies)
+    except HTTPException as refusal:
+        detail = refusal.detail
+        if (
+            not is_gpt_live(line_model_of(connector))
+            or detail["code"] not in _ANOTHER_LINE_MAY
+        ):
+            raise
+        problem = detail["message"]
+        line, why = await _another_line(automation, problem, dependencies)
+        if line is None:
+            told = {**detail, "message": without_backup(problem, why)}
+            raise HTTPException(refusal.status_code, told) from None
+        return line
+
+
+async def _another_line(
+    automation: Mapping[str, Any], problem: str, dependencies: LiveStartDependencies
+) -> tuple[_Line | None, str | None]:
+    """A line of the voice gateway where the backup voice has the talk, because
+    ``problem`` keeps it from its own. Without one, why."""
+    db = dependencies.inbound.db
+    if not dependencies.audio_socket_enabled:
+        return None, None
+    other, why = await other_line(db, automation, gateway=dependencies.gateway)
+    if other is None:
+        return None, why
+    line = _Line(
+        connector=other.connector,
+        automation=on_line(automation, str(other.connector["id"])),
+        engine=other.engine,
+        rings_for=(other.backup.voice.engine.get("model"),),
+        failed_voice=problem,
+    )
+    return line, None
+
+
+async def _own_line(
+    automation: Mapping[str, Any],
+    connector: dict[str, Any],
+    start: PageStart,
+    dependencies: LiveStartDependencies,
+) -> _Line:
+    """The automation's own line, or why no talk can run on it."""
+    db = dependencies.inbound.db
     line_model = line_model_of(connector)
     broken: VoiceRefused | None = None
     voice = None
     asked = {"gateway": dependencies.gateway, "from_page": True}
     try:
-        voice = await voice_of(db, automation, connector, **asked)
+        voice = await voice_of(
+            db, automation, connector, briefing=start.briefing, **asked
+        )
     except VoiceRefused as refusal:
         broken = refusal
     except EXPERT_UNAVAILABLE as reason:
@@ -195,8 +279,12 @@ async def _ready_line(
     engine, problem = await line_engine(db, line_model)
     if engine is None:
         raise _refusal(409, "no_live_voice_model", str(problem))
+    asks_first = None
     if to_the_engine:
         await _refuse_without_webrtc(connector, engine, dependencies)
+        # A backup that can speak here is asked for in the handoff.
+        if backup is None and dependencies.audio_socket_enabled:
+            asks_first = voice if await backup_needs_a_gateway(db) else None
     rings_for: list[str | None] = []
     if broken is None:
         if voice is None:
@@ -208,9 +296,11 @@ async def _ready_line(
         rings_for.append(backup.voice.engine.get("model"))
     return _Line(
         connector=connector,
+        automation=automation,
         engine=engine,
         rings_for=tuple(rings_for),
         direct=to_the_engine,
+        asks_first=asks_first,
     )
 
 
@@ -300,6 +390,21 @@ async def _not_taken(db: Any, session: Mapping[str, Any]) -> HTTPException:
     )
 
 
+async def _line_of(
+    session: Mapping[str, Any], line: _Line, dependencies: LiveStartDependencies
+) -> _Line:
+    """The gateway's line a session is on: ``line``, or another one it moved to."""
+    if str(session["connector_id"]) == str(line.connector["id"]):
+        return line
+    db = dependencies.inbound.db
+    connector = await live_connector(db, session["connector_id"])
+    engine, problem = await line_engine(db, line_model_of(connector or {}))
+    if connector is None or engine is None:
+        raise _refusal(409, "no_line", problem or "The talk's line does not exist")
+    # The gateway knows the session: which voice rings there is decided.
+    return replace(line, connector=connector, engine=engine, rings_for=(None,))
+
+
 async def _answer_again(
     session: dict[str, Any] | None,
     line: _Line,
@@ -307,7 +412,8 @@ async def _answer_again(
     dependencies: LiveStartDependencies,
 ) -> dict[str, Any]:
     """The first request's answer for a repeated one. That request may still be
-    at work (in another copy of the orchestrator, or it was dropped)."""
+    at work (in another copy of the orchestrator, or it was dropped), and its talk
+    may be on another line than this one would begin on."""
     sessions = dependencies.inbound.sessions
     deadline = asyncio.get_running_loop().time() + REPEAT_WAIT_SECONDS
     while session is not None and session["status"] == SessionStatus.RINGING:
@@ -332,7 +438,7 @@ async def _answer_again(
         raise await _not_taken(dependencies.inbound.db, session)
     if session["status"] != SessionStatus.ACTIVE:
         raise _refusal(409, "live_session_over", "The talk with this key is over")
-    if line.direct:
+    if session["transport"] == direct.TRANSPORT:
         answer = dependencies.inbound.tasks.kept.get(
             direct.answer_key(session["id"], start.offer or "")
         )
@@ -344,6 +450,7 @@ async def _answer_again(
                 "that started it can be in it: send a new key to start another.",
             )
         return _answer(session["job_id"], session["id"], answer)
+    line = await _line_of(session, line, dependencies)
     try:
         opened = await _open(line, dependencies, session["provider_session_id"])
     except GatewayRefused as exc:
@@ -388,6 +495,63 @@ async def _turn_away(
         )
 
 
+@dataclass(frozen=True)
+class _Moved:
+    """A talk that rings on another line now."""
+
+    line: _Line
+    session: dict[str, Any]
+    opened: OpenedSession
+
+
+async def _asked_first(
+    talk: direct.DirectTalk,
+    session: Mapping[str, Any],
+    line: _Line,
+    start: PageStart,
+    dependencies: LiveStartDependencies,
+    wanted_id: str | None,
+) -> _Moved | None:
+    """Asks the engine for the page's talk before there is a job. When there is
+    none, the talk rings on a line of the voice gateway for the backup voice.
+    ``None``: it stays on its line, whose job finds the talk or why there is none."""
+    model = line_model_of(line.connector)
+    voice = line.asks_first
+    assert voice is not None
+    refused = await talk.ask_first(
+        page_talk(voice, model, start.briefing, talk.asked_at)
+    )
+    if refused is None:
+        return None
+    other, talk.no_backup = await _another_line(
+        line.automation, refusal_text(refused), dependencies
+    )
+    if other is None:
+        return None
+    try:
+        opened = await _open(other, dependencies, wanted_id)
+    except GatewayRefused as exc:
+        talk.no_backup = str(exc)
+        return None
+    moved = await dependencies.inbound.sessions.move(
+        session["id"],
+        connector_id=str(other.connector["id"]),
+        provider_session_id=opened.session_id,
+        transport=TRANSPORT,
+    )
+    if moved is None:
+        # It was ended while it rang: its admission says so.
+        await _turn_away(other, opened, dependencies)
+        return None
+    logger.warning(
+        "Live session %s begins on line %s with the backup voice: %s",
+        session["id"],
+        other.connector["id"],
+        other.failed_voice,
+    )
+    return _Moved(line=other, session=moved, opened=opened)
+
+
 async def _start(
     automation: Mapping[str, Any],
     line: _Line,
@@ -400,11 +564,9 @@ async def _start(
     inbound = dependencies.inbound
     db, sessions = inbound.db, inbound.sessions
     automation_id, connector_id = str(automation["id"]), str(line.connector["id"])
-    # The engine names a page's own talk later than SRW records it.
-    find = sessions.find_request if line.direct else sessions.find
     if wanted_id is not None:
         async with db.acquire() as conn:
-            earlier = await find(conn, connector_id, wanted_id)
+            earlier = await sessions.find_request(conn, wanted_id)
         if earlier is not None:
             return await _answer_again(earlier, line, start, dependencies)
     talk: direct.DirectTalk | None = None
@@ -416,10 +578,13 @@ async def _start(
         try:
             opened = await _open(line, dependencies, wanted_id)
         except GatewayRefused as exc:
+            told = str(exc)
+            if line.failed_voice:
+                told = both_failed(line.failed_voice, told)
             await db.record_live_automation_fire(
-                automation_id, job_id=None, status=f"refused: {exc}"
+                automation_id, job_id=None, status=f"refused: {told}"
             )
-            raise _refusal(exc.status, exc.code, str(exc)) from None
+            raise _refusal(exc.status, exc.code, told) from None
         provider_session_id = opened.session_id
     # After the gateway's answer: a start it refused is none of the day's runs.
     # The row says who was first with this session, and only the first claims a
@@ -434,10 +599,10 @@ async def _start(
                 origin="api",
                 transport=direct.TRANSPORT if line.direct else TRANSPORT,
                 metadata={"place": start.place, "started_by": caller_id},
-                request_id=wanted_id if line.direct else None,
+                request_id=wanted_id,
             )
             if session is None:
-                earlier = await find(conn, connector_id, provider_session_id)
+                earlier = await sessions.find_request(conn, provider_session_id)
             elif not await db.claim_live_automation_fire(automation_id):
                 raise _DaySpent
     except _DaySpent:
@@ -455,6 +620,10 @@ async def _start(
         ) from None
     if session is None:
         return await _answer_again(earlier, line, start, dependencies)
+    if talk is not None and line.asks_first is not None:
+        moved = await _asked_first(talk, session, line, start, dependencies, wanted_id)
+        if moved is not None:
+            line, session, opened, talk = moved.line, moved.session, moved.opened, None
     inbound = replace(
         inbound,
         admit_as_owner=partial(
@@ -462,11 +631,16 @@ async def _start(
             briefing=start.briefing,
             attended=True,
             direct=talk,
+            failed_voice=line.failed_voice,
         ),
     )
-    admitted = await admit_session(
-        session, line.connector, automation, inbound, place=start.place
-    )
+    try:
+        admitted = await admit_session(
+            session, line.connector, line.automation, inbound, place=start.place
+        )
+    finally:
+        if talk is not None:
+            await talk.abandon()
     if admitted.job is None:
         raise admitted.refusal or HTTPException(500, "The talk could not be started")
     handed = admitted.job.get("live_session") or {}
