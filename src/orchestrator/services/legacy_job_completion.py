@@ -35,6 +35,7 @@ from orchestrator.services.vm_provisioning_cleanup import (
     replace_vm_mark,
     silent_vm_text,
 )
+from shared.content_redaction import sanitize_text
 from shared.task_status import could_not_do
 from shared.workspace_disk import (
     WORKSPACE_DISK_FULL_REASON,
@@ -861,11 +862,12 @@ async def complete_job_legacy(
 
             _delay = infra_transient_backoff_seconds(_attempt)
             _next = datetime.now(timezone.utc) + timedelta(seconds=_delay)
+            _short = sanitize_text(_msg, limit=500)
             _freeze = {
                 "freeze_type": "infra_transient",
                 "next_retry_at": _next.isoformat(),
                 "attempts": _attempt,
-                "last_error": _msg[:500],
+                "last_error": _short,
             }
 
             async def _pause_infra_transient() -> dict[str, Any] | None:
@@ -882,7 +884,7 @@ async def complete_job_legacy(
                         {
                             "infra_transient": {
                                 "attempts": _attempt,
-                                "last_error": _msg[:500],
+                                "last_error": _short,
                                 "next_retry_at": _next.isoformat(),
                             }
                         },
@@ -917,7 +919,7 @@ async def complete_job_legacy(
                     _attempt,
                     INFRA_TRANSIENT_MAX_ATTEMPTS,
                     _delay,
-                    _msg[:200],
+                    _short[:200],
                 )
                 return {
                     "status": "handled",
@@ -1638,7 +1640,9 @@ async def complete_job_legacy(
         # a full-autonomy hold would otherwise sit in pending_review silently.
         delivery_hold_reason = gate_result.get("hold_reason")
         if delivery_hold_reason and not error_message:
-            error_message = f"Delivery unproven: {delivery_hold_reason}"[:1000]
+            error_message = sanitize_text(
+                f"Delivery unproven: {delivery_hold_reason}", limit=1000
+            )
 
         # 1·evidence (E4, officer_supervision_surface §3.3): a completion
         # CLAIM that survived the gate gets its typed evidence manifest —
@@ -2015,7 +2019,10 @@ async def complete_job_legacy(
                         exc,
                         exc_info=True,
                     )
-                    return {"state": "failed", "error": str(exc)[:500]}
+                    return {
+                        "state": "failed",
+                        "error": sanitize_text(str(exc), limit=500),
+                    }
 
             outbox_delivery = await _run_completion_effect(
                 _effect_runner,

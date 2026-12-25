@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from shared.content_redaction import sanitize_text
 from shared.worker_errors import worker_workspace_exhaustion_cause
 from shared.workspace_contract import WorkspaceContractError, resolve_workspace_contract
 from shared.workspace_disk import (
@@ -1989,7 +1990,7 @@ def determine_job_status(
             return (
                 "failed",
                 f"LLM endpoint unavailable — {detail}. Giving up. Last error: "
-                f"{str(summary)[:200]}"
+                f"{sanitize_text(str(summary), limit=200)}"
                 + (f" (model '{model}')" if model else "")
                 + ". Check the model endpoint/provider (Settings → Models).",
             )
@@ -2009,7 +2010,7 @@ def determine_job_status(
                     "Deterministic LLM request rejection — the identical "
                     "(normalized) error failed two consecutive backoff cycles; "
                     f"retrying cannot fix this input. Last error: "
-                    f"{str(summary)[:200]}. The request/history is likely "
+                    f"{sanitize_text(str(summary), limit=200)}. The request/history is likely "
                     "poisoned or the model config is wrong — resume with "
                     "feedback (compacts context) or fix the model "
                     "(Settings → Models).",
@@ -2043,7 +2044,7 @@ def determine_job_status(
                 if fd.get("endpoint_unreachable"):
                     return (
                         "failed",
-                        f"{str(fd.get('error_summary'))[:300]}. The job tried "
+                        f"{sanitize_text(str(fd.get('error_summary')), limit=300)}. The job tried "
                         f"again on {repeats} consecutive backoff cycles and gave "
                         "up. Check the installation's network and DNS, and the "
                         "endpoint's address (Settings → Models → Providers), then resume "
@@ -2062,7 +2063,7 @@ def determine_job_status(
                     "idle endpoint, so this is not an outage that waiting can "
                     f"clear. Giving up instead of burning the "
                     f"{LLM_OUTAGE_CEILING_SECONDS / 3600:.0f}h ceiling. First "
-                    f"error of the last attempt: {str(summary)[:200]}. Resume "
+                    f"error of the last attempt: {sanitize_text(str(summary), limit=200)}. Resume "
                     "with feedback (compacts context) or check the model "
                     "endpoint/provider (Settings → Models)."
                     + (

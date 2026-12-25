@@ -377,16 +377,21 @@ async def test_the_inbox_shows_the_error_of_a_job_without_a_credential():
     job = {"id": "job-1", "status": "failed", "description": "Ship the fix"}
     raw = f"fatal: unable to access '{REMOTE}/'"
 
-    async def shown(error):
-        db = SimpleNamespace(
-            get_job=AsyncMock(return_value={**job, "error_message": error})
-        )
+    async def shown(error, as_text=False):
+        freeze = {"freeze_type": "llm_outage", "error_summary": error}
+        row = {
+            **job,
+            "error_message": error,
+            "freeze_data": json.dumps(freeze) if as_text else freeze,
+        }
+        db = SimpleNamespace(get_job=AsyncMock(return_value=row))
         return await source_loader("job")(db, "job-1", {"id": USER})
 
     clean = f"fatal: unable to access 'https://{REDACTED}@gitea.local/org/repo.git/'"
     source = await shown(raw)
     assert source["job"]["error_message"] == clean
-    assert source == await shown(clean)
+    assert source["freeze_data"]["error_summary"] == clean
+    assert source == await shown(clean) == await shown(raw, as_text=True)
     assert (await shown(None))["job"]["error_message"] is None
 
 

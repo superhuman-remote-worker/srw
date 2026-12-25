@@ -98,6 +98,9 @@ _KEEP_PASSWORD = r"(?!(?:" + _PLACEHOLDER + r"|\[REDACTED\])@)"
 # notification) counts nothing: the count means values removed, not looks. Nor
 # at a placeholder — which is why only the name is case-insensitive: under a
 # global `(?i)` the all-caps placeholder shapes would match any lowercase word.
+#
+# The name may end a longer one (`GITEA_TOKEN=`, `OPENAI_API_KEY=`): `_` is a
+# word character, so `\b` in front of it saw no name there.
 _SECRET_NAMES = (
     r"authorization|api[_-]?key|secret|client[_-]?secret|password|passwd"
     r"|token|access[_-]?key|private[_-]?key|refresh[_-]?token"
@@ -106,7 +109,7 @@ _SECRET_NAMES = (
 # (`Authorization: Basic <b64>`, Gitea's `Authorization: token <hex>`).
 _AUTH_SCHEME = r"(?i:(?:bearer|basic|token)[ \t]{1,16})"
 _KV_SECRET = re.compile(
-    r"\b((?i:" + _SECRET_NAMES + r"))"
+    r"(?<![A-Za-z0-9])((?i:" + _SECRET_NAMES + r"))"
     r"([\"']?[ \t]{0,16}[:=][ \t]{0,16}[\"']?)"
     r"((?!"
     + _AUTH_SCHEME
@@ -444,9 +447,10 @@ class DataRedaction:
 
 
 # A JSON key the key-value pattern would have matched in serialized form
-# (`"token": "…"`, `"github.token": "…"`): the name ends the key and starts at
-# a word boundary. Parsed apart, the value alone no longer says it is secret.
-_SECRET_KEY = re.compile(r"(?:^|[^A-Za-z0-9_])(?i:" + _SECRET_NAMES + r")$")
+# (`"token": "…"`, `"github.token": "…"`, `"gitea_token": "…"`): the name ends
+# the key and starts a word of it. Parsed apart, the value alone no longer says
+# it is secret.
+_SECRET_KEY = re.compile(r"(?:^|[^A-Za-z0-9])(?i:" + _SECRET_NAMES + r")$")
 
 
 def sanitize_data(value: Any, *, secrets: Sequence[str] = ()) -> DataRedaction:

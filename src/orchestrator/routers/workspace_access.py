@@ -37,6 +37,7 @@ from orchestrator.security.access import (
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services import workspace_access
 from orchestrator.services.job_liveness import TERMINAL_STATUSES
+from orchestrator.services.job_projection import shown_error_record
 
 router = APIRouter()
 
@@ -111,7 +112,7 @@ async def get_frozen_job_data(
                 detail=f"No frozen job data found for job '{job_id}'",
             )
 
-        return frozen_data
+        return shown_error_record(frozen_data)
 
     except HTTPException:
         raise

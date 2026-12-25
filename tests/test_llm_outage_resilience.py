@@ -492,6 +492,18 @@ class TestDeterminismFailFast:
         assert status == "failed"
         assert "deterministic" in err.lower()
 
+    def test_a_credential_at_the_cut_does_not_leave_its_first_half(self):
+        """The text is cut at 200 characters, and half a token matches nothing."""
+        head = "Error code: 400 - {'error': {'type': 'bad_request_error'}} "
+        summary = (
+            head.ljust(170, ".") + " https://oauth2:9f86d081884c7d659a2feaa0@git/r"
+        )
+        fp = llm_outage_fingerprint({"error_summary": summary})
+        status, err = determine_job_status(self._job_with_fp(fp, summary), STOP)
+        assert status == "failed"
+        assert "bad_request_error" in err
+        assert "9f86" not in err
+
     def test_first_400_still_pauses(self):
         status, err = determine_job_status(self._job_with_fp(None, MINIMAX_400), STOP)
         assert status == "paused"

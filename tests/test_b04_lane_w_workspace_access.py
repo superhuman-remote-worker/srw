@@ -8,6 +8,7 @@ try/except that turns an unexpected failure into a logged 500.
 
 import asyncio
 import gc
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -193,6 +194,27 @@ class TestFrozenJobData:
         assert response.status_code == 200
         assert response.json() == {"summary": "done"}
         assert "resolve_repo" not in wire.events
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["row", "row-as-text", "gitea"])
+    async def test_an_error_in_it_carries_no_credential(self, wire, source):
+        raw = {
+            "freeze_type": "infra_transient",
+            "attempts": 2,
+            "last_error": "push to https://oauth2:9f86d081884c7d65@git.local/r failed",
+        }
+        if source == "gitea":
+            wire.holder.forge.get_file = AsyncMock(return_value=raw)
+        else:
+            stored = json.dumps(raw) if source == "row-as-text" else raw
+            wire.state.job = dict(wire.state.job, freeze_data=stored)
+
+        response = await call(wire, "GET", f"/api/jobs/{JOB}/frozen")
+
+        assert response.json() == {
+            **raw,
+            "last_error": "push to https://[REDACTED]@git.local/r failed",
+        }
 
     @pytest.mark.asyncio
     async def test_gitea_is_the_first_fallback(self, wire):

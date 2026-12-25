@@ -1639,6 +1639,59 @@ async def test_completed_pre_status_pause_replays_exact_early_outcome(
 
 
 @pytest.mark.asyncio
+async def test_a_pause_for_a_retry_keeps_no_first_half_of_a_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reason is cut at 500 characters, and half a token matches nothing."""
+    database = _RouteDB(_route_job())
+    database.pause_job = AsyncMock(return_value=True)
+    database.merge_job_context = AsyncMock()
+    freezes: list[dict] = []
+    acquire = database.acquire
+
+    @asynccontextmanager
+    async def recording():
+        async with acquire() as conn:
+            execute = conn.execute
+
+            async def note(sql, *args):
+                if "freeze_data = $1" in sql:
+                    freezes.append(json.loads(args[0]))
+                return await execute(sql, *args)
+
+            conn.execute = note
+            yield conn
+
+    database.acquire = recording
+    _patch_normal_route_dependencies(
+        monkeypatch,
+        database=database,
+        terminal_effects=AsyncMock(return_value={"actions": []}),
+        workspace_cleanup=AsyncMock(return_value=[]),
+    )
+    message = "x" * 470 + " https://oauth2:9f86d081884c7d659a2feaa0@git.local/r"
+
+    result = await b08_helpers.complete_job_legacy(
+        MagicMock(),
+        JOB_ID,
+        job_runtime_module.JobCompleteRequest(
+            should_stop=True,
+            goal_achieved=False,
+            error={"type": "infra_transient", "message": message},
+        ),
+        _authorized=True,
+        _effect_runner=_RecordingRunner(),
+    )
+
+    assert result["new_status"] == "paused"
+    (merged,) = [c.args[1] for c in database.merge_job_context.await_args_list]
+    (freeze,) = freezes
+    for error in (merged["infra_transient"]["last_error"], freeze["last_error"]):
+        assert error.startswith("x" * 470)
+        assert "9f86" not in error
+
+
+@pytest.mark.asyncio
 async def test_infra_retry_ceiling_replay_uses_journaled_entry_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

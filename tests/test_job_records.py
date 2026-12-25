@@ -436,6 +436,17 @@ class TestWriteJobRecord:
         assert kwargs["error"] == "LLM gave up"
 
     @pytest.mark.asyncio
+    async def test_a_credential_at_the_cut_does_not_leave_its_first_half(self) -> None:
+        """An error is cut at 2000 characters, and half a token matches nothing."""
+        error = "x" * 1970 + " https://oauth2:9f86d081884c7d659a2feaa0@git.local/r"
+        db = _make_record_db()
+        await write_job_record(db, _job(), status="failed", error=error, now=NOW)
+        await write_job_change_record(_job(), "failed", db=db, error=error)
+        for call in db.create_job_change_record.await_args_list:
+            assert call.kwargs["error"].startswith("x" * 1970)
+            assert "9f86" not in call.kwargs["error"]
+
+    @pytest.mark.asyncio
     async def test_completed_job_ignores_stray_error(self) -> None:
         db = _make_record_db()
         await write_job_record(

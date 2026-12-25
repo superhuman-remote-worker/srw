@@ -346,12 +346,16 @@ def test_the_error_of_a_job_comes_back_without_a_credential_in_it(as_text):
             "error_message": RAW_ERROR,
             "error_details": details,
         },
+        "last_freeze_data": {"freeze_type": "llm_outage", "error_summary": RAW_ERROR},
+        "job_outbox": {"outcome": "failed", "detail": RAW_ERROR},
     }
+    freeze = {"freeze_type": "infra_transient", "last_error": RAW_ERROR, "attempts": 2}
     context = {"instructions": "Use password: hunter2 in the demo", **records}
     source = {
         "status": "failed",
         "error_message": RAW_ERROR,
         "error_details": json.dumps(details) if as_text else details,
+        "freeze_data": json.dumps(freeze) if as_text else freeze,
         "context": json.dumps(context) if as_text else context,
         "workspace_contract": {"state": "ready"},
     }
@@ -367,6 +371,11 @@ def test_the_error_of_a_job_comes_back_without_a_credential_in_it(as_text):
     assert (json.loads(shown) if as_text else shown) == {
         **details,
         "message": SHOWN_ERROR,
+    }
+    shown = result["freeze_data"]
+    assert (json.loads(shown) if as_text else shown) == {
+        **freeze,
+        "last_error": SHOWN_ERROR,
     }
     public = json.loads(result["context"]) if as_text else result["context"]
     assert public == json.loads(json.dumps(context).replace(RAW_ERROR, SHOWN_ERROR))
