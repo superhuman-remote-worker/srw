@@ -197,7 +197,7 @@ class Gate:
                 "tags": ["family"],
                 "body": "# Shopping\n\n- [ ] Zeppelin\n- [ ] Bread\n",
                 "properties": {"due": "2027-01-02", "time": "18:30"},
-                "idempotency_key": "create-1",
+                "idempotency_key": f"{self.gate_id}-create",
             },
         )
         took = time.monotonic() - began
@@ -219,7 +219,7 @@ class Gate:
                 "tags": ["family"],
                 "body": "# Shopping\n\n- [ ] Zeppelin\n- [ ] Bread\n",
                 "properties": {"due": "2027-01-02", "time": "18:30"},
-                "idempotency_key": "create-1",
+                "idempotency_key": f"{self.gate_id}-create",
             },
         )
         self.check(
