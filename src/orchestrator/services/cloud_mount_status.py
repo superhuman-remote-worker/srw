@@ -44,8 +44,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from orchestrator.services.cloud_mount_sidecar import UNAVAILABLE_REASONS
-from shared.runtime.services.cloud_mount import UNSENT_FILES_DIR
-from shared.runtime.services.cloud_mount.pending_uploads import folder_uploads
+from shared.runtime.services.cloud_mount.pending_uploads import put_aside_entries
 
 logger = logging.getLogger(__name__)
 
@@ -141,30 +140,25 @@ def report_entries(
     return entries
 
 
-def put_aside_entries(reports: Any) -> list[dict[str, Any]]:
-    """The entries of an agent's report on files it moved into the home folder.
+async def record_files_put_aside(
+    store: Any, thread_id: str, listed: Any
+) -> bool | None:
+    """Keep what the agent of a running Session found in the home folder: the
+    whole of it, so what is not there any more goes from the thread's record.
+    What an End gave up is none of it, and stays.
 
-    Raises ``ValueError`` for a list that is empty or too long, and for an
-    entry without a place below :data:`UNSENT_FILES_DIR`.
+    True when that is news, None for an unknown thread. Raises ``ValueError``
+    for a list that cannot be one (``put_aside_entries``).
     """
-    if not isinstance(reports, list) or not 0 < len(reports) <= 64:
-        raise ValueError("folders must be a list")
-    entries = []
-    for report in reports:
-        place = report.get("kept_in") if isinstance(report, Mapping) else None
-        if (
-            not isinstance(place, str)
-            or not place.isprintable()
-            or len(place) > 320
-            or not place.startswith(f"~/{UNSENT_FILES_DIR}/")
-            or ".." in place.split("/")
-        ):
-            raise ValueError("an entry must name a place in the home folder")
-        entry = folder_uploads(
-            report.get("folder"), report.get("count"), report.get("files")
-        )
-        entries.append({**entry, "kept_in": place})
-    return entries
+    found = put_aside_entries(listed)
+    changed = await store.change_thread_cloud_uploads_lost(
+        thread_id,
+        lambda known: [
+            *(entry for entry in known if not entry.get("kept_in")),
+            *found,
+        ],
+    )
+    return None if changed is None else changed[0] != changed[1]
 
 
 def remote_status(

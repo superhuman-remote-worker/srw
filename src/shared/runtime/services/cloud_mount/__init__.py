@@ -25,11 +25,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from shared.runtime.services.cloud_mount.pending_uploads import (
+    LIST_PUT_ASIDE_SHELL,
     LIST_UPLOADS_PY,
+    UNSENT_FILES_DIR,
     UPLOADS_LOST,
     UPLOADS_WAITING,
     CloudUploadsWaiting,
     folder_uploads,
+    read_put_aside,
     read_uploads,
 )
 from shared.runtime.services.keycloak_token import KeycloakTokenClient
@@ -62,10 +65,8 @@ _UNPLANNED_DRAIN_SECONDS = 240
 #: second number of seconds: the wait must end in time to say why End refuses.
 _TERMINAL_DRAIN_SECONDS = 45
 _TERMINAL_UNMOUNT_TIMEOUT_SECONDS = 90
-#: Where, in the home folder, the files of a retired cloud folder go that were
-#: never uploaded. Outside the workspace directory, which goes into Git.
-UNSENT_FILES_DIR = "unsent-cloud-files"
-#: What a script prints for them: the folder, where they are now, how many
+#: What a script prints for files that were never uploaded and are now in
+#: ``UNSENT_FILES_DIR``: the folder, where they are, how many
 #: (missing: not counted) and which of them may not be whole, as JSON. Without
 #: a place they could not be put aside.
 _UNSENT = "__SRW_UNSENT__"
@@ -225,8 +226,9 @@ def _said_of_unsent_files(output: str) -> list[dict[str, Any]]:
 def files_not_uploaded(output: str) -> list[dict[str, Any]]:
     """What a script stopped or removed without its uploads, by folder, with the
     directory (``kept_in``) in which the home folder still has the files: it put
-    them aside after it had listed them. A folder it could not list has no names,
-    and no count if none is known."""
+    them aside after it had listed them. The list has only the files whose record
+    says that they wait; what was moved with them counts, too. A folder it could
+    not list has no names, and no count if none is known."""
     lost = read_uploads(output, UPLOADS_LOST)
     for said in _said_of_unsent_files(output):
         at = str(said.get("at") or "")
@@ -243,6 +245,8 @@ def files_not_uploaded(output: str) -> list[dict[str, Any]]:
         if entry is None:
             entry = folder_uploads(said.get("folder"), said.get("files"))
             lost.append(entry)
+        elif type(said.get("files")) is int:
+            entry["count"] = said["files"]
         entry["kept_in"] = f"~/{at[:300]}"
     return lost
 
@@ -548,6 +552,9 @@ class RcloneMountManager:
         # What End gave up, by folder (retire_existing).
         self.lost_uploads: list[dict[str, Any]] = []
         self.uploaded_folders: list[str] = []
+        #: What the home folder has of folders that are gone, whoever put it
+        #: there (``pending_uploads.put_aside_entries``). None: nobody looked.
+        self.put_aside: list[dict[str, Any]] | None = None
 
     @property
     def active(self) -> bool:
@@ -1120,9 +1127,9 @@ echo "{_OK}"
         to upload what it holds), its mount, its link under workspace/cloud
         and its state directory, rclone.conf with its credential included.
         Files it did not get to upload are put aside in the home folder, and
-        ``self.lost_uploads`` says where. A folder detached, revoked or
-        renamed since an earlier claim mounted it is then gone from the
-        workspace, not left running beside the set.
+        ``self.put_aside`` says all that is there now. A folder detached,
+        revoked or renamed since an earlier claim mounted it is then gone from
+        the workspace, not left running beside the set.
 
         Best effort at a claim (a resident that would not stop is retried at
         the next claim and at End, whose own pass is strict); True when the
@@ -1150,8 +1157,7 @@ echo "{_OK}"
                 exc_info=True,
             )
             return False
-        warn_of_unsent_files(self.thread_id, output)
-        self.lost_uploads += files_not_uploaded(output)
+        self._keep_what_was_said(output)
         if _OK not in output:
             logger.warning(
                 "rclone residents outside the planned set were not retired: "
@@ -1161,6 +1167,13 @@ echo "{_OK}"
             )
             return False
         return True
+
+    def _keep_what_was_said(self, output: str) -> None:
+        warn_of_unsent_files(self.thread_id, output)
+        self.lost_uploads += files_not_uploaded(output)
+        put_aside = read_put_aside(output)
+        if put_aside is not None:
+            self.put_aside = put_aside
 
     def _unplanned_retirement_script(
         self,
@@ -1194,7 +1207,8 @@ echo "{_OK}"
         Files the folder's rclone had not uploaded when it was stopped, or
         when it died with its Pod, are named (``UPLOADS_LOST``) and moved out
         of the directory first (``REMOVE_STATE_DIR_SHELL``), except by a
-        Delete (``put_aside``), which gives them up."""
+        Delete (``put_aside``), which gives them up. Last it says what the home
+        folder has, of this pass and of earlier ones (``LIST_PUT_ASIDE_SHELL``)."""
         base = self.workspace_backend.resolve_home_path(
             f".cache/srw/rclone/{self.thread_id}"
         )
@@ -1226,7 +1240,7 @@ drain_rounds={int(drain_rounds)}
 drain_seconds={int(_UNPLANNED_DRAIN_SECONDS)}
 SECONDS=0
 keep_waiting={"yes" if keep_waiting else "no"}
-if [ ! -d "$base" ]; then echo "{_OK}"; exit 0; fi
+{LIST_PUT_ASIDE_SHELL}if [ ! -d "$base" ]; then _srw_list_put_aside "$unsent"; echo "{_OK}"; exit 0; fi
 _srw_keep() {{
   case " $keep_names " in *" $1 "*) ;; *) return 1 ;; esac
   [ "$retire_changed" = yes ] || return 0
@@ -1361,6 +1375,7 @@ for _srw_entry in "$base"/*/; do
   _srw_keep "$_srw_name" "$_srw_entry" && continue
   _srw_retire_dir "$_srw_entry" "$_srw_name" || _srw_failed="$_srw_failed $_srw_name"
 done
+_srw_list_put_aside "$unsent"
 if [ -n "$_srw_failed" ]; then
   echo "rclone residents outside the set did not stop:$_srw_failed" >&2
 fi
@@ -2593,8 +2608,7 @@ echo "{_OK}"
             timeout=outer_timeout,
             operation=f"terminal rclone cleanup {name}",
         )
-        warn_of_unsent_files(self.thread_id, output)
-        self.lost_uploads += files_not_uploaded(output)
+        self._keep_what_was_said(output)
         waiting = read_uploads(output, UPLOADS_WAITING)
         if waiting:
             raise CloudUploadsWaiting(waiting)

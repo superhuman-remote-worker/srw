@@ -60,7 +60,10 @@ them to where you want them. `force=true` deletes the Session with them.
 A message can move such files too: the Session's next message after a detach
 stops the folder's client, gives it a short while to upload, and puts the rest
 in the same directory. The **Cloud folders** list of the running Session then
-names the files and the directory, and the next End names them again.
+names the files and the directory, and so does each End, also after a resume, as
+long as they are there. SRW looks each time a Session attaches to its workspace,
+so a directory that you have emptied leaves the list at the latest after an End
+and a resume.
 
 ## Access levels
 

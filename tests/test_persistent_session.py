@@ -2128,8 +2128,10 @@ class TestStatelessCloudMountClaimSetup:
         assert "ENOTCONN" in session.cloud_mount_error
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("way", ("mounts", "mount_fails", "no_folder_left"))
-    async def test_setup_keeps_what_a_detached_folder_did_not_upload(self, way):
+    @pytest.mark.parametrize(
+        "way", ("mounts", "mount_fails", "no_folder_left", "sidecar", "not_known")
+    )
+    async def test_setup_keeps_what_the_home_folder_has(self, way):
         """The attach says it in the Session, also when no folder came up."""
         aside = [
             {
@@ -2142,22 +2144,20 @@ class TestStatelessCloudMountClaimSetup:
         session = _make_session(
             workspace_manager=SimpleNamespace(path="/workspace", backend=MagicMock())
         )
-        assert session.cloud_files_put_aside == []
-        manager = MagicMock(mounts=[], lost_uploads=[*aside, {"folder": "elsewhere"}])
+        assert session.cloud_files_put_aside is None
+        manager = MagicMock(mounts=[], put_aside=None if way == "not_known" else aside)
         manager.start_all = AsyncMock(
             side_effect=RuntimeError("no mount") if way == "mount_fails" else None
         )
 
-        with patch(
-            "shared.runtime.services.cloud_mount.RcloneMountManager",
-            return_value=manager,
-        ):
-            await session._setup_cloud_mount(
-                None if way == "no_folder_left" else {"driver": "rclone", "mounts": []}
-            )
+        name = "RcloneMountManager"
+        cfg = {"driver": "rclone", "mounts": []}
+        if way == "sidecar":
+            name, cfg = "sidecar.SidecarMountWatcher", {**cfg, "delivery": "sidecar"}
+        with patch(f"shared.runtime.services.cloud_mount.{name}", return_value=manager):
+            await session._setup_cloud_mount(None if way == "no_folder_left" else cfg)
 
-        # Only what has a place: the rest is in the log.
-        assert session.cloud_files_put_aside == aside
+        assert session.cloud_files_put_aside == (None if way == "not_known" else aside)
 
     @pytest.mark.asyncio
     async def test_exactly_rolled_back_optional_mount_degrades_stateless_setup(self):

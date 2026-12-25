@@ -172,6 +172,48 @@ async def test_mounted_folders_are_linked_and_reported():
     assert not any(_runs_rclone(c) for c in workspace.commands)
 
 
+@pytest.mark.parametrize("shell", ("sh", "bash"))
+def test_a_claim_on_sidecar_folders_says_what_the_home_folder_has(tmp_path, shell):
+    """Files of a client from before the sidecars, or of an earlier Pod."""
+    import subprocess
+
+    class _Local:
+        def exec_claim_resource(self, command, *, timeout, operation):
+            return subprocess.run(
+                [shell, "-c", command],
+                env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=True,
+            ).stdout
+
+    def look():
+        watcher = SidecarMountWatcher(
+            thread_id="t1",
+            cloud_cfg=_cfg("project"),
+            workspace_backend=_Local(),
+            workspace_root=str(tmp_path / "workspace"),
+        )
+        assert watcher.put_aside is None
+        watcher._install_workspace_links()
+        return watcher.put_aside
+
+    assert look() == []
+    place = tmp_path / "unsent-cloud-files/docs-20261225T010000Z"
+    place.mkdir(parents=True)
+    (place / "it's.txt").touch()
+    assert look() == [
+        {
+            "folder": "docs",
+            "count": 1,
+            "files": ["it's.txt"],
+            "kept_in": "~/unsent-cloud-files/docs-20261225T010000Z",
+        }
+    ]
+    assert (tmp_path / "workspace/cloud").is_symlink()
+
+
 @pytest.mark.asyncio
 async def test_a_folder_that_did_not_mount_never_fails_the_attach():
     workspace = _Workspace(["project", "home", "gone"])
@@ -454,6 +496,8 @@ async def test_stateless_end_flushes_sidecar_folders_and_proves_no_workspace_rcl
             _terminal_thread(), terminal_token=9, cloud_mount_cfg=_cfg("project")
         )
     assert proof.rclone_mounts == 0 and proof.rclone_processes == 0
+    # It did not say what the home folder has: that is not nothing.
+    assert proof.put_aside is None
     assert any("/srw/cloud-control/drain" in c for c in workspace.terminal)
     assert not any(_runs_rclone(c) for c in workspace.terminal)
     # A session from before the deploy may keep in-workspace rclone
@@ -483,16 +527,20 @@ async def test_an_end_names_the_files_of_an_old_client_that_it_puts_aside():
     workspace.live = {"project"}
     workspace.verify_terminal_claim_resources_retired = MagicMock(return_value="")
     workspace.retire = MagicMock()
+    kept = {**listed, "kept_in": f"~/{place}"}
+    before = {**kept, "kept_in": "~/unsent-cloud-files/docs-20261224T010000Z"}
     workspace.stale_rclone = (
         f"__SRW_RCLONE_UPLOADS_LOST__ {json.dumps(listed)}\n"
         f'__SRW_UNSENT__ {{"folder": "docs", "at": "{place}", "files": 1}}\n'
+        f"__SRW_PUT_ASIDE__ {json.dumps([before, kept])}\n"
     )
     with patch.object(retirement, "_build_terminal_backend", return_value=workspace):
         proof = await retirement.retire_stateless_workspace_residents(
             _terminal_thread(), terminal_token=9, cloud_mount_cfg=_cfg("project")
         )
 
-    assert proof.lost_uploads == ({**listed, "kept_in": f"~/{place}"},)
+    assert proof.lost_uploads == (kept,)
+    assert proof.put_aside == (before, kept)
     assert proof.uploaded_folders == ("project",)
 
 
@@ -953,6 +1001,7 @@ def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
 
     from orchestrator.services import stateless_session_retirement as retirement
     from shared.runtime.services.cloud_mount import files_not_uploaded
+    from shared.runtime.services.cloud_mount.pending_uploads import read_put_aside
     from tests.cloud_mount import test_rclone_unsent_files as unsent
 
     thread = "33333333-3333-4333-8333-333333333333"
@@ -997,14 +1046,14 @@ def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
     said = clean_up()
     ((name, files),) = unsent.aside(tmp_path).items()
     # The End names them, and where they are.
-    assert files_not_uploaded(said) == [
-        {
-            "folder": "docs",
-            "count": None if missing == "python3" else 1,
-            "files": [] if missing == "python3" else ["draft.odt"],
-            "kept_in": f"~/unsent-cloud-files/{name}",
-        }
-    ]
+    kept = {
+        "folder": "docs",
+        "count": None if missing == "python3" else 1,
+        "files": [] if missing == "python3" else ["draft.odt"],
+        "kept_in": f"~/unsent-cloud-files/{name}",
+    }
+    assert files_not_uploaded(said) == [kept]
+    assert read_put_aside(said) == (None if missing == "python3" else [kept])
     if missing == "python3":
         assert b"only here" in files.values() and len(files) == 4
     else:
@@ -1014,6 +1063,10 @@ def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
     if missing:
         return
 
+    # The next one says what is there, whoever moved it.
+    said = clean_up()
+    assert (files_not_uploaded(said), read_put_aside(said)) == ([], [kept])
+
     # A Delete gives the files up with the rest of the home folder.
     before = unsent.aside(tmp_path)
     unsent.cached(base / "docs", "more.odt", dirty=True)
@@ -1022,6 +1075,7 @@ def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
     assert files_not_uploaded(said) == [
         {"folder": "docs", "count": 1, "files": ["more.odt"]}
     ]
+    assert read_put_aside(said) is None
     assert unsent.aside(tmp_path) == before
 
 

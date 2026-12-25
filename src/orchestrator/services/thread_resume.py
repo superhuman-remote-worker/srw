@@ -57,7 +57,7 @@ from orchestrator.services.thread_retirement import (
     CLOUD_UPLOADS_LOST_KEY,
     ThreadRetirementOperations,
     cloud_uploads_pending,
-    forget_lost_uploads,
+    forget_given_up_uploads,
 )
 from orchestrator.services.vm_thread_initial import (
     session_vm_failed_message,
@@ -682,7 +682,9 @@ async def resume_thread(
                         ),
                     )
                 if uploads_were_said:
-                    await forget_lost_uploads(postgres_db, thread_id, logger)
+                    await forget_given_up_uploads(
+                        postgres_db, thread_id, locked_metadata, logger
+                    )
                 thread = await postgres_db.get_thread(thread_id) or locked_thread
                 metadata = thread_metadata_object(thread)
         except SavedVolumeUnproven as exc:

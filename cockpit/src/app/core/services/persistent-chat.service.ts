@@ -3680,9 +3680,8 @@ export class PersistentChatService {
         this.cloudFoldersProtected.set(folders.protected);
         const ended = thread.status === 'ended';
         this.cloudUploadsLost.set(ended ? cloudUploadsLost(thread.metadata) : []);
-        // What an event said stays: this read can be older than its record.
-        this.cloudFilesPutAside.update((known) =>
-          ended ? [] : cloudFilesPutAside(thread.metadata?.cloud_uploads_lost?.folders, known),
+        this.cloudFilesPutAside.set(
+          ended ? [] : cloudFilesPutAside(thread.metadata?.cloud_uploads_lost?.folders),
         );
         if (this._protectedCloud()) {
           void this.refreshCloudDiffCount();
@@ -10145,9 +10144,9 @@ export class PersistentChatService {
       }
 
       case 'cloud_mount.files_put_aside': {
-        // A message stopped the client of a folder that was detached: what it
-        // had not uploaded is in the home folder, and nothing uploads it.
-        this.cloudFilesPutAside.update((known) => cloudFilesPutAside(params['folders'], known));
+        // What the home folder has of folders that were detached has changed: a
+        // message moved files there, or the person has taken them.
+        this.cloudFilesPutAside.set(cloudFilesPutAside(params['folders']));
         break;
       }
 

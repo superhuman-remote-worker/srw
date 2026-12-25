@@ -1860,13 +1860,24 @@ class TestGetThreadWorkspace:
         }
 
     @pytest.mark.asyncio
-    async def test_reports_the_files_a_detached_cloud_folder_left(self, client):
+    async def test_reports_the_files_that_the_home_folder_has(self, client):
         folders = [{"folder": "docs", "count": 1, "files": ["a"], "kept_in": "~/x"}]
+        answer = MagicMock(status_code=200)
         with patch.object(client, "_client", AsyncMock()) as mock_http:
-            mock_http.post = AsyncMock(return_value=MagicMock(status_code=200))
-            assert await client.report_cloud_files_put_aside("tid-1", folders=folders)
+            mock_http.post = AsyncMock(return_value=answer)
+
+            async def report():
+                return await client.report_cloud_files_put_aside(
+                    "tid-1", folders=folders
+                )
+
+            for changed in (True, False):
+                answer.json.return_value = {"ok": True, "changed": changed}
+                assert await report() is changed
+            answer.status_code = 404
+            assert await report() is None
             mock_http.post.side_effect = RuntimeError("down")
-            assert not await client.report_cloud_files_put_aside("tid-1", folders=[])
+            assert await report() is None
         url, kwargs = mock_http.post.await_args_list[0]
         assert url == (
             "http://localhost:8085/api/agents/threads/tid-1/cloud-files-put-aside",

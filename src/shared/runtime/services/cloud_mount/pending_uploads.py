@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
+from collections.abc import Mapping
 from typing import Any
 
 #: One line per folder: the marker, a space, a JSON object
@@ -19,8 +21,20 @@ from typing import Any
 UPLOADS_WAITING = "__SRW_RCLONE_UPLOADS_WAITING__"
 UPLOADS_LOST = "__SRW_RCLONE_UPLOADS_LOST__"
 
+#: One line for the whole of :data:`UNSENT_FILES_DIR`: the marker, a space, a
+#: JSON list of ``{folder, count, files, kept_in}``. No line: nobody could look.
+PUT_ASIDE = "__SRW_PUT_ASIDE__"
+
+#: Where, in the home folder, the files of a retired cloud folder go that were
+#: never uploaded. Outside the workspace directory, which goes into Git.
+UNSENT_FILES_DIR = "unsent-cloud-files"
+
 #: Names listed per folder; ``count`` is always the whole number.
 LISTED_FILES = 100
+#: Characters kept of a name.
+_NAME_LENGTH = 400
+#: Directories listed, the newest ones.
+_LISTED_PLACES = 64
 
 _LINE = re.compile(
     rf"^({re.escape(UPLOADS_WAITING)}|{re.escape(UPLOADS_LOST)}) (\{{.*\}})$",
@@ -53,17 +67,61 @@ try:
             if prefix != "/" and inside.startswith(prefix):
                 inside = inside[len(prefix):]
             if len(files) < {LISTED_FILES}:
-                files.append(inside[:400])
+                files.append(inside[:{_NAME_LENGTH}])
 except OSError:
     count = None
 if count != 0:
     print(marker, json.dumps(dict(folder=folder, count=count, files=files)))
 """
 
+#: ``python3 -c … <the home folder's UNSENT_FILES_DIR>``. A directory counts as
+#: long as it has a file. ``…-cache`` is a client's whole cache: nobody knows
+#: which of its files were not uploaded.
+_LIST_PUT_ASIDE_PY = rf"""
+import json, os, re, sys
+root = sys.argv[1]
+places = []
+for name in os.listdir(root):
+    match = re.fullmatch(r"(.+?)-(\d{{8}}T\d{{6}}Z(?:-\d+)?)(-cache)?", name)
+    place = os.path.join(root, name)
+    if match and name.isprintable() and os.path.isdir(place) and not os.path.islink(place):
+        places.append((match[2], name, match[1], match[3]))
+def failed(error):
+    raise error
+found = []
+for _, name, folder, cache in sorted(places, key=lambda place: place[:2])[-{_LISTED_PLACES}:]:
+    place = os.path.join(root, name)
+    files, count = [], 0
+    try:
+        for where, folders, names in os.walk(place, onerror=failed):
+            folders.sort()
+            for file in sorted(names):
+                count += 1
+                if not cache and len(files) < {LISTED_FILES}:
+                    files.append(os.path.relpath(os.path.join(where, file), place)[:{_NAME_LENGTH}])
+    except OSError:
+        count = None
+    if count != 0:
+        found.append(dict(folder=folder, count=None if cache else count, files=files,
+                          kept_in="~/{UNSENT_FILES_DIR}/" + name))
+print("{PUT_ASIDE}", json.dumps(found))
+"""
+#: Says what the home folder has (:data:`PUT_ASIDE`): whoever moved the files,
+#: and until the person has taken them. ``$1``: its UNSENT_FILES_DIR; empty for
+#: a Delete, which nobody asks. For ``sh`` too. Never fails, and says nothing when
+#: it cannot look: that is not the same as an empty directory.
+LIST_PUT_ASIDE_SHELL = f"""_srw_list_put_aside() {{
+  if [ -z "$1" ] || [ -L "$1" ]; then return 0; fi
+  if [ ! -e "$1" ]; then echo '{PUT_ASIDE} []'; return 0; fi
+  timeout 10 python3 -c {shlex.quote(_LIST_PUT_ASIDE_PY)} "$1" 2>/dev/null || true
+}}
+"""
+
 
 def _as_text(name: Any) -> str:
     """A name that can be sent and stored: a file's name can be any bytes."""
-    return str(name).encode("utf-8", "replace").decode().replace("\0", "?")
+    text = str(name)[:_NAME_LENGTH].encode("utf-8", "replace").decode()
+    return text.replace("\0", "?")
 
 
 def folder_uploads(folder: Any, count: Any, files: Any = None) -> dict[str, Any]:
@@ -96,6 +154,44 @@ def read_uploads(output: Any, marker: str) -> list[dict[str, Any]]:
     return found
 
 
+def put_aside_entries(listed: Any) -> list[dict[str, Any]]:
+    """What the home folder has, as the thread's record carries it.
+
+    Raises ``ValueError`` for a list that is too long, and for an entry
+    without a place below :data:`UNSENT_FILES_DIR`.
+    """
+    if not isinstance(listed, list) or len(listed) > _LISTED_PLACES:
+        raise ValueError("folders must be a list")
+    entries = []
+    for entry in listed:
+        place = entry.get("kept_in") if isinstance(entry, Mapping) else None
+        if (
+            not isinstance(place, str)
+            or not place.isprintable()
+            or len(place) > 320
+            or not place.startswith(f"~/{UNSENT_FILES_DIR}/")
+            or ".." in place.split("/")
+        ):
+            raise ValueError("an entry must name a place in the home folder")
+        uploads = folder_uploads(
+            entry.get("folder"), entry.get("count"), entry.get("files")
+        )
+        entries.append({**uploads, "kept_in": place})
+    return entries
+
+
+def read_put_aside(output: Any) -> list[dict[str, Any]] | None:
+    """What :data:`LIST_PUT_ASIDE_SHELL` said the home folder has; None when it
+    said nothing."""
+    for line in reversed(str(output or "").splitlines()):
+        if line.startswith(f"{PUT_ASIDE} "):
+            try:
+                return put_aside_entries(json.loads(line[len(PUT_ASIDE) :]))
+            except ValueError:
+                return None
+    return None
+
+
 class CloudUploadsWaiting(RuntimeError):
     """End must wait: files written to a cloud folder are not uploaded yet."""
 
@@ -112,10 +208,14 @@ class CloudUploadsWaiting(RuntimeError):
 
 __all__ = [
     "LISTED_FILES",
+    "LIST_PUT_ASIDE_SHELL",
     "LIST_UPLOADS_PY",
+    "UNSENT_FILES_DIR",
     "UPLOADS_LOST",
     "UPLOADS_WAITING",
     "CloudUploadsWaiting",
     "folder_uploads",
+    "put_aside_entries",
+    "read_put_aside",
     "read_uploads",
 ]

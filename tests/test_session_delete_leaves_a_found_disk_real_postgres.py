@@ -36,6 +36,7 @@ from orchestrator.services import (
 )
 from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services import vm_thread_legacy_absence as legacy
+from orchestrator.services.cloud_mount_status import record_files_put_aside
 from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from tests.test_kept_disk_survives_failed_creation_real_postgres import (
     Session,
@@ -419,11 +420,11 @@ async def test_a_delete_asks_for_files_that_a_message_put_aside(db, monkeypatch,
     session, _before = await _home(db, monkeypatch)
     place = "~/unsent-cloud-files/old-20261225T010000Z"
     entry = {"folder": "old", "count": 1, "files": ["draft.odt"], "kept_in": place}
-    assert await db.add_thread_cloud_files_put_aside(session.owner, [entry])
+    assert await record_files_put_aside(db, session.owner, [entry])
+    # An End takes nothing along, so it does not ask. It says where they are.
+    ended_with = {"status": "ended", "lost_uploads": [entry]}
     if ended:
-        # An End takes nothing along, so it does not ask.
-        ended_with = await session.flow(permanent=False, force=False)
-        assert ended_with["status"] == "ended"
+        assert await session.flow(permanent=False, force=False) == ended_with
 
     for _ in range(2):
         message = await session.refused(409, "cloud_uploads_pending", force=False)
@@ -431,9 +432,10 @@ async def test_a_delete_asks_for_files_that_a_message_put_aside(db, monkeypatch,
     assert session.disk_uid is not None
 
     if not ended:
-        ended_with = await session.flow(permanent=False, force=False)
-        assert ended_with["status"] == "ended"
-    assert await session.flow() == DELETED
+        assert await session.flow(permanent=False, force=False) == ended_with
+    # The place went with the disk.
+    named = {key: said for key, said in entry.items() if key != "kept_in"}
+    assert await session.flow() == {**DELETED, "lost_uploads": [named]}
     assert session.disk_uid is None
 
 

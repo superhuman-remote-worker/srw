@@ -59,9 +59,11 @@ class ShellRetirementUnavailable(RuntimeError):
     """The exact authoritative workspace cannot acknowledge retirement.
 
     ``lost_uploads`` is what the proof would have named: the folders that this
-    try stopped are gone, so the next one does not see them."""
+    try stopped are gone, so the next one does not see them. ``put_aside`` as
+    in the proof."""
 
     lost_uploads: tuple[dict[str, Any], ...] = ()
+    put_aside: tuple[dict[str, Any], ...] | None = None
 
 
 class UploadsUnanswered(RuntimeError):
@@ -105,6 +107,10 @@ class ResidentRetirementProof:
     lost_uploads: tuple[dict[str, Any], ...] = ()
     #: The folders that had nothing left to upload.
     uploaded_folders: tuple[str, ...] = ()
+    #: What the home folder has of folders that are gone, of this End and of
+    #: earlier passes (``pending_uploads.put_aside_entries``). None: it did not
+    #: say, or a Delete takes it.
+    put_aside: tuple[dict[str, Any], ...] | None = None
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -363,14 +369,15 @@ def _sidecar_stale_rclone_cleanup_command(
     a sidecar Pod's workspace starts an rclone (an unprotected one has no
     /dev/fuse), so a process of the thread is a refusal, never removed.
     Files that session's rclone never uploaded are named and put aside, as at
-    every other pass that retires a folder (``REMOVE_STATE_DIR_SHELL``); a
-    Delete only names them."""
+    every other pass that retires a folder (``REMOVE_STATE_DIR_SHELL``), and it
+    says what the home folder has then; a Delete only names them."""
 
     from shared.runtime.services.cloud_mount import (
         REMOVE_STATE_DIR_SHELL,
         UNSENT_FILES_DIR,
     )
     from shared.runtime.services.cloud_mount.pending_uploads import (
+        LIST_PUT_ASIDE_SHELL,
         LIST_UPLOADS_PY,
         UPLOADS_LOST,
     )
@@ -378,7 +385,7 @@ def _sidecar_stale_rclone_cleanup_command(
     thread = shlex.quote(str(UUID(str(thread_id))))
     unsent = f'"$HOME/{UNSENT_FILES_DIR}"' if put_aside else '""'
     return f"""set -eu
-{REMOVE_STATE_DIR_SHELL}
+{REMOVE_STATE_DIR_SHELL}{LIST_PUT_ASIDE_SHELL}
 _srw_thread={thread}
 _srw_rclone_base="$HOME/.cache/srw/rclone/$_srw_thread"
 for _srw_cmdline in /proc/[0-9]*/cmdline; do
@@ -409,6 +416,7 @@ for _srw_entry in "$_srw_rclone_base"/*/; do
   if [ -d "$_srw_entry" ]; then _srw_left=yes; fi
 done
 if [ -z "$_srw_left" ]; then rm -rf -- "$_srw_rclone_base"; fi
+_srw_list_put_aside {unsent}
 echo '{SIDECAR_RCLONE_ZERO_MARKER}'
 """
 
@@ -591,6 +599,7 @@ async def retire_stateless_workspace_residents(
     )
     from shared.runtime.services.cloud_mount.pending_uploads import (
         CloudUploadsWaiting,
+        read_put_aside,
     )
     from shared.runtime.services.cloud_mount.sidecar import SidecarMountWatcher
     from shared.runtime.services.cloud_overlay import OverlayMountManager
@@ -602,6 +611,7 @@ async def retire_stateless_workspace_residents(
     counters: dict[str, int] = {}
     lost_uploads: list[dict[str, Any]] = []
     uploaded_folders: list[str] = []
+    put_aside_now: list[dict[str, Any]] | None = None
     try:
         await asyncio.to_thread(
             backend.exec_terminal_claim_resource,
@@ -657,6 +667,7 @@ async def retire_stateless_workspace_residents(
             )
             warn_of_unsent_files(authority.thread_id, str(cleared or ""))
             lost_uploads += files_not_uploaded(str(cleared or ""))
+            put_aside_now = read_put_aside(cleared)
             if SIDECAR_RCLONE_ZERO_MARKER not in str(cleared or ""):
                 raise ShellRetirementUnavailable(
                     "stale in-workspace rclone state was not cleared"
@@ -685,6 +696,7 @@ async def retire_stateless_workspace_residents(
                 )
             finally:
                 lost_uploads += mount_manager.lost_uploads
+                put_aside_now = mount_manager.put_aside
             uploaded_folders += mount_manager.uploaded_folders
         await asyncio.to_thread(
             backend.exec_terminal_claim_resource,
@@ -704,6 +716,8 @@ async def retire_stateless_workspace_residents(
             )
         )
         refusal.lost_uploads = tuple(lost_uploads)
+        if put_aside_now is not None:
+            refusal.put_aside = tuple(put_aside_now)
         raise refusal from exc
     finally:
         try:
@@ -714,6 +728,7 @@ async def retire_stateless_workspace_residents(
         authority=authority,
         lost_uploads=tuple(lost_uploads),
         uploaded_folders=tuple(uploaded_folders),
+        put_aside=None if put_aside_now is None else tuple(put_aside_now),
         **counters,
     )
 

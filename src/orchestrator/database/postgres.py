@@ -18296,7 +18296,6 @@ class PostgresDB:
             "cloud_outbox",
             "cloud_mount_delivered",
             "cloud_mount_names",
-            "cloud_uploads_lost",
         }
     )
 
@@ -18305,10 +18304,9 @@ class PostgresDB:
     ) -> bool:
         """Set top-level ``threads.metadata`` keys of a session's cloud
         folders (main cloud slices 3 and 6.1): ``cloud_mount_rule``,
-        ``cloud_outbox``, ``cloud_mount_delivered``, ``cloud_mount_names``
-        and ``cloud_uploads_lost`` (the files that were not uploaded; see
-        :meth:`add_thread_cloud_files_put_aside`), each replaced whole. Any
-        other key is refused.
+        ``cloud_outbox``, ``cloud_mount_delivered`` and ``cloud_mount_names``,
+        each replaced whole. Any other key is refused
+        (``cloud_uploads_lost`` has :meth:`change_thread_cloud_uploads_lost`).
 
         Returns True if the thread was updated, False if not found.
         """
@@ -18330,40 +18328,50 @@ class PostgresDB:
             )
         return result == "UPDATE 1"
 
-    async def add_thread_cloud_files_put_aside(
-        self, thread_id: str, folders: List[Dict[str, Any]]
-    ) -> bool:
-        """Add the files a running session has in its home folder, of cloud
-        folders that were detached, to ``metadata.cloud_uploads_lost``: one
-        entry for each place (``kept_in``), whoever reports it again. The next
-        End adds its own, and a Resume after it drops them.
+    async def change_thread_cloud_uploads_lost(
+        self,
+        thread_id: str,
+        change: Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]],
+    ) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
+        """Change ``metadata.cloud_uploads_lost``, the files of a session that
+        were not uploaded: ``change`` gets its entries and returns the new ones.
+        A report of the agent and an End can meet, so it happens under the row's
+        lock and neither drops what the other wrote.
 
-        Returns True if the thread was updated, False if not found.
+        Returns the entries before and after, None if the thread is not found.
         """
         import json as json_module
 
         try:
             uuid_val = UUID(thread_id)
         except ValueError:
-            return False
-        async with self.acquire() as conn:
-            result = await conn.execute(
-                "UPDATE threads SET metadata = jsonb_set("
-                "  COALESCE(metadata, '{}'::jsonb), '{cloud_uploads_lost}', "
-                "  jsonb_build_object('at', $3::text, 'folders', "
-                "    COALESCE(metadata->'cloud_uploads_lost'->'folders', '[]') "
-                "    || (SELECT COALESCE(jsonb_agg(entry), '[]') "
-                "          FROM jsonb_array_elements($2::jsonb) entry "
-                "         WHERE NOT COALESCE("
-                "           metadata->'cloud_uploads_lost'->'folders', '[]') "
-                "           @> jsonb_build_array(jsonb_build_object("
-                "                'kept_in', entry->'kept_in'))))"
-                ") WHERE id = $1",
+            return None
+        async with self.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT metadata->'cloud_uploads_lost'->'folders' AS folders "
+                "FROM threads WHERE id = $1 FOR NO KEY UPDATE",
                 uuid_val,
-                json_module.dumps(folders),
-                datetime.now(timezone.utc).isoformat(),
             )
-        return result == "UPDATE 1"
+            if row is None:
+                return None
+            known = row["folders"]
+            if isinstance(known, str):
+                known = json_module.loads(known)
+            before = known if isinstance(known, list) else []
+            after = change(list(before))
+            if after != before:
+                record = {
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "folders": after,
+                }
+                await conn.execute(
+                    "UPDATE threads SET metadata = "
+                    "(COALESCE(metadata, '{}'::jsonb) - 'cloud_uploads_lost') "
+                    "|| $2::jsonb WHERE id = $1",
+                    uuid_val,
+                    json_module.dumps({"cloud_uploads_lost": record} if after else {}),
+                )
+        return before, after
 
     async def merge_thread_cloud_mount_status(
         self,

@@ -792,8 +792,10 @@ If the log says `the unsent files of the cloud folder "…" cannot be put aside`
 not even that directory could be renamed. Nothing was removed, and End answers
 503. Make the home folder writable and end the session again.
 
-Delete the directory when nobody needs it any more. A permanent Delete of the
-session removes it with everything else.
+Delete the directory when nobody needs it any more. **Cloud folders** names it as
+long as it has files; SRW looks when the session attaches to its workspace, at the
+latest after an end and a resume. A permanent Delete of the session removes it
+with everything else, and asks first.
 
 ## The workspace pod of an ended session stays
 

@@ -30,6 +30,7 @@ from shared.runtime.services.cloud_mount import RcloneMountManager
 from shared.runtime.services.cloud_mount.pending_uploads import (
     UPLOADS_LOST,
     CloudUploadsWaiting,
+    folder_uploads,
     read_uploads,
 )
 from tests.cloud_mount import test_rclone_mount_manager as r
@@ -264,27 +265,129 @@ async def test_the_answer_of_an_end_says_where_the_files_are_now(folder, way):
     assert manager.lost_uploads == [entry]
 
 
-@pytest.mark.asyncio
-async def test_a_claim_holds_where_the_files_are_now(folder):
-    """What the agent says in the Session, and says once."""
-    cached(folder.base, "draft.odt", dirty=True)
-    cached(folder.base, "read.pdf", dirty=False)
-    manager = folder.manager(folder.claiming)
+def in_the_home_folder(name: str, *files: str, count: int | None = 0) -> dict:
+    """What a claim or an End says of one directory that is there."""
+    return {
+        "folder": "docs",
+        "count": len(files) if count == 0 else count,
+        "files": list(files),
+        "kept_in": f"~/unsent-cloud-files/{name}",
+    }
 
-    assert manager.retire_unplanned_sync([]) is True
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ("end", "claim"))
+async def test_each_claim_and_end_says_what_the_home_folder_has(folder, way):
+    """Whoever moved the files, and as long as the person leaves them there."""
+
+    async def look():
+        if way == "end":
+            manager = folder.manager(folder.terminal)
+            await manager.retire_existing()
+        else:
+            manager = folder.manager(folder.claiming)
+            assert manager.retire_unplanned_sync([]) is True
+        return manager
+
+    assert (await look()).put_aside == []
+
+    # One that is not uploaded, one that is, and two whose record is no help.
+    folder.base.mkdir()
+    cached(folder.base, "sub/draft.odt", dirty=True)
+    cached(folder.base, "read.pdf", dirty=False)
+    for name, record in (("broken.txt", "{"), ("none.txt", None)):
+        file = cached(folder.base, name, dirty=True)
+        path = Path(str(file).replace("/vfs/", "/vfsMeta/"))
+        path.write_text(record) if record else path.unlink()
+    manager = await look()
 
     (name,) = aside(folder.home)
-    assert manager.lost_uploads == [
-        {
-            "folder": "docs",
-            "count": 1,
-            "files": ["draft.odt"],
-            "kept_in": f"~/unsent-cloud-files/{name}",
-        }
+    kept = in_the_home_folder(name, "broken.txt", "none.txt", "sub/draft.odt")
+    assert manager.put_aside == [kept]
+    # The next one moved nothing, and says it again.
+    again = await look()
+    assert (again.lost_uploads, again.put_aside) == ([], [kept])
+
+    # The person takes one file, and then the rest.
+    place = folder.home / "unsent-cloud-files" / name
+    (place / "none.txt").unlink()
+    assert (await look()).put_aside == [
+        in_the_home_folder(name, "broken.txt", "sub/draft.odt")
     ]
-    again = folder.manager(folder.claiming)
-    assert again.retire_unplanned_sync([]) is True
-    assert again.lost_uploads == []
+    for file in ("broken.txt", "sub/draft.odt"):
+        (place / file).unlink()
+    assert (await look()).put_aside == []
+
+
+@pytest.mark.asyncio
+async def test_only_directories_that_were_put_aside_are_said(folder):
+    root = folder.home / "unsent-cloud-files"
+    for place in (
+        "docs-20261225T020000Z",
+        "docs-20261225T010000Z-2",
+        "my-docs-20261225T030000Z",
+        "docs-20261225T040000Z-cache/vfs-cache/vfs",
+        "notes of a person",
+        "a\tb-20261225T090000Z",
+    ):
+        (root / place).mkdir(parents=True)
+        (root / place / "a.txt").write_text("a")
+    (root / "docs-20261225T050000Z").write_text("a file")
+    (root / "docs-20261225T060000Z").symlink_to(folder.home)
+    os.mkdir(root / "docs-20261225T070000Z")
+    many = root / "docs-20261225T080000Z"
+    many.mkdir()
+    for number in range(120):
+        (many / f"{number:03}").touch()
+
+    manager = folder.manager(folder.claiming)
+    assert manager.retire_unplanned_sync([]) is True
+
+    assert manager.put_aside == [
+        in_the_home_folder("docs-20261225T010000Z-2", "a.txt"),
+        in_the_home_folder("docs-20261225T020000Z", "a.txt"),
+        {
+            **in_the_home_folder("my-docs-20261225T030000Z", "a.txt"),
+            "folder": "my-docs",
+        },
+        # Which of them were not uploaded is not known.
+        in_the_home_folder("docs-20261225T040000Z-cache", count=None),
+        in_the_home_folder(
+            "docs-20261225T080000Z", *(f"{n:03}" for n in range(100)), count=120
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ("no_python", "a_link", "a_delete"))
+async def test_a_look_that_fails_says_nothing_of_the_home_folder(folder, why):
+    """Nothing is not the same as an empty home folder."""
+    (folder.home / "elsewhere").mkdir()
+    if why == "a_link":
+        (folder.home / "unsent-cloud-files").symlink_to("elsewhere")
+    else:
+        place = folder.home / "unsent-cloud-files/docs-20261225T010000Z"
+        place.mkdir(parents=True)
+        (place / "a.txt").write_text("a")
+    if why == "no_python":
+        folder.without("python3")
+    manager = folder.manager(folder.terminal)
+
+    await manager.retire_existing(
+        abandon_uploads=why == "a_delete", put_aside=why != "a_delete"
+    )
+
+    assert manager.put_aside is None
+
+
+def test_every_file_that_was_moved_counts():
+    """The list knows only the files whose record says that they wait."""
+    listed = {"folder": "docs", "count": 1, "files": ["draft.odt"]}
+    moved = {"folder": "docs", "at": "unsent-cloud-files/docs-1", "files": 2}
+    output = f"{UPLOADS_LOST} {json.dumps(listed)}\n__SRW_UNSENT__ {json.dumps(moved)}"
+    assert cloud_mount.files_not_uploaded(output) == [
+        in_the_home_folder("docs-1", "draft.odt", count=2)
+    ]
 
 
 def test_a_name_that_is_no_text_can_be_stored():
@@ -293,6 +396,11 @@ def test_a_name_that_is_no_text_can_be_stored():
     assert read_uploads(f"{UPLOADS_LOST} {line}", UPLOADS_LOST) == [
         {"folder": "docs", "count": 2, "files": ["a?.txt", "b?"]}
     ]
+
+
+def test_a_name_has_a_length():
+    entry = folder_uploads("f" * 500, 1, ["n" * 500])
+    assert entry == {"folder": "f" * 400, "count": 1, "files": ["n" * 400]}
 
 
 @pytest.mark.asyncio

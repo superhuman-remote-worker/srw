@@ -283,13 +283,6 @@ def _remote_cloud_folders(
     return mounted, unavailable
 
 
-def _put_aside_by(manager: Any) -> list[dict[str, Any]]:
-    """The files the manager moved into the home folder, by folder. What it
-    could not move is in the log alone: there is no place to name."""
-    lost = getattr(manager, "lost_uploads", None)
-    return [e for e in lost if e.get("kept_in")] if isinstance(lost, list) else []
-
-
 def _config_with_cloud_folders(
     config: Any,
     mounted: list[dict[str, Any]],
@@ -485,9 +478,9 @@ class PersistentSession:
     # Lazy rclone cloud mounts (initialized from cloud_mount payload)
     cloud_mount_manager: Optional[Any] = None
     cloud_mount_error: Optional[str] = None
-    # What the setup moved out of detached folders into the home folder
-    # (``pending_uploads.folder_uploads`` with ``kept_in``).
-    cloud_files_put_aside: List[Dict[str, Any]] = field(default_factory=list)
+    # What the home folder has of detached folders, of this setup and of
+    # earlier ones (``pending_uploads.put_aside_entries``). None: not looked.
+    cloud_files_put_aside: Optional[List[Dict[str, Any]]] = None
     # The watcher of a Pod's sidecar folders (D7), kept for reporting their
     # state even when no cloud manager is active.
     sidecar_mount_watcher: Optional[Any] = None
@@ -1420,7 +1413,7 @@ class PersistentSession:
                 raise
             return
         finally:
-            self.cloud_files_put_aside = _put_aside_by(manager)
+            self.cloud_files_put_aside = getattr(manager, "put_aside", None)
 
         if not cloud_mount_cfg.get("protected"):
             self.config = _config_with_cloud_folders(
@@ -1451,7 +1444,7 @@ class PersistentSession:
                 workspace_root=self.workspace_manager.path,
             )
             await asyncio.to_thread(manager.retire_unplanned_sync, [])
-            self.cloud_files_put_aside = _put_aside_by(manager)
+            self.cloud_files_put_aside = manager.put_aside
         except Exception:
             logger.warning(
                 "Could not retire cloud mounts outside this claim's set",
@@ -1639,6 +1632,7 @@ class PersistentSession:
             logger.warning("Could not attach to the sidecar cloud folders: %s", e)
         self.cloud_mount_manager = watcher
         self.sidecar_mount_watcher = watcher
+        self.cloud_files_put_aside = watcher.put_aside
         if cloud_mount_cfg.get("protected") and cloud_mount_cfg.get("overlay"):
             reason = None
             if not watcher.active:

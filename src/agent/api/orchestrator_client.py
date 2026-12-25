@@ -2329,10 +2329,10 @@ class OrchestratorClient:
 
     async def report_cloud_files_put_aside(
         self, thread_id: str, *, folders: list[dict[str, Any]]
-    ) -> bool:
-        """Report the files of detached cloud folders that this attach moved
-        into the home folder (``pending_uploads.folder_uploads`` with
-        ``kept_in``). Best effort: False on any failure."""
+    ) -> bool | None:
+        """Report all files of detached cloud folders that the home folder has
+        (``pending_uploads.put_aside_entries``). Best effort: whether that is
+        news to the orchestrator, None on any failure."""
         if not self._client:
             await self.connect()
         try:
@@ -2342,10 +2342,11 @@ class OrchestratorClient:
                 json={"folders": folders},
                 timeout=15.0,
             )
+            if response.status_code == 200:
+                return response.json().get("changed") is True
         except Exception as e:
             logger.debug("Failed to report cloud files put aside: %s", e)
-            return False
-        return response.status_code == 200
+        return None
 
     def cloud_remote_token_fetcher(
         self,

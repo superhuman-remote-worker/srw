@@ -449,9 +449,7 @@ async def test_a_forced_end_records_and_answers_the_files_it_gave_up(
         monkeypatch, lost_uploads=_NOT_UPLOADED, abandon_uploads=True
     )
     assert result["lost_uploads"] == _NOT_UPLOADED
-    (call,) = db.merge_thread_cloud_metadata.await_args_list
-    record = call.args[1]["cloud_uploads_lost"]
-    assert record["folders"] == _NOT_UPLOADED and record["terminal_token"] == 8
+    assert db.recorded == [_NOT_UPLOADED]
 
 
 async def _process_zero_retry(
@@ -483,11 +481,15 @@ async def _process_zero_retry(
     unacknowledged_marker.pop("residents_retired_by")
     unacknowledged["metadata"].pop("_stateless_resident_retirement_ack")
 
-    async def record_metadata(_thread_id, patch):
+    recorded = []
+
+    async def change_uploads(_thread_id, change):
         # The later reads of the row carry it.
+        folders = change([])
+        recorded.append(folders)
         for row in (resident_settled, settled):
-            row["metadata"].update(patch)
-        return True
+            row["metadata"]["cloud_uploads_lost"] = {"folders": folders}
+        return [], folders
 
     def closure(*, residents: bool, shell: bool) -> dict:
         return {
@@ -524,7 +526,8 @@ async def _process_zero_retry(
         record_managed_repository_workspace_process_zero=AsyncMock(return_value=True),
         acknowledge_stateless_thread_resident_retirement=AsyncMock(return_value=True),
         acknowledge_stateless_thread_shell_retirement=AsyncMock(return_value=True),
-        merge_thread_cloud_metadata=AsyncMock(side_effect=record_metadata),
+        change_thread_cloud_uploads_lost=change_uploads,
+        recorded=recorded,
     )
     teardown_identity = container_provisioner_module.WorkspaceTeardownIdentity(
         pod_uid=RUNTIME,
@@ -554,6 +557,7 @@ async def _process_zero_retry(
         authority=authority,
         as_dict=lambda: {},
         lost_uploads=tuple(lost_uploads),
+        put_aside=None,
         uploaded_folders=(),
     )
     retire_residents = retire_residents or AsyncMock(return_value=proof)
@@ -2436,7 +2440,11 @@ def ending_session(monkeypatch):
         host_key_fingerprint=FINGERPRINT,
     )
     proof = SimpleNamespace(
-        authority=authority, lost_uploads=(), uploaded_folders=(), as_dict=lambda: {}
+        authority=authority,
+        lost_uploads=(),
+        put_aside=None,
+        uploaded_folders=(),
+        as_dict=lambda: {},
     )
     provisioner = SimpleNamespace(
         another_claim=AsyncMock(return_value=None),

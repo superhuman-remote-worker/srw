@@ -922,35 +922,113 @@ PUT_ASIDE = [
 ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ends", ("attached", "setup_fails", "report_fails"))
-async def test_files_of_a_detached_folder_are_said_in_the_session(monkeypatch, ends):
-    """The Cockpit hears of them at once, the orchestrator keeps them, and a
-    failed attach still reports what it moved."""
-    client = _client()
-    client.report_cloud_files_put_aside = AsyncMock(
-        side_effect=RuntimeError("down") if ends == "report_fails" else None,
-        return_value=True,
+def _told_of_files_put_aside(monkeypatch) -> list[dict]:
+    told: list[dict] = []
+    patch_collaborator(
+        monkeypatch,
+        "_broadcast",
+        lambda name, payload: (
+            told.append(payload) if name == "cloud_mount.files_put_aside" else None
+        ),
     )
+    return told
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("found", "answer", "said"),
+    (
+        # News: the page that is open hears of it, also that they are gone.
+        (PUT_ASIDE, True, True),
+        ([], True, True),
+        # The page has it from the thread.
+        (PUT_ASIDE, False, False),
+        ([], False, False),
+        # Nobody keeps it: better said here than not at all.
+        (PUT_ASIDE, None, True),
+        (PUT_ASIDE, RuntimeError("down"), True),
+        ([], None, False),
+    ),
+)
+async def test_what_the_home_folder_has_is_kept_and_said(
+    monkeypatch, found, answer, said
+):
+    client = _client()
+    client.report_cloud_files_put_aside = AsyncMock(side_effect=[answer])
     monkeypatch.setattr(pa, "_orchestrator_client", client)
     _poll(monkeypatch, _workspace())
-    said: list[tuple[str, dict]] = []
-    patch_collaborator(
-        monkeypatch, "_broadcast", lambda name, payload: said.append((name, payload))
-    )
-    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", PUT_ASIDE, raising=False)
+    told = _told_of_files_put_aside(monkeypatch)
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", found, raising=False)
 
-    if ends == "setup_fails":
-        FakeSession.fail_setup = RuntimeError("setup refused")
-        with pytest.raises(RuntimeError, match="setup refused"):
-            await _exact_attach(monkeypatch)
+    await _exact_attach(monkeypatch)
+    await asyncio.gather(*pa._session_attach._report_tasks)
+
+    client.report_cloud_files_put_aside.assert_awaited_once_with(TA, folders=found)
+    assert told == ([{"folders": found}] if said else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", ("setup", "restore"))
+async def test_a_failed_attach_reports_what_the_home_folder_has(monkeypatch, fails):
+    """The files were moved whether or not it comes up. No page is told of a
+    Session that is not there."""
+    client = _client()
+    client.report_cloud_files_put_aside = AsyncMock(return_value=True)
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    _poll(monkeypatch, _workspace())
+    told = _told_of_files_put_aside(monkeypatch)
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", PUT_ASIDE, raising=False)
+    if fails == "setup":
+        FakeSession.fail_setup = RuntimeError("setup failed")
     else:
+        patch_collaborator(
+            monkeypatch,
+            "_restore_session_messages",
+            AsyncMock(side_effect=RuntimeError("restore failed")),
+        )
+
+    with pytest.raises(RuntimeError, match=f"{fails} failed"):
         await _exact_attach(monkeypatch)
     await asyncio.gather(*pa._session_attach._report_tasks)
 
-    client.report_cloud_files_put_aside.assert_awaited_once_with(TA, folders=PUT_ASIDE)
-    told = [payload for name, payload in said if name == "cloud_mount.files_put_aside"]
-    assert told == ([] if ends == "setup_fails" else [{"folders": PUT_ASIDE}])
+    client.report_cloud_files_put_aside.assert_awaited_with(TA, folders=PUT_ASIDE)
+    assert told == []
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_is_not_said_in_the_next_session(monkeypatch):
+    client = _client()
+    answers = asyncio.Event()
+
+    async def report(*_, **__):
+        await answers.wait()
+        return True
+
+    client.report_cloud_files_put_aside = AsyncMock(side_effect=report)
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    _poll(monkeypatch, _workspace())
+    told = _told_of_files_put_aside(monkeypatch)
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", PUT_ASIDE, raising=False)
+    await _exact_attach(monkeypatch)
+
+    monkeypatch.setattr(pa, "_session", object())
+    answers.set()
+    await asyncio.gather(*pa._session_attach._report_tasks)
+
+    assert told == []
+
+
+@pytest.mark.asyncio
+async def test_an_attach_that_did_not_look_reports_nothing(monkeypatch):
+    client = _client()
+    client.report_cloud_files_put_aside = AsyncMock(return_value=True)
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    _poll(monkeypatch, _workspace())
+
+    await _exact_attach(monkeypatch)
+    await asyncio.gather(*pa._session_attach._report_tasks)
+
+    client.report_cloud_files_put_aside.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -9935,7 +9935,7 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     }
   });
 
-  it('says in a running session where the files of a detached folder are', async () => {
+  it('says in a running session which files its home folder has', async () => {
     const aside = (name: string) => ({
       folder: 'docs', count: 1, files: ['a.txt'], kept_in: `~/unsent-cloud-files/${name}`,
     });
@@ -9944,11 +9944,12 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     });
     const ctx = createService();
     let status = 'active';
+    let folders = [aside('docs-1'), ...uploads];
     ctx.mockHttp.get.mockImplementation(
       sessionGetWithMeta(() => ({
         execution_lane: 'stateless',
         status,
-        metadata: { cloud_uploads_lost: { folders: [aside('docs-1'), ...uploads] } },
+        metadata: { cloud_uploads_lost: { folders } },
       })),
     );
     // A page that opens later reads them from the thread.
@@ -9957,12 +9958,23 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     expect(ctx.service.cloudFilesPutAside()).toEqual([shown('docs-1')]);
     expect(ctx.service.cloudUploadsLost()).toEqual([]);
 
-    fireSseMessage(
-      ctx.sseInstances[0],
-      { method: 'cloud_mount.files_put_aside', params: { folders: [aside('docs-1'), aside('docs-2')] } },
-      '1:1',
-    );
-    expect(ctx.service.cloudFilesPutAside()).toEqual([shown('docs-1'), shown('docs-2')]);
+    // Each event is the whole of it: the person may have taken some, or all.
+    let id = 0;
+    for (const names of [['docs-1', 'docs-2'], ['docs-2'], [], ['docs-1', 'docs-2']]) {
+      fireSseMessage(
+        ctx.sseInstances[0],
+        { method: 'cloud_mount.files_put_aside', params: { folders: names.map(aside) } },
+        `1:${++id}`,
+      );
+      expect(ctx.service.cloudFilesPutAside()).toEqual(names.map(shown));
+    }
+
+    // So is the thread, read again.
+    folders = [aside('docs-2')];
+    await (ctx.service as any).loadThreadMeta('thread-put-aside', (ctx.service as any).connectGeneration, {
+      fresh: true,
+    });
+    expect(ctx.service.cloudFilesPutAside()).toEqual([shown('docs-2')]);
 
     // The End names all of them, with the way back.
     status = 'ended';

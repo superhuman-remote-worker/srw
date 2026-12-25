@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from functools import partial
 import json
 import logging
@@ -505,30 +505,46 @@ async def _record_lost_uploads(
     store: Any,
     thread_id: str,
     metadata: Mapping[str, Any],
+    said: Any,
     *,
-    terminal_token: int,
-    folders: list[dict[str, Any]],
     uploaded: tuple[str, ...] = (),
     logger: logging.Logger,
 ) -> list[dict[str, Any]]:
-    """Add the files this try did not upload to the thread's list, and return
-    it. What an earlier try or an idle release stopped is on it already, and
-    nothing names it again: the list stays until a person resumes the ended
-    Session (:func:`forget_lost_uploads`), or the folder says that it uploaded
-    everything after all (``uploaded``). The folders are stopped already, so
-    a store that does not answer is logged and never fails the End."""
-    # A folder that is given up a second time has one entry; every place in the
-    # home folder has its own.
-    again = {entry["folder"] for entry in folders if not entry.get("kept_in")}
-    before = _lost_uploads_of(metadata)
-    named = [
-        entry
-        for entry in before
-        if entry.get("kept_in") or entry.get("folder") not in again.union(uploaded)
-    ] + folders
-    if named == before:
-        return named
-    if folders:
+    """Add what the residents' stage ``said`` was not uploaded (its proof, or
+    its refusal) to the thread's list, and return that. What an earlier try or
+    an idle release stopped is on it already, and nothing names it again: a file
+    that was given up stays until a person resumes the ended Session
+    (:func:`forget_given_up_uploads`), or its folder says that it uploaded
+    everything after all (``uploaded``). What the home folder has is named as
+    long as it is there: the stage says all of it, unless it could not look.
+    The folders are stopped already, so a store that does not answer is logged
+    and never fails the End."""
+    folders = list(said.lost_uploads)
+    given_up = [entry for entry in folders if not entry.get("kept_in")]
+    # A folder that is given up a second time has one entry.
+    named_anew = {entry["folder"] for entry in given_up}.union(uploaded)
+
+    def change(known: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        in_the_home_folder = said.put_aside
+        if in_the_home_folder is None:
+            places = {entry.get("kept_in") for entry in known}
+            in_the_home_folder = _put_aside(known) + [
+                entry for entry in _put_aside(folders) if entry["kept_in"] not in places
+            ]
+        return [
+            *(
+                entry
+                for entry in known
+                if not entry.get("kept_in") and entry.get("folder") not in named_anew
+            ),
+            *given_up,
+            *in_the_home_folder,
+        ]
+
+    before, after = await _change_lost_uploads(
+        store, thread_id, metadata, change, logger
+    )
+    if folders and after != before:
         logger.warning(
             "The workspace of thread %s stopped %d cloud folder(s) without %s of "
             "their upload(s)",
@@ -536,42 +552,57 @@ async def _record_lost_uploads(
             len(folders),
             sum(entry.get("count") or 0 for entry in folders),
         )
-    record = {
-        "terminal_token": terminal_token,
-        "at": datetime.now(timezone.utc).isoformat(),
-        "folders": named,
-    }
+    return after
+
+
+async def forget_given_up_uploads(
+    store: Any, thread_id: str, metadata: Mapping[str, Any], logger: logging.Logger
+) -> None:
+    """The Session was ended, said what was not uploaded, and runs again. What
+    its home folder has is still there: that is what it says now."""
+    await _change_lost_uploads(store, thread_id, metadata, _put_aside, logger)
+
+
+async def _change_lost_uploads(
+    store: Any,
+    thread_id: str,
+    metadata: Mapping[str, Any],
+    change: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+    logger: logging.Logger,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The thread's list before and after ``change``, kept if the store answers."""
     try:
-        await store.merge_thread_cloud_metadata(
-            thread_id, {CLOUD_UPLOADS_LOST_KEY: record if named else None}
-        )
+        changed = await store.change_thread_cloud_uploads_lost(thread_id, change)
+        if changed is not None:
+            return changed
     except Exception:
         logger.warning(
             "Could not record the lost uploads of thread %s", thread_id, exc_info=True
         )
-    return named
-
-
-async def forget_lost_uploads(
-    store: Any, thread_id: str, logger: logging.Logger
-) -> None:
-    """The Session was ended, said what was not uploaded, and runs again."""
-    try:
-        await store.merge_thread_cloud_metadata(
-            thread_id, {CLOUD_UPLOADS_LOST_KEY: None}
-        )
-    except Exception:
-        logger.warning(
-            "Could not drop the lost uploads of thread %s", thread_id, exc_info=True
-        )
+    known = _lost_uploads_of(metadata)
+    return known, change(known)
 
 
 def _lost_uploads_of(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """What was not uploaded since the Session was last resumed."""
+    """What was given up since the Session was last resumed, and what its home
+    folder has."""
     record = metadata.get(CLOUD_UPLOADS_LOST_KEY)
     if not isinstance(record, Mapping) or not isinstance(record.get("folders"), list):
         return []
     return list(record["folders"])
+
+
+def _names_lost_uploads(
+    lost: list[dict[str, Any]] | None, *, permanent: bool
+) -> dict[str, Any]:
+    """What the answer of an End or a Delete says of them."""
+    if permanent:
+        # The home folder with its place goes, too.
+        lost = [
+            {key: said for key, said in entry.items() if key != "kept_in"}
+            for entry in lost or ()
+        ]
+    return {"lost_uploads": lost} if lost else {}
 
 
 async def stateless_workspace_asleep_for(
@@ -1787,12 +1818,7 @@ async def reconcile_stateless_thread_retirement(
                 )
             except ShellRetirementUnavailable as exc:
                 lost_so_far = await _record_lost_uploads(
-                    postgres_db,
-                    thread_id,
-                    metadata,
-                    terminal_token=terminal_token,
-                    folders=list(exc.lost_uploads),
-                    logger=logger,
+                    postgres_db, thread_id, metadata, exc, logger=logger
                 )
                 if isinstance(exc, CloudUploadsUnfinished):
                     logger.info(
@@ -1827,8 +1853,7 @@ async def reconcile_stateless_thread_retirement(
                 postgres_db,
                 thread_id,
                 metadata,
-                terminal_token=terminal_token,
-                folders=list(proof.lost_uploads),
+                proof,
                 uploaded=proof.uploaded_folders,
                 logger=logger,
             )
@@ -2509,6 +2534,16 @@ async def end_thread_flow(
     )
     store = dependencies.store
     lane = thread.get("execution_lane")
+
+    async def end(row: dict[str, Any], **more: Any) -> dict[str, Any]:
+        answer = await _end_thread_flow_owned(thread_id, row, **options, **more)
+        if lane == "stateless" or settle_status != "ended":
+            return answer
+        # A stateless End looks itself. Here the agent said at its last attach
+        # what the home folder has.
+        lost = _lost_uploads_of(thread_metadata_object(row))
+        return {**answer, **_names_lost_uploads(lost, permanent=permanent)}
+
     workspace = thread_metadata_object(thread).get("workspace_container")
     physical_workspace = (
         isinstance(workspace, Mapping) and workspace.get("provisioner") == "k8s"
@@ -2528,7 +2563,7 @@ async def end_thread_flow(
         )
         or already_authorized
     ):
-        return await _end_thread_flow_owned(thread_id, thread, **options)
+        return await end(thread)
     try:
         generation = str(UUID(str(thread.get("runtime_generation") or "")))
     except ValueError as exc:
@@ -2584,9 +2619,7 @@ async def end_thread_flow(
                     409, "Thread runtime identity changed while waiting for End"
                 )
             admission_started = True
-            return await _end_thread_flow_owned(
-                thread_id, fresh, _workspace_lock_held=True, **options
-            )
+            return await end(fresh, _workspace_lock_held=True)
     except TimeoutError as exc:
         if admission_started:
             # A cleanup timeout after durable Begin is not a rejected End.
@@ -3760,14 +3793,9 @@ async def _end_thread_flow_owned(
             )
             if result.get("state") == "missing":
                 return {"status": "deleted"}
-            lost = result.get("lost_uploads")
-            if permanent:
-                # The home folder with its place goes, too.
-                lost = [
-                    {key: said for key, said in entry.items() if key != "kept_in"}
-                    for entry in lost or ()
-                ]
-            lost_uploads = {"lost_uploads": lost} if lost else {}
+            lost_uploads = _names_lost_uploads(
+                result.get("lost_uploads"), permanent=permanent
+            )
 
             # These side effects are serialized after the fresh-state check;
             # a stale End can no longer mutate a thread that End->Resume reopened.

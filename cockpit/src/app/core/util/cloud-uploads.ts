@@ -99,14 +99,10 @@ export function cloudUploadsLost(metadata: unknown): CloudUploads[] {
 }
 
 /** What a session that runs has in its home folder: a message put the files of
- *  a detached folder aside there. `known` and what is new in `value` (the
- *  thread's record, or a `cloud_mount.files_put_aside` event), each place once. */
-export function cloudFilesPutAside(value: unknown, known: CloudUploads[] = []): CloudUploads[] {
-  const places = new Set(known.map(({ keptIn }) => keptIn));
-  return [
-    ...known,
-    ...cloudUploadsFrom(value).filter(({ keptIn }) => keptIn && !places.has(keptIn)),
-  ];
+ *  a detached folder aside there. `value` is the thread's record, or a
+ *  `cloud_mount.files_put_aside` event; each says all of it. */
+export function cloudFilesPutAside(value: unknown): CloudUploads[] {
+  return cloudUploadsFrom(value).filter(({ keptIn }) => keptIn);
 }
 
 /** "docs/a.txt, docs/sub/b.txt and 3 more". */

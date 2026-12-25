@@ -22,6 +22,7 @@ from fastapi import HTTPException
 from orchestrator.services import account_retirement
 from orchestrator.services import connector_credential_leases as leases
 from orchestrator.services import stateless_session_retirement as protocol
+from orchestrator.services.cloud_mount_status import record_files_put_aside
 from orchestrator.services.stale_agent_detector import retry_stateless_end_settlement
 from orchestrator.services.thread_retirement import (
     ThreadRetirementOperations,
@@ -1325,9 +1326,7 @@ async def with_files_put_aside(database, actor, monkeypatch, where):
         monkeypatch.setattr(
             initial, "retirement_dependencies", lambda *_: case.dependencies
         )
-        assert await database.add_thread_cloud_files_put_aside(
-            case.thread_id, [PUT_ASIDE]
-        )
+        assert await record_files_put_aside(database, case.thread_id, [PUT_ASIDE])
         if where == "asleep":
             token = (await begin_idle(database, case))["terminal_token"]
             await stop_processes(database, case, token)
@@ -1403,51 +1402,131 @@ async def test_a_delete_that_has_begun_does_not_ask_for_files_put_aside(
     assert (await end_resume.delete(case, database))["status"] == "deleted"
 
 
-@pytest.mark.asyncio
-async def test_a_resume_drops_the_files_that_an_end_has_named(
-    database, actor, monkeypatch
-):
-    case, uploaded = await ended_with_files_put_aside(database, actor, monkeypatch)
-    uploaded.append(True)
-
-    # It finishes the End itself, and nobody was told what that put aside.
-    await end_resume.resume_until_ready(case, database, actor)
-    assert await lost_uploads(database, case) == [PUT_ASIDE]
-    answer = await end_resume.end(case, database)
-    assert answer == {"status": "ended", "lost_uploads": [PUT_ASIDE]}
-
-    await end_resume.resume_until_ready(case, database, actor)
-    assert await lost_uploads(database, case) is None
-    assert await end_resume.end(case, database) == {"status": "ended"}
+LATER = {**PUT_ASIDE, "kept_in": "~/unsent-cloud-files/old-20261225T020000Z"}
+GIVEN_UP = {"folder": "docs", "count": 1, "files": ["a.txt"]}
 
 
-@pytest.mark.asyncio
-async def test_files_put_aside_at_a_message_are_named_until_the_next_resume(
-    database, actor, monkeypatch
-):
-    """The agent reports them while the Session runs, an End names them too."""
+def with_residents_that_say(monkeypatch, database=None, **said):
+    """The residents stage finds this; with ``database`` a report of the agent
+    (``PUT_ASIDE``) lands while it runs."""
+    residents = protocol.retire_stateless_workspace_residents
+
+    async def stage(thread, *, terminal_token, **_):
+        if database is not None:
+            assert await record_files_put_aside(
+                database, str(thread["id"]), [PUT_ASIDE]
+            )
+        proof = await residents(thread, terminal_token=terminal_token)
+        return replace(proof, **said)
+
+    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", stage)
+
+
+async def running_session(database, actor, monkeypatch):
     case = await idle_session(database, actor, monkeypatch, pvc_enabled=True)
     with_deletable_snapshots(case)
     monkeypatch.setattr(
         initial, "retirement_dependencies", lambda *_: case.dependencies
     )
-    later = {**PUT_ASIDE, "kept_in": "~/unsent-cloud-files/old-20261225T020000Z"}
-    before = metadata(await database.get_thread(case.thread_id))
-    for report in ([PUT_ASIDE], [PUT_ASIDE, later], [later]):
-        assert await database.add_thread_cloud_files_put_aside(case.thread_id, report)
-    assert not await database.add_thread_cloud_files_put_aside(str(uuid4()), [later])
+    return case
 
+
+@pytest.mark.asyncio
+async def test_a_resume_that_finishes_an_end_drops_nothing(
+    database, actor, monkeypatch
+):
+    """Nobody was told what that End did not upload."""
+    case, uploaded = await ended_with_files_put_aside(database, actor, monkeypatch)
+    uploaded.append(True)
+    with_residents_that_say(monkeypatch, lost_uploads=(GIVEN_UP,))
+
+    await end_resume.resume_until_ready(case, database, actor)
+
+    assert await lost_uploads(database, case) == [GIVEN_UP, PUT_ASIDE]
+
+
+@pytest.mark.asyncio
+async def test_a_resume_drops_only_what_the_home_folder_does_not_have(
+    database, actor, monkeypatch
+):
+    """The person resumes to get the files: the Session must still say where."""
+    case = await running_session(database, actor, monkeypatch)
+    with monkeypatch.context() as patch:
+        with_residents_that_say(
+            patch, lost_uploads=(GIVEN_UP, PUT_ASIDE), put_aside=(PUT_ASIDE,)
+        )
+        answer = await end_resume.end(case, database)
+    assert answer == {"status": "ended", "lost_uploads": [GIVEN_UP, PUT_ASIDE]}
+
+    await end_resume.resume_until_ready(case, database, actor)
+
+    assert await lost_uploads(database, case) == [PUT_ASIDE]
+    answer = await end_resume.end(case, database)
+    assert answer == {"status": "ended", "lost_uploads": [PUT_ASIDE]}
+
+
+@pytest.mark.asyncio
+async def test_the_home_folder_says_what_is_put_aside(database, actor, monkeypatch):
+    """Each report is the whole of it."""
+    case = await running_session(database, actor, monkeypatch)
+    before = metadata(await database.get_thread(case.thread_id))
+
+    for found, news in (
+        ([], False),
+        ([PUT_ASIDE], True),
+        ([PUT_ASIDE], False),
+        ([PUT_ASIDE, LATER], True),
+        ([LATER], True),
+    ):
+        assert await record_files_put_aside(database, case.thread_id, found) is news
+        assert await lost_uploads(database, case) == (found or None)
+    assert await record_files_put_aside(database, str(uuid4()), [LATER]) is None
     after = metadata(await database.get_thread(case.thread_id))
-    assert after.pop("cloud_uploads_lost")["folders"] == [PUT_ASIDE, later]
+    assert after.pop("cloud_uploads_lost")["folders"] == [LATER]
     assert after == before
 
+    # The person has taken them.
+    assert await record_files_put_aside(database, case.thread_id, []) is True
+    assert metadata(await database.get_thread(case.thread_id)) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", (False, True))
+@pytest.mark.parametrize("found", (None, (), (LATER,)))
+async def test_an_end_says_what_the_home_folder_has_now(
+    database, actor, monkeypatch, permanent, found
+):
+    """None: it could not look, so what is known stays."""
+    case = await running_session(database, actor, monkeypatch)
+    assert await record_files_put_aside(database, case.thread_id, [PUT_ASIDE])
+    with_residents_that_say(monkeypatch, put_aside=found)
+    kept = [PUT_ASIDE] if found is None else list(found)
+
+    if permanent and kept:
+        refusal = await end_refused(database, case, permanent=True, status=409)
+        assert refusal["folders"] == kept
+    elif permanent:
+        # They are gone from the home folder, so there is nothing to ask.
+        assert await end_resume.delete(case, database) == {"status": "deleted"}
+        return
+    else:
+        answer = await end_resume.end(case, database)
+        named = {"lost_uploads": kept} if kept else {}
+        assert answer == {"status": "ended", **named}
+    assert await lost_uploads(database, case) == (kept or None)
+
+
+@pytest.mark.asyncio
+async def test_an_end_keeps_a_report_that_lands_while_it_runs(
+    database, actor, monkeypatch
+):
+    case = await running_session(database, actor, monkeypatch)
+    with_residents_that_say(monkeypatch, database, lost_uploads=(GIVEN_UP,))
+
     answer = await end_resume.end(case, database)
-    assert answer == {"status": "ended", "lost_uploads": [PUT_ASIDE, later]}
-    await end_resume.resume_until_ready(case, database, actor)
-    assert await lost_uploads(database, case) is None
-    # The next one starts a new list.
-    assert await database.add_thread_cloud_files_put_aside(case.thread_id, [later])
-    assert await lost_uploads(database, case) == [later]
+
+    assert answer == {"status": "ended", "lost_uploads": [GIVEN_UP, PUT_ASIDE]}
+    assert await lost_uploads(database, case) == [GIVEN_UP, PUT_ASIDE]
 
 
 @pytest.mark.asyncio

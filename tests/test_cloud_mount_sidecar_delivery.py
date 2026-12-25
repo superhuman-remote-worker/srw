@@ -1199,33 +1199,42 @@ def _put_aside(name="docs-20261225T010000Z", **changed) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_the_agent_reports_what_a_detached_folder_did_not_upload():
+async def test_the_agent_reports_what_the_home_folder_has():
     from fastapi import HTTPException
 
     from orchestrator.routers.agent_thread_workspace import (
         agent_report_cloud_files_put_aside,
     )
 
-    kept: list = []
+    given_up = {"folder": "home", "count": 1, "files": ["a.txt"]}
 
     class _Store:
         known = True
+        kept = [given_up, _put_aside("gone")]
 
-        async def add_thread_cloud_files_put_aside(self, thread_id, folders):
-            kept.append((thread_id, folders))
-            return self.known
+        async def change_thread_cloud_uploads_lost(self, thread_id, change):
+            assert thread_id == THREAD_ID
+            if not self.known:
+                return None
+            before, self.kept = self.kept, change(list(self.kept))
+            return before, self.kept
 
     store = _Store()
-    body = {"folders": [_put_aside(), _put_aside("b", count=None, files=[], more=1)]}
-    assert await agent_report_cloud_files_put_aside(
-        _Request(body, store), THREAD_ID
-    ) == {"ok": True}
-    # The entry of an End, and nothing else the agent sent.
-    assert kept == [
-        (THREAD_ID, [_put_aside(), _put_aside("b", count=None, files=[])]),
-    ]
+
+    async def report(folders):
+        return await agent_report_cloud_files_put_aside(
+            _Request({"folders": folders}, store), THREAD_ID
+        )
+
+    found = [_put_aside(), _put_aside("b", count=None, files=["n" * 500], more=1)]
+    assert await report(found) == {"ok": True, "changed": True}
+    # The entries of an End, and nothing else the agent sent. What an End gave
+    # up is not in the home folder: the agent cannot know of it.
+    kept = [given_up, _put_aside(), _put_aside("b", count=None, files=["n" * 400])]
+    assert store.kept == kept
+    assert await report(found) == {"ok": True, "changed": False}
     for refused_body in (
-        {"folders": []},
+        {},
         {"folders": "docs"},
         {"folders": ["docs"]},
         {"folders": [_put_aside(str(i)) for i in range(65)]},
@@ -1242,10 +1251,13 @@ async def test_the_agent_reports_what_a_detached_folder_did_not_upload():
                 _Request(refused_body, store), THREAD_ID
             )
         assert refused.value.status_code == 422, refused_body
-    assert len(kept) == 1
+    assert store.kept == kept
+    # The person has taken them all.
+    assert await report([]) == {"ok": True, "changed": True}
+    assert store.kept == [given_up]
     store.known = False
     with pytest.raises(HTTPException) as refused:
-        await agent_report_cloud_files_put_aside(_Request(body, store), THREAD_ID)
+        await report(found)
     assert refused.value.status_code == 404
 
 
