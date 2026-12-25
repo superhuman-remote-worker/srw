@@ -692,8 +692,8 @@ async def test_heartbeat_slides_a_grant_inside_the_throttle_window():
     assert len(db.conn.executed) == 1
     sql, args = db.conn.executed[0]
     assert "refresh_expires_at = $2" in sql
-    # Stamp what the refresh path stamps, so both slides look alike in the row.
-    assert "last_refreshed_at = now()" in sql
+    # The stamp of the watchdog, not of a refresh: the bearer was not presented.
+    assert "last_maintenance_at = now()" in sql
     # Belt-and-braces against a grant expiring between the SELECT and the
     # UPDATE — even that race must not revive it.
     assert "refresh_expires_at > now()" in sql

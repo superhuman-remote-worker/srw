@@ -1892,7 +1892,7 @@ async def slide_thread_grant_on_liveness(
             updated = await conn.execute(
                 """
                 UPDATE runtime_actor_grants AS g
-                   SET last_refreshed_at = now(),
+                   SET last_maintenance_at = now(),
                        refresh_expires_at = $2
                   FROM threads AS thread
                   JOIN agents AS agent

@@ -373,6 +373,46 @@ async def test_heartbeat_extends_a_grant_that_is_about_to_expire(db, caller_kind
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["recovered", "rotated", "rotation-acknowledged"])
+async def test_heartbeat_extends_the_grant_of_a_recovered_officer(db, state):
+    """0171 refuses a refresh without rotation here; a heartbeat is none."""
+
+    ids = await _seed_officer(db)
+    token = ids["refresh_token"]
+    async with db.acquire() as conn:
+        await conn.execute(
+            "UPDATE runtime_actor_grants "
+            "SET refresh_expires_at = now() - interval '1 hour'"
+        )
+    outcome = await service.maintain_current_officer_runtime(
+        db, project_id=ids["project_id"], thread_id=ids["thread_id"]
+    )
+    assert outcome.state == "recovered"
+    if state != "recovered":
+        rotated = await service.refresh_runtime_actor_request(
+            db, _refresh_request(token)
+        )
+        assert rotated.refresh_credential != token
+        token = rotated.refresh_credential
+    if state == "rotation-acknowledged":
+        await service.refresh_runtime_actor_request(db, _refresh_request(token))
+    await _one_hour_left(db, token)
+    before = await _grant(db, token)
+    assert before["refresh_rotation_required"] is (state == "recovered")
+    assert (before["refresh_handoff_ciphertext"] is None) is (state == "recovered")
+
+    assert await service.slide_thread_grant_on_liveness(
+        db, ids["thread_id"], **await _runtime_identity(db, ids)
+    )
+    after = await _grant(db, token)
+    moved = {"refresh_expires_at", "last_maintenance_at"}
+    assert {k for k in after.keys() if after[k] != before[k]} == moved
+    assert after["refresh_expires_at"] > datetime.now(timezone.utc) + timedelta(
+        seconds=service.REFRESH_TTL_SECONDS - 60
+    )
+
+
 _NO_LONGER_EXTENDED = {
     "revoked": "UPDATE runtime_actor_grants SET revoked_at = now() "
     "WHERE thread_id = $1",
