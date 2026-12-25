@@ -1268,6 +1268,15 @@ class VMIdleLifecycleStore:
             )
         elif operation["phase"] != "suspended":
             return "waking"
+        else:
+            logger.warning(
+                "Ended job %s slept with disk %s of VM %s, and its record names VM %s. "
+                "The record was left as it is",
+                owner_id,
+                operation["pvc_uid"],
+                operation["vm_uid"],
+                vm.get("vm_uid"),
+            )
         await self._close_on_conn(conn, operation["id"], phase="superseded")
         logger.info("The sleep of ended job %s is over, its disk is kept", owner_id)
         return "closed"
@@ -5930,8 +5939,11 @@ class VMIdleLifecycleService:
         ):
             return await self._give_back(operation, job, vm, progress, current=current)
         # Cancel and approval ask for this themselves. A failure does not.
+        generation = operation["wake_generation"]
         await self.db.execute(
-            "SELECT request_vm_creation_retry_cancel($1)", operation["owner_id"]
+            "SELECT request_vm_creation_retry_cancel($1,$2)",
+            operation["owner_id"],
+            None if generation is None else str(generation),
         )
         return await self._held(operation, OWNER_ENDED, seconds=15, attention=False)
 

@@ -129,6 +129,9 @@ async def _access(
     )
 
 
+EDITOR_OPEN = (503, "job_editor_open")
+
+
 async def _open_connections(db, owner):
     return await db.fetchval(
         "SELECT count(*) FROM vm_idle_access_leases "
@@ -335,7 +338,7 @@ async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
         await db.execute("DELETE FROM agents")
         await _agent(db, works_on=owner)
     elif who == "editor":
-        # It is writing a file. A connection beside that stays open too.
+        # Connected, which is an operation of the IDE. Its tab stays open too.
         await _access(db, owner, controller, minutes=5)
         await _access(
             db,
@@ -351,8 +354,11 @@ async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
             db, owner, "paused_attention" if who == "attention" else "recovering"
         )
 
-    # A recovery that is paused does not end by itself.
-    await person.is_refused(RECOVERY_PAUSED if who == "attention" else IN_USE)
+    # A recovery that is paused does not end by itself, and an editor is closed by
+    # the person.
+    await person.is_refused(
+        {"attention": RECOVERY_PAUSED, "editor": EDITOR_OPEN}.get(who, IN_USE)
+    )
     assert await _open_connections(db, owner) == (2 if who == "editor" else 0)
 
     # They are done.

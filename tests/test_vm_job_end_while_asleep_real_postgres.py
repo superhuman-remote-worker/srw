@@ -802,7 +802,7 @@ async def test_a_delete_that_died_after_its_purge_is_finished_by_the_next_one(
 
 @pytest.mark.asyncio
 async def test_a_delete_waits_until_the_approval_is_written_down(
-    db, monkeypatch, tmp_path
+    db, monkeypatch, tmp_path, caplog
 ):
     """The approval of a Job that sleeps is written into its repository later. The
     Delete takes the note about that with it, so it waits, but not for good."""
@@ -814,7 +814,8 @@ async def test_a_delete_waits_until_the_approval_is_written_down(
         job.id,
     )
 
-    assert (await job.click())[0] == 503
+    status, message = await job.click()
+    assert status == 503 and "its approval is still being written" in message
     assert job.controller.disk_present and await db.get_job(job.owner) is not None
 
     await _unchecked(
@@ -823,7 +824,35 @@ async def test_a_delete_waits_until_the_approval_is_written_down(
         "WHERE id=$1",
         job.id,
     )
+    caplog.clear()
     assert await job.click() == ("deleted", "")
+    # What is dropped with it can be found.
+    lines = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any(job.owner in line and "approval" in line for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_a_record_that_names_another_vm_is_left_and_said(
+    db, monkeypatch, tmp_path, caplog
+):
+    """Nothing makes such a record. If there is one, its disk can be found."""
+    job = await job_while(db, monkeypatch, "asleep")
+    other = str(uuid4())
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,'{vm,vm_uid}',to_jsonb($2::text)) "
+        "WHERE id=$1",
+        UUID(job.owner),
+        other,
+    )
+
+    assert (await job.ends("cancel", tmp_path))["status"] == "cancelled"
+
+    assert (await job.operation())["phase"] == "superseded"
+    assert (await job.context())["vm"]["vm_uid"] == other
+    assert job.controller.disk_present
+    lines = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any(job.identity["pvc_uid"] in line and other in line for line in lines)
 
 
 @pytest.mark.asyncio

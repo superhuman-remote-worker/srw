@@ -81,9 +81,10 @@ class VMIdleAccessStore:
         """Close every connection to the VM of an owner that a person ends.
 
         The caller holds the owner's locks and ends it in this transaction: the
-        next renew of each connection is refused, and that closes it. While a file
-        of the VM is being written (an operation of the IDE that has not run out)
-        nothing is closed, and the caller refuses as before.
+        next renew of each connection is refused, and that closes it. While an
+        operation of the IDE has not run out, nothing is closed and the caller
+        refuses: an editor holds one as long as it is connected, and could still
+        write into the VM.
         """
         closed = await conn.fetch(
             "UPDATE vm_idle_access_leases SET closed_at=clock_timestamp() "

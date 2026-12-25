@@ -160,6 +160,25 @@ def vm_in_use(why: str) -> JobDeleteRefused:
     )
 
 
+def editor_is_open() -> JobDeleteRefused:
+    """Also the answer to a Cancel. The IDE holds its operation as long as it is
+    connected, whether or not it writes, and nobody but the person can end that."""
+    return JobDeleteRefused(
+        "job_editor_open",
+        "The editor of this job is open. Close it, then try again.",
+        status=503,
+    )
+
+
+def approval_is_written_down() -> JobDeleteRefused:
+    return JobDeleteRefused(
+        "job_approval_pending",
+        "The job was not deleted: its approval is still being written into its "
+        "repository and its project. Delete the job again in a minute.",
+        status=503,
+    )
+
+
 def disk_needs_an_update() -> JobDeleteRefused:
     return JobDeleteRefused(
         "job_disk_delete_needs_update",
@@ -326,6 +345,8 @@ async def refuse_a_delete_that_cannot_finish(
     ):
         raise job_running()
     used = await _who_works_in_the_vm(conn, owner, job)
+    if used == "access":
+        raise editor_is_open()
     if used and used != "paused recovery":
         raise vm_in_use(used)
     if charged:
@@ -344,8 +365,8 @@ async def _who_works_in_the_vm(
 ) -> str | None:
     """What the audit of the row does not accept either, however the VM ended.
 
-    Of the connections only one that writes a file right now: a Delete closes the
-    others.
+    Of the connections only an operation of the IDE: an editor that is connected,
+    a file that is sent, or the start of the IDE. A Delete closes the others.
     """
     from orchestrator.database.postgres import _completion_control_active_sql
 
@@ -647,10 +668,12 @@ async def _has_its_proof(conn: Any, request_id: UUID) -> bool:
 __all__ = [
     "DELETE_VM_LEFT_SQL",
     "JobDeleteRefused",
+    "approval_is_written_down",
     "as_object",
     "cancel_it_first",
     "creation_has_stopped",
     "disk_needs_an_update",
+    "editor_is_open",
     "first_vm_is_given_up",
     "has_no_charge",
     "job_running",

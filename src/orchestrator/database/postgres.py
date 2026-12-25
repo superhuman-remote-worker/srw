@@ -6144,6 +6144,8 @@ class PostgresDB:
                     # Of a Job that was approved while its VM slept. The decision
                     # names the command of the review, and that goes with this row.
                     # PostgreSQL allows it only here (guard_vm_idle_terminal_decision).
+                    # For every Job: a Resume can take ``context.vm`` away, and the
+                    # foreign key of a decision that is left would hold this Delete.
                     await conn.execute(
                         "UPDATE vm_idle_operations SET terminal_source_command_id=NULL,"
                         "terminal_decided_at=NULL,storage_disposition=NULL,"
@@ -6443,8 +6445,8 @@ class PostgresDB:
     async def _access_goes_with_the_job_on_conn(
         conn, job_uuid: UUID, *, by_person: bool = True
     ) -> bool:
-        """Close the connections of a Job that a person ends. False: a file of its
-        VM is being written right now, or nobody asked for the end (a deadline) and
+        """Close the connections of a Job that a person ends. False: its editor is
+        open (``editor_is_open``), or nobody asked for the end (a deadline) and
         somebody is connected. Then nothing was closed."""
         from orchestrator.services.vm_idle_access import VMIdleAccessStore
 
@@ -6467,6 +6469,19 @@ class PostgresDB:
             conn, str(job_uuid)
         )
 
+    async def job_editor_is_open(self, job_id: str) -> bool:
+        """Why a Cancel was refused. It decides nothing: that was done under locks."""
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
+                    "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
+                    "AND expires_at>clock_timestamp() "
+                    "AND claimed_by LIKE '%:operation:%')",
+                    UUID(str(job_id)),
+                )
+            )
+
     async def job_vm_sleep_is_open(self, job_id: str) -> bool:
         """Whether the VM of this Job still stops, sleeps or starts."""
         async with self.acquire() as conn:
@@ -6483,13 +6498,14 @@ class PostgresDB:
 
         Nothing else of a Delete could work before. The connections are closed. With
         a sleep the Job is cancelled if it waits, as by a Cancel. False: the Job is
-        as it was.
+        as it was, apart from its connections.
 
         Raises :class:`JobDeleteRefused`: either the Delete could not finish, and
         the Job is as it was; or a stop or a start is still being finished, and the
         next Delete goes on.
         """
         from orchestrator.services.job_delete_check import (
+            approval_is_written_down,
             job_running,
             refuse_a_delete_that_cannot_finish,
             vm_in_use,
@@ -6507,14 +6523,21 @@ class PostgresDB:
             # Its approval names what is written into the repository and the project,
             # and goes with the row. Not for good: a Git server that is gone for
             # longer holds no Delete.
-            if await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' "
-                "AND owner_id=$1 AND terminal_source_command_id IS NOT NULL "
-                "AND terminal_published_at IS NULL "
-                "AND terminal_decided_at>clock_timestamp()-interval '10 minutes')",
+            waits = await conn.fetchval(
+                "SELECT terminal_decided_at>clock_timestamp()-interval '10 minutes' "
+                "FROM vm_idle_operations WHERE owner_kind='job' AND owner_id=$1 "
+                "AND terminal_source_command_id IS NOT NULL "
+                "AND terminal_published_at IS NULL",
                 owner,
-            ):
-                raise vm_in_use("its approval is still written down")
+            )
+            if waits:
+                raise approval_is_written_down()
+            if waits is False:
+                logger.warning(
+                    "Job %s is deleted, and its approval was not written into its "
+                    "repository and its project within ten minutes. That is dropped",
+                    owner,
+                )
             if not any((await conn.fetchrow(held, owner)).values()):
                 return False
         async with self.acquire() as conn, conn.transaction():
@@ -6673,6 +6696,10 @@ class PostgresDB:
             if completion_commands_enabled
             else ""
         )
+        can_be_cancelled = (
+            "id=$1 AND execution_lane='pinned' AND status::text=$2::text "
+            f"AND status NOT IN ('completed','cancelled'){control_guard}"
+        )
         recovery_cancellation = None
         agent_in_the_vm = f"SELECT {_AGENT_IN_THE_VM_SQL} FROM jobs WHERE id=$1"
         async with self.acquire() as conn:
@@ -6800,6 +6827,14 @@ class PostgresDB:
                     ):
                         return False
                     retain_ready = True
+                # Before its connections are closed: this transaction is not undone
+                # when the write below finds no row.
+                if not await conn.fetchval(
+                    f"SELECT EXISTS(SELECT 1 FROM jobs WHERE {can_be_cancelled})",
+                    uuid_val,
+                    expected_status,
+                ):
+                    return False
                 if not await self._access_goes_with_the_job_on_conn(
                     conn, uuid_val, by_person=expected_execution_deadline is None
                 ):
@@ -6829,11 +6864,7 @@ class PostgresDB:
                           ELSE context END,
                         error_message = {_error_message_after_cancel_sql()},
                         updated_at = CURRENT_TIMESTAMP
-                    WHERE id = $1
-                      AND execution_lane = 'pinned'
-                      AND status::text = $2::text
-                      AND status NOT IN ('completed', 'cancelled')
-                      {control_guard}
+                    WHERE {can_be_cancelled}
                     """,
                     uuid_val,
                     expected_status,

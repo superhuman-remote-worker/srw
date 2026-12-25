@@ -366,8 +366,8 @@ async def test_cancel_closes_every_connection_of_its_job(db, path):
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_that_a_write_refuses_closes_nothing(db):
-    """The file of the editor is written first, and the editor stays open."""
+async def test_a_cancel_that_an_open_editor_refuses_closes_nothing(db):
+    """It is one operation of the IDE as long as it is connected."""
     await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
     owner, _, identity = await seed_wait(db)
     tab = await _opened(db, owner, identity, "ide", "tab")
@@ -377,7 +377,10 @@ async def test_a_cancel_that_a_write_refuses_closes_nothing(db):
     assert not await db.cancel_job(str(owner))
     assert await _open(db, tab) and await _open(db, write)
 
-    # One that ran out writes nothing any more.
+    assert await db.job_editor_is_open(str(owner))
+    assert not await db.job_editor_is_open(str(uuid4()))
+
+    # One that ran out is connected no more.
     await db.execute(
         "UPDATE vm_idle_access_leases SET acquired_at=now()-interval '3 minutes',"
         "expires_at=now()-interval '1 second' WHERE id=$1",

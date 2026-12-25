@@ -154,6 +154,7 @@ async def test_root_cancel_cas_loser_does_not_retire_or_prune(
         get_job=AsyncMock(side_effect=[_job(), _job(winner)]),
         linearize_pinned_cancel=AsyncMock(return_value=False),
         cancel_job=AsyncMock(return_value=False),
+        job_editor_is_open=AsyncMock(return_value=False),
         delete_checkpoint_thread=AsyncMock(),
     )
     main = _bind_runtime(monkeypatch, store, enabled)

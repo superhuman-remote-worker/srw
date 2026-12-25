@@ -5721,6 +5721,8 @@
       "job_running": "The job was not deleted: an agent still works on it. Cancel the job first, then delete it.",
       "job_not_cancelled": "The job was not deleted: its VM still runs. Cancel the job first, then delete it.",
       "vm_in_use": "The job was not deleted: its VM is being made, is still in use, or is being cleaned up. Delete the job again in a minute.",
+      "job_editor_open": "The editor of this job is open. Close it, then try again.",
+      "job_approval_pending": "The job was not deleted: its approval is still being written into its repository and its project. Delete the job again in a minute.",
       "job_cancelled_vm_not_given_up": "The job was cancelled. Its VM was never made and is being given up. Delete the job again in a minute.",
       "job_vm_not_made": "The job was not deleted: its VM is not made yet, and this version of SRW cannot withdraw it. The job is unchanged. Wait until the job has its VM, then cancel the job and delete it.",
       "job_vm_creation_stopped": "The creation of its VM has stopped. Resume the job, then delete it when its VM is there.",

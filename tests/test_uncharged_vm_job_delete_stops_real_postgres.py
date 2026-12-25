@@ -36,11 +36,12 @@ UNKNOWN = (409, "vm_disk_unknown")
 
 
 async def _an_editor_is_open(db, job):
+    """And connected: that is an operation of the IDE. A tab alone holds nothing."""
     await db.execute(
         "INSERT INTO vm_idle_access_leases(owner_kind,owner_id,"
         "provision_generation,vm_uid,kind,claimed_by,expires_at,max_expires_at) "
-        "VALUES('job',$1,$2,$2,'ide','tab',clock_timestamp()+interval '1 hour',"
-        "clock_timestamp()+interval '2 hours')",
+        "VALUES('job',$1,$2,$2,'ide','tab:operation:socket',"
+        "clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours')",
         UUID(job.owner),
         uuid4(),
     )
@@ -103,7 +104,7 @@ async def test_the_job_starts_on_its_disk_after_a_delete_that_stopped(
             answer = (503, "vm_check_failed")
         elif stops == "editor":
             await _an_editor_is_open(db, job)
-            answer = (503, "vm_in_use")
+            answer = (503, "job_editor_open")
         elif stops == "goes_on":
             now.setattr(db, "cancel_job_on_conn", AsyncMock(return_value=False))
             answer = (503, "vm_in_use")

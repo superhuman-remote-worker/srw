@@ -30,7 +30,7 @@ from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
 )
-from orchestrator.services.job_delete_check import JobDeleteRefused
+from orchestrator.services.job_delete_check import JobDeleteRefused, editor_is_open
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
 from orchestrator.services.job_vm_final_save import JobVMCleanupStuck, JobVMSaveDue
 from orchestrator.services.vm_idle_lifecycle import (
@@ -1426,7 +1426,13 @@ class JobControlOperations:
                 status_code=400,
                 detail="Job cannot be cancelled (already completed or cancelled)",
             )
-        # A file of its VM was being written, or the Job changed meanwhile.
+        if await self.dependencies.store.job_editor_is_open(job_id):
+            refused = editor_is_open()
+            raise HTTPException(
+                status_code=409,
+                detail={"code": refused.code, "message": refused.message},
+            )
+        # The editor was closed meanwhile, or the Job has changed.
         raise HTTPException(
             status_code=409,
             detail="Job cancellation blocked because workspace state changed",
