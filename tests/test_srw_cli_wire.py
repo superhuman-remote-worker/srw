@@ -740,7 +740,7 @@ def test_a_token_for_one_knowledge_base_opens_no_other(
     project, connector = knowledge
     token = installation.token(user, f"knowledge:read:{project}")
     listed = srw(token, "kb", "list", "-o", "name")
-    assert listed.out == f"knowledge base/{project}\n"
+    assert listed.out == f"kb/{project}\n"
     assert srw(token, "kb", "get", project, "shopping").code == 0
     assert "guide" not in srw(token, "kb", "search", "milk").out
     refused = srw(token, "kb", "list", connector)

@@ -66,8 +66,11 @@ answer carries `credential`: `method` (`pat` for a token), the token's
 installation's `release_version`, `source_revision`, the
 `manifest_api_versions` it accepts and, when set, the Cockpit's address as
 `cockpit_url`. `job_idempotency_key: true` there says that creating a job
-takes an [`idempotency_key`](#repeat-a-creation-safely). `GET /api/users/me/capabilities` returns what its owner may use
-(the resolved grants). These routes work with any token.
+takes an [`idempotency_key`](#repeat-a-creation-safely), and `knowledge_api`
+lists what the [knowledge base routes](#knowledge-bases) can do (`read`); an
+installation without them has no such field. `GET /api/users/me/capabilities`
+returns what its owner may use (the resolved grants). These routes work with
+any token.
 
 **Rotate** creates a replacement token with the same name, scopes and expiry.
 The old token keeps working for 24 hours so you can switch your tool over.
@@ -83,11 +86,14 @@ A token with the `admin` scope can be rotated only while you are an admin.
 | `live:start` | Starting [a talk on a live automation](#talk-to-an-automation-from-a-page), and nothing else. `jobs:write` does not include it. |
 | `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
-| `knowledge:read` | Listing, reading and searching knowledge notes; reading sources and citations. |
+| `knowledge:read` | Listing, reading and searching [knowledge notes](#knowledge-bases); reading sources and citations. |
 | `knowledge:write` | Changing the status and tags of knowledge notes, deleting notes and rebuilding the index. |
 | `resources:write` | Applying manifests and deleting stored resources: the configuration of your own account and of projects you can edit. This changes what later jobs run. A manifest that contains a Job also needs `jobs:write`; one that contains a Project also needs `projects:write`. |
 | `projects:write` | Creating, changing and deleting projects through manifests, including what a project's officer may spend. Used together with `resources:write`. |
 | `admin` | Everything above, plus the direct routes that create, change and delete projects, experts, skills, connectors and models, changes to the shared catalog, and administration. Only an admin can create a token with it. |
+
+`knowledge:read:<id>` and `knowledge:write:<id>` open one knowledge base and
+nothing else, see [A token for one knowledge base](#a-token-for-one-knowledge-base).
 
 `write` does not include `read`: a tool that creates jobs and then checks on
 them needs `jobs:read` and `jobs:write`. A request whose token lacks the
@@ -998,6 +1004,149 @@ the new job running. It needs its own review when configured for review.
 
 See [Project manifests](../examples/manifests/README.md#project-officers)
 for the corresponding `spec.officers` mapping.
+
+## Knowledge bases
+
+A project keeps its notes as Markdown files in a Git repository. Other
+repositories can be connected to read from. Both are knowledge bases, and all
+routes for them start with `/api/knowledge`. A project's knowledge base has the
+project's ID, a connected one the connector's.
+
+| Request | Does |
+|---|---|
+| `GET /api/knowledge/bases` | Your knowledge bases, with your `role` in each. |
+| `GET /api/knowledge/bases/{id}` | One of them: the state of its index, and its types, statuses and tags with the number of notes. |
+| `GET /api/knowledge/bases/{id}/notes` | Its notes, filtered and sorted. |
+| `GET /api/knowledge/bases/{id}/notes/{note}` | One note with its text. |
+| `GET /api/knowledge/bases/{id}/files` | Every file in the repository's knowledge folder. |
+| `POST /api/knowledge/search` | Search one, several or all of your knowledge bases. |
+| `POST /api/knowledge/bases/{id}/reindex` | Look at the repository now. Needs `knowledge:write`. |
+
+All of them need `knowledge:read`, except where another scope is named. The
+notes of a project are visible to its members. A knowledge base you cannot
+reach answers `404`, as if it did not exist.
+
+### A note
+
+```json
+{
+  "id": "summer-party",
+  "kb_id": "0b0c…",
+  "path": "knowledge/family/summer-party.md",
+  "title": "Summer party",
+  "type": "plan",
+  "type_derived": false,
+  "status": "active",
+  "superseded_by": null,
+  "description": "What we need and who comes",
+  "tags": ["family"],
+  "aliases": [],
+  "properties": {"type": "plan", "tags": ["family"], "due": "2027-06-12"},
+  "body": "# Summer party\n\n…",
+  "version": "aba1b18f84b1…",
+  "created_at": null,
+  "modified_at": "2026-12-25T10:00:00+00:00",
+  "links": {"out": 2, "in": 1, "open": 0},
+  "index": {"text": "ready", "embedding": "ready"},
+  "access": {"can_edit": true, "can_delete": true}
+}
+```
+
+- `body` is everything below the header of the file, unchanged.
+- `properties` is the file's whole header, with every field as it is written
+  there. `status` and `type` beside it are what SRW understands: a file with
+  `status: proposal` reads `"status": "active"` and
+  `"properties": {"status": "proposal"}`. `type_derived` is true when the file
+  names no type and SRW took it from a tag or the folder.
+- `version` changes when the file changes.
+- `modified_at` is when the file last changed in Git, not what its header says.
+  In a connected knowledge base it is the date in the header, or when SRW first
+  saw the note.
+- `index.embedding` is `ready`, `pending`, `failed` (with `error` and
+  `next_attempt_at`), or `off` when the installation has no embedding model. A
+  note is found by its words as soon as it is stored, and by its meaning once
+  this is `ready`.
+- `include=links` adds the names of the notes on both ends: `outgoing`,
+  `incoming`, and `unresolved` for links that lead to no note.
+
+### List notes
+
+| Parameter | Meaning |
+|---|---|
+| `type`, `status`, `tag` | Only these. Each can be repeated. `tag_mode=all` asks for notes with all the tags instead of any. |
+| `path_prefix` | Only notes whose path begins with this, for example `knowledge/recipes/`. |
+| `modified_after`, `modified_before` | Only notes changed since, or before, this time. |
+| `property.<name>` | A header field with this value, or a list that holds it: `property.person=anna`. |
+| `property.<name>.gte`, `.lte` | A range: `property.due.lte=2027-01-31`. Numbers are compared as numbers and everything else as text, so write the dates of a field in one form. |
+| `property.<name>.exists` | `true` or `false`. |
+| `sort`, `order` | `modified_at` (the default, newest first), `created_at`, `title`, `path` or `property.<name>`; `asc` or `desc`. Notes without the value come last. |
+| `include` | `body`, `links`, or both with a comma. Without `body` each note has the first 300 characters as `preview`. |
+| `limit`, `cursor` | 50 notes by default, at most 500. Send the answer's `cursor` with the same filters for the next page; it is `null` on the last one. |
+
+The answer has `notes`, `total`, `cursor`, and `unknown_properties`: fields you
+asked for that no note has, which is usually a typing error. A parameter that
+does not exist is refused with `422`.
+
+```bash
+curl -G "$SRW/api/knowledge/bases/$KB/notes" -H "Authorization: Bearer $TOKEN" \
+     -d tag=family -d property.due.lte=2027-01-31 -d sort=property.due
+```
+
+### Search
+
+```bash
+curl "$SRW/api/knowledge/search" -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"query": "how do we renew certificates", "limit": 5}'
+```
+
+| Field | Meaning |
+|---|---|
+| `query` | What to search for. |
+| `mode` | `hybrid` (the default) by meaning and words, as SRW's agents search; `words`; `exact` for a text and `regex` for a regular expression, both line by line and in any upper or lower case. |
+| `bases` | IDs of the knowledge bases to search, at most 16. Leave it out for all of yours. |
+| `type`, `status`, `tag`, `tag_mode`, `path_prefix`, `modified_after`, `modified_before` | As for the list. Without `status` only active notes are searched. |
+| `properties` | Header fields: `{"person": "anna", "due": {"lte": "2027-01-31"}}`. |
+| `limit` | 20 by default, at most 50. |
+| `context` | Neighbouring lines for `exact` and `regex`, 1 by default. |
+
+Each entry of `hits` has the `note` without its text. For `hybrid` and `words`
+it also has the `score`, the `section` and a `snippet`; for `exact` and `regex`
+the `line` in the file, its `text`, and the lines `before` and `after`. Those
+two also answer `total`, the number of matching lines.
+
+`mode` in the answer is the one that ran. When the search by meaning is not
+available it is `words`, and `notice` says why. `pending` counts the notes that
+cannot be found by meaning yet.
+
+### Files
+
+`GET /api/knowledge/bases/{id}/files` lists what is in Git now: `path`, `size`,
+`version`, and `kind` (`note` or `file`). A note has its `note_id`. When a
+Markdown file could not be read as a note, `error` says why; `pending` is true
+while the index has not seen this version. A connected knowledge base answers
+`501`.
+
+### A token for one knowledge base
+
+Give an application its own token, and let it open only what it needs: tick
+`knowledge:read` or `knowledge:write` in **Settings → API Keys** and choose
+**Only the ones I choose**. The token then carries `knowledge:read:<id>` or
+`knowledge:write:<id>`, which includes reading. It opens these knowledge bases
+and the few routes that work with any token, and nothing else, also when it
+belongs to an administrator. You must be a member of the project, and the token
+loses the knowledge base when you leave it.
+
+An application for several people keeps one such token on its server. Never put
+a token into a web page.
+
+### What an error looks like
+
+`{"detail": {"code": "not_found", "message": "…"}}`. The codes so far:
+`not_found`, `read_only`, `owner_only`, `invalid_parameter`, `invalid_cursor`,
+`invalid_pattern`, `search_too_slow`, `no_repository`, `not_supported_here` and
+`storage_unavailable`. A token without the scope, or limited to other knowledge
+bases, gets a plain text in `detail`, as everywhere.
 
 ## Your legion
 

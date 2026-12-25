@@ -167,7 +167,11 @@ func (a *App) knowledgeList() *cobra.Command {
 					return err
 				}
 				columns := []column{{"NAME", "name"}, {"KIND", "kind"}, {"ROLE", "role"}, {"NOTES", "notes"}, {"STATE", "state"}, {"ID", "id"}}
-				return a.printRows(format, "knowledge base", bases, columns, "id", false, table)
+				kindName := "knowledge base"
+				if format == output.Name {
+					kindName = "kb"
+				}
+				return a.printRows(format, kindName, bases, columns, "id", false, table)
 			}
 			base, err := a.resolveBase(ctx, client, args[0])
 			if err != nil {
@@ -221,7 +225,8 @@ func (a *App) knowledgeGet() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			path := strings.NewReplacer("{kb_id}", base, "{note_id}", url.PathEscape(args[1])).Replace(routes.KnowledgeNote.Path)
+			note := strings.TrimPrefix(args[1], "note/")
+			path := strings.NewReplacer("{kb_id}", base, "{note_id}", url.PathEscape(note)).Replace(routes.KnowledgeNote.Path)
 			response, err := client.Send(command.Context(), api.Request{
 				Method: routes.KnowledgeNote.Method, Path: path, Query: url.Values{"include": {"links"}}, Known: true,
 			})
@@ -230,18 +235,18 @@ func (a *App) knowledgeGet() *cobra.Command {
 			}
 			switch format {
 			case output.Name:
-				fmt.Fprintln(a.Out, "note/"+args[1])
+				fmt.Fprintln(a.Out, "note/"+note)
 				return nil
 			case output.JSON, output.YAML:
 				return output.Document(a.Out, format, response.Body)
 			}
-			var note struct {
+			var answer struct {
 				Body string `json:"body"`
 			}
-			if err := json.Unmarshal(response.Body, &note); err != nil {
+			if err := json.Unmarshal(response.Body, &answer); err != nil {
 				return exit.New(exit.Failed, "%s did not answer a note", path)
 			}
-			_, err = fmt.Fprintln(a.Out, strings.TrimSuffix(note.Body, "\n"))
+			_, err = fmt.Fprintln(a.Out, strings.TrimSuffix(answer.Body, "\n"))
 			return err
 		},
 	}
@@ -389,6 +394,7 @@ func (a *App) listBases(ctx context.Context, client *api.Client) ([]row, error) 
 
 // resolveBase is the id of a knowledge base named by id or by name.
 func (a *App) resolveBase(ctx context.Context, client *api.Client, wanted string) (string, error) {
+	wanted = strings.TrimPrefix(wanted, "kb/")
 	if isUUID(wanted) {
 		return strings.ToLower(wanted), nil
 	}

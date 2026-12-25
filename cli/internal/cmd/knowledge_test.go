@@ -123,7 +123,7 @@ func TestKnowledgeGet(t *testing.T) {
 	h := newHarness(t)
 	h.login()
 	knowledgeServer(h)
-	out, _, code := h.run("", "kb", "get", "Home", "shopping")
+	out, _, code := h.run("", "kb", "get", "kb/"+homeBase, "note/shopping")
 	if code != 0 || out != "# Shopping\n\n- [ ] Milk\n" {
 		t.Fatalf("code %d, out %q", code, out)
 	}
