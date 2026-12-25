@@ -225,7 +225,8 @@ class KnowledgeRecord:
     indexed_at: Optional[datetime] = None
     content_hash: Optional[str] = None
     # Which parts of the search found this note (dense, sparse, recency, exact,
-    # tag). Set by search_chunks; no column of knowledge_index.
+    # tag). Set by search_chunks for a search with exact or tags, or by words
+    # alone; no column of knowledge_index.
     matched_arms: List[str] = field(default_factory=list)
 
     @classmethod
@@ -3022,10 +3023,13 @@ class KnowledgeStore:
                 rrf_k=rrf_k,
             ),
         )
+        # An agent is told what found a note only where that says something:
+        # when it asked in several ways, or when the words had to decide alone.
+        tell = bool(exact or tags or found.by_words)
         records = []
         for hit, row in found.notes:
             record = KnowledgeRecord.from_row(row)
-            record.matched_arms = hit.arms
+            record.matched_arms = hit.arms if tell else []
             records.append(record)
         return KnowledgeSearchResults(records, lexical_fallback=found.by_words)
 

@@ -13,6 +13,8 @@ import pytest
 
 from agent.core.knowledge_injection import retrieve_bound_knowledge
 from agent.services.knowledge.bindings import KnowledgeBinding
+from shared.runtime.services import knowledge_store
+from shared.runtime.services.knowledge_queries import SearchHit
 from shared.runtime.services.knowledge_store import KnowledgeRecord, KnowledgeStore
 
 
@@ -66,24 +68,24 @@ class TestBoundKnowledgeRetrieval:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("native", [False, True])
     async def test_embedding_failure_still_injects_attributed_lexical_hits(
-        self, native
+        self, native, monkeypatch
     ):
         binding = _binding("docs", native=native)
-        note_row = uuid.uuid4()
+        hit = SearchHit(uuid.uuid4(), 0.5, ["sparse", "recency"])
+        monkeypatch.setattr(
+            knowledge_store, "search_notes", AsyncMock(return_value=[hit])
+        )
         db = AsyncMock()
-        db.fetch.side_effect = [
-            [{"note_row": note_row, "arms": ["sparse", "recency"]}],
-            [
-                {
-                    "id": note_row,
-                    "kb_id": binding.kb_id,
-                    "note_id": "deploy",
-                    "title": "Deployment",
-                    "note_type": "learning",
-                    "priority": 1,
-                    "content": "deploy safely",
-                }
-            ],
+        db.fetch.return_value = [
+            {
+                "id": hit.note_row,
+                "kb_id": binding.kb_id,
+                "note_id": "deploy",
+                "title": "Deployment",
+                "note_type": "learning",
+                "priority": 1,
+                "content": "deploy safely",
+            }
         ]
         embedder = SimpleNamespace(
             model="missing-model",
