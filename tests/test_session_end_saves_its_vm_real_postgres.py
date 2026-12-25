@@ -1073,6 +1073,55 @@ async def test_a_delete_over_a_held_end_does_not_wait_for_the_disk(db, monkeypat
     assert session.cluster.objects[claim] is going
 
 
+async def _deleted_and_its_disk_goes(db, monkeypatch):
+    """Its End is done, its Delete begins in a moment, and Kubernetes still deletes the
+    disk. Returns that too."""
+    session = await _held(db, monkeypatch, "says_no")
+    disk = [("datavolumes", session.claim), ("pvc", session.claim)]
+    going = {key: session.cluster.objects[key] for key in disk}
+    assert await session.flow() == ENDING
+    session.cluster.machines_stop()
+    for item in going.values():
+        item["metadata"]["deletionTimestamp"] = "2026-12-25T14:00:00Z"
+    session.cluster.objects |= going
+    assert await session.ends_once(by_a_person=False) == ENDED
+    return session, going
+
+
+@pytest.mark.asyncio
+async def test_no_resume_before_the_disk_of_a_deleted_session_is_gone(db, monkeypatch):
+    """A Resume before that Delete wins, but nothing holds back the next VM, and it
+    would come up on a disk that goes."""
+    session, going = await _deleted_and_its_disk_goes(db, monkeypatch)
+    resume = controls.thread_resume_operations(main.app.state.resources)
+
+    async def resumes():
+        thread = await db.get_thread(session.owner)
+        return await resume.resume_thread(session.owner, {}, dict(thread))
+
+    for controller in ("answers", "is_silent"):
+        with monkeypatch.context() as patched, pytest.raises(HTTPException) as answer:
+            if controller == "is_silent":
+                nothing = AsyncMock(return_value=None)
+                patched.setattr(session.provisioner, "_query_http", nothing)
+            await resumes()
+        assert (answer.value.status_code, answer.value.detail["code"]) == (
+            409,
+            "session_disk_being_deleted",
+        )
+        assert (await db.get_thread(session.owner))["status"] == "ended"
+
+    for key in going:
+        del session.cluster.objects[key]
+    await resumes()
+    assert (await db.get_thread(session.owner))["status"] != "ended"
+    await session.gets_a_vm()
+    assert session.vm_there and session.disk_uid not in (
+        None,
+        going["pvc", session.claim]["metadata"]["uid"],
+    )
+
+
 # --- a VM that is silent, or gone (F80) --------------------------------------
 
 

@@ -49,13 +49,18 @@ from orchestrator.services.session_vm_disk_delete import (
     wait_for_the_vm_of_a_found_disk,
 )
 from orchestrator.services.snapshot_service import CaptureReport
-from orchestrator.services.vm_provisioner import STOP_WITHOUT_GUEST_SETTLE_S
+from orchestrator.services.vm_provisioner import (
+    STOP_WITHOUT_GUEST_SETTLE_S,
+    VMTeardownIdentity,
+    rootdisk_went,
+)
 from orchestrator.services.vm_rootdisk_use import was_used
 from orchestrator.services.vm_thread_legacy_absence import VM_TAKES_DISK_ALONG_MESSAGE
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "DISK_IS_BEING_DELETED",
     "DISK_STILL_GOES",
     "SessionDiskStillGoes",
     "SessionVMSaveDue",
@@ -69,6 +74,7 @@ __all__ = [
     "held_as",
     "held_end",
     "how_it_may_stop",
+    "its_disk_is_in_the_way",
     "its_disk_still_goes",
     "its_guest_did_not_stop",
     "save_before_the_end",
@@ -110,6 +116,14 @@ class SessionVMSaveDue(RuntimeError):
 
 #: The outcome of a release after which the End waits for the disk.
 DISK_STILL_GOES = "disk_still_goes"
+
+
+#: The answer to a Resume.
+DISK_IS_BEING_DELETED = {
+    "code": "session_disk_being_deleted",
+    "message": "The session cannot be resumed yet: the disk of its VM is still being "
+    "deleted. Try it again in a moment.",
+}
 
 
 class SessionDiskStillGoes(RuntimeError):
@@ -710,7 +724,8 @@ async def its_disk_still_goes(
     Session needs the name of that disk, so the End is not done before.
 
     It waits some minutes at most: a disk that somebody has taken off its VM never
-    goes. A Delete, also one over this End, needs no name and does not wait."""
+    goes. A Delete, also one over this End, needs no name and does not wait. For a
+    Resume before that Delete begins: ``its_disk_is_in_the_way``."""
     if not await provisioner.rootdisk_went_with_vm(
         "thread", thread_id
     ) or await provisioner.captured_vm_and_disk_are_gone(thread_id, identity):
@@ -731,6 +746,25 @@ async def its_disk_still_goes(
         thread_id,
     )
     return False
+
+
+async def its_disk_is_in_the_way(provisioner: Any, thread: Mapping[str, Any]) -> bool:
+    """A person deleted the Session, and its End is done without a look at the disk
+    that goes with the VM. The next VM would come up on that disk. Also when the
+    controller does not say now that it is gone."""
+    vm = _vm(thread)
+    return (
+        delete_goes_on(thread)
+        and rootdisk_went(vm)
+        and not await provisioner.captured_vm_and_disk_are_gone(
+            str(thread["id"]),
+            VMTeardownIdentity(
+                provision_generation=vm.get("provision_generation"),
+                vm_uid=vm.get("vm_uid"),
+                rootdisk_pvc_uid=vm["rootdisk_pvc_uid"],
+            ),
+        )
+    )
 
 
 #: How long the Delete of a Session waits for the store. One that has gone down since

@@ -50,7 +50,11 @@ from orchestrator.services.session_runtime_admission import (
     thread_runtime_authority,
     thread_runtime_refusal_detail,
 )
-from orchestrator.services.session_vm_final_save import why_it_is_held
+from orchestrator.services.session_vm_final_save import (
+    DISK_IS_BEING_DELETED,
+    its_disk_is_in_the_way,
+    why_it_is_held,
+)
 from orchestrator.services.snapshot_retention import SessionArchiveExpired
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.thread_retirement import ThreadRetirementOperations
@@ -68,6 +72,7 @@ class ThreadResumeDependencies:
     agent_provisioner: Any
     persistent_provisioner: Any
     container_provisioner: Any
+    vm_provisioner: Any
     workspace_suspension_service: Any
     main_cloud_router: Any
     officer_conference_service: Any
@@ -673,6 +678,8 @@ async def resume_thread(
                     "retry_after": pending_fence["gc_after"].isoformat(),
                 },
             )
+        if await its_disk_is_in_the_way(dependencies.vm_provisioner, thread):
+            raise HTTPException(status_code=409, detail=dict(DISK_IS_BEING_DELETED))
         from orchestrator.services.vm_thread_retained_resume import (
             VmUpgradeDiskPurged,
         )

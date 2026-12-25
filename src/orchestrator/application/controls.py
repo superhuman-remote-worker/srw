@@ -666,6 +666,7 @@ def thread_resume_operations(
             agent_provisioner=agent_provisioner_module.agent_provisioner,
             persistent_provisioner=persistent_provisioner_module.persistent_provisioner,
             container_provisioner=container_provisioner_module.container_provisioner,
+            vm_provisioner=vm_provisioner_module.vm_provisioner,
             workspace_suspension_service=workspace_suspension.workspace_suspension_service,
             main_cloud_router=resources.main_cloud_router,
             officer_conference_service=officer_conference_service,
