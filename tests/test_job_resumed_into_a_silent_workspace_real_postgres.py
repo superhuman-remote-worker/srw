@@ -472,6 +472,44 @@ async def test_a_job_queued_behind_an_open_clean_up_gets_its_new_workspace(
     assert w.cluster.pods_created == 2
 
 
+async def controls_without_ssh(db, monkeypatch, w):
+    no_ssh = AsyncMock(side_effect=AssertionError("nothing answers in there"))
+    for name in ("quiesce_job_workspace", "retire_managed_repository_processes"):
+        monkeypatch.setattr(container_provisioner, name, no_ssh)
+    controls = await end_cases.end_controls(db, w, commands_on=True)
+    controls.wait_for_stateless_cancel_settle = functools.partial(
+        controls.wait_for_stateless_cancel_settle, timeout_seconds=0
+    )
+    return controls, no_ssh
+
+
+@pytest.mark.asyncio
+@silent.LANES
+async def test_a_delete_after_the_cancel_does_not_wait_ten_minutes(
+    db, monkeypatch, tmp_path, lane
+):
+    """The lifecycle loop leaves the workspace of a cancelled Job alone for ten
+    minutes. Delete finishes it itself, as soon as no process runs on it."""
+    w = await held_job(db, monkeypatch, lane=lane)
+    ends = await resume_leaves_the_clean_up_open(
+        db, monkeypatch, tmp_path, w, "a_process_runs"
+    )
+    controls, no_ssh = await controls_without_ssh(db, monkeypatch, w)
+    await end_cases.cancel(db, w, controls)
+
+    with pytest.raises(HTTPException) as refused:
+        await end_cases.delete(db, w, controls)
+    assert refused.value.status_code == 503
+    assert refused.value.detail == "Workspace authority retirement is incomplete"
+
+    ends()
+    assert (await pass_of_the_lifecycle_loop(db, w))["settled_at"] is None
+    assert (await end_cases.delete(db, w, controls))["status"] == "deleted"
+    no_ssh.assert_not_awaited()
+    assert await db.get_job(w.owner.id) is None
+    assert w.cluster.objects == {}
+
+
 @pytest.mark.asyncio
 @silent.LANES
 @LEFT_OPEN
@@ -482,13 +520,7 @@ async def test_a_job_with_an_open_clean_up_is_cancelled_and_deleted(
     on it stays open, and the lifecycle loop finishes it."""
     w = await held_job(db, monkeypatch, lane=lane)
     ends = await resume_leaves_the_clean_up_open(db, monkeypatch, tmp_path, w, why)
-    no_ssh = AsyncMock(side_effect=AssertionError("nothing answers in there"))
-    for name in ("quiesce_job_workspace", "retire_managed_repository_processes"):
-        monkeypatch.setattr(container_provisioner, name, no_ssh)
-    controls = await end_cases.end_controls(db, w, commands_on=True)
-    controls.wait_for_stateless_cancel_settle = functools.partial(
-        controls.wait_for_stateless_cancel_settle, timeout_seconds=0
-    )
+    controls, no_ssh = await controls_without_ssh(db, monkeypatch, w)
 
     with pytest.raises(HTTPException) as refused:
         await end_cases.delete(db, w, controls)
@@ -500,11 +532,13 @@ async def test_a_job_with_an_open_clean_up_is_cancelled_and_deleted(
     assert intent["resource_policy"] == "terminal_reclaim"
     if ends is not None:
         assert intent["settled_at"] is None
-        # The pinned lane says so (503). The other has cancelled the Job.
-        assert answer == (None if lane == "pinned" else {"status": "cancelled"})
+        # The pinned lane says so. The other has cancelled the Job.
+        pending = {"cleanup_pending": True} if lane == "pinned" else {}
+        assert answer == {"status": "cancelled", **pending}
         assert (await pass_of_the_lifecycle_loop(db, w))["settled_at"] is None
         await end_cases.still_ending(db, w, controls)
         ends()
+        await end_cases.past_the_snapshot_hold(db, w)
     assert (await pass_of_the_lifecycle_loop(db, w))["result_kind"] == "settled"
 
     ended = await current_job(db, w.job_id)
