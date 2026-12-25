@@ -2331,7 +2331,7 @@ async def _begin_next_vm(db, owner):
 @pytest.mark.parametrize(
     "record",
     [
-        {"rootdisk": None},
+        {"rootdisk": None, "rootdisk_goes_with_vm": None},
         {"rootdisk": "kept"},
         {"rootdisk": "gone", "rootdisk_goes_with_vm": None},
         {"rootdisk": "gone", "rootdisk_goes_with_vm": str(uuid4())},

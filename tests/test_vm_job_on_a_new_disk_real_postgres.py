@@ -13,9 +13,13 @@ import pytest
 
 from orchestrator.services import job_dispatcher, vm_provisioning_cleanup
 from orchestrator.services import vm_provisioner as vm_provisioner_module
+from orchestrator.services.job_vm_final_save import free_ended_job_vm
 from orchestrator.services.job_workspace_restore_record import (
     clear_restore_notice,
     pending_notice_fields,
+)
+from orchestrator.services.vm_workspace_recovery_store import (
+    VMWorkspaceRecoveryStore,
 )
 from shared.workspace_restore_notice import GIT_NOTICE, SAVED_COPY_NOTICE
 from tests import test_job_gets_its_next_vm_real_postgres as next_vm
@@ -25,7 +29,12 @@ from tests.test_job_gets_its_next_vm_real_postgres import (
     _has_an_execution,
     _makes_vms,
 )
-from tests.test_job_vm_final_save_real_postgres import _context
+from tests.test_job_vm_final_save_real_postgres import (
+    _context,
+    _ended_job,
+    _save,
+    _start,
+)
 from tests.test_job_vm_never_made_real_postgres import no_wait  # noqa: F401
 from tests.test_silent_vm_replaced_real_postgres import (
     Clock,
@@ -37,6 +46,7 @@ from tests.test_silent_vm_replaced_real_postgres import (
     _freed,
     _lost,
     _no_worker_has_it,
+    _open_admissions,
     _settled,
     _silent_job,
     _the_next_vm_is_made,
@@ -45,8 +55,11 @@ from tests.test_silent_vm_replaced_real_postgres import (
 from tests.test_uncharged_vm_job_cancel_real_postgres import _job, _waits
 from tests.test_uncharged_vm_job_delete_real_postgres import LANES
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
+    ControllerFake,
+    _claim_runs_out,
     _schema_applied,  # noqa: F401
     _set_vm,
+    _waiting_job,
     controller_settings,  # noqa: F401
     db as _db_fixture,
     pg_dsn,  # noqa: F401
@@ -266,6 +279,110 @@ async def test_a_disk_that_went_with_its_vm_before_durable_creations_were_on(
     assert vm["rootdisk_pvc_uid"] not in {None, old}
     await dispatcher.passes()
     assert _told(await job.context()) == (GIT_NOTICE if ran else None)
+
+
+@pytest.mark.asyncio
+@LANES
+@RETRY
+@pytest.mark.parametrize("lasts_s", [30, 4000], ids=["seconds", "over_an_hour"])
+async def test_the_next_vm_waits_until_the_disk_of_the_last_one_is_gone(
+    db, monkeypatch, caplog, lane, retry, lasts_s
+):
+    """On a default installation Kubernetes deletes the disk a little after its VM.
+    A VM asked for in between finds the name taken, and then only a person helps.
+    ``durable``: the administrator has turned that and persistent disks on since."""
+    job = await next_vm._job(db, monkeypatch, next_vm.GOES, lane)
+    await _has_an_execution(db, UUID(job.owner))
+    Guest(monkeypatch).says = "silent"
+    dispatcher = next_vm.Dispatcher(monkeypatch, job)
+    first = await next_vm._is_taken_away(job, dispatcher)
+    if retry:
+        monkeypatch.setattr(controller_module, "VM_PERSISTENT_ROOTDISK", True)
+        monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
+        monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
+    disk = ("pvc", f"agent-vm-{job.owner}-rootdisk")
+    going = job.cluster.objects[disk]
+    job.cluster.machines_stop()
+    job.cluster.objects[disk] = going
+
+    for after_s in (100, lasts_s, 60):
+        vm = await dispatcher.passes(after_s=after_s)
+        assert vm["vm_uid"] == first["vm_uid"]
+        assert vm["retirement_cleanup_pending"] is True and vm["disk_stays"]
+    assert job.requests.count("POST") == 1
+    named = [r for r in caplog.records if "is still there" in r.getMessage()]
+    assert len(named) == (lasts_s > 3600)
+
+    del job.cluster.objects[disk]
+    freed = await dispatcher.passes(after_s=60)
+    assert (freed["status"], freed["rootdisk"]) == ("deleted", None)
+    assert not freed["retirement_cleanup_pending"] and not freed["disk_stays"]
+    vm = await dispatcher.passes()
+    if retry:
+        assert vm["creation_preflight"]["expected_pvc_uid"] is None
+        vm = await _the_next_vm_is_made(db, monkeypatch, UUID(job.owner))
+    assert vm["status"] == "created" and vm["vm_uid"] not in {None, first["vm_uid"]}
+    assert vm["rootdisk_pvc_uid"] not in {None, first["rootdisk_pvc_uid"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminating", [0, 1])
+async def test_the_vm_of_a_waiting_job_is_not_done_before_its_disk(db, terminating):
+    owner, _route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity, terminating=terminating)
+    controller.owns_disk, controller.disk_lingers = True, 10**6
+    _manager, reconciler, _store = _start(db, controller)
+
+    for _ in range(3):
+        await reconciler.tick()
+        await _claim_runs_out(db, owner)
+
+    assert controller.deletes == [{"purge_disk": False}]
+    vm = (await _context(db, owner))["vm"]
+    assert vm["status"] == "retiring_process_zero" and vm.get("rootdisk") is None
+    assert await _open_admissions(db, owner)
+
+    controller.disk_lingers = 0
+    await reconciler.tick()
+
+    vm = (await _context(db, owner))["vm"]
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", None)
+    assert not await _open_admissions(db, owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_person", [False, True], ids=["background", "delete"])
+async def test_the_vm_of_an_ended_job_is_not_done_before_its_disk(db, by_person):
+    """Only a Resume needs the name of the disk, so a Delete of the Job goes on."""
+    owner, _identity, controller = await _ended_job(db)
+    controller.owns_disk, controller.disk_lingers = True, 10**6
+    manager, _reconciler, store = _start(db, controller)
+    [inst] = await manager.list_instances()
+    assert await _save(db, owner, controller, store)
+    assert await manager.give_up(inst, 0) is False
+    assert not controller.vm_present
+
+    async def frees():
+        return await free_ended_job_vm(
+            db,
+            VMWorkspaceRecoveryStore(db),
+            controller,
+            job_id=str(owner),
+            identity=await controller.capture_vm_teardown_identity(str(owner)),
+            by_person=by_person,
+        )
+
+    freed = await frees()
+    if not by_person:
+        assert freed.disposition == "retry_pending"
+        assert await _open_admissions(db, owner)
+        controller.disk_lingers = 0
+        freed = await frees()
+
+    assert (freed.disposition, freed.disk_kept) == ("completed", False)
+    vm = (await _context(db, owner))["vm"]
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", None)
+    assert not await _open_admissions(db, owner)
 
 
 @pytest.mark.asyncio

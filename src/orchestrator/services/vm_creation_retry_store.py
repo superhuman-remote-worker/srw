@@ -147,9 +147,14 @@ async def disk_is_gone(conn, job_id: UUID, old: dict) -> bool:
     """Whether the disk of this VM is proven gone.
 
     Either a delete of exactly this disk is complete: then it does not matter that
-    an earlier clean-up kept it. Or the VM owned it and is gone, as on every
-    installation without persistent disks. Should Kubernetes still be at it, the
-    controller starts no VM on a disk that this creation did not make.
+    an earlier clean-up kept it. Or the VM owned it, as on every installation
+    without persistent disks. Then the clean-up was to keep the disk and could not.
+
+    The mark ``rootdisk_goes_with_vm`` names the disk that the VM was seen to own.
+    It is written before the delete is sent, so alone it proves only that. A
+    ``rootdisk`` of None says that nothing was kept, and with the mark that this
+    disk was seen gone: every keep of a Job looks for it before it is complete
+    (``captured_vm_and_disk_are_gone``). None without the mark proves nothing.
     """
     from orchestrator.services.vm_provisioner import rootdisk_went
 

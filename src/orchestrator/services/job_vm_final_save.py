@@ -961,6 +961,16 @@ async def _release_admitted_vm(
             # Before the clean-up is closed: nothing else names a disk that was
             # kept.
             kept = not await end.provisioner.rootdisk_went_with_vm("job", end.job_id)
+            if not (
+                kept
+                or by_person
+                or await end.provisioner.captured_vm_and_disk_are_gone(
+                    end.job_id, end.identity
+                )
+            ):
+                # That was noted before the delete was sent. The clean-up stays open
+                # until then: after a Resume the next VM needs the name of the disk.
+                return FreedJobVM("retry_pending", outcome)
             claim = claim_digest(context)
             if not await end.note(
                 {

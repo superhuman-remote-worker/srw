@@ -408,8 +408,6 @@ async def recycle_provisioning_vm(
                 else "recovery_held"
             )
         else:
-            # The disk went with a VM that the Job has worked in.
-            lost = False
             replayed = disposition = completed_cleanup_outcome(cleanup)
             if replayed is None:
                 outcome = await provisioner.release_vm_captured(
@@ -427,13 +425,17 @@ async def recycle_provisioning_vm(
                 )
                 disposition, wait_s = outcome.disposition, outcome.wait_s
                 not_asked = outcome.not_asked
-            if disposition == "completed" and silence is not None:
-                lost = await provisioner.rootdisk_went_with_vm("job", job_id) is True
-                if lost and not await provisioner.captured_vm_and_disk_are_gone(
-                    job_id, identity
-                ):
-                    # That was noted before the delete was sent.
-                    disposition, wait_s = DISK_STAYS_KEY, SETTLE_POLL_S
+            went = disposition == "completed" and (
+                await provisioner.rootdisk_went_with_vm("job", job_id) is True
+            )
+            if went and not await provisioner.captured_vm_and_disk_are_gone(
+                job_id, identity
+            ):
+                # That was noted before the delete was sent. The next VM needs the
+                # name of that disk.
+                disposition, wait_s = DISK_STAYS_KEY, SETTLE_POLL_S
+            # The disk went with a VM that the Job has worked in.
+            lost = went and silence is not None
             if disposition == "completed" and replayed is None:
                 # Before the clean-up is closed: nothing else names the disk
                 # when the Job is deleted before it gets its next VM.
@@ -441,9 +443,7 @@ async def recycle_provisioning_vm(
                 # failed counts as one that was used.
                 # The next VM still waits for the end of this clean-up.
                 gone: dict[str, Any] = {"status": "deleted"}
-                if lost or (
-                    await provisioner.rootdisk_went_with_vm("job", job_id) is True
-                ):
+                if went:
                     gone |= {"rootdisk": None}
                 elif identity.rootdisk_pvc_uid is not None:
                     gone |= {
@@ -486,7 +486,7 @@ async def recycle_provisioning_vm(
                             NOT_ASKED_KEY: None,
                             DISK_STAYS_KEY: None,
                         }
-                        if silence is not None
+                        if silence is not None or vm.get(DISK_STAYS_KEY)
                         else {}
                     ),
                     **updates,
@@ -522,7 +522,7 @@ async def recycle_provisioning_vm(
     delay = min(60 * 2 ** min(attempts, 3), RETRY_MAX_S)
     if wait_s is not None:
         delay = min(delay, wait_s, SETTLE_POLL_S)
-    if silence is not None:
+    if silence is not None or disposition == DISK_STAYS_KEY:
         updates |= await _tell(
             job_id,
             vm,

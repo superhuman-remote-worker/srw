@@ -1439,12 +1439,33 @@ class VMInstanceManager:
                 return False
             if outcome.disposition == "completed":
                 if not purge_disk:
+                    if await self._its_disk_stays(owner_kind, bound, identity):
+                        if isinstance(permit, LifecycleActionPermit):
+                            permit.skip("vm_retirement_retry_pending", settled=True)
+                        return False
                     await self._record_kept_disk(owner_kind, bound, identity)
                 await self._complete_destructive_cleanup(cleanup, outcome="completed")
             return bool(outcome.deleted)
         except Exception:
             logger.exception("Failed to delete VM %s", inst.id)
             return False
+
+    async def _its_disk_stays(
+        self, owner_kind: str, owner_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """The disk of this Job's VM was to go with it, and is not gone yet.
+
+        That was noted before the delete was sent. The next VM needs the name of
+        the disk, so the clean-up stays open, and the next pass asks again.
+        """
+        return (
+            owner_kind == "job"
+            and await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
+            is True
+            and not await self._provisioner.captured_vm_and_disk_are_gone(
+                owner_id, identity
+            )
+        )
 
     async def _record_kept_disk(
         self,
@@ -1814,20 +1835,16 @@ class VMInstanceManager:
             if outcome.disposition != "completed":
                 await self._recycle_is_open(row, identity, outcome.disposition)
                 return False
+            if not purge_disk and await self._its_disk_stays(
+                owner_kind, owner_id, identity
+            ):
+                await self._recycle_is_open(row, identity, DISK_STAYS_KEY)
+                return False
             disk_is_gone = (
                 disk_may_be_gone
                 and await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
                 is True
             )
-            if (
-                disk_is_gone
-                and not await self._provisioner.captured_vm_and_disk_are_gone(
-                    owner_id, identity
-                )
-            ):
-                # That was noted before the delete was sent. The next pass asks again.
-                await self._recycle_is_open(row, identity, DISK_STAYS_KEY)
-                return False
         if purge_disk:
             await self._merge_vm_record(
                 owner_kind, owner_id, identity, {"status": "deleted", "rootdisk": None}
