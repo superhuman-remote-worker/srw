@@ -238,9 +238,13 @@ export function statedReason(
 /** The server's sentence for a task the agent could not do, before its summary. */
 const COULD_NOT_DO = 'The agent could not do the task: ';
 
-/** Whether a reason says no more than the summary, which the page shows itself. */
+/**
+ * Whether a reason says no more than the summary, which the page shows itself.
+ * Not compared word for word: the server takes secrets out of the summary, and
+ * not out of the reason, which must not show them beside it.
+ */
 export function repeatsSummary(reason: string, summary: string | null): boolean {
-  return !!summary && reason === COULD_NOT_DO + summary.trim();
+  return !!summary && reason.startsWith(COULD_NOT_DO);
 }
 
 /** A server's message in parts: what stands between backticks is a name. */

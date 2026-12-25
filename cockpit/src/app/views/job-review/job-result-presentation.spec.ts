@@ -17,6 +17,7 @@ import {
   isLongCapture,
   itemFacts,
   leadItem,
+  repeatsSummary,
   resultPhase,
   reviewCounts,
   rowName,
@@ -197,6 +198,20 @@ describe('statedReason', () => {
     expect(statedReason({status: 'failed'})).toBeNull();
     expect(statedReason({status: 'processing', error_message: why})).toBeNull();
     expect(statedReason({status: 'completed', error_message: why})).toBeNull();
+  });
+});
+
+describe('repeatsSummary', () => {
+  const reason = 'The agent could not do the task: The login with hunter2 was refused.';
+
+  it('knows its summary again when the server took a secret out of it', () => {
+    expect(repeatsSummary(reason, 'The login with hunter2 was refused.')).toBe(true);
+    expect(repeatsSummary(reason, 'The login with [REDACTED] was refused.')).toBe(true);
+  });
+
+  it('keeps a reason that says something else, or stands alone', () => {
+    expect(repeatsSummary('The workspace ran out of memory.', 'The login was refused.')).toBe(false);
+    expect(repeatsSummary(reason, null)).toBe(false);
   });
 });
 
