@@ -43,7 +43,7 @@ NOTE_VIEW_LINK_LIMIT = 100
 
 # How long a search waits for the embedding of its query before it goes on with
 # the words alone.
-QUERY_EMBEDDING_TIMEOUT_SECONDS = 10.0
+QUERY_EMBEDDING_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
