@@ -1394,7 +1394,8 @@ class VMInstanceManager:
                 # Given up now. What was planned before was never sent: a purge
                 # that may not go on, or a keep that no Delete would accept.
                 left_open = None
-            if not purge_disk and self._is_ended_job(inst) and left_open != "keep":
+            ended_job_keep = not purge_disk and self._is_ended_job(inst)
+            if ended_job_keep and left_open != "keep":
                 cleanup = await self._admit_ended_job_keep(inst, identity, permit)
             else:
                 cleanup = await self._admit_destructive_cleanup(
@@ -1422,6 +1423,9 @@ class VMInstanceManager:
                         # keep records that itself, in _record_kept_disk.
                         **({} if purge_disk else {"record_deleted_status": False}),
                         **({"stop_without_guest": True} if stop_without_guest else {}),
+                        # An operator deleted the VM, as a Resume advises. See
+                        # ``_settle_open_recycle``.
+                        **({"disk_may_be_gone": True} if ended_job_keep else {}),
                         **vm_cleanup_kwargs(cleanup),
                     )
             if isinstance(

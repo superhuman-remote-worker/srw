@@ -150,6 +150,21 @@ def silent_vm_text(provisioner: Any) -> str:
     return VM_IS_REPLACED if provisioner.mode == "same-cluster" else VM_IS_ASKED_AGAIN
 
 
+#: The answer to a Resume while the Job's VM is there and was never ready. That of a
+#: Job that waits may still be starting, and the dispatcher looks after it.
+VM_IS_NOT_READY = {
+    "code": "job_vm_not_ready",
+    "message": "The job was not resumed: its VM is not ready yet. If the VM is still "
+    "starting, the job goes on by itself. If this lasts, cancel the job; once its VM "
+    "is gone, Resume works.",
+}
+#: The same when the Job has ended.
+VM_IS_STILL_THERE = {
+    "code": "job_vm_still_there",
+    "message": "The job was not resumed: its old VM is still there. Try again in a few "
+    "minutes. If this lasts, an operator has to copy out the files that are still "
+    "needed and delete the VM; then Resume works.",
+}
 #: Why a resumed Job gets no next VM.
 VM_DISK_IS_UNPROVEN = (
     "This job can't start: SRW can't confirm whether the disk of its last VM was kept "

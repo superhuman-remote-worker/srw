@@ -94,6 +94,8 @@ from orchestrator.services.vm_kept_disk import (
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
 from orchestrator.services.vm_provisioning_cleanup import (
     DISK_DELETE_LEFT_OPEN,
+    VM_IS_NOT_READY,
+    VM_IS_STILL_THERE,
     job_waits_for_its_old_vm,
     open_cleanup_text,
 )
@@ -273,6 +275,17 @@ def workspace_authority_conflict(
         constraint,
     )
     return HTTPException(status_code=409, detail=dict(JOB_STATE_CONFLICT_DETAIL))
+
+
+def vm_is_still_there(
+    exc: asyncpg.CheckViolationError, job: Mapping[str, Any]
+) -> HTTPException | None:
+    """409 when a Resume would drop the record of a VM that nobody has stopped."""
+    if exc.constraint_name != "managed_repository_vm_process_zero_required":
+        return None
+    ended = job.get("status") in {"completed", "failed", "cancelled"}
+    detail = VM_IS_STILL_THERE if ended else VM_IS_NOT_READY
+    return HTTPException(status_code=409, detail=dict(detail))
 
 
 _VM_NEVER_MADE_MESSAGE = (
@@ -2528,7 +2541,7 @@ class JobControlOperations:
         except asyncpg.CheckViolationError as e:
             conflict = workspace_authority_conflict(
                 e, logger=self.dependencies.logger, job_id=job_id
-            )
+            ) or vm_is_still_there(e, job)
             if conflict is not None:
                 raise conflict from e
             # Other check violations (the project deletion fence) keep the

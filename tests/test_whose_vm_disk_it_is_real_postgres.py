@@ -24,9 +24,13 @@ from kubernetes.client.exceptions import ApiException
 from orchestrator.security.vm_guest import VmGuestIdentity
 from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services.job_vm_without_charge import JobVMWithoutCharge
+from orchestrator.services.lifecycle.reconciler import InstanceLifecycleReconciler
+from orchestrator.services.lifecycle.vm_manager import VMInstanceManager
 from orchestrator.services.vm_guest_events import record_register
 from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY, names_the_disk
+from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
 from tests import test_job_vm_never_made_real_postgres as never_made
+from tests.test_job_end_saves_first_real_postgres import _long_ago, _minutes_pass
 from tests.test_session_delete_default_installation_real_postgres import KubeVirt
 from tests.test_session_delete_leaves_a_found_disk_real_postgres import (
     _with_a_found_disk,
@@ -181,6 +185,16 @@ class OnNodes(Waiting):
             UUID(self.owner),
             float(SETTLE_S),
         )
+        # And until the background looks at an ended Job of the shared pool again.
+        await _long_ago(self.db, UUID(self.owner))
+
+    def operator_deletes_the_vm(self, *, and_leaves_its_disk):
+        """``kubectl delete vm``, or the same with ``--cascade=orphan``."""
+        if and_leaves_its_disk:
+            del self.cluster.objects["datavolumes", self.claim]["metadata"][
+                "ownerReferences"
+            ]
+        self.cluster.operator_deletes_vm(self.owner)
 
     async def deletes(self, tries=6):
         """The Delete, again and again. What it answered before it was done."""
@@ -592,6 +606,110 @@ async def test_a_resume_while_a_pinned_job_is_cleaned_up_wins(
     assert (job.disk_uid, job.vm_there) == (disk, left == "vm")
     assert not await job.open_clean_ups()
     assert await checkpoint_row_counts(db, UUID(job.owner)) != (0, 0, 0)
+
+
+# --- a Resume beside a VM that was never ready -------------------------------
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("commands", [False, True])
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [("paused", "job_vm_not_ready"), ("failed", "job_vm_still_there")],
+)
+async def test_a_resume_beside_a_vm_that_was_never_ready_says_what_to_do(
+    db, made, tmp_path, lane, commands, status, code
+):
+    job = await made(lane, False)
+    job.commands = commands
+    await job.gets_a_vm()
+    await db.execute("UPDATE jobs SET status=$1::text", status)
+    before = await job.as_it_is()
+
+    answered, detail = await job.resume(tmp_path)
+
+    assert (answered, detail["code"]) == (409, code)
+    assert await job.as_it_is() == before
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("disk", ["goes_with_the_vm", "is_left", "outlives_every_vm"])
+async def test_a_cancelled_job_on_a_found_disk_is_resumed_after_all(
+    db, made, tmp_path, caplog, lane, disk
+):
+    """The whole way out that the WARNING and the Resume name. Where a VM owns its
+    disk Kubernetes deletes both, so the files have to be copied out before."""
+    job = await made(lane, disk == "outlives_every_vm")
+    files = job.files_are_put_there()
+    assert await job.gets_a_vm() == files
+    await db.execute("UPDATE jobs SET status='paused'")
+    caplog.clear()
+    await job.cancel()
+    await job.minutes()
+
+    if disk != "outlives_every_vm":
+        assert job.vm_there and job.disk_uid == files
+        assert len(_named(caplog, files)) == 1
+        answered, detail = await job.resume(tmp_path)
+        assert (answered, detail["code"]) == (409, "job_vm_still_there")
+        job.operator_deletes_the_vm(and_leaves_its_disk=disk == "is_left")
+        await job.minutes()
+
+    assert not job.vm_there and not await job.open_clean_ups()
+    assert job.disk_uid == (None if disk == "goes_with_the_vm" else files)
+    assert await job.resume(tmp_path) == (200, "queued")
+    assert "vm" not in await job.context()
+    assert await job.gets_a_vm() == job.disk_uid is not None
+    assert (job.disk_uid == files) is (disk != "goes_with_the_vm")
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+@pytest.mark.parametrize("given_up", ["after_the_end", "while_it_waited"])
+async def test_an_ended_job_is_resumed_after_an_operator_deleted_its_vm(
+    db, made, tmp_path, lane, status, given_up
+):
+    """The same way out, for a Job whose own disk goes with its VM."""
+    job = await made(lane, False)
+    manager = VMInstanceManager(
+        job.provisioner,
+        None,
+        None,
+        db,
+        workspace_recovery_store=VMWorkspaceRecoveryStore(db),
+    )
+    reaper = InstanceLifecycleReconciler([manager])
+
+    async def minutes():
+        for _ in range(8):
+            await job.background()
+            await reaper.tick()
+            await _minutes_pass(db, UUID(job.owner))
+            await job.time_passes()
+
+    disk = await job.gets_a_vm()
+    await db.execute("UPDATE jobs SET status='paused'")
+    if given_up == "while_it_waited":
+        await minutes()
+    if status == "cancelled":
+        await job.cancel()
+    else:
+        await db.execute(
+            "UPDATE jobs SET status='failed',completed_at=now()-interval '1 hour'"
+        )
+    await minutes()
+    assert job.vm_there and job.disk_uid == disk
+    assert (await job.resume(tmp_path))[0] == 409
+
+    job.operator_deletes_the_vm(and_leaves_its_disk=False)
+    await minutes()
+
+    assert not await job.open_clean_ups() and job.disk_uid is None
+    assert await job.resume(tmp_path) == (200, "queued")
+    assert await job.gets_a_vm() == job.disk_uid not in {None, disk}
 
 
 # --- Cancel ------------------------------------------------------------------

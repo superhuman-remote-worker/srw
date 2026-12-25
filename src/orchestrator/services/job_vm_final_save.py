@@ -992,6 +992,9 @@ async def _release_admitted_vm(
             capture_snapshot=False,
             **({"stop_without_guest": True} if by_person or keep else {}),
             **({"record_deleted_status": False} if keep else {}),
+            # An operator who deletes such a VM, as the warning says, may delete the
+            # disk with it. No file of the Job was on it.
+            **({"disk_may_be_gone": True} if keep and end.found_disk(context) else {}),
             **vm_cleanup_kwargs(cleanup),
         )
         disposition = outcome.disposition
