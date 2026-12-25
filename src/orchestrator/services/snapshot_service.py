@@ -876,9 +876,12 @@ class SnapshotService:
                 e,
             )
 
-    async def _probe_store(self) -> None:
-        """Build the data client, ensure the bucket, build the store-check
-        client, then publish both; raises."""
+    async def _probe_store(self, *, in_background: bool = False) -> None:
+        """Ensure the bucket, then publish the data client and the store-check
+        client; raises. The start of the orchestrator waits for it, so the
+        store-check client asks: a store that never answers would hold the data
+        client for minutes. Only ``in_background`` the data client creates a
+        missing bucket, because a slow store can need longer for that."""
         settings = self._store_settings or {}
         store = {
             "endpoint_url": settings["endpoint"],
@@ -886,16 +889,6 @@ class SnapshotService:
             "aws_secret_access_key": settings["secret_key"],
             "region_name": settings["region"],
         }
-        client = boto3.client(
-            "s3",
-            **store,
-            config=BotoConfig(
-                signature_version="s3v4",
-                retries={"max_attempts": 3, "mode": "standard"},
-            ),
-        )
-        # Ensure bucket exists (auto-create for dev)
-        await _joined_blocking_call(self._ensure_bucket, client)
         # Building a client sends nothing to the store.
         check_client = boto3.client(
             "s3",
@@ -910,6 +903,17 @@ class SnapshotService:
                 },
             ),
         )
+        client = boto3.client(
+            "s3",
+            **store,
+            config=BotoConfig(
+                signature_version="s3v4",
+                retries={"max_attempts": 3, "mode": "standard"},
+            ),
+        )
+        # Ensure bucket exists (auto-create for dev)
+        creator = {"creator": client} if in_background else {}
+        await _joined_blocking_call(self._ensure_bucket, check_client, **creator)
         # The clients first: a reader that sees is_available uses them at once.
         self._s3_check = check_client
         self._s3 = client
@@ -932,7 +936,7 @@ class SnapshotService:
         if self._store_settings is None:
             return False
         try:
-            await self._probe_store()
+            await self._probe_store(in_background=True)
         except Exception as e:
             self._reprobe_failures += 1
             level = (
@@ -954,15 +958,16 @@ class SnapshotService:
         self._reprobe_failures = 0
         return True
 
-    def _ensure_bucket(self, client: Any = None) -> None:
-        """Create the bucket if it doesn't exist (synchronous, run in thread)."""
+    def _ensure_bucket(self, client: Any = None, *, creator: Any = None) -> None:
+        """Create the bucket if it doesn't exist, with ``creator`` if there is
+        one (synchronous, run in thread)."""
         s3 = client if client is not None else self._s3
         try:
             s3.head_bucket(Bucket=self._bucket)
         except ClientError as e:
             error_code = e.response.get("Error", {}).get("Code", "")
             if error_code in ("404", "NoSuchBucket"):
-                s3.create_bucket(Bucket=self._bucket)
+                (creator or s3).create_bucket(Bucket=self._bucket)
                 logger.info("Created S3 bucket: %s", self._bucket)
             else:
                 raise

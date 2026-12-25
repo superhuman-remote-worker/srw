@@ -27,7 +27,10 @@ import base64
 import hashlib
 import json
 import logging
+import threading
+import time
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -1372,9 +1375,83 @@ class TestStoreReprobe:
         assert svc.needs_reprobe is False
         assert svc._s3 is client
         assert svc._s3_check is client
-        # One client on the failing probe; the data client and the check
-        # client on the re-probe.
-        assert built == ["http://garage:3900"] * 3
+        # The check client and the data client, on each of the two probes.
+        assert built == ["http://garage:3900"] * 4
+
+    @pytest.mark.asyncio
+    async def test_a_store_that_accepts_and_never_answers_does_not_hold_up_the_start(
+        self, monkeypatch
+    ):
+        """``connect()`` is awaited before the orchestrator answers its startup
+        probe. The real clients and a real socket."""
+        from orchestrator.services import snapshot_service as module
+
+        answers = threading.Event()
+
+        class Store(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                # Not for ever, so that a client that waits ends the test too.
+                answers.wait(8)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Store)
+        server.daemon_threads, server.block_on_close = True, False
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        monkeypatch.setattr(module, "STORE_CHECK_CONNECT_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(module, "STORE_CHECK_READ_TIMEOUT_S", 0.3)
+        monkeypatch.setenv("S3_ENDPOINT", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("SNAPSHOT_S3_ACCESS_KEY_ID", "key-id")
+        monkeypatch.setenv("SNAPSHOT_S3_SECRET_ACCESS_KEY", "key-secret")
+        svc = SnapshotService()
+        try:
+            started = time.monotonic()
+            await svc.connect(db=None)
+
+            assert time.monotonic() - started < 6
+            assert svc.is_available is False
+            assert svc.needs_reprobe is True
+            answers.set()
+            assert await svc.reprobe() is True
+            assert svc.is_available is True
+        finally:
+            answers.set()
+            server.shutdown()
+            server.server_close()
+
+    @pytest.mark.asyncio
+    async def test_a_bucket_that_takes_long_to_create_is_created_by_the_reprobe(
+        self, store, monkeypatch
+    ):
+        """At the start nobody waits longer than the check client does; in the
+        background the data client has a minute for it."""
+        from orchestrator.services import snapshot_service as module
+
+        no_bucket = ClientError({"Error": {"Code": "404"}}, "HeadBucket")
+        check, data = MagicMock(), MagicMock()
+        check.head_bucket.side_effect = no_bucket
+        check.create_bucket.side_effect = TimeoutError("read timed out")
+        monkeypatch.setattr(module, "BotoConfig", lambda **kwargs: kwargs)
+
+        def build(*_, config, **__):
+            return check if "read_timeout" in config else data
+
+        monkeypatch.setattr(module, "boto3", MagicMock(client=build))
+        svc = SnapshotService()
+
+        await svc.connect(db=None)
+
+        assert svc.is_available is False
+        check.create_bucket.assert_called_once_with(Bucket="srw-snapshots")
+        assert data.mock_calls == []
+
+        assert await svc.reprobe() is True
+        data.create_bucket.assert_called_once_with(Bucket="srw-snapshots")
+        assert check.create_bucket.call_count == 1 and check.head_bucket.call_count == 2
+        data.head_bucket.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_permanent_403_keeps_failing_with_a_rate_limited_warning(
@@ -1422,12 +1499,8 @@ class TestStoreReprobe:
 
         assert svc.is_available is True
         (
+            (check_service, check_kwargs, check_client),
             (data_service, data_kwargs, data_client),
-            (
-                check_service,
-                check_kwargs,
-                check_client,
-            ),
         ) = built
         # The data client is as it was: three retries, botocore's own waits.
         assert data_kwargs.pop("config") == {
@@ -1454,9 +1527,9 @@ class TestStoreReprobe:
         )
         assert svc._s3 is data_client
         assert svc._s3_check is check_client
-        # The bucket is ensured on the data client, as before.
-        data_client.head_bucket.assert_called_once_with(Bucket="srw-snapshots")
-        check_client.head_bucket.assert_not_called()
+        # The start waits for this question.
+        check_client.head_bucket.assert_called_once_with(Bucket="srw-snapshots")
+        data_client.head_bucket.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_an_unconfigured_store_is_never_reprobed(self, monkeypatch):
