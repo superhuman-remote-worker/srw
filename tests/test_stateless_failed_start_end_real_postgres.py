@@ -2695,6 +2695,7 @@ async def test_background_scan_advances_past_held_batch_and_wraps(
     store.mark_stale_agents_offline = AsyncMock(side_effect=next_sweep)
     store.list_retryable_initial_creation_retirements = AsyncMock(side_effect=discover)
     store.get_thread = database.get_thread
+    store.acquire = database.acquire
     await detector.stale_agent_detector(
         shutdown,
         dependencies=_detector_dependencies(

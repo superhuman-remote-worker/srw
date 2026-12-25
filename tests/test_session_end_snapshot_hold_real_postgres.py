@@ -553,6 +553,8 @@ async def run_the_detector(database, case, monkeypatch, *, sweeps, pause, limit=
         database.list_retryable_stateless_end_settlements
     )
     store.get_thread = database.get_thread
+    # The step that goes on with accepted Deletes reads the database itself.
+    store.acquire = database.acquire
     monkeypatch.setattr(detector, "_offline_retirement_backoff", {})
     monkeypatch.setattr(detector, "STATELESS_END_SETTLEMENT_SWEEP_SECONDS", limit)
     monkeypatch.setattr(detector, "PINNED_RETIREMENT_POLL_SECONDS", 60.0)

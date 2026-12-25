@@ -564,6 +564,7 @@ async def test_detector_finishes_acknowledged_end_after_physical_cleanup(
         database.list_retryable_stateless_end_settlements
     )
     store.get_thread = database.get_thread
+    store.acquire = database.acquire
     await detector.stale_agent_detector(
         shutdown,
         dependencies=_detector_dependencies(
