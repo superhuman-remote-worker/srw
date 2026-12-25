@@ -1053,10 +1053,12 @@ def _is_retired(note: Dict[str, Any]) -> bool:
 
 
 def _type_line(note: Dict[str, Any]) -> str:
-    """``kb_read``'s type, which says when the file itself names none."""
+    """``kb_read``'s type, which says when the file names none SRW knows."""
     derived = note.get("derived_type")
     if derived:
-        return f"{derived} (derived from its tag or folder; the file names no type)"
+        written = (note.get("properties") or {}).get("type")
+        says = f"says '{written}'" if written else "names no type"
+        return f"{derived} (derived from its tag or folder; the file {says})"
     return str(note.get("type", "unknown"))
 
 

@@ -4496,6 +4496,14 @@ class TestNotesWhoseFileNamesNoType:
             "**Type:** issue (derived from its tag or folder; the file names no type)"
         ) in result
 
+    def test_kb_read_names_a_type_srw_does_not_know(self):
+        note = _existing_note(**self.UNTYPED, properties={"type": "task"})
+        _, tools = self._tools(note)
+        result = _invoke(_get_tool(tools, "kb_read"), {"note": "n1"})
+        assert (
+            "**Type:** issue (derived from its tag or folder; the file says 'task')"
+        ) in result
+
     def test_a_taken_title_names_the_shown_type(self):
         _, tools = self._tools(_existing_note(**self.UNTYPED))
         result = _invoke(
