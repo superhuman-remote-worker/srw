@@ -1537,23 +1537,54 @@ async def test_the_ide_does_not_purge_an_unsaved_disk(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("keeps", [True, False])
-async def test_a_disk_goes_only_when_a_copy_of_its_archive_stays(db, keeps):
+@pytest.mark.parametrize("fails_first", [False, True])
+async def test_a_disk_goes_only_when_a_copy_of_its_archive_stays(db, fails_first):
     """The next VM of the Job starts with an empty disk, and its save replaces
-    the archive that let this disk go."""
+    the archive that let this disk go. A copy that fails once is made later, of
+    the same save."""
     owner, identity, controller = await _ended_job(db)
     _manager, reconciler, store = _start(db, controller)
-    store.keeps = keeps
 
+    if fails_first:
+        store.keeps = False
+        await _ticks(db, owner, reconciler, 3)
+        assert controller.deletes == [] and controller.vm_present
+        store.keeps = True
     await _ticks(db, owner, reconciler, 24)
 
-    if keeps:
-        assert controller.deletes == [{"purge_disk": True}]
-        assert set(store.kept) == {(identity["pvc_uid"], 1)}
-    else:
-        # As a save that fails: the VM goes in the end, and its disk stays.
-        assert controller.deletes == [{"purge_disk": False}]
-        assert controller.disk_present and len(store.saves) > 1
+    assert controller.deletes == [{"purge_disk": True}]
+    assert set(store.kept) == {(identity["pvc_uid"], 1)}
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_a_copy_that_fails_does_not_keep_a_disk_without_a_vm(
+    db, caplog, commands
+):
+    """Nobody can save it again, so the save that there is must go on counting."""
+    owner, _route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+    _manager, reconciler, store = _start(db, controller, commands=commands)
+    await reconciler.tick()
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+    await _set_status(db, owner, "cancelled")
+
+    store.keeps = False
+    with caplog.at_level(logging.WARNING):
+        await _ticks(db, owner, reconciler, 3)
+        assert _warnings(caplog, str(owner)) == []
+        mark = (await _vm(db, owner))["final_save"]
+        await _set_vm(db, owner, final_save=mark | {"began_at": time.time() - 3700})
+        await _ticks(db, owner, reconciler, 3)
+    [named] = _warnings(caplog, str(owner))
+    assert "has not made the copy" in named
+    assert controller.disk_present and store.saves == ["strict"]
+
+    store.keeps = True
+    await _ticks(db, owner, reconciler, 1)
+
+    assert not controller.disk_present and store.saves == ["strict"]
+    assert (await _vm(db, owner))["rootdisk"] is None
 
 
 def _archive(db, controller):

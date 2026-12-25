@@ -601,6 +601,35 @@ async def test_a_store_that_answers_late_and_no_ends_the_tries_too(db, lane):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_a_copy_that_is_never_made_ends_the_tries_too(db, caplog, lane):
+    """The store has each save, and never makes the copy that has to stay. After
+    an hour that is a failed try, so the VM does not run for ever."""
+    owner, _identity, controller = await _ended_job(db)
+    if lane == "stateless":
+        await _to_stateless(db, owner)
+    _manager, reconciler, store = _start(db, controller)
+    store.keeps = False
+
+    with caplog.at_level(logging.INFO):
+        for tries in range(1, 6):
+            for _ in range(3):
+                await _again(db, owner, controller, reconciler)
+            assert store.saves == ["strict"] * tries and controller.deletes == []
+            assert _loud(caplog) == []
+            mark = (await _vm(db, owner))["final_save"]
+            long_ago = {"began_at": time.time() - 3700}
+            await _set_vm(db, owner, final_save=mark | long_ago)
+        for _ in range(6):
+            await _again(db, owner, controller, reconciler)
+
+    assert store.saves == ["strict"] * 5
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+    [named] = _loud(caplog)
+    assert str(owner) in named
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
 async def test_a_store_that_is_silent_for_an_hour_is_named_once(db, caplog, lane):
     owner, _identity, controller = await _ended_job(db)
     if lane == "stateless":
