@@ -930,13 +930,40 @@ _NAME_THE_VM_SQL = (
     "UPDATE {0} SET {1}=jsonb_set({1},'{{vm}}',{1}->'vm'||jsonb_build_object("
     "'vm_uid',$3::text,'rootdisk_pvc_uid',$4::text,'identity_authenticated',TRUE,"
     "'identity_provision_generation',$2::text)) "
-    "WHERE id=$1 AND {2} AND {1}->'vm'->>'provision_generation'=$2 AND ("
+    "WHERE id=$1 AND {2} AND {1}->'vm'->>'provision_generation'=$2 "
+    "AND ($5 OR {1}->'vm'->>'status' IN "
+    "('retiring_process_zero','aborted','deleted','suspended','released')) AND ("
     "{1}->'vm'->>'identity_authenticated' IS DISTINCT FROM 'true' "
     "OR {1}->'vm'->>'identity_provision_generation' IS DISTINCT FROM $2 "
     "OR (({1}->'vm'->>'vm_uid' IS NULL OR {1}->'vm'->>'rootdisk_pvc_uid' IS NULL) "
     "AND COALESCE({1}->'vm'->>'vm_uid',$3)=$3 "
     "AND COALESCE({1}->'vm'->>'rootdisk_pvc_uid',$4)=$4))"
 )
+
+
+async def _vm_may_still_run(
+    conn: Any, kind: str, owner_id: UUID, generation: str
+) -> bool:
+    """False once the processes of the VM of this generation are proven gone.
+
+    From then on PostgreSQL refuses each write to a record that still calls it alive.
+    The same question as in enforce_managed_repository_process_zero_transition, asked
+    before the write: a refused one would end the caller's transaction too.
+    """
+    if not await conn.fetchval(
+        "SELECT public.managed_repository_process_zero_receipt_exists("
+        "$1,$2,'vm','vm',$3)",
+        kind,
+        owner_id,
+        generation,
+    ):
+        return True
+    # That can also mean that no VM was ever made. One can still appear late.
+    return kind == "job" and bool(
+        await conn.fetchval(
+            "SELECT public.vm_job_vm_was_never_made($1,$2)", owner_id, generation
+        )
+    )
 
 
 async def _name_the_vm(conn: Any, permit: Any, intent: Mapping[str, Any]) -> None:
@@ -949,6 +976,8 @@ async def _name_the_vm(conn: Any, permit: Any, intent: Mapping[str, Any]) -> Non
 
     So does that of a Session that is being ended. Its End goes by what it captured
     when it began, and PostgreSQL refuses it once the record differs from that.
+
+    And so does one that PostgreSQL would not change (``_vm_may_still_run``).
     """
     names = (intent.get("vm_uid"), intent.get("pvc_uid"))
     record = {
@@ -957,11 +986,13 @@ async def _name_the_vm(conn: Any, permit: Any, intent: Mapping[str, Any]) -> Non
     }.get(intent.get("owner_kind"))
     if not all(names) or record is None or completed_cleanup_outcome(permit):
         return
+    owner_id, generation = UUID(intent["owner_id"]), intent["provision_generation"]
     await conn.execute(
         _NAME_THE_VM_SQL.format(*record),
-        UUID(intent["owner_id"]),
-        intent["provision_generation"],
+        owner_id,
+        generation,
         *names,
+        await _vm_may_still_run(conn, intent["owner_kind"], owner_id, generation),
     )
 
 

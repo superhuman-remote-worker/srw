@@ -12,6 +12,7 @@ import json
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import asyncpg
 import pytest
 
 from orchestrator.services import vm_workspace_recovery_store as recovery
@@ -75,6 +76,17 @@ async def _the_answer_was_lost(db, owner, missing, record=("jobs", "context")):
         f"UPDATE {table} SET {column}={column}#-ARRAY['vm',$2::text] WHERE id=$1",
         owner,
         missing,
+    )
+
+
+async def _proven_gone(db, kind, owner, identity):
+    """The receipt: no process of the VM is left."""
+    await db.execute(
+        "INSERT INTO managed_repository_process_zero_receipts(owner_kind,owner_id,scope,"
+        "provisioner,runtime_incarnation) VALUES($1,$2,'vm','vm',$3)",
+        kind,
+        owner,
+        identity["generation"],
     )
 
 
@@ -303,13 +315,13 @@ async def test_another_vm_under_the_name_does_not_get_into_the_record(db, monkey
     assert _names(await _vm(db, owner), identity)
 
 
-async def _prepare(db, owner, identity, **changed):
+async def _prepare(db, owner, identity, kind="job", conn=None, **changed):
     """What every clean-up does between its permit and the delete."""
     captured = VMTeardownIdentity(
         identity["generation"], identity["vm_uid"], identity["pvc_uid"]
     )
     _owner, _pvc, request_id, _digest, intent = vm_cleanup_request_identity(
-        owner_kind="job",
+        owner_kind=kind,
         owner_id=str(owner),
         identity=captured,
         source=RELEASE,
@@ -320,7 +332,7 @@ async def _prepare(db, owner, identity, **changed):
         request_id=request_id,
         intent=intent,
     )
-    await prepare_vm_cleanup_resource(VMWorkspaceRecoveryStore(db), permit)
+    await prepare_vm_cleanup_resource(VMWorkspaceRecoveryStore(db), permit, _conn=conn)
 
 
 @pytest.mark.asyncio
@@ -359,3 +371,116 @@ async def test_only_a_record_that_does_not_name_its_vm_is_changed(db):
     await _set_vm(db, owner, identity_authenticated=False, vm_uid=another["vm_uid"])
     await _prepare(db, owner, identity)
     assert await _vm(db, owner) == before | {"vm_uid": identity["vm_uid"]}
+
+
+# --- the VM is proven gone ----------------------------------------------------
+
+
+async def _is_refused(db, statement, *args):
+    """What PostgreSQL says to this write, which does not stay."""
+    async with db.acquire() as conn:
+        tried = conn.transaction()
+        await tried.start()
+        try:
+            await conn.execute(statement, *args)
+        except asyncpg.CheckViolationError as refusal:
+            assert "process-zero VM runtime" in str(refusal)
+            return True
+        finally:
+            await tried.rollback()
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["job", "thread"])
+@pytest.mark.parametrize(
+    ("status", "named"),
+    [
+        ("ready", False),
+        ("deleting", False),
+        ("retiring_process_zero", True),
+        ("deleted", True),
+    ],
+)
+async def test_the_names_are_left_out_where_postgresql_refuses_them(
+    db, kind, status, named
+):
+    """It takes no write to a record that still calls a VM alive after its receipt."""
+    if kind == "job":
+        owner, identity, _controller = await _ended_job(db)
+        table, column = "jobs", "context"
+    else:
+        owner, identity = await _session(db)
+        table, column = "threads", "metadata"
+    await _the_answer_was_lost(db, owner, "vm_uid", (table, column))
+    await _proven_gone(db, kind, owner, identity)
+    await _unchecked(
+        db,
+        f"UPDATE {table} SET {column}=jsonb_set({column},'{{vm,status}}',"
+        "to_jsonb($2::text)) WHERE id=$1",
+        owner,
+        status,
+    )
+    the_name = (
+        f"UPDATE {table} SET {column}=jsonb_set({column},'{{vm,vm_uid}}',"
+        "to_jsonb($2::text)) WHERE id=$1"
+    )
+    assert await _is_refused(db, the_name, owner, identity["vm_uid"]) is not named
+
+    async with db.acquire() as conn, conn.transaction():
+        await _prepare(db, owner, identity, kind, conn)
+        # A refusal would have ended the caller's transaction as well.
+        assert await conn.fetchval("SELECT 1") == 1
+
+    vm = await (_vm if kind == "job" else _session_vm)(db, owner)
+    assert _names(vm, identity) is named
+    assert vm["status"] == status
+
+
+@pytest.mark.asyncio
+async def test_a_vm_that_was_never_made_is_named_when_it_appears(db):
+    """Its Job counts as one without a VM, and PostgreSQL takes the names."""
+    owner, identity, _controller = await _ended_job(db)
+    generation = identity["generation"]
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context #- '{vm,vm_uid}' #- '{vm,vmi_uid}' "
+        "#- '{vm,active_pod_uid}','{vm,creation_preflight}',$2::jsonb) WHERE id=$1",
+        owner,
+        json.dumps(
+            {
+                "state": "settled",
+                "reason": "creation_cancelled_before_issuance",
+                "job_id": str(owner),
+                "request": {"provision_generation": generation},
+            }
+        ),
+    )
+    for question in (
+        "managed_repository_process_zero_receipt_exists('job',$1,'vm','vm',$2)",
+        "vm_job_vm_was_never_made($1,$2)",
+    ):
+        assert await db.fetchval(f"SELECT public.{question}", owner, generation)
+
+    await _prepare(db, owner, identity)
+
+    assert _names(await _vm(db, owner), identity)
+
+
+@pytest.mark.asyncio
+async def test_the_clean_up_of_a_session_goes_on_without_the_names(db, monkeypatch):
+    """That of a Job: test_vm_resource_job_runtime, the cases with exact_cleanup_stop."""
+    clock = Clock(monkeypatch)
+    owner, identity = await _session(db)
+    await _the_answer_was_lost(db, owner, "vm_uid", ("threads", "metadata"))
+    await _proven_gone(db, "thread", owner, identity)
+    controller = ControllerFake(identity)
+    _manager, reconciler, _saves = _build(db, controller)
+
+    for _ in range(4):
+        clock.now += 600
+        await reconciler.tick()
+
+    assert (await _session_vm(db, owner))["status"] == "deleted"
+    assert [outcome for _, outcome in await _admissions(db, owner)] == ["completed"]
+    assert controller.deletes == [{"purge_disk": False}]
