@@ -1914,18 +1914,27 @@ def warnings_in(caplog):
 
 async def jobs_and_a_store(db, monkeypatch, number):
     """Like ``jobs_with_a_kept_volume``, with the real saves into a store in
-    memory. Third: the jobs whose volumes went."""
+    memory. Third: the jobs that were saved, one entry for each save. The
+    deletes are not counted: ``tidy`` may ask for one that the save has just
+    asked for, and nothing is left then."""
     jobs, service = await jobs_with_a_kept_volume(db, monkeypatch, number, None)
-    monkeypatch.setattr(service, "save", functools.partial(type(service).save, service))
+    saved = []
+
+    async def save(job_id):
+        outcome = await type(service).save(service, job_id)
+        if outcome in ("saved", "claim_left"):
+            saved.append(job_id)
+        return outcome
+
+    monkeypatch.setattr(service, "save", save)
     monkeypatch.setattr(job_final_save, "_SECONDS_BETWEEN_ROUNDS", 0.05)
     service._snapshots = VolumeSnapshots(db)
-    provisioner, saved = service._provisioner, []
+    provisioner = service._provisioner
 
     async def claim(_owner, *, pvc_uid):
         return "present", pvc_uid
 
     async def reclaim(owner):
-        saved.append(owner.id)
         return await job_final_save.drop_final_save(db, job_id=owner.id)
 
     provisioner.read_volume_claim = claim
