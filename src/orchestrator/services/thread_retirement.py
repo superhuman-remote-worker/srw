@@ -105,6 +105,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     complete_vm_cleanup_permit,
 )
 from shared.pinned_session_identity import PinnedSessionBinding
+from shared.run_queue import STATE_LEASED, queue_state_for
 from shared.runtime.services.cloud_mount import (
     UNSENT_FILES_DIR,
     mount_state_name,
@@ -1006,6 +1007,24 @@ def _ends_a_refused_restore(metadata: Mapping[str, Any]) -> bool:
     return False
 
 
+async def _turn_waits_for_the_start(store: Any, thread_id: str) -> bool:
+    """Whether a claim holds the queue of a Session whose workspace is not Ready.
+    It is given back within minutes, and the same End can go through then."""
+    async with store.acquire() as conn:
+        queue = await queue_state_for(conn, unit_id=thread_id)
+    return queue is not None and queue["state"] == STATE_LEASED
+
+
+def _workspace_still_starting() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail=(
+            "The workspace of this Session is still starting. "
+            "Try again in a few minutes."
+        ),
+    )
+
+
 def _restore_not_ready_for_retirement() -> HTTPException:
     """End's retryable refusal while a creation or restore is not exactly Ready."""
     return HTTPException(
@@ -1402,6 +1421,8 @@ async def reconcile_stateless_thread_retirement(
                 or post_restore_malformed
                 or post_restore_pending
             ):
+                if await _turn_waits_for_the_start(postgres_db, thread_id):
+                    raise _workspace_still_starting()
                 raise _restore_not_ready_for_retirement()
 
     # The files put aside were on it.
@@ -1497,6 +1518,10 @@ async def reconcile_stateless_thread_retirement(
                 thread_id,
                 _ROW_ID.sub("<id>", str(exc)),
             )
+            if (
+                initial_creation is not None or unpublished_creation is not None
+            ) and await _turn_waits_for_the_start(postgres_db, thread_id):
+                raise _workspace_still_starting() from exc
             raise HTTPException(
                 status_code=503,
                 detail="Stateless retirement authority is malformed or changed",

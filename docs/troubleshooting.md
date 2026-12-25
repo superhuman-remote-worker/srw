@@ -403,6 +403,8 @@ kubectl -n srw get secret srw-session-jwt
 **Symptom.** A new session never starts. **End** and **Delete** answer `503` with
 "Stateless workspace creation and restore must reach exact Ready authority before
 retirement". The orchestrator's log says `Workspace capacity quota exceeded`.
+While a message still waits for the workspace, the answer is "The workspace of this
+Session is still starting. Try again in a few minutes."
 
 **Cause.** The storage quota for workspaces is full
 (`workspace.resourceQuota.enabled`, off by default), so the session gets no volume.

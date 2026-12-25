@@ -334,7 +334,7 @@ async def test_end_refuses_while_a_claim_holds_the_lease_and_says_why_in_the_log
 
     assert (refused.value.status_code, refused.value.detail) == (
         503,
-        upgrade.END_AUTHORITY_CHANGED,
+        upgrade.STILL_STARTING,
     )
     assert await retirement_state(database, case) == before
     (line,) = [
@@ -349,6 +349,32 @@ async def test_end_refuses_while_a_claim_holds_the_lease_and_says_why_in_the_log
     # The claim ends like the one before it; the same End then goes through.
     await claimant.executor._release(claim, reason="bundle_409")
     await assert_end_retires_the_create(database, case, permanent=permanent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_end_says_that_a_refused_pod_is_still_waited_for(
+    database, actor, monkeypatch, permanent
+):
+    """The cluster refused the Pod and a claim waits for it: the person is told
+    to try again, and nothing is written."""
+    case = await refused_pod.refused_attempt(database, actor, monkeypatch)
+    claimant = upgrade.upgrade_claimant(database, monkeypatch)
+    claimant.assembly.return_value = upgrade.LITE_ATTACH
+    await write(database, case)
+    claim = await claim_now(database, case.thread_id)
+    await claimant.bundle(claim)
+    before = await database.get_thread(case.thread_id)
+
+    with pytest.raises(HTTPException) as refused:
+        await end(database, case, force=True, permanent=permanent)
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        503,
+        upgrade.STILL_STARTING,
+    )
+    assert await database.get_thread(case.thread_id) == before
+    assert (await queue_row(database, case.thread_id))["state"] == "leased"
 
 
 @pytest.mark.asyncio

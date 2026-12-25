@@ -213,6 +213,11 @@ async def _owned_lock(*_args, **_kwargs):
     yield True
 
 
+@asynccontextmanager
+async def _nobody_holds_the_queue():
+    yield SimpleNamespace(fetchrow=AsyncMock(return_value=None))
+
+
 def _lifecycle_authority() -> dict:
     return {
         "status": "ended",
@@ -655,6 +660,7 @@ async def test_end_holds_before_begin_when_published_runtime_cannot_reach_ready(
 ):
     in_progress = _in_progress_creation_thread()
     db = SimpleNamespace(
+        acquire=_nobody_holds_the_queue,
         get_thread=AsyncMock(side_effect=[in_progress, in_progress]),
         get_current_retained_startup_attention_source=AsyncMock(return_value=None),
         begin_stateless_thread_workspace_retirement=AsyncMock(),
@@ -742,6 +748,7 @@ def _refused_creation_db(*, settled_reads, permanent=False) -> SimpleNamespace:
         "retry": False,
     }
     return SimpleNamespace(
+        acquire=_nobody_holds_the_queue,
         get_thread=AsyncMock(return_value=thread),
         get_current_retained_startup_attention_source=AsyncMock(return_value=None),
         begin_stateless_thread_workspace_retirement=AsyncMock(return_value=closure),
@@ -930,6 +937,7 @@ async def test_end_holds_when_creation_continuation_leaves_restore_debt() -> Non
         "_snapshot_restore_required"
     ] = True
     db = SimpleNamespace(
+        acquire=_nobody_holds_the_queue,
         get_thread=AsyncMock(side_effect=[in_progress, ready_with_restore_debt]),
         begin_stateless_thread_workspace_retirement=AsyncMock(),
     )
@@ -962,6 +970,7 @@ async def test_end_holds_markerless_ready_workspace_until_restore_clears() -> No
     restore_debt = _in_progress_creation_thread(ready=True)
     restore_debt["metadata"]["workspace_container"]["_snapshot_restore_required"] = True
     db = SimpleNamespace(
+        acquire=_nobody_holds_the_queue,
         get_thread=AsyncMock(side_effect=[restore_debt, restore_debt]),
         begin_stateless_thread_workspace_retirement=AsyncMock(),
     )

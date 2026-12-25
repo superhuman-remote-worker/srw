@@ -1089,6 +1089,9 @@ async def test_a_warm_replica_releases_its_pre_ready_claim(
 from orchestrator.services.thread_retirement import end_thread_flow  # noqa: E402
 
 END_AUTHORITY_CHANGED = "Stateless retirement authority is malformed or changed"
+STILL_STARTING = (
+    "The workspace of this Session is still starting. Try again in a few minutes."
+)
 
 
 async def end(database, case, *, force, permanent=False):
@@ -1475,10 +1478,7 @@ async def test_end_refuses_while_a_pre_ready_claim_holds_the_lease(
     assert busy.value.detail["queue_state"] == "leased"
     with pytest.raises(HTTPException) as refused:
         await end(database, case, force=True)
-    assert (refused.value.status_code, refused.value.detail) == (
-        503,
-        END_AUTHORITY_CHANGED,
-    )
+    assert (refused.value.status_code, refused.value.detail) == (503, STILL_STARTING)
 
     assert await retirement_state(database, case) == before
     assert before["receipts"] == []
