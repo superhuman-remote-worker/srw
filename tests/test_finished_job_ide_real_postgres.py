@@ -176,11 +176,14 @@ async def cleanup_rows(db, job_id):
     )
 
 
-async def complete_history(db, job_id):
+def ide_pods_gone():
     # Of Kubernetes only the look at the IDE Pod is needed, and that Pod is gone:
     # any other use fails here.
-    gone = SimpleNamespace(_ide_pod_authority=AsyncMock(return_value="exact_absent"))
-    return await reclaim_job_workspace_history(db, gone, job_id)
+    return SimpleNamespace(_ide_pod_authority=AsyncMock(return_value="exact_absent"))
+
+
+async def complete_history(db, job_id):
+    return await reclaim_job_workspace_history(db, ide_pods_gone(), job_id)
 
 
 def history_warnings(caplog):
@@ -238,9 +241,15 @@ async def test_a_finished_job_whose_ide_was_opened_and_stopped_twice_can_be_dele
     await stop_ide(db, job_id, first)
     second = await open_ide(db, job_id, after=first)
     await stop_ide(db, job_id, second)
+    kubernetes = ide_pods_gone()
 
-    assert await complete_history(db, job_id) is True
+    assert await reclaim_job_workspace_history(db, kubernetes, job_id) is True
 
+    # Each of the two Pods was looked for, not one of them twice.
+    assert {
+        str(look.kwargs["expected_runtime_incarnation"])
+        for look in kubernetes._ide_pod_authority.await_args_list
+    } == {first, second}
     # One proof for each Pod; their order says nothing, each is found by its Pod.
     assert sorted(
         str(row["runtime_incarnation"])
