@@ -1339,7 +1339,9 @@ class TestResumeEndpointWorkspacelessJob:
             MagicMock(), JOB_ID, job_controls_module.JobResumeRequest()
         )
 
-        workspaceless.shed.assert_awaited_once_with(JOB_ID, "vm")
+        workspaceless.shed.assert_awaited_once_with(
+            JOB_ID, "vm", expected_status="paused"
+        )
 
     @pytest.mark.asyncio
     async def test_sheds_the_container_key_for_sandbox_jobs(self, workspaceless):
@@ -1350,7 +1352,9 @@ class TestResumeEndpointWorkspacelessJob:
             MagicMock(), JOB_ID, job_controls_module.JobResumeRequest()
         )
 
-        workspaceless.shed.assert_awaited_once_with(JOB_ID, "workspace_container")
+        workspaceless.shed.assert_awaited_once_with(
+            JOB_ID, "workspace_container", expected_status="paused"
+        )
 
     @pytest.mark.asyncio
     async def test_feedback_survives_the_reprovisioning_detour(self, workspaceless):

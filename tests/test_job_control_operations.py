@@ -15,6 +15,7 @@ import pytest
 
 import orchestrator.main as main
 from orchestrator.routers import job_controls as routes
+from orchestrator.services import job_controls as job_controls_service
 from orchestrator.services.job_controls import (
     JobControlDependencies,
     JobControlOperations,
@@ -1363,6 +1364,47 @@ async def test_resume_leaves_other_check_violations_to_the_app_handlers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize("after", ["the_controller", "the_cluster"])
+async def test_a_job_that_was_cancelled_while_its_resume_waited_is_not_queued(
+    tmp_path: Path, monkeypatch, lane, after
+) -> None:
+    """Both answer with the Job as it is now, which is not the one resumed."""
+
+    job = _frozen_job(execution_lane=lane)
+    cancelled = {**job, "status": "cancelled"}
+    store = MagicMock()
+    store.get_job = AsyncMock(return_value=cancelled)
+    store.get_job_workspace_claim = AsyncMock(return_value=None)
+    store.ended_job_vm_cleanup_open = AsyncMock(return_value=False)
+    store.shed_workspace_context = AsyncMock(return_value=True)
+    store.prepare_stateless_job_for_workspace_resume = AsyncMock(return_value=True)
+    store.queue_job_for_resume = AsyncMock(return_value=True)
+    operations = _operations(tmp_path, store=store)
+    operations.dependencies.resume_missing_workspace.return_value = "container"
+    if after == "the_controller":
+        monkeypatch.setattr(
+            job_controls_service,
+            "job_without_failed_vm",
+            AsyncMock(return_value=cancelled),
+        )
+    else:
+        operations.dependencies.prepare_job_workspace_runtime.side_effect = (
+            lambda _job: ("proceed", cancelled, None)
+        )
+
+    with pytest.raises(HTTPException) as refused:
+        await operations.resume_job_internal(JOB_ID, user={"id": "user-a"}, job=job)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail == job_controls_service.JOB_STATE_CONFLICT_DETAIL
+    store.shed_workspace_context.assert_not_called()
+    store.prepare_stateless_job_for_workspace_resume.assert_not_called()
+    store.queue_job_for_resume.assert_not_called()
+    operations.dependencies.trigger_dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_resume_of_a_paused_job_with_a_starting_workspace_joins_the_creation(
     tmp_path: Path,
 ) -> None:
@@ -1571,7 +1613,9 @@ async def test_resume_of_a_job_whose_workspace_is_gone_arms_the_git_notice(
         "message": "No live container workspace — queued for re-provisioning",
         "job_id": JOB_ID,
     }
-    store.shed_workspace_context.assert_awaited_once_with(JOB_ID, "workspace_container")
+    store.shed_workspace_context.assert_awaited_once_with(
+        JOB_ID, "workspace_container", expected_status="paused"
+    )
     store.queue_job_for_resume.assert_awaited_once()
     success.assert_awaited_once_with(
         store, job_id=JOB_ID, source="git", disk=None, saved_copy=False
@@ -1684,5 +1728,7 @@ async def test_resume_of_a_vm_job_arms_no_git_notice(
         )
 
     assert result["status"] == "queued"
-    store.shed_workspace_context.assert_awaited_once_with(JOB_ID, "vm")
+    store.shed_workspace_context.assert_awaited_once_with(
+        JOB_ID, "vm", expected_status="paused"
+    )
     success.assert_not_awaited()

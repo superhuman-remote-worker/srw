@@ -1409,7 +1409,12 @@ class JobControlOperations:
         return True
 
     async def _go_on_without_the_vm_disk(
-        self, job_id: str, job: Mapping[str, Any], *, person_resumes: bool
+        self,
+        job_id: str,
+        job: Mapping[str, Any],
+        *,
+        person_resumes: bool,
+        expected_status: str,
     ) -> str | None:
         """The same for a job whose VM was not made because its kept disk is not
         there (``vm_kept_disk``): the answer when it goes on without it, None when
@@ -1453,10 +1458,10 @@ class JobControlOperations:
             wait_s=PERSON_WAITS_S,
             at_once=True,
         )
-        if not await go_on_without(store, job_id, disk):
-            raise await self._resume_refused(
-                job_id, "Job changed while it was being queued for resume"
-            )
+        if not await go_on_without(
+            store, job_id, disk, expected_status=expected_status
+        ):
+            raise await self._resume_refused(job_id, dict(JOB_STATE_CONFLICT_DETAIL))
         if copy is None and saved_copy_of(context, disk.pvc_uid):
             self.dependencies.logger.warning(
                 "The archive of job %s has files of its missing disk %s, and no copy "
@@ -1589,6 +1594,11 @@ class JobControlOperations:
         # that lands after this read makes the resume lose instead of being
         # crossed.
         operator_pause_lift = operator_pause_lift_token(job)
+        # The same for the status. A Resume waits for the cluster, the controller
+        # and the snapshot store, and reads the job again after that. Every queue
+        # write still expects the status that this request came with, so a Cancel
+        # in between is never lost.
+        read_as = str(job["status"])
         recovery_context = self.dependencies.get_container_context(job)
         if "recovery_cleanup" in recovery_context:
             validate_storage = self.dependencies.validate_workspace_recovery_storage
@@ -1870,7 +1880,7 @@ class JobControlOperations:
                     raise RuntimeError("redispatch circuit actor was not authorized")
                 acknowledged = await self.dependencies.store.acknowledge_lease_recovery_circuit(
                     job_id,
-                    expected_status=str(job["status"]),
+                    expected_status=read_as,
                     expected_generation=generation,
                     acknowledged_by=trip_ack_actor,
                     context_merge=context_merge,
@@ -2071,6 +2081,13 @@ class JobControlOperations:
                     "job_id": job_id,
                 }
 
+            async def _changed_meanwhile() -> dict[str, str]:
+                """A person cancelled the job while this Resume waited, or resumed
+                it first. It is not queued."""
+                return await _queued_answer(
+                    "", False, lost=dict(JOB_STATE_CONFLICT_DETAIL)
+                )
+
             async def _queue_for_dispatch(
                 message: str,
                 *,
@@ -2089,7 +2106,7 @@ class JobControlOperations:
                 (``get_dispatchable_jobs`` requires ``freeze_data IS NULL``).
                 """
                 context_merge = _resume_context_merge()
-                expected_status = expected_status_override or str(job["status"])
+                expected_status = expected_status_override or read_as
                 if (
                     job.get("execution_lane") == "stateless"
                     and workspace_preflight_required
@@ -2203,7 +2220,9 @@ class JobControlOperations:
                                         "workspace preflight requires a context key"
                                     )
                                 if not await self.dependencies.store.shed_workspace_context(
-                                    job_id, workspace_context_key
+                                    job_id,
+                                    workspace_context_key,
+                                    expected_status=expected_status,
                                 ):
                                     raise await self._resume_refused(
                                         job_id, "Workspace cleanup is still pending"
@@ -2226,7 +2245,7 @@ class JobControlOperations:
                 )
 
             given_up = await self._go_on_without_the_vm_disk(
-                job_id, job, person_resumes=user is not None
+                job_id, job, person_resumes=user is not None, expected_status=read_as
             )
             if given_up is not None or vm_disk_hold(_job_context(job)) is not None:
                 # It is not held any more: a person accepted, or its disk is there.
@@ -2235,6 +2254,8 @@ class JobControlOperations:
                 keeps_feedback = {
                     "append_queued_feedback_reason": QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON
                 }
+            if job["status"] != read_as:
+                return await _changed_meanwhile()
             if given_up is not None:
                 if self.dependencies.get_vm_context(job).get("status") not in {
                     None,
@@ -2249,7 +2270,7 @@ class JobControlOperations:
                             job_id,
                             job,
                             _resume_context_merge(),
-                            expected_status=str(job["status"]),
+                            expected_status=read_as,
                             lift_operator_pause_hold=operator_pause_lift,
                             **keeps_feedback,
                             **self.dependencies.completion_control.resume_guard_kwargs(),
@@ -2298,19 +2319,15 @@ class JobControlOperations:
                         "job_id": job_id,
                     }
 
-            held_as = job["status"]
             job = await self._retire_the_workspace_of_a_hold(job_id, job)
-            if job["status"] != held_as:
-                # Meanwhile a person cancelled it, or resumed it first.
-                return await _queued_answer(
-                    "", False, lost=dict(JOB_STATE_CONFLICT_DETAIL)
-                )
             resume_context = _job_context(job)
             (
                 workspace_action,
                 job,
                 workspace_reason,
             ) = await self.dependencies.prepare_job_workspace_runtime(job)
+            if job["status"] != read_as:
+                return await _changed_meanwhile()
             if workspace_action == "wait":
                 return await _queue_for_dispatch(
                     "Workspace authority recovery is pending live Kubernetes attestation"
@@ -2348,7 +2365,7 @@ class JobControlOperations:
                     resume_control=True,
                     person_resumes=user is not None,
                     context_merge=_resume_context_merge(),
-                    expected_status=str(job["status"]),
+                    expected_status=read_as,
                     lift_operator_pause_hold=operator_pause_lift,
                 )
                 if wake_queue is not None:
@@ -2384,7 +2401,7 @@ class JobControlOperations:
                     )
                 elif job.get("execution_lane") != "stateless":
                     if not await self.dependencies.store.shed_workspace_context(
-                        job_id, workspace_context_key
+                        job_id, workspace_context_key, expected_status=read_as
                     ):
                         raise await self._resume_refused(
                             job_id, "Workspace cleanup is still pending"

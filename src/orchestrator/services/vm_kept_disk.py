@@ -512,7 +512,9 @@ async def needs_its_disk(db: Any, job_id: str) -> bool:
         )
 
 
-async def go_on_without(db: Any, job_id: str, disk: KeptDisk) -> bool:
+async def go_on_without(
+    db: Any, job_id: str, disk: KeptDisk, *, expected_status: str
+) -> bool:
     """A person accepted that this disk is missing. The next VM gets a new one.
 
     A sleep that waited for the disk ends with it. False: the Job is not what it was
@@ -529,7 +531,9 @@ async def go_on_without(db: Any, job_id: str, disk: KeptDisk) -> bool:
             )
         context = _object(
             await conn.fetchval(
-                "SELECT context FROM jobs WHERE id=$1 FOR UPDATE", UUID(job_id)
+                "SELECT context FROM jobs WHERE id=$1 AND status=$2 FOR UPDATE",
+                UUID(job_id),
+                expected_status,
             )
         )
         vm = _object(context.get("vm"))

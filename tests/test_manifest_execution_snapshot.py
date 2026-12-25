@@ -1367,6 +1367,7 @@ async def test_resume_preflight_checks_frozen_policy_without_live_expert(monkeyp
     job = {
         "id": WORK,
         "user_id": USER,
+        "status": "paused",
         "execution_harness_adapter": "srw/v1",
         "config_name": "removed-profile",
         "context": {},
