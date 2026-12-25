@@ -30,9 +30,12 @@ from orchestrator.services.job_workspace_restore_record import (
     vm_disk_hold,
 )
 from orchestrator.services.job_vm_final_save import (
+    FINAL_SAVE_KEY,
+    OTHER_WRITERS_SQL,
     _is_whole_vm_save,
     _was_made_between,
     archive_has_all_of,
+    nobody_else_wrote,
 )
 from orchestrator.services.vm_creation_retry_store import (
     KEPT_DISK_MISSING_SOURCE,
@@ -45,6 +48,7 @@ from orchestrator.services.vm_rootdisk_use import (
     last_used_disk,
 )
 from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
+from shared.pinned_vm_creation_retirement import REPLACED_VM_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -284,18 +288,44 @@ async def lost_disk_of_job(db: Any, job: Mapping[str, Any]) -> str | None:
         )
 
 
+def _saved_vm(context: Mapping[str, Any], pvc_uid: str) -> dict[str, Any] | None:
+    """The VM on this disk whose save the Job's archive is, if the Job did nothing
+    after it. A later VM on the disk may never have run."""
+    records = [_object(context.get(key)) for key in ("vm", "last_vm")]
+    records += [_object(record.get(REPLACED_VM_KEY)) for record in records]
+    return next(
+        (
+            record
+            for record in records
+            if record.get("rootdisk_pvc_uid") == pvc_uid
+            and archive_has_all_of(context, record)
+        ),
+        None,
+    )
+
+
+async def _nobody_else_wrote(db: Any, job_id: str, vm: Mapping[str, Any]) -> bool:
+    """Whether no person and no child changed a file in this VM after its save. A
+    child is known by the VM's name, and the Job's row may be of the next one."""
+    async with db.acquire() as conn:
+        others = await conn.fetchval(
+            f"SELECT {OTHER_WRITERS_SQL} FROM (SELECT id,context||"
+            "jsonb_build_object('vm',$2::jsonb) AS context FROM jobs WHERE id=$1) jobs",
+            UUID(job_id),
+            json.dumps(vm),
+        )
+    return nobody_else_wrote(vm[FINAL_SAVE_KEY], others)
+
+
 def saved_copy_of(
     context: Mapping[str, Any], pvc_uid: str
 ) -> Literal["whole", "older"] | None:
     """Whether the Job's archive has the files of this disk: all that the Job did on
     it, or less."""
     vm, snapshot = _object(context.get("vm")), _object(context.get("snapshot"))
-    record = disk_that_was_kept(vm, _object(context.get("last_vm")), pvc_uid=pvc_uid)
-    if record is None and (before := last_used_disk(context)) is not None:
-        record = before[1] if before[0] == pvc_uid else None
     if not _is_whole_vm_save(snapshot):
         return None
-    if record and archive_has_all_of(context, record):
+    if _saved_vm(context, pvc_uid):
         return "whole"
     if vm.get("rootdisk_pvc_uid") not in {None, pvc_uid} and not _was_made_between(
         snapshot["created_at"],
@@ -410,6 +440,10 @@ async def keep_saved_copy(
     has = saved_copy_of(context, pvc_uid)
     if has is None:
         return None
+    if (vm := _saved_vm(context, pvc_uid)) and not await _nobody_else_wrote(
+        db, job_id, vm
+    ):
+        has = "older"
     key = (job_id, pvc_uid, str(snapshot.get("checksum_sha256")))
     copy = _copy_of(key, db, has, at_once=at_once)
     if copy is None:

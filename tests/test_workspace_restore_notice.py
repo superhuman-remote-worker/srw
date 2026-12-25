@@ -128,6 +128,7 @@ def test_the_git_notice_text():
         ({"saved_copy": True}, "capturing", GIT_NOTICE + SAVED_COPY_NOTICE),
         # The retention sweep deleted it.
         ({"saved_copy": True}, "gc_deleted", GIT_NOTICE),
+        ({"saved_copy": True}, "deleted", GIT_NOTICE),
         ({"saved_copy": True}, None, GIT_NOTICE),
         ({"saved_copy": False}, "available", GIT_NOTICE),
         ({}, "available", GIT_NOTICE),

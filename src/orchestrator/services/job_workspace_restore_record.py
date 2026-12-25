@@ -37,8 +37,8 @@ container workspace and carries a one-time notice for the job's agent:
   :func:`arm_git_rebuild_notice`, or a restore after an accepted volume loss).
   ``disk`` is the UID of the new disk when that workspace is a VM: the notice
   is given once for each. As long as nobody has worked in the VM, its disk is only
-  written down. ``saved_copy``: the files of the old disk were saved, as the job left
-  them (:func:`old_files_are_saved`).
+  written down. ``saved_copy``: the UID of the old disk, when its files were saved as
+  they were left (:func:`old_files_are_saved`).
   ``restored_at`` is the last successful restore; the public job carries it
   with its source (:func:`workspace_restored_from`).
 
@@ -396,13 +396,26 @@ async def note_kept_copy(
             await _write_record(conn, job_uuid, {**record, "kept_copy": has})
 
 
+async def forget_saved_copies(pool, *, job_id: str) -> None:
+    """The copies in the snapshot store are deleted, so nobody names one any more."""
+    job_uuid = _job_uuid(job_id)
+    async with pool.acquire() as conn, conn.transaction():
+        row = await _locked_record(conn, job_uuid)
+        record = (_stored(row["record"]) if row is not None else None) or {}
+        named = record.keys() & {"kept_copy", "saved_copy"}
+        if named:
+            await _write_record(
+                conn, job_uuid, {k: v for k, v in record.items() if k not in named}
+            )
+
+
 async def record_restore_success(
     pool,
     *,
     job_id: str,
     source: str = "snapshot",
     disk: str | None = None,
-    saved_copy: bool = False,
+    saved_copy: str | Literal[False] = False,
 ) -> None:
     """Record a finished restore and arm the agent's notice.
 
@@ -424,7 +437,7 @@ async def record_restore_success(
             "notice_id": str(uuid4()),
             "source": source,
             **({"disk": disk} if disk is not None else {}),
-            **({"saved_copy": True} if saved_copy else {}),
+            **({"saved_copy": saved_copy} if saved_copy else {}),
         }
         await conn.execute(
             """
@@ -820,7 +833,7 @@ async def arm_git_rebuild_notice(
             source="git",
             disk=disk,
             saved_copy=disk is not None
-            and await _old_disk_is_saved(pool, job_id, context),
+            and await _old_disk_that_is_saved(pool, job_id, context),
         )
         return True
     except Exception:
@@ -853,17 +866,20 @@ async def _nobody_worked_there(pool, job_id: str, context: Mapping[str, Any]) ->
     return not others.get("claims") and others.get("access_until") is None
 
 
-async def _old_disk_is_saved(pool, job_id: str, context: Mapping[str, Any]) -> bool:
-    """Whether the job's snapshot was made after the last thing that it did on that
-    disk, and stays: the saves of the new disk replace it, but not its copy. An older
+async def _old_disk_that_is_saved(
+    pool, job_id: str, context: Mapping[str, Any]
+) -> str | Literal[False]:
+    """That disk, if the job's snapshot was made after the last thing that was done on
+    it, and stays: the saves of the new disk replace it, but not its copy. An older
     one does not count."""
     from orchestrator.services.vm_kept_disk import keep_saved_copy
     from orchestrator.services.vm_rootdisk_use import last_used_disk
 
     before = last_used_disk(context)
-    return before is not None and (
-        await keep_saved_copy(pool, job_id, context, before[0]) == "whole"
-    )
+    if before is None:
+        return False
+    has = await keep_saved_copy(pool, job_id, context, before[0])
+    return before[0] if has == "whole" else False
 
 
 def old_files_are_saved(context: Mapping[str, Any] | str | None) -> bool:
@@ -872,15 +888,15 @@ def old_files_are_saved(context: Mapping[str, Any] | str | None) -> bool:
 
     The job's next save does not replace it: a deleted disk has a copy of its own
     (``SnapshotService.keep_archive_of_volume``). It goes with the job's snapshots,
-    when their period is over.
+    when their period is over or somebody deletes them.
     """
     context = _context_mapping(context)
     restore, snapshot = context.get(RESTORE_KEY), context.get("snapshot")
     return (
         isinstance(restore, Mapping)
-        and restore.get("saved_copy") is True
+        and bool(restore.get("saved_copy"))
         and isinstance(snapshot, Mapping)
-        and snapshot.get("status") != "gc_deleted"
+        and snapshot.get("status") not in {"deleted", "gc_deleted"}
     )
 
 

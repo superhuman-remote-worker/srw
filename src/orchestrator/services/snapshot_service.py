@@ -14,8 +14,8 @@ Architecture:
     verified, then promoted — never overwritten in place)
   - ``history/container-<ts>/`` holds the container of a Job that went on in a
     VM. It is not pruned
-  - ``history/volume-<claim uid>/`` holds what was on a Job's volume that was
-    deleted. It is not pruned
+  - ``history/volume-<claim uid>/`` holds what was on a Job's volume that is
+    gone. The newest ``KEPT_VOLUME_COPIES`` stay, and those that the Job names
 
 Selection logic:
   - S3_ENDPOINT configured → S3 features enabled
@@ -32,7 +32,7 @@ import shlex
 import tempfile
 import unicodedata
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -173,6 +173,9 @@ STORE_WRITE_PROBE_KEY = "probes/idle-release-write-check"
 STORE_CHECK_CONNECT_TIMEOUT_S = 5
 STORE_CHECK_READ_TIMEOUT_S = 10
 STORE_CHECK_TOTAL_ATTEMPTS = 2  # one retry
+
+#: How many copies of volumes that are gone a Job has at most, besides those it names.
+KEPT_VOLUME_COPIES = 3
 
 DEFAULT_BLOB_READ_MAX_BYTES = 64 * 1024 * 1024
 MAX_SNAPSHOT_MANIFEST_BYTES = 16 * 1024 * 1024
@@ -803,6 +806,7 @@ class SnapshotService:
         # re-probe can build the client again; None when S3 is unconfigured.
         self._store_settings: Optional[dict[str, str]] = None
         self._reprobe_failures: int = 0
+        self._tidying: set[asyncio.Task[None]] = set()
 
     @property
     def is_available(self) -> bool:
@@ -2864,24 +2868,25 @@ class SnapshotService:
         gives up the volume, or the disk of a VM. The next end of the Job
         replaces its own archive, and only this copy still has the files that
         were on that volume. Each volume has one, and no number of later archives
-        pushes it out. It is made once, however often it is asked for. False: it
-        is not there, or the store does not answer (:meth:`_check_client`). Never
-        raises."""
+        pushes it out, but newer copies do (:meth:`_remove_older_copies`). It is
+        made once, however often it is asked for. False: it is not there, or the
+        store does not answer (:meth:`_check_client`). Never raises."""
         if not self._available:
             return False
         prefix = f"jobs/{job_id}"
         generation = f"volume-{pvc_uid}"
         kept = f"{prefix}/history/{generation}"
+
+        async def manifest_of(archive: str) -> bytes | None:
+            return await self.get_blob(
+                f"{archive}/manifest.json",
+                max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES,
+                raise_unreachable=True,
+                store_check=True,
+            )
+
         try:
-            manifest_bytes, there = [
-                await self.get_blob(
-                    f"{of}/manifest.json",
-                    max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES,
-                    raise_unreachable=True,
-                    store_check=True,
-                )
-                for of in (prefix, kept)
-            ]
+            manifest_bytes, there = [await manifest_of(of) for of in (prefix, kept)]
             manifest = json.loads(manifest_bytes or b"null")
             if (
                 not isinstance(manifest, dict)
@@ -2913,10 +2918,71 @@ class SnapshotService:
                 Body=manifest_bytes,
                 ContentType="application/json",
             )
-            return await is_stored()
+            if not await is_stored():
+                return False
+            if await manifest_of(prefix) is None:
+                # The Job or its snapshot was deleted meanwhile. That waits for no
+                # copy, and nothing else would ever find this one.
+                await self._remove_copy(kept, ("manifest.json", "env.tar.zst"))
+                return False
         except Exception as e:
             logger.info("The archive %s could not be kept: %s", kept, e)
             return False
+        # Whoever asked for the copy does not wait for this.
+        tidying = asyncio.create_task(self._remove_older_copies(job_id))
+        self._tidying.add(tidying)
+        tidying.add_done_callback(self._tidying.discard)
+        return True
+
+    async def _remove_older_copies(self, job_id: str) -> None:
+        """Of the ``volume-`` copies of a Job, keep the newest ``KEPT_VOLUME_COPIES``
+        and every one whose volume is named in the Job's row, whatever its age: the
+        page or the agent may speak of it. Never raises. What stays because of an
+        error is tried again after the next copy."""
+        history = f"jobs/{job_id}/history/"
+        try:
+            copies: dict[str, dict[str, datetime]] = {}
+            stored = await self._objects_under(f"{history}volume-")
+            for key, stored_at in stored.items():
+                generation, name = key[len(history) :].split("/", 1)
+                copies.setdefault(generation, {})[name] = stored_at
+            # The manifest is written last: without one it is half a copy.
+            whole = [
+                objects["manifest.json"]
+                for objects in copies.values()
+                if {"manifest.json", "env.tar.zst"} <= objects.keys()
+            ]
+            if len(whole) <= KEPT_VOLUME_COPIES:
+                return
+            oldest_to_keep = sorted(whole, reverse=True)[KEPT_VOLUME_COPIES - 1]
+            job = await self._db.get_job(job_id)
+            if job is None:
+                return
+            names = json.dumps(job.get("context"), default=str)
+            for generation, objects in copies.items():
+                if (
+                    max(objects.values()) >= oldest_to_keep
+                    or generation.removeprefix("volume-") in names
+                ):
+                    continue
+                # The manifest first: what is left then is half a copy.
+                await self._remove_copy(
+                    f"{history}{generation}", sorted(objects, reverse=True)
+                )
+        except Exception:
+            logger.warning(
+                "The older copies of the volumes of job %s could not be removed. It "
+                "is tried again after its next copy",
+                job_id,
+                exc_info=True,
+            )
+
+    async def _remove_copy(self, kept: str, names: Iterable[str]) -> None:
+        for name in names:
+            await _joined_blocking_call(
+                self._s3.delete_object, Bucket=self._bucket, Key=f"{kept}/{name}"
+            )
+        logger.info("Removed the copy %s", kept)
 
     async def verified_history_checksum(
         self, owner_id: str, generation: str, *, entity_type: str = "jobs"
@@ -2965,6 +3031,14 @@ class SnapshotService:
         prefix = f"{entity_type}/{job_id}/"
 
         try:
+            if entity_type == "jobs" and self._db is not None:
+                from orchestrator.services.job_workspace_restore_record import (
+                    forget_saved_copies,
+                )
+
+                # First: nobody may be told of a copy that is gone.
+                await forget_saved_copies(self._db, job_id=job_id)
+
             # List all objects under the job prefix
             paginator = self._s3.get_paginator("list_objects_v2")
             pages = paginator.paginate(Bucket=self._bucket, Prefix=prefix)
@@ -3738,8 +3812,8 @@ class SnapshotService:
         ``container-`` generations hold the container that a Job had before its
         VM, and nothing else does. They are counted on their own, so that the
         newest one always stays. ``completion-`` and ``volume-`` generations all
-        stay: later ones do not replace them. They go with the others when the
-        owner's period is over.
+        stay: later archives do not replace them (:meth:`_remove_older_copies`).
+        They go with the others when the owner's period is over.
         """
         history_prefix = f"{prefix}/history/"
         paginator = self._s3.get_paginator("list_objects_v2")

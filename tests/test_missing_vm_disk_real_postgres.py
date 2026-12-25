@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -22,12 +23,13 @@ from kubernetes.client import ApiException
 
 from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services import job_controls, snapshot_service, vm_kept_disk
-from orchestrator.services.job_vm_final_save import claim_digest
+from orchestrator.services.job_vm_final_save import claim_digest, writers_digest
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_VOLUME_MISSING,
     RESTORE_VOLUME_REPLACED,
     VOLUME_NOT_CHECKED_MESSAGE,
     VOLUME_REPLACED_MESSAGE,
+    old_files_are_saved,
     pending_notice_fields,
 )
 from orchestrator.services.vm_creation_retry_store import disk_is_gone
@@ -41,6 +43,7 @@ from tests.test_job_vm_never_made_real_postgres import (
     _job,
     no_wait,  # noqa: F401
 )
+from tests.test_job_vm_final_save_real_postgres import _lease
 from tests.test_kept_disk_survives_failed_creation_real_postgres import (
     _kept_by_the_reaper,
 )
@@ -54,6 +57,7 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     postgres_db_fixture,  # noqa: F401
     profiled_idle_image_policy,  # noqa: F401
 )
+from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 from shared.workspace_restore_notice import GIT_NOTICE, SAVED_COPY_NOTICE
 from vm_controller import controller as controller_module
 
@@ -186,7 +190,12 @@ class Store:
                 "$2::jsonb) WHERE id=$1",
                 UUID(job.owner),
                 json.dumps(
-                    {"saved_at": at, "claim": claim_digest(await job.context())}
+                    {
+                        "saved_at": at,
+                        "claim": claim_digest(await job.context()),
+                        "others": writers_digest(None),
+                        "began_at": time.time(),
+                    }
                 ),
             )
 
@@ -517,6 +526,81 @@ async def test_a_disk_that_went_with_its_vm_has_a_copy_too(
     for _ in range(4):
         await store.save(job, b"new files")
     assert store.kept(job, disk) == b"files"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["a person", "a critic", "a child"])
+async def test_what_somebody_wrote_after_the_save_is_missing(
+    db, monkeypatch, tmp_path, who
+):
+    """A critic carries only a flag, another child the record of the VM. The Job's own
+    record is put aside by then."""
+    job, dispatcher = await _waiting(db, monkeypatch)
+    store = Store(db, monkeypatch, tmp_path)
+    vm = (await job.context())["last_vm"] | {"vm_name": f"agent-vm-{job.owner}"}
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,'{last_vm}',$2::jsonb) WHERE id=$1",
+        UUID(job.owner),
+        json.dumps(vm),
+    )
+    await store.save(job, b"files", whole=True)
+    if who == "a person":
+        names = {"generation": vm["provision_generation"], "vm_uid": vm["vm_uid"]}
+        await _lease(db, UUID(job.owner), names)
+    else:
+        works_there = (
+            {"vm": vm} if who == "a child" else {"inherits_parent_workspace": True}
+        )
+        await _unchecked(
+            db,
+            "INSERT INTO jobs(description,status,execution_lane,parent_job_id,context) "
+            "VALUES('child','completed','pinned',$1,$2::jsonb)",
+            UUID(job.owner),
+            json.dumps({WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY: {}, **works_there}),
+        )
+    disk = job.disk_uid
+    _goes(job)
+    await dispatcher.passes(2)
+
+    assert await _click(job, tmp_path) == (
+        "queued",
+        GOES_ON + job_controls._OLDER_COPY_MESSAGE,
+    )
+    await dispatcher.passes(3)
+    assert await _told(job, dispatcher) == GIT_NOTICE
+    assert store.kept(job, disk) == b"files"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("told", [False, True])
+async def test_a_copy_that_a_person_deletes_is_not_named_any_more(
+    db, monkeypatch, tmp_path, told
+):
+    """``told``: the Job goes on already, and its agent has the notice."""
+    job, dispatcher = await _waiting(db, monkeypatch)
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files", whole=True)
+    disk = job.disk_uid
+    _goes(job)
+    await dispatcher.passes(2)
+    assert store.kept(job, disk) == b"files"
+    if told:
+        await _click(job, tmp_path)
+        await dispatcher.passes(3)
+        assert await _told(job, dispatcher) == GIT_NOTICE + SAVED_COPY_NOTICE
+
+    assert await store.service.delete_snapshot(job.owner)
+
+    assert store.kept(job, disk) is None
+    if not told:
+        assert await _click(job, tmp_path) == ("queued", GOES_ON)
+        await dispatcher.passes(3)
+    # Nor after the next save.
+    for _ in range(2):
+        assert await _told(job, dispatcher) == GIT_NOTICE
+        assert not old_files_are_saved(await job.context())
+        await store.save(job, b"new files")
 
 
 @pytest.mark.asyncio

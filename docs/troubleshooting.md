@@ -1242,8 +1242,9 @@ minute. The files are in the store, so this claim is not the only copy.
 
 The files of each deleted volume, and of each deleted or missing disk of a VM, stay in
 the bucket under `jobs/<the Job's id>/history/volume-<UID of the claim>/env.tar.zst`. A
-Job that is resumed and ends again does not replace them. They go with the Job's
-snapshot: when you delete the Job, or after `s3.snapshotRetentionDays`.
+Job that is resumed and ends again does not replace them. SRW keeps the 3 newest of a
+Job, and any older one that the Job's record still names. They go with the Job's
+snapshot: when you delete the snapshot or the Job, or after `s3.snapshotRetentionDays`.
 
 **Fix.** Remove the cause. SRW tries again by itself, after 1, 2, 4 minutes and so on,
 at most every 6 hours, and at most every 24 hours when the files are too large or the
