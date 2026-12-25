@@ -19,6 +19,7 @@ from typing import Any
 
 from orchestrator.database.unsaved_workspace import (
     SNAPSHOT_FAILED,
+    SNAPSHOT_STORE_UNAVAILABLE,
     unsaved_workspace_record,
 )
 from orchestrator.services.container_idle_release_store import (
@@ -29,6 +30,7 @@ from orchestrator.services.job_final_save import (
     FINAL_SAVE_KEY,
     final_save_from_context,
     kept_volume_until,
+    the_store_failed,
 )
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
@@ -189,14 +191,17 @@ def container_job_lifecycle_view(
 
 def _unsaved_volume(context: dict) -> dict[str, Any] | None:
     """The kept volume whose last save failed, as ``unsaved_workspace_record``
-    shows a kept workspace. None before its first try."""
+    shows a kept workspace. None before its first try. While the store is down
+    no try is counted, and the reason is on record all the same."""
     save = final_save_from_context(context)
-    if save is None or save.state != "due" or not save.attempts:
+    if save is None or save.state != "due" or not save.last_error:
         return None
     since = context[FINAL_SAVE_KEY].get("since")
     return {
         "since": since,
-        "reason_code": SNAPSHOT_FAILED,
+        "reason_code": (
+            SNAPSHOT_STORE_UNAVAILABLE if the_store_failed(save) else SNAPSHOT_FAILED
+        ),
         "next_try_at": save.next_attempt_at,
         "kept_until": kept_volume_until(since),
     }

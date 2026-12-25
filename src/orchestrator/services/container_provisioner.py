@@ -153,6 +153,7 @@ from orchestrator.services.job_final_save import (
     prove_and_record_final_save,
     saved_archive_is_there,
     volume_delete_allowed,
+    volume_waited_too_long,
 )
 from orchestrator.services.job_vm_final_save import store_is_configured
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
@@ -10479,11 +10480,11 @@ class ContainerProvisioner:
         The claim goes when the save on record is of exactly this claim and
         the store still has it, or with ``without_save``: a person deletes the
         job for good, and its files with it. ``only_ended`` with it: the volume
-        has waited too long, and a job that goes on by now keeps it. False, and
-        nothing is done, for a
-        claim that may not go, and while a Pod, a clean-up or a creation of the
-        job's workspace is there: the running clean-up deletes the claim
-        itself. Raises for a claim that was changed by hand: it stays.
+        has waited too long, and a job that went on meanwhile keeps it. False,
+        and nothing is done, for a claim that may not go, and while a Pod, a
+        clean-up or a creation of the job's workspace is there: the running
+        clean-up deletes the claim itself. Raises for a claim that was changed
+        by hand: it stays.
         """
 
         if owner.kind != "job" or self._db is None:
@@ -10609,7 +10610,7 @@ class ContainerProvisioner:
         if only_ended and not (
             job.ended
             and save is not None
-            and (without_save or save.state == "saved")
+            and (volume_waited_too_long(job) if without_save else save.state == "saved")
             and save.pvc_uid == pvc_uid
         ):
             return False

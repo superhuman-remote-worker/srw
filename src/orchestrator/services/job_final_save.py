@@ -70,7 +70,8 @@ ENDED_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 #: For how many days a volume waits for its save before it goes with its files,
 #: like a workspace without a volume after ``workspace.unsavedKeepDays``. None:
-#: until they are saved, or a person deletes the Job.
+#: until they are saved, or a person deletes the Job. The kept disk of a VM
+#: (``job_vm_final_save``) has no limit at all, and this one does not set it.
 UNSAVED_VOLUME_KEEP_DAYS: int | None = None
 
 _FIRST_PAUSE_SECONDS = 60
@@ -133,6 +134,15 @@ def json_object(value: Any) -> dict[str, Any]:
         except ValueError:
             return {}
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+#: How the reasons begin that are about the store and no Job's own files.
+_STORE, _NO_STORE = "the snapshot store", "no snapshot store is configured"
+
+
+def the_store_failed(save: FinalSave) -> bool:
+    """Whether the last try found a store that takes the files of no Job."""
+    return str(save.last_error).startswith((_STORE, _NO_STORE))
 
 
 def final_save_from_context(context: Any) -> FinalSave | None:
@@ -609,6 +619,13 @@ def kept_volume_until(since: str | None) -> str | None:
     return until.isoformat()
 
 
+def volume_waited_too_long(job: _LockedJob) -> bool:
+    """Whether the volume of the Job's present record may go without its save."""
+    since = json_object(job.context.get(FINAL_SAVE_KEY)).get("since")
+    until = kept_volume_until(since)
+    return until is not None and datetime.fromisoformat(until) <= job.now
+
+
 async def given_up_final_save_job_ids(pool: Any) -> list[str]:
     """The ended Jobs whose volume has waited :data:`UNSAVED_VOLUME_KEEP_DAYS`."""
     if UNSAVED_VOLUME_KEEP_DAYS is None:
@@ -827,9 +844,19 @@ class JobFinalSaveService:
             if job_id not in self._running and save and save.state == "saved":
                 await self._let_go(WorkspaceOwner.job(job_id), save)
         for job_id in await given_up_final_save_job_ids(self._db):
-            if job_id not in self._running:
+            if job_id in self._running:
+                continue
+            try:
                 await self._provisioner.reclaim_kept_job_volume(
                     WorkspaceOwner.job(job_id), without_save=True, only_ended=True
+                )
+            except Exception as error:
+                # One claim that was changed by hand does not hold up the others.
+                logger.info(
+                    "The volume of ended job %s, which waited too long for the save "
+                    "of its files, could not be deleted: %s",
+                    job_id,
+                    _short(error),
                 )
 
     async def _tell(self) -> None:
@@ -1036,9 +1063,9 @@ class JobFinalSaveService:
         belongs to none. None: it answers and takes them."""
         snapshots = self._snapshots
         if not store_is_configured(snapshots):
-            return "no snapshot store is configured"
+            return _NO_STORE
         if not snapshots.is_available:
-            return "the snapshot store does not answer"
+            return f"{_STORE} does not answer"
         # The write comes first: it replaces an object that a crash damaged.
         takes_files = await snapshots.store_accepts_writes()
         try:
@@ -1046,10 +1073,10 @@ class JobFinalSaveService:
                 STORE_WRITE_PROBE_KEY, raise_unreachable=True, store_check=True
             )
         except SnapshotStoreUnreachable:
-            return "the snapshot store does not answer"
+            return f"{_STORE} does not answer"
         except Exception as error:
-            return f"the snapshot store cannot be read: {_short(error)}"
-        return None if takes_files is True else "the snapshot store takes no files"
+            return f"{_STORE} cannot be read: {_short(error)}"
+        return None if takes_files is True else f"{_STORE} takes no files"
 
     async def _store_failed(self, why: str) -> _NotSaved:
         """``why`` is about what the store has of one job. The others wait only

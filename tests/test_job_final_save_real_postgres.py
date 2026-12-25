@@ -1690,6 +1690,12 @@ async def test_a_store_that_takes_nothing_is_asked_again_in_ten_minutes(
     save = await record_of(db, w)
     assert (save.state, save.attempts, save.next_attempt_at) == ("due", 0, None)
     assert save.last_error == STORES[store]
+    shown = await lifecycle_shown(db, w)
+    assert (shown["state"], shown["reason_code"], shown["next_retry_at"]) == (
+        "unsaved",
+        "snapshot_store_unavailable",
+        None,
+    )
     [told] = warnings_in(caplog)
     assert str(w.job_id) in told and STORES[store] in told
     w.snapshots.is_available = w.snapshots.write_answer = True
@@ -2686,6 +2692,42 @@ async def test_a_claim_that_cannot_be_read_holds_up_no_other(db, monkeypatch):
 # =============================================================================
 # A claim that stays after its save
 # =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_with_a_limit_a_volume_that_was_used_again_waits_anew(db, monkeypatch):
+    """Resumed and ended once more after the clean-up had chosen it."""
+    w = await ended_asleep(db, monkeypatch)
+    monkeypatch.setattr(job_final_save, "UNSAVED_VOLUME_KEEP_DAYS", 1)
+
+    async def chosen_long_ago(_pool):
+        return [str(w.job_id)]
+
+    monkeypatch.setattr(job_final_save, "given_up_final_save_job_ids", chosen_long_ago)
+    await service_of(db, w).tidy()
+
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    assert (await record_of(db, w)).state == "due"
+
+
+@pytest.mark.asyncio
+async def test_with_a_limit_a_claim_changed_by_hand_holds_up_no_other(db, monkeypatch):
+    first, second = str(uuid4()), str(uuid4())
+    monkeypatch.setattr(
+        job_final_save,
+        "given_up_final_save_job_ids",
+        AsyncMock(return_value=[first, second]),
+    )
+    reclaim = AsyncMock(side_effect=[RuntimeError("its labels are not"), True])
+    service = JobFinalSaveService(
+        db=db,
+        provisioner=SimpleNamespace(reclaim_kept_job_volume=reclaim),
+        snapshot_service=None,
+    )
+
+    await service._delete_saved()
+
+    assert [call.args[0].id for call in reclaim.await_args_list] == [first, second]
 
 
 @pytest.mark.asyncio

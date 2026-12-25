@@ -215,9 +215,28 @@ def test_a_volume_whose_save_failed_shows_like_a_kept_workspace(
 
 
 @pytest.mark.parametrize(
+    "why",
+    [
+        "the snapshot store does not answer",
+        "the snapshot store takes no files",
+        "no snapshot store is configured",
+    ],
+)
+def test_a_volume_that_waits_for_its_store_shows_that(why):
+    """No try of the job is counted then."""
+    record = waiting_volume(attempts=0, next_attempt_at=None, last_error=why)
+
+    assert view(job(status="completed", final_save=record)) == {
+        **shown("unsaved", since=RECORDED_AT, reason_code="snapshot_store_unavailable"),
+        "next_retry_at": None,
+        "kept_until": None,
+    }
+
+
+@pytest.mark.parametrize(
     "record",
     [
-        pytest.param(waiting_volume(attempts=0), id="not-tried-yet"),
+        pytest.param(waiting_volume(attempts=0, last_error=None), id="not-tried-yet"),
         pytest.param(waiting_volume(state="saved"), id="saved"),
     ],
 )
