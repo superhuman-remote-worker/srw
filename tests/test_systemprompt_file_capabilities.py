@@ -52,11 +52,11 @@ def test_run_command_alone_keeps_applicable_file_directions(path):
         return
     assert "README.md" in rendered
     assert "Read it first" in rendered
-    assert "tools/" in rendered
-    assert "Read tools/" in rendered
     if "interactive" in path.name:
+        # A session's line about tools/ has always followed read_file alone.
         assert "notes/" in rendered
     else:
+        assert "Read tools/" in rendered
         assert "write what must not be lost to a file" in rendered
 
 

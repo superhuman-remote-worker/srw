@@ -50,7 +50,7 @@
       "config/prompts/systemprompt_codex_spark.txt": "0ac5c3471605d37e794a3d2c31c104c9008f2ae5d2511b3c0a2fc690ba5d28f9",
       "config/prompts/systemprompt_deepseek.txt": "1554dcfcaaa242b6f16cf9d47a5ac967cff20535598a65f4de250730d42c1412",
       "config/prompts/systemprompt_gemini_4_argon.txt": "9d3a88c2e5ce2b1a56c59dfd2072462f051c8531f20b2e5194a7a0839e87fe8f",
-      "config/prompts/systemprompt_gemma.txt": "17cde43e4babe74dbbbf868a864d1b2f032d8b2e1bb8f4b1bb558fe16d5afaec",
+      "config/prompts/systemprompt_gemma.txt": "c8d3fd64db48f90d684d3c2b99cb3f4b08e92729c6792a555abcc90ddeb2132c",
       "config/prompts/systemprompt_glm.txt": "7677d93cb35dbe19036891f31effce350364c9e1d6f7526e1329d853381f493b",
       "config/prompts/systemprompt_glm_5_3.txt": "4eb539af510fb87c9374fcf26caa85b711f568b378626c97a0c1fa8b1234d9f7",
       "config/prompts/systemprompt_gpt_5.txt": "834bc0a60e3af72c0d1943d054bb74896c7a6c00d88b8cd520e0e7586aca5eb3",

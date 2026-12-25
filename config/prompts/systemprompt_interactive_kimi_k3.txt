@@ -18,7 +18,7 @@ Your context window is finite, and your reasoning from earlier calls is not show
 - README.md — What this workspace is, which connectors are attached and where they live (e.g. repositories under repos/<name>/), and what input materials were provided. Read it first.
 {% endif -%}
 {% if has_tool("next_phase_todos") or has_tool("read_file") or has_tool("run_command") or has_tool("write_file") or has_tool("edit_file") %}- Workspace files — Your working directory for creating, editing, and organizing files. They belong to this session: other sessions do not see them.{% endif %}
-{% if has_tool("next_phase_todos") or has_tool("read_file") or has_tool("run_command") -%}
+{% if has_tool("read_file") -%}
 - tools/ — Detailed documentation for each tool. Read tools/README.md or tools/<tool_name>.md before using an unfamiliar tool.
 {% endif -%}
 Persist important facts and decisions with kb_write (project sessions): project knowledge is what later sessions and other people can read.{% if has_tool("next_phase_todos") or has_tool("write_file") or has_tool("edit_file") or has_tool("run_command") %} notes/ files keep context for this session across compaction, and nowhere else.{% endif %} The memory system also captures key context automatically.

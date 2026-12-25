@@ -9,6 +9,7 @@ never becomes "no pin".
 # ruff: noqa: F811
 from __future__ import annotations
 
+from contextlib import nullcontext
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -366,6 +367,7 @@ class TestTts:
 def _triage_db(endpoint):
     return SimpleNamespace(
         get_default_llm_model=AsyncMock(return_value="gemma"),
+        transaction_scope=nullcontext,
         get_system_api_key=AsyncMock(return_value="sk"),
         list_models=AsyncMock(
             return_value=[
@@ -391,6 +393,7 @@ class TestTriage:
         assert (await message_triage._resolve_triage_config(db))[3] is None
         bare = SimpleNamespace(
             get_default_llm_model=AsyncMock(return_value="gpt-4o"),
+            transaction_scope=nullcontext,
             get_system_api_key=AsyncMock(return_value="sk"),
         )
         assert (await message_triage._resolve_triage_config(bare))[3] is None
