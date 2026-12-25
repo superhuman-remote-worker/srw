@@ -18,7 +18,7 @@ type Route struct {
 // lost answer to such a call may be asked for again.
 func (r Route) Reads() bool {
 	switch r {
-	case ManifestValidate, ManifestPreview, ManifestExport:
+	case ManifestValidate, ManifestPreview, ManifestExport, KnowledgeSearch:
 		return true
 	}
 	return false
@@ -69,6 +69,11 @@ var (
 	// the server also asks for chat:read.
 	ProjectRunRecords = Route{"GET", "/api/projects/{project_id}/run-records", "jobs:read"}
 
+	KnowledgeBases  = Route{"GET", "/api/knowledge/bases", "knowledge:read"}
+	KnowledgeNotes  = Route{"GET", "/api/knowledge/bases/{kb_id}/notes", "knowledge:read"}
+	KnowledgeNote   = Route{"GET", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:read"}
+	KnowledgeSearch = Route{"POST", "/api/knowledge/search", "knowledge:read"}
+
 	OfficerMemoryGet      = Route{"GET", "/api/projects/{project_id}/officers/{name}/memory", "memory:read"}
 	OfficerMemoryEdits    = Route{"POST", "/api/projects/{project_id}/officers/{name}/memory/edits", "memory:write"}
 	MemoryGet             = Route{"GET", "/api/me/memory", "memory:read"}
@@ -97,6 +102,7 @@ var All = []Route{
 	JobList, JobCreate, JobGet, JobDelete, JobProgress, JobTodos, JobFrozen, JobReport, JobAudit,
 	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile, JobRunRecord,
 	SessionList, SessionRunRecord, ProjectRunRecords,
+	KnowledgeBases, KnowledgeNotes, KnowledgeNote, KnowledgeSearch,
 	OfficerMemoryGet, OfficerMemoryEdits, MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
 	ProjectPersonalMemory, MemoryReview, MemoryReviewStatus,
 	Legion,

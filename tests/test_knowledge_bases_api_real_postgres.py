@@ -382,6 +382,8 @@ async def test_lists_with_filters_pages_and_typing_errors(api):
         ("status=open", "invalid_parameter"),
         ("sort=colour", "invalid_parameter"),
         ("limit=0", "invalid_parameter"),
+        ("property.person=anna&property.person=ben", "invalid_parameter"),
+        ("property.due.gte=1&property.due=2", "invalid_parameter"),
         ("modified_after=yesterday", "invalid_parameter"),
         ("cursor=xyz", "invalid_cursor"),
         (f"sort=path&cursor={first['cursor']}", "invalid_cursor"),

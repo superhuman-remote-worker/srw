@@ -653,3 +653,96 @@ def test_officer_memory_wire_uses_its_own_scope_and_shared_file(
     assert saved.code == 0, saved.err
     note = srw(reader, "memory", "list", "--officer", target)
     assert note.code == 0 and "Check invoices" in note.out, note.err
+
+
+@pytest.fixture
+def knowledge(installation, user):
+    """A project's notes and a connected knowledge base, both of ``user``."""
+    from orchestrator.services.kb_reindex import index_single_note
+    from shared.runtime.services.knowledge_store import KnowledgeStore
+
+    store = KnowledgeStore(db=installation.vector, embedding_service=None)
+
+    async def seed():
+        project = await installation.db.fetchval(
+            "INSERT INTO projects(name) VALUES('Home') RETURNING id"
+        )
+        await installation.db.execute(
+            "INSERT INTO project_members(project_id,user_id,role) "
+            "VALUES($1,$2::uuid,'editor')",
+            project,
+            user,
+        )
+        connector = await installation.db.fetchval(
+            "INSERT INTO datasources(name,type,connection_url,created_by) "
+            "VALUES('Handbook','kb','https://example.test/x.git',$1::uuid) RETURNING id",
+            user,
+        )
+        for kb_id, path, text in (
+            (project, "knowledge/shopping.md", SHOPPING),
+            (project, "knowledge/party.md", "---\ntype: plan\n---\n# Party\n\nMilk.\n"),
+            (connector, "guide.md", "# Guide\n\nWhere the milk is.\n"),
+        ):
+            outcome = await index_single_note(
+                store=store,
+                kb_id=kb_id,
+                path=path,
+                text=text,
+                blob_sha=uuid4().hex,
+                embedding_stamp=None,
+            )
+            assert outcome.status == "indexed"
+        return str(project), str(connector)
+
+    return installation.run(seed())
+
+
+SHOPPING = (
+    "---\ntype: plan\ntags: [family]\ndue: 2027-01-02\n---\n"
+    "# Shopping\n\n- [ ] Milk\n- [x] Bread\n"
+)
+
+
+def test_knowledge_bases_are_listed_read_and_searched(
+    srw, installation, user, knowledge
+):
+    project, connector = knowledge
+    token = installation.token(user, "knowledge:read")
+    listed = srw(token, "kb", "list")
+    assert listed.code == 0, listed.err
+    rows = [line.split() for line in listed.out.splitlines()]
+    assert rows[1] == ["Home", "project", "editor", "2", "pending", project]
+    assert rows[2] == ["Handbook", "connected", "owner", "1", "pending", connector]
+
+    notes = srw(token, "kb", "list", "Home", "--property", "due<=2027-02-01")
+    assert notes.code == 0, notes.err
+    assert [line.split()[0] for line in notes.out.splitlines()] == ["NOTE", "shopping"]
+    text = srw(token, "kb", "get", "Home", "shopping")
+    assert text.out == "# Shopping\n\n- [ ] Milk\n- [x] Bread\n"
+    missing = srw(token, "kb", "get", "Home", "nothing")
+    assert missing.code == 4 and "no note 'nothing'" in missing.err
+
+    found = srw(token, "kb", "search", "milk")
+    assert found.code == 0, found.err
+    assert "no embedding model" in found.err
+    assert {w for w in ("shopping", "party", "guide") if w in found.out} == {
+        "shopping",
+        "party",
+        "guide",
+    }
+    lines = srw(token, "kb", "search", "[ ] milk", "--mode", "exact", "--kb", "Home")
+    assert lines.out == "shopping:8: - [ ] Milk\n"
+
+
+def test_a_token_for_one_knowledge_base_opens_no_other(
+    srw, installation, user, knowledge
+):
+    project, connector = knowledge
+    token = installation.token(user, f"knowledge:read:{project}")
+    listed = srw(token, "kb", "list", "-o", "name")
+    assert listed.out == f"knowledge base/{project}\n"
+    assert srw(token, "kb", "get", project, "shopping").code == 0
+    assert "guide" not in srw(token, "kb", "search", "milk").out
+    refused = srw(token, "kb", "list", connector)
+    assert refused.code == 3 and "limited to other knowledge bases" in refused.err
+    assert srw(token, "legion").code == 3

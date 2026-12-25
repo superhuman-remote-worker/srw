@@ -182,6 +182,7 @@ func (a *App) Root() *cobra.Command {
 		a.filesCommand(),
 		a.cpCommand(),
 		a.recordCommand(),
+		a.knowledgeCommand(),
 		a.memoryCommand(),
 		a.legionCommand(),
 	)

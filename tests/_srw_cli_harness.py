@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -33,6 +34,7 @@ import uvicorn
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI_DIR = REPO_ROOT / "cli"
 SCHEMA = REPO_ROOT / "src/orchestrator/database/schema_current.sql"
+VECTOR_MIGRATIONS = REPO_ROOT / "src/orchestrator/database/migrations/vector"
 
 
 def build_binary(directory: Path) -> Path:
@@ -71,6 +73,8 @@ class Installation:
         self._failure: BaseException | None = None
         self.url = ""
         self.db = None
+        #: The index of the knowledge bases, in a database of its own.
+        self.vector = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server: uvicorn.Server | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -97,13 +101,23 @@ class Installation:
             self._ready.set()
 
     async def _serve(self) -> None:
+        from pgvector.asyncpg import register_vector
+
+        from orchestrator.database.migrate import run_migrations
         from orchestrator.database.postgres import PostgresDB
 
         name = "srw_cli_wire_" + uuid4().hex
         admin = await asyncpg.connect(self._postgres_url)
         await admin.execute(f'CREATE DATABASE "{name}"')
+        await admin.execute(f'CREATE DATABASE "{name}_vector"')
         await admin.close()
-        db = PostgresDB(self._postgres_url.rsplit("/", 1)[0] + "/" + name)
+        server_url = self._postgres_url.rsplit("/", 1)[0]
+        async with asyncpg.create_pool(f"{server_url}/{name}_vector") as plain:
+            await run_migrations(plain, VECTOR_MIGRATIONS)
+        vector = await asyncpg.create_pool(
+            f"{server_url}/{name}_vector", init=register_vector, min_size=1, max_size=4
+        )
+        db = PostgresDB(f"{server_url}/{name}")
         await db.connect()
         await db.execute(SCHEMA.read_text())
         db.manifest_runtime_image = "test.invalid/srw:installed"
@@ -112,7 +126,7 @@ class Installation:
             port = probe.getsockname()[1]
         server = uvicorn.Server(
             uvicorn.Config(
-                _application(db),
+                _application(db, vector),
                 host="127.0.0.1",
                 port=port,
                 log_level="warning",
@@ -120,12 +134,14 @@ class Installation:
             )
         )
         self.db, self._loop, self._server = db, asyncio.get_running_loop(), server
+        self.vector = vector
         task = asyncio.create_task(server.serve())
         while not server.started and not task.done():
             await asyncio.sleep(0.05)
         self.url = f"http://127.0.0.1:{port}"
         self._ready.set()
         await task
+        await vector.close()
         await db.disconnect()
 
     def run(self, coroutine):
@@ -174,9 +190,10 @@ class _NoAuditStore:
         raise AuditStoreOff()
 
 
-def _application(db):
+def _application(db, vector):
     from orchestrator.routers import expert_catalog as expert_catalog_routes
     from orchestrator.routers import identity as identity_routes
+    from orchestrator.routers import knowledge_bases as knowledge_routes
     from orchestrator.routers import manifests as manifest_routes
     from orchestrator.routers import me_legion as legion_routes
     from orchestrator.routers import run_records as run_record_routes
@@ -186,6 +203,7 @@ def _application(db):
     from orchestrator.services.personal_memory import PersonalMemoryDependencies
     from tests._forge_fake import ForgeFake
     from unittest.mock import AsyncMock
+    from orchestrator.services import knowledge_bases, knowledge_index
     from orchestrator.services import legion as legion_service
     from orchestrator.services import run_record
     from orchestrator.services.config_overrides import looks_like_uuid
@@ -194,6 +212,7 @@ def _application(db):
         ExpertCatalogDependencies,
         ExpertCatalogState,
     )
+    from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
     from orchestrator.services.manifest_resources import ManifestResourceService
     from orchestrator.services.manifests import ManifestService
     from tests._mounted_router import mount_router
@@ -220,6 +239,24 @@ def _application(db):
     )
     forge = ForgeFake()
     forge.add_repo("test-vault")
+    # Without a system embedding: the search answers by words.
+    knowledge = knowledge_routes.KnowledgeBasesDependencies(
+        store=db,
+        service=knowledge_bases.KnowledgeBaseDependencies(
+            store=db,
+            vector_db=vector,
+            gitea_client=forge,
+            logger=logging.getLogger("wire"),
+            knowledge_index=knowledge_index.KnowledgeIndexDependencies(
+                store=db,
+                vector_db=vector,
+                gitea_client=forge,
+                logger=logging.getLogger("wire"),
+                tasks=KbDatasourceTaskRegistry(),
+                inject_system_kb_embedding_profile=AsyncMock(),
+            ),
+        ),
+    )
     officers = project_officers.ProjectOfficersDependencies(
         store=db,
         create_thread=AsyncMock(),
@@ -258,7 +295,9 @@ def _application(db):
         version_routes.router,
         run_record_routes.router,
         legion_routes.router,
+        knowledge_routes.router,
         factories={
+            "knowledge_bases_dependencies_factory": lambda: knowledge,
             "expert_catalog_dependencies_factory": lambda: experts,
             "manifest_dependencies_factory": lambda: manifests,
             "project_officers_dependencies_factory": lambda: officers,

@@ -581,6 +581,101 @@ Examples:
   srw get 0b5c2f6e-…
 ```
 
+## srw kb
+
+List, read and search the notes of knowledge bases.
+
+```text
+A project keeps its notes in a knowledge base; others can be connected to read
+from. Name one by its name or its id.
+
+The token needs knowledge:read, or knowledge:read:ID for one knowledge base.
+```
+
+## srw kb get
+
+Print the text of a note.
+
+```text
+srw kb get KB NOTE
+```
+
+```text
+Print the text of a note, without its header. -o json or -o yaml prints the note
+with its header fields, version, links and index state.
+```
+
+Examples:
+
+```text
+  srw kb get Home shopping
+  srw kb get Home shopping -o json
+```
+
+## srw kb list
+
+List your knowledge bases, or the notes of one.
+
+```text
+srw kb list [KB] [flags]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--all-tags` | With several --tag: only notes that have all of them |
+| `--folder string` | Only notes whose path starts with this, e.g. knowledge/recipes/ |
+| `--limit int` | At most this many notes (default all) |
+| `--no-headers` | Leave the table's header line out |
+| `--no-trunc` | Print ids in full on a terminal as well |
+| `--property stringArray` | Only notes with this header field: NAME=VALUE, NAME\>=VALUE, NAME\<=VALUE, or NAME; can be repeated |
+| `--sort string` | modified_at, created_at, title, path or property.NAME; add :asc or :desc |
+| `--status stringArray` | Only notes with this status: active, resolved, superseded or archived; can be repeated |
+| `--tag stringArray` | Only notes with this tag; repeated, any of them |
+| `--type stringArray` | Only notes of this type; can be repeated |
+
+Examples:
+
+```text
+  srw kb list
+  srw kb list Home --tag family --sort title
+  srw kb list Home --type plan --property 'due<=2027-01-31' --sort property.due
+```
+
+## srw kb search
+
+Search notes by meaning, by words, or line by line.
+
+```text
+srw kb search TEXT [flags]
+```
+
+```text
+Search by meaning and words, as the agents do. With --mode words only words
+count; --mode exact finds a text and --mode regex a regular expression, both line
+by line and in any upper or lower case. Without --status only active notes are
+searched, and without --kb every knowledge base you can reach.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--all-tags` | With several --tag: only notes that have all of them |
+| `--folder string` | Only notes whose path starts with this, e.g. knowledge/recipes/ |
+| `--kb stringArray` | Search this knowledge base, by name or id; can be repeated |
+| `--limit int` | At most this many hits, up to 50 (default 20) |
+| `--mode string` | hybrid, words, exact or regex (default hybrid) |
+| `--property stringArray` | Only notes with this header field: NAME=VALUE, NAME\>=VALUE, NAME\<=VALUE, or NAME; can be repeated |
+| `--status stringArray` | Only notes with this status: active, resolved, superseded or archived; can be repeated |
+| `--tag stringArray` | Only notes with this tag; repeated, any of them |
+| `--type stringArray` | Only notes of this type; can be repeated |
+
+Examples:
+
+```text
+  srw kb search 'how do we renew certificates'
+  srw kb search --kb Home --mode exact '- [ ]'
+  srw kb search --tag recipe --mode words soup
+```
+
 ## srw legion
 
 Show your jobs, automations and sessions as dots, one block per project.

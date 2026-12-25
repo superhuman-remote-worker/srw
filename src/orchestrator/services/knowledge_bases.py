@@ -215,13 +215,15 @@ def parse_note_list(query: Sequence[tuple[str, str]]) -> NoteListRequest:
             include += [part.strip() for part in value.split(",") if part.strip()]
         elif name.startswith("property.") and len(name) > len("property."):
             field, dot, op = name.removeprefix("property.").rpartition(".")
+            asked = filters["properties"]
             if not dot or op not in _OPERATORS:
-                filters["properties"][name.removeprefix("property.")] = value
+                field, op = name.removeprefix("property."), ""
+            if field in asked and (not op or not isinstance(asked[field], dict)):
+                raise _invalid(f"The field '{field}' is asked for twice")
+            if op:
+                asked.setdefault(field, {})[op] = value
             else:
-                conditions = filters["properties"].setdefault(field, {})
-                if not isinstance(conditions, dict):
-                    raise _invalid(f"The field '{field}' is asked for twice")
-                conditions[op] = value
+                asked[field] = value
         elif name in (
             "tag_mode",
             "path_prefix",

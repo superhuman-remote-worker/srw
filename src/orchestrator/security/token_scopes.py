@@ -511,7 +511,14 @@ def enforce_route_scopes(request: Any, user: dict[str, Any]) -> str:
     if decision == ANY:
         require_scopes(user)
     elif decision in VALID_PAT_SCOPES:
-        if not _limit_admits(request, user, identity[1], decision):
+        path = identity[1]
+        if not _limit_admits(request, user, path, decision):
+            if path.startswith("/api/knowledge/") and knowledge_limits(user):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"{INSUFFICIENT_SCOPE}: this token is limited to other "
+                    "knowledge bases, or to reading this one",
+                )
             require_scopes(user, decision)
     else:
         raise HTTPException(
