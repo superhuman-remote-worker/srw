@@ -139,7 +139,7 @@ class Desk:
         """An agent's change through the real function, commit and store."""
         with (
             patch.object(km, "resolve_kb_repo", AsyncMock(return_value=REF)),
-            patch.object(km, "_pause_before_attempt", AsyncMock()),
+            patch.object(km, "pause_before_attempt", AsyncMock()),
         ):
             self.ledger.begin_knowledge_materialization.return_value = {
                 "id": uuid.uuid4(),

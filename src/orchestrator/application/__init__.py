@@ -67,6 +67,7 @@ from orchestrator.services.infrastructure_metering.bootstrap import (
 )
 from orchestrator.services.job_dispatcher import JobDispatchState
 from orchestrator.services.kb_embedder import KbEmbedder
+from shared.commit_turns import CommitTurns
 from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
 from orchestrator.services.keycloak_admin import KeycloakGroupSync
 from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
@@ -204,6 +205,7 @@ def build_application_resources(
         job_dispatch_state=JobDispatchState(),
         kb_datasource_tasks=KbDatasourceTaskRegistry(),
         kb_embedder=KbEmbedder(),
+        kb_write_turns=CommitTurns(),
         cloud_task_registry=CloudTaskRegistry(),
         project_repair_state=ProjectRepairState(),
         stateless_workspace_ensure_registry=StatelessWorkspaceEnsureRegistry(),

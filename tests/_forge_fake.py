@@ -27,6 +27,7 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from orchestrator.services.gitea import FileCommit, FileRead
+from shared.runtime.services.forge import FilesCommit
 
 
 def blob_id(text: str) -> str:
@@ -292,6 +293,24 @@ class ForgeFake:
                 files[path] = text
         self._land(repo_name, message, files)
         return 500 if outcome == "lose_answer" else 201
+
+    async def commit_files(self, repo_name, branch, files, message):
+        changes = [
+            (
+                f["operation"],
+                f["path"],
+                None
+                if f["operation"] == "delete"
+                else base64.b64decode(f["content_b64"]).decode("utf-8"),
+                f.get("sha"),
+            )
+            for f in files
+        ]
+        status = self._judge(repo_name, branch, message, changes)
+        if status == 201:
+            return FilesCommit("committed", self.repos[repo_name].commits[-1].sha)
+        refused = status in (400, 404, 409, 422)
+        return FilesCommit("refused" if refused else "unknown", detail=str(status))
 
     async def change_files(self, repo_name, branch, files, message):
         changes = [

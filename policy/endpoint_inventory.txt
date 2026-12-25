@@ -382,8 +382,14 @@ POST   /api/jobs/{target_job_id}/verification/rounds                            
 GET    /api/knowledge/bases                                                             pat=knowledge:read  gated:require_knowledge_reader
 GET    /api/knowledge/bases/{kb_id}                                                     pat=knowledge:read  gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/files                                               pat=knowledge:read  gated:require_knowledge_base
+DELETE /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:write gated:require_knowledge_base
+GET    /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:read  gated:require_knowledge_base
+PUT    /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:write gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/notes                                               pat=knowledge:read  gated:require_knowledge_base
+POST   /api/knowledge/bases/{kb_id}/notes                                               pat=knowledge:write gated:require_knowledge_base
+DELETE /api/knowledge/bases/{kb_id}/notes/{note_id}                                     pat=knowledge:write gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/notes/{note_id}                                     pat=knowledge:read  gated:require_knowledge_base
+PATCH  /api/knowledge/bases/{kb_id}/notes/{note_id}                                     pat=knowledge:write gated:require_knowledge_base
 POST   /api/knowledge/bases/{kb_id}/reindex                                             pat=knowledge:write gated:require_knowledge_base
 POST   /api/knowledge/search                                                            pat=knowledge:read  gated:require_knowledge_reader
 GET    /api/live/voice-models                                                           pat=jobs:read       gated:require_approved_user

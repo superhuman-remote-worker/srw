@@ -54,4 +54,96 @@ class KnowledgeSearch(NoteFilters):
     )
 
 
-__all__ = ["KnowledgeSearch", "NoteFilters", "NoteStatus", "SearchMode"]
+class _NoteWrite(BaseModel):
+    """What creating and changing a note have in common."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: str | None = Field(None, max_length=1000)
+    aliases: list[str] | None = Field(None, max_length=50)
+    superseded_by: str | None = Field(None, max_length=100)
+    properties: dict[str, Any] = Field(
+        default_factory=dict,
+        max_length=200,
+        description=(
+            "Header fields of your own, e.g. due or person. A value sets a field "
+            "and null removes it; fields you do not name stay"
+        ),
+    )
+    message: str | None = Field(
+        None, max_length=2000, description="Commit message; SRW writes one otherwise"
+    )
+    idempotency_key: str | None = Field(
+        None,
+        min_length=1,
+        max_length=200,
+        description="Send the same key and body again to repeat a request safely",
+    )
+
+
+class NoteCreate(_NoteWrite):
+    """Body of ``POST …/notes``."""
+
+    title: str = Field(..., min_length=1, max_length=300)
+    body: str = Field("", description="The text below the header, stored as sent")
+    type: str | None = None
+    status: NoteStatus | None = None
+    tags: list[str] = Field(default_factory=list, max_length=100)
+    path: str | None = Field(
+        None, description="The file, e.g. knowledge/recipes/soup.md"
+    )
+    folder: str | None = Field(
+        None, description="A folder for a file named after the note's id"
+    )
+    id: str | None = Field(None, description="Instead of one made from the title")
+
+
+class NoteTextEdit(BaseModel):
+    """Replace ``old`` with ``new``; it must stand there once, unless ``all``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    old: str = Field(..., min_length=1)
+    new: str
+    all: bool = False
+    whole_line: bool = Field(
+        False,
+        description=(
+            "Compare complete lines. An empty new removes the line, and a line that "
+            "reads like new already is success"
+        ),
+    )
+
+
+class NoteChangeRequest(_NoteWrite):
+    """Body of ``PATCH …/notes/{note_id}``: only what is sent changes."""
+
+    version: str | None = Field(
+        None,
+        max_length=64,
+        description="The version you read; refused with 412 if it is another now",
+    )
+    title: str | None = Field(None, min_length=1, max_length=300)
+    type: str | None = None
+    status: NoteStatus | None = None
+    tags: list[str] | None = Field(None, max_length=100)
+    tags_add: list[str] = Field(default_factory=list, max_length=100)
+    tags_remove: list[str] = Field(default_factory=list, max_length=100)
+    body: str | None = Field(None, description="The whole text; needs version")
+    edits: list[NoteTextEdit] = Field(default_factory=list, max_length=200)
+    append: str | None = None
+    prepend: str | None = None
+    section: str | None = Field(
+        None, max_length=500, description="A heading, for append and prepend"
+    )
+
+
+__all__ = [
+    "KnowledgeSearch",
+    "NoteChangeRequest",
+    "NoteCreate",
+    "NoteFilters",
+    "NoteStatus",
+    "NoteTextEdit",
+    "SearchMode",
+]

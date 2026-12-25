@@ -16,15 +16,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 
-from orchestrator.schemas.knowledge_bases import KnowledgeSearch
+from orchestrator.schemas.knowledge_bases import (
+    KnowledgeSearch,
+    NoteChangeRequest,
+    NoteCreate,
+)
 from orchestrator.security.knowledge_access import (
     KnowledgeApiError,
     require_knowledge_base,
     require_knowledge_reader,
 )
-from orchestrator.services import knowledge_bases
+from orchestrator.services import kb_note_commands as commands
+from orchestrator.services import kb_note_requests, knowledge_bases
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge bases"])
 
@@ -138,6 +143,92 @@ async def get_note(
     )
 
 
+@router.post("/bases/{kb_id}/notes", status_code=201)
+async def create_note(
+    request: Request,
+    kb_id: str,
+    body: NoteCreate,
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Create a note.
+
+    Its id is made from the title, unless you name one. If that id is taken
+    the answer is 409 ``id_exists`` with the note that has it; an archived or
+    superseded note does not hold its title.
+    """
+    user, kb = await require_knowledge_base(
+        request, dependencies.store, kb_id, need="write"
+    )
+    return await commands.run(
+        kb_note_requests.creation(body),
+        kb,
+        actor=commands.Actor.of(user),
+        message=body.message,
+        idempotency_key=body.idempotency_key,
+        digest=kb_note_requests.digest("create", kb.id, None, body),
+        dependencies=dependencies.service,
+    )
+
+
+@router.patch("/bases/{kb_id}/notes/{note_id}")
+async def change_note(
+    request: Request,
+    kb_id: str,
+    note_id: str,
+    body: NoteChangeRequest,
+    if_match: str | None = Header(None),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Change a note: its text, its fields, or several things together.
+
+    What you do not send stays as it is. Every change but a whole new ``body``
+    is applied to the newest text, so it needs no ``version``; ``body`` does,
+    or ``"*"`` to replace whatever is there. If the version you name is not the
+    current one, the answer is 412 ``version_changed`` with the note as it is.
+    """
+    user, kb = await require_knowledge_base(
+        request, dependencies.store, kb_id, need="write"
+    )
+    return await commands.run(
+        kb_note_requests.change(note_id, body, if_match),
+        kb,
+        actor=commands.Actor.of(user),
+        message=body.message,
+        idempotency_key=body.idempotency_key,
+        digest=kb_note_requests.digest("change", kb.id, note_id, body, if_match),
+        dependencies=dependencies.service,
+    )
+
+
+@router.delete("/bases/{kb_id}/notes/{note_id}")
+async def delete_note(
+    request: Request,
+    kb_id: str,
+    note_id: str,
+    if_match: str | None = Header(None),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Delete a note. Its text stays in the history of the repository.
+
+    With ``If-Match`` only if it still has that version.
+    """
+    user, kb = await require_knowledge_base(
+        request, dependencies.store, kb_id, need="write"
+    )
+    return await commands.run(
+        commands.Delete(note_id, kb_note_requests.guard(if_match)),
+        kb,
+        actor=commands.Actor.of(user),
+        dependencies=dependencies.service,
+    )
+
+
 @router.get("/bases/{kb_id}/files")
 async def list_files(
     request: Request,
@@ -155,6 +246,82 @@ async def list_files(
     _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
     return await knowledge_bases.list_files(
         kb, path_prefix=path_prefix, dependencies=dependencies.service
+    )
+
+
+@router.get("/bases/{kb_id}/files/{path:path}")
+async def get_file(
+    request: Request,
+    kb_id: str,
+    path: str,
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> Response:
+    """The Markdown file of a note, byte for byte, with its version as ``ETag``."""
+    _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
+    text, version = await knowledge_bases.read_file(
+        kb, commands.check_note_path(path), dependencies=dependencies.service
+    )
+    return Response(
+        text.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={"ETag": f'"{version}"', "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.put("/bases/{kb_id}/files/{path:path}")
+async def put_file(
+    request: Request,
+    kb_id: str,
+    path: str,
+    if_match: str | None = Header(None),
+    if_none_match: str | None = Header(None),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Store a note's Markdown file as it is sent, header included.
+
+    ``If-None-Match: *`` only creates, ``If-Match: "<version>"`` only replaces
+    that version, and ``If-Match: *`` replaces whatever is there. Replacing a
+    file without one of them is refused with 428. The answer is the note.
+    """
+    user, kb = await require_knowledge_base(
+        request, dependencies.store, kb_id, need="write"
+    )
+    return await commands.run(
+        commands.PutFile(
+            path,
+            await kb_note_requests.text_of(request),
+            kb_note_requests.guard(if_match),
+            only_new=if_none_match == "*",
+        ),
+        kb,
+        actor=commands.Actor.of(user),
+        dependencies=dependencies.service,
+    )
+
+
+@router.delete("/bases/{kb_id}/files/{path:path}")
+async def delete_file(
+    request: Request,
+    kb_id: str,
+    path: str,
+    if_match: str | None = Header(None),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Delete a note's file by its path, also one that cannot be read as a note."""
+    user, kb = await require_knowledge_base(
+        request, dependencies.store, kb_id, need="write"
+    )
+    return await commands.run(
+        commands.DeleteFile(path, kb_note_requests.guard(if_match)),
+        kb,
+        actor=commands.Actor.of(user),
+        dependencies=dependencies.service,
     )
 
 

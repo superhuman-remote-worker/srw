@@ -24,9 +24,11 @@ import asyncpg
 
 from orchestrator.schemas.knowledge_bases import KnowledgeSearch, NoteFilters
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
+from orchestrator.services import kb_materialize
 from orchestrator.services import knowledge_index as kb_index
 from orchestrator.services.kb_forge import KbForgeConfigurationError, kb_client_for_repo
 from orchestrator.services.kb_reindex import knowledge_blob_map, resolve_kb_repo
+from shared.commit_turns import CommitTurns
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.note_header import as_list
 from shared.runtime.services.knowledge_queries import (
@@ -63,6 +65,8 @@ class KnowledgeBaseDependencies:
     gitea_client: Any
     logger: Any
     knowledge_index: kb_index.KnowledgeIndexDependencies
+    #: This application's waiting lines for writing, one per branch.
+    turns: CommitTurns
 
 
 # =============================================================================
@@ -296,7 +300,7 @@ def _next_cursor(request: NoteListRequest, offset: int) -> str:
 # =============================================================================
 
 
-async def _embedding_service(dependencies: KnowledgeBaseDependencies) -> Any | None:
+async def embedding_service(dependencies: KnowledgeBaseDependencies) -> Any | None:
     try:
         return await kb_index.build_kb_embedding_service(
             dependencies=dependencies.knowledge_index
@@ -312,7 +316,7 @@ async def _has_model(
     """Whether vectors will come; only asked when some are missing."""
     if all(row["embedding_version"] for row in rows):
         return True
-    return await _embedding_service(dependencies) is not None
+    return await embedding_service(dependencies) is not None
 
 
 async def list_notes(
@@ -445,7 +449,7 @@ async def search(
     if body.mode in _LINE_MODES:
         return {**answer, **await _search_lines(by_id, body, wanted, dependencies)}
 
-    service = await _embedding_service(dependencies) if body.mode == "hybrid" else None
+    service = await embedding_service(dependencies) if body.mode == "hybrid" else None
     store = KnowledgeStore(
         db=db, embedding_service=_TimedEmbeddings(service) if service else None
     )
@@ -624,7 +628,7 @@ async def get_base(
         """,
         kb.id,
     )
-    service = await _embedding_service(dependencies)
+    service = await embedding_service(dependencies)
     notes, embedded, failed = (
         (counts["notes"], counts["embedded"], counts["failed"]) if counts else (0, 0, 0)
     )
@@ -658,7 +662,7 @@ async def refresh(
             str(kb.id), force_full=full, dependencies=index
         )
         return {"status": "scheduled"}
-    await _repository(kb, dependencies)
+    await repository(kb, dependencies)
 
     async def run() -> None:
         try:
@@ -677,7 +681,18 @@ async def refresh(
 # =============================================================================
 
 
-async def _repository(
+def storage_unavailable(message: str = "") -> KnowledgeApiError:
+    error = KnowledgeApiError(
+        503,
+        "storage_unavailable",
+        message
+        or "The repository of this knowledge base does not answer. Try again soon",
+    )
+    error.headers = {"Retry-After": "5"}
+    return error
+
+
+async def repository(
     kb: KnowledgeBase, dependencies: KnowledgeBaseDependencies
 ) -> tuple[Any, Any]:
     """The project's repository and the client that reads it."""
@@ -713,14 +728,10 @@ async def list_files(
     its id belongs to another file. ``pending`` says that the index has not
     looked at this version yet.
     """
-    ref, client = await _repository(kb, dependencies)
+    ref, client = await repository(kb, dependencies)
     tree = await client.list_tree(ref.repo, ref.branch)
     if tree is None:
-        raise KnowledgeApiError(
-            503,
-            "storage_unavailable",
-            "The repository of this knowledge base does not answer. Try again soon",
-        )
+        raise storage_unavailable()
     db = dependencies.vector_db
     notes = {
         row["path"]: row
@@ -765,17 +776,34 @@ async def list_files(
     return {"files": files, "total": len(files)}
 
 
+async def read_file(
+    kb: KnowledgeBase, path: str, *, dependencies: KnowledgeBaseDependencies
+) -> tuple[str, str]:
+    """A note's file as Git has it now, and its version."""
+    ref, client = await repository(kb, dependencies)
+    text = await kb_materialize.read_file(client, ref, path)
+    if text is None:
+        if await client.list_tree(ref.repo, ref.branch) is None:
+            raise storage_unavailable()
+        raise KnowledgeApiError(404, "not_found", f"There is no file at {path}")
+    return text, kb_materialize.git_blob_sha(text.encode("utf-8"))
+
+
 __all__ = [
     "KnowledgeBaseDependencies",
     "NoteListRequest",
     "get_base",
+    "embedding_service",
     "get_note",
     "list_bases",
     "list_files",
     "list_notes",
     "note_filter",
     "note_json",
+    "read_file",
     "parse_note_list",
     "refresh",
+    "repository",
     "search",
+    "storage_unavailable",
 ]

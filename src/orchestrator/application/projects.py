@@ -260,6 +260,7 @@ def knowledge_bases_dependencies(
             gitea_client=resources.gitea_client,
             logger=logger,
             knowledge_index=knowledge_index_dependencies(resources),
+            turns=resources.kb_write_turns,
         ),
     )
 

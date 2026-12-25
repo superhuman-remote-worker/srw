@@ -26,7 +26,9 @@ from uuid import UUID
 
 import httpx
 
+from shared.commit_turns import CommitTurns
 from shared.repo_path_safety import REPO_NAME_RE, check_repo_path_shape
+from shared.runtime.services.forge import FilesCommit
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +264,10 @@ class FileCommit:
     detail: str = ""
 
 
+#: How long a commit waits for the others of this process on its branch.
+_TURN_PATIENCE = 5.0
+
+
 class GiteaClient:
     """Async HTTP client for Gitea API.
 
@@ -303,6 +309,8 @@ class GiteaClient:
         self._password = os.environ.get("GITEA_ADMIN_PASSWORD", "")
         self._initialized = False
         self._client: Optional[httpx.AsyncClient] = None
+        # Commits to one branch go one after the other (shared.commit_turns).
+        self._turns = CommitTurns()
 
     @property
     def is_configured(self) -> bool:
@@ -1086,6 +1094,65 @@ class GiteaClient:
             logger.warning(f"Failed to write {file_path} to {repo_name}: {e}")
             return False
 
+    def _turn(self, repo_name: str, branch: str):
+        """This process's place in the line for a branch. Without it the call
+        goes ahead all the same: the forge judges every commit anyway."""
+        return self._turns.take(f"{repo_name}@{branch}", patience=_TURN_PATIENCE)
+
+    async def commit_files(
+        self,
+        repo_name: str,
+        branch: str,
+        files: list[dict],
+        message: str,
+    ) -> FilesCommit:
+        """Commit files together, each with the version it replaces.
+
+        ``files`` are ``{"path", "operation", "content_b64", "sha"}`` with the
+        operation ``create``, ``update`` or ``delete``. All of them land in one
+        commit or none does. Unlike :meth:`change_files` the forge's answer is
+        kept. A path that would not stay in the repository raises
+        :class:`GiteaPathError`.
+        """
+        for file in files:
+            encode_repo_path(file["path"])
+        if not self._initialized:
+            return FilesCommit("unknown", detail="forge not initialised")
+        entries = [
+            {
+                "operation": file["operation"],
+                "path": file["path"],
+                **(
+                    {"content": file["content_b64"]}
+                    if file["operation"] != "delete"
+                    else {}
+                ),
+                **({"sha": file["sha"]} if file.get("sha") else {}),
+            }
+            for file in files
+        ]
+        try:
+            async with self._turn(repo_name, branch):
+                resp = await self._get_client().post(
+                    self._repo_api_url(repo_name, "contents"),
+                    json={"branch": branch, "message": message, "files": entries},
+                )
+        except httpx.HTTPError as e:
+            return FilesCommit("unknown", detail=type(e).__name__)
+        if resp.status_code in (200, 201):
+            try:
+                commit = (resp.json() or {}).get("commit") or {}
+            except ValueError:
+                commit = {}
+            return FilesCommit("committed", commit_sha=commit.get("sha"))
+        # 422: a stale version, or a create over an existing file. 404 and 400
+        # "sha does not match" are the same for a delete.
+        refused = resp.status_code in (400, 404, 409, 422)
+        return FilesCommit(
+            "refused" if refused else "unknown",
+            detail=f"status {resp.status_code}: {resp.text[:200]}",
+        )
+
     async def change_files(
         self,
         repo_name: str,
@@ -1144,7 +1211,8 @@ class GiteaClient:
         }
         url = self._repo_api_url(repo_name, "contents")
         try:
-            resp = await client.post(url, json=payload)
+            async with self._turn(repo_name, branch):
+                resp = await client.post(url, json=payload)
             if resp.status_code in (200, 201):
                 return True
             logger.warning(
@@ -1200,11 +1268,12 @@ class GiteaClient:
                 sha = str(resp.json().get("sha") or "")
                 if not sha:
                     return "error"
-            resp = await client.request(
-                "DELETE",
-                url,
-                json={"sha": sha, "message": message, "branch": branch},
-            )
+            async with self._turn(repo_name, branch):
+                resp = await client.request(
+                    "DELETE",
+                    url,
+                    json={"sha": sha, "message": message, "branch": branch},
+                )
             if resp.status_code == 200:
                 return "deleted"
             if resp.status_code == 404:
@@ -1428,11 +1497,12 @@ class GiteaClient:
         client = self._get_client()
         url = self._repo_api_url(repo_name, "contents")
         try:
-            resp = await client.post(
-                url,
-                json={"branch": branch, "message": message, "files": [entry]},
-                timeout=httpx.Timeout(timeout),
-            )
+            async with self._turn(repo_name, branch):
+                resp = await client.post(
+                    url,
+                    json={"branch": branch, "message": message, "files": [entry]},
+                    timeout=httpx.Timeout(timeout),
+                )
         except httpx.HTTPError as e:
             return FileCommit("unknown", detail=type(e).__name__)
         if resp.status_code in (200, 201):

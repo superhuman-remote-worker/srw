@@ -80,7 +80,7 @@ _STATUS_FAILED = "failed"
 _COMMIT_ATTEMPTS = 5
 
 
-async def _pause_before_attempt(attempt: int) -> None:
+async def pause_before_attempt(attempt: int) -> None:
     """A short random wait, so that writers who collided do not meet again."""
     await asyncio.sleep(random.uniform(0.05, 0.25) * attempt)  # noqa: S311
 
@@ -109,7 +109,7 @@ def slug_error(slug: str) -> Optional[str]:
     return None
 
 
-def _git_blob_sha(data: bytes) -> str:
+def git_blob_sha(data: bytes) -> str:
     """The git object id this content would have as a blob.
 
     Lets an unchanged rewrite be recognised from the tree listing we already
@@ -123,13 +123,13 @@ def _commit_message(slug: str, job_id: Optional[str]) -> str:
     """Commit text naming the note and the job that wrote it.
 
     §3's *"which job changed what note when"*: the subject carries the short
-    id for ``git log --oneline`` readability, the body the full UUID so
-    attribution stays machine-recoverable.
+    id for ``git log --oneline`` readability, the body the full UUID in a line
+    of the form every write has (``kb_note_commands``), for the history.
     """
     job = str(job_id or "").strip()
     if not job:
         return f"kb: {slug}"
-    return f"kb: {slug} (job {job[:8]})\n\njob: {job}"
+    return f"kb: {slug} (job {job[:8]})\n\nSRW-Via: agent\nSRW-Job: {job}"
 
 
 def _result(
@@ -301,6 +301,19 @@ def _ambiguous_result(slug: str, location: _NoteLocation, **fields: Any) -> dict
     return _result(_STATUS_FAILED, reason="ambiguous-note-path", **fields)
 
 
+async def read_file(repo_client: Any, resolved: Any, path: str) -> Optional[str]:
+    """The text of a file on the vault's branch; None without one, or without
+    an answer."""
+    from orchestrator.services.project_backlog import _read_note_file
+
+    if resolved.forge == "gitea":
+        return await repo_client.get_file_content(
+            resolved.repo, path, ref=resolved.branch or "main"
+        )
+    text, _ = await _read_note_file(repo_client, resolved, path)
+    return text
+
+
 #: What one write makes of the file it finds: ``(text, path) -> new text``.
 #: Raises ``HeaderError`` when that file's header cannot be changed.
 Plan = Callable[[str, str], str]
@@ -313,7 +326,7 @@ async def _read_version(
     from orchestrator.services.project_backlog import _read_note_file
 
     text, _ = await _read_note_file(repo_client, resolved, path)
-    if text is None or (blob_sha and _git_blob_sha(text.encode("utf-8")) != blob_sha):
+    if text is None or (blob_sha and git_blob_sha(text.encode("utf-8")) != blob_sha):
         return None
     return text
 
@@ -483,7 +496,7 @@ async def _materialize_knowledge_note_once(
 
     expected = str(expected_blob_sha or "").strip() or None
     text = str(content or "")
-    own_blob_sha = _git_blob_sha(text.encode("utf-8")) if text else None
+    own_blob_sha = git_blob_sha(text.encode("utf-8")) if text else None
     common: dict[str, Any] = dict(repo=repo_name, branch=branch, path=path)
     # The version this call found first. The ledger keeps it, so that a later
     # repeat only replaces the text this call was about to replace.
@@ -493,7 +506,7 @@ async def _materialize_knowledge_note_once(
 
     for attempt in range(_COMMIT_ATTEMPTS):
         if attempt:
-            await _pause_before_attempt(attempt)
+            await pause_before_attempt(attempt)
         location = await _resolve_note_path(
             repo_client,
             repo_name,
@@ -560,7 +573,7 @@ async def _materialize_knowledge_note_once(
             except HeaderError as error:
                 logger.warning("kb-materialize: %s is not changed: %s", path, error)
                 return _result(_STATUS_FAILED, reason="malformed-frontmatter", **common)
-            own_blob_sha = _git_blob_sha(text.encode("utf-8"))
+            own_blob_sha = git_blob_sha(text.encode("utf-8"))
             written = {"content": text, "version": own_blob_sha}
             if text == current:
                 return {
@@ -891,7 +904,7 @@ async def _read_newest(
 _STORE_ATTEMPTS = 4
 
 
-async def _index_note_inline(
+async def store_committed_note(
     *,
     postgres_db: Any,
     gitea_client: Any,
@@ -943,7 +956,7 @@ async def _index_note_inline(
                 job_id,
             )
 
-    text, blob_sha = content, _git_blob_sha(content.encode("utf-8"))
+    text, blob_sha = content, git_blob_sha(content.encode("utf-8"))
     expected = previous_version
     try:
         stamp = (
@@ -1152,7 +1165,7 @@ async def materialize_knowledge_note(
     ``embedding_service`` because an installation may have no embedding model.
 
     ``retrieval_messages`` forwards to the inline index call (``None`` leaves
-    any already-stored value alone) — see :func:`_index_note_inline`. So does
+    any already-stored value alone) — see :func:`store_committed_note`. So does
     ``job_id``, which names the commit *and* stamps the row's provenance.
 
     ``mode`` (``"create"``/``"update"``/``None``) is the caller's intent; see
@@ -1211,7 +1224,7 @@ async def _index_result(
         return {**result, "indexed": False, "index_reason": "not-canonical"}
     if store is None or text is None:
         return {**result, "indexed": False, "index_reason": "no-indexer"}
-    index_state = await _index_note_inline(
+    index_state = await store_committed_note(
         postgres_db=postgres_db,
         gitea_client=gitea_client,
         store=store,
@@ -1596,7 +1609,7 @@ def _delete_commit_message(
     if text:
         body_lines.append(f"reason: {text[:500]}")
     if job:
-        body_lines.append(f"job: {job}")
+        body_lines.append(f"SRW-Via: agent\nSRW-Job: {job}")
     return subject + ("\n\n" + "\n".join(body_lines) if body_lines else "")
 
 
@@ -1688,7 +1701,7 @@ async def _delete_note_once(
 
     for attempt in range(_COMMIT_ATTEMPTS):
         if attempt:
-            await _pause_before_attempt(attempt)
+            await pause_before_attempt(attempt)
         location = await _resolve_note_path(
             repo_client,
             repo_name,
@@ -1804,7 +1817,7 @@ async def _attempt_delete_intent(
     )
 
 
-async def _drop_note_rows(*, store: Any, project_id: str, slug: str, path: str) -> bool:
+async def drop_note_rows(*, store: Any, project_id: str, slug: str, path: str) -> bool:
     """Remove the searchable projection of a note whose file is gone.
 
     Both keyings, because both row shapes exist: path-backed rows the sweep
@@ -1940,7 +1953,7 @@ async def materialize_knowledge_note_delete(
 
     row_deleted = False
     if store is not None and _is_canonical(result):
-        row_deleted = await _drop_note_rows(
+        row_deleted = await drop_note_rows(
             store=store,
             project_id=project_id,
             slug=str(slug).strip(),

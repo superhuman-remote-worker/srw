@@ -30038,6 +30038,42 @@ COMMENT ON COLUMN public.knowledge_materialization_intents.write_mode IS 'create
 
 
 --
+-- Name: knowledge_write_requests; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_write_requests (
+    caller_id uuid NOT NULL,
+    idempotency_key text NOT NULL,
+    request_digest text NOT NULL,
+    request_id uuid NOT NULL,
+    outcome jsonb,
+    started_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone
+);
+
+
+--
+-- Name: COLUMN knowledge_write_requests.request_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.knowledge_write_requests.request_id IS 'Stands in the commit as SRW-Request.';
+
+
+--
+-- Name: COLUMN knowledge_write_requests.outcome; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.knowledge_write_requests.outcome IS 'What the write is about to do, stored before its commit; with the commit once it is done.';
+
+
+--
+-- Name: COLUMN knowledge_write_requests.started_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.knowledge_write_requests.started_at IS 'When the request that works on it began. A repeat takes over when that one can no longer be running.';
+
+
+--
 -- Name: legacy_workspace_cutover_plan_events; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -36907,6 +36943,14 @@ ALTER TABLE ONLY public.knowledge_materialization_intents
 
 
 --
+-- Name: knowledge_write_requests knowledge_write_requests_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_write_requests
+    ADD CONSTRAINT knowledge_write_requests_pkey PRIMARY KEY (caller_id, idempotency_key);
+
+
+--
 -- Name: legacy_workspace_cutover_plan_events legacy_workspace_cutover_plan_even_source_source_id_unit_ts_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -40453,6 +40497,13 @@ CREATE INDEX idx_knowledge_materialization_project_recent ON public.knowledge_ma
 --
 
 CREATE INDEX idx_knowledge_materialization_retry ON public.knowledge_materialization_intents USING btree (next_retry_at, lease_expires_at, created_at) WHERE ((canonical_state = 'pending_sync'::text) AND (retry_state = 'retryable'::text));
+
+
+--
+-- Name: idx_knowledge_write_requests_started; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_write_requests_started ON public.knowledge_write_requests USING btree (started_at);
 
 
 --
