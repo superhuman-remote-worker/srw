@@ -4220,6 +4220,8 @@ BEGIN
             source_kind, source_id, 'vm', 'vm', runtime_id
         );
     IF ((receipt_ok AND NOT (source_kind = 'job'
+                AND COALESCE(old_vm->>'status', '') NOT IN (
+                    'aborted', 'deleted', 'suspended', 'released')
                 AND public.vm_job_vm_was_never_made(source_id, runtime_id)))
             OR old_vm->>'status' = 'retiring_process_zero')
        AND new_vm->>'provision_generation' = runtime_id
@@ -10313,13 +10315,14 @@ BEGIN
        AND EXISTS (SELECT 1 FROM public.vm_job_creation_owners o
            WHERE o.job_id=OLD.owner_id AND o.live_job_id=OLD.owner_id
              AND o.deleted_at IS NOT NULL AND o.deletion_receipt IS NOT NULL)
-       -- And the disk that it held is purged. A VM from before its creation was
+       -- And the disk that it held is purged, or was not there any more. A VM from before its creation was
        -- recorded has no such proof here; the mark says what is known of it.
        AND (EXISTS (SELECT 1 FROM public.vm_job_creation_terminal_packets p
                JOIN public.vm_workspace_cleanup_admissions c ON c.id=p.cleanup_admission_id
                WHERE p.job_id=OLD.owner_id AND p.provision_generation=OLD.provision_generation
                  AND c.owner_kind='job' AND c.owner_id=OLD.owner_id AND c.pvc_uid=OLD.pvc_uid
-                 AND c.completed_at IS NOT NULL AND c.outcome='completed')
+                 AND c.completed_at IS NOT NULL AND (c.outcome='completed'
+                     OR (c.outcome='missing' AND c.source='job_kept_disk_missing')))
             OR NOT EXISTS (SELECT 1 FROM public.vm_creation_retries r
                WHERE r.owner_kind='job' AND r.job_id=OLD.owner_id
                  AND r.provision_generation=OLD.provision_generation)) THEN
@@ -25460,6 +25463,21 @@ $$;
 
 
 --
+-- Name: vm_job_child_had_its_vm(uuid, timestamp with time zone); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_child_had_its_vm(requested_job uuid, bundled_at timestamp with time zone) RETURNS boolean
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT EXISTS (SELECT 1 FROM public.jobs j
+         JOIN public.vm_creation_retries ran ON ran.owner_kind='job' AND ran.job_id=j.id
+         WHERE j.id=requested_job AND j.parent_job_id IS NOT NULL
+           AND ran.state='succeeded' AND ran.observed_vm_uid IS NOT NULL
+           AND ran.resolved_at<=bundled_at);
+$$;
+
+
+--
 -- Name: vm_job_cleanup_intent_digest(uuid, uuid, uuid, uuid, text, boolean); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -25620,7 +25638,15 @@ CREATE FUNCTION public.vm_job_creation_was_withdrawn(source_request uuid) RETURN
        AND NOT EXISTS (SELECT 1 FROM public.vm_resource_reservations v
            WHERE v.request_id=r.request_id AND v.state<>'released')
        AND NOT EXISTS (SELECT 1 FROM public.vm_resource_waiters w
-           WHERE w.request_id=r.request_id AND w.state NOT IN ('released','cancelled')));
+           WHERE w.request_id=r.request_id AND w.state NOT IN ('released','cancelled'))
+       AND NOT public.vm_job_worked_without_a_known_vm(r.job_id)
+       AND (r.expected_pvc_uid IS NOT NULL
+            OR (COALESCE(r.canonical_request->'preparation','null'::jsonb)='null'::jsonb
+                AND COALESCE(r.canonical_request->'workspace_storage','null'::jsonb)='null'::jsonb
+                AND public.vm_job_logical_final_history_safe(r.job_id,r.provision_generation)
+                AND NOT EXISTS (SELECT 1 FROM public.vm_resource_waiters w
+                    WHERE w.request_id=r.request_id AND w.state='cancelled'
+                      AND COALESCE(w.reason,'') NOT IN ('job_cancelled','creation_cancelled')))));
 $$;
 
 
@@ -25700,8 +25726,14 @@ CREATE FUNCTION public.vm_job_ended_before_its_vm(requested_job uuid, requested_
                   WHERE r.owner_kind='job' AND r.job_id=j.id
                     AND r.provision_generation::text=requested_generation
                     AND public.vm_job_creation_was_withdrawn(r.request_id)
-                    AND (r.expected_pvc_uid IS NULL
-                         OR public.vm_job_withdrawn_creation_disk(r.request_id) IS NOT NULL))
+                    AND (public.vm_job_withdrawn_creation_disk(r.request_id) IS NOT NULL
+                         OR (r.expected_pvc_uid IS NULL AND EXISTS (
+                             SELECT 1 FROM public.vm_workspace_cleanup_admissions c
+                             WHERE c.owner_kind='job' AND c.owner_id=j.id AND c.pvc_uid IS NULL
+                               AND c.source='job_terminal_vm_release' AND c.parent_admission_id IS NULL
+                               AND c.completed_at IS NOT NULL AND c.outcome='completed'
+                               AND c.intent_digest=public.vm_job_cleanup_intent_digest(j.id,
+                                   r.provision_generation,NULL,NULL,c.source,true)))))
                OR (j.context->'vm'->>'provision_generation'=requested_generation
                    AND j.context->'vm'->'creation_preflight'->>'state'='settled'
                    AND j.context->'vm'->'creation_preflight'->>'reason'='creation_cancelled_before_issuance'
@@ -25709,6 +25741,7 @@ CREATE FUNCTION public.vm_job_ended_before_its_vm(requested_job uuid, requested_
                    AND j.context->'vm'->'creation_preflight'->'request'->>'provision_generation'
                        =requested_generation
                    AND NOT j.context ? '_vm_creation_pending'
+                   AND NOT public.vm_job_worked_without_a_known_vm(j.id)
                    AND NOT EXISTS (SELECT 1 FROM public.vm_creation_retries r
                        WHERE r.provision_generation::text=requested_generation))));
 $$;
@@ -25939,8 +25972,7 @@ CREATE FUNCTION public.vm_job_logical_final_history_safe(requested_job uuid, req
         JOIN public.vm_creation_retries source
           ON source.owner_kind='job' AND source.job_id=j.id
          AND source.provision_generation=requested_generation
-        WHERE j.id=requested_job AND j.parent_job_id IS NULL
-          AND j.assigned_agent_id IS NULL
+        WHERE j.id=requested_job AND j.assigned_agent_id IS NULL
           AND NOT EXISTS (SELECT 1 FROM public.worker_batch_attempts batch
               WHERE batch.job_id=j.id AND (batch.bundle_authorized_at IS NOT NULL
                   OR batch.authority_digest IS NOT NULL)
@@ -25958,7 +25990,8 @@ CREATE FUNCTION public.vm_job_logical_final_history_safe(requested_job uuid, req
                       AND physical.state='succeeded'
                       AND physical.observed_vm_uid=binding.vm_uid
                       AND physical.observed_pvc_uid=binding.pvc_uid
-                ))
+                )
+                AND NOT public.vm_job_child_had_its_vm(j.id,batch.bundle_authorized_at))
           AND NOT EXISTS (SELECT 1 FROM public.srw_execution_workspace_bindings b
               JOIN public.srw_execution_specs x ON x.id=b.execution_id
               WHERE x.work_kind='Job' AND x.work_id=j.id)
@@ -27159,7 +27192,13 @@ CREATE FUNCTION public.vm_job_wake_made_no_vm(requested_job uuid, requested_gene
               WHERE r.provision_generation=o.wake_generation
                 AND (r.owner_kind<>'job' OR r.job_id IS DISTINCT FROM j.id
                      OR r.expected_pvc_uid IS DISTINCT FROM o.pvc_uid
-                     OR NOT public.vm_job_creation_was_withdrawn(r.request_id))));
+                     OR NOT public.vm_job_creation_was_withdrawn(r.request_id)))
+          AND (j.status::text<>'failed'
+               OR EXISTS (SELECT 1 FROM public.vm_creation_retries r
+                   WHERE r.provision_generation=o.wake_generation)
+               OR NOT (j.context ? '_vm_creation_pending'
+                   OR (j.context->'vm'->>'provision_generation' IS NOT DISTINCT FROM requested_generation
+                       AND j.context->'vm'->'creation_preflight'->>'state' IS DISTINCT FROM 'settled'))));
 $$;
 
 
@@ -27177,6 +27216,30 @@ CREATE FUNCTION public.vm_job_withdrawn_creation_disk(source_request uuid) RETUR
            WHERE before.owner_kind='job' AND before.job_id=r.job_id
              AND before.request_id<>r.request_id AND before.observed_pvc_uid=r.expected_pvc_uid
              AND public.vm_job_creation_stop_evidence(before.request_id) IS NOT NULL);
+$$;
+
+
+--
+-- Name: vm_job_worked_without_a_known_vm(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_worked_without_a_known_vm(requested_job uuid) RETURNS boolean
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT EXISTS (SELECT 1 FROM public.worker_batch_attempts batch
+         WHERE batch.job_id=requested_job
+           AND (batch.bundle_authorized_at IS NOT NULL OR batch.authority_digest IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM public.vm_job_worker_delivery_bindings binding
+               JOIN public.vm_creation_retries ran ON ran.request_id=binding.request_id
+               WHERE binding.job_id=batch.job_id AND binding.lease_token=batch.lease_token
+                 AND binding.authority_digest=batch.authority_digest
+                 AND ran.owner_kind='job' AND ran.job_id=requested_job AND ran.state='succeeded'
+                 AND ran.provision_generation=binding.provision_generation
+                 AND ran.observed_vm_uid=binding.vm_uid AND ran.observed_pvc_uid=binding.pvc_uid)
+           AND NOT public.vm_job_child_had_its_vm(requested_job,batch.bundle_authorized_at))
+      OR EXISTS (SELECT 1 FROM public.srw_execution_attempts attempt
+         JOIN public.srw_execution_specs x ON x.id=attempt.execution_id
+         WHERE x.work_kind='Job' AND x.work_id=requested_job);
 $$;
 
 
