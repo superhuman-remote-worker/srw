@@ -1132,7 +1132,13 @@ async def test_approve_of_a_released_job_starts_no_teardown(
 
 def _approval_authority(execute: AsyncMock, *, commands: bool) -> dict:
     """The store and control whose status update runs through ``execute``."""
-    connection = MagicMock(execute=execute, fetchrow=execute)
+
+    async def run(sql: str, *args):
+        if sql.startswith("SELECT"):  # the locks of queue and job, before the update
+            return {"id": JOB_ID}
+        return await execute(sql, *args)
+
+    connection = MagicMock(execute=run, fetchrow=run)
 
     @asynccontextmanager
     async def acquire():
