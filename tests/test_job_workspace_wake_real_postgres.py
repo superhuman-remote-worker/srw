@@ -3325,9 +3325,18 @@ async def assert_held_for_its_volume(db, w, *, attempts=1, reason=VOLUME_MISSING
 
 
 async def person_resumes(
-    db, tmp_path, monkeypatch, w, *, commands_on=False, user=True, provisioner=True
+    db,
+    tmp_path,
+    monkeypatch,
+    w,
+    *,
+    commands_on=False,
+    user=True,
+    provisioner=True,
+    feedback=NOTE,
 ):
-    """The real Resume of the job, as the deployment composes it."""
+    """The real Resume of the job, as the deployment composes it. At a review
+    it says what to change."""
     from orchestrator.services.job_controls import JobControlOperations
     from tests.test_job_control_operations import _operations
     from tests.test_vm_idle_terminal_review_real_postgres import controls_for
@@ -3344,10 +3353,16 @@ async def person_resumes(
             container_provisioner=w.provisioner if provisioner else None,
         )
     )
+    job = await db.get_job(str(w.job_id))
     result = await operations.resume_job_internal(
         str(w.job_id),
         user={"id": str(uuid4())} if user else None,
-        job=await db.get_job(str(w.job_id)),
+        job=job,
+        request=(
+            JobResumeRequest(feedback=feedback)
+            if job["status"] == "pending_review"
+            else None
+        ),
     )
     operations.dependencies.resume_job_on_agent.assert_not_awaited()
     assert (result["status"], result["job_id"]) == ("queued", str(w.job_id))
@@ -3550,6 +3565,43 @@ async def test_resume_after_a_missing_volume_goes_on_from_git(
     assert_awake(delivered, w, source="git")
     assert workspace_restored_from(delivered)[0] == "git"
     assert len(w.restore.created) == 1 and extract.calls == []
+
+
+@pytest.mark.asyncio
+@VOLUME_LANES
+async def test_a_job_at_a_review_gives_its_lost_volume_up_only_with_feedback(
+    db, monkeypatch, tmp_path, no_dispatcher_error, lane
+):
+    """Going on from Git gives the files on the volume up. A Resume that is
+    refused for its missing feedback has given nothing up."""
+    w = await volume_job(db, monkeypatch, lane=lane)
+    lose_the_claim(w, "gone")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    await wake(db, w, service, inline=True)
+    await assert_held_for_its_volume(db, w)
+    before = await db.get_job(str(w.job_id))
+    assert before["status"] == "pending_review"
+
+    for nothing_said in (None, "  "):
+        with pytest.raises(HTTPException) as refused:
+            await person_resumes(db, tmp_path, monkeypatch, w, feedback=nothing_said)
+        assert refused.value.status_code == 422
+        assert refused.value.detail["code"] == "feedback_required"
+
+    # Neither the hold, nor the record of the volume, nor the status.
+    assert await db.get_job(str(w.job_id)) == before
+    await assert_held_for_its_volume(db, w)
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, VOLUME_MISSING
+    )
+
+    assert await person_resumes(db, tmp_path, monkeypatch, w) == GOES_ON_FROM_GIT
+    restore = (await context_of(db, w))["workspace_restore"]
+    assert (restore["held"], restore["volume_loss_accepted"]) == (False, w.claim)
+    delivered = await runs_again(db, w, service, monkeypatch, lane)
+    assert_awake(delivered, w, source="git")
+    assert len(w.new_claims) == 1 and extract.calls == []
 
 
 @pytest.mark.asyncio

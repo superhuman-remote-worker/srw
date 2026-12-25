@@ -10,6 +10,7 @@ import pytest_asyncio
 from testcontainers.postgres import PostgresContainer
 
 from orchestrator.database.postgres import PostgresDB
+from orchestrator.schemas.job_controls import JobResumeRequest
 from tests.test_vm_idle_access_wake_lineage_real_postgres import access_only_cycle
 from tests.test_vm_idle_terminal_review_real_postgres import (
     controls_for,
@@ -316,7 +317,7 @@ async def test_job_tab_gets_public_ready_window_after_execution_upgrade(
         str(owner),
         user={"id": "reviewer"},
         job=await db.get_job(str(owner)),
-        request=None,
+        request=JobResumeRequest(feedback="Use a shorter text."),
         req=None,
     )
     assert resumed["status"] == "waking"

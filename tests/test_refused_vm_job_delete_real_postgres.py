@@ -18,6 +18,7 @@ import asyncpg
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services import job_delete_check
 from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services.completion_control import CompletionControl
@@ -144,7 +145,14 @@ async def _resume(db, owner, tmp_path, *, commands=False, trip=None):
     job = {**await db.get_job(str(owner)), "execution_harness_adapter": None}
     try:
         answer = await operations.resume_job_internal(
-            str(owner), user={"id": uuid4()} if trip else None, job=job
+            str(owner),
+            user={"id": uuid4()} if trip else None,
+            job=job,
+            request=(
+                JobResumeRequest(feedback="Use a shorter text.")
+                if job["status"] == "pending_review"
+                else None
+            ),
         )
     except HTTPException as exc:
         return exc.status_code, exc.detail

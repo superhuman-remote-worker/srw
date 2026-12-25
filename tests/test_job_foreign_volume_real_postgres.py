@@ -601,6 +601,8 @@ async def assign(db, w):
             dispatch_job_to_agent=never,
             resume_job_on_agent=never,
             trigger_dispatch=lambda: None,
+            archive_and_cleanup_workspace=None,
+            container_provisioner=w.provisioner,
         )
     )
     return await operations.assign(str(w.job_id), str(uuid4()))
