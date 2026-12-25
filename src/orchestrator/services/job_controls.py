@@ -3462,6 +3462,7 @@ class JobControlOperations:
                         "        COALESCE(config_override->'workspace', '{}'::jsonb) "
                         '            || \'{"backend":"vm"}\'::jsonb), '
                         "    status = 'paused', freeze_data = NULL, "
+                        "    error_message = NULL, error_details = NULL, "
                         "    assigned_agent_id = NULL, execution_lane = $7::text, "
                         "    updated_at = CURRENT_TIMESTAMP "
                         "WHERE id = $2::uuid AND status::text = $3::text "
@@ -3838,6 +3839,7 @@ class JobControlOperations:
                                 "(COALESCE(context, '{}'::jsonb)"
                                 f"{drop_approval}{control_drop}) "
                                 "|| $1::jsonb, status = 'paused', freeze_data = NULL, "
+                                "error_message = NULL, error_details = NULL, "
                                 "assigned_agent_id = NULL, updated_at = CURRENT_TIMESTAMP "
                                 "WHERE id = $2::uuid AND status::text = $3::text"
                                 f"{control_guard}",
@@ -3856,6 +3858,7 @@ class JobControlOperations:
                             "UPDATE jobs SET context = COALESCE(context, '{}'::jsonb)"
                             f"{drop_approval} || $1::jsonb, "
                             "status = 'paused', freeze_data = NULL, "
+                            "error_message = NULL, error_details = NULL, "
                             "assigned_agent_id = NULL, updated_at = CURRENT_TIMESTAMP "
                             "WHERE id = $2::uuid",
                             json.dumps(resume_context),

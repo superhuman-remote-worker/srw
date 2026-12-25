@@ -301,3 +301,34 @@ async def test_the_agent_of_a_pinned_job_is_let_go(db, tmp_path, commands_enable
     job = await retention.current_job(db, job_id)
     assert (job["execution_lane"], job["status"]) == ("pinned", "paused")
     assert job["assigned_agent_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands_enabled", [True, False])
+@pytest.mark.parametrize(
+    ("decision", "lane"),
+    # On the stateless lane, "without a VM" is an ordinary resume.
+    [("upgrade", "stateless"), ("upgrade", "pinned"), ("without a VM", "pinned")],
+)
+async def test_the_decision_takes_an_old_error_away(
+    db, tmp_path, decision, lane, commands_enabled
+):
+    """A text on a ``paused`` job says why it waits now."""
+    job_id = await _waiting_job(db, lane=lane)
+    await db.execute(
+        "UPDATE jobs SET error_message='Delivery unproven: old', "
+        "error_details='{\"old\": true}' WHERE id=$1",
+        job_id,
+    )
+    operations = _operations(db, tmp_path, commands_enabled=commands_enabled)
+
+    if decision == "upgrade":
+        await operations.upgrade_job_to_vm_internal(str(job_id))
+    else:
+        await operations.resume_job_without_vm_internal(
+            str(job_id), decided_by="alice", reason=None, denied=False
+        )
+
+    job = await retention.current_job(db, job_id)
+    assert job["status"] == "paused"
+    assert (job["error_message"], job["error_details"]) == (None, None)
