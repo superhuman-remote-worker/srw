@@ -18,6 +18,8 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
+from orchestrator.database.migrate import run_migrations
+from orchestrator.database.postgres import MIGRATIONS_APP_DIR, PostgresDB
 from orchestrator.services import thread_retirement
 from orchestrator.services.job_mutation_controls import JobControlOperations
 from orchestrator.services.vm_workspace_policy import vm_needs_release
@@ -50,22 +52,16 @@ from tests.test_vm_job_retained_resume_real_postgres import (
 db = _resume_db
 
 
-@pytest_asyncio.fixture(scope="module")
-async def _schema_applied(pg_dsn, tmp_path_factory):  # noqa: F811
-    """Seed genuinely historical True parents before the 0340 commit guard."""
-    from orchestrator.database.migrate import run_migrations
-
-    migrations = (
-        Path(__file__).resolve().parents[1] / "src/orchestrator/database/migrations/app"
-    )
-    stage = tmp_path_factory.mktemp("ready-purge-pre0340")
-    for path in migrations.glob("*.sql"):
+def migrations_through(stage: Path, head: str) -> Path:
+    """The migrations of an installation at ``head``, in the folder ``stage``."""
+    stage.mkdir(exist_ok=True)
+    for path in MIGRATIONS_APP_DIR.glob("*.sql"):
         # Current delete revokes credential leases and takes the job's live
         # talks along, and get_job reads officer_role and creator_job_id. Stage
         # those tables and nullable columns only in this fixture so
         # order-sensitive upgrade tests retain the real history.
         if (
-            path.name.split("_", 1)[0] <= "0339"
+            path.name.split("_", 1)[0] <= head
             or is_lease_table_migration(path.name)
             or path.name
             in (
@@ -75,6 +71,21 @@ async def _schema_applied(pg_dsn, tmp_path_factory):  # noqa: F811
             )
         ):
             (stage / path.name).write_bytes(path.read_bytes())
+    return stage
+
+
+async def upgrade_to_today(db):
+    """What the start of the orchestrator does before anybody can delete a Job.
+    A connection from before would keep statements for the old columns."""
+    await db.apply_migrations()
+    await db.close()
+    await db.connect()
+
+
+@pytest_asyncio.fixture(scope="module")
+async def _schema_applied(pg_dsn, tmp_path_factory):  # noqa: F811
+    """Seed genuinely historical True parents before the 0340 commit guard."""
+    stage = migrations_through(tmp_path_factory.mktemp("ready-purge-pre0340"), "0339")
     pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=3)
     try:
         await run_migrations(pool, stage)
@@ -83,6 +94,27 @@ async def _schema_applied(pg_dsn, tmp_path_factory):  # noqa: F811
         )
     finally:
         await pool.close()
+
+
+@pytest_asyncio.fixture
+async def own_db(pg_dsn, tmp_path):  # noqa: F811
+    """A database at the same old head that only this test has: it upgrades it."""
+    name = f"ready_purge_{uuid4().hex[:12]}"
+    admin = await asyncpg.connect(pg_dsn)
+    await admin.execute(f'CREATE DATABASE "{name}"')
+    dsn = pg_dsn.rsplit("/", 1)[0] + f"/{name}"
+    store = PostgresDB(connection_string=dsn, min_connections=1, max_connections=4)
+    try:
+        async with asyncpg.create_pool(dsn, min_size=1, max_size=3) as pool:
+            await run_migrations(
+                pool, migrations_through(tmp_path / "migrations", "0339")
+            )
+        await store.connect()
+        yield store
+    finally:
+        await store.close()
+        await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
+        await admin.close()
 
 
 async def ready_source(db):
@@ -482,9 +514,11 @@ async def test_ready_purge_replays_original_parent_then_releases_charge_and_canc
 
 @pytest.mark.asyncio
 async def test_ready_purge_actual_completed_probe_allows_repeated_archive_and_public_delete(
-    db, monkeypatch
+    own_db, monkeypatch
 ):
+    db = own_db
     state = await ready_purge(db)
+    await upgrade_to_today(db)
     owner = UUID(state["job_id"])
     monkeypatch.setenv("VM_MODE", "same-cluster")
     provisioner = VMProvisioner()

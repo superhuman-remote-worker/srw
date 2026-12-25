@@ -10487,7 +10487,14 @@ class ContainerProvisioner:
         by hand: it stays.
         """
 
-        if owner.kind != "job" or self._db is None:
+        if owner.kind != "job":
+            return False
+        if self._db is None:
+            logger.warning(
+                "Nobody can tell whether a volume of job %s was kept: the "
+                "container provisioner was not connected at the start",
+                owner.id,
+            )
             return False
         if not self._k8s_available:
             job = await self._db.get_job(owner.id)

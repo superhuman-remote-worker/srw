@@ -30,6 +30,7 @@ from tests.test_vm_ready_purge_cancel_replay_real_postgres import (  # noqa: F40
     _resume_db,
     db as _ready_db,
     enabled,
+    own_db,
     pg_dsn,
     postgres_db_fixture,
     pre_ssh_schema,
@@ -37,6 +38,7 @@ from tests.test_vm_ready_purge_cancel_replay_real_postgres import (  # noqa: F40
     resume_schema,
     whole_schema,
     ready_source,
+    upgrade_to_today,
 )
 
 
@@ -536,7 +538,8 @@ async def test_delayed_supersession_caller_replays_existing_exact_successor(db):
 
 @pytest.mark.asyncio
 async def test_native_settlement_then_repeated_archive_and_public_delete(
-    db, monkeypatch
+    own_db,  # noqa: F811 - imported fixture
+    monkeypatch,
 ):
     from contextlib import asynccontextmanager
     from orchestrator.services.job_mutation_controls import JobControlOperations
@@ -546,6 +549,7 @@ async def test_native_settlement_then_repeated_archive_and_public_delete(
         _VMTeardownProbe,
     )
 
+    db = own_db
     state = await failed_ready(db)
     permit = await exact_cleanup(state)
     assert permit.allowed
@@ -556,6 +560,7 @@ async def test_native_settlement_then_repeated_archive_and_public_delete(
         provisioner="vm",
         runtime_incarnation=state["generation"],
     )
+    await upgrade_to_today(db)
     monkeypatch.setenv("VM_MODE", "same-cluster")
     provisioner = VMProvisioner()
     provisioner._db = db

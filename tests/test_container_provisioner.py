@@ -3282,6 +3282,20 @@ async def test_dark_reconciler_finishes_every_committed_generation():
 
 
 @pytest.mark.asyncio
+async def test_a_provisioner_that_was_never_connected_says_so(caplog):
+    """A Delete of the job answers 503 then, and only the log can say why."""
+    from orchestrator.services.container_provisioner import ContainerProvisioner
+
+    job = str(uuid4())
+    with caplog.at_level("WARNING", "orchestrator.services.container_provisioner"):
+        assert not await ContainerProvisioner().reclaim_kept_job_volume(
+            WorkspaceOwner.job(job), without_save=True
+        )
+    [line] = [record.getMessage() for record in caplog.records]
+    assert job in line and "not connected" in line
+
+
+@pytest.mark.asyncio
 async def test_a_guard_wait_that_times_out_does_not_stop_the_other_intents(caplog):
     """A request that holds one owner's guard longer than the pass waits for
     it costs that owner a pass, not every intent listed after it."""
