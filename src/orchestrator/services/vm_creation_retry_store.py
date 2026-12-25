@@ -844,6 +844,19 @@ class VMCreationRetryStore:
             operation_uuid,
             job["id"],
         )
+        # A pinned Job keeps the name of its agent while it waits. That agent was
+        # proven to be stopped before the VM was.
+        only_its_name = False
+        if operation is not None and job["assigned_agent_id"] is not None:
+            from orchestrator.services.vm_idle_lifecycle import (
+                _pinned_stop_valid_on_conn,
+            )
+
+            only_its_name = bool(
+                job["execution_lane"] == "pinned"
+                and job["assigned_agent_id"] == operation["pinned_agent_id"]
+                and await _pinned_stop_valid_on_conn(conn, operation)
+            )
         if (
             operation is None
             or operation["phase"] not in {"waking", "wake_held"}
@@ -851,14 +864,7 @@ class VMCreationRetryStore:
             or operation["wake_generation"] != generation
             or operation["wake_request_id"] != request_id
             or job["status"] not in {"waiting_for_reply", "pending_review", "paused"}
-            or job["assigned_agent_id"] is not None
-            # A pinned Job keeps the name of its agent while it waits. That agent was
-            # proven to be stopped before the VM was.
-            and not (
-                job["execution_lane"] == "pinned"
-                and job["assigned_agent_id"] == operation["pinned_agent_id"]
-                and operation["pinned_stop_verified_at"] is not None
-            )
+            or (job["assigned_agent_id"] is not None and not only_its_name)
             or vm.get("idle_wake_operation_id") != operation_id
             or vm.get("provision_generation") != str(generation)
             or old.get("provision_generation") != str(operation["provision_generation"])
