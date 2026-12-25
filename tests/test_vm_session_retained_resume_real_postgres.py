@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import asyncpg
 import pytest
 
 from orchestrator.services.session_provisioner import ensure_session_workspace
@@ -1131,6 +1132,52 @@ async def test_observed_resume_vm_ended_before_adoption_hands_off_exact_new_char
         )
         assert await db.get_thread(str(case["thread_id"])) is None
     await assert_predecessor_unchanged(db, case)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", [False, True], ids=["end", "delete"])
+async def test_an_end_before_adoption_leaves_the_record_as_it_captured_it(
+    db, monkeypatch, permanent
+):
+    """The answer to the create was lost, so the record does not name the VM."""
+    from orchestrator.services.vm_creation_retry_store import VMCreationRetryConflict
+
+    case, _, _, source, retry, _, observations, carrier = await resumed_effects(
+        db, monkeypatch
+    )
+    thread_id = str(case["thread_id"])
+    retirement = await db.begin_pinned_thread_retirement(thread_id, permanent=permanent)
+    captured = retirement["context"]["vm_creation_source"]["captured_vm"]
+    assert captured.get("vm_uid") is None
+    assert await db.authorize_pinned_thread_retirement(
+        thread_id,
+        token=retirement["token"],
+        generation=retirement["generation"],
+        settle_status="ended",
+    )
+
+    answers = []
+    for _ in range(2):  # The second one is the retry, or the replay.
+        try:
+            answers.append(
+                await retry.settle_adopted(
+                    request_id=str(source["request_id"]),
+                    carrier=carrier,
+                    observations=observations,
+                )
+            )
+        except (asyncpg.PostgresError, VMCreationRetryConflict) as refused:
+            answers.append(str(refused))
+
+    assert answers == [{"settled": True, "disposition": "retirement_handoff"}] * 2
+    thread = await db.get_thread(thread_id)
+    assert json.loads(thread["metadata"])["vm"] == captured
+    # The clean-up is admitted for the VM that the controller named.
+    named = await db.fetchval(
+        "SELECT vm_uid FROM vm_resource_thread_cleanup_authorities WHERE request_id=$1",
+        source["request_id"],
+    )
+    assert str(named) == observations["vm"]["object"]["metadata"]["uid"]
 
 
 @pytest.mark.asyncio

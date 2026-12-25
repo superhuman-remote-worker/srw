@@ -430,12 +430,17 @@ async def test_a_session_whose_vm_was_never_made_can_go(
 
 
 @pytest.mark.asyncio
-async def test_a_vm_that_appears_late_goes_with_its_disk(db, monkeypatch):
-    """The creation was slow, not lost. Its machine stops only after a while."""
+@pytest.mark.parametrize("permanent", [False, True], ids=["end", "delete"])
+async def test_a_vm_that_appears_late_goes_with_its_disk(db, monkeypatch, permanent):
+    """The creation was slow, or its answer was lost. The machine stops only after a
+    while."""
     installation, thread_id, generation, _agent = await _never_made(
         db, monkeypatch, "upgrade"
     )
     installation.cluster.make_vm(thread_id, generation)
+    # Nothing is captured from a record that does not name its VM.
+    begun = await db.begin_pinned_thread_retirement(thread_id, permanent=permanent)
+    assert begun == {"state": "malformed", "reason": "legacy_vm_absence_unproven"}
 
     assert await installation.prove(thread_id) == "pending"
     assert "virtualmachines" in installation.cluster.deleted
@@ -446,7 +451,7 @@ async def test_a_vm_that_appears_late_goes_with_its_disk(db, monkeypatch):
     await installation.controller._reconcile_workspace_cleanup_carriers()
     assert await installation.prove(thread_id) == "proven"
     assert installation.cluster.disk(thread_id) is None
-    await _end(db, installation, thread_id, permanent=True)
+    await _end(db, installation, thread_id, permanent=permanent)
 
 
 @pytest.mark.asyncio

@@ -930,7 +930,7 @@ _NAME_THE_VM_SQL = (
     "UPDATE {0} SET {1}=jsonb_set({1},'{{vm}}',{1}->'vm'||jsonb_build_object("
     "'vm_uid',$3::text,'rootdisk_pvc_uid',$4::text,'identity_authenticated',TRUE,"
     "'identity_provision_generation',$2::text)) "
-    "WHERE id=$1 AND {1}->'vm'->>'provision_generation'=$2 AND ("
+    "WHERE id=$1 AND {2} AND {1}->'vm'->>'provision_generation'=$2 AND ("
     "{1}->'vm'->>'identity_authenticated' IS DISTINCT FROM 'true' "
     "OR {1}->'vm'->>'identity_provision_generation' IS DISTINCT FROM $2 "
     "OR (({1}->'vm'->>'vm_uid' IS NULL OR {1}->'vm'->>'rootdisk_pvc_uid' IS NULL) "
@@ -946,11 +946,15 @@ async def _name_the_vm(conn: Any, permit: Any, intent: Mapping[str, Any]) -> Non
     gone nobody can say it any more, and a clean-up goes on only for exactly the VM
     that it was admitted for. A record that names them, or is of another creation,
     stays as it is.
+
+    So does that of a Session that is being ended. Its End goes by what it captured
+    when it began, and PostgreSQL refuses it once the record differs from that.
     """
     names = (intent.get("vm_uid"), intent.get("pvc_uid"))
-    record = {"job": ("jobs", "context"), "thread": ("threads", "metadata")}.get(
-        intent.get("owner_kind")
-    )
+    record = {
+        "job": ("jobs", "context", "TRUE"),
+        "thread": ("threads", "metadata", "runtime_retirement_token IS NULL"),
+    }.get(intent.get("owner_kind"))
     if not all(names) or record is None or completed_cleanup_outcome(permit):
         return
     await conn.execute(
