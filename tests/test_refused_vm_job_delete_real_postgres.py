@@ -345,7 +345,10 @@ async def _resumed_during_the_delete(db, monkeypatch, tmp_path, status, *, charg
 
     monkeypatch.setattr(controller, "capture_vm_teardown_identity", resumed)
 
-    assert (await click())[0] == 503
+    if status == "failed" and not charged:
+        assert await click() == (409, job_delete_check.job_running().message)
+    else:
+        assert (await click())[0] == 503
 
     assert (await db.get_job(str(owner)))["status"] == "paused"
     assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", "completed")]
