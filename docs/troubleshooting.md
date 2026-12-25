@@ -1308,9 +1308,14 @@ workspace from its Git repository, without the saved files. If the commit was pu
 to the Job's branch, revert it in the repository, or the missing files stay deleted
 there. Then press **Resume**.
 
-A Job that is still **Paused** has its workspace. If you see there that you committed
-in half a clone, put the Job's branch back before you press **Resume**, in a terminal
-of the IDE and in the folder of the repository:
+A Job that is still **Paused** has its workspace. If your commit is on the Job's
+branch, just press **Resume**: the Job brings the missing files back and keeps your
+commit, also when you pushed it. The commands below would only do harm then: after a
+push, the Job's next push would be rejected.
+
+If the commit is on another branch or on none, or if the Job's branch was renamed or
+its history rewritten, put the branch back before you press **Resume**. Run this in a
+terminal of the IDE, in the folder of the repository:
 
 ```bash
 git branch kept-1
