@@ -2,17 +2,28 @@
 
 import asyncio
 import copy
+import hashlib
+import json
 import logging
 import os
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
 import pytest_asyncio
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    IncompleteReadError,
+)
+
+from orchestrator.services.snapshot_service import SnapshotService
+from tests.test_snapshot_service import FakeS3
 
 
 IDE_RUNTIME = "11111111-1111-4111-8111-111111111111"
@@ -3841,6 +3852,141 @@ async def test_the_pass_that_reaches_the_hold_ends_failed(
     ]
     assert ide.session["status"] == "failed"
     assert ide_restore_records.of(IDE_JOB)["held"] is True
+
+
+IDE_FILES = b"the job's files"
+IDE_STORE_AWAY = (
+    "The saved files cannot be reached right now. Open the IDE again in a minute "
+    "to retry."
+)
+
+
+class _SavedFiles(FakeS3):
+    """The store with the archive of ``IDE_JOB``; ``refuses`` answers each read."""
+
+    refuses: Exception | None = None
+
+    def __init__(self, *, digest=None):
+        super().__init__()
+        self.prefix = f"jobs/{IDE_JOB}/"
+        self.store[self.prefix + "env.tar.zst"] = IDE_FILES
+        manifest = {
+            "strict_terminal": True,
+            "size_compressed_bytes": len(IDE_FILES),
+            "sha256_compressed": digest or hashlib.sha256(IDE_FILES).hexdigest(),
+        }
+        self.store[self.prefix + "manifest.json"] = json.dumps(manifest).encode()
+
+    def get_object(self, Bucket, Key):
+        if self.refuses is not None:
+            raise self.refuses
+        return super().get_object(Bucket, Key)
+
+
+class _BreaksOffInTheMiddle(_SavedFiles):
+    def get_object(self, Bucket, Key):
+        found = super().get_object(Bucket, Key)
+        if Key.endswith("env.tar.zst"):
+            parts = iter([IDE_FILES[:4]])
+
+            def read(_size):
+                for part in parts:
+                    return part
+                raise IncompleteReadError(actual_bytes=4, expected_bytes=15)
+
+            found["Body"] = SimpleNamespace(read=read)
+        return found
+
+
+def _ide_with_saved_files(svc, records, monkeypatch, store):
+    """An ended job with a snapshot and a repository. Its IDE Pod is there."""
+    row = _ide_pod_job(source="snapshot", snapshot_type="pod")
+    row["context"]["snapshot"] = {"status": "available", "source_type": "pod"}
+    ide = _IdeRow(svc, records, row)
+    ide.unpacked = []
+
+    async def unpack(_host, _port, path, **_options):
+        ide.unpacked.append(Path(path).read_bytes())
+        return 0, b""
+
+    monkeypatch.setattr(
+        "orchestrator.services.ide_session.stream_extract_snapshot", unpack
+    )
+    snapshots = SnapshotService()
+    snapshots._available, snapshots._bucket, snapshots._s3 = True, "b", store
+    svc._snapshot_service = snapshots
+    svc._repair_git_after_snapshot = AsyncMock(return_value=True)
+    svc._seed_ide_profile_for_user = AsyncMock()
+    svc._wait_for_code_server = AsyncMock(return_value=True)
+    svc._restore_gitea_container = AsyncMock(return_value=True)
+    return ide
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["away", "breaks_off", "refuses", "away_since_start"])
+async def test_the_ide_waits_for_a_store_that_is_away(
+    service_factory,
+    ide_restore_records,
+    browser_ide_transport_available,
+    monkeypatch,
+    why,
+):
+    """From Git it would look as if the files were lost, and it would stay open for
+    hours. So it says what is wrong, and the next opening brings the files."""
+    svc = service_factory
+    store = _BreaksOffInTheMiddle() if why == "breaks_off" else _SavedFiles()
+    ide = _ide_with_saved_files(svc, ide_restore_records, monkeypatch, store)
+    if why == "away":
+        store.refuses = EndpointConnectionError(endpoint_url="http://store")
+    elif why == "refuses":
+        store.refuses = ClientError({"Error": {"Code": "503"}}, "GetObject")
+    elif why == "away_since_start":
+        svc._snapshot_service._available = False
+        svc._snapshot_service._store_settings = {"endpoint": "http://store"}
+
+    await _ide_pass(svc, "snapshot", "pod")
+
+    assert (await svc.get_session_status(IDE_JOB)) == {
+        "status": "failed",
+        "code_server_url": None,
+        "error": IDE_STORE_AWAY,
+    }
+    svc._restore_gitea_container.assert_not_awaited()
+    assert ide.unpacked == []
+    # The limit of today counts the try. It holds nothing before that.
+    record = ide_restore_records.of(IDE_JOB)
+    assert (record["attempts"], record["held"]) == (1, False)
+
+    svc._snapshot_service._available = True
+    svc._snapshot_service._s3 = _SavedFiles()
+    assert (await svc.start_session(IDE_JOB))["status"] == "restoring"
+    await svc._restore_tasks[IDE_JOB]
+
+    assert ide.unpacked == [IDE_FILES]
+    svc._restore_gitea_container.assert_not_awaited()
+    svc._container_provisioner.complete_ide_restore_work.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["missing", "no_archive", "checksum", "no_store"])
+async def test_the_ide_opens_from_git_when_the_archive_is_missing_or_broken(
+    service_factory, ide_restore_records, monkeypatch, why
+):
+    svc = service_factory
+    store = _SavedFiles(digest="0" * 64 if why == "checksum" else None)
+    if why == "missing":
+        store.store.clear()
+    elif why == "no_archive":
+        del store.store[store.prefix + "env.tar.zst"]
+    ide = _ide_with_saved_files(svc, ide_restore_records, monkeypatch, store)
+    if why == "no_store":
+        svc._snapshot_service._available = False
+
+    await _ide_pass(svc, "snapshot", "pod")
+
+    svc._restore_gitea_container.assert_awaited_once()
+    assert ide.unpacked == []
+    assert ide_restore_records.of(IDE_JOB) is None
 
 
 @pytest.mark.asyncio

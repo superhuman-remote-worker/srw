@@ -17,13 +17,16 @@ from unittest.mock import AsyncMock
 import pytest
 from botocore.exceptions import EndpointConnectionError
 
+from orchestrator.services import ide_settings
 from orchestrator.services.ide_session import IdeSessionService
+from orchestrator.services.ide_settings import GLOBAL_STORAGE_DIR
 from orchestrator.services.snapshot_service import (
     SnapshotService,
     SnapshotStoreUnreachable,
     downloaded_archive_file,
 )
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
+from tests.test_snapshot_service import FakeS3
 
 
 @pytest.fixture(autouse=True)
@@ -109,7 +112,8 @@ async def test_a_restore_that_srw_stops_ends_as_cancelled(folder):
 async def test_an_ide_without_its_snapshot_is_told_and_can_start_from_git(folder):
     """False is what makes ``_restore_session`` go on with the repository."""
     service = IdeSessionService()
-    service._snapshot_service = snapshots_from(BreaksOff())
+    service._snapshot_service = snapshots_from(None)
+    service._snapshot_service._s3 = FakeS3()
     service._set_session_context = AsyncMock()
 
     assert await service._extract_snapshot_to_k8s_pod("job", "10.0.0.1") is False
@@ -133,6 +137,44 @@ async def test_the_ide_of_a_vm_gets_an_answer_too(folder):
         expected_host_key_fingerprint=vm.ssh_host_key_fingerprint,
         mutation_authority=AsyncMock(return_value=vm),
     )
+    assert os.listdir(folder) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [GLOBAL_STORAGE_DIR, "/one-1.0"])
+async def test_what_cannot_be_packed_leaves_the_rest_of_the_editor_to_be_saved(
+    folder, monkeypatch, fails
+):
+    """``_ssh_tar_to_file`` removes the file of a copy that failed."""
+
+    async def tar(_host, _port, remote_path, local_path, **_options):
+        if remote_path.endswith(fails):
+            os.unlink(local_path)
+            return False
+        return True
+
+    async def ssh(_host, _port, script, **_options):
+        return 0, b"NEW  -\n" if "sha256sum" in script else b"", b""
+
+    async def folder_of(_host, _port, name, version, **_options):
+        return f"{name}-{version}"
+
+    monkeypatch.setattr(ide_settings, "_resolve_ext_dir", folder_of)
+    own = {name: {"version": "1.0", "source": "bytes"} for name in ("one", "two")}
+    settings = AsyncMock()
+    settings.get_extensions.return_value = own
+    settings.get_profile_pointer.return_value = None
+    profile = AsyncMock()
+
+    saved = await ide_settings.capture_ide_profile(
+        settings, "user", "10.0.0.1", 22, profile, _runner=ssh, _tar_fn=tar
+    )
+
+    names = [call.args[1] for call in profile.put_ext_bytes.await_args_list]
+    assert saved == 2
+    assert names == (["two"] if fails == "/one-1.0" else ["one", "two"])
+    # Not all of it is saved, so the next save tries again.
+    settings.set_ext_signature.assert_not_awaited()
     assert os.listdir(folder) == []
 
 

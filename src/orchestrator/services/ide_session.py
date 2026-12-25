@@ -240,6 +240,14 @@ IDE_RESTORE_HELD_ERROR = (
     "The IDE could not be prepared from the saved workspace. Open it again to retry."
 )
 
+#: Why the IDE of an ended job did not open while the store with its files is away.
+#: Git would open it without them, for hours. A minute, because a failed pass keeps
+#: the next one waiting for 30 seconds (``_release_ide_restore_work``).
+IDE_STORE_AWAY_ERROR = (
+    "The saved files cannot be reached right now. Open the IDE again in a minute "
+    "to retry."
+)
+
 #: The exit status of the managed Git command when its ``git fetch`` fails
 #: (``git_fetch_and_repoint_fragment``), told apart from the other steps
 #: through ``_log_ide_git_setup_failure``'s ``exit_code``. The command checks
@@ -3155,8 +3163,16 @@ class IdeSessionService:
         mutation_authority: Callable[[], Awaitable[WorkspaceRuntimeAttestation]]
         | None = None,
     ) -> bool:
-        """Download S3 snapshot and extract into the IDE pod via SSH."""
-        from orchestrator.services.snapshot_service import downloaded_archive_file
+        """Download S3 snapshot and extract into the IDE pod via SSH.
+
+        False, and the caller may open the IDE from Git: the archive is missing or
+        broken, or could not be unpacked. A store that is away raises
+        :class:`SnapshotStoreUnreachable`: its files are still there.
+        """
+        from orchestrator.services.snapshot_service import (
+            SnapshotStoreUnreachable,
+            downloaded_archive_file,
+        )
 
         async def fail(error: str) -> None:
             updates = {"status": "failed", "error": error}
@@ -3174,11 +3190,26 @@ class IdeSessionService:
             return False
 
         if not getattr(self._snapshot_service, "is_available", True):
+            if store_is_configured(self._snapshot_service):
+                await fail(IDE_STORE_AWAY_ERROR)
+                raise SnapshotStoreUnreachable(IDE_STORE_AWAY_ERROR)
             await fail("Snapshot service is unavailable")
             return False
 
         with downloaded_archive_file(prefix=f"restore_{job_id[:8]}_") as tar_path:
-            ok = await self._snapshot_service.download_snapshot(job_id, tar_path)
+            try:
+                ok = await self._snapshot_service.download_snapshot(
+                    job_id, tar_path, raise_unreachable=True
+                )
+                if not ok:
+                    # False also stands for a read that the store refused, as while
+                    # it starts. The manifest's read tells: it raises then.
+                    await self._snapshot_service.get_manifest(
+                        job_id, raise_unreachable=True
+                    )
+            except Exception as exc:
+                await fail(IDE_STORE_AWAY_ERROR)
+                raise SnapshotStoreUnreachable(IDE_STORE_AWAY_ERROR) from exc
             if not ok:
                 error_msg = "Failed to download snapshot"
                 logger.warning(

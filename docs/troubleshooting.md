@@ -1249,6 +1249,9 @@ what the Job's Git repository holds:
 - The snapshot is older than the period an admin set for ended Jobs in the
   Cockpit, or, without one, than `s3.snapshotRetentionDays` (90 by default;
   `0` keeps snapshots for ever), and was removed.
+- The saved copy in the snapshot store is gone or damaged. While the store only
+  does not answer, the IDE does not open from Git: see
+  [The IDE of an ended Job says the saved files cannot be reached](#the-ide-of-an-ended-job-says-the-saved-files-cannot-be-reached).
 - The Job's volume was deleted or lost while the Job waited, and its workspace
   got a new, empty one.
 - The Job ran in a VM. The VM's disk is deleted when the Job has ended and its
@@ -1258,6 +1261,23 @@ what the Job's Git repository holds:
 **Fix.** What was pushed is there. Files that were never pushed cannot
 be brought back from Git. To look at a Job's uncommitted files, open its IDE
 while the Job still waits for its review, before you approve it.
+
+## The IDE of an ended Job says the saved files cannot be reached
+
+**Symptom.** The IDE of a Job that has ended does not open. It shows **The saved
+files cannot be reached right now. Open the IDE again in a minute to retry.**
+
+**Cause.** The Job's files are in the snapshot store, and the store does not
+answer, broke off while it sent them, or refused the read. SRW does not open the
+IDE from Git then: files that were never pushed would be missing in it, although
+the store still has them.
+
+**Fix.** Open the IDE again. SRW does not try by itself. After five failed tries
+(`CONTAINER_RESTORE_MAX_ATTEMPTS` on the orchestrator) the text is **The IDE could
+not be prepared from the saved workspace. Open it again to retry.**, and opening it
+again still tries. If it stays, check that the store answers from the orchestrator
+and that its key may read. The orchestrator's log names the error after
+`IDE session restore failed for job`.
 
 ## The volume of an ended Job stays
 

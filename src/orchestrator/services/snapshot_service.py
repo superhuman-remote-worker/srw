@@ -315,9 +315,9 @@ def snapshot_tmp_dir() -> str | None:
 
 @contextlib.contextmanager
 def downloaded_archive_file(prefix: str = "restore_") -> Iterator[str]:
-    """The path of an empty file for a downloaded archive. It is gone after the block.
+    """The path of an empty file for an archive on its way. It is gone after the block.
 
-    A download that fails removes its file. ``NamedTemporaryFile`` of Python 3.11
+    A copy that fails removes its file. ``NamedTemporaryFile`` of Python 3.11
     then removes it once more, and its FileNotFoundError takes the place of the real
     error, of a cancellation or of the caller's answer.
     """
