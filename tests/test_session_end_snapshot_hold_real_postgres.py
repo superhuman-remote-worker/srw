@@ -513,9 +513,8 @@ async def test_a_delete_waits_for_a_cleanup_that_works_on_the_pod(
         case.thread_id, owner_kind="thread", scope="workspace_container"
     ) as working:
         assert working
-        assert await sessions.end_refused(
-            database, case, permanent=True, status=409
-        ) == ("A different stateless retirement intent is still pending")
+        refusal = await sessions.end_refused(database, case, permanent=True, status=409)
+        assert refusal["code"] == "session_is_ending"
 
     assert await sessions.rows(database, case) == before
     assert await sessions.delete(database, case) == {"status": "deleted"}

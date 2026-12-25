@@ -1294,7 +1294,8 @@ async def test_a_delete_stops_when_the_clean_up_works_on_its_pod(
             "_make_stateless_end_permanent_on_conn",
             AsyncMock(return_value=None),
         )
-        await end_refused(database, case, permanent=True)
+        refusal = await end_refused(database, case, permanent=True)
+    assert refusal["code"] == "session_is_ending"
     pending = await marker(database, case)
     assert (pending["permanent"], pending["residents_retired"]) == (False, True)
     assert (await database.get_thread(case.thread_id))["status"] == "ended"

@@ -426,6 +426,19 @@ def session_workspace_lifecycle_busy() -> HTTPException:
     )
 
 
+def session_is_ending() -> HTTPException:
+    """Permanent delete's retryable refusal while an End of the Session goes on
+    and its workspace is being cleaned up at this moment."""
+    return HTTPException(
+        409,
+        detail={
+            "code": "session_is_ending",
+            "message": "This session is ending. Delete it again in a minute.",
+        },
+        headers={"Retry-After": "5"},
+    )
+
+
 def final_memory_extraction_pending() -> HTTPException:
     """Permanent delete's retryable refusal while the last turn's memory is saved."""
     return HTTPException(
@@ -1361,6 +1374,8 @@ async def reconcile_stateless_thread_retirement(
         # End the Delete's, wherever it stopped, unless its workspace never
         # started or the clean-up works on its Pod right now.
         if closure.get("retry") and closure.get("permanent") is not permanent:
+            if permanent:
+                raise session_is_ending()
             raise HTTPException(
                 status_code=409,
                 detail="A different stateless retirement intent is still pending",
