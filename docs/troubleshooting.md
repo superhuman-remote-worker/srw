@@ -1167,7 +1167,11 @@ clean-up takes over about ten minutes later.
 half an hour, look at the pod: `kubectl -n srw get pod -l srw/job-id=JOB_ID -o wide`.
 A pod that runs but does not answer is deleted only once it answers again or
 its containers have ended, because its processes may still use the Job's
-repository credentials; the usual cause is a node that is down.
+repository credentials; the usual cause is a node that is down. Without a pod,
+look at the Job's volume:
+`kubectl -n srw get pvc pvc-workspace-<first 12 characters of the Job's id>`.
+Its files are saved, and `Terminating` means that the cluster does not let go
+of it, usually because something still uses it.
 
 A Job that was resumed during its clean-up by an older version of SRW stays
 **Paused** and never starts. Press **Resume** once: it takes the status its
@@ -1207,7 +1211,8 @@ while the Job still waits for its review, before you approve it.
 
 **Symptom.** A Job on a volume (`workspace.pvcEnabled`) has completed, failed or was
 cancelled, and its volume claim `pvc-workspace-<first 12 characters of the Job's id>`
-is still there. After a failed save the Job's panel shows **Files not saved**.
+is still there. After a failed save, and once the save found the snapshot store
+down, the Job's panel shows **Files not saved**.
 
 **Cause.** SRW deletes the volume only after the Job's files are in the snapshot
 store. For a minute or so that is normal, and longer while other Jobs are saved: two
@@ -1245,7 +1250,8 @@ minute. The files are in the store, so this claim is not the only copy.
 The files of each deleted volume, and of each deleted disk of a VM, stay in the bucket
 under `jobs/<the Job's id>/history/volume-<UID of the claim>/env.tar.zst`. A Job that is
 resumed and ends again does not replace them. They go with the Job's snapshot: when you
-delete the Job, or after `s3.snapshotRetentionDays`.
+delete the Job, or after the period an admin set for ended Jobs in the Cockpit
+(without one, `s3.snapshotRetentionDays`).
 
 **Fix.** Remove the cause. SRW tries again by itself, after 1, 2, 4 minutes and so on,
 at most every 6 hours, and at most every 24 hours when the files are too large or the

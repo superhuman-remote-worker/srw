@@ -222,9 +222,9 @@ the volume, and the `409` below does not apply:
 | Field | Means |
 |---|---|
 | `state` | `unsaved`. |
-| `since` | When saving it failed first. |
+| `since` | When saving it failed first; for a job on a volume, when the volume was kept. |
 | `reason_code` | Of the last try: `snapshot_failed`, `snapshot_store_unavailable` or `workspace_unreachable`. |
-| `next_retry_at` | When SRW tries to save it again, or `null` when no further try is planned. |
+| `next_retry_at` | When SRW tries to save it again. `null` when no further try is planned, and for a job on a volume while the snapshot store is down: SRW asks the store again every ten minutes. |
 | `kept_until` | When the workspace is deleted, saved or not ([`workspace.unsavedKeepDays`](../helm/README.md#a-finished-job-whose-files-could-not-be-saved), 7 days by default). `null` keeps it until the job is deleted; for a job on a volume it is always `null`. |
 
 The job's status does not change. While a failed or cancelled job is in this
@@ -282,11 +282,13 @@ job's Git repository; files that were never committed are missing then.
 whose workspace was never brought back, or was kept as it was.
 
 `snapshot_kept_until`, on the same two, is the UTC time until which the saved
-files of a finished job are kept, so that its IDE can open them: 90 days after
-the job ended (`s3.snapshotRetentionDays`). A failed or cancelled job counts
-from its last change, and files that could only be saved later count from
-then. It is `null` for a job that is not finished, whose files are kept
-whatever their age, and for a job without saved files.
+files of a finished job are kept, so that its IDE can open them: the period an
+admin set for ended jobs in the Cockpit after the job ended, or, without one,
+`s3.snapshotRetentionDays` (90 days). A failed or cancelled job counts from its
+last change, and files that could only be saved later count from then. It is
+`null` for a job that is not finished, for a job without saved files, while
+files of the job may still be saved (its volume, its workspace or its VM's disk
+is kept), and when the period is 0, which keeps them for ever.
 
 `GET /api/jobs/{id}/ide`, the status of a job's Web IDE, carries
 `"git_fallback": true` when the IDE was opened from the Git repository and
