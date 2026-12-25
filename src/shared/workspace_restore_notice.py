@@ -57,20 +57,22 @@ GIT_NOTICE = (
     "you still need."
 )
 
-#: Follows :data:`GIT_NOTICE` when the files of the old workspace were saved.
+#: Follows :data:`GIT_NOTICE` while a copy of the old files is in the store.
 SAVED_COPY_NOTICE = (
     " A saved copy of the old files is in the snapshot store. It was not put "
     "back, and you cannot read it. Say so if you miss a file."
 )
 
 
-def workspace_notice(restore: dict | None) -> tuple[str, str] | None:
+def workspace_notice(
+    restore: dict | None, *, saved_copy: bool = False
+) -> tuple[str, str] | None:
     """``(notice_id, text)`` of the pending notice, or None.
 
     None unless ``restore["notice_pending"] is True`` and
     ``restore["notice_id"]`` is a non-empty string. The text is
     :data:`KEPT_NOTICE` for ``source == "kept"``, :data:`GIT_NOTICE` for
-    ``source == "git"`` (with ``saved_copy`` in the record followed by
+    ``source == "git"`` (with ``saved_copy`` followed by
     :data:`SAVED_COPY_NOTICE`), :data:`VOLUME_NOTICE` for ``source ==
     "volume"``, else :data:`RESTORED_NOTICE`.
     """
@@ -83,7 +85,6 @@ def workspace_notice(restore: dict | None) -> tuple[str, str] | None:
     if source == "kept":
         text = KEPT_NOTICE
     elif source == "git":
-        saved_copy = restore.get("saved_copy") is True
         text = GIT_NOTICE + (SAVED_COPY_NOTICE if saved_copy else "")
     elif source == "volume":
         text = VOLUME_NOTICE

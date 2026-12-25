@@ -226,6 +226,8 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.get_job = AsyncMock(return_value=job)
             mock_db.prepare_stateless_job_for_delete = AsyncMock(return_value=True)
             mock_db.quiesce_cancelled_stateless_vm_parent = AsyncMock(
@@ -236,6 +238,7 @@ class TestDeleteJobGiteaCleanup:
                 side_effect=JobVMAuditNotReady("VM Job terminal proof is pending")
             )
             mock_gitea.is_initialized = False
+            mock_gitea.cannot_delete_repo = AsyncMock(return_value="away")
             mock_snapshots.is_available = False
             with pytest.raises(HTTPException) as refused:
                 await control_seams.delete_job(_stub_request(), str(job["id"]))
@@ -279,6 +282,8 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.get_job = AsyncMock(return_value=job)
             mock_db.prepare_stateless_job_for_delete = AsyncMock(return_value=True)
             mock_db.quiesce_cancelled_stateless_vm_parent = AsyncMock(
@@ -287,6 +292,7 @@ class TestDeleteJobGiteaCleanup:
             mock_db.delete_checkpoint_thread = AsyncMock()
             mock_db.delete_job = AsyncMock(side_effect=refusal)
             mock_gitea.is_initialized = False
+            mock_gitea.cannot_delete_repo = AsyncMock(return_value="away")
             mock_snapshots.is_available = False
             with pytest.raises(HTTPException) as refused:
                 await control_seams.delete_job(_stub_request(), str(job["id"]))
@@ -317,6 +323,8 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.job_has_durable_ticket_claim = AsyncMock(return_value=False)
             mock_db.claim_managed_repository_authority_revoke = AsyncMock(
                 return_value=None
@@ -325,6 +333,7 @@ class TestDeleteJobGiteaCleanup:
                 return_value=None
             )
             mock_gitea.is_initialized = True
+            mock_gitea.cannot_delete_repo = AsyncMock(return_value=None)
             mock_gitea.repository_owner = "srw"
             mock_gitea.delete_repo = AsyncMock()
             mock_gitea.delete_branch = AsyncMock()
@@ -359,8 +368,11 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.job_has_durable_ticket_claim = AsyncMock(return_value=False)
             mock_gitea.is_initialized = True
+            mock_gitea.cannot_delete_repo = AsyncMock(return_value=None)
             mock_gitea.delete_branch = AsyncMock()
             mock_gitea.delete_repo = AsyncMock()
 
@@ -394,11 +406,14 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.job_has_durable_ticket_claim = AsyncMock(return_value=False)
             mock_db.get_project_repositories = AsyncMock(
                 return_value=[{"name": "project-jobs-repo"}]
             )
             mock_gitea.is_initialized = True
+            mock_gitea.cannot_delete_repo = AsyncMock(return_value=None)
             mock_gitea.delete_branch = AsyncMock()
             mock_gitea.delete_repo = AsyncMock()
 
@@ -436,8 +451,11 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.job_has_durable_ticket_claim = AsyncMock(return_value=False)
             mock_gitea.is_initialized = True
+            mock_gitea.cannot_delete_repo = AsyncMock(return_value=None)
             mock_gitea.delete_branch = AsyncMock()
             mock_gitea.delete_repo = AsyncMock()
 
@@ -451,7 +469,8 @@ class TestDeleteJobGiteaCleanup:
 
     @pytest.mark.asyncio
     async def test_gitea_not_initialized_retains_owner_for_revocation_retry(self):
-        """An unavailable forge may not orphan a still-usable repository key."""
+        """An unavailable forge may not orphan a still-usable repository key. Nothing
+        of the job is taken before the forge is asked."""
         job = {"repo_name": "job-abc", "branch_name": None, "parent_job_id": None}
 
         with (
@@ -464,6 +483,8 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.job_has_durable_ticket_claim = AsyncMock(return_value=False)
             mock_db.claim_managed_repository_authority_revoke = AsyncMock(
                 return_value=None
@@ -472,6 +493,7 @@ class TestDeleteJobGiteaCleanup:
                 return_value=None
             )
             mock_gitea.is_initialized = False
+            mock_gitea.cannot_delete_repo = AsyncMock(return_value="away")
             mock_gitea.repository_owner = "srw"
             mock_gitea.delete_repo = AsyncMock(return_value=False)
 
@@ -479,10 +501,13 @@ class TestDeleteJobGiteaCleanup:
                 await control_seams.delete_job(_stub_request(), "some-id")
 
             assert exc.value.status_code == 503
-            mock_db.delete_job.assert_not_awaited()
-            mock_gitea.delete_repo.assert_awaited_once_with(
+            assert exc.value.detail["code"] == "job_git_unreachable"
+            mock_gitea.cannot_delete_repo.assert_awaited_once_with(
                 "job-abc", intent_marker=None
             )
+            mock_db.free_job_vm_for_delete.assert_not_awaited()
+            mock_db.delete_job.assert_not_awaited()
+            mock_gitea.delete_repo.assert_not_awaited()
             mock_gitea.delete_branch.assert_not_called()
 
     @pytest.mark.asyncio
@@ -508,6 +533,8 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.get_job = AsyncMock(return_value=job)
             mock_db.prepare_stateless_job_for_delete = AsyncMock(return_value=True)
             mock_db.quiesce_cancelled_stateless_vm_parent = AsyncMock(return_value=True)
@@ -543,6 +570,7 @@ class TestDeleteJobGiteaCleanup:
             mock_db.delete_job = AsyncMock(side_effect=delete_after_fence)
             mock_db.job_has_durable_ticket_claim = AsyncMock(return_value=False)
             mock_gitea.is_initialized = False
+            mock_gitea.cannot_delete_repo = AsyncMock(return_value="away")
             mock_snapshots.is_available = False
 
             result = await control_seams.delete_job(_stub_request(), str(job["id"]))
@@ -582,6 +610,8 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.get_job = AsyncMock(return_value=job)
             mock_db.prepare_stateless_job_for_delete = AsyncMock(return_value=False)
             mock_db.delete_job = AsyncMock()
@@ -612,6 +642,8 @@ class TestDeleteJobGiteaCleanup:
             mock_db.has_child_jobs = AsyncMock(return_value=False)
             mock_db.job_workspace_delete_blocker = AsyncMock(return_value=None)
             mock_db.refuse_a_delete_that_cannot_finish = AsyncMock()
+            mock_db.free_job_vm_for_delete = AsyncMock(return_value=False)
+            mock_db.job_repository_records = AsyncMock(return_value={})
             mock_db.get_job = AsyncMock(return_value=job)
             mock_db.prepare_stateless_job_for_delete = AsyncMock(
                 side_effect=RuntimeError("strict prune failed")

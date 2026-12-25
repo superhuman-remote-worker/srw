@@ -138,6 +138,7 @@ class VMTeardownUnproven(RuntimeError):
 
     def __init__(self, disposition: str, outcome: object = None) -> None:
         super().__init__("VM exact teardown remains " + disposition)
+        self.disposition = disposition
         known = outcome if isinstance(outcome, VMTeardownResult) else None
         self.wait_s = known and known.wait_s
         self.by_hand = known and known.by_hand
@@ -2101,7 +2102,11 @@ class VMProvisioner:
             for key in ("vmi_uid", "launcher_uid"):
                 fields[key] = (
                     None
-                    if owner_kind == "thread" and candidate.get(key) is None
+                    if candidate.get(key) is None
+                    and (
+                        owner_kind == "thread"
+                        or candidate.get("never_had_a_machine") is True
+                    )
                     else str(UUID(str(candidate[key])))
                 )
             if (fields["vmi_uid"] is None) != (fields["launcher_uid"] is None):
@@ -3338,14 +3343,15 @@ class VMProvisioner:
         stop from outside, whether it was silent for long enough. A guest that
         answers and refuses, or that could not be asked, is never stopped that
         way. The result says "guest_silent", "guest_refused" or "guest_not_asked"
-        then.
+        then. With ``files_given_up`` it is also asked for a VM without a machine,
+        which can come back.
 
         ``disk_may_be_gone=True``: also a VM that is gone and took its disk along is
         released when its stop is proven. The caller says then that the disk is gone.
         Otherwise the clean-up stays open.
 
         ``files_given_up=True``, for a clean-up that keeps the disk: nothing will be
-        saved from this VM (``session_vm_final_save.files_can_be_lost``). One that owns
+        saved from this VM (``session_vm_final_save.how_it_may_stop``). One that owns
         its disk is stopped from outside too then, and takes the disk along.
 
         The Delete of a Job by a person is remembered in the VM's record until
@@ -3356,7 +3362,7 @@ class VMProvisioner:
         same_cluster = self.mode == "same-cluster"
         # Read before the storage binding may turn a purge into a keep.
         kept = purge_disk is False
-        deleted_for_good = stop_without_guest and (files_given_up or not kept)
+        deleted_for_good = files_given_up or stop_without_guest and not kept
         binding = await self._storage_context(job_id) if entity_type == "job" else None
         if binding is not None:
             # That disk outlives its Job, whoever deletes it.
@@ -3627,9 +3633,15 @@ class VMProvisioner:
             if (
                 when_silent is not None
                 and same_cluster
-                and not (running_too or probe.machine_absent)
+                and not running_too
+                and (
+                    not probe.machine_absent
+                    or files_given_up
+                    and probe.disposition == "present"
+                )
             ):
-                if answer != "guest_silent" or not await when_silent():
+                silent = answer == "guest_silent" or probe.machine_absent
+                if not silent or not await when_silent():
                     return VMTeardownResult(
                         answer,
                         False,
@@ -4321,6 +4333,12 @@ class VMProvisioner:
                 entity_type, entity_id, generation, {_STOP_WITHOUT_GUEST_KEY: marker}
             ):
                 return unproven
+        if (
+            owns_disk
+            and not purge_disk
+            and not await self._note_owned_disk(entity_type, entity_id, identity)
+        ):
+            return unproven
         accepted = deleted or await self._delete_vm_with_identity(
             entity_id,
             purge_disk=owns_disk and purge_disk,

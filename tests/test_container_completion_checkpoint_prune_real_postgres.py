@@ -593,13 +593,17 @@ async def _change_proof(db, job, parent, change):
                 "'aborted',clock_timestamp(),'aborted')",
                 job,
             )
-        elif change == "access":
+        elif change in {"tab_without_connection", "connected_editor"}:
+            # A tab of the IDE holds a row of its own. Its connection and every write
+            # hold another one, an operation.
+            operation = "operation:" if change == "connected_editor" else ""
             await conn.execute(
                 "INSERT INTO vm_idle_access_leases(owner_kind,owner_id,provision_generation,vm_uid,kind,claimed_by,expires_at,max_expires_at) "
-                "VALUES('job',$1,$2,$3,'ide','owner',clock_timestamp()+interval '1 minute',clock_timestamp()+interval '1 hour')",
+                "VALUES('job',$1,$2,$3,'ide',$4,clock_timestamp()+interval '1 minute',clock_timestamp()+interval '1 hour')",
                 job,
                 uuid4(),
                 uuid4(),
+                f"owner:{operation}{uuid4()}",
             )
         elif change == "recovery":
             pass
@@ -649,7 +653,7 @@ async def _change_proof(db, job, parent, change):
         "cleanup_superseded",
         "creation_capture_mismatch",
         "successor_creation",
-        "access",
+        "tab_without_connection",
         "recovery",
     ],
 )
@@ -994,6 +998,9 @@ _CLEARED_BY_THE_STATELESS_DELETE_FENCE = {
     "assignment",
     "queue_leased",
     "queue_leftover_holder",
+    # A person's Delete drops the row of a tab that is not connected. An editor that
+    # is connected is not in this list: it refuses the Delete.
+    "tab_without_connection",
     # Delete's fence writes ``cancelled`` over a status that is not finished.
     "unfinished",
 }
@@ -1024,7 +1031,8 @@ _REFUSAL = {"inherited": "Canonical workspace ownership changed"}
         "digest",
         "pvc",
         "extra_admission",
-        "access",
+        "tab_without_connection",
+        "connected_editor",
         "recovery",
         "receipt_missing",
         "snapshot_capturing",

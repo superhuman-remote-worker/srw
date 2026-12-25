@@ -2404,6 +2404,8 @@ export interface Thread {
   /** A container Session's workspace: asleep, waking or a release held. Null for any
    *  other Session; a VM Session reports workspace_lifecycle. */
   container_lifecycle?: WorkspaceLifecycleView | null;
+  /** Why the files in the VM of an ended Session are gone. Absent when they are not. */
+  vm_files_not_saved?: 'no_snapshot_store' | null;
   /** Bounded progress for this exact pinned VM creation source. */
   vm_creation?: VMCreationView | null;
   workspace_creation?: WorkspaceCreationView | null;

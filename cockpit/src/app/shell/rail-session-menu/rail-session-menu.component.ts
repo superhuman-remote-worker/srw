@@ -458,9 +458,14 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
     }
     try {
       const ended = await firstValueFrom(
-        this.http.delete<{lost_uploads?: unknown}>(`${environment.apiUrl}/persistent/threads/${thread.id}${force ? '?force=true' : ''}`),
+        this.http.delete<(Pick<Thread, 'vm_files_not_saved'> & {lost_uploads?: unknown}) | null>(
+          `${environment.apiUrl}/persistent/threads/${thread.id}${force ? '?force=true' : ''}`,
+        ),
       );
       this.warnLostUploads('end', cloudUploadsFrom(ended?.lost_uploads));
+      if (ended?.vm_files_not_saved) {
+        this.toast.warning(this.transloco.translate('sessions.vmFilesNotSaved'));
+      }
     } catch (e) {
       const waiting = force ? null : cloudUploadsPending(e);
       if (waiting) {

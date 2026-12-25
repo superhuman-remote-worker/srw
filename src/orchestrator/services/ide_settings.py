@@ -1270,7 +1270,7 @@ async def capture_ide_profile(
     tar globalStorage (and any ``bytes`` extension's folder) to the S3 profile
     store and record the new signature. Returns the number of blobs uploaded.
     Never raises."""
-    import tempfile
+    from orchestrator.services.snapshot_service import downloaded_archive_file
 
     runner = _runner or _default_ssh_runner
     tar_fn = _tar_fn or _ssh_tar_to_file
@@ -1317,7 +1317,7 @@ async def capture_ide_profile(
     # globalStorage bundle
     global_name = "globalStorage"
     expected_global = await store.get_profile_pointer(user_id, global_name)
-    with tempfile.NamedTemporaryFile(suffix=".tar.zst", delete=True) as tmp:
+    with downloaded_archive_file(prefix="ide_profile_") as local_path:
         target = await _authorized_mutation_target(
             ssh_host,
             ssh_port,
@@ -1331,7 +1331,7 @@ async def capture_ide_profile(
         if target_fingerprint is not None:
             tar_kwargs["expected_host_key_fingerprint"] = target_fingerprint
         if tar_fn and await tar_fn(
-            target_host, target_port, GLOBAL_STORAGE_DIR, tmp.name, **tar_kwargs
+            target_host, target_port, GLOBAL_STORAGE_DIR, local_path, **tar_kwargs
         ):
             if capture_authority is not None and (
                 await _authorized_mutation_target(
@@ -1343,7 +1343,7 @@ async def capture_ide_profile(
                 != target
             ):
                 return uploaded
-            pointer = await profile_store.put_globalstorage(user_id, tmp.name)
+            pointer = await profile_store.put_globalstorage(user_id, local_path)
             if not isinstance(pointer, dict):
                 uploaded += 1
             elif await store.publish_profile_pointer(
@@ -1389,7 +1389,7 @@ async def capture_ide_profile(
         if not folder:
             complete = False
             continue
-        with tempfile.NamedTemporaryFile(suffix=".tar.zst", delete=True) as tmp:
+        with downloaded_archive_file(prefix="ide_profile_") as local_path:
             remote = f"{EXTENSIONS_DIR}/{folder}"
             target = await _authorized_mutation_target(
                 ssh_host,
@@ -1404,7 +1404,7 @@ async def capture_ide_profile(
             if target_fingerprint is not None:
                 tar_kwargs["expected_host_key_fingerprint"] = target_fingerprint
             if tar_fn and await tar_fn(
-                target_host, target_port, remote, tmp.name, **tar_kwargs
+                target_host, target_port, remote, local_path, **tar_kwargs
             ):
                 if capture_authority is not None and (
                     await _authorized_mutation_target(
@@ -1417,7 +1417,7 @@ async def capture_ide_profile(
                 ):
                     return uploaded
                 pointer = await profile_store.put_ext_bytes(
-                    user_id, ext_id, version, tmp.name
+                    user_id, ext_id, version, local_path
                 )
                 if not isinstance(pointer, dict):
                     uploaded += 1

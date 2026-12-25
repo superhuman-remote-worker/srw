@@ -447,13 +447,14 @@ async def test_retained_thread_wake_rootdisk_end_holds_then_freezes(db, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_retained_wake_without_original_carrier_settles_never_issued(
+async def test_retained_wake_without_original_carrier_keeps_the_name_of_its_disk(
     db,
     monkeypatch,
 ):
+    """Its End gave the next VM up. Only that creation names the kept disk."""
     (
         store,
-        thread_id,
+        _thread_id,
         request_id,
         admitted,
         _,
@@ -476,29 +477,19 @@ async def test_retained_wake_without_original_carrier_settles_never_issued(
     )
     with pytest.raises(VMCreationRetryConflict, match="creation_carrier_required"):
         await store.prepare_disposition(request_id=str(request_id))
-    never_issued = await store.settle_never_issued(request_id=str(request_id))
-    assert never_issued == {"settled": True, "disposition": "never_issued"}
+    for _ in range(2):
+        never_issued = await store.settle_never_issued(request_id=str(request_id))
+        assert never_issued == {"settled": False, "reason": "creation_keeps_a_disk"}
     assert (
         await db.fetchval(
             "SELECT state FROM vm_resource_reservations WHERE id=$1",
             admitted["reservation_id"],
         )
-        == "released"
+        == "reserved"
     )
     current = await store.inspect(request_id=str(request_id))
-    assert current["creation_carrier_uid"] is None
-    assert (
-        await db.fetchval(
-            "SELECT pvc_uid FROM vm_idle_operations WHERE id=$1",
-            waking["id"],
-        )
-        == waking["pvc_uid"]
-    )
-    assert await db.fetchval(
-        "SELECT public.thread_vm_creation_never_issued_source($1,$2)",
-        thread_id,
-        current["provision_generation"],
-    )
+    assert current["state"] == "cancel_requested"
+    assert current["expected_pvc_uid"] == str(waking["pvc_uid"])
 
 
 async def retained_controller_runtime(db, setup, monkeypatch, *, secret=False):
@@ -592,12 +583,14 @@ async def retained_controller_runtime(db, setup, monkeypatch, *, secret=False):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("secret", [False, True])
-async def test_retained_thread_controller_keeps_pvc_and_releases_only_after_end(
+async def test_retained_thread_controller_keeps_pvc_and_its_name_after_end(
     db,
     setup,
     monkeypatch,
     secret,
 ):
+    """What was made for the next VM goes, and the disk stays. The creation does not
+    end: nothing else names that disk."""
     (
         ctrl,
         api,
@@ -628,7 +621,7 @@ async def test_retained_thread_controller_keeps_pvc_and_releases_only_after_end(
     if secret:
         api.lost_deletes.add("Secret")
     result = await CreationDisposer(ctrl).run(disposition_identity(row))
-    assert result["status"] == "creation_disposed", result
+    assert result["status"] != "creation_disposed", result
     assert api.read(
         "PersistentVolumeClaim", observations["rootdisk"]["pvc"]["metadata"]["name"]
     )
@@ -643,10 +636,11 @@ async def test_retained_thread_controller_keeps_pvc_and_releases_only_after_end(
             "SELECT state FROM vm_resource_reservations WHERE id=$1",
             admitted["reservation_id"],
         )
-        == "released"
+        == "reserved"
     )
     completed = await store.inspect(request_id=row["request_id"])
-    assert completed["state"] == "settled"
+    assert completed["state"] == "cancel_requested"
+    assert completed["expected_pvc_uid"] == str(waking["pvc_uid"])
     assert (
         completed["cancellation_completion"]["rootdisk"]["kind"] == "rootdisk_retained"
     )
@@ -660,7 +654,7 @@ async def test_retained_thread_controller_keeps_pvc_and_releases_only_after_end(
             request_id=row["request_id"],
             carrier=carrier,
         )
-    )["settled"] is True
+    ) == {"settled": False, "reason": "creation_keeps_a_disk"}
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ from orchestrator.schemas.thread_lifecycle import (
     ThreadResumeRequest,
     ThreadRewindRequest,
 )
+from orchestrator.services.session_vm_final_save import vm_files_not_saved
 
 end_router = APIRouter()
 resume_router = APIRouter()
@@ -23,12 +24,14 @@ logger = logging.getLogger(__name__)
 
 #: End's refusals that start nothing: a turn in flight without ``force``, a
 #: busy stateless unit, a VM on a disk that is not the session's, or that nobody
-#: can ask about. The owner's End did not happen, so its marker goes.
+#: can ask about, or the VM of a wake that is not there yet. The owner's End did
+#: not happen, so its marker goes.
 #: Not the stateless 503 "retry End", after which End may have begun.
 _END_REFUSED_BEFORE_START = frozenset(
     {
         (409, "turn_in_flight"),
         (409, "stateless_end_busy"),
+        (409, "session_vm_is_starting"),
         (409, "vm_stop_needs_help"),
         (503, "vm_check_failed"),
     }
@@ -128,12 +131,13 @@ async def end_thread(
             dependencies.store.mark_thread_ended_by_user(thread_id),
         )
     try:
-        return await dependencies.retirement.end_thread_flow(
+        ended = await dependencies.retirement.end_thread_flow(
             thread_id,
             thread,
             permanent=permanent,
             force=force,
             abandon_uploads=force,
+            **({} if permanent else {"by_a_person": True}),
         )
     except HTTPException as exc:
         if marker is not None and _refused_before_start(exc):
@@ -146,6 +150,23 @@ async def end_thread(
                 dependencies.store.clear_thread_ended_by_user(thread_id, marker),
             )
         raise
+    if ended.get("status") == "ended":
+        try:
+            why = vm_files_not_saved(await dependencies.store.get_thread(thread_id))
+        except Exception:
+            # The End is done. The Session itself says it too.
+            logger.warning("Could not read ended thread %s", thread_id, exc_info=True)
+            why = None
+        if why:
+            return {
+                **ended,
+                "vm_files_not_saved": why,
+                "message": (
+                    "The files in the session's VM were not saved: this installation "
+                    "has no snapshot store."
+                ),
+            }
+    return ended
 
 
 def _refused_before_start(exc: HTTPException) -> bool:

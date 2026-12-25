@@ -14739,6 +14739,28 @@ describe('PersistentChatService — control transport is declared, never inferre
     expect(ctx.wsInstances).toHaveLength(0);
   });
 
+  it('says that the files of the VM are gone only when the server says so', async () => {
+    const ctx = await socketlessSession();
+    const read = async (row: Record<string, unknown>) => {
+      ctx.mockHttp.get.mockReturnValue(of({ status: 'ended', ...row }));
+      await (ctx.service as any).loadThreadMeta(
+        'socketless', (ctx.service as any).connectGeneration, { fresh: true },
+      );
+      return ctx.service.vmFilesNotSaved();
+    };
+    const gone = { vm_files_not_saved: 'no_snapshot_store' };
+    expect(await read(gone)).toBe(true);
+    // An older server doesn't send the field.
+    expect(await read({})).toBe(false);
+
+    ctx.mockHttp.delete.mockReturnValue(of({ status: 'ended', ...gone }));
+    await ctx.service.endSession();
+    expect(ctx.service.vmFilesNotSaved()).toBe(true);
+    ctx.mockHttp.delete.mockReturnValue(of({ status: 'ended' }));
+    await ctx.service.endSession();
+    expect(ctx.service.vmFilesNotSaved()).toBe(false);
+  });
+
   it('the palette offers exactly the commands this session can carry', async () => {
     const bare = await socketlessSession();
     const offered = (ctx: typeof bare) =>

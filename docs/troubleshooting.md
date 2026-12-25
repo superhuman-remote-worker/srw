@@ -880,11 +880,24 @@ fails. It tries again after one minute, then after two, four and so on, up to si
   orchestrator and that its key may write. The next attempt then finishes the End.
 - `nobody has reached it over SSH`: the VM never came up, so nothing can be saved from
   it. Look at the VM.
+- `it does not answer, and no snapshot store is configured`: the server ended the
+  session, not a person, so the files are not given up. End the session again or
+  delete it if nobody needs them.
 
 If nobody needs the files, delete the session. That needs no save.
 
-Without a snapshot store nothing is saved: End deletes the VM and its disk, and the
-orchestrator warns that `no snapshot store is configured`.
+Without a snapshot store nothing is saved: End deletes the VM and its disk, the ended
+session says so, and the orchestrator warns that `no snapshot store is configured`. A
+VM that does not answer is deleted only when a person ends the session, and only after
+it was silent for 6 minutes.
+
+A delete does not need the store, unless it already has an archive of the VM: then the
+session, or the account it belongs to, is deleted once the store answers again.
+
+If a save was started but none is recorded, the session is deleted even while the store
+does not answer. The orchestrator then warns `Archives of its VM may be left under
+threads/<id>/ in the snapshot store`. SRW never removes these: the session that knew
+them is gone. Once the store answers, look into that folder of the bucket and delete it.
 
 ## Saved files were deleted after the retention period
 
@@ -1117,7 +1130,9 @@ on after you have deleted the disk as above.
 **503 `vm_check_failed`** is another answer of the same Delete: the VM controller did not
 say what is left of the VM, or the VM changed at that moment. Nothing was deleted. Try
 again once the controller runs. If it stays so, the log of the orchestrator says why once
-a day (`is not deleted`). With `VM_MODE=off` nobody can ask the controller: switch VMs on,
+a day (`is not deleted`). If the disk `is being deleted and is still there`, an
+administrator has to look at what holds the claim that the log names: a pod that still
+uses it, or a finalizer. With `VM_MODE=off` nobody can ask the controller: switch VMs on,
 and delete the session then.
 
 ## An approved Job does not start its next phase
@@ -1168,6 +1183,49 @@ quota, or an image that cannot be pulled. For `volume_missing` and
 `volume_replaced`, look for the claim before anybody lets the Job continue: see
 [The storage of a workspace is gone or was replaced](#the-storage-of-a-workspace-is-gone-or-was-replaced).
 The Job can be cancelled while it is held.
+
+## A Job is held because its workspace does not answer
+
+**Symptom.** A Job is paused and does not go on by itself. Its error text says
+`workspace transport lost` or `worker reported exhausted workspace retries`, and then
+`Nothing was removed`. After a **Resume** it is held again a few minutes later
+with such a text.
+
+**Cause.** The agent lost its connection to the workspace, and the orchestrator
+could not reach it either. That is no proof that the workspace is over: a node or
+a network that stalls for a moment looks the same. So SRW deletes nothing and waits
+for a person. The files are still in the workspace pod or on its volume. Without a
+volume (`workspace.pvcEnabled: false`, the default) the pod holds the only copy of
+what the agent has not pushed.
+
+A Job on the stateless executors (`agent.stateless.worker.enabled`) can only be held
+with `orchestrator.completionCommandsEnabled` on; both are off by default. With the
+executors on and the commands off, such a Job ends as `failed`, and its workspace is
+cleaned up like that of every ended Job, or it stays in `processing`. Turn the
+commands on before the executors take Jobs.
+
+**Fix.** Press **Resume**. If the workspace answers again, the Job goes on in the
+same pod, with its files. If the pod has stopped by then, SRW removes it and starts a
+new one: files on a volume are there again, files without one are gone.
+
+If the Job is held again and again, the pod still runs but does not answer. SRW does not
+replace it, because of the files in it. The pod is named `workspace-<first 12
+characters of the Job's id>`:
+
+1. Copy what somebody needs out of the pod. The files are under
+   `/home/agent-host`. On a volume they stay, and there is nothing to copy.
+2. Delete the pod:
+
+   ```bash
+   kubectl -n <workspace-namespace> delete pod <pod> --wait=false
+   ```
+
+   It stays in the list until SRW has recorded that it stopped. **Do not remove its
+   finalizer.** Without that record SRW cannot tell whether the old workspace still
+   runs, and Resume starts no new one.
+3. Press **Resume**: the Job gets a new workspace. If the answer is that the last
+   workspace is still being cleaned up, or if the Job is held once more, the pod had
+   not stopped yet. Press it again a minute later.
 
 ## A Job stays on "Workspace asleep" after a Resume
 
@@ -1320,6 +1378,9 @@ what the Job's Git repository holds:
   Cockpit, or, without one, than `s3.snapshotRetentionDays` (90 by default; `0`
   keeps snapshots for ever), and its snapshot was removed. The Job's panel shows
   the date beforehand, as **Files kept until**.
+- The saved copy in the snapshot store is gone or damaged. While the store only
+  does not answer, the IDE does not open from Git: see
+  [The IDE of an ended Job says the saved files cannot be reached](#the-ide-of-an-ended-job-says-the-saved-files-cannot-be-reached).
 - The Job's volume was deleted or lost while the Job waited, and its workspace
   got a new, empty one.
 - The Job ran in a VM. The VM's disk is deleted when the Job has ended and its
@@ -1329,6 +1390,23 @@ what the Job's Git repository holds:
 **Fix.** What was pushed is there. Files that were never pushed cannot
 be brought back from Git. To look at a Job's uncommitted files, open its IDE
 while the Job still waits for its review, before you approve it.
+
+## The IDE of an ended Job says the saved files cannot be reached
+
+**Symptom.** The IDE of a Job that has ended does not open. It shows **The saved
+files cannot be reached right now. Open the IDE again in a minute to retry.**
+
+**Cause.** The Job's files are in the snapshot store, and the store does not
+answer, broke off while it sent them, or refused the read. SRW does not open the
+IDE from Git then: files that were never pushed would be missing in it, although
+the store still has them.
+
+**Fix.** Open the IDE again. SRW does not try by itself. After five failed tries
+(`CONTAINER_RESTORE_MAX_ATTEMPTS` on the orchestrator) the text is **The IDE could
+not be prepared from the saved workspace. Open it again to retry.**, and opening it
+again still tries. If it stays, check that the store answers from the orchestrator
+and that its key may read. The orchestrator's log names the error after
+`IDE session restore failed for job`.
 
 ## A Job says the clone of its repository was cut off
 
@@ -1407,10 +1485,11 @@ saved` means that somebody deleted the claim: nothing is left to save.
 the deletion of the volume failed; the line names the reason. SRW tries it again every
 minute. The files are in the store, so this claim is not the only copy.
 
-The files of each deleted volume, and of each deleted disk of a VM, stay in the bucket
-under `jobs/<the Job's id>/history/volume-<UID of the claim>/env.tar.zst`. A Job that is
-resumed and ends again does not replace them. They go with the Job's snapshot: when you
-delete the Job, or after the period an admin set for ended Jobs in the Cockpit
+The files of each deleted volume, and of each deleted or missing disk of a VM, stay in
+the bucket under `jobs/<the Job's id>/history/volume-<UID of the claim>/env.tar.zst`. A
+Job that is resumed and ends again does not replace them. SRW keeps the 3 newest of a
+Job, and any older one that the Job's record still names. They go with the Job's
+snapshot: when you delete the snapshot or the Job, or after the period an admin set for ended Jobs in the Cockpit
 (without one, `s3.snapshotRetentionDays`).
 
 **Fix.** Remove the cause. SRW tries again by itself, after 1, 2, 4 minutes and so on,

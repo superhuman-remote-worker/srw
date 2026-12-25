@@ -232,6 +232,7 @@ VM = {
 def _operation() -> dict:
     return {
         "id": OPERATION,
+        "owner_kind": "thread",
         "owner_id": THREAD,
         "release_kind": "pinned_thread",
         "admitted_at": None,

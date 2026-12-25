@@ -349,6 +349,11 @@ class _InventoryConnection:
         if sql.startswith("UPDATE threads") and "kind = 'subagent'" in sql:
             # 0206: delete_job ends subagent children before the jobs DELETE.
             return "UPDATE 0"
+        if sql.startswith("UPDATE vm_idle_operations"):
+            # delete_job lets the approval go that a sleep of the job's VM still
+            # names. These jobs have no VM.
+            assert "owner_kind='job' AND owner_id=$1" in sql
+            return "UPDATE 0"
         if sql.startswith("UPDATE threads") and "workspace_container" in sql:
             if self.fail_owner_update_once:
                 self.fail_owner_update_once = False

@@ -66,6 +66,9 @@ from orchestrator.services.job_workspace_runtime import (
 )
 from orchestrator.services.job_workspace_restore_record import pending_notice_fields
 from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+from orchestrator.services.container_provisioner import (
+    WORKSPACE_RUNTIME_INCARNATION_KEY,
+)
 from orchestrator.services.model_availability import WHERE_SESSION, ModelUnavailable
 from orchestrator.services import stateless_claimant_attestation
 from orchestrator.services.session_class_policy import require_stateless_workspace
@@ -98,6 +101,7 @@ from shared.workspace_contract import (
     resolve_workspace_runtime,
     workspace_runtime_authority_digest,
 )
+from shared.worker_errors import WORKSPACE_UNAVAILABLE
 from shared.workspace_upgrade import (
     WORKSPACE_UPGRADE_SEED_CAPABILITY,
     WORKSPACE_UPGRADE_SEED_KEY,
@@ -539,6 +543,16 @@ async def claim_bundle_for_unit(
             unit_id=unit_id, report=report, dependencies=dependencies
         )
         raise HTTPException(409, receipt.as_error_detail()) from None
+    except job_workspace_authority.StatelessWorkspaceUnavailable as exc:
+        # The code tells the worker that the workspace is the cause. When its
+        # last try ends with it, the Job is held for a Resume and nothing is
+        # deleted; without a cause the Job fails, and its container goes. Only
+        # a durable report can hold a stateless Job.
+        if not dependencies.completion_commands_enabled():
+            raise
+        raise HTTPException(
+            409, {"code": WORKSPACE_UNAVAILABLE, "message": exc.detail}
+        ) from None
 
 
 def _schedule_upgrade_container_ensure(
@@ -798,6 +812,11 @@ async def _assemble_claim_bundle(
         if initial_runtime_digest is None:
             if assigned_backend == "vm":
                 raise _WorkspaceRecoveryRefusal("Job workspace authority is not ready")
+            if get_container_context(job).get(WORKSPACE_RUNTIME_INCARNATION_KEY):
+                # Its Pod was over and was retired while the Job was queued.
+                raise job_workspace_authority.StatelessWorkspaceUnavailable(
+                    "Job workspace authority is not ready"
+                )
             raise HTTPException(
                 status_code=409,
                 detail="Job workspace authority is not ready",
@@ -1016,10 +1035,7 @@ async def _assemble_claim_bundle(
                     "Stateless worker workspace authority unavailable",
                     WorkspaceRecoveryCode.REPLACEMENT_OBSERVED,
                 )
-            raise HTTPException(
-                status_code=409,
-                detail="Stateless worker workspace authority unavailable",
-            )
+            raise job_workspace_authority.StatelessWorkspaceUnavailable()
 
         # The Kubernetes objects are only half of the authority. Re-read the
         # job's assigned tier after slow credential/config assembly so a

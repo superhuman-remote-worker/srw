@@ -87,6 +87,7 @@ from orchestrator.services.vm_kept_disk import (
     ERROR_OF_HOLD,
     KeptDiskNotThere,
     KeptDiskUnchecked,
+    copy_is_being_made,
     keep_saved_copy,
 )
 from orchestrator.services.vm_provisioning_cleanup import (
@@ -1070,6 +1071,9 @@ async def _preflight_job(
                 status="failed",
                 error_message=str(permission_error.detail),
             )
+            return None
+        if await copy_is_being_made(dependencies.store, job_id, job.get("context")):
+            # Before its next VM: what is saved of that one replaces the archive.
             return None
         if await arm_git_rebuild_notice(
             dependencies.store, job=job, path="_preflight_job"

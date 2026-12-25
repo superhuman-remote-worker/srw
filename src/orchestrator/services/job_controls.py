@@ -78,6 +78,7 @@ from orchestrator.services.stored_config_check import (
 )
 from shared.operator_pause_hold import (
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    WORKSPACE_HOLD_SOURCES,
     operator_pause_lift_already_consumed,
     operator_pause_lift_token,
 )
@@ -102,16 +103,20 @@ from orchestrator.services.job_vm_final_save import (
 )
 from orchestrator.services.unsaved_workspace import discard_unsaved_workspace
 from orchestrator.services.vm_kept_disk import (
+    PERSON_WAITS_S,
     go_on_without,
     keep_saved_copy,
     kept_disk,
     lost_disk_of_job,
     needs_its_disk,
+    saved_copy_of,
     state_of,
 )
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
 from orchestrator.services.vm_provisioning_cleanup import (
     DISK_DELETE_LEFT_OPEN,
+    VM_IS_NOT_READY,
+    VM_IS_STILL_THERE,
     job_waits_for_its_old_vm,
     open_cleanup_text,
 )
@@ -123,7 +128,10 @@ from orchestrator.services.vm_thread_legacy_absence import (
 from orchestrator.services.workspace_start_retry import (
     retire_unstarted_job_workspace,
 )
-from shared.workspace_contract import resolve_workspace_contract
+from shared.workspace_contract import (
+    WorkspaceContractError,
+    resolve_workspace_contract,
+)
 
 # How long an approval waits for the controller's word about a VM's disk.
 _DISK_ANSWER_SECONDS = 10
@@ -312,6 +320,17 @@ def workspace_authority_conflict(
         constraint,
     )
     return HTTPException(status_code=409, detail=dict(JOB_STATE_CONFLICT_DETAIL))
+
+
+def vm_is_still_there(
+    exc: asyncpg.CheckViolationError, job: Mapping[str, Any]
+) -> HTTPException | None:
+    """409 when a Resume would drop the record of a VM that nobody has stopped."""
+    if exc.constraint_name != "managed_repository_vm_process_zero_required":
+        return None
+    ended = job.get("status") in {"completed", "failed", "cancelled"}
+    detail = VM_IS_STILL_THERE if ended else VM_IS_NOT_READY
+    return HTTPException(status_code=409, detail=dict(detail))
 
 
 _VM_NEVER_MADE_MESSAGE = (
@@ -1061,6 +1080,48 @@ class JobControlOperations:
         """
         return resume_reject_should_requeue(status_code)
 
+    async def _retire_the_workspace_of_a_hold(
+        self, job_id: str, job: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The Job as this Resume goes on with it, after a look at its Pod.
+
+        A Job is held for its workspace while nobody knows whether that still
+        runs. When it is over by now, it is cleaned up as the recovery would
+        have done, and the Resume starts a new one. Otherwise the Job goes on
+        in the workspace that it has.
+        """
+        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+        hold = _job_context(job).get(OPERATOR_PAUSE_HOLD_CONTEXT_KEY)
+        workspace = self.dependencies.get_container_context(job)
+        if (
+            not isinstance(hold, Mapping)
+            or hold.get("source") not in WORKSPACE_HOLD_SOURCES
+            or workspace.get("provisioner") != "k8s"
+            or workspace.get("status") != "ready"
+        ):
+            return job
+        try:
+            if resolve_workspace_contract(job).assigned_backend != "sandbox":
+                return job
+        except WorkspaceContractError:
+            return job
+        retired = await self.dependencies.container_provisioner.retire_ended_workspace(
+            WorkspaceOwner.job(job_id), workspace
+        )
+        if retired is None:
+            return job
+        if not retired:
+            raise HTTPException(
+                409,
+                {
+                    "code": "workspace_cleanup_pending",
+                    "message": "The job's last workspace has ended and is still "
+                    "being cleaned up. Try Resume again in a moment.",
+                },
+            )
+        return await self.dependencies.store.get_job(job_id) or job
+
     async def _resume_during_workspace_creation(
         self,
         job_id: str,
@@ -1386,10 +1447,24 @@ class JobControlOperations:
             raise HTTPException(status_code=409, detail=_NEEDS_ITS_STORAGE_MESSAGE)
         if not person_resumes:
             raise HTTPException(status_code=409, detail=_ONLY_A_PERSON_MESSAGE)
-        copy = await keep_saved_copy(store, job_id, context, disk.pvc_uid)
+        copy = await keep_saved_copy(
+            store,
+            job_id,
+            context,
+            disk.pvc_uid,
+            wait_s=PERSON_WAITS_S,
+            at_once=True,
+        )
         if not await go_on_without(store, job_id, disk):
             raise await self._resume_refused(
                 job_id, "Job changed while it was being queued for resume"
+            )
+        if copy is None and saved_copy_of(context, disk.pvc_uid):
+            self.dependencies.logger.warning(
+                "The archive of job %s has files of its missing disk %s, and no copy "
+                "of it is put aside yet. It is tried again before the next VM",
+                job_id,
+                disk.pvc_uid,
             )
         return (
             WORKSPACE_VOLUME_GIVEN_UP_MESSAGE
@@ -2201,6 +2276,8 @@ class JobControlOperations:
                         "job_id": job_id,
                     }
 
+            job = await self._retire_the_workspace_of_a_hold(job_id, job)
+            resume_context = _job_context(job)
             (
                 workspace_action,
                 job,
@@ -2509,7 +2586,7 @@ class JobControlOperations:
         except asyncpg.CheckViolationError as e:
             conflict = workspace_authority_conflict(
                 e, logger=self.dependencies.logger, job_id=job_id
-            )
+            ) or vm_is_still_there(e, job)
             if conflict is not None:
                 raise conflict from e
             # Other check violations (the project deletion fence) keep the
@@ -2593,6 +2670,16 @@ class JobControlOperations:
             )
             return None
         return identity if takes is False else None
+
+    async def _end_its_sleep_on_conn(self, conn: Any, job: Mapping[str, Any]) -> None:
+        """An approved Job does not sleep on. The caller has just written its end."""
+        if not _job_context(job).get("vm"):
+            return
+        from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+
+        await VMIdleLifecycleStore(self.dependencies.store).close_ended_job_on_conn(
+            conn, str(job["id"])
+        )
 
     @asynccontextmanager
     async def _final_review_transaction(self, job_id: str, control_claim: Any | None):
@@ -3002,11 +3089,6 @@ class JobControlOperations:
                 disk_stays_of = await self._reviewed_vm_without_its_disk(
                     job_id, job, review_snapshot
                 )
-                if control_claim is None and disk_stays_of is not None:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Terminal review requires durable control authority",
-                    )
                 from orchestrator.services.completion_control import (
                     CompletionControlClaimConflict,
                 )
@@ -3030,14 +3112,19 @@ class JobControlOperations:
                     async with self._final_review_transaction(
                         job_id, control_claim
                     ) as conn:
-                        ends_awake = (
-                            await idle_store.review_may_end_awake_on_conn(
-                                conn, job_id=job_id, expected_source=review_snapshot
-                            )
-                            if disk_stays_of is None
-                            else None
+                        ends_awake = await idle_store.review_may_end_awake_on_conn(
+                            conn,
+                            job_id=job_id,
+                            expected_source=review_snapshot,
+                            disk_stays=disk_stays_of is not None,
+                            may_join=control_claim is not None,
                         )
-                        if ends_awake is None and control_claim is not None:
+                        if ends_awake is None and control_claim is None:
+                            raise HTTPException(
+                                status_code=409,
+                                detail="Terminal review requires durable control authority",
+                            )
+                        if ends_awake is None:
                             operation = await idle_store.approve_terminal_review_on_conn(
                                 conn,
                                 job_id=job_id,
@@ -3071,6 +3158,16 @@ class JobControlOperations:
                             raise CompletionControlClaimConflict(
                                 "job changed while terminal review was committed"
                             )
+                        await idle_store.close_ended_job_on_conn(conn, job_id)
+                        if operation is not None:
+                            operation = {
+                                **operation,
+                                "closed_at": await conn.fetchval(
+                                    "SELECT closed_at FROM vm_idle_operations "
+                                    "WHERE id=$1",
+                                    operation["id"],
+                                ),
+                            }
                 except CompletionControlClaimConflict as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 control_claim_finished = control_claim is not None
@@ -3174,6 +3271,7 @@ class JobControlOperations:
                                 status_code=409,
                                 detail="Job changed while approval was being committed",
                             )
+                        await self._end_its_sleep_on_conn(conn, job)
                 approval_committed = True
 
             # 4. Update DB: status → completed, clear freeze_data, set completed_at
@@ -3205,11 +3303,12 @@ class JobControlOperations:
                             raise CompletionControlClaimConflict(
                                 "job changed while approval was being committed"
                             )
+                        await self._end_its_sleep_on_conn(conn, job)
                 except CompletionControlClaimConflict as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 control_claim_finished = True
             elif not approval_committed:
-                async with self.dependencies.store.acquire() as conn:
+                async with self._final_review_transaction(job_id, None) as conn:
                     await conn.execute(
                         "UPDATE jobs SET status = 'completed', freeze_data = NULL, "
                         f"context={_TERMINAL_VM_APPROVAL_CONTEXT_SQL}, "
@@ -3217,6 +3316,7 @@ class JobControlOperations:
                         "updated_at = CURRENT_TIMESTAMP WHERE id = $1::uuid",
                         job_id,
                     )
+                    await self._end_its_sleep_on_conn(conn, job)
 
             # 5. Write job_completion.json and remove job_frozen.json. Only now:
             # a refused update must leave the frozen evidence of a job that is

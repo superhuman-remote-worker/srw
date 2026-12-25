@@ -154,6 +154,33 @@ async def test_a_session_whose_first_vm_is_being_made_is_deleted(
     await _has_begun(db, str(current["id"]), source["request_id"])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["person", "account"])
+async def test_an_end_leaves_the_record_of_a_vm_that_is_being_made(
+    db, cleanup_lineage_schema, monkeypatch, who
+):
+    """The database calls that creation off only while the record is the one that Begin
+    has captured. The deletion of an account ends each Session first."""
+    current, source = await _failed_source(db, monkeypatch, "bound", abort_count=0)
+    _installation(db, monkeypatch, SimpleNamespace())
+    thread = dict(await db.get_thread(str(current["id"])))
+    operations = controls.stale_agent_detector_dependencies(
+        main.app.state.resources
+    ).thread_retirement_operations()
+
+    how = {"by_a_person" if who == "person" else "ahead_of_permanent_delete": True}
+    answer = await operations.end_thread_flow(
+        str(current["id"]), thread, permanent=False, force=True, **how
+    )
+
+    assert answer == ENDING | {"retirement_permanent": False}
+    assert await db.fetchval(
+        "SELECT public.valid_thread_vm_creation_retirement_source(c,true) "
+        "FROM vm_creation_retries c WHERE request_id=$1",
+        source["request_id"],
+    )
+
+
 async def _resumes(db, monkeypatch):
     """Its VM is gone, and the next one is being made on the disk that was kept."""
     case, physical, current, suspension = await retained_resume(

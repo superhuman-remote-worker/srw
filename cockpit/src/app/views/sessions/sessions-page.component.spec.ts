@@ -1124,6 +1124,21 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
             reason_code: null, next_retry_at: null, ...overrides};
     }
 
+    it('says on an ended card that the files of its VM were not saved', async () => {
+        serveThreadLists(mocks.mockHttp, [
+            makeThread({id: 't-lost', status: 'ended', vm_files_not_saved: 'no_snapshot_store'}),
+            makeThread({id: 't-ended', status: 'ended'}),
+        ]);
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        fixture.detectChanges();
+        await settle(fixture);
+        const host = fixture.nativeElement as HTMLElement;
+
+        const line = card(host, 't-lost').querySelector('[data-testid="session-vm-files-not-saved"]');
+        expect(line!.textContent!.trim()).toBe('sessions.vmFilesNotSaved');
+        expect(card(host, 't-ended').querySelector('[data-testid="session-vm-files-not-saved"]')).toBeNull();
+    });
+
     it('says an asleep session is asleep with a tag', async () => {
         serveThreadLists(mocks.mockHttp, [
             makeThread({id: 't-asleep', status: 'suspended', container_lifecycle: containerView({state: 'suspended'})}),

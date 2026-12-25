@@ -612,26 +612,34 @@ _KEEPS_A_WANTED_VM_SQL = (
     "THEN jsonb_set(context,'{vm,status}','null'::jsonb)"
 )
 
-#: The clean-ups of a Job's VM or disk that its Resume waits for.
-#: ``public_vm_delete``: a person deletes the disk. No other VM can take it, so the
-#: Job cannot go on before that delete is repeated and done, also one that waits.
-#: The others: the Job ended while its VM was replaced. The VM may still run, and
-#: the reaper finishes it by the record that a Resume would drop. Also of a Job that
-#: waits, when an older version has dropped that record: no next VM can start before.
-_RESUME_WAITS_FOR_CLEANUPS = (
-    "public_vm_delete",
-    "dispatcher_vm_recycle",
-    "legacy_vm_recovery_release",
+# A person deletes the VM or the disk of this Job, and that is not finished. The
+# Job's own end has the same source as a Delete of the VM, so that one counts only
+# with the note that the Delete writes with it (``job_vm_final_save``).
+_JOB_VM_DELETE_OPEN_SQL = (
+    "EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions by_person "
+    "WHERE by_person.owner_kind='job' AND by_person.owner_id=jobs.id "
+    "AND by_person.parent_admission_id IS NULL AND by_person.completed_at IS NULL "
+    "AND (by_person.source='public_vm_delete' "
+    "OR by_person.source='job_terminal_vm_release' AND COALESCE("
+    "jobs.context #>> '{vm,deleted_by_person}', "
+    "jobs.context #>> '{vm,stop_without_guest,deleted_by_person}') IS NOT NULL))"
 )
-# One of them is open, or an agent of a cancelled Job still works in the VM: a
-# second one would write in it beside the first. Read it with the Job's row locked:
-# they are admitted under that lock.
+#: The other clean-ups of a Job's VM or disk that its Resume waits for: the Job ended
+#: while its VM was replaced. The VM may still run, and the reaper finishes it by the
+#: record that a Resume would drop. Also of a Job that waits, when an older version
+#: has dropped that record: no next VM can start before.
+_RESUME_WAITS_FOR_CLEANUPS = ("dispatcher_vm_recycle", "legacy_vm_recovery_release")
+# One of them is open, or a person's delete: no other VM can take that disk, so the
+# Job cannot go on before the delete is repeated and done, also one that waits. Or an
+# agent of a cancelled Job still works in the VM: a second one would write in it
+# beside the first. Read it with the Job's row locked: they are admitted under that
+# lock.
 _ENDED_JOB_VM_CLEANUP_OPEN_SQL = (
-    "(EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
+    f"({_JOB_VM_DELETE_OPEN_SQL} "
+    "OR EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
     "WHERE vm_cleanup.owner_kind='job' AND vm_cleanup.owner_id=jobs.id "
     f"AND vm_cleanup.source IN ({', '.join(map(repr, _RESUME_WAITS_FOR_CLEANUPS))}) "
-    "AND (vm_cleanup.source='public_vm_delete' "
-    "OR jobs.status::text IN ('completed', 'failed', 'cancelled') "
+    "AND (jobs.status::text IN ('completed', 'failed', 'cancelled') "
     "OR jobs.context->'vm'->>'provision_generation' IS NULL) "
     "AND vm_cleanup.parent_admission_id IS NULL "
     "AND vm_cleanup.completed_at IS NULL) "
@@ -6299,6 +6307,8 @@ class PostgresDB:
                     # Of a Job that was approved while its VM slept. The decision
                     # names the command of the review, and that goes with this row.
                     # PostgreSQL allows it only here (guard_vm_idle_terminal_decision).
+                    # For every Job: a Resume can take ``context.vm`` away, and the
+                    # foreign key of a decision that is left would hold this Delete.
                     await conn.execute(
                         "UPDATE vm_idle_operations SET terminal_source_command_id=NULL,"
                         "terminal_decided_at=NULL,storage_disposition=NULL,"
@@ -6446,7 +6456,13 @@ class PostgresDB:
         )
 
         async with self.acquire() as conn:
-            await refuse_a_delete_that_cannot_finish(conn, job_id, vm_gone=vm_gone)
+            await refuse_a_delete_that_cannot_finish(
+                conn,
+                job_id,
+                vm_gone=vm_gone,
+                # ``free_job_vm_for_delete`` comes next.
+                ends_its_sleep=not vm_gone,
+            )
 
     async def job_workspace_delete_blocker(self, job_id: str) -> str | None:
         """Ask the row-delete guard's workspace question before Delete deletes.
@@ -6588,25 +6604,142 @@ class PostgresDB:
                 )
             )
 
-    async def has_active_job_workspace_access(self, job_id: str) -> bool:
-        """Read the existing Cancel fence for truthful rejection reporting.
+    @staticmethod
+    async def _access_goes_with_the_job_on_conn(
+        conn, job_uuid: UUID, *, by_person: bool = True
+    ) -> bool:
+        """Close the connections of a Job that a person ends. False: its editor is
+        open (``editor_is_open``), or nobody asked for the end (a deadline) and
+        somebody is connected. Then nothing was closed."""
+        from orchestrator.services.vm_idle_access import VMIdleAccessStore
 
-        This fresh diagnostic read does not authorize cancellation or replace
-        the queue/Job locks held by the actual cancellation transactions.
-        """
-        try:
-            job_uuid = UUID(job_id)
-        except ValueError:
-            return False
+        if by_person:
+            await VMIdleAccessStore.close_owner_access_on_conn(
+                conn, owner_kind="job", owner_id=job_uuid
+            )
+        return not await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
+            "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
+            "AND expires_at>clock_timestamp())",
+            job_uuid,
+        )
+
+    async def _end_the_sleep_on_conn(self, conn, job_uuid: UUID) -> str:
+        """See ``VMIdleLifecycleStore.close_ended_job_on_conn``."""
+        from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+
+        return await VMIdleLifecycleStore(self).close_ended_job_on_conn(
+            conn, str(job_uuid)
+        )
+
+    async def job_editor_is_open(self, job_id: str) -> bool:
+        """Why a Cancel was refused. It decides nothing: that was done under locks."""
         async with self.acquire() as conn:
             return bool(
                 await conn.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
                     "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-                    "AND expires_at>clock_timestamp())",
-                    job_uuid,
+                    "AND expires_at>clock_timestamp() "
+                    "AND claimed_by LIKE '%:operation:%')",
+                    UUID(str(job_id)),
                 )
             )
+
+    async def job_vm_sleep_is_open(self, job_id: str) -> bool:
+        """Whether the VM of this Job still stops, sleeps or starts."""
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_idle_operations "
+                    "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL)",
+                    UUID(str(job_id)),
+                )
+            )
+
+    async def free_job_vm_for_delete(self, job_id: str) -> bool:
+        """The first step of a Delete whose VM an open connection or a sleep holds.
+
+        Nothing else of a Delete could work before. The connections are closed. With
+        a sleep the Job is cancelled if it waits, as by a Cancel. False: the Job is
+        as it was, apart from its connections.
+
+        Raises :class:`JobDeleteRefused`: either the Delete could not finish, and
+        the Job is as it was; or a stop or a start is still being finished, and the
+        next Delete goes on.
+        """
+        from orchestrator.services.job_delete_check import (
+            approval_is_written_down,
+            job_running,
+            refuse_a_delete_that_cannot_finish,
+            vm_in_use,
+        )
+        from shared.worker_queue import hold_worker_batch_for_preflight
+
+        owner = UUID(str(job_id))
+        held = (
+            "SELECT EXISTS(SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL) AS sleeps,"
+            "EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL) AS connected"
+        )
+        async with self.acquire() as conn:
+            # Its approval names what is written into the repository and the project,
+            # and goes with the row. Not for good: a Git server that is gone for
+            # longer holds no Delete.
+            waits = await conn.fetchval(
+                "SELECT terminal_decided_at>clock_timestamp()-interval '10 minutes' "
+                "FROM vm_idle_operations WHERE owner_kind='job' AND owner_id=$1 "
+                "AND terminal_source_command_id IS NOT NULL "
+                "AND terminal_published_at IS NULL",
+                owner,
+            )
+            if waits:
+                raise approval_is_written_down()
+            if waits is False:
+                logger.warning(
+                    "Job %s is deleted, and its approval was not written into its "
+                    "repository and its project within ten minutes. That is dropped",
+                    owner,
+                )
+            if not any((await conn.fetchrow(held, owner)).values()):
+                return False
+        async with self.acquire() as conn, conn.transaction():
+            stateless = (
+                await conn.fetchval(
+                    "SELECT execution_lane FROM jobs WHERE id=$1", owner
+                )
+                == "stateless"
+            )
+            await conn.fetchrow(
+                "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", owner
+            )
+            job = await conn.fetchrow(
+                "SELECT status::text AS status FROM jobs WHERE id=$1 FOR UPDATE", owner
+            )
+            if job is None:
+                return False
+            await refuse_a_delete_that_cannot_finish(conn, owner, ends_its_sleep=True)
+            await self._access_goes_with_the_job_on_conn(conn, owner)
+            if not (await conn.fetchrow(held, owner))["sleeps"]:
+                return False
+            if job["status"] not in {"completed", "failed", "cancelled"}:
+                if stateless:
+                    await hold_worker_batch_for_preflight(conn, job_id=owner)
+                if not await self.cancel_job_on_conn(
+                    conn, owner, while_it_waits=not stateless
+                ):
+                    raise job_running()
+                if stateless:
+                    await conn.execute(
+                        "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb) "
+                        "|| '{\"_stateless_cancel_cleanup_pending\": true}'::jsonb "
+                        "WHERE id=$1",
+                        owner,
+                    )
+            state = await self._end_the_sleep_on_conn(conn, owner)
+        if state in {"stopping", "waking"}:
+            raise vm_in_use("sleep")
+        return True
 
     async def cancel_job(
         self,
@@ -6614,6 +6747,7 @@ class PostgresDB:
         *,
         prune_checkpoints: bool = True,
         for_delete: bool = False,
+        as_it_was: Any = None,
     ) -> bool:
         """Cancel a job by setting its status to 'cancelled'.
 
@@ -6625,6 +6759,8 @@ class PostgresDB:
             for_delete: A person deletes the Job, and its VM is gone. Raises, and
                 cancels nothing, when that Delete cannot finish
                 (``job_delete_check``)
+            as_it_was: That Delete refuses when the Job was resumed since
+                (``job_vm_without_charge.AsItWas``)
 
         Returns:
             True if cancelled, False if not found or already completed/cancelled
@@ -6635,6 +6771,8 @@ class PostgresDB:
             return False
 
         async with self.acquire() as conn, conn.transaction():
+            if as_it_was is not None:
+                await as_it_was.check(conn)
             cancelled = await self.cancel_job_on_conn(
                 conn, uuid_val, while_it_waits=for_delete
             )
@@ -6677,12 +6815,7 @@ class PostgresDB:
 
             if job["status"] not in WAITING_JOB_STATUSES:
                 return False
-        if await conn.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
-            "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-            "AND expires_at>clock_timestamp())",
-            job_uuid,
-        ):
+        if not await self._access_goes_with_the_job_on_conn(conn, job_uuid):
             return False
         result = await conn.execute(
             "UPDATE jobs SET status='cancelled', assigned_agent_id=NULL, "
@@ -6698,6 +6831,7 @@ class PostgresDB:
         )
 
         await revoke_execution_leases(conn, job_id=job_uuid, reason="job_cancelled")
+        await self._end_the_sleep_on_conn(conn, job_uuid)
         return True
 
     async def linearize_pinned_cancel(
@@ -6724,6 +6858,10 @@ class PostgresDB:
             f" AND NOT ({_completion_control_active_sql('context')})"
             if completion_commands_enabled
             else ""
+        )
+        can_be_cancelled = (
+            "id=$1 AND execution_lane='pinned' AND status::text=$2::text "
+            f"AND status NOT IN ('completed','cancelled'){control_guard}"
         )
         recovery_cancellation = None
         agent_in_the_vm = f"SELECT {_AGENT_IN_THE_VM_SQL} FROM jobs WHERE id=$1"
@@ -6791,8 +6929,31 @@ class PostgresDB:
                 if (
                     ready_claim
                     and vm.get("workspace_storage") is None
-                    # Without a charge its VM ends as that of any ended Job.
+                    # The sleep has the VM: it is stopped, or stops, with its disk
+                    # kept. One that its wake has brought up is like any other.
+                    and not await conn.fetchval(
+                        "SELECT EXISTS(SELECT 1 FROM vm_idle_operations "
+                        "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
+                        "AND (wake_generation::text IS DISTINCT FROM $2 "
+                        "OR wake_ready_at IS NULL AND $3::text IS DISTINCT FROM 'ready'))",
+                        uuid_val,
+                        vm.get("provision_generation"),
+                        vm.get("status"),
+                    )
+                    # Without a charge its VM ends as that of any ended Job. So does the
+                    # VM of a wake that no agent was sent to: it is not marked as ready.
                     and not await has_no_charge(conn, uuid_val)
+                    and not (
+                        retry is not None
+                        and retry["ready_at"] is None
+                        and await conn.fetchval(
+                            "SELECT EXISTS(SELECT 1 FROM vm_idle_operations "
+                            "WHERE owner_kind='job' AND owner_id=$1 "
+                            "AND wake_generation=$2)",
+                            uuid_val,
+                            retry["provision_generation"],
+                        )
+                    )
                 ):
                     reservation = (
                         await conn.fetchrow(
@@ -6829,11 +6990,16 @@ class PostgresDB:
                     ):
                         return False
                     retain_ready = True
-                if await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
-                    "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-                    "AND expires_at>clock_timestamp())",
+                # Before its connections are closed: this transaction is not undone
+                # when the write below finds no row.
+                if not await conn.fetchval(
+                    f"SELECT EXISTS(SELECT 1 FROM jobs WHERE {can_be_cancelled})",
                     uuid_val,
+                    expected_status,
+                ):
+                    return False
+                if not await self._access_goes_with_the_job_on_conn(
+                    conn, uuid_val, by_person=expected_execution_deadline is None
                 ):
                     return False
                 works_in_the_vm = await conn.fetchval(agent_in_the_vm, uuid_val)
@@ -6861,11 +7027,7 @@ class PostgresDB:
                           ELSE context END,
                         error_message = {_error_message_after_cancel_sql()},
                         updated_at = CURRENT_TIMESTAMP
-                    WHERE id = $1
-                      AND execution_lane = 'pinned'
-                      AND status::text = $2::text
-                      AND status NOT IN ('completed', 'cancelled')
-                      {control_guard}
+                    WHERE {can_be_cancelled}
                     """,
                     uuid_val,
                     expected_status,
@@ -6898,6 +7060,7 @@ class PostgresDB:
                             conn, uuid_val
                         )
                     )
+                    await self._end_the_sleep_on_conn(conn, uuid_val)
         if recovery_cancellation is not None:
             self._emit_workspace_recovery_cancel(recovery_cancellation, job_id=uuid_val)
         return result == "UPDATE 1"
@@ -7050,11 +7213,8 @@ class PostgresDB:
                         is None
                     ):
                         raise _CancelCASLostError
-                    if await conn.fetchval(
-                        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
-                        "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-                        "AND expires_at>clock_timestamp())",
-                        job_uuid,
+                    if not await self._access_goes_with_the_job_on_conn(
+                        conn, job_uuid, by_person=expected_execution_deadline is None
                     ):
                         raise _CancelCASLostError
                     queue_closed = await cancel_queued_worker_batch(
@@ -7120,6 +7280,7 @@ class PostgresDB:
                             conn, job_uuid
                         )
                     )
+                    await self._end_the_sleep_on_conn(conn, job_uuid)
         except _CancelCASLostError:
             return False, False
 
@@ -7573,6 +7734,16 @@ class PostgresDB:
                                       j.context->'vm'->>'rootdisk_pvc_uid'
                                   AND a.completed_at IS NOT NULL AND a.outcome='completed'
                             )
+                        )
+                        OR EXISTS (
+                            -- Ended in its sleep: the rest of its end is due.
+                            SELECT 1 FROM vm_idle_operations slept
+                            WHERE slept.owner_kind='job' AND slept.owner_id=j.id
+                              AND slept.phase='superseded'
+                              AND j.context ? '_job_terminal_vm_cleanup'
+                              AND slept.provision_generation::text=
+                                  j.context->'vm'->>'provision_generation'
+                              AND slept.reason IS DISTINCT FROM 'disk_goes_with_vm'
                         )
                         OR (
                             j.status='completed' AND j.execution_lane='pinned'
@@ -8417,6 +8588,8 @@ class PostgresDB:
                     )
                     if row is None:
                         raise _DeleteCASLostError
+                    # One that was opened since the Delete began.
+                    await self._access_goes_with_the_job_on_conn(conn, job_uuid)
                     if with_vm is not None:
                         await with_vm.admit(conn)
                     # The delete decision is durable here, before workspace
@@ -8870,8 +9043,13 @@ class PostgresDB:
         error_detail: str,
         completion_command_id: str | None = None,
         completion_finalizing_by: str | None = None,
+        answers: bool = True,
     ) -> Dict[str, Any] | None:
-        """Hold an interrupted command without granting cleanup or replay."""
+        """Hold an interrupted command without granting cleanup or replay.
+
+        ``answers``: whether the workspace answered the live probe. Without
+        that the hold says that it is not known whether it still runs.
+        """
         return await self._hold_workspace_recovery_attention(
             job_id,
             expected_workspace=expected_workspace,
@@ -8881,6 +9059,7 @@ class PostgresDB:
             completion_command_id=completion_command_id,
             completion_finalizing_by=completion_finalizing_by,
             interrupted_command=True,
+            answers=answers,
         )
 
     async def hold_retired_workspace_recovery(
@@ -8968,6 +9147,7 @@ class PostgresDB:
         requeue: bool = False,
         retired_runtime: bool = False,
         memory_growth_cap_bytes: int | None = None,
+        answers: bool = True,
     ) -> Dict[str, Any] | None:
         """Retain uncertain container work behind the existing explicit-resume fence.
 
@@ -9178,18 +9358,18 @@ class PostgresDB:
                     and attempts <= recovery_cap
                 ):
                     return None
-                # A full disk was measured through a live transport and an
-                # interrupted command passed the live probe: the Pod runs. A
-                # retired runtime, or an exhausted one the reconciler already
-                # retired, is gone. Otherwise this hold removed nothing and
-                # nobody checked the Pod.
+                # A full disk was measured through a live transport, and an
+                # interrupted command whose workspace ``answers`` passed the
+                # live probe: the Pod runs. A retired runtime, or an exhausted
+                # one the reconciler already retired, is gone. Otherwise this
+                # hold removed nothing and does not know whether the Pod runs.
                 facts = workspace_hold_facts(
                     runtime_replaced=(
                         True
                         if retired_runtime
                         or (disk_full is None and workspace.get("status") == "deleted")
                         else False
-                        if disk_full is not None or interrupted_command
+                        if disk_full is not None or (interrupted_command and answers)
                         else None
                     ),
                     binding=context.get("_workspace_binding"),
@@ -9287,10 +9467,13 @@ class PostgresDB:
                 hold = f"({hold} || jsonb_build_object('attention',$3::jsonb))"
                 # A requeue ($10) is the runnable paused shape admission picks
                 # up: no hold, and the job's error message stays as it was.
+                # The lost leases before this write are settled by it: the
+                # next run counts its own.
                 changed = await conn.fetchval(
                     f"""UPDATE jobs SET status='paused', assigned_agent_id=NULL,
                         context=jsonb_set(
-                            COALESCE(context,'{{}}'::jsonb)
+                            (COALESCE(context,'{{}}'::jsonb)
+                             - '{_LEASE_RECOVERY_CONTEXT_KEY}')
                             || CASE WHEN freeze_data IS NULL THEN '{{}}'::jsonb
                                ELSE jsonb_build_object('last_freeze_data',freeze_data) END
                             || CASE WHEN $10::boolean THEN '{{}}'::jsonb
@@ -15757,22 +15940,11 @@ class PostgresDB:
     async def job_vm_delete_open(self, job_id: str) -> bool:
         """Whether a person's Delete of this Job has begun with its VM or disk and
         is not finished.
-
-        The Job's end has the same source as a Delete, so that one counts only with
-        the Delete's note in the VM's record.
         """
         async with self.acquire() as conn:
             return bool(
                 await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a "
-                    "JOIN jobs j ON j.id=a.owner_id "
-                    "WHERE a.owner_kind='job' AND a.owner_id=$1::uuid "
-                    "AND a.parent_admission_id IS NULL AND a.completed_at IS NULL "
-                    "AND (a.source='public_vm_delete' "
-                    "OR (a.source='job_terminal_vm_release' AND COALESCE("
-                    "j.context #>> '{vm,deleted_by_person}', "
-                    "j.context #>> '{vm,stop_without_guest,deleted_by_person}') "
-                    "IS NOT NULL)))",
+                    f"SELECT {_JOB_VM_DELETE_OPEN_SQL} FROM jobs WHERE id=$1::uuid",
                     UUID(job_id),
                 )
             )
@@ -15791,9 +15963,9 @@ class PostgresDB:
 
     async def ended_job_vm_cleanup_open(self, job_id: str) -> bool:
         """Whether a clean-up of this ended Job's VM or disk is still open, or one of a
-        Job that waits: a person's delete of its disk, or of a VM it has no record of.
+        Job that waits: a person's delete, or that of a VM it has no record of.
 
-        Then its Resume is refused, see ``_RESUME_WAITS_FOR_CLEANUPS``.
+        Then its Resume is refused, see ``_ENDED_JOB_VM_CLEANUP_OPEN_SQL``.
         """
         async with self.acquire() as conn:
             return bool(
@@ -48114,26 +48286,6 @@ class PostgresDB:
                 != operation["thread_retirement_token"]
             ):
                 return "held"
-            if operation["thread_terminal_intent_at"] is None:
-                stamped = await conn.fetchrow(
-                    "UPDATE vm_idle_operations SET "
-                    "thread_terminal_intent_at=clock_timestamp(),"
-                    "thread_terminal_intent_generation=$2 "
-                    "WHERE id=$1 AND thread_terminal_intent_at IS NULL "
-                    "RETURNING thread_terminal_intent_at",
-                    operation["id"],
-                    thread["runtime_generation"],
-                )
-                if stamped is None:
-                    return "held"
-                mirrored = await conn.execute(
-                    "UPDATE threads SET pinned_idle_terminal_intent_at=$2 "
-                    "WHERE id=$1 AND pinned_idle_terminal_intent_at IS NULL",
-                    owner_id,
-                    stamped["thread_terminal_intent_at"],
-                )
-                if mirrored != "UPDATE 1":
-                    raise RuntimeError("pinned idle terminal intent mirror lost")
             metadata = thread["metadata"] or {}
             if isinstance(metadata, str):
                 try:
@@ -48173,6 +48325,40 @@ class PostgresDB:
                 == str(operation["provision_generation"])
                 and vm.get("rootdisk_pvc_uid") == str(operation["pvc_uid"])
             )
+            if (
+                operation["thread_terminal_intent_at"] is None
+                and operation["phase"] in {"waking", "wake_held"}
+                and vm.get("provision_generation") == str(operation["wake_generation"])
+                and not issued_successor_ready
+                and await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_creation_retries "
+                    "WHERE thread_wake_operation_id=$1)",
+                    operation["id"],
+                )
+            ):
+                # Not written down: that would keep this VM from getting ready, and a
+                # Delete that waits for it could never go on.
+                return "vm_is_starting"
+            if operation["thread_terminal_intent_at"] is None:
+                stamped = await conn.fetchrow(
+                    "UPDATE vm_idle_operations SET "
+                    "thread_terminal_intent_at=clock_timestamp(),"
+                    "thread_terminal_intent_generation=$2 "
+                    "WHERE id=$1 AND thread_terminal_intent_at IS NULL "
+                    "RETURNING thread_terminal_intent_at",
+                    operation["id"],
+                    thread["runtime_generation"],
+                )
+                if stamped is None:
+                    return "held"
+                mirrored = await conn.execute(
+                    "UPDATE threads SET pinned_idle_terminal_intent_at=$2 "
+                    "WHERE id=$1 AND pinned_idle_terminal_intent_at IS NULL",
+                    owner_id,
+                    stamped["thread_terminal_intent_at"],
+                )
+                if mirrored != "UPDATE 1":
+                    raise RuntimeError("pinned idle terminal intent mirror lost")
             return (
                 "ready_for_destructive_retirement"
                 if joined_permanent
@@ -48471,6 +48657,19 @@ class PostgresDB:
                         return {"state": "malformed"}
                 if not isinstance(metadata, dict):
                     return {"state": "malformed"}
+                if metadata.get("vm") and settle_status == "ended" and not permanent:
+                    from orchestrator.services.session_vm_disk_delete import (
+                        WAKE_WITHOUT_ITS_VM_SQL,
+                    )
+
+                    # Asked before too (``wait_for_the_vm_of_a_wake``). A wake can
+                    # have written its record since then.
+                    if await conn.fetchrow(WAKE_WITHOUT_ITS_VM_SQL, parsed_thread_id):
+                        return {
+                            "state": "conflict",
+                            "reason": "session_vm_is_starting",
+                            "generation": generation,
+                        }
                 # A published emptyDir Pod has no workspace-claim row, and
                 # therefore would otherwise let Begin freeze an 0185 marker
                 # whose namespace is unknowable.  Refuse before installing T;
@@ -57202,6 +57401,17 @@ class PostgresDB:
                           SELECT 1 FROM threads AS thread
                           WHERE thread.agent_id = agent.id
                       )
+                      AND NOT EXISTS (
+                          -- It was stopped with the VM of this Job, whose wake
+                          -- names it. PostgreSQL refuses to take the name away
+                          -- (guard_open_pinned_job_idle), and with it this whole
+                          -- batch.
+                          SELECT 1 FROM vm_idle_operations AS idle
+                          JOIN jobs AS job ON job.id = idle.owner_id
+                          WHERE idle.release_kind = 'pinned_job'
+                            AND idle.closed_at IS NULL
+                            AND job.assigned_agent_id = agent.id
+                      )
                     """,
                     str(retention_hours),
                 )
@@ -57230,6 +57440,13 @@ class PostgresDB:
                       AND NOT EXISTS (
                           SELECT 1 FROM threads AS thread
                           WHERE thread.agent_id = agents.id
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM vm_idle_operations AS idle
+                          JOIN jobs AS job ON job.id = idle.owner_id
+                          WHERE idle.release_kind = 'pinned_job'
+                            AND idle.closed_at IS NULL
+                            AND job.assigned_agent_id = agents.id
                       )
                     """,
                     candidate_ids,
@@ -68548,6 +68765,38 @@ class PostgresDB:
                         row["id"],
                     )
         return dict(row)
+
+    async def job_repository_records(self, job_id: str) -> Dict[str, Any]:
+        """What is open for a repository of this Job's own.
+
+        ``open``: its name in the records that ``trg_managed_job_repository_cleanup``
+        asks about. ``owners``: the Git users in those. ``marker``: what its
+        description in Git has to say. ``unnamed``: the row of the Job does not name
+        one. Git did not answer when the Job was made, or the server stopped before
+        it wrote the name.
+        """
+        async with self.acquire() as conn:
+            unnamed = await conn.fetchval(
+                "SELECT repo_name IS NULL FROM jobs WHERE id=$1", UUID(str(job_id))
+            )
+            rows = await conn.fetch(
+                "SELECT 0 AS kind,generation,repo_name,repository_owner,"
+                "NULL AS marker FROM managed_repository_authorities "
+                "WHERE authority_kind='job' AND authority_id=$1 "
+                "AND status IN ('provisioning','active','revoking') UNION ALL "
+                "SELECT 1,generation,repo_name,repository_owner,intent_marker::text "
+                "FROM managed_repository_creation_intents "
+                "WHERE authority_kind='job' AND authority_id=$1 "
+                "AND status IN ('pending','created','deleting') "
+                "ORDER BY kind,generation DESC",
+                UUID(str(job_id)),
+            )
+        return {
+            "unnamed": unnamed is True,
+            "open": rows[0]["repo_name"] if rows else None,
+            "owners": sorted({row["repository_owner"] for row in rows}),
+            "marker": next((row["marker"] for row in rows if row["marker"]), None),
+        }
 
     async def finish_managed_repository_creation_cleanup(self, intent_id: str) -> bool:
         async with self.acquire() as conn:

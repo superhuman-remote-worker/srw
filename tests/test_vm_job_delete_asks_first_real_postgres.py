@@ -307,10 +307,10 @@ async def test_a_job_with_a_second_vm_loses_nothing(
 @pytest.mark.asyncio
 @LANES
 @pytest.mark.parametrize("status", ["waiting_for_reply", "failed"])
-async def test_a_job_that_the_idle_release_put_to_sleep_loses_nothing(
+async def test_a_job_that_the_idle_release_put_to_sleep_goes_with_its_disk(
     charged_db, monkeypatch, lane, status
 ):
-    """``vm_idle_release`` keeps the disk and writes no receipt of the stop."""
+    """Its Delete ends the sleep first, and then purges the disk of it."""
     db = charged_db
     retry, _, operation, _, evidence = await native_deleted_idle(db, monkeypatch)
     released = await VMIdleLifecycleStore(db).complete_release(
@@ -328,7 +328,11 @@ async def test_a_job_that_the_idle_release_put_to_sleep_loses_nothing(
     await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", owner, lane)
 
     person = Person(db, controller, owner)
-    await person.is_refused(NEEDS_AN_UPDATE)
+    assert await person.click() == "deleted"
+
+    assert await db.get_job(str(owner)) is None
+    assert controller.deletes == [{"purge_disk": True}]
+    await only_its_own_disk_went(db, owner, evidence["pvc_uid"])
 
 
 @pytest.mark.asyncio

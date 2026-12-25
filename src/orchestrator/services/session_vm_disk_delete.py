@@ -27,6 +27,7 @@ import json
 import logging
 import time
 from typing import Any
+from uuid import UUID
 
 from fastapi import HTTPException
 
@@ -47,6 +48,7 @@ __all__ = [
     "takes_the_disk",
     "vm_changed_meanwhile",
     "wait_for_the_vm_of_a_found_disk",
+    "wait_for_the_vm_of_a_wake",
     "what_is_in_the_way",
 ]
 
@@ -265,10 +267,9 @@ async def what_is_in_the_way(
             thread_id, store=store, vm_provisioner=vm_provisioner
         )
     except HTTPException as exc:
-        if exc.status_code == 409:
-            detail = {**exc.detail, "code": "pinned_retirement_retry_pending"}
-            return HTTPException(status_code=503, detail=detail)
-        return exc
+        # The codes of a refusal say that nothing has begun.
+        detail = {**exc.detail, "code": "pinned_retirement_retry_pending"}
+        return HTTPException(status_code=503, detail=detail)
     return None
 
 
@@ -288,6 +289,74 @@ async def wait_for_the_vm_of_a_found_disk(
     )
     if found is not None and found.get("goes_with_vm"):
         raise _refusal(thread_id, found, ending=ending)
+
+
+#: The wake of the Session ``$1`` whose VM was asked for and is not there yet.
+WAKE_WITHOUT_ITS_VM_SQL = (
+    "SELECT o.id,o.phase,t.runtime_retirement_authorized_at IS NOT NULL AS ends "
+    "FROM vm_idle_operations o JOIN threads t ON t.id=o.owner_id "
+    "WHERE o.owner_kind='thread' AND o.owner_id=$1 AND o.closed_at IS NULL "
+    "AND t.metadata->'vm'->>'provision_generation'=o.wake_generation::text "
+    "AND t.metadata->'vm'->>'vm_uid' IS NULL"
+)
+
+
+async def wait_for_the_vm_of_a_wake(
+    thread_id: str, *, store: Any, deleting: bool = False
+) -> None:
+    """Before an End or a Delete. The next VM of a Session that slept is not there yet.
+
+    An End that has begun gives that VM up. Its record took the place of the sleeping
+    VM's and goes with it, so that nothing would name the disk any more. Raises until
+    the VM is there, and changes nothing. A person asks again; an account that goes
+    does so by itself."""
+    async with store.acquire() as conn:
+        wake = await conn.fetchrow(WAKE_WITHOUT_ITS_VM_SQL, UUID(thread_id))
+    if wake is not None:
+        from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+
+        idle = VMIdleLifecycleStore(store)
+        code = "session_vm_is_starting"
+        done, again = ("deleted", "Delete") if deleting else ("ended", "End")
+        if wake["ends"]:
+            # That End has given the VM up, and it stays open while nothing else names
+            # the disk (``leaves_a_kept_disk_unnamed``).
+            code = "session_end_left_open"
+            why = (
+                "it is already ending, and that began before its VM was there. Nothing "
+                "was changed, and its disk is kept. If the session has not ended in a "
+                "few minutes, an administrator has to look at it."
+            )
+            if deleting:
+                why += " Delete it again when it has ended."
+        elif (
+            wake["phase"] == "wake_held"
+            # One that is held for a passing fault goes on at its next look.
+            and (await idle.wake_progress(wake)).state == "blocked"
+        ):
+            # Its creation has stopped.
+            why = (
+                f"its VM did not start, and it has to run before the session can be "
+                f"{done}. Nothing was changed. "
+            )
+            if await idle.starts_again_when_asked(wake["id"]):
+                why += (
+                    "Open the session, so that SRW tries the start once more. "
+                    f"{again} it when its VM is running. If the VM does not start "
+                    "again, an administrator has to look at it."
+                )
+            else:
+                why += "An administrator has to look at it."
+        else:
+            why = (
+                f"it is waking up, and its VM has to run before it can be {done}. That "
+                "can take a while when there is no room for the VM. Nothing was "
+                f"changed. {again} the session again when its VM is running."
+            )
+        raise HTTPException(
+            status_code=409,
+            detail={"code": code, "message": f"The session was not {done}: {why}"},
+        )
 
 
 async def leave_a_found_disk(

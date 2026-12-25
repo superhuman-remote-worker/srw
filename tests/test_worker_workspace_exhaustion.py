@@ -155,16 +155,27 @@ def test_exhaustion_cause_requires_a_known_flat_typed_cause(error):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["typed_bundle", "typed_transport", "untyped_text"])
+@pytest.mark.parametrize(
+    "kind,vm_recovery",
+    [
+        ("typed_bundle", "false"),
+        ("typed_transport", "false"),
+        ("untyped_text", "false"),
+        ("refused_container", "false"),
+        # The recovery of a VM must leave it alone.
+        ("refused_container", "true"),
+    ],
+)
 async def test_last_setup_failure_preserves_only_typed_workspace_cause(
-    worker_runtime, monkeypatch, kind
+    worker_runtime, monkeypatch, kind, vm_recovery
 ):
     claim = _claim(input_seq=4, prior="processing", attempts=5, max_attempts=5)
     executor, agent, client, _, _, complete, release = _install(
         monkeypatch, claim, {"should_stop": True}
     )
-    monkeypatch.setenv("VM_WORKSPACE_RECOVERY_ENABLED", "false")
+    monkeypatch.setenv("VM_WORKSPACE_RECOVERY_ENABLED", vm_recovery)
     failures = {
+        "refused_container": ClaimBundleError(409, workspace_unavailable=True),
         "typed_bundle": ClaimBundleError(
             409, code=WorkspaceRecoveryCode.RUNTIME_NOT_READY
         ),
@@ -185,6 +196,7 @@ async def test_last_setup_failure_preserves_only_typed_workspace_cause(
             if kind == "typed_bundle"
             else "workspace_unavailable"
         )
+    client.report_workspace_recovery.assert_not_awaited()
     assert agent.process_calls == []
     complete.assert_awaited_once()
     release.assert_not_awaited()

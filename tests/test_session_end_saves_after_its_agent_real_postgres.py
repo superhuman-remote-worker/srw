@@ -50,6 +50,7 @@ async def _asked(db, monkeypatch):
     vms.vm_never_ran = AsyncMock(return_value=False)
     vms.revalidate_vm_teardown_identity = AsyncMock(return_value="matched")
     vms.rootdisk_went_with_vm = AsyncMock(return_value=True)
+    vms.captured_vm_and_disk_are_gone = AsyncMock(return_value=True)
     return ids["thread"], request, events, store
 
 
@@ -121,7 +122,7 @@ async def test_a_save_that_fails_keeps_the_vm_after_the_agent_has_stopped(
 
     store.works = True
     await db.execute(
-        "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,held_end,retry_at}','0') "
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{vm_end,held_end,retry_at}','0') "
         "WHERE id=$1",
         UUID(thread_id),
     )
@@ -215,6 +216,12 @@ async def test_the_sweeps_do_not_wait_for_a_long_save(db, monkeypatch, then):
     assert events == ["pod-stop", "save"]
     assert await _status(db, thread_id) != "ended"
     assert await _open_clean_ups(db, thread_id) == 0
+
+
+@pytest.mark.parametrize("ends_as", ["ended", "suspended"])
+def test_a_sleep_that_saves_runs_beside_the_sweeps_too(ends_as):
+    context = {"settle_status": ends_as, "vm": {"vm_uid": "u"}}
+    assert detector._VMEnds.takes({"runtime_retirement_context": context})
 
 
 @pytest.mark.asyncio

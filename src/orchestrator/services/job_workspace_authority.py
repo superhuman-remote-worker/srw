@@ -84,6 +84,15 @@ class RecoverableWorkspaceAuthorityRefusal(HTTPException):
         self.recovery_code = recovery_code
 
 
+class StatelessWorkspaceUnavailable(HTTPException):
+    """The container of a stateless Job can't be handed to its worker now."""
+
+    def __init__(
+        self, detail: str = "Stateless worker workspace authority unavailable"
+    ) -> None:
+        super().__init__(409, detail)
+
+
 # Bounded wait for a subjob to inherit its parent's provisioned workspace.
 # Parent container/VM readiness is an async event that lands AFTER the subjob is
 # spawned (a scholar is created ~3s after its parent, mid-provisioning), so we
@@ -289,10 +298,7 @@ async def attest_stateless_worker_workspace(
             exc,
             exc_info=True,
         )
-    raise HTTPException(
-        status_code=409,
-        detail="Stateless worker workspace authority unavailable",
-    )
+    raise StatelessWorkspaceUnavailable()
 
 
 async def attest_stateless_worker_vm_workspace(

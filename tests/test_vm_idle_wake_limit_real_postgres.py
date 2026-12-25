@@ -2254,17 +2254,9 @@ async def test_every_refusal_has_a_reason_while_a_job_wakes(db, monkeypatch, cap
 
     await check(
         {
-            "approved for good": (
-                "owner_ended",
-                {"operation": {"terminal_source_command_id": uuid4()}},
-            ),
             "nobody asks": (
                 "wake_not_requested",
                 {"sql": operation(asleep.format("false")), "phase": "suspended"},
-            ),
-            "ended while asleep": (
-                "wake_source_changed",
-                {"sql": [operation(asleep.format("true")), ended]},
             ),
             "no name for the wake": (
                 "wake_identity_missing",
@@ -2362,7 +2354,14 @@ async def test_every_refusal_has_a_reason_while_a_job_wakes(db, monkeypatch, cap
     cleaned = [vm("status", "deleted")]
     await check(
         {
-            "ended meanwhile": ("owner_ended", {"sql": ended}),
+            "ended meanwhile": (
+                "owner_ended",
+                {
+                    "sql": ended,
+                    "patch": [(lifecycle, recycle, answers("retry_pending"))],
+                    "phase": "waking",
+                },
+            ),
             "another process has it": ("claim_lost", lost),
             "its launcher does not run": (
                 "start_timed_out",
@@ -2440,21 +2439,27 @@ async def test_every_refusal_has_a_reason_while_a_job_wakes(db, monkeypatch, cap
                 },
             ),
             "another process has it": ("claim_lost", lost),
-            "ended meanwhile": ("wake_not_accepted", {"sql": ended}),
+            "its record changed at the last moment": (
+                "wake_not_accepted",
+                {"patch": [(service.store, "mark_wake_ready", answers(False))]},
+            ),
         }
     )
 
     assert await job.tick() == 1
     await check(
         {
-            "ended after ready": (
+            "another wake has the VM": (
                 "wake_not_finished",
-                {"sql": ended, "phase": "waking"},
+                {
+                    "sql": vm("idle_wake_operation_id", str(uuid4())),
+                    "phase": "waking",
+                },
             ),
             "not finished for long": (
                 "wake_not_finished",
                 {
-                    "sql": ended,
+                    "sql": vm("idle_wake_operation_id", str(uuid4())),
                     "operation": {"wake_ready_at": long_ago},
                     "phase": "wake_held",
                 },

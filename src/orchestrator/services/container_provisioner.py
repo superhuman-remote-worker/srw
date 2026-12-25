@@ -16157,6 +16157,90 @@ class ContainerProvisioner:
             return "exact_live"
         return "unknown"
 
+    async def workspace_has_ended(
+        self, owner: "WorkspaceOwner", record: Mapping[str, Any]
+    ) -> bool | None:
+        """Whether one read proves that the workspace of this record is over.
+
+        True: no Pod has its name in its namespace (404), another Pod has the
+        name, or its ``workspace`` container or all its containers have ended.
+        False: the cluster shows its Pod, and nothing of that; Ready or not.
+        None: no answer (a time-out, any other API error), or a record that
+        does not name this Pod exactly. Only True allows a deletion: without a
+        volume the home folder goes with the Pod.
+        """
+        runtime = record.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+        if (
+            not self._k8s_available
+            or not runtime
+            or record.get("namespace") != self._namespace
+            or record.get("pod_name") != owner.pod_name
+        ):
+            return None
+        try:
+            pod = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=self._namespace,
+                _request_timeout=(3, 5),
+            )
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                return True
+            logger.warning(
+                "The Pod of %s %s could not be read and is kept: %s",
+                owner.kind,
+                owner.id,
+                type(exc).__name__,
+            )
+            return None
+        observed = getattr(getattr(pod, "metadata", None), "uid", None)
+        if not observed:
+            return None
+        return (
+            str(observed) != str(runtime)
+            or workspace_termination_from_pod(pod) is not None
+            or _pod_has_exact_process_zero(pod)
+        )
+
+    async def retire_ended_workspace(
+        self, owner: "WorkspaceOwner", record: Mapping[str, Any]
+    ) -> bool | None:
+        """Clean up the Pod of this record when it is there and proven over.
+
+        The exact preserve clean-up of the recovery arm and the lifecycle tick,
+        for a Resume: a volume stays, and the record becomes ``deleted``.
+
+        True: done, read the record again. False: still open, and the
+        lifecycle loop finishes it. None: nothing was done, because the Pod still
+        runs, the cluster did not answer, or it has no Pod of this record any
+        more. The clean-up of a Pod that is gone could not settle: nobody can
+        prove any more that its processes stopped.
+        """
+        if await self.workspace_has_ended(owner, record) is not True:
+            return None
+        runtime = str(record[WORKSPACE_RUNTIME_INCARNATION_KEY])
+        try:
+            pod = await self.read_workspace_pod(owner)
+        except Exception:
+            return None
+        if pod is None or pod.runtime_incarnation != runtime:
+            return None
+        intent = await self.prepare_workspace_cleanup_intent(
+            owner,
+            expected_runtime_incarnation=runtime,
+            target_disposition="deleted",
+            reclaim_shared_resources=False,
+        )
+        if not isinstance(intent, dict):
+            return False
+        cleanup = await self.reconcile_workspace_cleanup_intent(
+            owner,
+            expected_runtime_incarnation=runtime,
+            intent_generation=int(intent["intent_generation"]),
+        )
+        return not cleanup.retryable
+
     async def read_workspace_pod(
         self, owner: "WorkspaceOwner"
     ) -> WorkspacePodObservation | None:
@@ -20271,9 +20355,10 @@ class ContainerProvisioner:
                         # runs only after it has passed, so it needs no start
                         # delay of its own.
                         # There is no liveness probe: this Pod never restarts,
-                        # so one could only kill a workspace for good when its
-                        # node or network stalls. A dead sshd ends the
-                        # container by itself (docker/workspace-entrypoint.sh).
+                        # so one could only kill a workspace for good, also
+                        # when just its node or network stalls. A dead sshd ends
+                        # the container by itself
+                        # (docker/workspace-entrypoint.sh).
                         "startupProbe": {
                             "tcpSocket": {"port": 30022},
                             "periodSeconds": 1,

@@ -132,24 +132,26 @@ def names_its_vm(record: Mapping[str, Any]) -> bool:
     )
 
 
-def names_of(identity: Any) -> dict[str, Any]:
-    """The same for the record, before the VM goes: nobody can say it any more then,
-    and a clean-up goes on only for exactly the VM that it was admitted for."""
-    if identity.vm_uid is None or identity.rootdisk_pvc_uid is None:
-        return {}
-    return {
-        "vm_uid": identity.vm_uid,
-        "rootdisk_pvc_uid": identity.rootdisk_pvc_uid,
-        "identity_authenticated": True,
-        "identity_provision_generation": identity.provision_generation,
-    }
-
-
 def silent_vm_text(provisioner: Any) -> str:
     """What the page says about a VM whose replacement starts now."""
     return VM_IS_REPLACED if provisioner.mode == "same-cluster" else VM_IS_ASKED_AGAIN
 
 
+#: The answer to a Resume while the Job's VM is there and was never ready. That of a
+#: Job that waits may still be starting, and the dispatcher looks after it.
+VM_IS_NOT_READY = {
+    "code": "job_vm_not_ready",
+    "message": "The job was not resumed: its VM is not ready yet. If the VM is still "
+    "starting, the job goes on by itself. If this lasts, cancel the job; once its VM "
+    "is gone, Resume works.",
+}
+#: The same when the Job has ended.
+VM_IS_STILL_THERE = {
+    "code": "job_vm_still_there",
+    "message": "The job was not resumed: its old VM is still there. Try again in a few "
+    "minutes. If this lasts, an operator has to copy out the files that are still "
+    "needed and delete the VM; then Resume works.",
+}
 #: Why a resumed Job gets no next VM.
 VM_DISK_IS_UNPROVEN = (
     "This job can't start: SRW can't confirm whether the disk of its last VM was kept "
@@ -472,10 +474,6 @@ async def recycle_provisioning_vm(
         else:
             replayed = disposition = completed_cleanup_outcome(cleanup)
             if replayed is None:
-                if (named := names_of(identity)) and not names_its_vm(vm):
-                    await db.merge_vm_context_if_provision_generation(
-                        job_id, generation, named
-                    )
                 outcome = await provisioner.release_vm_captured(
                     job_id,
                     identity,
@@ -652,12 +650,10 @@ async def _tell(
             )
         return {NOT_ASKED_KEY: noted | {"reported": lasts}}
     if result == DISK_STAYS_KEY:
-        noted, lasts = _since(vm.get(DISK_STAYS_KEY), now)
-        if lasts:
+        note = note_that_a_disk_stays(job_id, vm, now=now)
+        if note[DISK_STAYS_KEY]["reported"]:
             await _say(db, job_id, VM_DISK_STAYS)
-            if not noted["reported"]:
-                warn_that_a_disk_stays(job_id)
-        return {DISK_STAYS_KEY: noted | {"reported": lasts}}
+        return note
     if result in {"cleanup_unavailable", "disk_goes_with_vm"}:
         return {}
     await _say(db, job_id, silent_vm_text(provisioner))
@@ -669,14 +665,24 @@ def _since(noted: Any, now: float) -> tuple[dict[str, Any], bool]:
     return noted, now - noted["since"] >= NOT_ASKED_WARNING_S
 
 
-def warn_that_a_disk_stays(job_id: str) -> None:
-    logger.warning(
-        "The VM of job %s is gone and its disk was deleted with it, but the volume "
-        "claim agent-vm-%s-rootdisk is still there. The job cannot go on before it is "
-        "gone. An operator has to look at it",
-        job_id,
-        job_id,
-    )
+def note_that_a_disk_stays(
+    job_id: str, vm: Mapping[str, Any], *, now: float
+) -> dict[str, Any]:
+    """For the record of a VM that is gone while its disk is not: a Resume says it.
+    After an hour the log names the disk, once."""
+    noted, lasts = _since(vm.get(DISK_STAYS_KEY), now)
+    if lasts and not noted["reported"]:
+        logger.warning(
+            "The VM of job %s is gone and its disk was deleted with it, but the volume "
+            "claim agent-vm-%s-rootdisk is still there. The job cannot go on before it "
+            "is gone. An operator has to look at it",
+            job_id,
+            job_id,
+        )
+    return {
+        "retirement_last_result": DISK_STAYS_KEY,
+        DISK_STAYS_KEY: noted | {"reported": lasts},
+    }
 
 
 async def _recorded_silence(db: Any, job_id: str) -> dict[str, Any] | None:
@@ -698,7 +704,7 @@ async def take_over_unnamed_recycle(
     None: the record names it, or something may be left. Otherwise the identity to go
     on with, the permit, and whether an older version had begun it.
     """
-    if names_of(identity):
+    if identity.vm_uid is not None and identity.rootdisk_pvc_uid is not None:
         return None
     generation = identity.provision_generation
     if not await recovery_store.job_vm_processes_stopped(job_id, generation):

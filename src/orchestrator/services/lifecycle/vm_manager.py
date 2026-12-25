@@ -50,6 +50,7 @@ from orchestrator.services.job_vm_final_save import (
     failed_save,
     failed_waiting_save,
     failed_whole_save,
+    goes_with_a_found_disk,
     job_disk_decision,
     job_vm_is_saved,
     save_is_there,
@@ -72,10 +73,10 @@ from orchestrator.services.vm_provisioning_cleanup import (
     GUEST_SILENCE_KEY,
     NOT_ASKED_KEY,
     names_its_vm,
-    names_of,
+    note_that_a_disk_stays,
     take_over_unnamed_recycle,
-    warn_that_a_disk_stays,
 )
+from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
     CANCELLED_AGENT_WORKS_SQL,
     KEEPS_THAT_DELETE_ACCEPTS,
@@ -592,16 +593,19 @@ class VMInstanceManager:
             if takes_disk is False:
                 return "give_up"
             inst.metadata["disk_may_go_with_vm"] = True
+            found = inst.metadata.get("found_disk")
             await self._report_unsaved(
                 inst.bound_to,
-                "VM of ended job %s stays: its files could not be saved and "
+                "VM of ended job %s stays: "
                 + (
-                    "its disk would go with it. It is tried again; delete the Job "
-                    "to free the VM"
+                    goes_with_a_found_disk(found)
+                    if takes_disk and found
+                    else "its files could not be saved and its disk would go with it. "
+                    "It is tried again; delete the Job to free the VM"
                     if takes_disk
-                    else "nobody says whether its disk would go with it. It is "
-                    "tried again. If this lasts, the VM controller may be older "
-                    "than this orchestrator"
+                    else "its files could not be saved and nobody says whether its "
+                    "disk would go with it. It is tried again. If this lasts, the VM "
+                    "controller may be older than this orchestrator"
                 ),
                 claim=inst.metadata.get("claim_digest"),
                 reported=inst.metadata.get("unsaved_reported"),
@@ -1389,7 +1393,8 @@ class VMInstanceManager:
                 # Given up now. What was planned before was never sent: a purge
                 # that may not go on, or a keep that no Delete would accept.
                 left_open = None
-            if not purge_disk and self._is_ended_job(inst) and left_open != "keep":
+            ended_job_keep = not purge_disk and self._is_ended_job(inst)
+            if ended_job_keep and left_open != "keep":
                 cleanup = await self._admit_ended_job_keep(inst, identity, permit)
             else:
                 cleanup = await self._admit_destructive_cleanup(
@@ -1417,6 +1422,9 @@ class VMInstanceManager:
                         # keep records that itself, in _record_kept_disk.
                         **({} if purge_disk else {"record_deleted_status": False}),
                         **({"stop_without_guest": True} if stop_without_guest else {}),
+                        # An operator deleted the VM, as a Resume advises. See
+                        # ``_settle_open_recycle``.
+                        **({"disk_may_be_gone": True} if ended_job_keep else {}),
                         **vm_cleanup_kwargs(cleanup),
                     )
             if isinstance(
@@ -1464,14 +1472,19 @@ class VMInstanceManager:
         That was noted before the delete was sent. The next VM needs the name of
         the disk, so the clean-up stays open, and the next pass asks again.
         """
-        return (
-            owner_kind == "job"
-            and await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
-            is True
-            and not await self._provisioner.captured_vm_and_disk_are_gone(
-                owner_id, identity
-            )
-        )
+        if (
+            owner_kind != "job"
+            or await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
+            is not True
+            or await self._provisioner.captured_vm_and_disk_are_gone(owner_id, identity)
+        ):
+            return False
+        job = await self._db.get_job(owner_id) or {}
+        vm = as_object(as_object(job.get("context")).get("vm"))
+        note = note_that_a_disk_stays(owner_id, vm, now=time.time())
+        if any(vm.get(key) != value for key, value in note.items()):
+            await self._merge_vm_record(owner_kind, owner_id, identity, note)
+        return True
 
     async def _record_kept_disk(
         self,
@@ -1675,8 +1688,6 @@ class VMInstanceManager:
                             )
                         if taken is not None:
                             identity, cleanup, _old = taken
-                    if cleanup is not None and (named := names_of(identity)):
-                        await self._merge_vm_record("job", job_id, identity, named)
             if cleanup is None:
                 stuck = await self._close_recycle_of_an_earlier_vm(row, answered)
                 if stuck is None:
@@ -1817,13 +1828,6 @@ class VMInstanceManager:
             await self._merge_vm_record(
                 "job", row["owner_id"], identity, {"retirement_last_result": result}
             )
-        if (
-            result == DISK_STAYS_KEY
-            and row["lasts"]
-            and row["id"] not in self._reported_admissions
-        ):
-            self._reported_admissions.add(row["id"])
-            warn_that_a_disk_stays(row["owner_id"])
 
     async def _finish_open_delete(
         self,
@@ -1837,12 +1841,11 @@ class VMInstanceManager:
     ) -> bool:
         owner_kind, owner_id = row["owner_kind"], row["owner_id"]
         store = self._workspace_recovery_store
-        if owner_kind == "job":
-            from orchestrator.services.vm_workspace_recovery_store import (
-                prepare_vm_cleanup_resource,
-            )
+        from orchestrator.services.vm_workspace_recovery_store import (
+            prepare_vm_cleanup_resource,
+        )
 
-            await prepare_vm_cleanup_resource(store, cleanup)
+        await prepare_vm_cleanup_resource(store, cleanup)
         async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
             outcome = await self._provisioner.release_vm_captured(
                 owner_id,
@@ -1862,7 +1865,6 @@ class VMInstanceManager:
             if not purge_disk and await self._its_disk_stays(
                 owner_kind, owner_id, identity
             ):
-                await self._recycle_is_open(row, identity, DISK_STAYS_KEY)
                 return False
             disk_is_gone = (
                 disk_may_be_gone
@@ -2060,7 +2062,10 @@ class VMInstanceManager:
                           WHERE retained.owner_kind='job' AND retained.owner_id=jobs.id
                             AND retained.provision_generation::text=jobs.context->'vm'->>'provision_generation'
                             AND retained.pvc_uid::text=jobs.context->'vm'->>'rootdisk_pvc_uid'
-                            AND retained.storage_disposition='retention_unknown'
+                            -- A final review was approved, or the Job ended in
+                            -- its sleep: a person deletes that disk.
+                            AND (retained.storage_disposition='retention_unknown'
+                                OR retained.phase='superseded')
                             -- Not one that gave its VM back to the ordinary end.
                             AND NOT (retained.phase='superseded' AND retained.reason
                                 IS NOT DISTINCT FROM 'disk_goes_with_vm'))
@@ -2367,15 +2372,11 @@ class VMInstanceManager:
             bound = bind_vm_cleanup_permit(
                 cleanup, request_id=request_id, intent=resource_intent
             )
-            if owner_kind == "job":
-                from orchestrator.services.vm_workspace_recovery_store import (
-                    prepare_vm_cleanup_resource,
-                )
+            from orchestrator.services.vm_workspace_recovery_store import (
+                prepare_vm_cleanup_resource,
+            )
 
-                await prepare_vm_cleanup_resource(
-                    self._workspace_recovery_store,
-                    bound,
-                )
+            await prepare_vm_cleanup_resource(self._workspace_recovery_store, bound)
             return bound
         logger.info(
             "VM cleanup held for %s %s (%s)",
@@ -2584,11 +2585,13 @@ class VMInstanceManager:
 
     def _ended_job_state(self, context: dict[str, Any], others: Any) -> dict[str, Any]:
         """What the reaper must know about the files of an ended Job."""
+        vm = as_object(context.get("vm"))
         return {
             "disk_decision": job_disk_decision(
                 context, store_configured=self._store_configured(), others=others
             ),
             "disk_saved": job_vm_is_saved(context, others),
+            "found_disk": vm.get("rootdisk_pvc_uid") if was_only_found(vm) else None,
             "snapshot_attempts": save_tries(context),
             "save_retry_at": save_retry_at(context),
             "claim_digest": claim_digest(context),

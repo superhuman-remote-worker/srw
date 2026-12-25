@@ -485,6 +485,11 @@ async def test_leased_cancel_publishes_status_without_pruning_checkpoint():
             return None
         if normalized.startswith("SELECT recovery_id FROM vm_workspace_recovery_jobs"):
             return None
+        if normalized.startswith("SELECT status,context FROM jobs"):
+            return {"status": "cancelled", "context": {}}
+        if normalized.startswith("SELECT * FROM vm_idle_operations"):
+            # No VM of this Job is asleep: it has none.
+            return None
         if normalized.startswith("UPDATE jobs"):
             return {"id": UUID(JOB_ID)}
         raise AssertionError(normalized)
@@ -708,6 +713,7 @@ async def test_prepare_delete_fences_queue_before_job_and_strictly_prunes():
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
+    conn.fetchval = AsyncMock(return_value=False)
     conn.execute = AsyncMock()
     conn.fetch = AsyncMock(return_value=[])
     db = _db_with_conn(conn)
@@ -744,6 +750,7 @@ async def test_prepare_delete_prune_failure_retains_fenced_job_for_retry():
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
+    conn.fetchval = AsyncMock(return_value=False)
     conn.execute = AsyncMock()
     conn.fetch = AsyncMock(return_value=[])
     db = _db_with_conn(conn)
@@ -800,6 +807,11 @@ async def test_final_prepared_delete_removes_queue_and_job_atomically():
             # 0206 subagent children are ended before the jobs DELETE so the
             # cascade never trips the pinned delete authority on a live child.
             assert "kind = 'subagent'" in normalized
+            return "UPDATE 0"
+        if normalized.startswith("UPDATE vm_idle_operations"):
+            # Only what the review of a sleeping VM has decided. This Job has no VM.
+            assert "owner_kind='job' AND owner_id=$1" in normalized
+            assert "terminal_source_command_id IS NOT NULL" in normalized
             return "UPDATE 0"
         if normalized.startswith("DELETE FROM run_queue"):
             return "DELETE 1"
@@ -2072,17 +2084,31 @@ async def test_pinned_cancel_linearizer_has_terminal_status_parity_guard():
     conn.fetchrow = AsyncMock(
         side_effect=lambda sql, *_: {"context": {}} if "FROM jobs" in sql else None
     )
-    conn.fetchval = AsyncMock(return_value=False)
+    questions = []
+
+    async def fetchval(sql, *args):
+        if "SELECT 1 FROM jobs WHERE id=$1 AND execution_lane='pinned'" in sql:
+            questions.append((" ".join(sql.split()), *args))
+            return True
+        return False
+
+    conn.fetchval = AsyncMock(side_effect=fetchval)
     conn.execute.return_value = "UPDATE 0"
     db = _db_with_conn(conn)
 
     assert not await db.linearize_pinned_cancel(JOB_ID, expected_status="completed")
 
-    sql = " ".join(conn.execute.await_args.args[0].split())
-    assert "status::text = $2::text" in sql
-    assert "status NOT IN ('completed', 'cancelled')" in sql
-    assert "_completion_control_claim" not in sql
-    assert conn.execute.await_args.args[2] == "completed"
+    # Asked before anything of the Job is closed, and once more by the write.
+    [asked] = questions
+    written = conn.execute.await_args.args
+    for sql, _job_id, expected, *_ in (
+        asked,
+        (" ".join(written[0].split()), *written[1:]),
+    ):
+        assert "status::text=$2::text" in sql
+        assert "status NOT IN ('completed','cancelled')" in sql
+        assert "_completion_control_claim" not in sql
+        assert expected == "completed"
 
 
 @pytest.mark.asyncio
@@ -2110,7 +2136,16 @@ async def test_cancel_sql_names_control_marker_only_when_completion_flag_on():
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
-    conn.fetchval = AsyncMock(return_value=False)
+    questions = []
+
+    async def fetchval(sql, *_args):
+        if "SELECT 1 FROM jobs WHERE id=$1 AND execution_lane='pinned'" in sql:
+            questions.append(sql)
+            return True
+        return False
+
+    conn.fetchval = AsyncMock(side_effect=fetchval)
+    conn.fetch = AsyncMock(return_value=[])
     db = _db_with_conn(conn)
 
     assert not await db.linearize_pinned_cancel(
@@ -2120,6 +2155,8 @@ async def test_cancel_sql_names_control_marker_only_when_completion_flag_on():
     )
     pinned_sql = " ".join(conn.execute.await_args.args[0].split())
     assert "_completion_control_claim" in pinned_sql
+    # The same condition is asked before anything of the Job is closed.
+    assert len(questions) == 1 and "_completion_control_claim" in questions[0]
 
     assert await db.cancel_stateless_job(JOB_ID, completion_commands_enabled=True) == (
         False,

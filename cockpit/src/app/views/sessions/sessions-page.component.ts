@@ -160,6 +160,11 @@ const ENDING_POLL_MAX_MS = 15_000;
               @if (thread.vm_creation; as creation) {
                 @if (creation.wait) { <app-vm-creation-wait [creation]="creation" /> }
               }
+              @if (thread.status === 'ended' && thread.vm_files_not_saved) {
+                <div class="session-workspace-creation attention" data-testid="session-vm-files-not-saved">
+                  {{ 'sessions.vmFilesNotSaved' | transloco }}
+                </div>
+              }
               @if (thread.workspace_creation; as creation) {
                 <div class="session-workspace-creation" [class.attention]="creation.state === 'attention'" role="status">
                   {{ workspaceCreationMessageKey(creation) | transloco: workspaceCreationMessageParams(creation) }}

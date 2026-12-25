@@ -708,6 +708,14 @@ const CONFIG_UPDATE_ACK_TIMEOUT_MS = 30_000;
  */
 export type EndSessionOutcome = 'done' | 'kept' | 'retryable';
 
+/** What the End of a Session answers. */
+interface EndSessionAnswer {
+  status?: unknown;
+  retirement_disposition?: unknown;
+  vm_files_not_saved?: unknown;
+  lost_uploads?: unknown;
+}
+
 /** Outcome of one `updateConfig` request — resolved, never rejected, so a
  *  caller can always settle its own optimistic state. */
 export type ConfigUpdateOutcome =
@@ -1661,6 +1669,8 @@ export class PersistentChatService {
    *  or a release held. Null for any other Session (a VM Session has
    *  workspaceLifecycle). */
   readonly containerLifecycle = signal<WorkspaceLifecycleView | null>(null);
+  /** The Session has ended, and the files in its VM are gone (``Thread.vm_files_not_saved``). */
+  readonly vmFilesNotSaved = signal(false);
   readonly workspaceCreation = signal<WorkspaceCreationView | null>(null);
   /** The Session read's in-place upgrade state (stateless C1; C2 shares it).
    *  Unknown phases are carried through; only `failed` is acted on here. */
@@ -3667,6 +3677,7 @@ export class PersistentChatService {
       }
       this.workspaceLifecycle.set(thread.workspace_lifecycle ?? null);
       this.containerLifecycle.set(thread.container_lifecycle ?? null);
+      this.vmFilesNotSaved.set(!!thread.vm_files_not_saved);
       this.workspaceCreation.set(thread.workspace_creation ?? null);
       this.workspaceUpgrade.set(thread.workspace_upgrade ?? null);
       if (!lifecycleOnly || thread.status === 'suspended') {
@@ -6081,6 +6092,7 @@ export class PersistentChatService {
     this.threadStatus.set(null);
     this.workspaceLifecycle.set(null);
     this.containerLifecycle.set(null);
+    this.vmFilesNotSaved.set(false);
     this.workspaceCreation.set(null);
     this.workspaceUpgrade.set(null);
     this.workspaceUpgradeFailureAnnounced = null;
@@ -6282,7 +6294,7 @@ export class PersistentChatService {
     try {
       const qs = force ? '?force=true' : '';
       outcome = await firstValueFrom(
-        this.http.delete<{ status?: unknown; retirement_disposition?: unknown }>(
+        this.http.delete<EndSessionAnswer>(
           `${environment.apiUrl}/persistent/threads/${threadId}${qs}`,
         ),
       );
@@ -6340,11 +6352,7 @@ export class PersistentChatService {
     }
     if (!this._isCurrentConnect(threadId, generation)) return 'done';
     this.intentionalClose = false;
-    const body = outcome as {
-      status?: unknown;
-      retirement_disposition?: unknown;
-      lost_uploads?: unknown;
-    } | null;
+    const body = outcome as EndSessionAnswer | null;
     this.cloudUploadsLost.set(cloudUploadsFrom(body?.lost_uploads));
     this.cloudFilesPutAside.set([]);
     // The owner endpoint is asynchronous for a live pinned runtime: `ending`
@@ -6356,6 +6364,7 @@ export class PersistentChatService {
       this._retireEndingControl(threadId, body.retirement_disposition);
     } else if (body?.status === 'ended') {
       this.retirementDisposition.set('ended');
+      this.vmFilesNotSaved.set(!!body.vm_files_not_saved);
       this._retireTerminalControl(threadId);
     } else if (body?.status === 'suspended') {
       this._settleSuspendedControl(threadId);

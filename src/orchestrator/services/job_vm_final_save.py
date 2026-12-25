@@ -30,6 +30,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from orchestrator.services.ssh_helpers import orchestrator_can_reach
+from orchestrator.services.vm_provisioning_cleanup import (
+    DISK_STAYS_KEY,
+    note_that_a_disk_stays,
+)
 from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
     _REAPABLE_JOB_STATUSES,
@@ -528,7 +532,12 @@ async def save_is_there(
 
 
 async def admit_job_disk_purge(
-    recovery_store: Any, *, job_id: str, identity: Any, with_job: bool = False
+    recovery_store: Any,
+    *,
+    job_id: str,
+    identity: Any,
+    with_job: bool = False,
+    as_it_was: Any = None,
 ) -> tuple[Any, bool]:
     """Ask for the purge that a person's delete makes, saved or not.
 
@@ -539,7 +548,8 @@ async def admit_job_disk_purge(
 
     ``with_job``: the disk was kept and the Job is deleted too. One that waits is
     cancelled in the transaction that admits the purge. A refusal, and an error,
-    leaves it as it was, its conversation included.
+    leaves it as it was, its conversation included. ``as_it_was``: see
+    :func:`free_ended_job_vm`.
     """
     from orchestrator.services.vm_job_retained_disk_purge import (
         acquire_job_retained_disk_purge,
@@ -574,6 +584,8 @@ async def admit_job_disk_purge(
         await conn.fetchrow(
             "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", owner
         )
+        if as_it_was is not None:
+            await as_it_was.check(conn, identity.rootdisk_pvc_uid)
         kept_by = await conn.fetchval(
             "SELECT context->'vm'->>'provision_generation' FROM jobs WHERE id=$1 "
             "FOR UPDATE",
@@ -662,6 +674,15 @@ class FreedJobVM:
     disk_kept: bool = False
 
 
+def goes_with_a_found_disk(disk: str) -> str:
+    """Why the VM of an ended Job stays, when its disk would go with it and was only
+    found. A Delete of the Job is refused then."""
+    return (
+        f"it is on the disk {disk}, and no record says that this disk is of the job. "
+        "It would be deleted with the VM. Copy the files out and delete the VM"
+    )
+
+
 def say_that_a_disk_is_left(job_id: str, disk: Any) -> None:
     """One WARNING at the end of a Job with a disk that was only found."""
     logger.warning(
@@ -698,22 +719,50 @@ class _End:
             self.job_id, self.identity.provision_generation, dict(updates)
         )
 
-    async def admit(self, *, purge_disk: bool, by_person: bool = False) -> Any:
-        asked = {}
-        if not by_person:
-            asked = {
-                "ended_owner_only": True,
-                "purges_job_disk": purge_disk,
-                "store_configured": store_is_configured(self.snapshots),
-            }
-        return await acquire_vm_cleanup_permit(
-            self.recovery_store,
+    async def admit(
+        self, *, purge_disk: bool, by_person: bool = False, as_it_was: Any = None
+    ) -> Any:
+        asked = dict(
             owner_kind="job",
             owner_id=self.job_id,
             identity=self.identity,
             source="job_terminal_vm_release",
             purge_disk=purge_disk,
-            **asked,
+        )
+        if not by_person:
+            asked |= {
+                "ended_owner_only": True,
+                "purges_job_disk": purge_disk,
+                "store_configured": store_is_configured(self.snapshots),
+            }
+        if as_it_was is not None:
+            async with self.db.acquire() as conn, conn.transaction():
+                await as_it_was.check(conn, self.identity.rootdisk_pvc_uid)
+                permit = await acquire_vm_cleanup_permit(
+                    self.recovery_store, **asked, _conn=conn
+                )
+                if permit.allowed and by_person and purge_disk:
+                    # With the clean-up: only the note says that it is a Delete, and
+                    # so refuses a Resume.
+                    await self._note_the_delete(conn)
+            if permit.reason != "workspace_cleanup_already_admitted":
+                return permit
+            # One that an older version left is taken over in a transaction of its own.
+        return await acquire_vm_cleanup_permit(self.recovery_store, **asked)
+
+    async def _note_the_delete(self, conn: Any) -> None:
+        context = _object(
+            await conn.fetchval(
+                "SELECT context FROM jobs WHERE id=$1 FOR UPDATE", UUID(self.job_id)
+            )
+        )
+        await conn.execute(
+            "UPDATE jobs SET context=jsonb_set(context,'{vm,deleted_by_person}',"
+            "to_jsonb($2::text)),updated_at=CURRENT_TIMESTAMP "
+            "WHERE id=$1 AND context #>> '{vm,provision_generation}'=$3",
+            UUID(self.job_id),
+            claim_digest(context) or "none",
+            self.identity.provision_generation,
         )
 
     async def later(self, before: Mapping[str, Any], why: str) -> JobVMSaveDue:
@@ -767,11 +816,7 @@ class _End:
         if not unsaved_was_reported(context):
             # The reaper says the same of a pinned Job.
             if takes and (found := self.found_disk(context)):
-                why = (
-                    f"it is on the disk {found}, and no record says that this disk is "
-                    "of the job. It would be deleted with the VM. Copy the files out "
-                    "and delete the VM"
-                )
+                why = goes_with_a_found_disk(found)
             elif takes:
                 why = (
                     "its files could not be saved and its disk would go with it. It "
@@ -845,6 +890,7 @@ async def free_ended_job_vm(
     job_id: str,
     identity: Any,
     by_person: bool = False,
+    as_it_was: Any = None,
     keep_disk: bool = False,
 ) -> FreedJobVM:
     """Release the VM of an ended Job: save it, then purge its disk.
@@ -858,6 +904,9 @@ async def free_ended_job_vm(
 
     ``by_person``: a person deletes the Job for good, so nothing is saved, and a
     VM whose guest does not answer is stopped from outside.
+
+    ``as_it_was``: that Delete is refused when the Job was resumed since
+    (``job_vm_without_charge.AsItWas``).
 
     ``keep_disk``: another workspace of the Job is still to be saved. Its archive
     will replace the one of this VM, so the disk stays whatever was saved.
@@ -904,7 +953,9 @@ async def free_ended_job_vm(
             keep = keep_disk
             if not keep:
                 await end.save_is_there()
-    cleanup = await end.admit(purge_disk=not keep, by_person=by_person)
+    cleanup = await end.admit(
+        purge_disk=not keep, by_person=by_person, as_it_was=as_it_was
+    )
     if not cleanup.allowed and cleanup.reason == "disk_not_saved":
         keep = not await end.save()
         cleanup = await end.admit(purge_disk=not keep)
@@ -934,7 +985,8 @@ async def free_ended_job_vm(
     ):
         raise RuntimeError("terminal Job VM cleanup admission changed")
     if by_person and not keep:
-        # The background finishes this Delete if it is not done now.
+        # The background finishes this Delete if it is not done now. On the pinned lane
+        # the note is there already, except for a clean-up that was taken over.
         await end.note({"deleted_by_person": claim_digest(context) or "none"})
     return await _release_admitted_vm(
         end, cleanup, context, keep=keep, by_person=by_person, saved_elsewhere=keep_disk
@@ -963,6 +1015,9 @@ async def _release_admitted_vm(
             capture_snapshot=False,
             **({"stop_without_guest": True} if by_person or keep else {}),
             **({"record_deleted_status": False} if keep else {}),
+            # An operator who deletes such a VM, as the warning says, may delete the
+            # disk with it. No file of the Job was on it.
+            **({"disk_may_be_gone": True} if keep and end.found_disk(context) else {}),
             **vm_cleanup_kwargs(cleanup),
         )
         disposition = outcome.disposition
@@ -979,7 +1034,8 @@ async def _release_admitted_vm(
             ):
                 # That was noted before the delete was sent. The clean-up stays open
                 # until then: after a Resume the next VM needs the name of the disk.
-                return FreedJobVM("retry_pending", outcome)
+                await end.note(note_that_a_disk_stays(end.job_id, vm, now=time.time()))
+                return FreedJobVM(DISK_STAYS_KEY, outcome)
             claim = claim_digest(context)
             if not await end.note(
                 {

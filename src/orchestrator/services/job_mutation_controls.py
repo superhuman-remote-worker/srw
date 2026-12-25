@@ -33,10 +33,16 @@ from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
 )
-from orchestrator.services.job_delete_check import JobDeleteRefused
+from orchestrator.services.gitea import GIT_IS_AWAY, GIT_REFUSES
+from orchestrator.services.job_delete_check import JobDeleteRefused, editor_is_open
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
 from orchestrator.services.job_vm_final_save import JobVMCleanupStuck, JobVMSaveDue
+from orchestrator.services.vm_idle_lifecycle import (
+    JobVMStillStopping,
+    retained_terminal_rootdisk,
+)
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
+from orchestrator.services.vm_provisioning_cleanup import DISK_STAYS_KEY
 from orchestrator.services.vm_thread_legacy_absence import (
     VM_TAKES_DISK_ALONG_MESSAGE,
     FailedVMNotSettled,
@@ -105,6 +111,21 @@ _CHANGED_VOLUME_DELETE_MESSAGE = (
     "This job cannot be deleted yet: {why}. An administrator has to correct or "
     "delete that claim."
 )
+_GIT_KEEPS_THE_REPOSITORY = {
+    GIT_IS_AWAY: (
+        503,
+        "job_git_unreachable",
+        "Git can't be reached right now, so nothing of this job was deleted. Try again "
+        "in a moment.",
+    ),
+    GIT_REFUSES: (
+        409,
+        "job_git_needs_admin",
+        "Nothing of this job was deleted: SRW can't delete its Git repository. An "
+        "administrator has to correct that first; the log of the server names the "
+        "reason. Then delete the job again.",
+    ),
+}
 # What a Delete says as it is, also from its workspace step.
 _THIS_DELETE_STOPS = (JobCheckpointPruneNotReady, JobDeleteRefused, JobVMAuditNotReady)
 # The guest of the job's VM does not answer. The VM is stopped from outside,
@@ -459,8 +480,12 @@ class JobControlOperations:
                     # A completed exact parent may have survived a crash just
                     # before marker finalization. Never restart its teardown.
                     return 1
+                ended_asleep = marker is not None and await self._ended_asleep(
+                    job_id, fresh_context.get("vm")
+                )
                 if (
                     marker is not None
+                    and not ended_asleep
                     and fresh["status"] == "completed"
                     and fresh.get("execution_lane") == "pinned"
                     and isinstance(fresh_context.get("vm"), dict)
@@ -490,8 +515,11 @@ class JobControlOperations:
                         # Checkpoint pruning precedes workspace retirement.
                         await d.store.delete_checkpoint_thread(job_id)
                 await d.archive_and_cleanup_workspace(job_id)
-                if marker is not None and vm_was_only_wanted(fresh_context.get("vm")):
-                    # No clean-up of a VM will ever finish it: there was none.
+                if marker is not None and (
+                    ended_asleep or vm_was_only_wanted(fresh_context.get("vm"))
+                ):
+                    # No clean-up of a VM will ever finish it: there was none, or it
+                    # had stopped before the job ended.
                     return int(
                         await d.store.delete_job_context_keys(
                             job_id, ["_job_terminal_vm_cleanup"]
@@ -508,7 +536,7 @@ class JobControlOperations:
                 self._waiting_vm_cleanups.discard(job_id)
                 self._stuck_vm_cleanups.pop(job_id, None)
                 return 1
-        except (JobVMSaveDue, FailedVMNotSettled) as due:
+        except (JobVMSaveDue, FailedVMNotSettled, JobVMStillStopping) as due:
             d.logger.info("VM of ended job %s is kept: %s", job_id, due)
         except JobVMCleanupStuck as stuck:
             tries, _ = self._stuck_vm_cleanups.get(job_id, (0, 0.0))
@@ -527,6 +555,12 @@ class JobControlOperations:
                 pause // 60,
             )
         except Exception as exc:
+            if (
+                isinstance(exc, VMTeardownUnproven)
+                and exc.disposition == DISK_STAYS_KEY
+            ):
+                # The VM is gone. The log names its disk once (note_that_a_disk_stays).
+                return 0
             if not isinstance(exc, VMTeardownUnproven) or (
                 exc.wait_s is None and exc.by_hand is None
             ):
@@ -544,6 +578,20 @@ class JobControlOperations:
                 job_id,
             )
         return 0
+
+    async def _ended_asleep(self, job_id: str, vm: Any) -> bool:
+        """Whether the job ended in its sleep: no VM, and its disk is kept."""
+        store = self.dependencies.store
+        if not isinstance(vm, dict) or vm.get("status") != "deleted":
+            return False
+        if vm.get("rootdisk") != "kept" or not hasattr(store, "acquire"):
+            return False
+        return await retained_terminal_rootdisk(
+            store,
+            job_id=job_id,
+            generation=vm.get("provision_generation"),
+            pvc_uid=vm.get("rootdisk_pvc_uid"),
+        )
 
     async def authorize_delete(
         self, caller: dict[str, Any], job: dict[str, Any]
@@ -584,6 +632,58 @@ class JobControlOperations:
                 return False
             await asyncio.sleep(self.delete_teardown_poll_seconds)
 
+    async def _ask_git_first(self, job_id: str, job: Mapping[str, Any]) -> bool:
+        """Raises before anything is taken from a job whose repository could not go.
+
+        A repository that the row of the job names is only asked for. It goes where
+        the rest is given up: a step before that can still refuse, and the job goes on
+        with its history then. One that the row does not name holds nothing of the job
+        and goes now. The answer: whether there is a Git to delete the first one from.
+        """
+        d = self.dependencies
+        find = getattr(d.store, "job_repository_records", None)
+        found = await find(job_id) if find is not None else {}
+        name, unnamed = found.get("open"), found.get("unnamed")
+        if name is None or not unnamed:
+            named, unnamed = job.get("repo_name"), False
+            of_the_project = job.get("project_id") and named != f"job-{job_id[:8]}"
+            if (
+                not named
+                or of_the_project
+                or (job.get("parent_job_id") and job.get("branch_name"))
+            ):
+                # Only a branch goes, and the delete does not wait for that.
+                return True
+            if name is None and not getattr(d.gitea_client, "is_configured", True):
+                return False
+            name = named
+        why = None
+        for owner in found.get("owners") or ():
+            if owner != d.gitea_client.repository_owner:
+                d.logger.warning(
+                    "Repository %s of job %s belongs to the Git user %s, and SRW is %s "
+                    "there now",
+                    name,
+                    job_id,
+                    owner,
+                    d.gitea_client.repository_owner,
+                )
+                why = GIT_REFUSES
+        ask = getattr(d.gitea_client, "cannot_delete_repo", None)
+        if why is None and ask is not None:
+            why = await ask(name, intent_marker=found.get("marker"))
+        if why is None and unnamed:
+            gone = await d.revoke_and_delete_managed_repository(
+                d.store, d.gitea_client, name
+            )
+            why = None if gone else GIT_IS_AWAY
+        if why is None:
+            return True
+        status, code, message = _GIT_KEEPS_THE_REPOSITORY[why]
+        raise HTTPException(
+            status_code=status, detail={"code": code, "message": message}
+        )
+
     async def delete(
         self,
         job_id: str,
@@ -605,6 +705,10 @@ class JobControlOperations:
             ask = getattr(store, "refuse_a_delete_that_cannot_finish", None)
             if ask is not None:
                 await ask(job_id)
+            with_git = await self._ask_git_first(job_id, job)
+            free_vm = getattr(store, "free_job_vm_for_delete", None)
+            if free_vm is not None and await free_vm(job_id) is True:
+                job = dict(await store.get_job(job_id) or job)
             without_charge = getattr(d, "job_vm_without_charge", None)
             if without_charge is not None:
                 job = dict(await without_charge.begin(job) or job)
@@ -665,7 +769,11 @@ class JobControlOperations:
             has_vm = bool(job_context.get("vm"))
 
             async def retire_workspace_authority() -> None:
-                await d.archive_and_cleanup_workspace(job_id, by_person=True)
+                await d.archive_and_cleanup_workspace(
+                    job_id,
+                    by_person=True,
+                    **({"as_it_was": with_vm} if with_vm and not stateless else {}),
+                )
                 select_vm = getattr(
                     store, "quiesce_cancelled_stateless_vm_parent", None
                 )
@@ -776,7 +884,14 @@ class JobControlOperations:
 
             if d.snapshot_service.is_available:
                 try:
-                    await d.snapshot_service.delete_snapshot(job_id)
+                    if not await d.snapshot_service.delete_snapshot(job_id):
+                        d.logger.warning(
+                            "Not all snapshots of deleted job %s are gone from the "
+                            "store. The rest stays under jobs/%s/ until somebody "
+                            "deletes it there",
+                            job_id,
+                            job_id,
+                        )
                 except Exception as exc:
                     d.logger.warning(
                         "Snapshot cleanup failed for deleted job %s: %s", job_id, exc
@@ -799,7 +914,7 @@ class JobControlOperations:
             repo_name = job.get("repo_name")
             branch_name = job.get("branch_name")
             isolated_repo_name = f"job-{str(job.get('id') or job_id)[:8]}"
-            if repo_name or branch_name:
+            if with_git and (repo_name or branch_name):
                 if job.get("parent_job_id") and branch_name and repo_name:
                     if d.gitea_client.is_initialized:
                         await d.gitea_client.delete_branch(repo_name, branch_name)
@@ -1313,7 +1428,7 @@ class JobControlOperations:
                                     and not prior_completion_cleanup
                                 ):
                                     await self._archive_cancelled(job_id)
-                            except JobVMCleanupStuck:
+                            except (JobVMCleanupStuck, JobVMStillStopping):
                                 raise
                             except Exception as exc:
                                 d.logger.warning(
@@ -1328,7 +1443,7 @@ class JobControlOperations:
                                 ):
                                     return True
                                 settled = False
-            except FailedVMNotSettled as due:
+            except (FailedVMNotSettled, JobVMStillStopping) as due:
                 d.logger.info("Cancel of job %s is not settled: %s", job_id, due)
             except JobVMCleanupStuck:
                 raise
@@ -1351,18 +1466,16 @@ class JobControlOperations:
                 status_code=400,
                 detail="Job cannot be cancelled (already completed or cancelled)",
             )
-        # A CAS refusal may be a live access fence, or that access may already
-        # have closed. Neither makes this still-live Job a terminal owner.
-        active_access = await self.dependencies.store.has_active_job_workspace_access(
-            job_id
-        )
+        if await self.dependencies.store.job_editor_is_open(job_id):
+            refused = editor_is_open()
+            raise HTTPException(
+                status_code=409,
+                detail={"code": refused.code, "message": refused.message},
+            )
+        # The editor was closed meanwhile, or the Job has changed.
         raise HTTPException(
             status_code=409,
-            detail=(
-                "Close active workspace access, then retry cancellation"
-                if active_access
-                else "Job cancellation blocked because workspace state changed"
-            ),
+            detail="Job cancellation blocked because workspace state changed",
         )
 
     async def cancel(

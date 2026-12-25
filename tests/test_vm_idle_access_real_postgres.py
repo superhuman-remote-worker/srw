@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from uuid import UUID, uuid4
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -318,90 +319,88 @@ async def test_cancel_waiting_on_writer_owner_lock_sees_committed_lease(db, path
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "kind,claim",
-    [
-        ("ide", "tab"),
-        ("ide", "operation"),
-        ("ssh", "connection"),
-        ("sftp", "connection"),
-    ],
-)
-async def test_cancel_rejection_access_read_counts_all_exact_owner_live_leases(
-    db, kind, claim
-):
-    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
-    owner, _, identity = await seed_wait(db)
-    lease_id = uuid4()
-    await db.execute(
+async def _opened(db, owner, identity, kind, claim, *, owner_kind="job"):
+    return await db.fetchval(
         "INSERT INTO vm_idle_access_leases "
-        "(id,owner_kind,owner_id,provision_generation,vm_uid,kind,claimed_by,"
+        "(owner_kind,owner_id,provision_generation,vm_uid,kind,claimed_by,"
         "expires_at,max_expires_at) VALUES "
-        "($1,'job',$2,$3,$4,$5,$6,clock_timestamp()+interval '2 minutes',"
-        "clock_timestamp()+interval '1 hour')",
-        lease_id,
+        "($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '2 minutes',"
+        "clock_timestamp()+interval '1 hour') RETURNING id",
+        owner_kind,
         owner,
         UUID(identity["generation"]),
         UUID(identity["vm_uid"]),
         kind,
         f"{uuid4()}:{claim}:{uuid4()}",
     )
-    before = await db.fetchrow(
-        "SELECT * FROM vm_idle_access_leases WHERE id=$1", lease_id
-    )
-    assert await db.has_active_job_workspace_access(str(owner)) is True
-    assert await db.has_active_job_workspace_access(str(uuid4())) is False
-    assert (
-        await db.fetchrow("SELECT * FROM vm_idle_access_leases WHERE id=$1", lease_id)
-        == before
-    )
-    assert (
-        await db.fetchval("SELECT status::text FROM jobs WHERE id=$1", owner)
-        == "waiting_for_reply"
+
+
+async def _open(db, lease_id):
+    return await db.fetchval(
+        "SELECT closed_at IS NULL FROM vm_idle_access_leases WHERE id=$1", lease_id
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("inactive", ["expired", "closed", "thread_owner"])
-async def test_cancel_rejection_access_read_does_not_count_inactive_or_other_owner_kind(
-    db, inactive
-):
+@pytest.mark.parametrize("path", ["general", "stateless_queue"])
+async def test_cancel_closes_every_connection_of_its_job(db, path):
+    """And of nobody else: a Session can have the same VM record."""
     await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
     owner, _, identity = await seed_wait(db)
-    lease_id = uuid4()
+    mine = [
+        await _opened(db, owner, identity, kind, claim)
+        for kind, claim in (("ide", "tab"), ("ssh", "c"), ("sftp", "c"))
+    ]
+    others = [
+        await _opened(db, uuid4(), identity, "ide", "tab"),
+        await _opened(db, owner, identity, "ide", "tab", owner_kind="thread"),
+    ]
+
+    if path == "general":
+        assert await db.cancel_job(str(owner))
+    else:
+        assert (await db.cancel_stateless_job(str(owner)))[0]
+
+    assert [await _open(db, lease) for lease in mine] == [False] * 3
+    assert [await _open(db, lease) for lease in others] == [True] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_that_an_open_editor_refuses_closes_nothing(db):
+    """It is one operation of the IDE as long as it is connected."""
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, _, identity = await seed_wait(db)
+    tab = await _opened(db, owner, identity, "ide", "tab")
+    write = await _opened(db, owner, identity, "ide", "operation")
+
+    assert await db.cancel_stateless_job(str(owner)) == (False, False)
+    assert not await db.cancel_job(str(owner))
+    assert await _open(db, tab) and await _open(db, write)
+
+    assert await db.job_editor_is_open(str(owner))
+    assert not await db.job_editor_is_open(str(uuid4()))
+
+    # One that ran out is connected no more.
     await db.execute(
-        "INSERT INTO vm_idle_access_leases "
-        "(id,owner_kind,owner_id,provision_generation,vm_uid,kind,claimed_by,"
-        "expires_at,max_expires_at) VALUES "
-        "($1,$2,$3,$4,$5,'ide',$6,clock_timestamp()+interval '2 minutes',"
-        "clock_timestamp()+interval '1 hour')",
-        lease_id,
-        "thread" if inactive == "thread_owner" else "job",
-        owner,
-        UUID(identity["generation"]),
-        UUID(identity["vm_uid"]),
-        f"{uuid4()}:tab",
+        "UPDATE vm_idle_access_leases SET acquired_at=now()-interval '3 minutes',"
+        "expires_at=now()-interval '1 second' WHERE id=$1",
+        write,
     )
-    if inactive == "expired":
-        await db.execute(
-            "UPDATE vm_idle_access_leases SET acquired_at=clock_timestamp()-interval '3 minutes', "
-            "expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
-            lease_id,
-        )
-    elif inactive == "closed":
-        await db.execute(
-            "UPDATE vm_idle_access_leases SET closed_at=clock_timestamp() WHERE id=$1",
-            lease_id,
-        )
-    before = await db.fetchrow(
-        "SELECT * FROM vm_idle_access_leases WHERE id=$1", lease_id
-    )
-    assert await db.has_active_job_workspace_access(str(owner)) is False
-    assert (
-        await db.fetchrow("SELECT * FROM vm_idle_access_leases WHERE id=$1", lease_id)
-        == before
-    )
+    assert (await db.cancel_stateless_job(str(owner)))[0]
+    assert not await _open(db, tab) and not await _open(db, write)
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_does_not_close_the_connection_of_a_person(db):
+    """Only a person who ends the Job does. The deadline is asked for again."""
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, _, identity = await seed_wait(db)
+    tab = await _opened(db, owner, identity, "ide", "tab")
+
+    assert await db.cancel_stateless_job(
+        str(owner), expected_execution_deadline=datetime.now(timezone.utc)
+    ) == (False, False)
+    assert await _open(db, tab)
 
 
 @pytest.mark.asyncio

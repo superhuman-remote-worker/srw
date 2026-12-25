@@ -214,6 +214,19 @@ async def acquire_job_retained_disk_purge(
             pvc,
         )
         if final is None:
+            if await conn.fetchval(
+                "SELECT public.vm_job_creation_stop_evidence(request_id)->>'disk'"
+                "='retained' FROM vm_creation_retries WHERE owner_kind='job' "
+                "AND job_id=$1 AND provision_generation=$2 AND observed_vm_uid=$3 "
+                "AND observed_pvc_uid=$4",
+                owner,
+                generation,
+                vm_uid,
+                pvc,
+            ):
+                # Its last VM fell asleep, or never had a machine. That stop is
+                # proven too, and has no receipt that a typed purge could name.
+                return None
             return CleanupPermit(
                 allowed=False, reason="retained_disk_final_stop_unproven"
             )

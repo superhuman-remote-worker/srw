@@ -23,6 +23,7 @@ from orchestrator.services import job_vm_without_charge as without_charge
 from orchestrator.services import vm_thread_legacy_absence as legacy
 from orchestrator.services.job_controls import _TERMINAL_VM_APPROVAL_CONTEXT_SQL
 from orchestrator.services.job_vm_without_charge import JobVMWithoutCharge
+from orchestrator.services.vm_idle_access import VMIdleAccessStore
 from tests import test_job_vm_never_made_real_postgres as never_made
 from tests.test_ended_vm_job_release_real_postgres import Ending, _working_job
 from tests.test_job_end_saves_first_real_postgres import (
@@ -306,18 +307,35 @@ async def test_a_row_that_an_older_delete_left_behind_goes(
 # --- what is refused, and leaves the Job as it was ---------------------------
 
 
-async def _is_in_use(job, why):
+async def _is_open(job, claimed_by="tab", kind="ide"):
+    """Somebody is connected to its VM."""
     identity = job.controller.identity
+    await job.db.execute(
+        "INSERT INTO vm_idle_access_leases(owner_kind,owner_id,"
+        "provision_generation,vm_uid,kind,claimed_by,expires_at,max_expires_at) "
+        "VALUES('job',$1,$2,$3,$5,$4,clock_timestamp()+interval '1 hour',"
+        "clock_timestamp()+interval '2 hours')",
+        job.owner,
+        UUID(identity["generation"]),
+        UUID(identity["vm_uid"]),
+        claimed_by,
+        kind,
+    )
+
+
+async def _connections(job):
+    return await job.db.fetchval(
+        "SELECT count(*) FROM vm_idle_access_leases "
+        "WHERE owner_id=$1 AND closed_at IS NULL",
+        job.owner,
+    )
+
+
+async def _is_in_use(job, why):
     if why == "editor":
-        await job.db.execute(
-            "INSERT INTO vm_idle_access_leases(owner_kind,owner_id,"
-            "provision_generation,vm_uid,kind,claimed_by,expires_at,max_expires_at) "
-            "VALUES('job',$1,$2,$3,'ide','tab',clock_timestamp()+interval '1 hour',"
-            "clock_timestamp()+interval '2 hours')",
-            job.owner,
-            UUID(identity["generation"]),
-            UUID(identity["vm_uid"]),
-        )
+        # Connected, which is an operation of the IDE. Its tab stays open too.
+        await _is_open(job)
+        await _is_open(job, "tab:operation:socket")
     elif why == "agent":
         await job.db.execute(
             "INSERT INTO agents(config_name,hostname,status,current_job_id) "
@@ -349,9 +367,11 @@ async def test_a_vm_in_use_holds_the_delete(db, monkeypatch, tmp_path, lane, why
     await _is_in_use(job, why)
     before = await job.as_it_is()
 
-    assert await job.delete() == (503, "vm_in_use")
+    told = "job_editor_open" if why == "editor" else "vm_in_use"
+    assert await job.delete() == (503, told)
 
     assert await job.as_it_is() == before
+    assert await _connections(job) == (2 if why == "editor" else 0)
     monkeypatch.setattr(without_charge, "acquire_vm_cleanup_permit", REAL_PERMIT)
     await db.execute(
         "UPDATE vm_idle_access_leases SET acquired_at=now()-interval '2 hours',"
@@ -361,6 +381,99 @@ async def test_a_vm_in_use_holds_the_delete(db, monkeypatch, tmp_path, lane, why
 
     assert await job.delete() == DELETED
     await job.is_gone()
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_tab_without_a_connection_is_closed_before_the_vm_goes(
+    db, monkeypatch, tmp_path, lane
+):
+    job = await _job(db, monkeypatch, tmp_path, lane)
+    await job.ends("paused")
+    await _is_open(job)
+    ends, open_then = JobVMWithoutCharge.ends, []
+
+    async def first_step(*args):
+        open_then.append((job.controller.vm_present, await _connections(job)))
+        return await ends(*args)
+
+    monkeypatch.setattr(JobVMWithoutCharge, "ends", first_step)
+
+    assert await job.delete() == DELETED
+
+    assert open_then == [(True, 0)]
+    await job.is_gone()
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("end", ["cancel", "delete"])
+async def test_an_open_editor_holds_a_cancel_and_a_delete_and_both_say_so(
+    db, monkeypatch, tmp_path, end, lane
+):
+    """The socket of the editor is one operation of the IDE for as long as it is
+    connected (``ide_proxy_ws``). Nothing has to be written for that."""
+    job = await _job(db, monkeypatch, tmp_path, lane)
+    await job.ends("paused")
+    access, user = VMIdleAccessStore(db), str(uuid4())
+    of_the_job = {"owner_kind": "job", "owner_id": str(job.owner)}
+    # What the provisioner writes down when the VM is ready.
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{vm}',context->'vm'"
+        "||jsonb_build_object('status','ready','identity_authenticated',true,"
+        "'identity_provision_generation',context->'vm'->>'provision_generation',"
+        "'vmi_uid',gen_random_uuid(),'active_pod_uid',gen_random_uuid())) "
+        "WHERE id=$1",
+        job.owner,
+    )
+    tab = await access.acquire(**of_the_job, kind="ide", claimant=f"{user}:{uuid4()}")
+    before = await job.as_it_is()
+
+    async def cancel():
+        return await job.controls().cancel(str(job.owner), job=await job.row())
+
+    async with access.ide_operation(str(tab["id"]), **of_the_job, user_id=user):
+        with pytest.raises(HTTPException) as refused:
+            await cancel()
+        assert refused.value.status_code == 409
+        assert refused.value.detail == {
+            "code": "job_editor_open",
+            "message": "The editor of this job is open. Close it, then try again.",
+        }
+        assert await job.delete() == (503, "job_editor_open")
+        assert await job.as_it_is() == before
+        assert await _connections(job) == 2
+
+    # The person closed it. Its tab runs out later, and holds nothing.
+    assert await _connections(job) == 1
+    if end == "cancel":
+        assert (await cancel())["status"] == "cancelled"
+        assert await _connections(job) == 0
+        # The next sign of life of its agent: it works on nothing.
+        await db.execute(
+            "UPDATE agents SET current_job_id=NULL WHERE current_job_id=$1", job.owner
+        )
+    assert await job.delete() == DELETED
+    await job.is_gone()
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_cancel_that_comes_too_late_closes_nothing(
+    db, monkeypatch, tmp_path
+):
+    """The Job went on after the person had looked at it."""
+    job = await _job(db, monkeypatch, tmp_path, "pinned")
+    await job.ends("paused")
+    await _is_open(job)
+    before = await job.as_it_is()
+
+    assert not await db.linearize_pinned_cancel(
+        str(job.owner), expected_status="created"
+    )
+    assert await job.as_it_is() == before and await _connections(job) == 1
+
+    assert await db.linearize_pinned_cancel(str(job.owner), expected_status="paused")
+    assert await _connections(job) == 0
 
 
 # --- a VM that is still to be made, and the disk of the one before -----------
@@ -581,8 +694,8 @@ async def test_what_comes_between_the_question_and_the_first_step(
         await db.execute(
             "INSERT INTO vm_idle_access_leases(owner_kind,owner_id,"
             "provision_generation,vm_uid,kind,claimed_by,expires_at,max_expires_at) "
-            "VALUES('job',$1,$2,$2,'ide','tab',clock_timestamp()+interval '1 hour',"
-            "clock_timestamp()+interval '2 hours')",
+            "VALUES('job',$1,$2,$2,'ide','tab:operation:socket',"
+            "clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours')",
             UUID(job.owner),
             uuid4(),
         )
@@ -590,7 +703,7 @@ async def test_what_comes_between_the_question_and_the_first_step(
 
     monkeypatch.setattr(JobVMWithoutCharge, "_takes_over", opened_meanwhile)
 
-    assert await job.answer() == (503, "vm_in_use")
+    assert await job.answer() == (503, "job_editor_open")
 
     assert await job.as_it_is() == before
 

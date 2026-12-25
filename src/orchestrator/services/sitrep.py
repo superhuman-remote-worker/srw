@@ -441,6 +441,7 @@ async def _jobs_section(
                     "failed",
                     "cancelled",
                     "blocked_undelivered",
+                    "paused",
                 ):
                     line += f" | error: {_excerpt(error, 160)}"
                 elif error and status == "pending_review":

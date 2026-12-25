@@ -2450,6 +2450,11 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               <div class="resume-eyebrow">{{ 'chat.ended.eyebrow' | transloco }}</div>
               <h3 class="resume-title">{{ 'chat.ended.title' | transloco }}</h3>
               <p class="resume-text">{{ 'chat.ended.body' | transloco }}</p>
+              @if (chat.vmFilesNotSaved()) {
+                <p class="resume-text" data-testid="ended-vm-files-not-saved">
+                  {{ 'sessions.vmFilesNotSaved' | transloco }}
+                </p>
+              }
             </div>
             <div class="resume-actions">
               <app-button variant="primary"

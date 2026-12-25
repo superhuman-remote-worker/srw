@@ -54,6 +54,7 @@ from orchestrator.services.session_vm_disk_delete import (
     refuse_over_a_found_disk,
     vm_changed_meanwhile,
     wait_for_the_vm_of_a_found_disk,
+    wait_for_the_vm_of_a_wake,
 )
 from orchestrator.services.session_workspace_view import (
     REASON_VOLUME_REPLACED,
@@ -93,12 +94,17 @@ from orchestrator.services.job_vm_final_save import (
 from orchestrator.services.job_delete_check import (
     first_vm_is_given_up,
     has_no_charge,
+    vm_in_use,
     vm_was_never_sent_for,
 )
 from orchestrator.services.session_vm_final_save import (
+    SessionDiskStillGoes,
     SessionVMSaveDue,
+    a_person_ends_it,
     delete_the_archive_of_the_end,
+    accepted_deletes,
     give_the_files_up,
+    held_as,
     held_end,
     why_it_is_held,
 )
@@ -2717,6 +2723,7 @@ async def end_thread_flow(
     ahead_of_permanent_delete: bool = False,
     leave_another_claim: bool = False,
     abandon_uploads: bool = False,
+    by_a_person: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> dict[str, Any]:
     """Join an active Session creator before admitting a fresh physical End.
@@ -2732,6 +2739,8 @@ async def end_thread_flow(
     (account retirement, the detector's retry of one that has begun): a volume
     claim that has the Session's name but is not its own does not stop it. The
     claim stays either way.
+    ``by_a_person`` is for the End that its owner asks for, now or once more while it
+    is open (:func:`session_vm_final_save.how_it_may_stop`).
     """
     options = dict(
         permanent=permanent,
@@ -2753,6 +2762,7 @@ async def end_thread_flow(
         ahead_of_permanent_delete=ahead_of_permanent_delete,
         leave_another_claim=leave_another_claim,
         abandon_uploads=abandon_uploads,
+        by_a_person=by_a_person,
         dependencies=dependencies,
     )
     store = dependencies.store
@@ -2854,6 +2864,54 @@ async def end_thread_flow(
         raise session_workspace_lifecycle_busy() from exc
 
 
+def _end_is_open(thread: Mapping[str, Any] | None) -> bool:
+    """An End has begun and is not done. A Delete cannot take its place."""
+    thread = thread or {}
+    context = thread.get("runtime_retirement_context") or {}
+    if isinstance(context, str):
+        context = json.loads(context)
+    return (
+        thread.get("runtime_retirement_token") is not None
+        and not thread.get("runtime_retirement_permanent")
+        and context.get("settle_status") == "ended"
+    )
+
+
+def _end_was_left_in_its_sleep(thread: Mapping[str, Any] | None) -> bool:
+    """Before SRW could finish the End of a sleeping Session, it stayed open."""
+    return (thread or {}).get("status") == "suspended" and _end_is_open(thread)
+
+
+def _is_of_this_life(thread: Mapping[str, Any], life: str) -> None:
+    """A Delete is for the Session as it was when the Delete began. A Resume makes a
+    new life. An End of that one still saves its files, and nobody has deleted it."""
+    if str(thread.get("runtime_generation")) != life:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "pinned_runtime_identity_mismatch",
+                "message": "The session was not deleted: it was resumed in the "
+                "meantime. Delete it again if it should still go.",
+            },
+        )
+
+
+async def _delete_comes_after_its_end(store: Any, thread_id: str, life: str) -> bool:
+    """That End is authorized, so it is finished first. From now on it saves nothing,
+    and the detector goes on with both. False: there is no such End, or no VM."""
+    thread = await store.get_thread(thread_id)
+    if (
+        thread is None
+        or not _end_is_open(thread)
+        or thread.get("runtime_retirement_authorized_at") is None
+    ):
+        return False
+    _is_of_this_life(thread, life)
+    return await give_the_files_up(
+        store, thread, str(thread["runtime_retirement_token"]), then_delete=True
+    )
+
+
 async def _end_thread_flow_owned(
     thread_id: str,
     thread: dict[str, Any],
@@ -2877,6 +2935,7 @@ async def _end_thread_flow_owned(
     ahead_of_permanent_delete: bool = False,
     leave_another_claim: bool = False,
     abandon_uploads: bool = False,
+    by_a_person: bool = False,
     dependencies: ThreadRetirementDependencies,
     _workspace_lock_held: bool = False,
 ) -> dict[str, Any]:
@@ -2978,6 +3037,16 @@ async def _end_thread_flow_owned(
         await refuse_over_a_found_disk(
             thread_id, store=postgres_db, vm_provisioner=vm_provisioner
         )
+    if thread_metadata_object(thread).get("vm") and (
+        asks_for_the_disk
+        or not (permanent or stateless)
+        and settle_status == "ended"
+        and thread.get("runtime_retirement_token") is None
+    ):
+        # Before anything is written, too.
+        await wait_for_the_vm_of_a_wake(
+            thread_id, store=postgres_db, deleting=permanent
+        )
 
     async def _a_turn_runs() -> bool:
         return bool(
@@ -3005,9 +3074,14 @@ async def _end_thread_flow_owned(
     if permanent and not stateless:
         held = await postgres_db.get_thread(thread_id)
         if token := held_end(held):
-            # What an End has begun cannot become a Delete. So that End is finished
-            # first, without a save. The detector goes on with both.
-            await give_the_files_up(postgres_db, held, token, then_delete=True)
+            _is_of_this_life(
+                held, expected_runtime_generation or str(thread["runtime_generation"])
+            )
+        if token and await give_the_files_up(
+            postgres_db, held, token, then_delete=True
+        ):
+            # What an End or a sleep has begun cannot become a Delete. So that is
+            # finished first, without a save. The detector goes on with both.
             ended: dict[str, Any] = {}
             try:
                 ended = await _end_thread_flow_owned(
@@ -3015,18 +3089,55 @@ async def _end_thread_flow_owned(
                     held,
                     permanent=False,
                     force=True,
+                    settle_status=str(held_as(held)),
                     dependencies=dependencies,
                     _workspace_lock_held=_workspace_lock_held,
                 )
             except HTTPException as exc:
                 if exc.status_code != 503:
                     raise
-            if ended.get("status") != "ended":
+            if ended.get("status") != held_as(held):
                 return {
                     "status": "ending",
                     "retirement_disposition": "ended",
                     "retirement_permanent": True,
                 }
+            thread = await postgres_db.get_thread(thread_id)
+            if thread is None:
+                return {"status": "deleted"}
+            initial_status = thread.get("status")
+            # The Delete is for that Session. A Resume has made another one.
+            accepted = await accepted_deletes(postgres_db, thread_id)
+            if not accepted:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "pinned_runtime_identity_mismatch"},
+                )
+            expected_runtime_generation = accepted[0]["expected_runtime_generation"]
+            expected_agent_id = accepted[0]["expected_agent_id"]
+            expected_attach_token = accepted[0]["expected_attach_token"]
+    if (
+        (by_a_person or ahead_of_permanent_delete)
+        and settle_status == "ended"
+        and not stateless
+    ):
+        held = await postgres_db.get_thread(thread_id)
+        if held_as(held) == "suspended":
+            # A sleep that is held at its VM comes first. Whoever asks for the End is
+            # told what it waits for, and may let that VM go as at an End.
+            asleep = await _end_thread_flow_owned(
+                thread_id,
+                held,
+                permanent=False,
+                force=True,
+                settle_status="suspended",
+                ahead_of_permanent_delete=ahead_of_permanent_delete,
+                by_a_person=by_a_person,
+                dependencies=dependencies,
+                _workspace_lock_held=_workspace_lock_held,
+            )
+            if asleep.get("status") != "suspended":
+                return asleep
             thread = await postgres_db.get_thread(thread_id) or thread
             initial_status = thread.get("status")
     if (
@@ -3047,16 +3158,60 @@ async def _end_thread_flow_owned(
             ending=not ahead_of_permanent_delete,
         )
     if not stateless and permanent:
+        life = expected_runtime_generation or str(thread.get("runtime_generation"))
+        goes_on_later = {
+            "status": "ending",
+            "retirement_disposition": "ended",
+            "retirement_permanent": True,
+        }
         terminal_join = await postgres_db.reserve_pinned_thread_idle_terminal_end(
             thread_id,
         )
+        ends_first = terminal_join == "vm_is_starting"
+        if ends_first:
+            await wait_for_the_vm_of_a_wake(thread_id, store=postgres_db, deleting=True)
+        elif terminal_join == "held":
+            ends_first = _end_was_left_in_its_sleep(
+                await postgres_db.get_thread(thread_id)
+            )
+        if ends_first:
+            # The next VM runs and is not ready, or an End was begun and left. The End
+            # goes first: it stops the VM and keeps the disk, which this Delete takes.
+            try:
+                await _end_thread_flow_owned(
+                    thread_id,
+                    await postgres_db.get_thread(thread_id) or thread,
+                    permanent=False,
+                    force=True,
+                    dependencies=dependencies,
+                    _workspace_lock_held=_workspace_lock_held,
+                )
+            except HTTPException:
+                # It waits for a save, for example, that this Delete makes needless.
+                if not await _delete_comes_after_its_end(postgres_db, thread_id, life):
+                    raise
+                return goes_on_later
+            thread = await postgres_db.get_thread(thread_id)
+            if thread is None:
+                return {"status": "deleted"}
+            _is_of_this_life(thread, life)
+            if thread.get("status") == "ended":
+                # A Resume from here on makes a Session that nobody deleted.
+                initial_status = "ended"
+                expected_runtime_generation = str(thread["runtime_generation"])
+                expected_agent_id = str(thread.get("agent_id") or "")
+                expected_attach_token = str(thread.get("runtime_attach_token") or "")
+                terminal_join = (
+                    await postgres_db.reserve_pinned_thread_idle_terminal_end(thread_id)
+                )
+            else:
+                terminal_join = "held"
         if terminal_join == "waiting_for_release":
-            return {
-                "status": "ending",
-                "retirement_disposition": "ended",
-                "retirement_permanent": True,
-            }
+            return goes_on_later
         if terminal_join in {"wake_won", "held"}:
+            # Somebody else can be at that End just now, such as the detector.
+            if await _delete_comes_after_its_end(postgres_db, thread_id, life):
+                return goes_on_later
             raise HTTPException(
                 status_code=409,
                 detail={"code": "pinned_idle_terminal_join_held"},
@@ -3272,6 +3427,8 @@ async def _end_thread_flow_owned(
             return {"status": "deleted"}
         if state == "settled" and not permanent:
             return {"status": settle_status}
+        if retirement.get("reason") == "session_vm_is_starting":
+            await wait_for_the_vm_of_a_wake(thread_id, store=postgres_db)
         if state != "pending":
             raise HTTPException(
                 status_code=409,
@@ -3307,6 +3464,9 @@ async def _end_thread_flow_owned(
             )
         require_physical_agent_stop = idle_stop is not None
         already_authorized = retirement.get("authorized_at") is not None
+        if by_a_person and thread_metadata_object(thread).get("vm"):
+            # Before the lock: the detector may be at work on this End just now.
+            await a_person_ends_it(postgres_db, thread_id, str(retirement["token"]))
 
         async def _abort_hidden_preflight() -> str:
             """Resolve this request's pre-authorization marker exactly.
@@ -3941,9 +4101,15 @@ async def _end_thread_flow_owned(
                     },
                 ) from exc
             except Exception as exc:
-                logger.exception(
-                    "Pinned retirement remains retryable for thread %s", thread_id
-                )
+                if isinstance(exc, SessionDiskStillGoes):
+                    logger.info(
+                        "Session %s has ended when the disk of its VM is gone",
+                        thread_id,
+                    )
+                else:
+                    logger.exception(
+                        "Pinned retirement remains retryable for thread %s", thread_id
+                    )
                 raise HTTPException(
                     status_code=503,
                     detail={
@@ -4326,12 +4492,13 @@ async def _release_job_vm(
     raw_context: Any,
     *,
     by_person: bool,
+    as_it_was: Any = None,
     keep_disk: bool,
     dependencies: ThreadRetirementDependencies,
 ) -> list[str]:
     """Release the VM of an ended Job, and its disk under the Job's policy.
 
-    ``keep_disk``: see ``free_ended_job_vm``.
+    ``keep_disk`` and ``as_it_was``: see ``free_ended_job_vm``.
     """
     entity_id = str(job["id"])
     postgres_db = dependencies.store
@@ -4340,6 +4507,21 @@ async def _release_job_vm(
     _get_vm_context = dependencies.get_vm_context
     _vm_needs_release = dependencies.vm_needs_release
     actions: list[str] = []
+    files_are_gone = False
+
+    sleeps = getattr(postgres_db, "job_vm_sleep_is_open", None)
+    if (
+        isinstance(raw_context, dict)
+        and raw_context.get("vm")
+        and sleeps is not None
+        and await sleeps(entity_id) is True
+    ):
+        # Its sleep has the VM: it still stops, or its start is given back.
+        if by_person:
+            raise vm_in_use("sleep")
+        from orchestrator.services.vm_idle_lifecycle import JobVMStillStopping
+
+        raise JobVMStillStopping("it still stops or starts for the sleep of the job")
 
     settled = await job_without_failed_vm(
         job, store=postgres_db, vm_provisioner=vm_provisioner
@@ -4506,10 +4688,12 @@ async def _release_job_vm(
                     job_id=entity_id,
                     identity=teardown_identity,
                     by_person=by_person,
+                    as_it_was=as_it_was,
                     keep_disk=keep_disk,
                 )
                 if freed.disposition != "completed":
                     raise VMTeardownUnproven(freed.disposition, freed.outcome)
+                files_are_gone = not freed.disk_kept
                 actions.append(
                     "vm compute released; rootdisk retained"
                     if freed.disk_kept
@@ -4526,6 +4710,7 @@ async def _release_job_vm(
                     by_person=by_person,
                     dependencies=dependencies,
                 )
+                files_are_gone = retaining is None
                 actions.append(
                     "vm compute released; rootdisk retained"
                     if retaining is not None
@@ -4623,7 +4808,11 @@ async def _release_job_vm(
         ):
             identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
             permit, retained = await admit_job_disk_purge(
-                recovery_store, job_id=entity_id, identity=identity, with_job=True
+                recovery_store,
+                job_id=entity_id,
+                identity=identity,
+                with_job=True,
+                as_it_was=as_it_was,
             )
             if not permit.allowed:
                 raise RuntimeError("kept Job VM rootdisk purge remains held")
@@ -4644,9 +4833,14 @@ async def _release_job_vm(
             # Its VM is gone and its files are given up, so it must not start
             # again. PostgreSQL also lets the row go only then. The Delete prunes
             # the checkpoints itself, when all of the workspace is gone.
-            # False: somebody else has ended it meanwhile.
+            # False: somebody else has ended it meanwhile. A Resume that came after
+            # this clean-up took the files is too late: the Job would go on without
+            # them, and nobody would be told.
             await postgres_db.cancel_job(
-                entity_id, prune_checkpoints=False, for_delete=True
+                entity_id,
+                prune_checkpoints=False,
+                for_delete=True,
+                as_it_was=None if files_are_gone else as_it_was,
             )
     return actions
 
@@ -4776,6 +4970,7 @@ async def archive_and_cleanup_workspace(
     job_id: str,
     *,
     by_person: bool = False,
+    as_it_was: Any = None,
     dependencies: ThreadRetirementDependencies,
 ) -> list[str]:
     """Retire a Job's workspace compute under its admitted storage policy.
@@ -4796,6 +4991,8 @@ async def archive_and_cleanup_workspace(
         job_id: Job UUID.
         by_person: A person deletes the Job for good. A VM whose guest does not
             answer is then stopped from outside, and no save holds the Job.
+        as_it_was: That Delete is refused when the Job was resumed since
+            (``job_vm_without_charge.AsItWas``).
 
     Returns:
         List of action descriptions for logging.
@@ -4837,6 +5034,7 @@ async def archive_and_cleanup_workspace(
             {**job, "id": job_id},
             raw_context,
             by_person=by_person,
+            as_it_was=as_it_was,
             # The archive of a container that is still to be saved will replace
             # the one of the VM.
             keep_disk=(bool(failures) or KEPT_ACTION in actions) and not by_person,
@@ -4977,10 +5175,13 @@ class ThreadRetirementOperations:
     dependencies: ThreadRetirementDependencies
 
     async def archive_and_cleanup_workspace(
-        self, job_id: str, *, by_person: bool = False
+        self, job_id: str, *, by_person: bool = False, as_it_was: Any = None
     ) -> list[str]:
         return await archive_and_cleanup_workspace(
-            job_id, by_person=by_person, dependencies=self.dependencies
+            job_id,
+            by_person=by_person,
+            as_it_was=as_it_was,
+            dependencies=self.dependencies,
         )
 
     async def suspend_thread_resources(self, thread_id: str) -> None:

@@ -50,6 +50,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     JOB_WITHOUT_CHARGE_SQL,
     acquire_vm_cleanup_permit,
 )
+from shared.operator_pause_hold import LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY
 from shared.pinned_vm_creation_retirement import failed_vm_generation
 
 logger = logging.getLogger(__name__)
@@ -140,14 +141,24 @@ def _given_up(generation: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
     return change
 
 
+#: What a Resume writes of a Job that is ``paused`` before and after it: its text, the
+#: pause that it ends, or what the Job had stopped for.
+_A_RESUME_WRITES = (
+    "queued_feedback",
+    LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    "last_freeze_data",
+)
+
+
 def _was_resumed(before: Mapping[str, Any], now: Mapping[str, Any]) -> bool:
-    """Whether somebody has asked the Job to go on since the Delete read it."""
+    """Whether somebody has asked the Job to go on since the Delete read it. A Job that
+    waited for nobody and is resumed without a text shows no difference."""
     if now["status"] in _ENDED_JOB_STATUSES:
         return False
-    text = "queued_feedback"
-    return now["status"] != before["status"] or as_object(now["context"]).get(
-        text
-    ) != as_object(before.get("context")).get(text)
+    was, is_now = as_object(before.get("context")), as_object(now["context"])
+    return now["status"] != before["status"] or any(
+        is_now.get(key) != was.get(key) for key in _A_RESUME_WRITES
+    )
 
 
 def _put_back(disk: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
@@ -180,6 +191,29 @@ async def _lock(conn: Any, job_id: UUID, *disks: Any) -> None:
     keys += [f"workspace-recovery-pvc:{disk}" for disk in disks if disk]
     for key in keys:
         await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", key)
+
+
+@dataclass(frozen=True, slots=True)
+class AsItWas:
+    """A pinned Job as its Delete goes by it, for each transaction that takes its VM
+    or its disk, or ends it."""
+
+    job: Mapping[str, Any]
+
+    async def check(self, conn: Any, disk: str | None = None) -> None:
+        """Refuse when the Job was resumed since. Until the caller commits it cannot
+        be, and then the Delete's clean-up refuses a Resume."""
+        job_id = UUID(str(self.job["id"]))
+        await _lock(conn, job_id, disk)
+        await conn.fetchrow(
+            "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", job_id
+        )
+        now = await conn.fetchrow(
+            "SELECT status::text AS status,context FROM jobs WHERE id=$1 FOR UPDATE",
+            job_id,
+        )
+        if now is not None and _was_resumed(self.job, now):
+            raise job_running()
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +352,13 @@ class JobVMWithoutCharge:
                 job_id, "its VM is gone, and something of its machine is still there"
             )
         if seen["going"] and not seen["machine"]:
-            raise _unknown(job_id, "its disk is being deleted and is still there")
+            # Mostly for a moment. One that stays is held in Kubernetes, and only an
+            # administrator can look at it.
+            raise _unknown(
+                job_id,
+                f"its disk agent-vm-{job_id}-rootdisk is being deleted and is still "
+                "there",
+            )
         if disk and not seen["ours"] and not (seen["machine"] and never_made):
             # With a late VM on it, the proof that comes next decides.
             if not seen["maker_known"]:
@@ -408,34 +448,37 @@ class JobVMWithoutCharge:
             f"at it and delete it{also}. Then delete the job again.",
         )
 
-    async def ends(self, job: Mapping[str, Any]) -> EndsWithItsVM | None:
+    async def ends(self, job: Mapping[str, Any]) -> EndsWithItsVM | AsItWas | None:
         """End a waiting Job before anything of it is taken.
 
         On the shared pool that is one step with the admission of its clean-up,
         and this is what the caller needs for it. The clean-up of a pinned Job
         ends the Job itself, and one that has no VM left is ended here. A Job that
         was resumed since the Delete began is refused: what comes next would take it
-        for the one that waited.
+        for the one that waited. The clean-up of a pinned Job asks that again
+        (:class:`AsItWas`), also that of one with a charge.
         """
-        vm = as_object(as_object(job.get("context")).get("vm"))
+        as_it_was = AsItWas(job)
+        context = as_object(job.get("context"))
+        vm = as_object(context.get("vm"))
         running = vm_needs_release(vm)
         cleans_up = running or vm.get("rootdisk") == "kept"
         pinned = job.get("execution_lane") != "stateless"
         ended_elsewhere = cleans_up if pinned else not cleans_up
         if not await self._is_one(job):
-            return None
+            return as_it_was if pinned and vm_records(context) else None
         job_id = str(job["id"])
         now = await self.db.get_job(job_id)
         if now is not None and _was_resumed(job, now):
             raise job_running()
         if job.get("status") in _ENDED_JOB_STATUSES or ended_elsewhere:
-            return None
+            return as_it_was if pinned else None
         if pinned:
             if not await self.db.cancel_job(
-                job_id, prune_checkpoints=False, for_delete=True
+                job_id, prune_checkpoints=False, for_delete=True, as_it_was=as_it_was
             ):
                 raise vm_in_use("the job goes on")
-            return None
+            return AsItWas({**job, "status": "cancelled"})
         try:
             identity = await self.provisioner.capture_vm_teardown_identity(job_id)
         except Exception as exc:
@@ -554,6 +597,7 @@ async def evidence_on_conn(
 
 
 __all__ = [
+    "AsItWas",
     "EndsWithItsVM",
     "JobVMWithoutCharge",
     "evidence_on_conn",

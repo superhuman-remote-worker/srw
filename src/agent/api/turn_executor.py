@@ -158,7 +158,11 @@ from shared.subagent_lifecycle import SubagentLifecycleError
 from shared.runtime.core.context_entries import is_context_entry
 from shared.runtime.core.message_markers import CORRECTION_ID_KEY
 from shared.runtime.core.workspace_backend import WorkspaceUnavailableError
-from shared.worker_errors import worker_error_cause, worker_workspace_exhaustion_cause
+from shared.worker_errors import (
+    WORKSPACE_UNAVAILABLE,
+    worker_error_cause,
+    worker_workspace_exhaustion_cause,
+)
 from shared.workspace_recovery import (
     WorkspaceRecoveryCode,
     WorkspaceRecoveryDisposition,
@@ -2209,8 +2213,12 @@ class StatelessTurnExecutor:
                             {"type": exc.code.value}
                             if isinstance(exc, ClaimBundleError)
                             and isinstance(exc.code, WorkspaceRecoveryCode)
-                            else {"type": "workspace_unavailable"}
+                            else {"type": WORKSPACE_UNAVAILABLE}
                             if isinstance(exc, WorkspaceUnavailableError)
+                            or (
+                                isinstance(exc, ClaimBundleError)
+                                and exc.workspace_unavailable
+                            )
                             else None
                         ),
                     ),

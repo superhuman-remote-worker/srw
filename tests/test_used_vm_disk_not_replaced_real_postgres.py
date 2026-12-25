@@ -22,6 +22,7 @@ import pytest
 
 from orchestrator.services import vm_thread_legacy_absence as legacy
 from orchestrator.services.dispatch_guards import vm_provisioning_decision
+from orchestrator.services.vm_kept_disk import KeptDiskNotThere
 from orchestrator.services.vm_rootdisk_use import of_the_vm_before
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests.test_job_vm_final_save_real_postgres import _delete_by_person
@@ -142,6 +143,10 @@ class Cluster(Namespace):
 class Hosting(Installation):
     """The installation, with starts. ``kind`` and ``owner`` have one VM disk."""
 
+    #: What happens in the cluster once SRW has seen the kept disk there, before the
+    #: controller gets the next creation. Nobody asks for the disk again in between.
+    meanwhile = None
+
     def __init__(self, db, monkeypatch, kind, owner, pvc_uid=None):
         super().__init__(db, monkeypatch)
         self.kind, self.owner = kind, str(owner)
@@ -163,6 +168,9 @@ class Hosting(Installation):
     async def _controller_answers(self, request):
         if request.method != "POST":
             return await super()._controller_answers(request)
+        if self.meanwhile is not None:
+            happens, self.meanwhile = self.meanwhile, None
+            happens()
         self.requests.append("POST")
         answer = await self.controller.http_create(
             SimpleNamespace(json=AsyncMock(return_value=json.loads(request.content)))
@@ -548,14 +556,21 @@ async def test_a_failed_import_is_still_made_anew(db, monkeypatch, kind):
 @BOTH
 async def test_files_put_back_under_a_failed_disk_stay(db, monkeypatch, kind):
     """The volume of a clone was lost, and an operator put its files back in a new
-    claim. That one carries no mark of CDI, and no record knows it."""
+    claim. That one carries no mark of CDI, and no record knows it. Before the
+    creation SRW refuses it: ``test_missing_vm_disk_real_postgres``."""
     hosting = await _owner(db, monkeypatch, kind)
-    hosting.cluster.put_claim_back(hosting.owner)
-    hosting.cluster.disk_reads(hosting.owner, "Failed", "Bound")
-    files = hosting.disk_uid
+    first = hosting.disk_uid
+
+    def files_are_put_back():
+        hosting.cluster.put_claim_back(hosting.owner)
+        hosting.cluster.disk_reads(hosting.owner, "Failed", "Bound")
+
+    hosting.meanwhile = files_are_put_back
 
     assert not await hosting.start()
 
+    files = hosting.disk_uid
+    assert files not in {None, first}
     _is_refused(hosting, await hosting.record(), files)
 
 
@@ -564,12 +579,24 @@ async def test_files_put_back_under_a_failed_disk_stay(db, monkeypatch, kind):
 async def test_a_claim_that_was_put_back_is_no_new_disk(db, monkeypatch, kind):
     """Its DataVolume is new, and names the creation of today."""
     hosting = await _owner(db, monkeypatch, kind)
-    del hosting.cluster.objects["datavolumes", f"agent-vm-{hosting.owner}-rootdisk"]
-    hosting.cluster.put_claim_back(hosting.owner)
+    first = hosting.disk_uid
+
+    def files_are_put_back():
+        volume = f"agent-vm-{hosting.owner}-rootdisk"
+        del hosting.cluster.objects["datavolumes", volume]
+        hosting.cluster.put_claim_back(hosting.owner)
+
+    hosting.meanwhile = files_are_put_back
+
+    if kind == "job":
+        # Its VM is made too, and the Job waits for a person.
+        with pytest.raises(KeptDiskNotThere):
+            await hosting.start()
+    else:
+        assert await hosting.start()
+
     files = hosting.disk_uid
-
-    assert await hosting.start()
-
+    assert files not in {None, first}
     vm = await hosting.record()
     assert vm["rootdisk_pvc_uid"] == hosting.disk_uid == files
     # Somebody put it there, so it is never made anew, and it is not the owner's.

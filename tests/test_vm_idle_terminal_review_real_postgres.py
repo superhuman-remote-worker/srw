@@ -421,10 +421,12 @@ async def test_approval_joins_existing_release_without_wake(
         request=None,
     )
     assert result["status"] == "approved"
-    operation = await store.get_open_for_owner(str(owner))
-    assert operation["id"] == original["id"]
+    operation = await store.get_operation(str(original["id"]))
     assert operation["terminal_source_command_id"] == command_id
-    assert operation["phase"] == state
+    # Asleep there is nothing left to do: it ends with the approval.
+    assert operation["phase"] == ("superseded" if state == "suspended" else "releasing")
+    assert (operation["closed_at"] is not None) == (state == "suspended")
+    assert result["cleanup_pending"] == (state == "releasing")
     assert not operation["wake_requested"] and not operation["wake_execution_requested"]
 
 
@@ -755,8 +757,15 @@ async def test_terminal_release_requires_process_zero_and_exact_physical_stop(
         str(operation["id"]), evidence={**evidence, "vm_absent": False}
     )
     assert await store.complete_release(str(operation["id"]), evidence=evidence)
-    stopped = await store.get_open_for_owner(str(owner))
-    assert stopped["phase"] == "suspended" and not stopped["wake_requested"]
+    # The Job has ended, so its sleep is over with the proof, and its disk is kept.
+    assert await store.get_open_for_owner(str(owner)) is None
+    stopped = await store.get_operation(str(operation["id"]))
+    assert stopped["phase"] == "superseded" and not stopped["wake_requested"]
+    vm = json.loads(await db.fetchval("SELECT context FROM jobs WHERE id=$1", owner))[
+        "vm"
+    ]
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    assert vm["rootdisk_pvc_uid"] == identity["pvc_uid"]
     assert not await store.finish_wake(str(operation["id"]))
 
 

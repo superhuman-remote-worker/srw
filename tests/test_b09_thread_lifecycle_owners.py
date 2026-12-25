@@ -105,13 +105,11 @@ def _end_marker_app(
     calls: list[tuple] = []
     store = _MarkerStore(calls, fail=fail)
 
-    async def end(thread_id, thread, *, permanent, force, abandon_uploads):
+    async def end(thread_id, thread, *, permanent, force, abandon_uploads, **options):
         # Only a person's forced End gives up files that are not uploaded.
         assert abandon_uploads is force
         calls.append(("end", thread_id))
-        return await end_thread_flow(
-            thread_id, thread, permanent=permanent, force=force
-        )
+        return await end_thread_flow(thread_id, thread, **options)
 
     app = FastAPI()
     app.include_router(routes.router)
@@ -149,7 +147,33 @@ def test_the_owners_end_is_marked_before_the_retirement_and_a_delete_is_not() ->
         client.delete("/api/persistent/threads/t2", params={"permanent": True})
         assert calls == [("end", "t2")]
 
-    assert flow.await_args_list[0].kwargs == {"permanent": False, "force": False}
+    assert [call.kwargs for call in flow.await_args_list] == [
+        {"permanent": False, "force": False, "by_a_person": True},
+        {"permanent": True, "force": False},
+    ]
+
+
+@pytest.mark.parametrize("read", ["lost", "saved", "fails"])
+def test_the_answer_of_an_end_says_that_nothing_was_saved(read) -> None:
+    app, _calls, store = _end_marker_app(AsyncMock(return_value={"status": "ended"}))
+    held = {"lets_go": "no_store", "runtime_generation": "g1"}
+    row = {
+        "status": "ended",
+        "runtime_generation": "g1",
+        "metadata": {"vm_end": {"held_end": held if read == "lost" else {}}},
+    }
+    store.get_thread = AsyncMock(
+        return_value=row, side_effect=RuntimeError("gone") if read == "fails" else None
+    )
+
+    with TestClient(app) as client:
+        answer = client.delete("/api/persistent/threads/t1").json()
+
+    assert answer.pop("status") == "ended"
+    if read == "lost":
+        assert answer.pop("vm_files_not_saved") == "no_snapshot_store"
+        assert "no snapshot store" in answer.pop("message")
+    assert answer == {}
 
 
 _TURN_IN_FLIGHT = {
@@ -164,6 +188,7 @@ _STATELESS_BUSY = {"code": "stateless_end_busy", "state": "busy", "reason": "lea
     [
         (409, _TURN_IN_FLIGHT),
         (409, _STATELESS_BUSY),
+        (409, {"code": "session_vm_is_starting"}),
         (409, {"code": "vm_stop_needs_help"}),
         (503, {"code": "vm_check_failed"}),
     ],
@@ -172,9 +197,9 @@ def test_an_end_refused_before_it_starts_takes_its_own_marker_back(
     status, detail
 ) -> None:
     """A 409 turn in flight (the Cockpit then asks, and the owner may decline),
-    a busy stateless unit, or a VM whose disk is not the session's or cannot be
-    asked about: End never began, so an idle end later must not pass for the
-    owner's. The route removes the value it wrote and answers the refusal
+    a busy stateless unit, a VM whose disk is not the session's or cannot be asked
+    about, or one that a wake still waits for: End never began, so an idle end later
+    must not pass for the owner's. The route removes the value it wrote and answers the refusal
     unchanged."""
     flow = AsyncMock(side_effect=HTTPException(status_code=status, detail=detail))
     app, calls, store = _end_marker_app(flow)
@@ -276,7 +301,7 @@ def test_a_refused_end_never_takes_back_a_later_ends_marker() -> None:
     value, so the later End's marker stays."""
     app_holder: dict[str, _MarkerStore] = {}
 
-    async def refused_after_a_later_end(thread_id, thread, *, permanent, force):
+    async def refused_after_a_later_end(thread_id, thread, **_options):
         await app_holder["store"].mark_thread_ended_by_user(thread_id)
         raise HTTPException(status_code=409, detail=_TURN_IN_FLIGHT)
 

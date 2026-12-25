@@ -30,7 +30,10 @@ from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services.completion_teardown_replay import (
     legacy_completion_cleanup_identity,
 )
-from orchestrator.services.vm_provisioner import VMTeardownIdentity
+from orchestrator.services.vm_provisioner import (
+    VMTeardownIdentity,
+    VMTeardownUnproven,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
     acquire_vm_cleanup_permit,
@@ -779,6 +782,26 @@ async def test_a_claim_that_may_have_led_to_something_stays(
     assert not permit.allowed
     assert WHY[what] in permit.held_by
     assert await _open_admissions(db, job.owner) == [(BROAD, None)]
+
+
+@pytest.mark.asyncio
+async def test_the_minute_pass_logs_no_error_for_a_disk_that_stays(
+    db, monkeypatch, tmp_path, caplog
+):
+    """The VM is gone, and Kubernetes still deletes its disk. The log names a disk
+    that does not go once, where that is found."""
+    job = await _ending(db, monkeypatch, tmp_path, "stateless")
+    await job.end_without_teardown()
+    await _minutes_pass(db, job.owner)
+    controls = job.controls()
+    archive = AsyncMock(side_effect=VMTeardownUnproven("disk_stays"))
+    controls.dependencies.archive_and_cleanup_workspace = archive
+    caplog.clear()
+
+    assert await controls.reconcile_terminal_vm_cleanups() == 0
+
+    archive.assert_awaited_once()
+    assert not [r for r in caplog.records if str(job.owner) in r.getMessage()]
 
 
 class Clock:

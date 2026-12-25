@@ -107,6 +107,20 @@ def _record(row):
     return result
 
 
+def leaves_a_kept_disk_unnamed(row) -> bool:
+    """Whether the end of this creation would take the only name of a kept disk.
+
+    The next VM of a Session that slept was to start on its disk. Its record took the
+    place of the sleeping VM's, and goes with the creation. Then no End, Resume or
+    Delete would find that disk. A Resume keeps the name in a row of its own.
+    """
+    return (
+        row["owner_kind"] == "thread"
+        and row["thread_wake_operation_id"] is not None
+        and row["expected_pvc_uid"] is not None
+    )
+
+
 def _creation_intent(row):
     """Complete immutable source-specific identity, including explicit new disk."""
     if row["owner_kind"] == "thread":
@@ -2198,6 +2212,9 @@ class VMCreationRetryStore:
                             "settled": False,
                             "reason": "creation_source_unresolved",
                         }
+                if leaves_a_kept_disk_unnamed(row):
+                    # The End stays open: better than a disk that nobody names.
+                    return {"settled": False, "reason": "creation_keeps_a_disk"}
                 if row["creation_admission_id"]:
                     permit = await conn.fetchrow(
                         "SELECT * FROM vm_workspace_cleanup_admissions WHERE id=$1",

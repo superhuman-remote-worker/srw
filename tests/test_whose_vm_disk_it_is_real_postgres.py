@@ -22,11 +22,16 @@ import pytest
 from kubernetes.client.exceptions import ApiException
 
 from orchestrator.security.vm_guest import VmGuestIdentity
+from orchestrator.services import job_vm_final_save
 from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services.job_vm_without_charge import JobVMWithoutCharge
+from orchestrator.services.lifecycle.reconciler import InstanceLifecycleReconciler
+from orchestrator.services.lifecycle.vm_manager import VMInstanceManager
 from orchestrator.services.vm_guest_events import record_register
 from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY, names_the_disk
+from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
 from tests import test_job_vm_never_made_real_postgres as never_made
+from tests.test_job_end_saves_first_real_postgres import _long_ago, _minutes_pass
 from tests.test_session_delete_default_installation_real_postgres import KubeVirt
 from tests.test_session_delete_leaves_a_found_disk_real_postgres import (
     _with_a_found_disk,
@@ -181,6 +186,16 @@ class OnNodes(Waiting):
             UUID(self.owner),
             float(SETTLE_S),
         )
+        # And until the background looks at an ended Job of the shared pool again.
+        await _long_ago(self.db, UUID(self.owner))
+
+    def operator_deletes_the_vm(self, *, and_leaves_its_disk):
+        """``kubectl delete vm``, or the same with ``--cascade=orphan``."""
+        if and_leaves_its_disk:
+            del self.cluster.objects["datavolumes", self.claim]["metadata"][
+                "ownerReferences"
+            ]
+        self.cluster.operator_deletes_vm(self.owner)
 
     async def deletes(self, tries=6):
         """The Delete, again and again. What it answered before it was done."""
@@ -421,10 +436,13 @@ async def test_an_answer_that_was_lost_is_made_good_by_the_next_look(
 @pytest.mark.asyncio
 @LANES
 @INSTALLATION
-@pytest.mark.parametrize("vm", ["there", "gone"])
-async def test_a_disk_that_is_being_deleted_is_waited_for(db, made, lane, lasting, vm):
+@pytest.mark.parametrize("vm", ["there", "gone", "gone_and_the_volume_too"])
+async def test_a_disk_that_is_being_deleted_is_waited_for(
+    db, made, caplog, lane, lasting, vm
+):
     """An administrator has deleted somebody's files. While something still uses the
-    claim it stays. If that is the VM, the Delete stops it."""
+    claim it stays. If that is the VM, the Delete stops it. A claim whose DataVolume
+    is gone already gets its own mark a moment later."""
     job = await made(lane, lasting)
     if vm == "there":
         job.files_are_put_there()
@@ -438,14 +456,20 @@ async def test_a_disk_that_is_being_deleted_is_waited_for(db, made, lane, lastin
     claim = job.cluster.objects["pvc", job.claim]
     if vm == "there":
         job.cluster._delete("datavolumes", job.claim)
-    else:
+    elif vm == "gone":
         claim["metadata"]["deletionTimestamp"] = "2026-12-24T09:00:00Z"
-    assert claim["metadata"]["deletionTimestamp"] and job.disk_uid is not None
+    else:
+        job.cluster._is_owned(claim, str(uuid4()))
+    going = bool(claim["metadata"].get("deletionTimestamp"))
+    assert going is (vm != "gone_and_the_volume_too") and job.disk_uid is not None
 
-    if vm == "gone":
+    if vm != "there":
         for _ in range(2):
             assert await job.answer() == NOT_KNOWN
             assert await job.as_it_is() == before
+        # A claim that never goes needs an administrator, who has to find it.
+        assert f"its disk {job.claim} is being deleted" in caplog.text
+        claim["metadata"]["deletionTimestamp"] = "2026-12-24T09:00:00Z"
     assert all(status == 503 for status, _code in await job.deletes())
 
 
@@ -515,6 +539,298 @@ async def test_a_resume_just_before_the_clean_up_wins(
     assert (job.disk_uid, job.vm_there) == (disk, True)
     assert not await job.open_clean_ups()
     assert await checkpoint_row_counts(db, UUID(job.owner)) != (0, 0, 0)
+
+
+async def _with(job, left):
+    """What is left of its last VM."""
+    if left == "vm":
+        return await job.gets_a_vm()
+    context = await job.context()
+    context["vm"] = context.pop("last_vm")
+    assert (context["vm"]["rootdisk"] == "kept") is (left == "disk")
+    await job.db.execute("UPDATE jobs SET context=$1::jsonb", json.dumps(context))
+    return job.disk_uid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("left", "lasting", "status", "moment"),
+    [
+        (left, lasting, status, moment)
+        for left, lasting in (
+            ("vm", True),
+            ("vm", False),
+            ("disk", True),
+            ("nothing", False),
+        )
+        for status in ("failed", "paused")
+        for moment in ("first", "last")
+        # That one has ended, and there is nothing to clean up.
+        if (left, status, moment) != ("nothing", "failed", "last")
+    ],
+)
+async def test_a_resume_while_a_pinned_job_is_cleaned_up_wins(
+    db, made, monkeypatch, left, lasting, status, moment
+):
+    """``last``: when all that the clean-up goes by has been read."""
+    job = await made("pinned", lasting, before="nothing" if left == "vm" else "a_disk")
+    disk = await _with(job, left)
+    await db.execute("UPDATE jobs SET status=$1::text", status)
+    resumes = []
+
+    def after_a_resume(then):
+        async def call(*args, **kwargs):
+            if not resumes:
+                text = {"queued_feedback": "one more page"}
+                resumes.append(await db.queue_job_for_resume(job.owner, text))
+            return await then(*args, **kwargs)
+
+        return call
+
+    with monkeypatch.context() as now:
+        if moment == "first":
+            controls = job.controls()
+            work = controls.dependencies
+            work.archive_and_cleanup_workspace = after_a_resume(
+                work.archive_and_cleanup_workspace
+            )
+            now.setattr(job, "controls", lambda: controls)
+        else:
+            on, name = (
+                (db, "cancel_job")
+                if left == "nothing"
+                else (job.provisioner, "capture_vm_teardown_identity")
+            )
+            now.setattr(on, name, after_a_resume(getattr(on, name)))
+        answer = await job.answer()
+
+    assert resumes == [True]
+    assert answer == (409, "job_running")
+    assert await job.status() == "paused"
+    assert (await job.context())["queued_feedback"] == "one more page"
+    assert (job.disk_uid, job.vm_there) == (disk, left == "vm")
+    assert not await job.open_clean_ups()
+    assert await checkpoint_row_counts(db, UUID(job.owner)) != (0, 0, 0)
+
+
+@pytest.mark.asyncio
+@INSTALLATION
+@pytest.mark.parametrize("why", ["a_person", "the_job_itself"])
+async def test_a_resume_without_a_text_wins_too(db, made, monkeypatch, lasting, why):
+    """The Job was ``paused`` before and is after it, by a person or by itself."""
+    job = await made("pinned", lasting)
+    disk = await job.gets_a_vm()
+    await db.execute("UPDATE jobs SET status='paused'")
+    lifts = {}
+    if why == "a_person":
+        hold = {"version": 1, "source": "public_pause", "hold_id": str(uuid4())}
+        await db.execute(
+            "UPDATE jobs SET context=context||jsonb_build_object("
+            "'_operator_pause_hold',$1::jsonb)",
+            json.dumps(hold),
+        )
+        lifts = {"lift_operator_pause_hold": hold["hold_id"]}
+    else:
+        await db.execute('UPDATE jobs SET freeze_data=\'{"summary":"a question"}\'')
+    begin = JobVMWithoutCharge.begin
+
+    async def and_a_resume(self, row):
+        result = await begin(self, row)
+        assert await db.queue_job_for_resume(job.owner, {}, **lifts)
+        return result
+
+    with monkeypatch.context() as now:
+        now.setattr(JobVMWithoutCharge, "begin", and_a_resume)
+        assert await job.answer() == (409, "job_running")
+
+    assert await job.status() == "paused"
+    assert (job.disk_uid, job.vm_there) == (disk, True)
+    assert not await job.open_clean_ups()
+
+
+@pytest.mark.asyncio
+@INSTALLATION
+@pytest.mark.parametrize("status", ["paused", "failed"])
+@pytest.mark.parametrize("guest", ["answers", "silent"])
+async def test_a_resume_is_refused_once_the_delete_has_the_vm(
+    db, made, tmp_path, lasting, status, guest
+):
+    """Its disk goes with that clean-up, and only the VM's record can finish it."""
+    job = await made("pinned", lasting)
+    await job.gets_a_vm()
+    if guest == "answers":
+        await job.its_vm_was_reached()
+    await db.execute("UPDATE jobs SET status=$1::text", status)
+    assert (await job.answer())[0] == 503
+    assert "job_terminal_vm_release" in await job.open_clean_ups()
+    before = await job.as_it_is()
+
+    answered, detail = await job.resume(tmp_path)
+
+    assert (answered, detail["code"]) == (409, "job_disk_being_deleted")
+    text = {"queued_feedback": "one more page"}
+    assert not await db.queue_job_for_resume(job.owner, text)
+    assert not await db.shed_workspace_context(job.owner, "vm")
+    assert await job.as_it_is() == before
+    await job.deletes()
+
+
+@pytest.mark.asyncio
+@INSTALLATION
+@pytest.mark.parametrize("status", ["paused", "failed"])
+async def test_no_resume_comes_between_the_clean_up_and_its_note(
+    db, made, monkeypatch, lasting, status
+):
+    """The clean-up of a Delete has the source of a Job's own end. The note tells
+    them apart, so it is there from the same moment."""
+    job = await made("pinned", lasting)
+    await job.gets_a_vm()
+    await job.its_vm_was_reached()
+    await db.execute("UPDATE jobs SET status=$1::text", status)
+    admit, resumes = job_vm_final_save._End.admit, []
+
+    async def and_a_resume(self, **asked):
+        permit = await admit(self, **asked)
+        text = {"queued_feedback": "one more page"}
+        resumes.append(await db.queue_job_for_resume(job.owner, text))
+        return permit
+
+    monkeypatch.setattr(job_vm_final_save._End, "admit", and_a_resume)
+
+    await job.deletes()
+
+    assert resumes and not any(resumes)
+
+
+@pytest.mark.asyncio
+@INSTALLATION
+@pytest.mark.parametrize("guest", ["answers", "silent"])
+async def test_a_resume_after_the_disk_has_gone_does_not_keep_the_job(
+    db, made, monkeypatch, lasting, guest
+):
+    """It would go on without its files, and nobody would be told."""
+    job = await made("pinned", lasting)
+    await job.gets_a_vm()
+    if guest == "answers":
+        await job.its_vm_was_reached()
+    await db.execute("UPDATE jobs SET status='paused'")
+    cancel, resumes = db.cancel_job, []
+
+    async def after_a_resume(*args, **kwargs):
+        assert not job.vm_there and job.disk_uid is None
+        text = {"queued_feedback": "one more page"}
+        resumes.append(await db.queue_job_for_resume(job.owner, text))
+        return await cancel(*args, **kwargs)
+
+    monkeypatch.setattr(db, "cancel_job", after_a_resume)
+
+    assert all(status == 503 for status, _code in await job.deletes())
+
+    assert resumes == [True]
+
+
+# --- a Resume beside a VM that was never ready -------------------------------
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("commands", [False, True])
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [("paused", "job_vm_not_ready"), ("failed", "job_vm_still_there")],
+)
+async def test_a_resume_beside_a_vm_that_was_never_ready_says_what_to_do(
+    db, made, tmp_path, lane, commands, status, code
+):
+    job = await made(lane, False)
+    job.commands = commands
+    await job.gets_a_vm()
+    await db.execute("UPDATE jobs SET status=$1::text", status)
+    before = await job.as_it_is()
+
+    answered, detail = await job.resume(tmp_path)
+
+    assert (answered, detail["code"]) == (409, code)
+    assert await job.as_it_is() == before
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("disk", ["goes_with_the_vm", "is_left", "outlives_every_vm"])
+async def test_a_cancelled_job_on_a_found_disk_is_resumed_after_all(
+    db, made, tmp_path, caplog, lane, disk
+):
+    """The whole way out that the WARNING and the Resume name. Where a VM owns its
+    disk Kubernetes deletes both, so the files have to be copied out before."""
+    job = await made(lane, disk == "outlives_every_vm")
+    files = job.files_are_put_there()
+    assert await job.gets_a_vm() == files
+    await db.execute("UPDATE jobs SET status='paused'")
+    caplog.clear()
+    await job.cancel()
+    await job.minutes()
+
+    if disk != "outlives_every_vm":
+        assert job.vm_there and job.disk_uid == files
+        assert len(_named(caplog, files)) == 1
+        answered, detail = await job.resume(tmp_path)
+        assert (answered, detail["code"]) == (409, "job_vm_still_there")
+        job.operator_deletes_the_vm(and_leaves_its_disk=disk == "is_left")
+        await job.minutes()
+
+    assert not job.vm_there and not await job.open_clean_ups()
+    assert job.disk_uid == (None if disk == "goes_with_the_vm" else files)
+    assert await job.resume(tmp_path) == (200, "queued")
+    assert "vm" not in await job.context()
+    assert await job.gets_a_vm() == job.disk_uid is not None
+    assert (job.disk_uid == files) is (disk != "goes_with_the_vm")
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+@pytest.mark.parametrize("given_up", ["after_the_end", "while_it_waited"])
+async def test_an_ended_job_is_resumed_after_an_operator_deleted_its_vm(
+    db, made, tmp_path, lane, status, given_up
+):
+    """The same way out, for a Job whose own disk goes with its VM."""
+    job = await made(lane, False)
+    manager = VMInstanceManager(
+        job.provisioner,
+        None,
+        None,
+        db,
+        workspace_recovery_store=VMWorkspaceRecoveryStore(db),
+    )
+    reaper = InstanceLifecycleReconciler([manager])
+
+    async def minutes():
+        for _ in range(8):
+            await job.background()
+            await reaper.tick()
+            await _minutes_pass(db, UUID(job.owner))
+            await job.time_passes()
+
+    disk = await job.gets_a_vm()
+    await db.execute("UPDATE jobs SET status='paused'")
+    if given_up == "while_it_waited":
+        await minutes()
+    if status == "cancelled":
+        await job.cancel()
+    else:
+        await db.execute(
+            "UPDATE jobs SET status='failed',completed_at=now()-interval '1 hour'"
+        )
+    await minutes()
+    assert job.vm_there and job.disk_uid == disk
+    assert (await job.resume(tmp_path))[0] == 409
+
+    job.operator_deletes_the_vm(and_leaves_its_disk=False)
+    await minutes()
+
+    assert not await job.open_clean_ups() and job.disk_uid is None
+    assert await job.resume(tmp_path) == (200, "queued")
+    assert await job.gets_a_vm() == job.disk_uid not in {None, disk}
 
 
 # --- Cancel ------------------------------------------------------------------

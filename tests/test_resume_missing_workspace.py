@@ -292,6 +292,7 @@ class TestResumeJobOnAgentRefusesWorkspacelessJob:
             job_id=job["id"],
             source="git",
             disk=None,
+            saved_copy=False,
         )
         assert [
             record.getMessage()

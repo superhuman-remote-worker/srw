@@ -16,6 +16,10 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
+from orchestrator.database.postgres import (
+    _LEASE_RECOVERY_CONTEXT_KEY,
+    LEASE_RECOVERY_UNCHANGED_LIMIT,
+)
 from orchestrator.schemas.job_runtime import JobStartRequest
 from orchestrator.security.access import (
     externalize_gitea_url,
@@ -333,6 +337,44 @@ class JobDeliveryOperations:
         await initiate_pause(job, dependencies=self.dependencies)
 
 
+async def _hold_a_workspace_that_stays_away(
+    job: dict[str, Any],
+    agent_id: str,
+    reason: WorkspaceRuntimeAuthorityError,
+    *,
+    dependencies: JobDeliveryDependencies,
+) -> None:
+    """Hold a claimed Job whose workspace was refused in the last round too.
+
+    A refused claim runs out and the Job is claimed again, so a workspace that
+    is away for a moment costs nothing. The lease recovery would park the Job
+    after the last round as a livelock, which says nothing of the workspace.
+    It is held for a Resume instead, and nothing is deleted.
+    """
+    context = job.get("context") or {}
+    if isinstance(context, str):
+        context = json.loads(context)
+    rounds = (context.get(_LEASE_RECOVERY_CONTEXT_KEY) or {}).get(
+        "unchanged_recoveries"
+    )
+    if int(rounds or 0) + 1 < LEASE_RECOVERY_UNCHANGED_LIMIT:
+        return
+    held = await dependencies.store.hold_unavailable_workspace_recovery(
+        str(job["id"]),
+        expected_workspace=dependencies.get_container_context(job),
+        expected_agent_id=agent_id,
+        error_detail=str(reason),
+        answers=False,
+    )
+    if held is not None:
+        dependencies.logger.warning(
+            "Job %s is held for a Resume: its workspace was refused in %s rounds (%s)",
+            job["id"],
+            LEASE_RECOVERY_UNCHANGED_LIMIT,
+            reason,
+        )
+
+
 async def dispatch_job_to_agent(
     job: dict[str, Any], agent: dict[str, Any], *, dependencies: JobDeliveryDependencies
 ) -> bool:
@@ -387,6 +429,9 @@ async def dispatch_job_to_agent(
             "Dispatch: refusing unattested Kubernetes workspace for job %s (%s)",
             job_id,
             exc,
+        )
+        await _hold_a_workspace_that_stays_away(
+            job, agent_id, exc, dependencies=dependencies
         )
         return False
 
@@ -754,6 +799,9 @@ async def resume_job_on_agent(
             "Resume dispatch: refusing unattested Kubernetes workspace for job %s (%s)",
             job_id,
             exc,
+        )
+        await _hold_a_workspace_that_stays_away(
+            job, agent_id, exc, dependencies=dependencies
         )
         return False
 
