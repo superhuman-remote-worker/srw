@@ -16,6 +16,7 @@ from uuid import uuid4
 import pytest
 
 import tests.test_vm_resource_job_runtime_real_postgres as job_runtime
+from orchestrator.services.vm_creation_resume import resume_pending_creation
 from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
 from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 from orchestrator.services.vm_resource_waiter_maintenance import (
@@ -23,6 +24,7 @@ from orchestrator.services.vm_resource_waiter_maintenance import (
 )
 from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
 from shared.vm_creation_issuance import canonical_configuration_digest
+from shared.vm_creation_retry import canonical_request_digest
 from tests.test_job_vm_final_save_real_postgres import (
     _all_admissions,
     _background,
@@ -73,6 +75,8 @@ VM_NOT_CHECKED = (503, "vm_check_failed")
 RECOVERY_PAUSED = (409, "vm_recovery_paused")
 DELETE_VM_LEFT = (409, "job_vm_delete_left_open")
 IS_GIVEN_UP = (503, "job_cancelled_vm_not_given_up")
+VM_NOT_MADE = (409, "job_vm_not_made")
+CREATION_STOPPED = (409, "job_vm_creation_stopped")
 SWITCH = pytest.mark.parametrize("switch", ["false", "true"])
 
 
@@ -625,8 +629,6 @@ async def _waits_for_its_first_vm(db, monkeypatch, lane):
         await db.fetchval("SELECT context FROM jobs WHERE id=$1", owner)
     )
     request = {**retry["canonical_request"], "network_tier": " restricted "}
-    from shared.vm_creation_retry import canonical_request_digest
-
     context["vm"].update(
         status="waiting_creation_configuration",
         provision_attempts=0,
@@ -768,12 +770,15 @@ async def _is_now(db, owner, status):
 
 
 @pytest.mark.asyncio
+@SWITCH
 @UNSENT
 async def test_without_room_admission_a_first_vm_cannot_be_given_up(
-    db, monkeypatch, status
+    db, monkeypatch, status, switch
 ):
     """PostgreSQL knows "it was never asked for" only from a VM that waited for room.
-    A click would cancel the Job, and no later one would end it."""
+    A click would cancel the Job, and no later one would end it. Without the switch
+    no Delete ends either when it has its VM, so that is no way out."""
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", switch)
     owner, person, _maintenance = await _waits_for_its_first_vm(
         db, monkeypatch, "stateless"
     )
@@ -781,7 +786,8 @@ async def test_without_room_admission_a_first_vm_cannot_be_given_up(
     monkeypatch.delenv("VM_RESOURCE_ADMISSION_CONFIG")
     await _is_now(db, owner, status)
 
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    way_out = switch == "true" and status != "cancelled"
+    await person.is_refused(VM_NOT_MADE if way_out else VM_NEEDS_AN_UPDATE)
 
 
 @pytest.mark.asyncio
@@ -857,7 +863,51 @@ async def test_a_first_vm_that_has_its_room_is_waited_for(
 async def test_a_first_vm_whose_creation_has_stopped_is_not_waited_for(
     db, monkeypatch, admitted, lane
 ):
-    """No pass goes on with it, so "in a minute" would be said for good."""
+    """No pass goes on with it, so "in a minute" would be said for good. A Resume
+    does."""
+    owner, person, _maintenance = await _its_creation_has_stopped(
+        db, monkeypatch, lane, admitted=admitted
+    )
+
+    await person.is_refused(CREATION_STOPPED)
+
+    assert await resume_pending_creation(db, job_id=str(owner))
+    assert await person.click() == IN_USE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admitted", [False, True])
+@pytest.mark.parametrize(
+    "why", ["the_reason", "it_was_cancelled", "no_retries", "no_vm_is_given_back"]
+)
+async def test_a_stopped_creation_names_no_resume_that_leads_nowhere(
+    db, monkeypatch, why, admitted
+):
+    owner, person, _maintenance = await _its_creation_has_stopped(
+        db, monkeypatch, "stateless", admitted=admitted
+    )
+    if why == "the_reason":
+        await _by_hand(
+            db,
+            "UPDATE vm_creation_retries SET reason='vm_identity_conflict' "
+            "WHERE job_id=$1",
+            owner,
+        )
+    elif why == "it_was_cancelled":
+        await _set_status(db, owner, "cancelled")
+    elif why == "no_retries":
+        monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "false")
+    else:
+        monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "false")
+
+    # The passes go on with one that they have to take back.
+    goes_on = admitted and why == "it_was_cancelled"
+    await person.is_refused(IN_USE if goes_on else VM_NEEDS_AN_UPDATE)
+
+
+async def _its_creation_has_stopped(db, monkeypatch, lane, *, admitted):
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "true")
     owner, person, maintenance = await _waits_for_its_first_vm(db, monkeypatch, lane)
     request_id = await maintenance.admits()
     claim = await _is_claimed(db, request_id)
@@ -874,8 +924,7 @@ async def test_a_first_vm_whose_creation_has_stopped_is_not_waited_for(
     )
     await _set_status(db, owner, "paused")
     assert await store.claim_due(limit=5) == []
-
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    return owner, person, maintenance
 
 
 @pytest.mark.asyncio
@@ -975,16 +1024,65 @@ async def _its_repository_was_asked_for(db, owner, status):
         )
 
 
+async def _its_disk_is_prepared(db, owner):
+    """``vm.preparation`` is on. The request for the VM says so everywhere."""
+    disk = {"version": 1, "image": f"registry.example/it@sha256:{'a' * 64}"}
+    retry = await db.fetchrow(
+        "SELECT * FROM vm_creation_retries WHERE job_id=$1", owner
+    )
+    request = {**json.loads(retry["canonical_request"]), "preparation": disk}
+    digest = canonical_request_digest(request)
+    context = json.loads(
+        await db.fetchval("SELECT context FROM jobs WHERE id=$1", owner)
+    )
+    vm = context["vm"]
+    vm["preparation_request"] = disk
+    vm["creation_request"].update(request=request, request_digest=digest)
+    first = {**vm["creation_preflight"]["request"], "preparation": disk}
+    vm["creation_preflight"].update(
+        request=first, request_digest=canonical_request_digest(first)
+    )
+    await _by_hand(
+        db,
+        "UPDATE vm_creation_retries SET canonical_request=$2::jsonb,"
+        "request_digest=$3 WHERE job_id=$1",
+        owner,
+        json.dumps(request),
+        digest,
+    )
+    await _by_hand(
+        db,
+        "UPDATE vm_resource_waiters SET request_digest=$2 WHERE job_id=$1",
+        owner,
+        digest,
+    )
+    await _by_hand(
+        db,
+        "UPDATE jobs SET context=$2::jsonb WHERE id=$1",
+        owner,
+        json.dumps(context),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "why",
-    ["a_parent", "pending", "conflicted", "a_repository_of_somebody", *LEFT_BEHIND],
+    [
+        "a_parent",
+        "prepared",
+        "pending",
+        "conflicted",
+        "a_repository_of_somebody",
+        *LEFT_BEHIND,
+    ],
 )
 async def test_a_first_vm_whose_job_is_no_plain_one_cannot_be_given_up(
     db, monkeypatch, why
 ):
-    """The rest of what ``job_vm_never_issued_repository_safe`` wants. No Cancel
-    changes it, so the click must not cancel the Job."""
+    """The rest of what ``job_vm_never_issued_repository_safe`` wants, and a disk
+    that somebody prepares. No Cancel changes it, so the click must not cancel the
+    Job."""
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "true")
     owner, person, maintenance = await _waits_for_its_first_vm(
         db, monkeypatch, "stateless"
     )
@@ -995,6 +1093,8 @@ async def test_a_first_vm_whose_job_is_no_plain_one_cannot_be_given_up(
         await _by_hand(
             db, "UPDATE jobs SET parent_job_id=$2 WHERE id=$1", owner, parent
         )
+    elif why == "prepared":
+        await _its_disk_is_prepared(db, owner)
     elif why in ("pending", "conflicted"):
         await _its_repository_was_asked_for(db, owner, why)
     elif why == "a_repository_of_somebody":
@@ -1003,7 +1103,7 @@ async def test_a_first_vm_whose_job_is_no_plain_one_cannot_be_given_up(
         await _by_hand(db, LEFT_BEHIND[why], owner)
     await _set_status(db, owner, "paused")
 
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    await person.is_refused(VM_NOT_MADE)
 
     # It still gets its VM when there is room.
     assert (await maintenance())["reason"] == "authority_current"
@@ -1026,24 +1126,33 @@ async def test_a_first_vm_is_given_up_when_the_repository_of_its_job_is_gone(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "lane,status",
+    "lane,status,prepared",
     [
-        ("pinned", "created"),
-        ("pinned", "failed"),
-        ("pinned", "cancelled"),
-        ("stateless", "failed"),
+        ("pinned", "created", False),
+        ("pinned", "failed", False),
+        ("pinned", "cancelled", False),
+        ("stateless", "failed", False),
+        ("pinned", "created", True),
+        ("pinned", "failed", True),
+        ("stateless", "failed", True),
+        ("stateless", "cancelled", True),
     ],
 )
 async def test_a_job_whose_first_vm_cannot_be_given_up_stays_as_it_is(
-    db, monkeypatch, status, lane
+    db, monkeypatch, status, lane, prepared
 ):
     """PostgreSQL takes "it was never asked for" only from a cancelled Job of the
     shared pool. The clean-up that the Delete began would keep the VM from coming."""
     owner, person, maintenance = await _waits_for_its_first_vm(db, monkeypatch, lane)
-    if status != "created":
+    if prepared:
+        await _its_disk_is_prepared(db, owner)
+    if (lane, status) == ("stateless", "cancelled"):
+        await _is_now(db, owner, status)
+    elif status != "created":
         await _set_status(db, owner, status)
 
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    waits = status == "created"
+    await person.is_refused(VM_NOT_MADE if waits else VM_NEEDS_AN_UPDATE)
 
     if status == "created":
         # It still gets its VM when there is room.

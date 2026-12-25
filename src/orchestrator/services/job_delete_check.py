@@ -45,6 +45,7 @@ from shared.pinned_vm_creation_retirement import (
     REPLACED_VM_KEY,
     failed_vm_generation,
 )
+from orchestrator.services.vm_creation_progress import vm_creation_projection
 from shared.vm_resource_admission import ResourceAdmissionError
 
 logger = logging.getLogger(__name__)
@@ -70,9 +71,11 @@ DELETE_VM_LEFT_SQL = f"""(jobs.execution_lane='stateless'
 #: never run, and its VM only waited for room. ``$3``: the policy of the room
 #: admission that is on. Without it that pass takes nobody out of the queue.
 #: "0635": that migration is to bring a proof for this case. Then the condition has
-#: to go here, and "did not wait for free capacity" and the child job in docs/api.md.
+#: to go here, and "only waited for free capacity" and the child job in docs/api.md.
 _CAN_BE_GIVEN_UP_SQL = """(r.origin='initial' AND r.expected_pvc_uid IS NULL
     AND r.creation_admission_id IS NULL
+    AND COALESCE(r.canonical_request->'preparation','null'::jsonb)='null'::jsonb
+    AND COALESCE(r.canonical_request->'workspace_storage','null'::jsonb)='null'::jsonb
     -- 0635: a creation without a waiter (another version, and no row below).
     AND r.controller_configuration->'version'='3'::jsonb
     AND NOT EXISTS(SELECT 1 FROM vm_creation_effects e
@@ -194,6 +197,23 @@ def recovery_is_paused() -> JobDeleteRefused:
     )
 
 
+def creation_has_stopped() -> JobDeleteRefused:
+    return JobDeleteRefused(
+        "job_vm_creation_stopped",
+        "The creation of its VM has stopped. Resume the job, then delete it when its "
+        "VM is there.",
+    )
+
+
+def vm_comes_first() -> JobDeleteRefused:
+    return JobDeleteRefused(
+        "job_vm_not_made",
+        "The job was not deleted: its VM is not made yet, and this version of SRW "
+        "cannot withdraw it. The job is unchanged. Wait until the job has its VM, then "
+        "cancel the job and delete it.",
+    )
+
+
 def first_vm_is_given_up() -> JobDeleteRefused:
     """The one refusal that comes after the Cancel of the same Delete."""
     return JobDeleteRefused(
@@ -275,6 +295,7 @@ async def refuse_a_delete_that_cannot_finish(
     owner = UUID(str(job_id))
     job = await conn.fetchrow(
         "SELECT parent_job_id,execution_lane,status::text AS status,context,"
+        "assigned_agent_id,"
         f"{JOB_WITHOUT_CHARGE_SQL} AS no_charge,{AGENT_WORKS_SQL} AS agent_works,"
         f"{WORKS_IN_A_VM_SQL} AS in_a_vm,{DELETE_VM_LEFT_SQL} AS delete_vm_left "
         "FROM jobs WHERE id=$1",
@@ -425,7 +446,7 @@ async def _with_a_charge(
         "r.resolved_at IS NULL AND EXISTS(SELECT 1 FROM vm_resource_reservations v "
         "WHERE v.request_id=r.request_id AND v.state<>'released') AS has_room,"
         # No pass goes on with such a creation.
-        "r.state='attention' AS has_stopped,"
+        "r.state='attention' AS has_stopped,r.reason,r.admission_deadline,"
         f"{_CAN_BE_GIVEN_UP_SQL} AS can_be_given_up "
         "FROM vm_creation_retries r WHERE r.owner_kind='job' AND r.job_id=$1 "
         "ORDER BY r.created_at,r.request_id",
@@ -486,8 +507,9 @@ async def _with_a_charge(
                 raise vm_needs_an_update()
             return
         if "controller_vm_create" in cleans_up:
-            if any(row["has_stopped"] for row in made):
-                raise vm_needs_an_update()
+            for row in made:
+                if row["has_stopped"]:
+                    raise _vm_is_not_made(job, context, row)
             raise vm_in_use("its VM is being made")
     purge_comes = (
         not vm_gone
@@ -505,7 +527,13 @@ async def _with_a_charge(
         disk = sleep["disk"]
     elif not vm_gone and (purge_comes or not asleep):
         disk = vm.get("rootdisk_pvc_uid")
-    first_vm = vm_was_never_sent_for(vm)
+    # Also one whose disk is prepared: nothing can say "never asked for" about it.
+    # The VM of a wake waits like this too, and goes with its sleep.
+    first_vm = (
+        vm.get("status") == "waiting_creation_configuration"
+        and not (vm.get("vm_uid") or vm.get("rootdisk_pvc_uid"))
+        and not (sleep is not None and now == sleep["wakes"])
+    )
     for row in made:
         current = row["generation"] == now
         is_next = row["has_room"] and not row["has_stopped"]
@@ -538,6 +566,8 @@ async def _with_a_charge(
         if row["had_vm"] and not row["disk_purged"]:
             raise disk_needs_an_update()
         # There is no disk: the VM was never made, or a Delete took it before.
+        if current and held_first_vm:
+            raise _vm_is_not_made(job, context, row)
         raise vm_needs_an_update()
     runs = (
         not asleep
@@ -552,6 +582,42 @@ async def _with_a_charge(
             raise vm_needs_an_update()
         if cancels:
             raise cancel_it_first()
+
+
+def _vm_is_not_made(
+    job: Mapping[str, Any], context: Mapping[str, Any], row: Mapping[str, Any]
+) -> JobDeleteRefused:
+    """No Delete can take this creation back. The way out, when the Job has one."""
+    if job["execution_lane"] == "stateless" and not (
+        cancel_retention_admission_enabled()
+    ):
+        # Once it has its VM, its Delete needs an update too.
+        return vm_needs_an_update()
+    if not row["has_stopped"]:
+        if job["status"] in _ENDED_JOB_STATUSES:
+            return vm_needs_an_update()
+        return vm_comes_first()
+    # What the page asks before it offers a Resume.
+    request_id, deadline = str(row["request_id"]), row["admission_deadline"]
+    seen = vm_creation_projection(
+        {
+            "status": job["status"],
+            "assigned_agent_id": job["assigned_agent_id"],
+            "_vm_creation": {
+                "stage": "creation",
+                "request_id": request_id,
+                "state": "attention",
+                "reason": row["reason"],
+                "admission_deadline": deadline and deadline.isoformat(),
+                "pending": context.get("_vm_creation_pending") == request_id,
+                "resume_blocked": "_stateless_delete_pending" in context
+                or "_stateless_cancel_cleanup_pending" in context,
+            },
+        }
+    )
+    if seen is not None and seen["resumable"]:
+        return creation_has_stopped()
+    return vm_needs_an_update()
 
 
 def _room_admission() -> str | None:
@@ -583,11 +649,13 @@ __all__ = [
     "JobDeleteRefused",
     "as_object",
     "cancel_it_first",
+    "creation_has_stopped",
     "disk_needs_an_update",
     "first_vm_is_given_up",
     "has_no_charge",
     "job_running",
     "refuse_a_delete_that_cannot_finish",
+    "vm_comes_first",
     "vm_in_use",
     "vm_needs_an_update",
     "vm_records",

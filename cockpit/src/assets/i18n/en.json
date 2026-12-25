@@ -5721,6 +5721,8 @@
       "job_not_cancelled": "The job was not deleted: its VM still runs. Cancel the job first, then delete it.",
       "vm_in_use": "The job was not deleted: its VM is being made, is still in use, or is being cleaned up. Delete the job again in a minute.",
       "job_cancelled_vm_not_given_up": "The job was cancelled. Its VM was never made and is being given up. Delete the job again in a minute.",
+      "job_vm_not_made": "The job was not deleted: its VM is not made yet, and this version of SRW cannot withdraw it. The job is unchanged. Wait until the job has its VM, then cancel the job and delete it.",
+      "job_vm_creation_stopped": "The creation of its VM has stopped. Resume the job, then delete it when its VM is there.",
       "vm_recovery_paused": "The job was not deleted: the recovery of its VM is paused and does not go on by itself. Retry the recovery or, if the job has not ended, cancel the job. Then delete it.",
       "job_vm_delete_left_open": "The job was not deleted: an earlier delete of its VM is not finished. The job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then delete the job. If the VM does not answer, this version of SRW cannot finish that: delete the job again after an update of SRW.",
       "job_disk_delete_needs_update": "This job cannot be deleted yet: its disk was kept when its VM was stopped, and this version of SRW cannot delete such a disk. Nothing was deleted and the job is unchanged. Delete it again after an update of SRW.",
