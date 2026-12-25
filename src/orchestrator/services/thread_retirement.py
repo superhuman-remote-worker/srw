@@ -3900,6 +3900,7 @@ async def _release_job_vm(
     _get_vm_context = dependencies.get_vm_context
     _vm_needs_release = dependencies.vm_needs_release
     actions: list[str] = []
+    files_are_gone = False
 
     sleeps = getattr(postgres_db, "job_vm_sleep_is_open", None)
     if (
@@ -4085,6 +4086,7 @@ async def _release_job_vm(
                 )
                 if freed.disposition != "completed":
                     raise VMTeardownUnproven(freed.disposition, freed.outcome)
+                files_are_gone = not freed.disk_kept
                 actions.append(
                     "vm compute released; rootdisk retained"
                     if freed.disk_kept
@@ -4101,6 +4103,7 @@ async def _release_job_vm(
                     by_person=by_person,
                     dependencies=dependencies,
                 )
+                files_are_gone = retaining is None
                 actions.append(
                     "vm compute released; rootdisk retained"
                     if retaining is not None
@@ -4223,12 +4226,14 @@ async def _release_job_vm(
             # Its VM is gone and its files are given up, so it must not start
             # again. PostgreSQL also lets the row go only then. The Delete prunes
             # the checkpoints itself, when all of the workspace is gone.
-            # False: somebody else has ended it meanwhile.
+            # False: somebody else has ended it meanwhile. A Resume that came after
+            # this clean-up took the files is too late: the Job would go on without
+            # them, and nobody would be told.
             await postgres_db.cancel_job(
                 entity_id,
                 prune_checkpoints=False,
                 for_delete=True,
-                as_it_was=as_it_was,
+                as_it_was=None if files_are_gone else as_it_was,
             )
     return actions
 

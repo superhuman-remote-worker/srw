@@ -663,6 +663,33 @@ async def test_no_resume_comes_between_the_clean_up_and_its_note(
     assert resumes and not any(resumes)
 
 
+@pytest.mark.asyncio
+@INSTALLATION
+@pytest.mark.parametrize("guest", ["answers", "silent"])
+async def test_a_resume_after_the_disk_has_gone_does_not_keep_the_job(
+    db, made, monkeypatch, lasting, guest
+):
+    """It would go on without its files, and nobody would be told."""
+    job = await made("pinned", lasting)
+    await job.gets_a_vm()
+    if guest == "answers":
+        await job.its_vm_was_reached()
+    await db.execute("UPDATE jobs SET status='paused'")
+    cancel, resumes = db.cancel_job, []
+
+    async def after_a_resume(*args, **kwargs):
+        assert not job.vm_there and job.disk_uid is None
+        text = {"queued_feedback": "one more page"}
+        resumes.append(await db.queue_job_for_resume(job.owner, text))
+        return await cancel(*args, **kwargs)
+
+    monkeypatch.setattr(db, "cancel_job", after_a_resume)
+
+    assert all(status == 503 for status, _code in await job.deletes())
+
+    assert resumes == [True]
+
+
 # --- a Resume beside a VM that was never ready -------------------------------
 
 
