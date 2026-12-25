@@ -75,12 +75,19 @@ class VmAndDiskGone:
     and the disk are both proven absent and process zero is recorded:
     completed, with the thread's VM recorded deleted. Attestation runs the
     real rule against that observation.
+
+    ``namespace``: where the controller says it looked, ``workers`` in the
+    Session's record. An older controller doesn't say it (``None``). The same
+    attestation gets the real controller's answer in
+    ``test_the_proof_of_its_end_says_where_the_disk_is``
+    (test_missing_vm_disk_real_postgres.py).
     """
 
     lifecycle_available = True
 
-    def __init__(self, db, case):
-        self.db, self.case = db, case
+    def __init__(self, db, case, namespace="workers"):
+        self.db = self._db = db
+        self.case, self.namespace = case, namespace
         self.releases = []
 
     async def release_vm_captured(self, owner, identity, **kwargs):
@@ -96,6 +103,9 @@ class VmAndDiskGone:
 
     async def attest_vm_cleanup_stop(self, candidate):
         return await VMProvisioner.attest_vm_cleanup_stop(self, candidate)
+
+    async def _looked_where_it_was(self, owner, probe):
+        return await VMProvisioner._looked_where_it_was(self, owner, probe)
 
     async def vm_takes_its_disk(self, owner, identity):
         return await VMProvisioner.vm_takes_its_disk(self, owner, identity)
@@ -128,6 +138,7 @@ class VmAndDiskGone:
             runtime_absence_known=True,
             vmi_absent=True,
             launcher_absent=True,
+            namespace=self.namespace,
         )
 
 
@@ -211,8 +222,18 @@ async def charge_state(db, case):
     )
 
 
-async def end(db, case):
-    controller = VmAndDiskGone(db, case)
+async def recorded_stop(db, case):
+    stop = await db.fetchval(
+        "SELECT s.stop_evidence FROM vm_resource_thread_cleanup_stops s "
+        "JOIN vm_resource_thread_cleanup_authorities a USING(cleanup_admission_id) "
+        "WHERE a.thread_id=$1",
+        case["thread_id"],
+    )
+    return stop and json.loads(stop)
+
+
+async def end(db, case, **answer):
+    controller = VmAndDiskGone(db, case, **answer)
     await operations(db, controller).cleanup_pinned_thread_retirement(
         case["retirement"], cleanup_agent_pod=False
     )
@@ -231,13 +252,8 @@ async def test_end_after_a_failed_upgrade_releases_the_charge_and_settles(
     # An open abort is finished first (with the disk), then End's own release.
     assert controller.releases == ([True, False] if abort == "open" else [False])
     assert await charge_state(db, case) == "released"
-    stop = await db.fetchval(
-        "SELECT s.stop_evidence FROM vm_resource_thread_cleanup_stops s "
-        "JOIN vm_resource_thread_cleanup_authorities a USING(cleanup_admission_id) "
-        "WHERE a.thread_id=$1",
-        case["thread_id"],
-    )
-    assert json.loads(stop)["pvc_disposition"] == "purged_by_upgrade_abort"
+    stop = await recorded_stop(db, case)
+    assert stop["pvc_disposition"] == "purged_by_upgrade_abort"
     assert await db.settle_pinned_thread_retirement(
         str(case["thread_id"]),
         token=case["retirement"]["token"],
@@ -295,21 +311,50 @@ async def test_a_failed_upgrade_session_is_deleted_after_its_end(db, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("abort", [None, "superseded"])
-async def test_a_disk_gone_without_the_sessions_own_abort_keeps_the_charge(
+async def test_a_disk_gone_without_the_sessions_own_abort_does_not_hold_the_end(
     db, monkeypatch, abort
 ):
+    """The controller looked where the VM was: the VM, its launcher and the disk
+    are gone, and nothing uses the room any more."""
+    case = await failed_upgrade(db, monkeypatch, abort=abort)
+
+    await end(db, case)
+
+    assert await charge_state(db, case) == "released"
+    assert (await recorded_stop(db, case))["pvc_disposition"] == "missing"
+    assert await db.settle_pinned_thread_retirement(
+        str(case["thread_id"]),
+        token=case["retirement"]["token"],
+        generation=case["retirement"]["generation"],
+    )
+    assert (await db.get_thread(str(case["thread_id"])))["status"] == "ended"
+
+    permanent = await permanent_begin(db, case)
+    await operations(db, VmAndDiskGone(db, case)).cleanup_pinned_thread_retirement(
+        permanent, cleanup_agent_pod=False
+    )
+    await db.delete_thread(
+        str(case["thread_id"]),
+        expected_runtime_retirement_token=permanent["token"],
+        expected_runtime_generation=permanent["generation"],
+    )
+    assert await db.get_thread(str(case["thread_id"])) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [None, "superseded"])
+@pytest.mark.parametrize("namespace", [None, "elsewhere"])
+async def test_an_answer_that_proves_nothing_about_the_disk_keeps_the_charge(
+    db, monkeypatch, abort, namespace
+):
+    """It names no namespace (an older controller), or not the one of the VM."""
     case = await failed_upgrade(db, monkeypatch, abort=abort)
 
     with pytest.raises(ResourceAdmissionError, match="resource_cleanup_stop_unproven"):
-        await end(db, case)
+        await end(db, case, namespace=namespace)
 
     assert await charge_state(db, case) == "teardown"
-    assert not await db.fetchval(
-        "SELECT EXISTS(SELECT 1 FROM vm_resource_thread_cleanup_stops s "
-        "JOIN vm_resource_thread_cleanup_authorities a USING(cleanup_admission_id) "
-        "WHERE a.thread_id=$1)",
-        case["thread_id"],
-    )
+    assert await recorded_stop(db, case) is None
 
 
 @pytest.mark.asyncio

@@ -459,9 +459,16 @@ async def test_the_clean_up_frees_it_when_its_end_is_cut_off_again(
     )
     await goes_back_to_its_end(ops, db, w, "failed")
     # Under the hold no pass deletes the workspace, and none makes the hold longer.
+    # The times are compared: moved back below, a longer hold would run out as well.
+    times = (
+        "SELECT eligible_after, next_attempt_at "
+        "FROM managed_repository_workspace_cleanup_intents WHERE id=$1"
+    )
+    held_until = tuple(await db.fetchrow(times, w.intent["id"]))
     for _ in range(3):
         await sweep(w)
     assert is_there(w)
+    assert tuple(await db.fetchrow(times, w.intent["id"])) == held_until
 
     # The hold runs out: both times of the record lie that far back.
     await db.execute(
