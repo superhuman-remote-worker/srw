@@ -174,6 +174,14 @@ describe('RailSessionMenuComponent', () => {
       expect(toast.danger).not.toHaveBeenCalled();
     });
 
+    it('says that the files of the VM were not saved', async () => {
+      const {component, http, toast} = create();
+      http.delete.mockReturnValueOnce(of({status: 'ended', vm_files_not_saved: 'no_snapshot_store'}));
+      component.target.set(thread());
+      await component.end();
+      expect(toast.warning).toHaveBeenCalledExactlyOnceWith('sessions.vmFilesNotSaved');
+    });
+
     it('shows the sentence of the API when files are still uploading', async () => {
       const sentence = 'Files of the cloud folder are still uploading. Try again when they are done.';
       const other = create();

@@ -861,11 +861,24 @@ fails. It tries again after one minute, then after two, four and so on, up to si
   orchestrator and that its key may write. The next attempt then finishes the End.
 - `nobody has reached it over SSH`: the VM never came up, so nothing can be saved from
   it. Look at the VM.
+- `it does not answer, and no snapshot store is configured`: the server ended the
+  session, not a person, so the files are not given up. End the session again or
+  delete it if nobody needs them.
 
 If nobody needs the files, delete the session. That needs no save.
 
-Without a snapshot store nothing is saved: End deletes the VM and its disk, and the
-orchestrator warns that `no snapshot store is configured`.
+Without a snapshot store nothing is saved: End deletes the VM and its disk, the ended
+session says so, and the orchestrator warns that `no snapshot store is configured`. A
+VM that does not answer is deleted only when a person ends the session, and only after
+it was silent for 6 minutes.
+
+A delete does not need the store, unless it already has an archive of the VM: then the
+session, or the account it belongs to, is deleted once the store answers again.
+
+If a save was started but none is recorded, the session is deleted even while the store
+does not answer. The orchestrator then warns `Archives of its VM may be left under
+threads/<id>/ in the snapshot store`. SRW never removes these: the session that knew
+them is gone. Once the store answers, look into that folder of the bucket and delete it.
 
 ## Saved files were deleted after the retention period
 

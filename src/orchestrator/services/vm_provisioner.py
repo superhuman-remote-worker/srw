@@ -3351,7 +3351,7 @@ class VMProvisioner:
         Otherwise the clean-up stays open.
 
         ``files_given_up=True``, for a clean-up that keeps the disk: nothing will be
-        saved from this VM (``session_vm_final_save.files_can_be_lost``). One that owns
+        saved from this VM (``session_vm_final_save.how_it_may_stop``). One that owns
         its disk is stopped from outside too then, and takes the disk along.
 
         The Delete of a Job by a person is remembered in the VM's record until

@@ -827,6 +827,7 @@
     "emptyFilterActive": "No active sessions.",
     "emptyFilterEnded": "No ended sessions.",
     "endedTag": "ended",
+    "vmFilesNotSaved": "The files in its VM were not saved: this installation has no snapshot store.",
     "asleepTag": "asleep",
     "untitledSession": "Untitled Session",
     "ownerTooltip": "{{ name }}'s session",

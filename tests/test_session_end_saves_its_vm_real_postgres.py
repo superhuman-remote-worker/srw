@@ -31,6 +31,7 @@ from orchestrator.services import stale_agent_detector
 from orchestrator.services import snapshot_service as snapshot_module
 from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services.managed_repository_process_retirement import WorkspaceSilent
+from orchestrator.services.session_vm_final_save import why_it_is_held
 from orchestrator.services.thread_projection import redact_thread_metadata
 from orchestrator.services.vm_thread_legacy_absence import VM_TAKES_DISK_ALONG_MESSAGE
 from tests.test_job_vm_final_save_real_postgres import Store as JobStore
@@ -161,7 +162,7 @@ class Ending(Default):
         await self.db.execute(
             "UPDATE threads SET metadata=jsonb_set(metadata,'{vm_end,silent,since}',"
             "to_jsonb((metadata#>>'{vm_end,silent,since}')::float-$2::float)) "
-            "WHERE id=$1 AND metadata#>'{vm_end,silent}' IS NOT NULL",
+            "WHERE id=$1 AND metadata#>'{vm_end,silent,since}' IS NOT NULL",
             UUID(self.owner),
             float(SETTLE_S),
         )
@@ -312,6 +313,33 @@ async def test_without_a_store_the_end_goes_on_and_says_so_once(
 
     (line,) = await session.said_now(caplog)
     assert f"agent-vm-{session.owner}" in line and "no snapshot store" in line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guest", ["answers", "silent"])
+async def test_an_ended_session_says_that_nothing_was_saved(db, monkeypatch, guest):
+    session = await _ending(db, monkeypatch)
+
+    async def says():
+        shown = redact_thread_metadata(dict(await db.get_thread(session.owner)))
+        return shown.get("vm_files_not_saved")
+
+    session.has_a_store(None)
+    if guest == "silent":
+        session.the_guest(answers=False)
+    assert await says() is None
+    await session.ends_at_last()
+    assert await says() == "no_snapshot_store"
+
+    # Its next life is another one, and with a store nothing is lost.
+    assert await db.resume_thread(session.owner)
+    assert await says() is None
+    await session.gets_a_vm()
+    await session.its_vm_boots()
+    session.the_guest(answers=True)
+    session.has_a_store(Store(db))
+    await session.ends_at_last()
+    assert len(session.store.saves) == 1 and await says() is None
 
 
 FAILS = pytest.mark.parametrize(
@@ -869,24 +897,36 @@ async def test_a_guest_that_is_silent_for_a_moment_costs_nobody_a_disk(
         # Nobody has looked for longer than the gap: it may have answered meanwhile.
         await session.writes_into("silent", last=time.time() - 200)
     assert await session.ends_once() == STILL_GOING
+    # From now on it is silent again, and that counts from its last answer.
+    session.the_guest(answers=False)
+    assert await session.ends_once() == STILL_GOING
     assert session.vm_there and session.disk_uid == vm["rootdisk_pvc_uid"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("then", ["end", "delete"])
-async def test_only_a_person_gives_the_files_of_a_silent_vm_up(db, monkeypatch, then):
+async def test_only_a_person_gives_the_files_of_a_silent_vm_up(
+    db, monkeypatch, caplog, then
+):
     """An End that the server began, or that an older server has left open. It waits
     for the guest, and a person can still end the Session, or delete it."""
     session = await _ending(db, monkeypatch)
     vm = await session.record()
     session.has_a_store(None)
     session.the_guest(answers=False)
+    caplog.clear()
 
     assert await session.ends_once(by_a_person=False) == STILL_GOING
     await session.time_passes()
     await session.detector_passes(4)
     assert session.vm_there and session.disk_uid == vm["rootdisk_pvc_uid"]
-    assert (await db.get_thread(session.owner))["status"] != "ended"
+    held = await db.get_thread(session.owner)
+    assert held["status"] != "ended"
+    # Everybody is told that it stays, and why. The log once.
+    assert "end the session again" in why_it_is_held(held)
+    assert [r.levelname for r in caplog.records if "retryable" in r.message] == []
+    (line,) = await session.said_now(caplog)
+    assert f"agent-vm-{session.owner}" in line and "stays" in line
 
     if then == "delete":
         assert await session.flow() == ENDING
@@ -899,6 +939,7 @@ async def test_only_a_person_gives_the_files_of_a_silent_vm_up(db, monkeypatch, 
     async with db.thread_advisory_lock(session.owner) as held:
         assert held
         assert (await session.ends_once())["status"] == "ending"
+    assert "6 minutes" in why_it_is_held(await db.get_thread(session.owner))
     assert session.vm_there
     await session.detector_passes()
     assert session.vm_there

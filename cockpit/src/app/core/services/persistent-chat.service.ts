@@ -698,6 +698,13 @@ const CONFIG_UPDATE_ACK_TIMEOUT_MS = 30_000;
  */
 export type EndSessionOutcome = 'done' | 'kept' | 'retryable';
 
+/** What the End of a Session answers. */
+interface EndSessionAnswer {
+  status?: unknown;
+  retirement_disposition?: unknown;
+  vm_files_not_saved?: unknown;
+}
+
 /**
  * The API's own sentence for an End refused because files of a cloud folder
  * are still uploading (thread_retirement.py), to be shown as it is. Null for
@@ -1657,6 +1664,8 @@ export class PersistentChatService {
    *  or a release held. Null for any other Session (a VM Session has
    *  workspaceLifecycle). */
   readonly containerLifecycle = signal<WorkspaceLifecycleView | null>(null);
+  /** The Session has ended, and the files in its VM are gone (``Thread.vm_files_not_saved``). */
+  readonly vmFilesNotSaved = signal(false);
   /** What to show for the last `retryable` End instead of the general text
    *  (`endRefusedForUploads`). */
   readonly endRefusal = signal<string | null>(null);
@@ -3607,6 +3616,7 @@ export class PersistentChatService {
       }
       this.workspaceLifecycle.set(thread.workspace_lifecycle ?? null);
       this.containerLifecycle.set(thread.container_lifecycle ?? null);
+      this.vmFilesNotSaved.set(!!thread.vm_files_not_saved);
       this.workspaceCreation.set(thread.workspace_creation ?? null);
       this.workspaceUpgrade.set(thread.workspace_upgrade ?? null);
       if (!lifecycleOnly) {
@@ -6008,6 +6018,7 @@ export class PersistentChatService {
     this.threadStatus.set(null);
     this.workspaceLifecycle.set(null);
     this.containerLifecycle.set(null);
+    this.vmFilesNotSaved.set(false);
     this.workspaceCreation.set(null);
     this.workspaceUpgrade.set(null);
     this.workspaceUpgradeFailureAnnounced = null;
@@ -6198,7 +6209,7 @@ export class PersistentChatService {
     try {
       const qs = force ? '?force=true' : '';
       outcome = await firstValueFrom(
-        this.http.delete<{ status?: unknown; retirement_disposition?: unknown }>(
+        this.http.delete<EndSessionAnswer>(
           `${environment.apiUrl}/persistent/threads/${threadId}${qs}`,
         ),
       );
@@ -6243,7 +6254,7 @@ export class PersistentChatService {
     }
     if (!this._isCurrentConnect(threadId, generation)) return 'done';
     this.intentionalClose = false;
-    const body = outcome as { status?: unknown; retirement_disposition?: unknown } | null;
+    const body = outcome as EndSessionAnswer | null;
     // The owner endpoint is asynchronous for a live pinned runtime: `ending`
     // proves admission is closed, not that cleanup/staging settled. Never
     // manufacture endedAt/Resume from that acknowledgement. A terminal SSE
@@ -6253,6 +6264,7 @@ export class PersistentChatService {
       this._retireEndingControl(threadId, body.retirement_disposition);
     } else if (body?.status === 'ended') {
       this.retirementDisposition.set('ended');
+      this.vmFilesNotSaved.set(!!body.vm_files_not_saved);
       this._retireTerminalControl(threadId);
     } else if (body?.status === 'suspended') {
       this._settleSuspendedControl(threadId);

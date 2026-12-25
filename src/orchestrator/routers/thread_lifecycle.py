@@ -13,6 +13,7 @@ from orchestrator.schemas.thread_lifecycle import (
     ThreadResumeRequest,
     ThreadRewindRequest,
 )
+from orchestrator.services.session_vm_final_save import vm_files_not_saved
 
 end_router = APIRouter()
 resume_router = APIRouter()
@@ -124,7 +125,7 @@ async def end_thread(
             dependencies.store.mark_thread_ended_by_user(thread_id),
         )
     try:
-        return await dependencies.retirement.end_thread_flow(
+        ended = await dependencies.retirement.end_thread_flow(
             thread_id,
             thread,
             permanent=permanent,
@@ -142,6 +143,23 @@ async def end_thread(
                 dependencies.store.clear_thread_ended_by_user(thread_id, marker),
             )
         raise
+    if ended.get("status") == "ended":
+        try:
+            why = vm_files_not_saved(await dependencies.store.get_thread(thread_id))
+        except Exception:
+            # The End is done. The Session itself says it too.
+            logger.warning("Could not read ended thread %s", thread_id, exc_info=True)
+            why = None
+        if why:
+            return {
+                **ended,
+                "vm_files_not_saved": why,
+                "message": (
+                    "The files in the session's VM were not saved: this installation "
+                    "has no snapshot store."
+                ),
+            }
+    return ended
 
 
 def _refused_before_start(exc: HTTPException) -> bool:

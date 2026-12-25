@@ -434,9 +434,14 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       return;
     }
     try {
-      await firstValueFrom(
-        this.http.delete(`${environment.apiUrl}/persistent/threads/${thread.id}${force ? '?force=true' : ''}`),
+      const ended = await firstValueFrom(
+        this.http.delete<Pick<Thread, 'vm_files_not_saved'> | null>(
+          `${environment.apiUrl}/persistent/threads/${thread.id}${force ? '?force=true' : ''}`,
+        ),
       );
+      if (ended?.vm_files_not_saved) {
+        this.toast.warning(this.transloco.translate('sessions.vmFilesNotSaved'));
+      }
     } catch (e) {
       const busy = force ? null : busyCode(e);
       if (busy) {

@@ -827,6 +827,7 @@
     "emptyFilterActive": "Keine aktiven Sitzungen.",
     "emptyFilterEnded": "Keine beendeten Sitzungen.",
     "endedTag": "beendet",
+    "vmFilesNotSaved": "Die Dateien in ihrer VM wurden nicht gesichert: Diese Installation hat keinen Snapshot-Speicher.",
     "asleepTag": "ruht",
     "untitledSession": "Unbenannte Sitzung",
     "ownerTooltip": "Sitzung von {{ name }}",

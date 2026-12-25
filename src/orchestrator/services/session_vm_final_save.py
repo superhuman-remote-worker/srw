@@ -67,8 +67,10 @@ __all__ = [
     "held_as",
     "held_end",
     "how_it_may_stop",
+    "its_guest_did_not_stop",
     "save_before_the_end",
     "say_what_was_lost",
+    "vm_files_not_saved",
     "why_it_is_held",
 ]
 
@@ -88,6 +90,9 @@ SILENT_GAP_S = STOP_WITHOUT_GUEST_SETTLE_S / 2
 
 _NOT_SAVED = "not_saved"
 _SILENT = "silent"
+#: Without a store: silent since a short time, or until a person ends the Session.
+_NO_ANSWER = "no_answer"
+_ASKS_A_PERSON = "asks_a_person"
 _NOT_ITS_DISK = "not_its_disk"
 _DISK_UNKNOWN = "disk_unknown"
 _NO_STORE = "no_store"
@@ -155,14 +160,21 @@ async def how_it_may_stop(
     if files_were_given_up(thread, token) or lets_go == _SAVED:
         # ``save_before_the_end`` has looked the save up in this very pass.
         return {"stop_without_guest": True, "files_given_up": True}
-    if lets_go == _NO_STORE and _of_this_end(thread, BY_A_PERSON_KEY, token):
+    if lets_go != _NO_STORE:
+        return {}
+    if _of_this_end(thread, BY_A_PERSON_KEY, token):
         return {
             "when_silent": partial(
                 _silent_for_long, store, thread_id, str(token), identity.vm_uid
             ),
             "files_given_up": True,
         }
-    return {}
+    return {"when_silent": _never}
+
+
+async def _never() -> bool:
+    """The server's own End waits for that guest. The release says it is silent."""
+    return False
 
 
 async def _silent_for_long(store: Any, thread_id: str, token: str, vm_uid: str) -> bool:
@@ -173,6 +185,40 @@ async def _silent_for_long(store: Any, thread_id: str, token: str, vm_uid: str) 
         silent = {"vm_uid": vm_uid, "since": now}
     noted = await _note(store, thread_id, token, SILENT_KEY, silent | {"last": now})
     return noted and now - silent["since"] >= STOP_WITHOUT_GUEST_SETTLE_S
+
+
+async def its_guest_did_not_stop(
+    store: Any, thread_id: str, retirement: Mapping[str, Any], outcome: str
+) -> None:
+    """What a release that did not go through says about the guest. Raises
+    :class:`SessionVMSaveDue` while the End waits for a silent one: no store will
+    ever have its files."""
+    token = str(retirement["token"])
+    thread = await store.get_thread(thread_id)
+    if outcome == "guest_refused" and _of_this_end(thread, SILENT_KEY, token):
+        # It has answered, so its silence starts again.
+        await _note(store, thread_id, token, SILENT_KEY, {})
+    held = _of_this_end(thread, HELD_END_KEY, token)
+    if held.get("lets_go") != _NO_STORE:
+        return
+    why, said = None, held["said"]
+    if outcome == "guest_silent":
+        by_a_person = _of_this_end(thread, BY_A_PERSON_KEY, token)
+        why = _NO_ANSWER if by_a_person else _ASKS_A_PERSON
+    if why == _ASKS_A_PERSON and why not in said:
+        said = [*said, why]
+        logger.warning(
+            "VM agent-vm-%s of ending session %s stays: it does not answer, and no "
+            "snapshot store is configured, so its files would be lost with it. It is "
+            "tried again. End the session once more, or delete it, to give its files up",
+            thread_id,
+            thread_id,
+        )
+    if why != held.get("why"):
+        held |= {"why": why, "said": said}
+        await _note(store, thread_id, token, HELD_END_KEY, held)
+    if why:
+        raise SessionVMSaveDue(_message(thread_id, why))
 
 
 def delete_goes_on(thread: Mapping[str, Any] | None) -> bool:
@@ -236,6 +282,21 @@ def _held(thread: Mapping[str, Any] | None) -> dict[str, Any]:
     return _of_this_end(thread, HELD_END_KEY, token)
 
 
+def vm_files_not_saved(thread: Mapping[str, Any] | None) -> str | None:
+    """Why the files in the VM of this ended Session are gone, for the person. Only an
+    installation without a store ends it in that way without being asked to."""
+    thread = thread or {}
+    held = _noted(thread, HELD_END_KEY)
+    if (
+        thread.get("status") == "ended"
+        and thread.get("runtime_retirement_token") is None
+        and held.get("lets_go") == _NO_STORE
+        and held.get("runtime_generation") == str(thread.get("runtime_generation"))
+    ):
+        return "no_snapshot_store"
+    return None
+
+
 def held_end(thread: Mapping[str, Any] | None) -> str | None:
     """The token of an open End that waits for a VM which takes its disk along."""
     return _held(thread).get("retirement")
@@ -249,7 +310,13 @@ def held_as(thread: Mapping[str, Any] | None) -> str | None:
 
 def why_it_is_held(thread: Mapping[str, Any] | None) -> str | None:
     """The same for the person who asks again, if there is something to say."""
-    why = _held(thread).get("why")
+    held = _held(thread)
+    why = held.get("why")
+    if why == _ASKS_A_PERSON and _of_this_end(
+        thread, BY_A_PERSON_KEY, held["retirement"]
+    ):
+        # One has asked since. The next pass acts on it.
+        why = _NO_ANSWER
     return _message(str((thread or {})["id"]), why) if why else None
 
 
@@ -269,6 +336,19 @@ def _message(thread_id: str, why: str) -> str:
             "files cannot be saved, and its disk would be deleted with the VM. An "
             "administrator has to look at that VM. To give the files up, delete the "
             "session."
+        )
+    if why == _NO_ANSWER:
+        return (
+            f"The session is still ending: its VM {name} does not answer. If it stays "
+            f"silent for {STOP_WITHOUT_GUEST_SETTLE_S // 60} minutes, the server deletes "
+            "it. Its files are deleted with it, because this installation has no "
+            "snapshot store."
+        )
+    if why == _ASKS_A_PERSON:
+        return (
+            f"The session is still ending: its VM {name} does not answer, and its files "
+            "would be deleted with it, because this installation has no snapshot store. "
+            "To give the files up, end the session again or delete it."
         )
     return (
         f"The session is still ending: the files in its VM {name} are not saved yet, "
@@ -475,7 +555,12 @@ async def save_before_the_end(
         await hold(_NOT_ITS_DISK if exc.status_code == 409 else _DISK_UNKNOWN)
 
     async def lets_go(because: str) -> None:
-        await note(why=None, lets_go=because)
+        # A Resume makes a new generation, and what this End did is over then.
+        generation = str(retirement["generation"])
+        # Without a store its guest still has to stop, and what was said about that
+        # holds until then.
+        why = held.get("why") if because == _NO_STORE else None
+        await note(why=why, lets_go=because, runtime_generation=generation)
 
     if files_were_given_up(thread, token):
         return await lets_go("given_up")
@@ -502,14 +587,6 @@ async def save_before_the_end(
         )
         await hold(_SILENT)
     if not store_is_configured(provisioner.snapshot_service):
-        await say(
-            _NO_STORE,
-            "Session %s ends, and the files in its VM %s %s with the disk of that VM: "
-            "no snapshot store is configured",
-            thread_id,
-            name,
-            "go" if takes_its_disk else "may go",
-        )
         return await lets_go(_NO_STORE if takes_its_disk else "disk_unknown")
     if not agent_has_stopped:
         await hold(_NOT_SAVED)
@@ -578,15 +655,26 @@ async def save_before_the_end(
 async def say_what_was_lost(
     store: Any, provisioner: Any, thread_id: str, retirement: Mapping[str, Any]
 ) -> None:
-    """The VM is released. One WARNING when it was gone, with its disk, before anybody
-    could save the files."""
+    """The VM is released. One WARNING when its disk went with it and nothing was saved:
+    there is no store, or both were gone before anybody could save the files."""
     thread = await store.get_thread(thread_id)
     token = retirement["token"]
+    lets_go = _of_this_end(thread, HELD_END_KEY, token).get("lets_go")
+    without_a_store = lets_go in (_NO_STORE, "disk_unknown")
+    ends = _object(retirement.get("context")).get("settle_status") == "ended"
     if (
-        _of_this_end(thread, HELD_END_KEY, token).get("lets_go")
-        or files_were_given_up(thread, token)
+        files_were_given_up(thread, token)
+        or not (without_a_store or ends and not lets_go)
         or not await provisioner.rootdisk_went_with_vm("thread", thread_id)
     ):
+        return
+    if without_a_store:
+        logger.warning(
+            "VM agent-vm-%s of session %s is deleted, and the files on its disk with "
+            "it. Nothing was saved: no snapshot store is configured",
+            thread_id,
+            thread_id,
+        )
         return
     logger.warning(
         "Session %s has ended, and nothing could be saved from its VM agent-vm-%s: it "
@@ -594,6 +682,37 @@ async def say_what_was_lost(
         thread_id,
         thread_id,
     )
+
+
+#: How long the Delete of a Session waits for the store. One that has gone down since
+#: the start of the server can take minutes for each request.
+DELETE_WAITS_S = 5.0
+#: The deletions that this process has sent and that go on, by Session.
+_deletions: dict[str, asyncio.Task[bool]] = {}
+
+
+async def _store_deletes(snapshots: Any, thread_id: str) -> bool:
+    try:
+        return bool(await snapshots.delete_snapshot(thread_id, entity_type="threads"))
+    except Exception as exc:
+        logger.info(
+            "The store did not delete the archives of session %s: %s",
+            thread_id,
+            type(exc).__name__,
+        )
+        return False
+
+
+async def _deleted_in_time(snapshots: Any, thread_id: str) -> bool:
+    """Whether the store has deleted them now. One that takes longer goes on without
+    us, and the next try finds what it did."""
+    deletion = _deletions.get(thread_id)
+    if deletion is None:
+        deletion = asyncio.create_task(_store_deletes(snapshots, thread_id))
+        _deletions[thread_id] = deletion
+        deletion.add_done_callback(lambda _: _deletions.pop(thread_id, None))
+    await asyncio.wait({deletion}, timeout=DELETE_WAITS_S)
+    return deletion.done() and not deletion.cancelled() and deletion.result()
 
 
 async def delete_the_archive_of_the_end(
@@ -609,7 +728,7 @@ async def delete_the_archive_of_the_end(
     if not has_an_archive and not _noted(thread, FINAL_SAVE_KEY):
         return
     configured = store_is_configured(snapshots)
-    if configured and await snapshots.delete_snapshot(thread_id, entity_type="threads"):
+    if configured and await _deleted_in_time(snapshots, thread_id):
         return
     if configured and has_an_archive:
         raise RuntimeError("the archive of the session's VM is not deleted yet")

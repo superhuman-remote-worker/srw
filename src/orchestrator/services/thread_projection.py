@@ -39,7 +39,11 @@ from orchestrator.services.session_workspace_view import (
     projected_idle_release,
     session_container_lifecycle,
 )
-from orchestrator.services.session_vm_final_save import VM_END_KEY, delete_goes_on
+from orchestrator.services.session_vm_final_save import (
+    VM_END_KEY,
+    delete_goes_on,
+    vm_files_not_saved,
+)
 from orchestrator.services.vm_rootdisk_use import (
     KEPT_DISK_NOT_THERE_KEY,
     ROOTDISK_FOUND_KEY,
@@ -133,6 +137,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
             md = {}
     if not isinstance(md, dict):
         md = {}
+    files_not_saved = vm_files_not_saved({**thread, "metadata": md})
     if delete_goes_on({**thread, "metadata": md}):
         # A person has deleted it while its End waited for its VM.
         retirement_pending = retirement_permanent = True
@@ -298,6 +303,8 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     thread["retirement_disposition"] = retirement_disposition
     thread["retirement_permanent"] = retirement_permanent
     thread["container_lifecycle"] = container_lifecycle
+    if files_not_saved:
+        thread["vm_files_not_saved"] = files_not_saved
     return thread
 
 

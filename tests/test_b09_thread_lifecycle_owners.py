@@ -147,6 +147,29 @@ def test_the_owners_end_is_marked_before_the_retirement_and_a_delete_is_not() ->
     ]
 
 
+@pytest.mark.parametrize("read", ["lost", "saved", "fails"])
+def test_the_answer_of_an_end_says_that_nothing_was_saved(read) -> None:
+    app, _calls, store = _end_marker_app(AsyncMock(return_value={"status": "ended"}))
+    held = {"lets_go": "no_store", "runtime_generation": "g1"}
+    row = {
+        "status": "ended",
+        "runtime_generation": "g1",
+        "metadata": {"vm_end": {"held_end": held if read == "lost" else {}}},
+    }
+    store.get_thread = AsyncMock(
+        return_value=row, side_effect=RuntimeError("gone") if read == "fails" else None
+    )
+
+    with TestClient(app) as client:
+        answer = client.delete("/api/persistent/threads/t1").json()
+
+    assert answer.pop("status") == "ended"
+    if read == "lost":
+        assert answer.pop("vm_files_not_saved") == "no_snapshot_store"
+        assert "no snapshot store" in answer.pop("message")
+    assert answer == {}
+
+
 _TURN_IN_FLIGHT = {
     "code": "turn_in_flight",
     "message": "The agent is mid-turn on this session. Retry with force=true.",

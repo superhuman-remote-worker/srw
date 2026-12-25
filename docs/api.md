@@ -223,6 +223,12 @@ other session; a VM session reports `workspace_lifecycle` instead. There too
 `reason_code` is `volume_missing`, `volume_replaced` or `volume_unchecked` when the
 session's kept disk is gone, was replaced, or can't be checked yet.
 
+An ended VM session has `vm_files_not_saved` when the files in its VM are gone.
+Its value is `no_snapshot_store`: the disk went with the VM, and the installation
+has no snapshot store. The answer of the request that ended the session has the
+field too, with a `message`, if the session has ended by then. It is absent
+otherwise.
+
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.
 
