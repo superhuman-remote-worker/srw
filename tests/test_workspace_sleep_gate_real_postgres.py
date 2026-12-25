@@ -458,12 +458,18 @@ def _limit(value):
 
 #: The row of a live talk, and whether it holds its job. A row whose end nobody
 #: wrote stops to count: 120 seconds after the call came in, or 120 seconds
-#: after the longest talk its line allows (900 seconds when that is not known).
+#: after the longest talk its line allows (900 seconds when that is not known),
+#: which starts at most 120 seconds after the call came in.
 TALKS = {
     "ringing": (("ringing", {"began": 110}), True),
     "ringing for too long": (("ringing", {"began": 121}), False),
     "active": (("active", {"began": 1015, "accepted": 1010}), True),
-    "active, rang for long": (("active", {"began": 7200, "accepted": 0}), True),
+    # The pod of the line writes the start by its own clock, which may be wrong.
+    "start ahead": (("active", {"began": 1130, "accepted": -86400}), True),
+    "start ahead, for too long": (
+        ("active", {"began": 1141, "accepted": -86400}),
+        False,
+    ),
     "active for too long": (("active", {"accepted": 1021}), False),
     "no start": (("active", {"began": 1010}), True),
     "no start, for too long": (("active", {"began": 1021}), False),

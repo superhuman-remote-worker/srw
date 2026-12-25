@@ -106,15 +106,18 @@ def live_talk_sql(job: str) -> str:
     its pod may be gone for good. So a row counts for a limited time: 120
     seconds from its creation while it rings, and the longest talk its line
     allows (900 seconds when that is no whole number) plus 120 seconds once it
-    is active. The pod's lease on the row says less: it runs out in a talk that
-    moves to another pod, and a dead pod still holds one.
+    is active. That starts when the call was accepted, by the clock of the pod,
+    but at most 120 seconds after the row was made. The pod's lease on the row
+    says less: it runs out in a talk that moves to another pod, and a dead pod
+    still holds one.
     """
     longest = "talk.handoff->'limits'->>'max_duration_s'"
     return (
         "EXISTS (SELECT 1 FROM live_sessions talk "
         f"WHERE talk.job_id = {job} AND clock_timestamp() < CASE talk.status "
         "WHEN 'ringing' THEN talk.created_at + interval '120 seconds' "
-        "WHEN 'active' THEN COALESCE(talk.accepted_at, talk.created_at) "
+        "WHEN 'active' THEN LEAST(COALESCE(talk.accepted_at, talk.created_at), "
+        "talk.created_at + interval '120 seconds') "
         "+ make_interval(secs => 120 + "
         f"CASE WHEN {longest} ~ '^[0-9]{{1,5}}$' THEN ({longest})::int "
         "ELSE 900 END) END)"

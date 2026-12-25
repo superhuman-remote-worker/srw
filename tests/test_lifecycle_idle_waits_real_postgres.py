@@ -284,6 +284,34 @@ async def test_the_reaper_guard_sees_a_live_talk(db):
 
 
 @pytest.mark.asyncio
+async def test_the_reaper_leaves_a_waiting_job_somebody_talks_to(db):
+    from tests.test_container_idle_release_store_real_postgres import (
+        add_talk,
+        end_talks,
+    )
+
+    job_id = await insert_job(db, status="pending_review")
+    pod = MagicMock()
+    pod.metadata.name = POD_NAME
+    pod.metadata.labels = {"srw/job-id": str(job_id)}
+    pod.metadata.uid = str(uuid4())
+    pod.status.phase = "Running"
+    provisioner = MagicMock(_k8s_available=True)
+    provisioner._core_api.list_namespaced_pod.return_value.items = [pod]
+    containers = WorkspaceInstanceManager(provisioner, None, None, db)
+
+    async def reapable():
+        [inst] = await containers.list_instances()
+        return await containers.is_reapable(inst)
+
+    assert await reapable() is True
+    await add_talk(db, job_id, "active", accepted=0)
+    assert await reapable() is False
+    await end_talks(db, job_id)
+    assert await reapable() is True
+
+
+@pytest.mark.asyncio
 async def test_the_vm_reaper_leaves_a_waiting_job_somebody_talks_to(db):
     from tests.test_container_idle_release_store_real_postgres import (
         add_talk,
