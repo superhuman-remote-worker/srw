@@ -14,7 +14,6 @@ import inspect
 import json
 import logging
 import os
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -62,8 +61,8 @@ from orchestrator.services.job_workspace_restore_record import (
 )
 from orchestrator.services.snapshot_service import (
     SnapshotStoreUnreachable,
+    downloaded_archive_file,
     snapshot_store_unreachable,
-    snapshot_tmp_dir,
 )
 from orchestrator.services.ssh_helpers import (
     EXTRACT_HOME_REMOTE_CMD,
@@ -2970,14 +2969,7 @@ class WorkspaceSuspensionService:
                     expected_checksum_sha256,
                 )
                 return False
-        with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst",
-            delete=True,
-            prefix="restore_",
-            dir=snapshot_tmp_dir(),
-        ) as tmp:
-            tar_path = tmp.name
-
+        with downloaded_archive_file() as tar_path:
             try:
                 ok = await self._snapshot_service.download_snapshot(
                     entity_id,

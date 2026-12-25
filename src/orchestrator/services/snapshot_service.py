@@ -34,7 +34,7 @@ import tempfile
 import threading
 import unicodedata
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -311,6 +311,26 @@ def snapshot_tmp_dir() -> str | None:
             path,
         )
     return None
+
+
+@contextlib.contextmanager
+def downloaded_archive_file(prefix: str = "restore_") -> Iterator[str]:
+    """The path of an empty file for a downloaded archive. It is gone after the block.
+
+    A download that fails removes its file. ``NamedTemporaryFile`` of Python 3.11
+    then removes it once more, and its FileNotFoundError takes the place of the real
+    error, of a cancellation or of the caller's answer.
+    """
+
+    handle, path = tempfile.mkstemp(
+        suffix=".tar.zst", prefix=prefix, dir=snapshot_tmp_dir()
+    )
+    os.close(handle)
+    try:
+        yield path
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
 
 
 def _tool_error_lines(stderr_tail: bytes, *, limit: int = 2048) -> str:

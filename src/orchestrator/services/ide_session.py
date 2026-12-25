@@ -3156,9 +3156,7 @@ class IdeSessionService:
         | None = None,
     ) -> bool:
         """Download S3 snapshot and extract into the IDE pod via SSH."""
-        import tempfile
-
-        from orchestrator.services.snapshot_service import snapshot_tmp_dir
+        from orchestrator.services.snapshot_service import downloaded_archive_file
 
         async def fail(error: str) -> None:
             updates = {"status": "failed", "error": error}
@@ -3179,14 +3177,7 @@ class IdeSessionService:
             await fail("Snapshot service is unavailable")
             return False
 
-        with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst",
-            delete=True,
-            prefix=f"restore_{job_id[:8]}_",
-            dir=snapshot_tmp_dir(),
-        ) as tmp:
-            tar_path = tmp.name
-
+        with downloaded_archive_file(prefix=f"restore_{job_id[:8]}_") as tar_path:
             ok = await self._snapshot_service.download_snapshot(job_id, tar_path)
             if not ok:
                 error_msg = "Failed to download snapshot"
@@ -3461,9 +3452,7 @@ class IdeSessionService:
             restore still reported success and the agent resumed on an empty
             or half-populated tree.
         """
-        import tempfile
-
-        from orchestrator.services.snapshot_service import snapshot_tmp_dir
+        from orchestrator.services.snapshot_service import downloaded_archive_file
 
         if not self._snapshot_service:
             return False
@@ -3485,14 +3474,7 @@ class IdeSessionService:
         ):
             return False
 
-        with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst",
-            delete=True,
-            prefix=f"restore_{job_id[:8]}_",
-            dir=snapshot_tmp_dir(),
-        ) as tmp:
-            tar_path = tmp.name
-
+        with downloaded_archive_file(prefix=f"restore_{job_id[:8]}_") as tar_path:
             # Download from S3
             ok = await self._snapshot_service.download_snapshot(job_id, tar_path)
             if not ok:

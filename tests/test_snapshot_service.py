@@ -1331,6 +1331,36 @@ class TestDownloadOutOfTime:
         assert body.closed and not copy.exists()
         assert body.reads < body.PARTS
 
+    @pytest.mark.asyncio
+    async def test_a_second_cancel_changes_nothing(self, fake_svc, fake_s3, tmp_path):
+        """It arrives while the cancelled download comes to its end. Nothing may go on
+        writing after the caller has gone."""
+        body, copy = _SlowBody(), tmp_path / "archive"
+        fake_s3.get_object = lambda **_: {"Body": body}
+        read = asyncio.Event()
+        loop, answer = asyncio.get_running_loop(), threading.Event()
+
+        def one_read(_size):
+            loop.call_soon_threadsafe(read.set)
+            answer.wait(5)
+            return b"x"
+
+        body.read = one_read
+        download = asyncio.create_task(
+            fake_svc.download_blob_file("key", str(copy), max_bytes=1 << 20)
+        )
+        await asyncio.wait_for(read.wait(), 5)
+        for _ in range(2):
+            download.cancel()
+            await asyncio.sleep(0.01)
+        assert not download.done() and not body.closed
+
+        answer.set()
+        with pytest.raises(asyncio.CancelledError):
+            await download
+
+        assert body.closed and not copy.exists()
+
 
 class TestGetStorageStatsHistoryExclusion:
     """``history/`` generations must not inflate the snapshot count, but
