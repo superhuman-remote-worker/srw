@@ -47,6 +47,7 @@ import {
   deskItems,
   resultPhase,
   reviewCounts,
+  repeatsSummary,
   statedReason,
   taskText,
   verdictLines,
@@ -552,18 +553,20 @@ export function deliverableFilePath(deliverable: string): string | null {
                             <button type="button" class="link" (click)="openExternal(pullRequest()!.url)">{{ 'jobResult.decision.openPullRequest' | transloco }}</button>
                           </p>
                         } @else {
-                          <p class="dock-note" [class.dock-note--ways]="startsOver()">{{ 'jobResult.decision.' + (restartable() ? (startsOver() ? 'noteFailed' : 'noteEnded') : freezeType() ? 'noteStop' : 'note') | transloco }}</p>
+                          <p class="dock-note" [class.dock-note--ways]="startsOver()">{{ 'jobResult.decision.' + (needsFeedback() ? 'noteFeedback' : restartable() ? (startsOver() ? 'noteFailed' : 'noteEnded') : freezeType() ? 'noteStop' : 'note') | transloco }}</p>
                         }
                         <div class="dock-actions">
                           @if (startsOver()) {
                             <app-button variant="secondary" (clicked)="startOver()" data-testid="review-start-over">{{ 'jobResult.decision.startOver' | transloco }}</app-button>
                           }
-                          @if (!restartable() || takesFeedback()) {
-                            <app-button [variant]="advice() === 'changes' && !restartable() ? 'primary' : 'secondary'" (clicked)="openFeedback()" data-testid="review-request-changes">
+                          @if (!restartable() || takesFeedback() || needsFeedback()) {
+                            <app-button [variant]="needsFeedback() || (advice() === 'changes' && !restartable()) ? 'primary' : 'secondary'" (clicked)="openFeedback()" data-testid="review-request-changes">
                               {{ (freezeType() || restartable() ? 'jobResult.decision.giveFeedback' : 'jobResult.decision.requestChanges') | transloco }}
                             </app-button>
                           }
-                          @if (restartable()) {
+                          @if (needsFeedback()) {
+                            <!-- The server refuses to continue without it. -->
+                          } @else if (restartable()) {
                             <!-- Whether the same settings do better next time is not known here. -->
                             <app-button [variant]="startsOver() ? 'secondary' : 'primary'" [loading]="isResuming()" (clicked)="continueJob()" data-testid="review-restart">
                               {{ (isResuming() ? 'jobReview.actions.continuing' : 'jobReview.actions.continue') | transloco }}
@@ -719,10 +722,10 @@ export function deliverableFilePath(deliverable: string): string | null {
                           <strong>{{ 'jobs.lifecycle.state.unsaved' | transloco }}</strong>
                           @if (files.reason_code) { · {{ lifecycleReasonKey(files.reason_code) | transloco }} }
                           @if (files.next_retry_at) { · {{ 'jobs.lifecycle.nextRetry' | transloco }}: {{ formatDate(files.next_retry_at) }} }
-                          · {{ (files.kept_until ? 'jobs.lifecycle.keptUntil' : 'jobs.lifecycle.keptForGood') | transloco: {time: files.kept_until ? formatDate(files.kept_until) : ''} }}
+                          · {{ (files.kept_until ? 'jobs.lifecycle.keptUntil' : 'jobs.lifecycle.keptForGood') | transloco: {time: files.kept_until ? formatDate(files.kept_until, true) : ''} }}
                         </p>
                       } @else if (job()!.snapshot_kept_until; as until) {
-                        <p class="quiet" data-testid="result-files-kept">{{ 'jobs.detail.filesKeptUntil' | transloco }}: {{ formatDate(until) }}</p>
+                        <p class="quiet" data-testid="result-files-kept">{{ 'jobs.detail.filesKeptUntil' | transloco }}: {{ formatDate(until, true) }}</p>
                       }
                     </dd>
                   </div>
@@ -1067,7 +1070,8 @@ export class JobReviewComponent {
   /** Why it stopped, in parts; old news once the job is on its way again. */
   readonly reason = computed(() => {
     const reason = this.queued() || this.holdUnknown() ? null : statedReason(this.job());
-    return reason ? codeSpans(reason) : [];
+    if (!reason || (this.notDone() && repeatsSummary(reason, this.summary()))) return [];
+    return codeSpans(reason);
   });
   readonly failed = computed(() => this.job()?.status === 'failed');
   /**
@@ -1081,6 +1085,11 @@ export class JobReviewComponent {
   /** A job that stopped can go on, by the rules of the jobs list. */
   readonly restartable = computed(() => canResumeFromJobsList(this.job()) && !this.queued() && !this.holdUnknown());
   readonly takesFeedback = computed(() => canResumeJob(this.job()));
+  /** The stop of a phase stays on a job that was cancelled there: the server
+   *  then lets it go on only with feedback. */
+  readonly needsFeedback = computed(
+    () => this.restartable() && asRecord(this.job()?.freeze_data)?.['freeze_type'] === 'phase_boundary',
+  );
   /** A job keeps the settings it was created with, so a failed one that needs
    *  others starts over as a new job. */
   readonly startsOver = computed(() => this.failed() && !!this.job()?.description?.trim());
@@ -1328,12 +1337,14 @@ export class JobReviewComponent {
     this.loadJob();
   }
 
-  /** An open page keeps up with a job that runs, up to the next result. */
+  /** An open page keeps up with a job that runs, up to the next result, and
+   *  with what a job that has not started waits for. */
   private follow(): void {
     const job = this.job();
     if (!job || !this.underway() || document.hidden) return;
     this.api.getJob(job.id).subscribe((now) => {
-      if (!now || this.job() !== job || now.status === job.status) return;
+      if (!now || this.job() !== job) return;
+      if (now.status === job.status && statedReason(now) === statedReason(job)) return;
       if (resultPhase(now.status) !== this.phase()) {
         // The message goes, and the way on beside it: whoever stood there is
         // taken to the top, where the new state is.
@@ -1904,6 +1915,8 @@ export class JobReviewComponent {
       if (answer) this.decided.emit(jobId);
       if (gone()) return;
       busy.set(false);
+      // After a refusal too: the job may stand differently by now.
+      if (!answer) this.loadJob();
       if (unsaved) {
         // Not a failure yet: the person is asked first.
         this.unsavedResume.set(() => this.decide(request, busy, messages, afterwards, true));
@@ -1916,8 +1929,6 @@ export class JobReviewComponent {
       );
       this.resultIsError.set(!answer);
       if (!answer) {
-        // The kept workspace may be going by now.
-        if (discard) this.loadJob();
         // The button was out of use while it waited, and lost the focus.
         this.focusSoon('.message', '.dock');
         return;
@@ -1981,9 +1992,10 @@ export class JobReviewComponent {
   protected readonly effectiveJobStatus = effectiveJobStatus;
   protected readonly jobStatusLabelKey = jobStatusLabelKey;
 
-  formatDate(dateString: string): string {
+  formatDate(dateString: string, withYear = false): string {
     const date = new Date(dateString);
     return date.toLocaleDateString(this.transloco.getActiveLang(), {
+      ...(withYear ? {year: 'numeric'} : {}),
       day: '2-digit',
       month: 'short',
       hour: '2-digit',

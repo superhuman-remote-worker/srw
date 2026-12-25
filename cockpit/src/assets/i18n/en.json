@@ -5036,6 +5036,7 @@
       "note": "Approving completes the job. Requesting changes sends it back to the agent.",
       "noteStop": "The job waits until you decide.",
       "noteEnded": "The job has stopped. Continuing starts the agent again.",
+      "noteFeedback": "The job has stopped. Give feedback to let it go on.",
       "noteFailed": "Continuing starts the agent again with the same settings. For other settings, start a new job with this task.",
       "startOver": "New job with this task",
       "mergeFirst": "Merge pull request #{{number}} before you approve.",
@@ -5841,6 +5842,7 @@
       "no_protected_mount": "This session no longer has a protected cloud mount, so its staged changes cannot be applied.",
       "job_state_conflict": "The job's workspace changed while this request ran. Reload the job and try again.",
       "workspace_cleanup_in_progress": "The workspace of this job's last run is still being cleaned up. Try again in a minute. If it stays like this for more than half an hour, an administrator has to check the workspace.",
+      "workspace_files_not_saved": "The files of this job are not saved yet, so it was not resumed. SRW is trying again now. To resume it without them, open the job: you are asked there first.",
       "workspace_start_failed": "The job's workspace could not start, and resuming again would fail the same way. Ask an administrator to check the workspace image and settings.",
       "workspace_retirement_refused": "The workspace that did not start could not be replaced yet. Try Resume again in a minute.",
       "workspace_retirement_unavailable": "This deployment cannot replace the job's workspace.",
@@ -5857,7 +5859,7 @@
       "staging_missing": "The staged content is no longer available in storage, so it cannot be applied. Re-stage the changes and review them again.",
       "invalid_epoch": "This review is out of date. Reload it and decide again.",
       "completion_parked": "This job's last report could not be processed and is waiting for an administrator. It can be resumed once an administrator unparks or resolves the report.",
-      "feedback_required": "This job stopped for a review. Write feedback to say what it should change, or approve it."
+      "feedback_required": "This job stopped for a review. Open its result and give feedback to continue it."
     },
     "projects": {
       "loadFailed": "Couldn't load your projects.",

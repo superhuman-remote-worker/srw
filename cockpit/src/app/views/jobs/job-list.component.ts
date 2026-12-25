@@ -2298,11 +2298,8 @@ export class JobListComponent implements OnInit, OnDestroy {
     if (job && !canResumeFromJobsList(job)) return;
     this.api
       .resumeJob(jobId, undefined, undefined, {unsaved: () => this.unsavedResumeJobId.set(jobId)})
-      .subscribe((result) => {
-        if (result) {
-          this.refresh();
-        }
-      });
+      // After a refusal too: the job may stand differently by now.
+      .subscribe(() => this.refresh());
   }
 
   /** The person gave the unsaved files up: the job starts again from Git. */

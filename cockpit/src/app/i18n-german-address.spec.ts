@@ -17,7 +17,7 @@ const INFORMAL_PRONOUN = /\b(du|dich|dir|dein(e|en|em|er|es)?|euch|euer|eure[mnr
 // out: they are nouns, or say what SRW is doing.
 const INFORMAL_REQUEST = new RegExp(
   '(^|[.!?:;,–—] )(' +
-    'aktiviere|aktualisiere|beende|benenne|beschreibe|bestätige|entferne|erlaube|erstelle|' +
+    'aktiviere|aktualisiere|beende|benenne|beschreibe|bestätige|brich|entferne|erlaube|erstelle|' +
     'fülle|füge|gib|klicke|konfiguriere|kopiere|lade|lass|lege|lies|lösche|melde|nimm|nutze|' +
     'öffne|ordne|passe|prüfe|registriere|rufe|schließe|schreibe|sende|setze|speichere|starte|' +
     'stelle|trage|überlege|verknüpfe|versuche?|verwende|verwirf|wähle|wechsle|wende' +

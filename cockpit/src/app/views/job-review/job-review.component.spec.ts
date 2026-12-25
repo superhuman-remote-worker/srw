@@ -21,6 +21,7 @@ import { JobArtifactService } from '../../core/services/job-artifact.service';
 import { UserService } from '../../core/services/user.service';
 import { AppToastService } from '../../ui/toast';
 import { JobResultContentService } from './job-result-content.service';
+import type { DeskItem } from './job-result-presentation';
 import {
   JobReviewComponent,
   deliverableFilePath,
@@ -1106,6 +1107,42 @@ describe('JobReviewComponent delivery section', () => {
       expect(page.resultMessage()).toBeNull();
     });
 
+    it('shows how the job stands now when a Resume was refused', async () => {
+      heldBy = 'operator';
+      const root = await render({}, null, undefined, {status: 'paused'});
+      const page = fixture.componentInstance;
+      // The server gave the job its end back while it refused.
+      api['getJob'].mockReturnValue(of(reviewJob({}, {status: 'cancelled'})));
+      api['resumeJob'].mockImplementation((_id: string, _text: unknown, _agent: unknown, options: {refused: (why: string) => void}) => {
+        options.refused('It is being cleaned up.');
+        return of(null);
+      });
+      page.continueJob();
+      fixture.detectChanges();
+      expect(page.job()?.status).toBe('cancelled');
+      expect(root.querySelector('.message')?.textContent).toContain('It is being cleaned up.');
+    });
+
+    it('shows a knowledge note and a pull request in words, with nothing to download', async () => {
+      const elsewhere = {
+        status: 'not_checked', media_type: null, byte_size: null, file_count: null, preview: null, required: true,
+      } as const;
+      handedIn = {
+        ...(readyFixture as JobResult),
+        evidence: [],
+        deliverables: [
+          {...elsewhere, id: 'dl_kb', path: 'kb:decision-log', name: 'decision-log', type: 'note', reason: 'knowledge_note'},
+          {...elsewhere, id: 'dl_pr', path: 'pr:Acme/WidgetShop', name: 'Acme/WidgetShop', type: 'pull_request', reason: 'pull_request'},
+        ],
+      };
+      const root = await render();
+      const {items} = root.querySelector('app-job-result-desk') as unknown as {items: DeskItem[]};
+      expect(items.map((item) => [item.name, item.preview, item.downloadable, en.jobResult.item[item.noteKey as 'pull_request'].text])).toEqual([
+        ['decision-log', null, false, "Find it in the project's knowledge base."],
+        ['Acme/WidgetShop', null, false, 'Open it under Next steps.'],
+      ]);
+    });
+
     it('keeps what was being written for a job until it is sent', async () => {
       handedIn = readyFixture as JobResult;
       await render();
@@ -1171,6 +1208,55 @@ describe('JobReviewComponent delivery section', () => {
 
     expect(root.querySelector('[data-testid="review-approve"]')).toBeNull();
     expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
+  });
+
+  // The stop of a phase stays on a job that was cancelled there, and the server
+  // then refuses a Resume without feedback.
+  it.each([
+    {status: 'cancelled', freeze_data: {freeze_type: 'phase_boundary'}},
+    {status: 'failed', freeze_data: JSON.stringify({freeze_type: 'phase_boundary'})},
+    {status: 'paused', freeze_data: {freeze_type: 'phase_boundary'}},
+  ] as Partial<Job>[])('goes on only with feedback after a phase, when it is $status', async (stopped) => {
+    heldBy = 'operator';
+    const root = await render(undefined, OPEN_STATUS, undefined, stopped);
+    const feedback = root.querySelector('[data-testid="review-request-changes"]');
+
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+    expect((feedback as unknown as {variant: string}).variant).toBe('primary');
+    expect(root.querySelector('.dock-note')?.textContent).toBe(en.jobResult.decision.noteFeedback);
+
+    fixture.componentInstance.feedbackText = 'Go on with the second phase.';
+    fixture.componentInstance.continueWithFeedback();
+    expect(api['resumeJob']).toHaveBeenCalledWith(
+      JOB_ID, 'Go on with the second phase.', undefined, expect.anything(),
+    );
+  });
+
+  it('still goes on without feedback after any other stop', async () => {
+    const root = await render(undefined, OPEN_STATUS, undefined, {
+      status: 'cancelled', freeze_data: {freeze_type: 'job_complete'},
+    });
+    expect((root.querySelector('[data-testid="review-restart"]') as unknown as {variant: string}).variant).toBe('primary');
+    expect(root.querySelector('.dock-note')?.textContent).toBe(en.jobResult.decision.noteEnded);
+  });
+
+  it('says why a job waits for its VM, and keeps up with it', async () => {
+    vi.useFakeTimers();
+    try {
+      const vm = {requested_backend: 'vm', assigned_backend: 'vm', effective_backend: null, state: 'waiting'} as Job['workspace_contract'];
+      const root = await render({}, null, vm, {status: 'created'});
+      const reason = () => root.querySelector('[data-testid="result-reason"]')?.textContent;
+      expect(reason()).toBeUndefined();
+
+      api['getJob'].mockReturnValue(of({
+        ...reviewJob({}, {status: 'created', error_message: 'The VM controller cannot be reached.'}), workspace_contract: vm,
+      }));
+      vi.advanceTimersByTime(8_000);
+      fixture.detectChanges();
+      expect(reason()).toBe('The VM controller cannot be reached.');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('lets a held job go on, and leaves a queued one to the dispatcher', async () => {
@@ -1346,6 +1432,23 @@ describe('JobReviewComponent delivery section', () => {
       expect(root.querySelector('[data-testid="result-summary"] [data-testid="task-not-done"]')).not.toBeNull();
     });
 
+    it('is not said a second time by the reason of a failed job', async () => {
+      handedIn = {
+        ...(readyFixture as JobResult),
+        summary: 'No shell tool.\n\nNothing was changed.',
+        verdict: {state: 'problem', reasons: [{code: 'could_not_do', count: 1}]},
+      };
+      const reasonOf = async (error_message: string) => {
+        TestBed.resetTestingModule();
+        const root = await render(undefined, OPEN_STATUS, undefined, {status: 'failed', error_message});
+        expect(said(root)).toEqual([en.jobReview.taskNotDone]);
+        return root.querySelector('[data-testid="result-reason"]')?.textContent;
+      };
+      expect(await reasonOf(`The agent could not do the task: ${handedIn.summary}`)).toBeUndefined();
+      // Anything else is news.
+      expect(await reasonOf('The workspace ran out of memory.')).toBe('The workspace ran out of memory.');
+    });
+
     it('is not said of an agent that is only unsure', async () => {
       handedIn = readyFixture as JobResult;
       frozen = {summary: 'Unsure about the result.', confidence: 0};
@@ -1409,6 +1512,7 @@ describe('JobReviewComponent delivery section', () => {
       expect(text).toContain(en.jobs.lifecycle.state.unsaved);
       expect(text).toContain(en.jobs.lifecycle.nextRetry);
       expect(text).toContain('is deleted then');
+      expect(text).toContain('2026');
       expect(row(root, 'result-files-kept')).toBeUndefined();
     });
 
@@ -1426,6 +1530,8 @@ describe('JobReviewComponent delivery section', () => {
         status: 'completed', snapshot_kept_until: '2027-01-08T10:00:00Z',
       });
       expect(row(root, 'result-files-kept')).toContain(`${en.jobs.detail.filesKeptUntil}: `);
+      // A year from now is not this week.
+      expect(row(root, 'result-files-kept')).toContain('2027');
       expect(row(root, 'result-files-unsaved')).toBeUndefined();
     });
 
@@ -1483,6 +1589,16 @@ describe('JobReviewComponent delivery section', () => {
       page.resumeWithoutUnsavedFiles();
       expect(page.resultMessage()).toContain('It is being cleaned up.');
       expect(api['getJob'].mock.calls.length).toBe(reads + 1);
+    });
+
+    it('leave the question open while the job is read again', async () => {
+      await render({}, null, undefined, KEPT);
+      const page = fixture.componentInstance;
+      refuseUnsaved();
+      const reads = api['getJob'].mock.calls.length;
+      page.continueJob();
+      expect(api['getJob'].mock.calls.length).toBe(reads + 1);
+      expect(page.unsavedResume()).not.toBeNull();
     });
 
     it('never ask about a job that is no longer on the page', async () => {

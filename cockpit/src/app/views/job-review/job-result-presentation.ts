@@ -1,3 +1,4 @@
+import type {Job} from '../../core/models/api.model';
 import type {
   JobResult,
   JobResultCheck,
@@ -7,6 +8,7 @@ import type {
   JobResultReasonCode,
   JobResultState,
 } from '../../core/models/job-result.model';
+import {jobRunsInVm} from '../../core/util/vm-lifecycle';
 
 /** One sentence under the verdict: an i18n key below `jobResult`, with its values. */
 export interface ResultLine {
@@ -213,11 +215,32 @@ export function reviewCounts(review: NonNullable<JobResult['review']>): RowCount
 /** Statuses whose `error_message` says why the job stands where it does. */
 const EXPLAINED = new Set(['failed', 'paused', 'pending_review', 'blocked_undelivered']);
 
-/** Why a job failed, paused or is held for review, when the server said so. */
+/**
+ * Why a job failed, paused or is held for review, when the server said so. A
+ * job that has not started says what it waits for when that is its VM, as in
+ * the jobs list.
+ */
 export function statedReason(
-  job: {status: string; error_message?: string | null} | null | undefined,
+  job:
+    | Pick<Partial<Job>, 'error_message' | 'vm_creation' | 'workspace_contract'> & {status: string}
+    | null
+    | undefined,
 ): string | null {
-  return (job && EXPLAINED.has(job.status) && job.error_message?.trim()) || null;
+  if (!job) return null;
+  const reason = job.error_message?.trim() || null;
+  if (job.status === 'created') {
+    if (job.vm_creation) return reason ?? job.vm_creation.message;
+    return jobRunsInVm(job) ? reason : null;
+  }
+  return EXPLAINED.has(job.status) ? reason : null;
+}
+
+/** The server's sentence for a task the agent could not do, before its summary. */
+const COULD_NOT_DO = 'The agent could not do the task: ';
+
+/** Whether a reason says no more than the summary, which the page shows itself. */
+export function repeatsSummary(reason: string, summary: string | null): boolean {
+  return !!summary && reason === COULD_NOT_DO + summary.trim();
 }
 
 /** A server's message in parts: what stands between backticks is a name. */

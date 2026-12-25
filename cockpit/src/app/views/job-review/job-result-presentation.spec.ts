@@ -4,6 +4,7 @@ import de from '../../../assets/i18n/de-DE.json';
 import en from '../../../assets/i18n/en.json';
 import problemFixture from '../../core/models/fixtures/job-result-problem.json';
 import readyFixture from '../../core/models/fixtures/job-result.json';
+import type {Job} from '../../core/models/api.model';
 import type {JobResult} from '../../core/models/job-result.model';
 import {
   DeskItem,
@@ -177,6 +178,17 @@ describe('statedReason', () => {
 
   it.each(['failed', 'paused', 'pending_review', 'blocked_undelivered'])('says why a job is %s', (status) => {
     expect(statedReason({status, error_message: ` ${why}\n`})).toBe(why);
+  });
+
+  it('says what a job that has not started waits for, when that is its VM', () => {
+    const vm = {workspace_contract: {assigned_backend: 'vm'} as Job['workspace_contract']};
+    const creation = {vm_creation: {message: 'Waiting for the VM controller.'} as Job['vm_creation']};
+    expect(statedReason({status: 'created', error_message: why, ...vm})).toBe(why);
+    expect(statedReason({status: 'created', error_message: why, ...creation})).toBe(why);
+    expect(statedReason({status: 'created', ...creation})).toBe('Waiting for the VM controller.');
+    expect(statedReason({status: 'created', ...vm})).toBeNull();
+    // As in the jobs list: nothing new for a job without a VM.
+    expect(statedReason({status: 'created', error_message: why})).toBeNull();
   });
 
   it('stays silent without a reason, and on a job the message no longer describes', () => {

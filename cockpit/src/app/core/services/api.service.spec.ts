@@ -145,6 +145,16 @@ describe('ApiService.resumeJob with files that are not saved', () => {
   });
 });
 
+describe('the texts of a refused Resume', () => {
+  it.each([['en', en], ['de-DE', de]])('ask for nothing that cannot be done (%s)', (_lang, texts) => {
+    // A job cancelled after a phase is refused too, and cannot be approved.
+    expect(texts.errors.code.feedback_required).not.toMatch(/approve|genehmig/i);
+    // For a person, who has no request body.
+    expect(texts.errors.code.workspace_files_not_saved).toBeTruthy();
+    expect(texts.errors.code.workspace_files_not_saved).not.toContain('discard_unsaved_files');
+  });
+});
+
 describe('ApiService.resumeJob while the last workspace is cleaned up', () => {
   it.each([
     ['en', en, 'still being cleaned up. Try again in a minute.'],

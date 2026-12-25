@@ -353,6 +353,53 @@ test('a job that stopped can go on from its page', async ({page}) => {
   await expect(page.getByTestId('review-restart')).toHaveCount(0);
 });
 
+test('a job cancelled after a phase goes on with feedback, and offers nothing else', async ({page}) => {
+  let cancelled = true;
+  await page.route(`**/api/jobs/${JOB.pause}`, async (route) => {
+    const answer = await route.fetch();
+    const job = await answer.json();
+    await route.fulfill({
+      response: answer,
+      json: cancelled ? {...job, status: 'cancelled', freeze_data: JSON.stringify({freeze_type: 'phase_boundary'})} : job,
+    });
+  });
+  await openResult(page, JOB.pause);
+  const dock = page.locator('.dock');
+  await expect(dock).toContainText('Give feedback to let it go on.');
+  await expect(dock.getByRole('button')).toHaveText(['Give feedback']);
+  await dock.getByRole('button', {name: 'Give feedback'}).click();
+  await page.locator('.feedback textarea').fill('Go on with the second phase.');
+  cancelled = false;
+  await page.locator('.feedback').getByRole('button', {name: 'Send to the agent'}).click();
+  await expect(page.locator('.message')).toHaveText('Sent. The agent continues with your feedback.');
+  expect((await fixtureState(page)).resumes).toEqual([{feedback: 'Go on with the second phase.'}]);
+});
+
+test('says where a knowledge note and a pull request are', async ({page}) => {
+  const elsewhere = {status: 'not_checked', media_type: null, byte_size: null, file_count: null, preview: null, required: true};
+  await page.route(`**/api/jobs/${JOB.ready}/result`, async (route) => {
+    const answer = await route.fetch();
+    await route.fulfill({
+      response: answer,
+      json: {
+        ...(await answer.json()),
+        evidence: [],
+        deliverables: [
+          {...elsewhere, id: 'dl_kb', path: 'kb:decision-log', name: 'decision-log', type: 'note', reason: 'knowledge_note'},
+          {...elsewhere, id: 'dl_pr', path: 'pr:Acme/WidgetShop', name: 'Acme/WidgetShop', type: 'pull_request', reason: 'pull_request'},
+        ],
+      },
+    });
+  });
+  await openResult(page, JOB.ready);
+  const note = page.locator('.viewer .note');
+  await page.locator('[data-item=dl_kb]').click();
+  await expect(note).toContainText('decision-log is a knowledge note');
+  await page.locator('[data-item=dl_pr]').click();
+  await expect(note).toContainText('Open it under Next steps.');
+  await expect(note.getByRole('button')).toHaveCount(0);
+});
+
 test('files that are not saved are given up only by someone who was asked', async ({page}) => {
   await page.route(`**/api/jobs/${JOB.failed}`, async (route) => {
     const answer = await route.fetch();

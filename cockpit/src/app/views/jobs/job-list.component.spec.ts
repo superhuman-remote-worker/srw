@@ -1049,6 +1049,16 @@ describe('JobListComponent — server-resolved tree', () => {
     expect(component.unsavedResumeJobId()).toBeNull();
   });
 
+  it('reads the jobs again after every Resume, refused or not', () => {
+    const {fixture, component, api} = mountLogic();
+    fixture.detectChanges();
+    component.jobs.set([job('stuck', {status: 'cancelled'}) as JobSummary]);
+    const refresh = vi.spyOn(component, 'refresh');
+    vi.mocked(api.resumeJob).mockReturnValue(of(null));
+    component.resumeJob('stuck');
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
   it('routes paused workspace recovery through Retry and keeps Cancel available', () => {
     const retryWorkspaceRecovery = vi
       .fn()
