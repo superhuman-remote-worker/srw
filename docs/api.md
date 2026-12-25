@@ -455,7 +455,8 @@ send `"expert_id": null` with the new `expert`.
 An automation that answers live sessions (`trigger_type: live`) is started by
 a phone call on its line. A page can start the same talk: SRW starts the
 automation's job and answers with the address and the ticket the page
-connects its sound with.
+connects its sound with. [Talk to an agent](live-talks.md) describes the same from
+the Cockpit, without a page of your own.
 
 The token needs the `live:start` scope. Keep it on your page's server, never
 in the page: whoever has it can start talks. Give that server an SRW account

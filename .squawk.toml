@@ -295,6 +295,12 @@ excluded_rules = [
 #                NOT EXISTS would silently accept an incompatible object.
 #                test_session_submissions_real_postgres.py pins the applied
 #                checksum and exercises rollback and retry of the exact DDL.
+#        - app/0615, app/0616: frozen after applying to k3d (0616 exists
+#                because an edit of the applied 0615 broke the checksum there).
+#                One prefer-robust-stmts finding each: CREATE TABLE and ADD
+#                COLUMN without IF NOT EXISTS. The runner applies each file in
+#                one transaction, so a failure leaves nothing half done, and IF
+#                NOT EXISTS would silently accept an incompatible object.
 excluded_paths = [
     "src/orchestrator/database/migrations/app/0001_initial.sql",
     "src/orchestrator/database/migrations/vector/0001_initial.sql",
@@ -332,5 +338,7 @@ excluded_paths = [
     "src/orchestrator/database/migrations/app/0323_nonquota_retained_vm_resume.sql",
     "src/orchestrator/database/migrations/app/0587_project_network_tier_follows_the_installation.sql",
     "src/orchestrator/database/migrations/app/0612_session_submissions.sql",
+    "src/orchestrator/database/migrations/app/0615_mail_submissions.sql",
+    "src/orchestrator/database/migrations/app/0616_mail_graph_id.sql",
     "src/orchestrator/database/migrations/vector/0008_kb_index_chunking.sql",
 ]

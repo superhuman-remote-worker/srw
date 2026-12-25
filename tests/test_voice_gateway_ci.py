@@ -77,6 +77,15 @@ def test_both_pipelines_run_the_same_files():
 
 
 @pytest.mark.parametrize("name", ["develop", "main"])
+def test_every_part_of_the_voice_job_runs_and_no_file_runs_twice(name):
+    run = test_step(name)["run"]
+    parts = [int(part) for part in re.findall(r"^\s*(\d+)\) files=", run, re.M)]
+    assert parts == job(name)[1]["strategy"]["matrix"]["part"]
+    files = re.findall(r"tests/\S+\.py", run)
+    assert len(files) == len(set(files))
+
+
+@pytest.mark.parametrize("name", ["develop", "main"])
 def test_the_voice_job_fails_without_pipecat_and_pins_its_tools(name):
     _, voice = job(name)
     assert test_step(name)["env"]["SRW_REQUIRE_PIPECAT"] == "1"

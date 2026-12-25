@@ -93,7 +93,8 @@ cloud files, email, MCP servers, and other external systems.
 Depending on the selected expert, workspace, connectors, and deployment
 configuration, agents can research the web, interact with websites, process
 documents, work in git repositories, query databases, create file deliverables,
-manage citations, and delegate work to other agents.
+manage citations, delegate work to other agents, and
+[talk with people](docs/live-talks.md) by phone or from a web page.
 
 ## Quick start
 

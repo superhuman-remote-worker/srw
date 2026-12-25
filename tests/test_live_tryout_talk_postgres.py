@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 
 from orchestrator.services.live import tryout_talk
+from orchestrator.services.live.gateway import GatewayRefused
 from tests._fake_asterisk import until
 from tests._fake_gpt_live import FakeGptLive
 from tests.test_live_direct_postgres import ADDRESS, OFFER
@@ -288,6 +289,22 @@ class TestGptLive:
         assert await refusal(response) == (502, "talk_not_followed", None)
         [session] = talks.openai.sessions.values()
         assert [action for action, _ in session.rest_calls] == ["hangup"]
+
+    @pytest.mark.asyncio
+    async def test_a_start_is_answered_when_the_hang_up_breaks_too(
+        self, talks, monkeypatch
+    ):
+        async def unread(*_):
+            raise GatewayRefused(502, "talk_not_followed", "no events")
+
+        async def broken(*_):
+            raise RuntimeError("no hang-up")
+
+        monkeypatch.setattr(tryout_talk._Talk, "_attach", unread)
+        monkeypatch.setattr(tryout_talk._Talk, "hang_up", broken)
+        async with asyncio.timeout(5):
+            response = await talks.start(gpt(), offer=OFFER)
+        assert await refusal(response) == (502, "talk_not_followed", None)
 
     @pytest.mark.parametrize("offer", [None, "", "v=0\r\nm=video 9"])
     @pytest.mark.asyncio
