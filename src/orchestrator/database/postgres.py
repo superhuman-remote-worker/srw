@@ -68136,6 +68136,29 @@ class PostgresDB:
                     )
         return dict(row)
 
+    async def job_repository_records(self, job_id: str) -> Dict[str, Any]:
+        """What is open for a repository of this Job's own.
+
+        ``open``: its name in the records that ``trg_managed_job_repository_cleanup``
+        asks about. ``unnamed``: the row of the Job does not name one. Git did not
+        answer when the Job was made, or the server stopped before it wrote the name.
+        """
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT j.repo_name IS NULL AS unnamed,COALESCE("
+                "(SELECT a.repo_name FROM managed_repository_authorities a "
+                "WHERE a.authority_kind='job' AND a.authority_id=j.id "
+                "AND a.status IN ('provisioning','active','revoking') "
+                "ORDER BY a.generation DESC LIMIT 1),"
+                "(SELECT i.repo_name FROM managed_repository_creation_intents i "
+                "WHERE i.authority_kind='job' AND i.authority_id=j.id "
+                "AND i.status IN ('pending','created','deleting') "
+                "ORDER BY i.generation DESC LIMIT 1)) AS open "
+                "FROM jobs j WHERE j.id=$1",
+                UUID(str(job_id)),
+            )
+        return dict(row) if row is not None else {"unnamed": False, "open": None}
+
     async def finish_managed_repository_creation_cleanup(self, intent_id: str) -> bool:
         async with self.acquire() as conn:
             result = await conn.execute(

@@ -22,13 +22,16 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 
 from shared.repo_path_safety import REPO_NAME_RE, check_repo_path_shape
 
 logger = logging.getLogger(__name__)
+
+#: How long somebody who deletes a job waits for Git to say anything.
+_ANSWER_SECONDS = 5.0
 
 #: The largest file ``get_file_bytes`` holds in memory unless its caller asks for
 #: more. Above it the read fails, which every caller reports, instead of taking
@@ -643,6 +646,23 @@ class GiteaClient:
         except (TypeError, ValueError):
             pass
         return "conflict"
+
+    async def answers_for_repo(self, name: str) -> bool:
+        """Whether Git says now if it has this repository. "No" is an answer too.
+
+        False: it cannot be reached, has an error of its own, refuses the login, or
+        takes too long.
+        """
+        try:
+            async with asyncio.timeout(_ANSWER_SECONDS):
+                if not self._initialized and not await self.ensure_initialized():
+                    return False
+                status = await self.repository_creation_intent_status(
+                    name, intent_marker=str(uuid4())
+                )
+        except TimeoutError:
+            return False
+        return status != "unavailable"
 
     async def create_repo(self, name: str, *, intent_marker: str) -> Optional[str]:
         """Create or exactly re-adopt one durable creation intent.

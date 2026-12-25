@@ -98,6 +98,10 @@ _CHANGED_VOLUME_DELETE_MESSAGE = (
     "This job cannot be deleted yet: {why}. An administrator has to correct or "
     "delete that claim."
 )
+_GIT_UNREACHABLE_DELETE_MESSAGE = (
+    "Git can't be reached right now, so nothing of this job was deleted. Try again in "
+    "a moment."
+)
 # What a Delete says as it is, also from its workspace step.
 _THIS_DELETE_STOPS = (JobCheckpointPruneNotReady, JobDeleteRefused, JobVMAuditNotReady)
 # The guest of the job's VM does not answer. The VM is stopped from outside,
@@ -609,6 +613,47 @@ class JobControlOperations:
                 return False
             await asyncio.sleep(self.delete_teardown_poll_seconds)
 
+    async def _ask_git_first(self, job_id: str, job: Mapping[str, Any]) -> bool:
+        """Raises before anything is taken from a job whose repository could not go.
+
+        A repository that the row of the job names is only asked for. It goes where
+        the rest is given up: a step before that can still refuse, and the job goes on
+        with its history then. One that the row does not name holds nothing of the job
+        and goes now. The answer: whether there is a Git to delete the first one from.
+        """
+        d = self.dependencies
+        find = getattr(d.store, "job_repository_records", None)
+        found = await find(job_id) if find is not None else {}
+        name, unnamed = found.get("open"), found.get("unnamed")
+        if name is None or not unnamed:
+            named, unnamed = job.get("repo_name"), False
+            of_the_project = job.get("project_id") and named != f"job-{job_id[:8]}"
+            if (
+                not named
+                or of_the_project
+                or (job.get("parent_job_id") and job.get("branch_name"))
+            ):
+                # Only a branch goes, and the delete does not wait for that.
+                return True
+            if name is None and not getattr(d.gitea_client, "is_configured", True):
+                return False
+            name = named
+        answers = getattr(d.gitea_client, "answers_for_repo", None)
+        if (answers is None or await answers(name)) and (
+            not unnamed
+            or await d.revoke_and_delete_managed_repository(
+                d.store, d.gitea_client, name
+            )
+        ):
+            return True
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "job_git_unreachable",
+                "message": _GIT_UNREACHABLE_DELETE_MESSAGE,
+            },
+        )
+
     async def delete(
         self,
         job_id: str,
@@ -630,6 +675,7 @@ class JobControlOperations:
             ask = getattr(store, "refuse_a_delete_that_cannot_finish", None)
             if ask is not None:
                 await ask(job_id)
+            with_git = await self._ask_git_first(job_id, job)
             free_vm = getattr(store, "free_job_vm_for_delete", None)
             if free_vm is not None and await free_vm(job_id) is True:
                 job = dict(await store.get_job(job_id) or job)
@@ -829,7 +875,7 @@ class JobControlOperations:
             repo_name = job.get("repo_name")
             branch_name = job.get("branch_name")
             isolated_repo_name = f"job-{str(job.get('id') or job_id)[:8]}"
-            if repo_name or branch_name:
+            if with_git and (repo_name or branch_name):
                 if job.get("parent_job_id") and branch_name and repo_name:
                     if d.gitea_client.is_initialized:
                         await d.gitea_client.delete_branch(repo_name, branch_name)

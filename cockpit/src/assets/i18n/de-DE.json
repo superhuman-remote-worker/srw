@@ -5717,6 +5717,7 @@
       "vm_check_failed": "Es ließ sich nicht prüfen, ob die VM des Jobs und ihre Festplatte weg sind. Der Job wurde nicht gelöscht. Versuche es in ein paar Minuten noch einmal.",
       "job_workspace_kept": "Dieser Job hält seinen Arbeitsbereich noch. Brich den Job zuerst ab; gelöscht werden kann er, sobald sein Arbeitsbereich freigegeben ist, etwa eine Minute später.",
       "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuche das Löschen in einer Minute noch einmal.",
+      "job_git_unreachable": "Git ist gerade nicht erreichbar, deshalb wurde von diesem Job nichts gelöscht. Versuchen Sie es gleich noch einmal.",
       "job_running": "Der Job wurde nicht gelöscht: Ein Agent arbeitet noch daran. Brich den Job zuerst ab und lösche ihn dann.",
       "job_not_cancelled": "Der Job wurde nicht gelöscht: Seine VM läuft noch. Brich den Job zuerst ab und lösche ihn dann.",
       "vm_in_use": "Der Job wurde nicht gelöscht: Seine VM wird gerade angelegt, noch benutzt oder aufgeräumt. Lösche den Job in einer Minute noch einmal.",

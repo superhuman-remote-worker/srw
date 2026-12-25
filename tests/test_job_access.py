@@ -1743,6 +1743,7 @@ class TestJobMutationGates:
             side_effect=AssertionError("deletion must not perform a post-commit read")
         )
         fake_db.has_child_jobs = AsyncMock(return_value=False)
+        fake_db.job_repository_records = AsyncMock(return_value={})
         cleanup = AsyncMock(side_effect=_cleanup)
         fake_snapshot = MagicMock()
         fake_snapshot.is_available = True

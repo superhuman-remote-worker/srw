@@ -5717,6 +5717,7 @@
       "vm_check_failed": "It could not be checked whether the job's VM and its disk are gone, so the job was not deleted. Delete it again in a few minutes.",
       "job_workspace_kept": "This job still keeps its workspace. Cancel the job first; it can be deleted once its workspace is released, about a minute later.",
       "job_workspace_releasing": "The job's workspace is still being released. Try deleting the job again in a minute.",
+      "job_git_unreachable": "Git can't be reached right now, so nothing of this job was deleted. Try again in a moment.",
       "job_running": "The job was not deleted: an agent still works on it. Cancel the job first, then delete it.",
       "job_not_cancelled": "The job was not deleted: its VM still runs. Cancel the job first, then delete it.",
       "vm_in_use": "The job was not deleted: its VM is being made, is still in use, or is being cleaned up. Delete the job again in a minute.",
