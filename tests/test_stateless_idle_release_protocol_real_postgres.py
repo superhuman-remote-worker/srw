@@ -26,6 +26,7 @@ from orchestrator.services import connector_credential_leases as leases
 from orchestrator.services import stateless_session_retirement as protocol
 from orchestrator.services.cloud_mount_status import record_files_put_aside
 from orchestrator.services.stale_agent_detector import retry_stateless_end_settlement
+from orchestrator.services.thread_mount_rows import slugify_mount_name
 from orchestrator.services.thread_retirement import (
     ThreadRetirementOperations,
     end_thread_flow,
@@ -36,6 +37,7 @@ from orchestrator.services.workspace_access_leases import (
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.run_queue.queries import record_input_seq
+from shared.runtime.services.cloud_mount import mount_state_name
 from shared.session_retirement import stateless_retirement_release_authorized
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_failed_start_end_real_postgres as initial
@@ -1312,12 +1314,16 @@ async def test_files_that_were_uploaded_after_all_are_not_named(
         assert await lost_uploads(database, case) is None
 
 
+ANYWAY = (
+    "To delete the session anyway, use force=true. A turn that is running by then is "
+    "stopped, and files that are not uploaded are lost."
+)
 PUT_ASIDE_QUESTION = {
     "code": "cloud_uploads_pending",
     "message": "Files of a cloud folder that were not uploaded are in "
     "~/unsent-cloud-files/old-20261225T010000Z in the session's home folder. A "
     "permanent delete removes them. To keep them, resume the session if it has "
-    "ended, and copy them. To delete the session anyway, use force=true.",
+    f"ended, and copy them. {ANYWAY}",
     "folders": [PUT_ASIDE],
 }
 
@@ -1595,7 +1601,7 @@ WAITS_QUESTION = {
     "message": "Files in a cloud folder are not uploaded yet: they are uploaded "
     "after the next message to the session once the cloud answers again. A "
     "permanent delete removes them. To keep them, resume the session if it has "
-    "ended, and send that message. To delete the session anyway, use force=true.",
+    f"ended, and send that message. {ANYWAY}",
     "folders": [WAITS],
 }
 
@@ -1670,7 +1676,7 @@ async def test_a_delete_asks_for_every_file_that_is_not_uploaded(
         "~/unsent-cloud-files/old-20261225T010000Z in the session's home folder. "
         "A permanent delete removes them. To keep them, resume the session, and send "
         "that message or copy them. Some files were not uploaded, and the session "
-        "will not upload them any more. To delete the session anyway, use force=true.",
+        f"will not upload them any more. {ANYWAY}",
         "folders": [WAITS, given_up, PUT_ASIDE, uploads],
         "stopped": True,
     }
@@ -1752,6 +1758,41 @@ async def test_the_next_run_says_what_became_of_files_that_waited(
         assert await end_resume.end(case, database) == {"status": "ended", **named}
 
     assert await lost_uploads(database, case) == (list(found) or None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by", ("attach", "attach_without_a_list", "end"))
+async def test_a_folder_is_the_same_under_both_of_its_names(
+    database, actor, monkeypatch, by
+):
+    """Its files wait under the name of its mount, and are put aside under that
+    of its state directory."""
+    mounted = slugify_mount_name("Team-Docs")
+    waits = {**WAITS, "folder": mounted}
+    moved = {
+        **PUT_ASIDE,
+        "folder": mount_state_name(mounted),
+        "kept_in": f"~/unsent-cloud-files/{mount_state_name(mounted)}-20261225T010000Z",
+    }
+    assert waits["folder"] != moved["folder"]
+    case = await running_session(database, actor, monkeypatch)
+    assert await database.change_thread_cloud_uploads_lost(
+        case.thread_id, lambda *_: [waits, WAITS]
+    )
+
+    if by != "end":
+        found = listed(moved) if by == "attach" else {"folders": [moved]}
+        said = await record_files_put_aside(database, case.thread_id, found)
+        assert said == (True, [moved])
+    else:
+        # It could not list the home folder.
+        with_residents_that_say(monkeypatch, lost_uploads=(moved,))
+        assert await end_resume.end(case, database) == {
+            "status": "ended",
+            "lost_uploads": [WAITS, moved],
+        }
+
+    assert await lost_uploads(database, case) == [WAITS, moved]
 
 
 @pytest.mark.asyncio

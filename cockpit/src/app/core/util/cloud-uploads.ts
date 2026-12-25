@@ -76,7 +76,7 @@ export function deleteUploadsQuestion(
   err: unknown,
   translate: Translate,
 ): {messageKey: string | null; files: string; more: string[]} {
-  const {folders, stopped} = refusalOf(err);
+  const {folders, stopped} = refusalOf(detailOf(err));
   const uploading = folders.filter(({ keptIn, waits, givenUp }) => !keptIn && !waits && !givenUp);
   const asks = !!uploading.length || !folders.length;
   const more = filesOfDelete(err, translate);
@@ -93,33 +93,68 @@ export function deleteUploadsQuestion(
  *  save, in a sentence for each kind. The refusal over a turn names them too:
  *  one `force` stops the turn and removes them. */
 export function filesOfDelete(err: unknown, translate: Translate): string[] {
-  const {folders, stopped} = refusalOf(err);
+  return removedFiles(detailOf(err), translate);
+}
+
+/** What a Delete asks that nothing refused, because jobs of the Officer still
+ *  run (`200 in_flight`), or null for another answer. It names the files, too:
+ *  one `force` answers both. */
+export function officerJobsQuestion(answer: unknown, translate: Translate): string[] | null {
+  const said = answer as {status?: unknown; in_flight_jobs?: unknown} | null;
+  if (said?.status !== 'in_flight') return null;
+  const count = Array.isArray(said.in_flight_jobs) ? said.in_flight_jobs.length : 0;
+  return [
+    translate('officerCard.decommission.inFlightWarning', {count}),
+    ...removedFiles(said, translate),
+    translate('sessions.confirmDeleteAnyway'),
+  ];
+}
+
+function removedFiles(said: unknown, translate: Translate): string[] {
+  const {folders, stopped, resumable} = refusalOf(said);
+  if (!resumable) {
+    // Nothing uploads them any more, and nobody can get at them.
+    const files = folders.filter(({ keptIn, waits, givenUp }) => keptIn || waits || givenUp);
+    return files.length
+      ? [
+          translate('sessions.confirmDeleteGivenUp', { files: listCloudUploads(files, translate) }),
+          translate('sessions.confirmDeleteKeepRefused'),
+        ]
+      : [];
+  }
   const later = folders.filter(({ waits }) => waits);
   const kept = folders.filter(({ keptIn }) => keptIn);
   const givenUp = folders.filter(({ givenUp }) => givenUp);
-  const said: string[] = [];
+  const texts: string[] = [];
   if (later.length) {
-    said.push(translate('sessions.uploads.later', { files: listCloudUploads(later, translate) }));
+    texts.push(translate('sessions.uploads.later', { files: listCloudUploads(later, translate) }));
   }
   if (kept.length) {
     const places = kept.map(({ keptIn }) => keptIn).join(', ');
-    said.push(
+    texts.push(
       translate('sessions.confirmDeletePutAside', { files: listCloudUploads(kept, translate), places }),
     );
   }
   if (later.length || kept.length) {
-    said.push(translate(stopped ? 'sessions.confirmDeleteKeepStopped' : 'sessions.confirmDeleteKeep'));
+    texts.push(translate(stopped ? 'sessions.confirmDeleteKeepStopped' : 'sessions.confirmDeleteKeep'));
   }
   if (givenUp.length) {
-    said.push(translate('sessions.confirmDeleteGivenUp', { files: listCloudUploads(givenUp, translate) }));
+    texts.push(translate('sessions.confirmDeleteGivenUp', { files: listCloudUploads(givenUp, translate) }));
   }
-  return said;
+  return texts;
 }
 
-function refusalOf(err: unknown): {folders: CloudUploads[]; stopped: boolean} {
-  const detail = (err as {error?: {detail?: {folders?: unknown; stopped?: unknown}}} | null)?.error
-    ?.detail;
-  return {folders: cloudUploadsFrom(detail?.folders), stopped: detail?.stopped === true};
+function detailOf(err: unknown): unknown {
+  return (err as {error?: {detail?: unknown}} | null)?.error?.detail;
+}
+
+function refusalOf(said: unknown): {folders: CloudUploads[]; stopped: boolean; resumable: boolean} {
+  const detail = said as {folders?: unknown; stopped?: unknown; resumable?: unknown} | null | undefined;
+  return {
+    folders: cloudUploadsFrom(detail?.folders),
+    stopped: detail?.stopped === true,
+    resumable: detail?.resumable !== false,
+  };
 }
 
 /** What the last End of a thread did not upload, from its metadata. */

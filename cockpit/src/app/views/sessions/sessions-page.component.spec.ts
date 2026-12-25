@@ -656,6 +656,21 @@ describe('SessionsPageComponent', () => {
             expect(mockToast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
         });
 
+        it("asks before a Delete that leaves an Officer's jobs running", async () => {
+            component.deleteSession(makeThread({id: 't-officer', execution_lane: 'pinned'}));
+            mockHttp.delete.mockReturnValueOnce(of({status: 'in_flight', in_flight_jobs: [{job_id: 'j-1'}]}));
+            await component.confirmDelete();
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.forceMessageKey()).toBeNull();
+            expect(component.pendingFiles()).toEqual([
+                'officerCard.decommission.inFlightWarning',
+                'sessions.confirmDeleteAnyway',
+            ]);
+
+            await component.confirmForceDelete();
+            expect(mockHttp.delete.mock.calls[1][0]).toContain('/persistent/threads/t-officer?permanent=true&force=true');
+        });
+
         it('asks for files that were put aside apart from the ones that upload', async () => {
             const folders = [
                 {folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'},

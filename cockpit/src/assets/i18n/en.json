@@ -845,8 +845,9 @@
     "confirmDeleteGivenUp": "These files were not uploaded to your cloud, and the session will not upload them any more: {{files}}.",
     "confirmDeleteKeep": "A delete removes these files. To keep them, cancel, and resume the session if it has ended.",
     "confirmDeleteKeepStopped": "A delete removes these files. To keep them, cancel, and resume the session.",
+    "confirmDeleteKeepRefused": "A delete removes these files. The cluster refused this session's workspace, so it can't be resumed. Ask an administrator before you delete it.",
     "confirmDeleteStopped": "The session has been stopped for this.",
-    "confirmDeleteAnyway": "Delete the session anyway?",
+    "confirmDeleteAnyway": "Delete the session anyway? A turn that is running by then is stopped, and files that are not uploaded are lost.",
     "uploads": {
       "lost": "Not uploaded to your cloud when the session stopped: {{files}}",
       "later": "Not uploaded yet: {{files}}. They are uploaded after the next message to the session once the cloud answers again.",

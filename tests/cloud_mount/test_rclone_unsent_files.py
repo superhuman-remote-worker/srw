@@ -394,6 +394,24 @@ def test_a_long_list_says_that_it_is_cut(folder, files):
     assert said_by(manager) == ([others] if files > 64 else []) + named
 
 
+@pytest.mark.parametrize("missing", ("date", "find", "python3", "timeout"))
+@pytest.mark.parametrize("there", (False, True))
+def test_a_look_never_stops_the_script(folder, missing, there):
+    root = folder.home / "unsent-cloud-files"
+    if there:
+        root.mkdir()
+    folder.without(missing)
+
+    said = folder._run(
+        f"set -eu\n{LIST_PUT_ASIDE_SHELL}_srw_list_put_aside {root}\necho went on"
+    )
+
+    assert said.splitlines()[-1] == "went on"
+    # With what is left it may still be able to look.
+    looks = {"python3", "timeout"} if not there else {"date", "find"}
+    assert (read_put_aside(said) is None) is (missing not in looks)
+
+
 @pytest.mark.parametrize("mode", (0o000, 0o100, 0o400))
 @pytest.mark.parametrize("what", ("home", "all", "one"))
 def test_what_cannot_be_read_is_not_gone(folder, what, mode):

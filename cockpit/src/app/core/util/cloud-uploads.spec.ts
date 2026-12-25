@@ -11,6 +11,7 @@ import {
   filesOfDelete,
   listCloudUploads,
   lostUploadsMessage,
+  officerJobsQuestion,
 } from './cloud-uploads';
 
 const translate = (key: string, params?: Record<string, unknown>) =>
@@ -88,6 +89,27 @@ describe('cloud uploads at the end of a session', () => {
     expect(filesOfDelete(all, translate)).toEqual(more);
     expect(filesOfDelete(refused([]), translate)).toEqual([]);
     expect(filesOfDelete({status: 409, error: {detail: 'busy'}}, translate)).toEqual([]);
+    // Nothing gives a session back that the cluster refused: only an administrator can help.
+    const refusedSession = refused([later, first, givenUp], {resumable: false});
+    const lost = [
+      'sessions.confirmDeleteGivenUp{"files":"team/d.txt, old/b.txt, x/e.txt"}',
+      'sessions.confirmDeleteKeepRefused',
+    ];
+    expect(deleteUploadsQuestion(refusedSession, translate)).toEqual({messageKey: null, files: '', more: [...lost, anyway]});
+    expect(filesOfDelete(refusedSession, translate)).toEqual(lost);
+    expect(filesOfDelete(refused([], {resumable: false}), translate)).toEqual([]);
+    // Jobs of an Officer go on running: one yes answers for them and for the files.
+    const jobs = {status: 'in_flight', in_flight_jobs: [{job_id: 'j-1'}, {job_id: 'j-2'}]};
+    const running = 'officerCard.decommission.inFlightWarning{"count":2}';
+    expect(officerJobsQuestion(jobs, translate)).toEqual([running, anyway]);
+    expect(officerJobsQuestion({...jobs, folders: [first]}, translate)).toEqual([
+      running,
+      aside,
+      'sessions.confirmDeleteKeep',
+      anyway,
+    ]);
+    expect(officerJobsQuestion({status: 'deleted'}, translate)).toBeNull();
+    expect(officerJobsQuestion(null, translate)).toBeNull();
     // A refusal that names no folder is still a question.
     expect(ask([])).toEqual({messageKey: 'sessions.confirmDeleteUploadsUnknown', files: '', more: []});
 
@@ -97,6 +119,7 @@ describe('cloud uploads at the end of a session', () => {
       expect(sessions.confirmDeleteGivenUp).toContain('{{files}}');
       expect(sessions.uploads.later).toContain('{{files}}');
     }
+    expect(en.sessions.confirmDeleteKeepRefused).not.toContain('resume the session');
     // To delete again in a moment would lose them.
     expect(en.sessions.confirmDeleteKeep).not.toContain('again in a moment');
     expect(de.sessions.confirmDeleteKeep).not.toContain('gleich noch einmal');

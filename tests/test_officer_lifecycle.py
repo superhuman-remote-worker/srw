@@ -1375,6 +1375,46 @@ class TestEndThreadReroute:
         db.settle_pinned_thread_retirement.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("jobs_run", (True, False))
+    async def test_a_delete_asks_for_the_jobs_and_the_files_at_once(
+        self, db, monkeypatch, jobs_run
+    ):
+        """The yes to the files is a force, and that does not ask for the jobs."""
+        job = {"job_id": "j1", "status": "processing", "slot": "line", "title": "x"}
+        db.officer_jobs_in_flight = AsyncMock(return_value=[job] if jobs_run else [])
+        monkeypatch.setattr(
+            thread_retirement_module,
+            "thread_turn_in_flight",
+            AsyncMock(return_value=False),
+        )
+        place = "~/unsent-cloud-files/old-20261225T010000Z"
+        files = {"folder": "old", "count": 1, "files": ["a.odt"], "kept_in": place}
+        thread = _officer_thread(execution_lane="pinned")
+        thread["metadata"]["cloud_uploads_lost"] = {"folders": [files]}
+        db.get_thread = AsyncMock(return_value=thread)
+        delete = controls_composition.thread_retirement_operations(
+            orch_main.app.state.resources
+        ).end_thread_flow
+
+        if jobs_run:
+            assert await delete(THREAD_ID, thread, permanent=True, force=False) == {
+                "status": "in_flight",
+                "warning": "1 job(s) in flight on this post. Decommission leaves them "
+                "running; retry with force=true to proceed. Files of a cloud folder "
+                f"that were not uploaded are in {place} in the session's home folder. "
+                "A permanent delete removes them. To keep them, resume the session if "
+                "it has ended, and copy them.",
+                "in_flight_jobs": [job],
+                "folders": [files],
+            }
+        else:
+            with pytest.raises(HTTPException) as refused:
+                await delete(THREAD_ID, thread, permanent=True, force=False)
+            assert refused.value.detail["code"] == "cloud_uploads_pending"
+        db.officer_jobs_in_flight.assert_awaited_once_with(PROJECT_ID, THREAD_ID)
+        db.decommission_project_officer.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_direct_end_returns_post_locked_in_flight_warning_without_cleanup(
         self, db, monkeypatch
     ):

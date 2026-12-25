@@ -4165,6 +4165,10 @@ async def test_admission_wins_then_no_force_decommission_warns_and_keeps_post(db
     assert handoff["transitioned"] is False
     assert handoff["blocked_by_in_flight"] is True
     assert [item["job_id"] for item in handoff["in_flight_jobs"]] == [str(job["id"])]
+    # A Delete asks for them without the handoff.
+    jobs = await db.officer_jobs_in_flight(seed["project_id"], seed["thread_id"])
+    assert jobs == handoff["in_flight_jobs"]
+    assert await db.officer_jobs_in_flight(seed["project_id"], str(uuid4())) == []
     post = await db.get_project_officer(seed["project_id"])
     thread = await db.get_thread(seed["thread_id"])
     assert str(post["thread_id"]) == seed["thread_id"]

@@ -105,7 +105,11 @@ from orchestrator.services.vm_workspace_recovery_store import (
     complete_vm_cleanup_permit,
 )
 from shared.pinned_session_identity import PinnedSessionBinding
-from shared.runtime.services.cloud_mount import UNSENT_FILES_DIR
+from shared.runtime.services.cloud_mount import (
+    UNSENT_FILES_DIR,
+    mount_state_name,
+    mount_state_names,
+)
 from shared.runtime.services.cloud_mount.pending_uploads import with_put_aside
 from shared.vm_resource_admission import ResourceAdmissionError
 from shared.workspace_disk import (
@@ -462,19 +466,30 @@ def final_memory_extraction_pending() -> HTTPException:
 CLOUD_UPLOADS_LOST_KEY = "cloud_uploads_lost"
 
 
+def refused_on_its_volume(metadata: Mapping[str, Any]) -> bool:
+    """The cluster refused the Pod of a Resumed Session, and that has ended
+    (``retained``): it cannot be resumed again, and the files of its earlier run
+    are still on its volume."""
+    settled = metadata.get("_stateless_workspace_retirement_settled")
+    refused = settled.get("unpublished_creation") if isinstance(settled, dict) else None
+    return isinstance(refused, dict) and "retained" in refused
+
+
 def cloud_uploads_pending(
     uploading: list[dict[str, Any]],
     *,
     resumes: bool = False,
     record: list[dict[str, Any]] | None = None,
     stopped: bool = False,
+    resumable: bool = True,
 ) -> HTTPException:
     """End waits: files written to a cloud folder are not uploaded yet. A
     Resume (``resumes``) first finishes the End it finds, and waits with it.
 
     A Delete also asks for the files on the thread's ``record``: it would remove
     them, and to wait changes nothing. ``stopped``: this Delete ended the Session
-    to learn what is not uploaded."""
+    to learn what is not uploaded. ``resumable``: to resume the Session is a way
+    to keep them (not so: :func:`refused_on_its_volume`)."""
     asked = _asked_for(record or [], uploading)
     message = ["The session has been stopped for this."] if stopped else []
     if uploading or not asked:
@@ -488,8 +503,13 @@ def cloud_uploads_pending(
             "are not uploaded by then are listed and may be lost."
         )
     if asked:
-        message.append(_what_a_delete_removes(asked, stopped=stopped))
-        message.append("To delete the session anyway, use force=true.")
+        message.append(
+            _what_a_delete_removes(asked, stopped=stopped, resumable=resumable)
+        )
+        message.append(
+            "To delete the session anyway, use force=true. A turn that is running "
+            "by then is stopped, and files that are not uploaded are lost."
+        )
     return HTTPException(
         status_code=409,
         detail={
@@ -497,6 +517,7 @@ def cloud_uploads_pending(
             "message": " ".join(message),
             "folders": [*asked, *uploading],
             **({"stopped": True} if stopped else {}),
+            **({} if resumable else {"resumable": False}),
         },
     )
 
@@ -519,11 +540,12 @@ def _asked_for(
 
 
 def _what_a_delete_removes(
-    asked: list[dict[str, Any]], *, stopped: bool = False
+    asked: list[dict[str, Any]], *, stopped: bool = False, resumable: bool = True
 ) -> str:
     message: list[str] = []
     ways: list[str] = []
-    if any(entry.get("waits") for entry in asked):
+    waits = any(entry.get("waits") for entry in asked)
+    if waits and resumable:
         message.append(
             "Files in a cloud folder are not uploaded yet: they are uploaded after "
             "the next message to the session once the cloud answers again."
@@ -537,22 +559,28 @@ def _what_a_delete_removes(
             "the session's home folder."
         )
         ways.append("copy them")
-    if ways:
+    if ways and resumable:
         resume = "resume the session" + ("" if stopped else " if it has ended")
         message.append(
             "A permanent delete removes them. To keep them, "
             f"{resume}, and {' or '.join(ways)}."
         )
-    if any(entry.get("given_up") for entry in asked):
+    if any(entry.get("given_up") for entry in asked) or (waits and not resumable):
         message.append(
             "Some files were not uploaded, and the session will not upload them any "
             "more."
+        )
+    if not resumable:
+        message.append(
+            "A permanent delete removes them. The cluster refused this session's "
+            "workspace, so it can't be resumed. Ask an administrator before you "
+            "delete it."
         )
     return " ".join(message)
 
 
 def _files_of_a_busy_session(
-    metadata: Mapping[str, Any], message: str = ""
+    metadata: Mapping[str, Any], message: str = "", *, resumable: bool = True
 ) -> dict[str, Any]:
     """What the refusal of a Delete over a turn says of files that were not
     uploaded: one ``force`` stops the turn and removes them."""
@@ -560,8 +588,12 @@ def _files_of_a_busy_session(
     if not asked:
         return {"message": message} if message else {}
     said = [message] if message else []
-    said.append(_what_a_delete_removes(asked))
-    return {"message": " ".join(said), "folders": asked}
+    said.append(_what_a_delete_removes(asked, resumable=resumable))
+    return {
+        "message": " ".join(said),
+        "folders": asked,
+        **({} if resumable else {"resumable": False}),
+    }
 
 
 def _turn_in_flight(metadata: Mapping[str, Any] | None = None) -> HTTPException:
@@ -577,6 +609,35 @@ def _turn_in_flight(metadata: Mapping[str, Any] | None = None) -> HTTPException:
             **_files_of_a_busy_session(metadata or {}, message),
         },
     )
+
+
+async def _officer_jobs_in_flight(
+    thread: Mapping[str, Any], *, store: Any
+) -> list[dict[str, Any]]:
+    """The jobs over which the stand-down of an Officer asks first."""
+    override = thread_metadata_object(thread).get("config_override") or {}
+    officer = override.get("officer") or {}
+    if (
+        thread.get("project_id") is None
+        or not isinstance(officer, Mapping)
+        or officer.get("enabled") not in (True, "true", "True", 1)
+    ):
+        return []
+    return await store.officer_jobs_in_flight(
+        str(thread["project_id"]), str(thread["id"])
+    )
+
+
+def _officer_jobs_and_files(
+    jobs: list[dict[str, Any]], metadata: Mapping[str, Any]
+) -> dict[str, Any]:
+    """A Delete's question about the Officer's jobs also names the files it
+    would remove: one ``force`` answers both."""
+    answer = officer_post_lifecycle_service.officer_in_flight_decommission_response(
+        {"in_flight_jobs": jobs}
+    )
+    files = _files_of_a_busy_session(metadata, answer["warning"])
+    return {**answer, "warning": files["message"], "folders": files["folders"]}
 
 
 def _put_aside(folders: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -612,18 +673,20 @@ async def _record_lost_uploads(
     folders = list(said.lost_uploads)
     given_up = [entry for entry in folders if not entry.get("kept_in")]
     # A folder that is given up a second time has one entry.
-    named_anew = {entry["folder"] for entry in given_up}.union(uploaded or ())
+    named_anew = mount_state_names(entry["folder"] for entry in given_up)
+    named_anew |= mount_state_names(uploaded or ())
     # Nothing waits any more in a folder that was detached and put aside.
-    moved = {entry["folder"] for entry in _put_aside(folders)}
+    moved = mount_state_names(entry["folder"] for entry in _put_aside(folders))
     listed = said.put_aside or {"listed_at": None, "folders": _put_aside(folders)}
 
     def change(known: list[dict[str, Any]], newest: bool) -> list[dict[str, Any]]:
         looked_at_all = uploaded is not None and newest
 
         def stays(entry: dict[str, Any]) -> bool:
-            if entry.get("waits") and (looked_at_all or entry.get("folder") in moved):
+            folder = mount_state_name(entry.get("folder") or "")
+            if entry.get("waits") and (looked_at_all or folder in moved):
                 return False
-            return not entry.get("kept_in") and entry.get("folder") not in named_anew
+            return not entry.get("kept_in") and folder not in named_anew
 
         return [
             *filter(stays, known),
@@ -1365,16 +1428,21 @@ async def reconcile_stateless_thread_retirement(
             detail="Retained startup attention supports normal soft End only",
         )
 
+    refused_on_volume = refused_on_its_volume(preflight_metadata) or (
+        unpublished_creation is not None and "retained" in unpublished_creation
+    )
+
     def _uploads_may_refuse() -> bool:
         # A Delete whose person was not asked yet about files that are not
         # uploaded, and can still keep the Session then. A workspace that never
-        # started has none, nor has one whose volume is gone.
+        # started has none, nor has one whose volume is gone. A Resumed Session
+        # whose Pod was refused still has the volume of its earlier run.
         return (
             permanent
             and not abandon_uploads
             and not volume_is_gone
             and initial_creation is None
-            and unpublished_creation is None
+            and (unpublished_creation is None or refused_on_volume)
         )
 
     async def _begin_retirement(*, requested_force: bool) -> dict[str, Any]:
@@ -1416,7 +1484,10 @@ async def reconcile_stateless_thread_retirement(
             )
         except CloudFilesNotUploaded as exc:
             raise cloud_uploads_pending(
-                [], record=exc.folders, stopped=stopped_for_the_question
+                [],
+                record=exc.folders,
+                stopped=stopped_for_the_question,
+                resumable=not refused_on_volume,
             ) from exc
         except RuntimeError as exc:
             # The answer is the same for every reason. The store's texts are
@@ -1446,7 +1517,13 @@ async def reconcile_stateless_thread_retirement(
             detail={
                 "code": "stateless_end_busy",
                 **closure,
-                **(_files_of_a_busy_session(preflight_metadata) if permanent else {}),
+                **(
+                    _files_of_a_busy_session(
+                        preflight_metadata, resumable=not refused_on_volume
+                    )
+                    if permanent
+                    else {}
+                ),
             },
         )
     if state in {
@@ -1671,10 +1748,13 @@ async def reconcile_stateless_thread_retirement(
             raise HTTPException(
                 503, "Refused workspace retirement settlement remains incomplete"
             )
+        ended = await postgres_db.get_thread(thread_id)
         return {
             "state": "settled",
-            "thread": await postgres_db.get_thread(thread_id),
+            "thread": ended,
             "closure": closure,
+            # Its earlier run left them on the volume.
+            "lost_uploads": _lost_uploads_of(thread_metadata_object(ended or {})),
         }
     if initial_creation is not None:
         # No Ready binding ever existed. The captured initial creation may skip
@@ -2651,7 +2731,7 @@ async def end_thread_flow(
         if (
             lane == "stateless"
             or settle_status != "ended"
-            or answer.get("status") == "ending"
+            or answer.get("status") not in {"ended", "deleted"}
         ):
             return answer
         # A stateless End looks itself. Here the agent said at its last attach
@@ -2886,6 +2966,9 @@ async def _end_thread_flow_owned(
         if not_uploaded:
             if await _a_turn_runs():
                 raise _turn_in_flight(thread_metadata_object(thread))
+            jobs = await _officer_jobs_in_flight(thread, store=postgres_db)
+            if jobs:
+                return _officer_jobs_and_files(jobs, thread_metadata_object(thread))
             raise cloud_uploads_pending([], record=not_uploaded)
     if ahead_of_permanent_delete and not stateless:
         await wait_for_the_vm_of_a_found_disk(

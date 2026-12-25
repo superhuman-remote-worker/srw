@@ -280,6 +280,20 @@ describe('RailSessionMenuComponent', () => {
       expect(component.pendingForce()?.more).toEqual(['sessions.uploads.later', 'sessions.confirmDeleteKeep']);
     });
 
+    it("asks before a Delete that leaves an Officer's jobs running", async () => {
+      const {component, http, sessions} = create();
+      http.delete.mockReturnValueOnce(of({status: 'in_flight', in_flight_jobs: [{job_id: 'j-1'}]}));
+      component.target.set(thread());
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(component.forceMessageKey()).toBeNull();
+      expect(component.pendingForce()?.more).toEqual([
+        'officerCard.decommission.inFlightWarning',
+        'sessions.confirmDeleteAnyway',
+      ]);
+      expect(sessions.removeLocal).not.toHaveBeenCalled();
+    });
+
     it('asks for files that were put aside in a question of their own', async () => {
       const {component, http, sessions} = create();
       const folders = [{folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'}];

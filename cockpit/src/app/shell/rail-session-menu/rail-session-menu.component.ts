@@ -35,6 +35,7 @@ import {
   cloudUploadsQuestionKey,
   deleteUploadsQuestion,
   filesOfDelete,
+  officerJobsQuestion,
   listCloudUploads,
   lostUploadsMessage,
 } from '../../core/util/cloud-uploads';
@@ -492,6 +493,12 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       const deleted = await firstValueFrom(
         this.http.delete<{lost_uploads?: unknown}>(`${environment.apiUrl}/persistent/threads/${thread.id}?${query}`),
       );
+      const jobs = force ? null : officerJobsQuestion(deleted, this.translate);
+      if (jobs) {
+        // Nothing is deleted yet.
+        this.pendingForce.set({thread, action: 'delete', messageKey: null, more: jobs});
+        return;
+      }
       this.warnLostUploads('delete', cloudUploadsFrom(deleted?.lost_uploads));
     } catch (e) {
       if (!force && busyCode(e)) {

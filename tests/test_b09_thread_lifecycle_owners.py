@@ -217,7 +217,8 @@ _COPY_THEM = (
     "Files of a cloud folder that were not uploaded are in "
     "~/unsent-cloud-files/old-20261225T010000Z in the session's home folder. A "
     "permanent delete removes them. To keep them, resume the session if it has "
-    "ended, and copy them. To delete the session anyway, use force=true."
+    "ended, and copy them. To delete the session anyway, use force=true. A turn that "
+    "is running by then is stopped, and files that are not uploaded are lost."
 )
 
 

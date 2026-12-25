@@ -68,7 +68,11 @@ known what was not uploaded; the answer then has `stopped: true`. To keep the
 files, cancel, resume the Session if it has ended, and copy them or send it a
 message. If a turn is running, the 409 `stateless_end_busy` or `turn_in_flight`
 carries the same `folders`: one `force=true` stops the turn and deletes the
-Session with these files.
+Session with these files. So does the answer `in_flight` for an Officer whose
+jobs still run; they go on running. `resumable: false` says that the cluster
+refused the workspace of a resumed Session: that Session cannot be resumed
+again, and its files are only on its storage. Ask an administrator before you
+delete it.
 
 The question knows what was recorded. It cannot name files that nobody could
 report, for example because the workspace's pod died, or because the database

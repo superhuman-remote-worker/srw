@@ -845,8 +845,9 @@
     "confirmDeleteGivenUp": "Diese Dateien wurden nicht in Ihre Cloud hochgeladen, und die Sitzung lädt sie nicht mehr hoch: {{files}}.",
     "confirmDeleteKeep": "Das Löschen entfernt diese Dateien. Um sie zu behalten, brechen Sie ab und setzen Sie die Sitzung fort, falls sie beendet ist.",
     "confirmDeleteKeepStopped": "Das Löschen entfernt diese Dateien. Um sie zu behalten, brechen Sie ab und setzen Sie die Sitzung fort.",
+    "confirmDeleteKeepRefused": "Das Löschen entfernt diese Dateien. Der Cluster hat den Arbeitsbereich dieser Sitzung abgelehnt, daher kann sie nicht fortgesetzt werden. Bitten Sie einen Administrator um Hilfe, bevor Sie sie löschen.",
     "confirmDeleteStopped": "Die Sitzung wurde dafür gestoppt.",
-    "confirmDeleteAnyway": "Sitzung trotzdem löschen?",
+    "confirmDeleteAnyway": "Sitzung trotzdem löschen? Ein Zug, der dann läuft, wird abgebrochen, und nicht hochgeladene Dateien gehen verloren.",
     "uploads": {
       "lost": "Beim Stoppen der Sitzung nicht in Ihre Cloud hochgeladen: {{files}}",
       "later": "Noch nicht hochgeladen: {{files}}. Sie werden nach der nächsten Nachricht an die Sitzung hochgeladen, sobald die Cloud wieder antwortet.",

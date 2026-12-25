@@ -58,6 +58,7 @@ from orchestrator.services.thread_retirement import (
     ThreadRetirementOperations,
     cloud_uploads_pending,
     forget_given_up_uploads,
+    refused_on_its_volume,
 )
 from orchestrator.services.vm_thread_initial import (
     session_vm_failed_message,
@@ -610,7 +611,11 @@ async def resume_thread(
                         status_code=409,
                         detail=(
                             "The cluster refused this Session's workspace, so it "
-                            "can't be resumed; start a new Session"
+                            "can't be resumed. Its files are still on its storage. "
+                            "Ask an administrator before you delete it."
+                            if refused_on_its_volume(locked_metadata)
+                            else "The cluster refused this Session's workspace, so "
+                            "it can't be resumed; start a new Session"
                         ),
                     )
                 saved_volume = volume_from_backing(

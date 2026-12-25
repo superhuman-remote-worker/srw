@@ -22,7 +22,7 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from shared.runtime.services.cloud_mount.pending_uploads import (
     LIST_PUT_ASIDE_SHELL,
@@ -422,6 +422,12 @@ def mount_state_name(workspace_name: str, index: int = 0) -> str:
     set's names must map to distinct ones."""
     safe = "".join(ch.lower() if ch.isalnum() else "-" for ch in workspace_name)
     return safe.strip("-") or f"mount-{index}"
+
+
+def mount_state_names(folders: Iterable[Any]) -> set[str]:
+    """What to compare folders by: one is named as the workspace mounts it
+    (``team_docs``), or as its state directory (``team-docs``)."""
+    return {mount_state_name(str(folder or "")) for folder in folders}
 
 
 def resident_spec_record(mount: dict[str, Any]) -> dict[str, Any]:

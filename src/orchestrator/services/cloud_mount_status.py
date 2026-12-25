@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from orchestrator.services.cloud_mount_sidecar import UNAVAILABLE_REASONS
+from shared.runtime.services.cloud_mount import mount_state_name, mount_state_names
 from shared.runtime.services.cloud_mount.pending_uploads import (
     put_aside_list,
     with_put_aside,
@@ -161,12 +162,19 @@ async def record_files_put_aside(
 
     def change(known: list[dict[str, Any]], newest: bool) -> list[dict[str, Any]]:
         places = {entry.get("kept_in") for entry in known}
-        moved = {entry["folder"] for entry in found if entry["kept_in"] not in places}
+        moved = mount_state_names(
+            entry["folder"] for entry in found if entry["kept_in"] not in places
+        )
+
+        # Without a time, it is what this attach has just moved.
+        late = listed["listed_at"] is not None and not newest
 
         def stays(entry: Mapping[str, Any]) -> bool:
-            if entry.get("waits") and newest:
-                return not mounted and entry.get("folder") not in moved
-            return not entry.get("kept_in")
+            if not entry.get("waits") or late:
+                return not entry.get("kept_in")
+            if mounted and newest:
+                return False
+            return mount_state_name(entry.get("folder") or "") not in moved
 
         return [*filter(stays, known), *with_put_aside(known, found, newest=newest)]
 

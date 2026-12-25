@@ -14,7 +14,14 @@ import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
 import {Thread} from '../../core/models/api.model';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
-import {cloudUploadsFrom, cloudUploadsPending, deleteUploadsQuestion, filesOfDelete, lostUploadsMessage} from '../../core/util/cloud-uploads';
+import {
+  cloudUploadsFrom,
+  cloudUploadsPending,
+  deleteUploadsQuestion,
+  filesOfDelete,
+  lostUploadsMessage,
+  officerJobsQuestion,
+} from '../../core/util/cloud-uploads';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {vmCheckFailedMessage, waitingMessageQuestionKey, workspaceLifecycleReasonKey, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
@@ -855,6 +862,16 @@ export class SessionsPageComponent implements OnInit {
                 this.http.delete<{lost_uploads?: unknown}>(`${environment.apiUrl}/persistent/threads/${thread.id}?${query}`)
             );
             this.setDeleteRetry(thread.id, null);
+            const jobs = force ? null : officerJobsQuestion(deleted, translate);
+            if (jobs) {
+                // Nothing is deleted yet.
+                this.pendingUploads.set('');
+                this.pendingFiles.set(jobs);
+                this.forceMessageKey.set(null);
+                this.pendingDelete.set(thread);
+                this.confirmForceOpen.set(true);
+                return;
+            }
             const lost = cloudUploadsFrom(deleted?.lost_uploads);
             if (lost.length) {
                 const message = lostUploadsMessage('delete', lost, translate);

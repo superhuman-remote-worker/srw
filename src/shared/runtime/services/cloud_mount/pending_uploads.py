@@ -128,7 +128,7 @@ print("{PUT_ASIDE}", json.dumps(dict(listed_at=listed_at, folders=found[::-1])))
 #: that can be listed shows that it has no such directory.
 LIST_PUT_ASIDE_SHELL = f"""_srw_list_put_aside() {{
   if [ -z "$1" ] || [ -L "$1" ]; then return 0; fi
-  _srw_now=$(date +%s)000000000
+  _srw_now=$(date +%s || true)000000000
   if _srw_there=$(find "${{1%/*}}/." -maxdepth 1 -name "${{1##*/}}" 2>/dev/null) && [ -z "$_srw_there" ]; then
     printf '{PUT_ASIDE} {{"listed_at": %s, "folders": []}}\\n' "$_srw_now"
     return 0

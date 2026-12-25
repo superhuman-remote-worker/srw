@@ -37573,6 +37573,71 @@ class PostgresDB:
             "routes": [self._message_route_row_to_dict(row) for row in route_rows],
         }
 
+    @staticmethod
+    def _officer_incarnations(post: Mapping[str, Any]) -> List[Any]:
+        """The recorded incarnations of an Officer Post's row."""
+        incarnations = post["incarnations"]
+        if isinstance(incarnations, str):
+            try:
+                incarnations = json.loads(incarnations)
+            except (TypeError, ValueError):
+                return []
+        return incarnations if isinstance(incarnations, list) else []
+
+    @staticmethod
+    async def _officer_jobs_in_flight_on_conn(
+        conn: Any, thread_uuid: UUID, incarnations: List[Any]
+    ) -> List[Dict[str, Any]]:
+        """The jobs of a post's complete lineage that still run."""
+        lineage = [thread_uuid]
+        for incarnation in incarnations:
+            if not isinstance(incarnation, dict):
+                continue
+            try:
+                incarnation_uuid = UUID(str(incarnation.get("thread_id") or ""))
+            except (TypeError, ValueError):
+                continue
+            if incarnation_uuid not in lineage:
+                lineage.append(incarnation_uuid)
+        rows = await conn.fetch(
+            """
+            SELECT id, status, context->>'officer_slot' AS slot,
+                   description
+              FROM jobs
+             WHERE created_by_thread_id = ANY($1::uuid[])
+               AND status NOT IN ('completed', 'failed', 'cancelled')
+             ORDER BY created_at, id
+            """,
+            lineage,
+        )
+        return [
+            {
+                "job_id": str(row["id"]),
+                "status": str(row["status"]),
+                "slot": row["slot"],
+                "title": str(row["description"] or "")[:200],
+            }
+            for row in rows
+        ]
+
+    async def officer_jobs_in_flight(
+        self, project_id: str, thread_id: str
+    ) -> List[Dict[str, Any]]:
+        """The jobs that :meth:`decommission_project_officer` would refuse over
+        now. None for a thread that does not hold the post. Only reads."""
+        thread_uuid = UUID(thread_id)
+        async with self.acquire() as conn:
+            post = await conn.fetchrow(
+                "SELECT thread_id, incarnations FROM project_officers "
+                "WHERE project_id = $1",
+                UUID(project_id),
+            )
+            if post is None or post["thread_id"] != thread_uuid:
+                return []
+            return await self._officer_jobs_in_flight_on_conn(
+                conn, thread_uuid, self._officer_incarnations(post)
+            )
+
     async def decommission_project_officer(
         self,
         project_id: str,
@@ -37689,14 +37754,7 @@ class PostgresDB:
                     )
                 await _fault("post_locked")
 
-                incarnations = post_row["incarnations"]
-                if isinstance(incarnations, str):
-                    try:
-                        incarnations = json.loads(incarnations)
-                    except (TypeError, ValueError):
-                        incarnations = []
-                if not isinstance(incarnations, list):
-                    incarnations = []
+                incarnations = self._officer_incarnations(post_row)
                 already_recorded = any(
                     isinstance(entry, dict)
                     and str(entry.get("thread_id") or "") == str(thread_uuid)
@@ -37834,36 +37892,9 @@ class PostgresDB:
                     )
                 await _fault("thread_locked")
 
-                lineage = [thread_uuid]
-                for incarnation in incarnations:
-                    if not isinstance(incarnation, dict):
-                        continue
-                    try:
-                        incarnation_uuid = UUID(str(incarnation.get("thread_id") or ""))
-                    except (TypeError, ValueError):
-                        continue
-                    if incarnation_uuid not in lineage:
-                        lineage.append(incarnation_uuid)
-                in_flight_rows = await conn.fetch(
-                    """
-                    SELECT id, status, context->>'officer_slot' AS slot,
-                           description
-                      FROM jobs
-                     WHERE created_by_thread_id = ANY($1::uuid[])
-                       AND status NOT IN ('completed', 'failed', 'cancelled')
-                     ORDER BY created_at, id
-                    """,
-                    lineage,
+                in_flight_jobs = await self._officer_jobs_in_flight_on_conn(
+                    conn, thread_uuid, incarnations
                 )
-                in_flight_jobs = [
-                    {
-                        "job_id": str(row["id"]),
-                        "status": str(row["status"]),
-                        "slot": row["slot"],
-                        "title": str(row["description"] or "")[:200],
-                    }
-                    for row in in_flight_rows
-                ]
                 await _fault("in_flight_checked")
                 if in_flight_jobs and not force:
                     return {
