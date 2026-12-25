@@ -826,6 +826,15 @@ spec:
       # preflight rejection, so there is no server-side signal this ever
       # fires — grep for `ngsw-bypass` before removing either side.
       - "ngsw-bypass"
+      # Idempotency-Key: starting a talk from a page (automations.service.ts)
+      # and every other client that wants to repeat a request safely.
+      - "Idempotency-Key"
+      # If-Match / If-None-Match: "only if nobody changed it" (saving a Canvas)
+      # and "only if it is new" (creating an officer).
+      - "If-Match"
+      - "If-None-Match"
+      # X-Canvas-Presentation-Revision: sent with every Canvas save.
+      - "X-Canvas-Presentation-Revision"
     accessControlAllowOriginList:
       - {{ include "srw.cockpitUrl" . | quote }}
       {{- range .Values.ingress.cors.additionalOrigins | default list }}
