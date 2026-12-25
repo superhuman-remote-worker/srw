@@ -401,10 +401,6 @@ async def admit_job(
                 datasource_ids=datasources.datasource_ids,
                 effective_user_id=scope.user_id,
                 project_id=config.project_id,
-                config_name=config.config_name,
-                expert_id=config.expert_id,
-                expert_row=config.expert_row,
-                config_override=officer.config_override,
                 dependencies=live_dependencies,
             )
             if live is not None:
@@ -446,6 +442,7 @@ async def admit_job(
                 officer_preparation=officer.preparation,
                 ticket_ready_at=officer.ticket_ready_at,
                 on_created=live.on_created if live is not None else None,
+                live_voice=live.job_inputs if live is not None else None,
                 requested_network_tier=command.network_tier,
                 caller_is_admin=bool((scope.principal or {}).get("is_admin")),
                 create_key=create_key,

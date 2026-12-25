@@ -25,6 +25,7 @@ from shared.runtime.database import neo4j_db
 from shared.runtime.knowledge.gardener import parse_note_md
 from shared.runtime.services.knowledge_graph import KnowledgeGraphDB
 from tests._kb_context import KbMockContext
+from tests._kb_vault import capture_vault
 
 _PASSWORD = "kb-forward-links"
 
@@ -75,19 +76,15 @@ def _tools(kg, project_id):
     return tools, ctx
 
 
-def _call(tool, args):
-    """Run a tool with the vault POST captured; return (result, files sent)."""
-    sent: list = []
+def _call(tool, args, ctx=None):
+    """Run a tool with the vault POST captured; return (result, files after it)."""
 
-    def _post(project_id, slug, content, job_id, retrieval_messages=None, **_kw):
-        sent.append(content)
-        return {"status": "committed", "path": f"knowledge/{slug}.md"}
+    def row(_slug):
+        return ctx.knowledge_store.get_note_by_slug.return_value if ctx else None
 
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file", side_effect=_post
-    ):
+    with capture_vault(row) as calls:
         result = tool.invoke(args)
-    return result, sent
+    return result, [call["content"] for call in calls]
 
 
 def _indexed_row(slug, file_content):
@@ -158,6 +155,7 @@ def test_a_forward_link_survives_an_append_on_the_graph_tier(kg):
             "append": "Rotate keys.",
             "add_links": [{"target": "in-the-graph", "type": "SUPPORTS"}],
         },
+        ctx,
     )
     assert result.startswith("Updated **"), result
 
@@ -234,6 +232,8 @@ def test_an_update_makes_the_edge_an_older_write_never_made(kg):
     ctx.knowledge_store.get_note_by_slug.return_value = _indexed_row(
         "old-note", written
     )
-    result, _ = _call(tools["kb_update"], {"note": "old-note", "append": "Touched."})
+    result, _ = _call(
+        tools["kb_update"], {"note": "old-note", "append": "Touched."}, ctx
+    )
     assert result.startswith("Updated **"), result
     assert _edges(kg, project_id, "old-note") == {("DEPENDS_ON", "its-target")}

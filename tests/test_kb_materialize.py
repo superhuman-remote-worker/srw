@@ -47,6 +47,7 @@ REPO = "project-1a387b4d-knowledge"
 SLUG = "chose-jwt-over-oauth"
 PATH = "knowledge/chose-jwt-over-oauth.md"
 BODY = "---\nid: chose-jwt-over-oauth\n---\n\n# Chose JWT\n"
+OLD_BODY = "---\nid: chose-jwt-over-oauth\n---\n\n# Chose OAuth\n"
 
 
 def _knowledge_deps(
@@ -102,6 +103,14 @@ def _knowledge_deps(
 _ADMIN_CALLER = ({"id": "u-admin", "is_admin": True}, {"id": "p-1"})
 
 
+@pytest.fixture(autouse=True)
+def _no_pause():
+    with patch(
+        "orchestrator.services.kb_materialize._pause_before_attempt", AsyncMock()
+    ):
+        yield
+
+
 def _blob_sha(text: str) -> str:
     data = text.encode("utf-8")
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
@@ -114,15 +123,18 @@ def _make_gitea(
     tree_raises: bool = False,
     change_results: list[bool] | None = None,
     change_raises: bool = False,
+    files: dict[str, str] | None = None,
 ) -> MagicMock:
     """Mocked gitea surface.
 
     ``tree_paths`` maps blob path → blob sha on the target branch (drives the
-    create-vs-update choice and the unchanged short-circuit);
+    create-vs-update choice and the unchanged short-circuit); ``files`` maps
+    it to the text instead, for a write that reads the file first;
     ``change_results`` is the per-attempt return of ``change_files`` so the
     flip-retry can be driven.
     """
-    tree_paths = tree_paths if tree_paths is not None else {}
+    files = files or {}
+    tree_paths = {p: _blob_sha(t) for p, t in files.items()} | (tree_paths or {})
     results = list(change_results if change_results is not None else [True])
 
     g = MagicMock()
@@ -141,6 +153,10 @@ def _make_gitea(
             raise RuntimeError("gitea down")
         return results.pop(0) if results else False
 
+    async def _get_file_content(repo, path, ref=None):
+        return files.get(path)
+
+    g.get_file_content = AsyncMock(side_effect=_get_file_content)
     g.list_tree = AsyncMock(side_effect=_list_tree)
     g.change_files = AsyncMock(side_effect=_change_files)
     return g
@@ -305,24 +321,18 @@ class TestMaterializeCreate:
         assert g.change_files.await_args.kwargs["message"] == f"kb: {SLUG}"
 
     @pytest.mark.asyncio
-    async def test_unreadable_tree_still_attempts_a_create(self):
-        """An empty/unreadable tree is a guess, not a stop — the flip-retry
-        below is what covers a wrong guess."""
-        g = _make_gitea(tree_ok=False)
+    @pytest.mark.parametrize("unreadable", [{"tree_ok": False}, {"tree_raises": True}])
+    async def test_without_the_tree_nothing_is_written(self, unreadable):
+        """Nobody knows then whether the note exists or in which folder: a
+        guessed create could put a second file with its id beside it."""
+        g = _make_gitea(**unreadable)
 
         result, _, _ = await _run(g)
 
-        assert result["status"] == "committed"
-        assert result["operation"] == "create"
-
-    @pytest.mark.asyncio
-    async def test_tree_probe_raising_does_not_fail_the_write(self):
-        g = _make_gitea(tree_raises=True)
-
-        result, _, _ = await _run(g)
-
-        assert result["status"] == "committed"
-        assert result["operation"] == "create"
+        assert result["status"] == "failed"
+        assert result["reason"] == "tree-unreadable"
+        assert result["retry_state"] == "retryable"
+        g.change_files.assert_not_awaited()
 
 
 class TestMaterializeUpdate:
@@ -330,20 +340,22 @@ class TestMaterializeUpdate:
     async def test_existing_path_commits_as_update(self):
         """``create`` on an existing path is a Gitea 422 — the operation is
         chosen per file against the target tree (the curated-merge rule)."""
-        g = _make_gitea(tree_paths={PATH: "stale" + "0" * 35})
+        g = _make_gitea(files={PATH: OLD_BODY})
 
         result, _, _ = await _run(g)
 
         assert result["status"] == "committed"
         assert result["operation"] == "update"
+        assert result["version"] == _blob_sha(BODY)
+        assert result["previous_version"] == _blob_sha(OLD_BODY)
         file = g.change_files.await_args.args[2][0]
         assert file["operation"] == "update"
-        assert file["sha"] == "stale" + "0" * 35
+        assert file["sha"] == _blob_sha(OLD_BODY)
 
     @pytest.mark.asyncio
     async def test_github_descriptor_selects_external_client_not_gitea(self):
         gitea = _make_gitea()
-        github = _make_gitea(tree_paths={PATH: "stale" + "0" * 35})
+        github = _make_gitea()
         ref = KbRepoRef(
             forge="github",
             repo_url="https://github.com/acme/design-vault.git",
@@ -391,41 +403,12 @@ class TestMaterializeUpdate:
 
     @pytest.mark.asyncio
     async def test_changed_bytes_at_the_same_path_do_commit(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha("something else entirely")})
+        g = _make_gitea(files={PATH: OLD_BODY})
 
         result, _, _ = await _run(g)
 
         assert result["status"] == "committed"
         assert result["operation"] == "update"
-
-
-class TestOperationFlipRetry:
-    @pytest.mark.asyncio
-    async def test_refused_create_is_retried_as_update(self):
-        """Concurrent writer (or an unreadable tree) landed the path between
-        the probe and the commit: the 422 is recovered, not lost."""
-        g = _make_gitea(change_results=[False, True])
-
-        result, _, _ = await _run(g)
-
-        assert result["status"] == "committed"
-        assert result["operation"] == "update"
-        assert g.change_files.await_count == 2
-        ops = [c.args[2][0]["operation"] for c in g.change_files.await_args_list]
-        assert ops == ["create", "update"]
-
-    @pytest.mark.asyncio
-    async def test_refused_update_is_retried_as_create(self):
-        g = _make_gitea(
-            tree_paths={PATH: "stale" + "0" * 35}, change_results=[False, True]
-        )
-
-        result, _, _ = await _run(g)
-
-        assert result["status"] == "committed"
-        assert result["operation"] == "create"
-        ops = [c.args[2][0]["operation"] for c in g.change_files.await_args_list]
-        assert ops == ["update", "create"]
 
 
 # =============================================================================
@@ -553,7 +536,7 @@ class TestCompareAndSwap:
     @pytest.mark.asyncio
     async def test_matching_token_commits_as_update(self):
         current = _blob_sha(BODY)
-        g = _make_gitea(tree_paths={PATH: current})
+        g = _make_gitea(files={PATH: BODY})
         result, _ = await self._write(g, expected=current)
         assert result["status"] == "committed"
         assert result["operation"] == "update"
@@ -591,24 +574,9 @@ class TestCompareAndSwap:
         g.change_files.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_forge_refusal_of_a_conditional_write_is_precondition_failed(self):
-        """E4 S2: two writers whose tree probes both preceded either commit.
-        The probe passes for both; the forge (given the SHA) refuses the
-        second. That refusal is final — no flip to `create`, no retry."""
-        current = _blob_sha(BODY)
-        g = _make_gitea(tree_paths={PATH: current}, change_results=[False, False])
-        result, db = await self._write(g, expected=current)
-        assert result["status"] == "failed"
-        assert result["reason"] == "precondition-failed"
-        assert result["retry_state"] == "permanent"
-        assert g.change_files.await_count == 1  # no opposite-operation retry
-        sent = g.change_files.await_args.args[2][0]
-        assert sent["sha"] == current and sent["operation"] == "update"
-
-    @pytest.mark.asyncio
     async def test_no_token_keeps_last_writer_wins(self):
         """Unconditional writes are unchanged: a mismatch is not even looked at."""
-        g = _make_gitea(tree_paths={PATH: "0" * 40})
+        g = _make_gitea(files={PATH: OLD_BODY})
         result, _ = await self._write(g, expected=None)
         assert result["status"] == "committed"
 
@@ -824,44 +792,6 @@ class TestMaterializeDelete:
         assert result["row_deleted"] is False
 
     @pytest.mark.asyncio
-    async def test_a_previously_refused_identical_delete_reports_the_refusal(self):
-        """E6 run 3: the purge lane re-asked with the same stale token; the
-        ledger held a permanent intent for that payload and the op said
-        `attempt-in-progress`. It must say what actually happened."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
-        g.delete_path = AsyncMock(return_value="deleted")
-        db = _ledger_db()
-
-        async def _begin(**kwargs):
-            return {
-                "id": uuid.uuid4(),
-                "canonical_state": "failed",
-                "projection_state": "pending",
-                "retry_state": "permanent",
-                "attempt_claimed": False,
-                "last_error": "precondition-failed",
-                "path": PATH,
-            }
-
-        db.begin_knowledge_materialization.side_effect = _begin
-        store = self._store()
-        with _patch_resolve(_ref()):
-            result = await materialize_knowledge_note_delete(
-                postgres_db=db,
-                gitea_client=g,
-                project_id=PROJECT,
-                slug=SLUG,
-                expected_blob_sha="0" * 40,
-                store=store,
-            )
-        assert result["status"] == "failed"
-        assert result["reason"] == "precondition-failed"
-        assert result["retry_state"] == "permanent"
-        assert result["row_deleted"] is False
-        g.delete_path.assert_not_awaited()
-        store.delete_kb_note.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_retry_dispatch_routes_a_delete_intent(self):
         from orchestrator.services.kb_materialize import (
             retry_knowledge_materialization_intent,
@@ -877,6 +807,8 @@ class TestMaterializeDelete:
             "job_id": JOB,
             "operation": "delete",
             "content": '{"reason": "stale", "expected_blob_sha": null}',
+            # What the first attempt found; the caller had named no version.
+            "expected_blob_sha": _blob_sha(BODY),
             "attempt_token": uuid.uuid4(),
         }
         with _patch_resolve(_ref()):
@@ -1015,7 +947,7 @@ class TestFailures:
         assert result["canonical_metadata_complete"] is True
         assert result["canonical_tags"] == ["category:executor", "ready"]
         assert isinstance(result["canonical_ready_at"], datetime)
-        assert f"ready_at: '{result['canonical_ready_at'].isoformat()}'" in committed
+        assert f"ready_at: {result['canonical_ready_at'].isoformat()}\n" in committed
         assert committed.count("ready_at:") == 1
 
     @pytest.mark.asyncio
@@ -1125,6 +1057,13 @@ class TestFailures:
             "canonical_ready_at": datetime(
                 2026, 8, 17, 10, 11, 12, tzinfo=timezone.utc
             ),
+            "canonical_properties": {
+                "id": "chose-jwt-over-oauth",
+                "type": "feature",
+                "status": "active",
+                "tags": ["category:executor", "ready"],
+                "ready_at": ready_at,
+            },
             "canonical_metadata_complete": True,
             "recorded": True,
             "intent_id": str(intent_id),
@@ -1164,16 +1103,18 @@ class TestFailures:
         assert "canonical_ready_at" not in result
 
     @pytest.mark.asyncio
-    async def test_both_operations_refused_reports_commit_refused(self):
-        g = _make_gitea(change_results=[False, False])
+    async def test_a_forge_that_keeps_refusing_is_a_retryable_failure(self):
+        """The note is as it was, so nobody was faster: this is not a conflict."""
+        g = _make_gitea(change_results=[False] * 9)
 
         result, _, _ = await _run(g)
 
         assert result["status"] == "failed"
-        assert result["reason"] == "commit-refused"
+        assert result["reason"] == "commit-error"
+        assert result["retry_state"] == "retryable"
         assert result["repo"] == REPO
         assert result["path"] == PATH
-        assert g.change_files.await_count == 2
+        assert g.change_files.await_count == 5
 
     @pytest.mark.asyncio
     async def test_raising_gitea_reports_commit_error(self):
@@ -1818,21 +1759,8 @@ class TestKnowledgeMutationEndpoint:
 # next 900s sweep.
 
 import asyncio  # noqa: E402
-from contextlib import asynccontextmanager  # noqa: E402
 
 from orchestrator.services.kb_reindex import NoteIndexOutcome  # noqa: E402
-
-
-def _indexing_store(*, lock_claimed: bool = True) -> MagicMock:
-    """A store whose only job is to lend (or refuse) the per-KB reindex lock."""
-    store = MagicMock()
-
-    @asynccontextmanager
-    async def _lock(_kb_id):
-        yield lock_claimed
-
-    store.try_reindex_lock = _lock
-    return store
 
 
 class TestInlineIndexOnMaterialize:
@@ -1858,7 +1786,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1869,7 +1797,8 @@ class TestInlineIndexOnMaterialize:
         assert indexed["path"] == PATH
         assert indexed["kb_id"] == uuid.UUID(PROJECT)
         assert indexed["blob_sha"] == _blob_sha(BODY)
-        assert indexed["max_chunks"] is not None
+        # A new note: the row must not hold another text.
+        assert indexed["expected"] is None or indexed["expected"] == _blob_sha(BODY)
         db.finish_knowledge_projection.assert_awaited_once()
 
     def test_the_writing_job_reaches_the_indexed_row(self):
@@ -1900,7 +1829,7 @@ class TestInlineIndexOnMaterialize:
                     slug=SLUG,
                     content=BODY,
                     job_id=job,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1931,7 +1860,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1962,7 +1891,7 @@ class TestInlineIndexOnMaterialize:
                     slug=SLUG,
                     content=BODY,
                     job_id="not-a-uuid",
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1985,39 +1914,36 @@ class TestInlineIndexOnMaterialize:
         assert result["indexed"] is False
         assert result["index_reason"] == "no-indexer"
 
-    def test_a_held_reindex_lock_defers_instead_of_blocking(self, caplog):
-        gitea = _make_gitea(change_results=[True])
-        caplog.set_level(logging.INFO)
+    @pytest.mark.parametrize(
+        ("service", "embedded", "embedding"),
+        [
+            (AsyncMock(), False, "pending"),
+            (AsyncMock(), True, "ready"),
+            (None, False, "off"),
+        ],
+    )
+    def test_the_answer_says_where_the_vectors_are(self, service, embedded, embedding):
+        outcome = NoteIndexOutcome(status="indexed", note_id=SLUG, embedded=embedded)
         with (
             _patch_resolve(_ref()),
             patch(
                 "orchestrator.services.kb_materialize.index_single_note",
-                AsyncMock(
-                    side_effect=AssertionError("must not index under a held lock")
-                ),
-            ),
+                AsyncMock(return_value=outcome),
+            ) as index,
         ):
             result = asyncio.run(
                 materialize_knowledge_note(
                     postgres_db=_ledger_db(),
-                    gitea_client=gitea,
+                    gitea_client=_make_gitea(),
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(lock_claimed=False),
-                    embedding_service=AsyncMock(),
+                    store=MagicMock(),
+                    embedding_service=service,
                 )
             )
-        assert result["status"] == "committed"
-        assert result["indexed"] is False
-        assert result["index_reason"] == "reindex-running"
-        # The refusal must not be silent (review finding): the note is
-        # canonical but unsearchable until the sweep heals it, and the holder
-        # may be a concurrent inline write to this same project, not only the
-        # sweep — the message must not blame the sweep alone.
-        assert PATH in caplog.text
-        assert "index lock held" in caplog.text
-        assert "sweep or concurrent write" in caplog.text
+        assert (result["indexed"], result["embedding"]) == (True, embedding)
+        assert (index.await_args.kwargs["embedding_stamp"] is None) is (service is None)
 
     def test_an_index_failure_leaves_the_note_canonical_and_deferred(self):
         db = _ledger_db()
@@ -2026,7 +1952,7 @@ class TestInlineIndexOnMaterialize:
             _patch_resolve(_ref()),
             patch(
                 "orchestrator.services.kb_materialize.index_single_note",
-                AsyncMock(side_effect=RuntimeError("embedding backend down")),
+                AsyncMock(side_effect=RuntimeError("vector database down")),
             ),
         ):
             result = asyncio.run(
@@ -2036,7 +1962,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -2062,7 +1988,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )

@@ -32,15 +32,17 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from shared.runtime.services.forge import parse_owner_repo
-from shared.runtime.services.knowledge_store import WEDGE_STREAK_THRESHOLD
+from shared.runtime.services.knowledge_store import (
+    ANY_VERSION,
+    WEDGE_STREAK_THRESHOLD,
+)
 from shared.backlog_tags import normalize_tags
 
 from shared.runtime.knowledge.chunker import (
     chunk_note,
-    embed_note_chunks,
     embedding_version_for_service,
-    note_centroid,
 )
+from shared.runtime.knowledge.note_header import header_json, split_note
 
 # _internal_link_targets is the same body-markdown link parser the dead-link lint
 # rule uses (external URLs / anchors / images excluded, `.md` basename returned) —
@@ -78,10 +80,10 @@ _PROGRESS_BUMP_EVERY = 25
 # read costs ~130ms. Below the threshold the per-file path is cheaper.
 _ARCHIVE_PREFETCH_THRESHOLD = int(os.getenv("KB_REINDEX_ARCHIVE_THRESHOLD", "25"))
 
-# How many derived note types one statement stores. knowledge_index carries an
+# How many headers one statement stores. knowledge_index carries an
 # HNSW and two GIN indexes, so a whole vault in one UPDATE can pass the pool's
-# command timeout (see KnowledgeStore.clear_note_stamps).
-_DERIVED_TYPE_BATCH = 200
+# command timeout (see KnowledgeStore.mark_notes_for_embedding).
+_HEADER_BATCH = 200
 
 # WEDGE_STREAK_THRESHOLD (consecutive `partial` sweeps carrying the same error
 # fingerprint before the sweep logs a one-shot WEDGED warning, spec WP3/H3) is
@@ -236,11 +238,22 @@ def normalize_root_path(root_path: Optional[str]) -> str:
     return "/".join(part for part in root.split("/") if part not in ("", "."))
 
 
-def reindex_pipeline_version(embedding_stamp: str, root_path: Optional[str]) -> str:
+def reindex_pipeline_version(
+    embedding_stamp: Optional[str], root_path: Optional[str]
+) -> str:
     """Watermark stamp for embedding, parser, and root-path semantics."""
     root = normalize_root_path(root_path)
     scope = hashlib.sha256(f"{OKF_PARSER_VERSION}\0{root}".encode()).hexdigest()[:12]
-    return f"{embedding_stamp}:{OKF_PARSER_VERSION}:{scope}"
+    return f"{embedding_stamp or 'none'}:{OKF_PARSER_VERSION}:{scope}"
+
+
+def _text_pipeline(pipeline_version: str) -> List[str]:
+    """The part of the stamp that decides how a file becomes text and chunks.
+
+    Another embedding model only needs other vectors, and those are made from
+    the stored text: no file has to be read again for it.
+    """
+    return pipeline_version.rsplit(":", 2)[1:]
 
 
 def knowledge_blob_map(
@@ -293,11 +306,8 @@ def plan_reindex(
 def _parse_created_at(value: Any) -> Optional[datetime]:
     """Best-effort parse of a frontmatter timestamp (``created``, ``ready_at``).
 
-    ``_render_note_md`` writes ``created:`` unquoted (knowledge_tools.py:449),
-    so YAML's implicit timestamp resolver has usually already turned the
-    common case into a native ``datetime``/``date`` by the time it reaches
-    here — this only has real work to do for a quoted string or a stray
-    type. Never raises: an unparseable ``created:`` line must still let the
+    A date is text in the header, quoted or not; without a time zone it counts
+    as UTC. Never raises: an unparseable ``created:`` line must still let the
     note index, just without a ``created_at`` (the pool query's
     ``NULLS LAST`` ordering already covers that — project_backlog.py).
     """
@@ -312,9 +322,10 @@ def _parse_created_at(value: Any) -> Optional[datetime]:
         if not text:
             return None
         try:
-            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         except ValueError:
             return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
     return None
 
 
@@ -346,7 +357,8 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
     The inverse of ``_render_note_md``'s frontmatter (id/type/description/
     tags/keywords/confidence/status/priority/created/superseded_by), hardened for
     human-authored files: a missing frontmatter block derives the id from the
-    filename stem and the title from the first H1; values outside the
+    filename stem; the title is the ``title:`` line, else the first H1, else
+    the id; values outside the
     CHECK-constraint vocabularies (valid_note_type / valid_note_status) — and
     unrecognised ``priority`` words — fall back to safe defaults rather than
     failing the INSERT.
@@ -385,6 +397,12 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
     itself, so its own ``created:`` line is the only thing standing between a
     new note and a NULL creation time.
 
+    ``updated`` is read as ``modified`` and ``date`` as ``created`` when the
+    file has no line of the usual name. ``properties`` is the whole header as
+    it was written, so what has no column here, or a value this function
+    replaces (``status: proposal``), can still be read and filtered by; None
+    when it is too large.
+
     ``modified`` maps to ``modified_at`` for the same reason and one more: it
     orders the search function's recency arm, which contributes to the RRF
     score, so a NULL there degrades ranking silently rather than failing
@@ -404,8 +422,13 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         stem = stem[: -len(".md")]
     note_id = str(fm.get("id") or stem)[:_NOTE_ID_MAX]
 
-    m = _H1_RE.search(body or "")
-    title = m.group(1).rstrip() if m else note_id
+    named = fm.get("title")
+    title = (
+        "" if isinstance(named, (dict, list)) else " ".join(str(named or "").split())
+    )
+    if not title:
+        m = _H1_RE.search(body or "")
+        title = m.group(1).rstrip() if m else note_id
 
     note_type = str(fm.get("type", "")).strip().lower()
     derived_type: Optional[str] = None
@@ -460,7 +483,7 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         "keywords": _as_list(fm.get("keywords")),
         "confidence": str(confidence)[:_CONFIDENCE_MAX] if confidence else None,
         "superseded_by": str(superseded_by)[:_NOTE_ID_MAX] if superseded_by else None,
-        "created_at": _parse_created_at(fm.get("created")),
+        "created_at": _parse_created_at(fm.get("created") or fm.get("date")),
         # `modified` is the ordering key of the search function's recency arm
         # (a bare ORDER BY ki.modified_at DESC — no NULLS LAST), which carries
         # a real share of the RRF score. Postgres sorts NULLs FIRST under
@@ -468,7 +491,7 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         # row the file path indexed sat at the TOP of that arm's window,
         # crowding out genuinely recent notes. A silent quality loss, never
         # an error.
-        "modified_at": _parse_created_at(fm.get("modified")),
+        "modified_at": _parse_created_at(fm.get("modified") or fm.get("updated")),
         # Absent means "this file carries no opinion, leave the stored value
         # alone" — the same sentinel as priority. A replay is not an
         # authorization event, so this never falls back to now().
@@ -476,6 +499,7 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         # Stored as-is, no sentinel: the file is the only source, so a file
         # without the line has no description (see upsert_kb_note).
         "description": description,
+        "properties": header_json(fm),
     }
 
 
@@ -483,18 +507,19 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
 class NoteIndexOutcome:
     """What one note's index attempt did.
 
-    ``status`` is ``indexed`` (chunks + links durable, note stamped),
-    ``malformed`` (unparseable frontmatter — lint's problem, not the
-    indexer's; the caller removes any prior indexed version of the path), or
-    ``oversized`` (over an inline caller's ``max_chunks``; ``chunks`` carries
-    the planned count and the store was never touched — the sweep indexes it
-    instead).
+    ``status`` is ``indexed`` (text, words and links are stored; ``embedded``
+    says whether the vectors are too), ``malformed`` (unparseable frontmatter —
+    lint's problem, not the indexer's; the caller removes any prior indexed
+    version of the path), or ``moved`` (the row holds a version the caller did
+    not expect, named in ``blob_sha``; nothing was stored).
     """
 
     status: str
     note_id: Optional[str] = None
     chunks: int = 0
     detail: Optional[str] = None
+    embedded: bool = False
+    blob_sha: Optional[str] = None
 
 
 class NoteIndexError(Exception):
@@ -515,42 +540,35 @@ class NoteIndexError(Exception):
 async def index_single_note(
     *,
     store: Any,
-    embedding_service: Any,
     kb_id: uuid.UUID,
     path: str,
     text: str,
     blob_sha: str,
-    embedding_stamp: str,
+    embedding_stamp: Optional[str],
+    expected: Any = ANY_VERSION,
     movable_paths: Optional[List[str]] = None,
-    max_chunks: Optional[int] = None,
     retrieval_messages: Optional[List[str]] = None,
     job_id: Optional[uuid.UUID] = None,
+    keep_vectors: bool = True,
 ) -> NoteIndexOutcome:
-    """Index ONE note into the disposable chunk index.
+    """Store ONE note in the disposable index: its text, words and links.
 
     The shared unit behind both writers: the sweep calls it once per changed
-    path, and the materialisation endpoint calls it once, inline, for the note
-    it has just committed. Both must agree, which is why the order lives here
-    and not at either call site.
+    path, and a write calls it for the note it has just committed. It asks no
+    embedding server; the vectors follow (``kb_embedder``). ``embedding_stamp``
+    is the version those vectors will have, None without an embedding model.
 
-    That order — embed, adopt, upsert UNSTAMPED, chunks, links, stamp — is the
-    durability contract. The stamp means "chunks and links are durable for this
-    git blob", so any failure before it leaves ``blob_sha`` stale or NULL and
-    the note stays in the next tree diff. A stamped-but-chunkless note would
-    read as up-to-date forever (the live 2026-07-05 zero-chunks gap).
+    ``expected`` is the version the caller believes the row holds. Two writers
+    can store the same note at once, and the slower one may hold the older
+    text; the row decides (``KnowledgeStore.store_note_text``).
 
     Never advances the watermark, never deletes, never reconciles: those are
-    whole-sweep concerns and an inline caller has no business with them.
-
-    ``max_chunks`` caps how much work an *inline* caller will do in a request:
-    over it, the note returns ``oversized`` and the sweep indexes it instead.
-    The sweep itself passes ``None`` — it has all the time it needs, and a
-    note no one indexes is worse than a slow one.
+    whole-sweep concerns.
 
     ``retrieval_messages`` forwards straight to :meth:`KnowledgeStore.upsert_kb_note`.
     ``None`` (the sweep's every call, since OKF frontmatter carries no such
-    field) means "leave the stored value alone" — only an inline materialize
-    call that was actually given messages has an opinion to write.
+    field) means "leave the stored value alone" — only a write that was
+    actually given messages has an opinion.
 
     ``job_id`` is the same shape and the same contract: it is the writing job
     for ``knowledge_index.job_id``, the provenance behind
@@ -573,82 +591,35 @@ async def index_single_note(
     try:
         fields = note_fields(path, fm, body)
         note_id = fields["note_id"]
-
-        if max_chunks is not None:
-            # Count before embedding, so an oversized note costs one cheap
-            # structural pass and no embedding round-trip. Under the cap the
-            # chunker runs twice; that is regex + token counting on a small
-            # note, which is far cheaper than the API call it protects. Off the
-            # loop for the same reason as embed_note_chunks' own chunking.
-            planned = await asyncio.to_thread(chunk_note, body)
-            if len(planned) > max_chunks:
-                return NoteIndexOutcome(
-                    status="oversized", note_id=note_id, chunks=len(planned)
-                )
-
-        # Embed BEFORE writing: a failed embed leaves the stale blob_sha in
-        # place, so the next run retries this note. The embedded text carries
-        # note_type, not derived_type: a type derived for a note that is
-        # already indexed needs no new embedding (_derive_indexed_types).
-        chunk_rows, _ = await embed_note_chunks(
-            body,
-            title=fields["title"],
-            note_type=fields["note_type"],
-            tags=fields["tags"],
-            embedding_service=embedding_service,
-        )
-        # Claim a pre-slice-3 row or move the stable OKF id on a Git rename,
-        # so the path-keyed upsert cannot collide with the old row's
-        # uq_knowledge_project_note identity.
-        await store.adopt_legacy_row(
-            kb_id,
-            note_id,
-            path,
-            movable_paths=movable_paths,
-        )
-        note_row = await store.upsert_kb_note(
+        # Off the event loop: tokenizing is CPU work that scales with the note,
+        # and a cold tiktoken cache makes the first count a synchronous vocab
+        # download. The loop also answers health probes and agent heartbeats.
+        chunks = await asyncio.to_thread(chunk_note, body)
+        stored = await store.store_note_text(
             kb_id=kb_id,
-            note_id=note_id,
             path=path,
-            title=fields["title"],
-            note_type=fields["note_type"],
-            content=body,
-            blob_sha=None,
-            embedding_version=None,
-            status=fields["status"],
-            confidence=fields["confidence"],
-            tags=fields["tags"],
-            keywords=fields["keywords"],
-            retrieval_messages=retrieval_messages,
-            superseded_by=fields["superseded_by"],
-            job_id=job_id,
-            priority=fields["priority"],
-            created_at=fields["created_at"],
-            modified_at=fields["modified_at"],
-            ready_at=fields["ready_at"],
-            description=fields["description"],
-            derived_type=fields["derived_type"],
-        )
-        await store.replace_note_chunks(
-            note_row=note_row,
-            kb_id=kb_id,
-            chunks=chunk_rows,
+            fields=fields,
+            body=body,
+            blob_sha=blob_sha,
+            chunks=chunks,
+            links=_internal_link_targets(body) + frontmatter_link_targets(fm),
             embedding_version=embedding_stamp,
-        )
-        await store.replace_note_links(
-            source_note_row=note_row,
-            kb_id=kb_id,
-            source_id=note_id,
-            targets=(_internal_link_targets(body) + frontmatter_link_targets(fm)),
-        )
-        centroid = note_centroid([c["embedding"] for c in chunk_rows])
-        await store.stamp_note_indexed(
-            note_row, blob_sha, embedding_stamp, centroid=centroid
+            expected=expected,
+            movable_paths=movable_paths,
+            retrieval_messages=retrieval_messages,
+            job_id=job_id,
+            keep_vectors=keep_vectors,
         )
     except Exception as exc:
         raise NoteIndexError(exc, note_id) from exc
 
-    return NoteIndexOutcome(status="indexed", note_id=note_id, chunks=len(chunk_rows))
+    return NoteIndexOutcome(
+        status="indexed" if stored.stored else "moved",
+        note_id=note_id,
+        chunks=len(chunks),
+        embedded=stored.embedded,
+        blob_sha=stored.blob_sha,
+    )
 
 
 # The project-scoped identity constraint on knowledge_index. A violation here
@@ -1037,33 +1008,36 @@ async def reindex_kb(
 ) -> Dict[str, Any]:
     """Bring a KB's chunk-granular index up to the repo's HEAD.
 
-    The watermark cycle (§5): read HEAD → short-circuit if the watermark already
-    covers it under the current pipeline version → diff the git tree's
-    ``{path: blob_sha}`` map against the index's → per changed note:
-    fetch @HEAD, ``parse_note_md``, chunk + embed (PR2), adopt any legacy row,
-    upsert the note row UNSTAMPED, replace its chunks (PR1), then stamp
-    ``blob_sha``/``embedding_version`` → remove deleted notes → advance the
-    watermark. Embed-before-write and stamp-after-chunks ordering per note: a
-    note whose embedding OR chunk write failed keeps a stale/NULL ``blob_sha``,
-    so the next run retries it.
+    The watermark cycle (§5): read what the index holds → read HEAD →
+    short-circuit if the watermark already covers it under the current pipeline
+    version → diff the git tree's ``{path: blob_sha}`` map against the index's →
+    store each changed note's text, words and links → remove deleted notes →
+    advance the watermark. Nothing is embedded here: ``kb_embedder`` gives the
+    stored notes their vectors, so a KB is complete in lists, reading and word
+    search although the embedding server is down, or there is none.
 
-    Full rebuild (``full=True`` in the plan) when the pipeline version changed
-    (new model/dims/chunker), when there is no watermark yet (first index of a
-    legacy corpus — also when legacy row adoption happens), or on ``force_full``
-    (the ``kb reindex --full`` operator hatch).
+    Every file is read again when parsing changed (``OKF_PARSER_VERSION``, the
+    root) or on ``force_full`` (the ``kb reindex --full`` operator hatch, which
+    also drops the vectors). Another embedding model only marks the notes for
+    new vectors.
+
+    Writes store their notes at the same time, without waiting for this run. So
+    what the index holds is read *before* HEAD, and every write and delete here
+    names the version it expects in the row: a note stored since is left alone,
+    and the watermark stays where it was, for the next run to compare again.
 
     Honesty rules: the watermark advances ONLY on a zero-error run (``status:
-    completed``); any fetch/embed/persist error leaves it untouched (``partial``)
+    completed``); any fetch/persist error leaves it untouched (``partial``)
     and the per-row ``blob_sha`` self-heal makes the retry cheap. Unparseable
     notes are *skipped*, not errors — a malformed file is ``kb_lint``'s problem
     and must not wedge the watermark forever. Legacy pathless rows whose file no
     longer exists are invisible to the diff and left for the offline frontmatter
     audit (§11 migration-hygiene gate).
 
-    A KB indexed before ``derived_type`` existed gets one extra step on its next
-    run, also when its HEAD is already covered: the files of its learnings are
-    read and the types their tags or folders name are stored
-    (:func:`_derive_indexed_types`). Nothing is embedded for it.
+    A KB indexed before the header had a column of its own gets one extra step
+    on its next run, also when its HEAD is already covered: its files are read
+    once and what their headers say is stored (:func:`_read_indexed_headers`).
+    Nothing is embedded for it.
 
     Runs are serialized per KB (see :func:`kb_index_lock`); distinct KBs proceed
     concurrently.
@@ -1129,6 +1103,9 @@ async def _reindex_kb_unlocked(
     # source HEAD (or a misleading None when a prior usable snapshot exists).
     wm = await store.get_watermark(kb_id)
     previous_indexed_commit = wm.indexed_commit if wm is not None else None
+    # Before HEAD: a note that is committed and stored after this is not in the
+    # map, so the diff cannot take it for one whose file is gone.
+    indexed_map = dict(await store.get_indexed_blob_shas(kb_id))
     try:
         head = await source.get_head()
     except Exception as exc:
@@ -1159,14 +1136,16 @@ async def _reindex_kb_unlocked(
         logger.warning("kb_reindex[%s]: no HEAD for %s", kb_id, source_label)
         return _empty_summary("no-head", indexed_commit=previous_indexed_commit)
 
-    embedding_stamp = embedding_version_for_service(embedding_service)
+    embedding_stamp = (
+        embedding_version_for_service(embedding_service) if embedding_service else None
+    )
     current_version = reindex_pipeline_version(embedding_stamp, root_path)
-    types_derived = wm is not None and wm.types_derived_at is not None
+    headers_read = wm is not None and wm.headers_read_at is not None
     if (
         wm is not None
         and wm.indexed_commit == head
         and wm.pipeline_version == current_version
-        and types_derived
+        and headers_read
         and not force_full
     ):
         await _set_reindex_status(
@@ -1187,65 +1166,34 @@ async def _reindex_kb_unlocked(
             "errors": 0,
         }
 
-    full = force_full or wm is None or wm.pipeline_version != current_version
-
-    # Turn the full-rebuild *decision* into durable per-row state before a single
-    # note is embedded. Left as a per-run flag it has to survive to completion:
-    # the fact behind it (pipeline_version) is written on success alone, so an
-    # interrupted rebuild re-derives full=True next time and re-embeds
-    # everything the dead run finished. Clearing the stamps and recording the
-    # pipeline version up front hands the work list to the per-row diff instead,
-    # which makes every subsequent run resume where this one stops.
-    plan_full = full
-    if full:
-        # Only a *changed* pipeline leaves stale rows behind. A KB that merely
-        # never finished has pipeline_version NULL, and its stamped notes are
-        # perfectly current — clearing those would throw away precisely the work
-        # this whole change exists to preserve, and on a large vault it is also
-        # the expensive case. So invalidate wholesale only for a real version
-        # change or an operator rebuild; otherwise sweep just the rows whose
-        # embedding version moved, which is normally none of them.
-        stale_pipeline = force_full or bool(
-            wm is not None
-            and wm.pipeline_version
-            and wm.pipeline_version != current_version
+    started = wm is not None and bool(wm.pipeline_version)
+    reparse = started and _text_pipeline(wm.pipeline_version) != _text_pipeline(
+        current_version
+    )
+    # ``plan_full``: every file, although its row holds the same blob. A first
+    # index needs no such thing: the diff selects what is missing, also after
+    # an interruption.
+    plan_full = force_full or reparse
+    full = plan_full or not started
+    if not started:
+        await store.upsert_watermark(
+            kb_id=kb_id,
+            repo_name=source_label[:255],
+            branch=branch,
+            indexed_commit=previous_indexed_commit,
+            pipeline_version=current_version,
+            source_head=head,
+            status="indexing",
+            last_error=None,
         )
-        try:
-            cleared = await store.clear_note_stamps(
-                kb_id,
-                embedding_version=None if stale_pipeline else embedding_stamp,
-            )
-            await store.upsert_watermark(
-                kb_id=kb_id,
-                repo_name=source_label[:255],
-                branch=branch,
-                indexed_commit=previous_indexed_commit,
-                pipeline_version=current_version,
-                source_head=head,
-                status="indexing",
-                last_error=None,
-            )
-        except Exception as exc:
-            # Resumability is an optimization; correctness is not. If either
-            # write fails, fall back to the old per-run semantics rather than
-            # entering the loop with a work list that skips unstamped notes.
-            # %r, not %s: the first production failure here was an asyncpg
-            # command timeout, whose str() is empty — the log read "skipped ()"
-            # and named nothing at all.
-            logger.warning(
-                "kb_reindex[%s]: rebuild invalidation skipped (%r) — "
-                "falling back to a non-resumable full pass",
-                kb_id,
-                exc,
-            )
-        else:
-            plan_full = False
+    if embedding_stamp is not None:
+        due = await store.mark_notes_for_embedding(kb_id, embedding_stamp)
+        if due:
             logger.info(
-                "kb_reindex[%s]: resumable rebuild (stale_pipeline=%s) — "
-                "cleared %d note stamp(s)",
+                "kb_reindex[%s]: %d note(s) were embedded by another model and get "
+                "new vectors",
                 kb_id,
-                stale_pipeline,
-                cleared,
+                due,
             )
 
     await _set_reindex_status(
@@ -1261,18 +1209,19 @@ async def _reindex_kb_unlocked(
             return await _reindex_snapshot(
                 snapshot=snapshot,
                 store=store,
-                embedding_service=embedding_service,
                 kb_id=kb_id,
                 source_label=source_label,
                 branch=branch,
                 root_path=root_path,
                 head=head,
+                indexed_map=indexed_map,
                 embedding_stamp=embedding_stamp,
                 pipeline_version=current_version,
                 full=full,
                 plan_full=plan_full,
+                keep_vectors=not force_full,
                 previous_indexed_commit=previous_indexed_commit,
-                types_derived=types_derived,
+                headers_read=headers_read,
             )
     except Exception as exc:
         detail = str(exc)[-2000:] or "Git snapshot failed"
@@ -1296,28 +1245,31 @@ async def _reindex_kb_unlocked(
         )
 
 
-async def _derive_indexed_types(
+async def _read_indexed_headers(
     *,
     snapshot: Any,
     store: Any,
+    embedding_stamp: Optional[str],
     kb_id: uuid.UUID,
     current_map: Dict[str, str],
     indexed_now: Set[str],
 ) -> None:
-    """Give the notes that are already indexed their derived type, once per KB.
+    """Store what the headers of already indexed notes say, once per KB.
 
-    ``knowledge_index.derived_type`` came later than most rows, and a row says
-    ``learning`` both for a file that says so and for one that names no type.
-    Only the file tells them apart, so the files of the learnings are read and
-    parsed; nothing is embedded, and no other column changes. The notes this run
-    has just indexed (``indexed_now``) have their type, and rows whose file
-    changed get it from the diff that indexes them again.
+    ``knowledge_index.properties`` came later than most rows, and only the file
+    has a header in full. So every file is read once and parsed: its
+    properties, title, derived type, and a date the row lacks. Nothing is
+    embedded, except for the rare file whose header earlier versions did not
+    recognise (Windows line ends, a byte order mark): there the header stands
+    in the indexed text, and the note is indexed again. The notes this run has
+    just indexed (``indexed_now``) have everything, and rows whose file changed
+    get it from the diff that indexes them again.
 
     Safe to stop and to repeat: every batch is stored on its own, a row that
-    has its type is no candidate any more, and the KB is only marked as done
-    when every file could be read. Until then the next sweep goes on.
+    has its properties is no candidate any more, and the KB is only marked as
+    done when every file could be read. Until then the next sweep goes on.
     """
-    rows = await store.list_learnings_without_derived_type(kb_id)
+    rows = await store.list_notes_without_properties(kb_id)
     candidates = {
         path: sha
         for path, sha in rows.items()
@@ -1327,21 +1279,21 @@ async def _derive_indexed_types(
     if prefetch is not None and len(candidates) >= _ARCHIVE_PREFETCH_THRESHOLD:
         await prefetch()
 
-    def file_type(path: str, text: str) -> Optional[str]:
+    def read_header(path: str, text: str) -> Optional[Dict[str, Any]]:
         try:
             fm, body = parse_note_md(text)
         except ValueError:
             return None
-        return note_fields(path, fm, body)["derived_type"]
+        return note_fields(path, fm, body)
 
     unread = 0
-    batch: List[Tuple[str, str, str]] = []
-    stored: Counter[str] = Counter()
+    batch: List[Dict[str, Any]] = []
+    derived: Counter[str] = Counter()
 
     async def store_batch() -> None:
         if batch:
-            await store.set_derived_types(kb_id, list(batch))
-            stored.update(derived for _path, _sha, derived in batch)
+            await store.store_headers(kb_id, list(batch))
+            derived.update(h["derived_type"] for h in batch if h["derived_type"])
             batch.clear()
 
     for path, sha in sorted(candidates.items()):
@@ -1349,31 +1301,42 @@ async def _derive_indexed_types(
         if text is None:
             unread += 1
             continue
-        derived = await asyncio.to_thread(file_type, path, text)
-        if derived is not None:
-            batch.append((path, sha, derived))
-        if len(batch) >= _DERIVED_TYPE_BATCH:
+        if split_note(text).has_header and not text.startswith("---\n"):
+            await index_single_note(
+                store=store,
+                kb_id=kb_id,
+                path=path,
+                text=text,
+                blob_sha=sha,
+                embedding_stamp=embedding_stamp,
+                expected=sha,
+            )
+            continue
+        fields = await asyncio.to_thread(read_header, path, text)
+        if fields is not None:
+            batch.append({**fields, "path": path, "blob_sha": sha})
+        if len(batch) >= _HEADER_BATCH:
             await store_batch()
     await store_batch()
 
     if unread:
         logger.warning(
-            "kb_reindex[%s]: %d file(s) could not be read for their type; "
+            "kb_reindex[%s]: %d file(s) could not be read for their header; "
             "the next sweep tries them again",
             kb_id,
             unread,
         )
     else:
-        await store.mark_types_derived(kb_id)
+        await store.mark_headers_read(kb_id)
     if candidates:
         logger.info(
-            "kb_reindex[%s]: %d of %d indexed learning(s) name no type in their "
-            "file and are now shown with the one from their tag or folder (%s); "
-            "the backlog and lifetimes still count them as learnings",
+            "kb_reindex[%s]: read the headers of %d indexed note(s); %d name no "
+            "type and are shown with the one from their tag or folder (%s), "
+            "while the backlog and lifetimes count them as learnings",
             kb_id,
-            sum(stored.values()),
-            len(candidates),
-            ", ".join(f"{name} {n}" for name, n in stored.most_common()) or "none",
+            len(candidates) - unread,
+            sum(derived.values()),
+            ", ".join(f"{name} {n}" for name, n in derived.most_common()) or "none",
         )
 
 
@@ -1381,32 +1344,26 @@ async def _reindex_snapshot(
     *,
     snapshot: Any,
     store: Any,
-    embedding_service: Any,
     kb_id: uuid.UUID,
     source_label: str,
     branch: Optional[str],
     root_path: str,
     head: str,
-    embedding_stamp: str,
+    indexed_map: Dict[str, Optional[str]],
+    embedding_stamp: Optional[str],
     pipeline_version: str,
     full: bool,
+    plan_full: bool,
+    keep_vectors: bool,
     previous_indexed_commit: Optional[str],
-    plan_full: Optional[bool] = None,
-    types_derived: bool = True,
+    headers_read: bool = True,
 ) -> Dict[str, Any]:
     """Index one immutable source snapshot, which owns all blob reads.
 
     ``full`` describes the run for the caller's summary and logs; ``plan_full``
-    is the narrower question of whether the work list still has to be forced.
-    They diverge on the normal rebuild path, where the caller has already
-    cleared the note stamps: the per-row diff then selects the whole vault on
-    its own *and* keeps selecting whatever is left after an interruption, so
-    forcing it a second time would only discard that resumability. ``plan_full``
-    defaults to ``full`` so callers that never invalidate keep the old behavior.
+    selects every file. ``indexed_map`` is what the index held before HEAD was
+    read, and what each row is expected to hold still.
     """
-    if plan_full is None:
-        plan_full = full
-
     try:
         tree = await snapshot.list_tree()
     except Exception as exc:
@@ -1432,7 +1389,6 @@ async def _reindex_snapshot(
         }
 
     current_map = knowledge_blob_map(tree, root_path)
-    indexed_map = await store.get_indexed_blob_shas(kb_id)
     upsert_paths, delete_paths = plan_reindex(indexed_map, current_map, full=plan_full)
 
     # Bulk-fetch the snapshot as ONE archive download when the batch is big
@@ -1453,7 +1409,7 @@ async def _reindex_snapshot(
     except Exception as exc:
         logger.debug("kb_reindex[%s]: progress reset skipped: %s", kb_id, exc)
 
-    upserted = skipped = errors = 0
+    upserted = skipped = errors = moved = 0
     skipped_duplicates: List[Tuple[str, str, Optional[str]]] = []
     invalid_paths: List[str] = []
     note_errors: List[str] = []
@@ -1477,13 +1433,14 @@ async def _reindex_snapshot(
                 continue
             outcome = await index_single_note(
                 store=store,
-                embedding_service=embedding_service,
                 kb_id=kb_id,
                 path=path,
                 text=text,
                 blob_sha=current_map[path],
                 embedding_stamp=embedding_stamp,
+                expected=indexed_map.get(path),
                 movable_paths=delete_paths,
+                keep_vectors=keep_vectors,
             )
         except NoteIndexError as err:
             if err.note_id:
@@ -1522,6 +1479,11 @@ async def _reindex_snapshot(
             skipped += 1
             continue
 
+        if outcome.status == "moved":
+            # A write stored a newer text since this run began.
+            moved += 1
+            continue
+
         upserted += 1
         indexed_now.add(path)
         # Throttled determinate-progress bump (best-effort).
@@ -1534,7 +1496,9 @@ async def _reindex_snapshot(
     deleted = 0
     for path in sorted(set(delete_paths + invalid_paths)):
         try:
-            if await store.delete_kb_note(kb_id, path):
+            if await store.delete_kb_note(
+                kb_id, path, expected=indexed_map.get(path, ANY_VERSION)
+            ):
                 deleted += 1
         except Exception as exc:
             logger.warning("kb_reindex[%s]: delete error on %s: %s", kb_id, path, exc)
@@ -1558,12 +1522,13 @@ async def _reindex_snapshot(
     except Exception as exc:
         logger.warning("kb_reindex[%s]: reconcile pass skipped: %s", kb_id, exc)
 
+    covered = head if errors == 0 and not moved else previous_indexed_commit
     if errors == 0:
         await store.upsert_watermark(
             kb_id=kb_id,
             repo_name=source_label[:255],
             branch=branch,
-            indexed_commit=head,
+            indexed_commit=covered,
             pipeline_version=pipeline_version,
             source_head=head,
             status="ready",
@@ -1591,18 +1556,19 @@ async def _reindex_snapshot(
 
     # Non-fatal like the orphan pass: a label must not fail the reindex. The
     # watermark row this marks exists by now.
-    if not types_derived:
+    if not headers_read:
         try:
-            await _derive_indexed_types(
+            await _read_indexed_headers(
                 snapshot=snapshot,
                 store=store,
+                embedding_stamp=embedding_stamp,
                 kb_id=kb_id,
                 current_map=current_map,
                 indexed_now=indexed_now,
             )
         except Exception as exc:
             logger.warning(
-                "kb_reindex[%s]: deriving note types stopped (%r); the next sweep "
+                "kb_reindex[%s]: reading the headers stopped (%r); the next sweep "
                 "goes on",
                 kb_id,
                 exc,
@@ -1631,7 +1597,7 @@ async def _reindex_snapshot(
     )
     return {
         "status": status,
-        "indexed_commit": head if errors == 0 else previous_indexed_commit,
+        "indexed_commit": covered,
         "full": full,
         "upserted": upserted,
         "deleted": deleted,
@@ -1949,14 +1915,15 @@ async def kb_reindex_sweeper_loop(
     shutdown_event: asyncio.Event,
     *,
     embedding_service_factory: Callable[[], Awaitable[Any]],
+    on_stored: Callable[[], None] = lambda: None,
 ) -> None:
     """Periodic KB index freshness sweep (leader-gated by the caller).
 
     Mirrors ``project_loop_sweeper_loop``'s tick + shutdown-aware wait. The
     embedding service is re-resolved every tick via the injected factory so
-    catalog changes (Admin → Models) take effect without a restart; a tick with
-    no resolvable embedding service is skipped loudly — a keyless reindex could
-    only write vectorless rows, and honesty beats coverage.
+    catalog changes (Admin → Models) take effect without a restart. The sweep
+    only needs its name, for the stamp; without one the notes are read, listed
+    and found by their words.
     """
     logger.info(
         "KB reindex sweeper started (tick=%ds, first sweep in %ds)",
@@ -1978,19 +1945,13 @@ async def kb_reindex_sweeper_loop(
             pass  # tick due
         delay = SWEEP_TICK_SECONDS
         try:
-            svc = await embedding_service_factory()
-            if svc is None:
-                logger.warning(
-                    "kb_sweep: no embedding service resolvable (catalog or env) "
-                    "— skipping tick"
-                )
-                continue
             worked = await kb_sweep_tick(
                 postgres_db=postgres_db,
                 store=store,
                 gitea_client=gitea_client,
-                embedding_service=svc,
+                embedding_service=await embedding_service_factory(),
             )
+            on_stored()
             if worked:
                 logger.info("kb_sweep: %d KB(s) reindexed", worked)
         except Exception:

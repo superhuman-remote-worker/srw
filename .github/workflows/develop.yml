@@ -967,8 +967,11 @@ jobs:
           # The voice gateway's pipeline tests run in its own locked
           # environment (test-voice-gateway), not in the combined suite.
           if git diff --name-only "$BASE" HEAD -- 'src/voice_gateway/' \
-            'tests/test_voice_gateway_*' 'requirements/' 'scripts/lock_dependencies.py' \
-            '.github/workflows/develop.yml' | grep -q .; then
+            'src/shared/runtime/live/' 'src/shared/live_voice/' 'tests/live_voice/' \
+            'tests/test_voice_gateway_*' 'tests/_fake_asterisk.py' \
+            'tests/_meeting_client.py' 'tests/_voice_venv.py' 'docs/voice-gateway.md' \
+            'tests/_fake_voice_models.py' 'scripts/k3d_live_gate.py' 'scripts/k3d-browser-talk-gate.py' \
+            'requirements/' 'scripts/lock_dependencies.py' '.github/workflows/develop.yml' | grep -q .; then
             echo "voice=true" >> "$GITHUB_OUTPUT"
           else
             echo "voice=false" >> "$GITHUB_OUTPUT"
@@ -1168,6 +1171,7 @@ jobs:
           # The local voice path: the gateway (Python, its own dependency lock
           # role) and the Asterisk addon (built from the verified source).
           VOICE_GATEWAY_PATHS=(src/voice_gateway/ requirements/ scripts/lock_dependencies.py
+            src/shared/__init__.py src/shared/live_voice/
             .dockerignore docker/Dockerfile.voice-gateway)
           VOICE_GATEWAY_SHA=$(last_input_sha "${VOICE_GATEWAY_PATHS[@]}")
           VOICE_GATEWAY=$(image_missing voice-gateway "$VOICE_GATEWAY_SHA")
@@ -1545,6 +1549,7 @@ jobs:
           - cloud-review
           - legion
           - job-result
+          - live-talk
     steps:
       - uses: actions/checkout@v4
         with:
@@ -3086,7 +3091,12 @@ jobs:
       needs.changes.outputs.voice-gateway == 'true' ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    # These tests wait in real time: 20 minutes in a row, about 7 in each part.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     permissions:
       contents: read
     steps:
@@ -3104,15 +3114,31 @@ jobs:
             -r requirements/locks/voice-gateway-py312.txt
           .voice-venv/bin/python scripts/lock_dependencies.py check voice-gateway --installed
           .voice-venv/bin/python scripts/lock_dependencies.py pip-check voice-gateway
-          .voice-venv/bin/python -m pip install pytest pytest-asyncio
+          .voice-venv/bin/python -m pip install pytest==9.2.0 pytest-asyncio==1.4.1
+      # Every test file that needs Pipecat is named here
+      # (tests/test_voice_gateway_ci.py); without it such a file fails here
+      # and is skipped in the combined suite.
       - name: Run the voice gateway and pipeline tests
         env:
           PYTHONPATH: src
-        run: >-
-          .voice-venv/bin/python -m pytest --noconftest -q
-          tests/test_voice_gateway_cascade.py tests/test_voice_gateway_cascade_settings.py
-          tests/test_voice_gateway_config.py tests/test_voice_gateway_asterisk_render.py
-          tests/test_voice_gateway_asterisk_media.py tests/test_voice_gateway_asterisk_source.py
+          SRW_REQUIRE_PIPECAT: "1"
+          PART: ${{ matrix.part }}
+        run: |
+          case "$PART" in
+            1) files="tests/test_voice_gateway_cascade.py tests/test_voice_gateway_cascade_settings.py
+                 tests/test_voice_gateway_cascade_display.py tests/test_voice_gateway_written.py
+                 tests/test_voice_gateway_push.py tests/test_voice_gateway_window.py
+                 tests/test_voice_gateway_config.py" ;;
+            2) files="tests/test_voice_gateway_backup.py tests/test_voice_gateway_pipeline.py
+                 tests/test_voice_gateway_channels.py tests/test_voice_gateway_audio_socket.py
+                 tests/test_voice_gateway_places.py tests/test_voice_gateway_meeting.py" ;;
+            3) files="tests/test_voice_gateway_stages.py tests/test_voice_gateway_browser_talk_gate.py
+                 tests/test_voice_gateway_tryouts.py tests/test_voice_gateway_quick.py
+                 tests/test_voice_gateway_asterisk_render.py tests/test_voice_gateway_asterisk_media.py
+                 tests/test_voice_gateway_asterisk_source.py" ;;
+            *) echo "::error::no test files for part $PART"; exit 1 ;;
+          esac
+          .voice-venv/bin/python -m pytest --noconftest -q $files
 
   # SRW's voice gateway (local phone lines): its pipeline tests first, then
   # the image; the chart pins its digest.

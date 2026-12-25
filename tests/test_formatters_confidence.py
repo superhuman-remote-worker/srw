@@ -105,6 +105,12 @@ class TestDerivedNoteType:
         assert f"Type: {shown}\n" in format_knowledge_note_detail(note)
 
 
+def test_a_search_by_words_only_says_so():
+    page = {"notes": [{"note_id": "n1", "title": "A note"}], "query": "q"}
+    assert "words only" in format_knowledge_search({**page, "mode": "words"})
+    assert "words only" not in format_knowledge_search({**page, "mode": "hybrid"})
+
+
 class TestFormatKnowledgeNoteDetail:
     def _detail(self, confidence):
         return {

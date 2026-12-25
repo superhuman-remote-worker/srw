@@ -80,10 +80,11 @@ A token with the `admin` scope can be rotated only while you are an admin.
 |---|---|
 | `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading your [legion](#your-legion); reading projects, experts, skills, connectors, models and manifests; reading your own preferences, with your default models; validating, previewing and exporting manifests. |
 | `jobs:write` | Creating, renaming, pausing, resuming, cancelling, approving and deleting jobs; creating and changing automations. |
+| `live:start` | Starting [a talk on a live automation](#talk-to-an-automation-from-a-page), and nothing else. `jobs:write` does not include it. |
 | `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
-| `knowledge:read` | Searching knowledge, reading sources and citations. |
-| `knowledge:write` | Creating, changing and deleting knowledge notes and citations. |
+| `knowledge:read` | Listing, reading and searching knowledge notes; reading sources and citations. |
+| `knowledge:write` | Changing the status and tags of knowledge notes, deleting notes and rebuilding the index. |
 | `resources:write` | Applying manifests and deleting stored resources: the configuration of your own account and of projects you can edit. This changes what later jobs run. A manifest that contains a Job also needs `jobs:write`; one that contains a Project also needs `projects:write`. |
 | `projects:write` | Creating, changing and deleting projects through manifests, including what a project's officer may spend. Used together with `resources:write`. |
 | `admin` | Everything above, plus the direct routes that create, change and delete projects, experts, skills, connectors and models, changes to the shared catalog, and administration. Only an admin can create a token with it. |
@@ -98,7 +99,11 @@ the jobs it creates. It can change them through manifests only. With
 `resources:write`, `POST /api/manifests/apply` and
 `DELETE /api/resources/{id}` change what you could change in the Cockpit: your
 own account, and projects where you are an editor or the owner. The shared
-catalog stays with admins. Creating, changing or deleting a project, expert,
+catalog stays with admins. To change a resource that exists, `apply` needs the
+version you read: `expected_versions` maps its identity, `Kind/Scope/scope
+name/name`, to its `resourceVersion`, for example
+`{"Expert/Account/<user id>/front-desk": 4}`. Without it the answer is `409`.
+Creating, changing or deleting a project, expert,
 skill, connector or model through its own route (for example
 `PATCH /api/projects/{id}`) still needs `admin`.
 
@@ -137,7 +142,7 @@ The fields most integrations use:
 | Field | Meaning |
 |---|---|
 | `description` | Required. What the agent should do. It is also how the job is listed until it has a name. A job you start with a longer task is named by your auxiliary model a few seconds after it is created; `PATCH /api/jobs/{id}` sets a name of your own. |
-| `expert` | The expert that runs the job: a bundled expert name such as `scholar` or `developer`, or the ID of an expert from the Cockpit. `GET /api/experts` lists what you can use. Leave it out to use the installation's default worker expert. An expert that names a skill you cannot see (another user's private skill) is refused with `422`, naming the skill. |
+| `expert` | The expert that runs the job: a bundled expert name such as `scholar` or `developer`, or the ID of an expert from the Cockpit. `GET /api/experts` lists what you can use; voices for live jobs are not experts for a job and have [a list of their own](#choose-the-voice-of-a-live-job). Leave it out to use the installation's default worker expert. An expert that names a skill you cannot see (another user's private skill) is refused with `422`, naming the skill. |
 | `project_id` | Run the job in a project. You need at least the editor role on it. |
 | `priority` | 0 to 10, default 5. |
 | `phases` | `true` or `false`: whether the job plans in phases. Without phases the job does its task directly and ends with `job_complete`; with phases it plans, works through todos in phases and reviews its result, for long work. Leave it out to use what the project default or the expert says, which is `false` unless one of them sets `phases`. A job that starts inside a live session (`live_session`) always plans in phases, so `false` is refused there. `GET /api/jobs` and `GET /api/jobs/{id}` return `phases` for each job (`null` for a job from before this setting and for one on a custom harness). |
@@ -186,7 +191,7 @@ every request creates a job. An installation that does not list
 | `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that stopped for a review needs the feedback, in `pending_review` and also when it was cancelled at the review of a phase: without it the answer is `422` with the code `feedback_required` and nothing changes. To accept the work as it is, approve the job. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. If the job's VM could not be created, the server first checks that nothing of it is left. Shortly after the failure the answer can therefore be `409` with `vm_stop_unproven`: send the resume again after about three minutes. `409` with `vm_stop_needs_help` means that waiting does not help: an operator has to copy files out of the VM's disk and delete the VM first. While the job's VM is being replaced, or that VM or its disk is still being cleaned up or deleted, the answer is `409` and the job stays as it is; the message says why. The code `job_disk_delete_left_open` means that an earlier `DELETE /api/vms/{id}`, with the job's `id`, was not finished: send that again, then the resume. If the VM does not answer, this version of the server cannot finish it. `job_old_vm_left` means that an operator has to delete the job's old VM first. `job_old_vm_counted` means that CPU and memory are still reserved for that VM, and that an operator has to look at it. `job_vm_not_ready`: the job waits for a VM that is not ready. If the VM is still starting, the job goes on without a resume; if this lasts, cancel the job; once its VM is gone, a resume works. `job_vm_still_there`: the job has ended and its old VM is still there. Send the resume again after a few minutes; if this lasts, an operator has to delete the VM. Copy out the files that are still needed before that, because the disk can go with the VM. |
 | `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. A job that stopped after a phase goes on with the next one; any other job is completed. Optional body: `{"notes": "…"}`. |
 | `PUT /api/jobs/{id}/cancel` | Cancels the job. `409` with `job_editor_open` means that the editor (IDE) of a job on a VM is open: close it, then cancel the job again. If the VM is asleep, its disk is kept until you delete the job. `"cleanup_pending": true` in the answer means the job is cancelled and its workspace is still being released in the background; there is no need to cancel again. |
-| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace container, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. A job on a VM is deleted directly, together with its disk, also in `pending_review`. The server first checks whether such a delete can finish, and a refused one leaves the job as it was. `409` with `job_running` (an agent still works on the job) or `job_not_cancelled` (its VM still runs) means: cancel it first. `503` with `job_editor_open` means that the editor (IDE) of the job is open: close it, then delete the job again. An editor tab that has no connection any more holds neither a cancel nor a delete. `503` with `job_approval_pending` means that the approval of the job is still being written into its repository and its project: send the delete again in a minute. A delete waits for that at most ten minutes after the approval. `503` with `vm_in_use` means that its VM is just being made, that an agent still works in it, that the end of the job is still being processed, or that the server is still stopping, waking or repairing the VM: send the delete again in a minute. A job that waits while its VM falls asleep or wakes is cancelled by the first delete. A job in the shared pool that still waits for its first VM is cancelled by the first delete, which answers `503` with `job_cancelled_vm_not_given_up`: send the delete again in a minute. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. `503` with `job_git_unreachable` means that the Git server did not answer, or answered with an error of its own, so the job's repository could not be deleted. Nothing of the job was deleted: send the delete again in a moment. `409` with `job_git_needs_admin` means that the repository cannot be deleted until an administrator does something. Nothing of the job was deleted, and the log of the orchestrator names the reason. If Git refuses the login (`401` or `403`), correct `GITEA_ADMIN_USER` and `GITEA_ADMIN_PASSWORD`. If Git was taken out of the installation, set it up again with the same `GITEA_ADMIN_USER`; it may be empty, and it can be taken out again after the delete. If the repository belongs to another Git user, set `GITEA_ADMIN_USER` back to that one for the delete. If somebody changed the description or the name of the repository, or moved it to another owner (the log says `301` or `307` for these two), delete the repository in Git by hand. Then send the delete again. `503` with `job_volume_changed` means that the volume claim of the job was changed by hand: the message names it, and an administrator has to correct or delete that claim. When the job's VM does not answer, the server stops it from outside and deletes its disk. The job stays until the stop is proven, which takes at least six minutes. Until then a delete answers `503` with `vm_stop_unproven`, and the message says how many minutes are left, or that the VM's node could not be checked. The server goes on by itself when the job has ended; a delete after that removes the job. A job that only waits (`paused`, for example) goes one step further with each delete, and is cancelled once its VM is gone. If its disk was kept, it is cancelled only together with the delete of the disk. A job whose disk is being deleted cannot be resumed (`409` with `job_disk_being_deleted`): send the delete again. `409` with `job_disk_delete_needs_update` means that this version of the server cannot delete a disk that was kept when a VM of the job was stopped, also when the job runs on another VM since. `409` with `job_vm_delete_needs_update` means that it cannot finish the delete of the job's VM. The VM was recorded without a resource charge; or the job runs in the shared pool and `orchestrator.vmJobCancelRetention` is off; or its disk was deleted before; or the job ended before its first VM was made. (A cancelled job of the shared pool that only waited for free capacity, `vm.resourceAdmission`, can be deleted. A child job cannot, nor one with a prepared disk or with a repository that could not be created.) Delete the job again after an update of the server. `409` with `job_vm_not_made` means the same for a job that has not ended, and there is a way out: wait until the job has its VM, then cancel the job and delete it. `409` with `job_vm_creation_stopped` means that the creation of its VM stopped with an error: resume the job, and when its VM is there, cancel the job and delete it. The codes `job_vm_not_made_let_it_end` and `job_vm_creation_stopped_let_it_end` mean the same for a job of the shared pool that the server could not delete after a cancel: let the job run to its end instead, then delete it. That is so as long as `orchestrator.vmJobCancelRetention.enabled` is off, and never for a child job. An administrator can turn it on. `409` with `job_vm_delete_left_open` means that an earlier `DELETE /api/vms/{id}`, with the job's `id`, was not finished: send that again, then delete the job. If the VM does not answer, this version of the server cannot finish it: delete the job after an update of the server. `409` with `vm_recovery_paused` means that the recovery of the job's VM is paused and does not go on by itself: retry the recovery or, if the job has not ended, cancel the job, then delete it. A job whose VM could not be created can answer `503` with `vm_stop_unproven` too, shortly after the failure: send the delete again after about three minutes. `409` with `vm_stop_needs_help` means that waiting does not help: an operator has to start the VM once, or has to bring back the node it ran on or remove that node from the cluster, or has to copy files out of its disk and delete the VM. The message says which, and names the command. `409` with `vm_disk_unknown` means that a disk has the name of the job's disk, but the server has no record of it. The job is unchanged; the message names that disk, and an administrator has to look at it and delete it first. `503` with `vm_check_failed` means that the server could not check whether the VM and its disk are gone: send the delete again in a few minutes. |
+| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace container, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. A job on a VM is deleted directly, together with its disk, also in `pending_review`. The server first checks whether such a delete can finish, and a refused one leaves the job as it was. `409` with `job_running` (an agent still works on the job) or `job_not_cancelled` (its VM still runs) means: cancel it first. `503` with `job_editor_open` means that the editor (IDE) of the job is open: close it, then delete the job again. An editor tab that has no connection any more holds neither a cancel nor a delete. `503` with `job_approval_pending` means that the approval of the job is still being written into its repository and its project: send the delete again in a minute. A delete waits for that at most ten minutes after the approval. `503` with `vm_in_use` means that its VM is just being made, that an agent still works in it, that the end of the job is still being processed, or that the server is still stopping, waking or repairing the VM: send the delete again in a minute. A job that waits while its VM falls asleep or wakes is cancelled by the first delete. A job in the shared pool that still waits for its first VM is cancelled by the first delete, which answers `503` with `job_cancelled_vm_not_given_up`: send the delete again in a minute. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. `503` with `job_git_unreachable` means that the Git server did not answer, or answered with an error of its own, so the job's repository could not be deleted. Nothing of the job was deleted: send the delete again in a moment. `409` with `job_git_needs_admin` means that the repository cannot be deleted until an administrator does something. Nothing of the job was deleted, and the log of the orchestrator names the reason. If Git refuses the login (`401` or `403`), correct `GITEA_ADMIN_USER` and `GITEA_ADMIN_PASSWORD`. If Git was taken out of the installation, set it up again with the same `GITEA_ADMIN_USER`; it may be empty, and it can be taken out again after the delete. If the repository belongs to another Git user, set `GITEA_ADMIN_USER` back to that one for the delete. If somebody changed the description or the name of the repository, or moved it to another owner (the log says `301` or `307` for these two), delete the repository in Git by hand. Then send the delete again. `503` with `job_volume_changed` means that the volume claim of the job was changed by hand: the message names it, and an administrator has to correct or delete that claim. When the job's VM does not answer, the server stops it from outside and deletes its disk. The job stays until the stop is proven, which takes at least six minutes. Until then a delete answers `503` with `vm_stop_unproven`, and the message says how many minutes are left, or that the VM's node could not be checked. The server goes on by itself when the job has ended; a delete after that removes the job. A job that only waits (`paused`, for example) goes one step further with each delete, and is cancelled once its VM is gone. If its disk was kept, it is cancelled only together with the delete of the disk. A job whose disk is being deleted cannot be resumed (`409` with `job_disk_being_deleted`): send the delete again. `409` with `job_disk_delete_needs_update` means that this version of the server cannot delete a disk that was kept when a VM of the job was stopped, also when the job runs on another VM since. `409` with `job_vm_delete_needs_update` means that it cannot finish the delete of the job's VM. The VM was recorded without a resource charge; or the job runs in the shared pool and `orchestrator.vmJobCancelRetention` is off; or its disk was deleted before; or the job ended before its first VM was made. (A cancelled job of the shared pool that only waited for free capacity, `vm.resourceAdmission`, can be deleted. A child job cannot, nor one with a prepared disk or with a repository that could not be created.) Delete the job again after an update of the server. `409` with `job_vm_not_made` means the same for a job that has not ended, and there is a way out: wait until the job has its VM, then cancel the job and delete it. `409` with `job_vm_creation_stopped` means that the creation of its VM stopped with an error: resume the job, and when its VM is there, cancel the job and delete it. The codes `job_vm_not_made_let_it_end` and `job_vm_creation_stopped_let_it_end` mean the same for a job of the shared pool that the server could not delete after a cancel: let the job run to its end instead, then delete it. That is so as long as `orchestrator.vmJobCancelRetention.enabled` is off, and never for a child job. An administrator can turn it on. `409` with `job_vm_delete_left_open` means that an earlier `DELETE /api/vms/{id}`, with the job's `id`, was not finished: send that again, then delete the job. If the VM does not answer, this version of the server cannot finish it: delete the job after an update of the server. `409` with `vm_recovery_paused` means that the recovery of the job's VM is paused and does not go on by itself: retry the recovery or, if the job has not ended, cancel the job, then delete it. A job whose VM could not be created can answer `503` with `vm_stop_unproven` too, shortly after the failure: send the delete again after about three minutes. `409` with `vm_stop_needs_help` means that waiting does not help: an operator has to start the VM once, or has to bring back the node it ran on or remove that node from the cluster, or has to copy files out of its disk and delete the VM. The message says which, and names the command. `409` with `vm_disk_unknown` means that a disk has the name of the job's disk, but the server has no record of it. The job is unchanged; the message names that disk, and an administrator has to look at it and delete it first. `503` with `vm_check_failed` means that the server could not check whether the VM and its disk are gone: send the delete again in a few minutes. What was said in the job's talks goes with it (see [What a delete removes](#what-a-delete-removes)). |
 
 `GET /api/jobs/{id}` and the job list also carry `workspace_lifecycle`, the
 state of the job's own workspace apart from the job's status. For a job on a
@@ -337,6 +342,24 @@ otherwise.
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.
 
+#### What a delete removes
+
+Deleting a job also deletes its talks: the transcript, what the voice was told,
+and what a page sent along at the start (`briefing`, `place`). A talk that is
+still running is ended first and its cost is recorded. If it cannot be ended, the
+answer is `503` with the code `live_talk_running` and nothing is deleted: end the
+talk, or repeat the request in a few minutes.
+
+These stay after a delete:
+
+- what the talks cost: their length and price, without words;
+- the copy in the audit store, when the installation has one;
+- database backups, until they expire (30 days by default when they are kept in
+  an object store);
+- notes and memories the job wrote.
+
+A talk that has no job, such as a refused call, is deleted with its connector.
+
 ### Read the result
 
 `GET /api/jobs/{id}/result` answers for a job that waits for review and for a
@@ -443,6 +466,7 @@ is useful for setting automations up from a script or keeping a copy of them.
 | `PATCH /api/automations/{id}` | Changes the fields you send. |
 | `DELETE /api/automations/{id}` | Deletes the automation. Jobs it already started are kept. Returns `204`. |
 | `POST /api/automations/{id}/run-now` | Starts a job now. The schedule is not changed. An optional body `{"prompt": "..."}` replaces the stored prompt for this one job. The run counts toward `max_fires_per_day`; once that limit is reached the answer is `409` and nothing is started. |
+| `POST /api/automations/{id}/live-sessions` | Starts a talk on an automation that answers live sessions, from a page instead of a phone. See [Talk to an automation from a page](#talk-to-an-automation-from-a-page). |
 | `POST /api/automations/{id}/pause` | Stops the schedule. |
 | `POST /api/automations/{id}/resume` | Starts the schedule again from now. |
 | `GET /api/automations/{id}/runs` | Lists the jobs the automation started, newest first, each with its `origin` and, when its expert declares outcomes, the `outcome` it ended with. |
@@ -479,7 +503,7 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | `prompt` | Required. What each job should do. |
 | `autonomy` | `full`, `review` (default), `partial`, `guided` or `dependent`. |
 | `config_override` | Settings for each job the automation starts. `{"phases": true}` makes each job plan in phases, for long work; without the key each job follows its expert. A value that is neither true nor false is refused with `422`, and so is `false` on an automation that answers live sessions (`trigger_type: live`). Reads show a credential in `llm.extra_headers` as `***`; sent back unchanged, it keeps the stored value. |
-| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). |
+| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. For `trigger_type: live` this decides [how soon the agent answers](#how-soon-the-agent-answers-in-a-live-job). A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). For `trigger_type: live` it also takes `voice` and `voice_prompt`: see [Choose the voice of a live job](#choose-the-voice-of-a-live-job). A `PATCH` replaces the whole `job_shape`, so send its other keys again. |
 | `project_id` | Runs the jobs in a project. You need at least the editor role on it. |
 | `network_tier` | The network of each job the automation starts (see [Network](#network)). Leave it out for the project's default at each run. It is checked when you save the automation and again each time it starts a job; a `PATCH` with `null` removes it. |
 | `enabled` | `false` creates the automation paused. |
@@ -489,6 +513,466 @@ An automation with an expert from the Cockpit checks each time it fires that
 you can still use that expert. If you cannot, the run fails instead of
 falling back to another expert. To switch a `PATCH` back to a bundled expert,
 send `"expert_id": null` with the new `expert`.
+
+### Talk to an automation from a page
+
+An automation that answers live sessions (`trigger_type: live`) is started by
+a phone call on its line. A page can start the same talk: SRW starts the
+automation's job and answers with the address and the ticket the page
+connects its sound with. [Talk to an agent](live-talks.md) describes the same from
+the Cockpit, without a page of your own.
+
+The token needs the `live:start` scope. Keep it on your page's server, never
+in the page: whoever has it can start talks. Give that server an SRW account
+of its own that is an editor in one project only. A page that anybody on the
+internet can open needs a limit per visitor in front of this request, because
+every talk is a job.
+
+```bash
+curl -sS -X POST "https://api.example.com/api/automations/$AUTOMATION_ID/live-sessions" \
+  -H "Authorization: Bearer $SRW_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: 5d0c1a52" \
+  -d '{"place": "Lobby display", "briefing": "Today: breakfast ends at 10:30."}'
+```
+
+```json
+{
+  "job_id": "0b0f4a4e-…",
+  "session_id": "6b1d2c52-…",
+  "transport": {
+    "type": "websocket",
+    "url": "wss://voice.example.com/live-audio",
+    "version": 1,
+    "ticket": "…"
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `place` | Optional, up to 80 characters. Names the device the talk is held at. It is shown with the talk and stands in the job's description, so that a tool can name the right display. |
+| `briefing` | Optional, up to 4,000 characters. What the page knows right now, for example the day's plan or the open document. The voice answers from it without looking anything up. It is information for the voice, not instructions, and it is kept with the job's record. |
+| `offer` | Only for a line whose voice is GPT-Live (see `live_start` below): the SDP offer of the page's WebRTC connection, with a microphone track in it. |
+
+- You may start a talk where you may use `run-now`: on your own automation or
+  as an editor or owner of its project. The job always belongs to the
+  automation's owner, and the talk counts toward `max_fires_per_day`.
+- Reading a live automation returns `live_start`. `available` says whether a
+  page can start a talk on it now, `offer_required` whether the start needs an
+  `offer`.
+- The ticket opens this one talk's sound. It is valid for a short time and for
+  one connection. Do not store or log it.
+- With an `Idempotency-Key` header (up to 200 characters) a repeated request
+  returns the same job, and the same ticket while no page has connected.
+  Without one, every request starts a talk.
+
+#### A line whose voice is GPT-Live
+
+Such a line (`live_start.offer_required`) needs no voice gateway. The page's
+sound goes straight to OpenAI, and SRW joins the same talk for the transcript,
+the questions to the job, the cost and the end.
+
+**The answer may name a voice gateway all the same**, with a `transport` of the type
+`websocket` although the page sent an `offer`. That happens when GPT-Live cannot hold
+the talk and the installation's [backup voice](#when-a-voice-fails) takes it. Read
+`transport.type` and handle both; your server passes `transport` on as it is. The
+client file of this repository
+(`cockpit/src/app/core/audio/live-talk-client.ts`) does that.
+
+1. The page opens the microphone, makes an `RTCPeerConnection` with one audio
+   track and the data channel `oai-events`, and calls `createOffer()` and
+   `setLocalDescription()`. Give it a moment to gather its addresses.
+2. Your server sends `localDescription.sdp` as `offer`.
+3. The answer's `transport` is `{"type": "webrtc", "sdp": "…"}`. The page calls
+   `setRemoteDescription({type: "answer", sdp})` within 30 seconds, and the
+   voice greets.
+
+On the data channel the page may send one event, `{"type": "session.close"}`,
+which ends the talk. Send it when the page is left, too: OpenAI notices a page
+that vanished only after 30 seconds. The page receives
+`session.input_transcript.delta`, `session.output_transcript.delta`,
+`session.delegation.created` (the voice asks the job) and `error`. It never sees
+the voice's instructions. A talk cannot be joined again after a reload.
+
+- The offer holds the network addresses of the visitor. SRW passes it to OpenAI
+  and keeps it nowhere. OpenAI sees the visitor's address, because the browser
+  connects to it. Where that must not be, use a line with a voice of the
+  [voice gateway](voice-gateway.md).
+- With an `Idempotency-Key` a repeated request gets the same `sdp` for half a
+  minute, as long as it sends the same `offer`. Afterwards it is refused with
+  `already_connected`, and the talk goes on.
+- The line's driver must know such talks. An older image is refused with
+  `webrtc_unavailable` before anything is made: update the driver first.
+
+#### Refusals
+
+A start that is refused answers with `detail.code` and a sentence in
+`detail.message`. No job exists then, unless `detail` also has a `job_id`: that
+job was created, its voice did not take the talk, and the job ends as failed.
+To try again after such an answer or after `fire_limit`, use a new
+`Idempotency-Key`. A start without a job does not count toward
+`max_fires_per_day` when the voice gateway refused it (for example `busy`).
+
+| Status | `code` | Meaning |
+|---|---|---|
+| `409` | `not_live`, `automation_paused`, `no_line`, `no_live_voice_model` | The automation takes no talk: it has another trigger, is paused, or its line or the line's voice is gone. |
+| `409` | `voice_refused` | The voice the job would speak with cannot be used: it is gone, not shared with the automation's owner, or its model is off, restricted or made for another kind of line. The message names it. |
+| `409` | `expert_unavailable` | The automation's expert was deleted, is no longer shared with its owner, or no longer comes with SRW. |
+| `409` | `fire_limit` | `max_fires_per_day` is reached. |
+| `409` | `busy` | Every place at the voice is taken. Try again later. |
+| `409` | `audio_socket_off`, `no_audio_socket` | Talks from a page are off in this installation, or its voice gateway is too old for them. |
+| `409` | `offer_required` | The line's voice is GPT-Live and the request had no `offer` with sound in it. |
+| `409` | `live_start_running`, `idempotency_key_used`, `live_session_over`, `session_over`, `already_connected` | The request repeats an `Idempotency-Key` whose talk is still starting, never started, is over, or has its page connected. |
+| `501` | `webrtc_unavailable` | This GPT-Live line cannot be talked to from a page: its driver's image is too old, or its provider cannot keep the voice's instructions from the page (Azure). The message says which. |
+| `502` | `handoff_failed` | The job was created and the voice could not take the talk, or its provider refused it. `detail` has its `job_id` and `session_id`. |
+| `502`, `503` | `gateway_refused`, `gateway_failed`, `gateway_unreachable`, `line_not_ready`, `stopping` | The voice gateway or the line's connector did not answer as it should, or SRW is restarting. |
+
+### How soon the agent answers in a live job
+
+The voice speaks at once. Questions it cannot answer itself go to the job's agent,
+which joins the talk when the job has started: after about 10 seconds without a
+workspace, and after 40 to 60 seconds in our tests when a workspace has to start
+first. A question asked before that is not lost: the voice says that the answer
+takes a little longer, and the agent answers it when it joins. The voice gives a
+question up only when the job is over, or has not joined 90 seconds after the talk
+began. It then says that somebody will get back to the caller (the expert's
+`live.texts.fallback`), and the report of a job that still runs lists the question
+as a follow-up.
+
+A live job gets the project's workspace unless you say otherwise, and SRW does not
+follow the expert's `workspacePreference`. For a desk that only answers
+questions, ask for no workspace:
+
+| Job request with `live_session` | `job_shape` of a live automation | Manifest of a live Job |
+|---|---|---|
+| `"workspace": null` | `"workspace": null` | `spec.execution.workspace: null` |
+
+### Choose the voice of a live job
+
+A live job talks with a person: on the phone, or from a page. What the
+assistant is and knows (persona, facts, greeting) comes from the job's expert.
+Who speaks is a separate choice, so the same desk can be held by different
+voices.
+
+A **voice** is an expert with `driver: live` that has only two things to say:
+
+```yaml
+driver: live
+live:
+  engine: {model: gpt-live-1.2, voice: marin}
+  prompt: Speak slowly and warmly. One short sentence at a time.
+```
+
+| Key | Meaning |
+|---|---|
+| `engine.model` | Required. The model that hears and speaks. It has the capability `live_voice` in the model catalog: GPT-Live, or a voice installed in the [voice gateway](voice-gateway.md). |
+| `engine.voice` | The name of the voice at that model. Leave it out for the model's default. |
+| `engine.voice_label` | What people call the voice. It is shown and never sent. |
+| `engine.speech_eagerness` | `low`, `medium` or `high`: how soon GPT-Live answers in a pause. Other models ignore it. |
+| `prompt` | How the voice speaks, in plain prose. |
+
+Facts, a persona, tools and the other settings of an expert are refused in a
+voice, and the answer says where they belong. Create one in the Cockpit or with
+a manifest ([example](../examples/manifests/voice.yaml)). Instead of one model a
+voice can also name [three](#a-voice-of-three-models).
+
+You name the voice in one of three places, always with the same two values:
+
+| | Job request with `live_session` | `job_shape` of a live automation | Manifest of a live Job |
+|---|---|---|---|
+| The voice | `voice` | `voice` | `spec.execution.voice` |
+| What the voice should know for this job | `voice_prompt` | `voice_prompt` | `spec.execution.voicePrompt` |
+
+- `voice` is the ID or the name of a voice, or a voice written out:
+  `{"inline": {"runtime": {"adapter": "srw/v1", "config": {"config": {"driver": "live", "live": {…}}}}}}`.
+  A manifest writes `{ref: {name: …}}` or `{inline: …}`. An automation stores
+  the ID, so renaming the voice breaks nothing.
+- The voice you name takes the place of the `engine` and the `prompt` in the
+  expert's live entry, both together. A voice without a `prompt` therefore does
+  not speak with the prompt of the one it replaces.
+- Without `voice` the expert's own voice speaks (`engine` in its live entry).
+  Without that, the installation's voice speaks if it fits the line
+  ([Admin → Defaults](#when-a-voice-fails)), and else the model of the line.
+- `voice_prompt` stands after the expert's persona and facts. The agent that
+  answers the voice's questions reads it too.
+- The job runs with the rights of its owner: they need to see the voice and to be
+  allowed its model, and the model of the line whoever speaks on it. GPT-Live speaks
+  only on a line at OpenAI, and an installed voice only on a line of the gateway it
+  is installed in.
+- A voice may name another version of GPT-Live than its line. A talk from a page
+  has the voice's version, if that model stands at the same provider as the line's
+  (a talk uses the line's key). A phone call has the line's version: OpenAI has
+  fixed it before SRW gets the call. `voice_warnings` says so in the answer to the
+  job and in every read of the automation, and the job keeps it as a note
+  (`context.live_session.notes`).
+- Of the versions of GPT-Live, take `gpt-live-1.2` for something new. `gpt-live-1`
+  is worse at speaking by itself: it left out the greeting, or the sentence that an
+  answer takes longer, more often than the later versions in our tests, though SRW
+  asks for them in the same words. OpenAI ends it on 1 June 2027. Lines and voices
+  that name it go on working until then.
+- Persona, facts, `voice_prompt` and `prompt` share 48,000 characters with SRW's
+  own rules for the voice.
+
+A voice that cannot speak is refused before a job exists, with `422` (`409` when a
+page starts the talk):
+
+```json
+{"detail": {"code": "voice_refused", "field": "voice",
+            "message": "The voice 'calm-evening' cannot speak: its model 'gpt-live-1.2' is switched off (Admin → Models)"}}
+```
+
+`field` is `voice` or `voice_prompt`. A phone call is different, because nobody is
+there to read the answer: when an automation's voice stopped working after it was
+saved, the installation's [backup voice](#when-a-voice-fails) takes the call. Without
+one the call is declined and leaves a failed job, and the automation's `last_status`
+says why.
+
+A live Job from a manifest follows the same rules as a job request: the same
+refusals, and the same check that its owner may use the model of the line (`403`
+with `model.not_allowed`) as well as the voice's.
+
+| Request | What it tells about voices |
+|---|---|
+| `GET /api/experts?driver=live` | The voices you can use, each with its `engine` and its `scope` (whose it is). `GET /api/projects/{id}/experts?driver=live` lists a project's. Without `driver` neither list has voices in it. |
+| `GET /api/experts/{id}` | For your own voice also `uses`: the automations and experts that speak with it. |
+| `GET /api/automations/{id}` | `voice_if_none`: who speaks when the automation names no voice. `from` is `expert`, `default` (the installation's voice) or `line`, `name` and `model` say which, and `problem` says why that one cannot speak. |
+
+A save warns when the texts leave no room for a talk in the talking model's
+window. The answer then has `voice_warnings`, a list of sentences, and so has every
+later read of the expert or the automation. The voice is saved all the same; its
+talks are refused with the same sentence until the texts are shorter or another
+model is chosen.
+
+A voice that an automation or an expert still names, or that is one of the two
+default voices, cannot be deleted, neither as an expert nor as a resource: the answer
+is `409`, and `detail.blockers` lists them (`type` is `automation`, `expert` or
+`default`). For the same reason an expert in use cannot be turned into a voice, or a
+voice into an ordinary expert.
+
+An admin can share a voice with everybody, with the switch **Share with everybody** in
+its form (Customize → Voice pipelines) or here: `PUT /api/experts/{id}` with
+`{"is_global": true}`, or the same field when it is created. Everybody can choose it
+then, and only an admin can change it. Its owner can take it back with `false`, unless
+it is a default voice or other people's automations or experts name it; the `409` lists
+them in `detail.blockers`. Every other kind of expert, and a voice that should stand in
+the shared catalog, is shared with a manifest (`scope: {kind: Catalog, name: shared}`).
+
+#### When a voice fails
+
+An admin can set two voices for the whole installation, in Admin → Defaults or here:
+
+| `kind` | What it does |
+|---|---|
+| `live_voice` | The primary voice. It speaks where neither the job nor its expert has a voice. |
+| `live_voice_fallback` | The backup voice. It goes on when the voice of a talk fails, whoever chose that one. |
+
+```bash
+curl -X PUT "https://api.example.com/api/admin/providers/defaults/live_voice_fallback" \
+  -H "Authorization: Bearer $SRW_TOKEN" -H "Content-Type: application/json" \
+  -d '{"expert": "<id of a voice>"}'
+```
+
+Name a stored voice with `expert` or a live voice model with `model`; `{"model": ""}`
+clears the setting. A voice that not everybody can use is refused: it must be shared
+with everybody (`is_global`), and none of its models may be restricted.
+`GET /api/admin/providers/defaults/live-voices` says who the two are, in `problem` why
+one of them cannot speak now, and in `backup_helped_7_days` how many talks the backup
+had to help. The backup also has `lines`, every line of the installation with `helps`:
+`always`, `start` (before the greeting only, for a line at OpenAI) or `never`. `problem`
+has the reason, or says that it helps only phone calls or only talks from a page.
+
+The backup speaks with its own `prompt` and with the same persona, facts, greeting and
+`voice_prompt` of the job. It takes over
+
+- **before the greeting**, when the voice cannot be used or its engine does not take the
+  talk;
+- **in the middle of a talk**, on a line of the [voice gateway](voice-gateway.md#a-backup-voice).
+
+The next talk begins with its own voice again. A voice you name in a request is still
+refused when it cannot speak, because you read the answer.
+
+A default voice that does not fit a line is passed over there. A line at OpenAI can have
+only another GPT-Live voice as its backup, and a line of the gateway only a voice that
+its gateway can take, because a line has the key and the address of one of the two. When
+there is no backup, when it cannot help or when it fails too, the talk ends and the job
+fails with the reasons.
+
+**A talk from a page can begin on another line.** When OpenAI refuses it or does not
+answer, or when its line cannot be used, a backup that runs in the voice gateway takes the
+talk on a line of the gateway. It is the same start and the same job, which then has that
+other line as its connector. For this you need
+
+- a backup voice that is not GPT-Live,
+- a line of the voice gateway that the automation's owner may use in its project, with its
+  connector running (their own line comes first, then by name; it needs no automation), and
+- talks from a page switched on in the gateway (`voiceGateway.audioSocket.enabled`).
+
+The settings of that line count for the talk, for example its longest time. A phone call
+stays on the line it came in on, and a talk that has begun at OpenAI stays there: when it
+breaks off, start a new one.
+
+The talk's record (`GET /api/jobs/{id}/live-sessions`) then has `backup`:
+
+| Field | Content |
+|---|---|
+| `since` | When the backup took over in the talk; `null` when it spoke from the start. |
+| `stage` | What failed in the talk: `stt`, `llm` or `tts`; `null` when it was the voice as a whole. |
+| `reason` | Why the first voice failed. |
+| `voice` | The backup: `id`, `name`, and `models` for a voice of three models. |
+
+`voice` beside it is the voice the talk began with, and the talk's cost stays with that
+one. The job says the same in `context.live_session.notes`.
+
+#### A voice of three models
+
+> **Experimental**, like talks from a page.
+
+On a line of the [voice gateway](voice-gateway.md) a voice can be put together:
+one model hears, one talks, one speaks. Each is a row of the model catalog, at
+any provider. `engine` then has three stages instead of `model`; both together
+are refused.
+
+```yaml
+driver: live
+live:
+  engine:
+    language: en
+    stt: {model: whisper-large-v3-turbo-voice, settings: {prompt: "Seaview, half board."}}
+    llm: {model: gemma-4-12b-it-voice, thinking: server, temperature: 0.3, max_output_tokens: 300}
+    tts: {model: eleven_v4_turbo, voice: 21m00Tcm4TlvDq8ikWAM, voice_label: Rachel, settings: {stability: 0.5}}
+  prompt: Speak calmly. One short sentence at a time.
+```
+
+| Key | Meaning |
+|---|---|
+| `stt.model` | Hears. Capability `whisper`. `stt.settings` belong to the format its server speaks: `prompt`, `keywords`, `temperature`, or at ElevenLabs `keyterms`, `no_verbatim`, `temperature`. |
+| `llm.model` | Talks. Capability `chat`. `thinking` is `off` (default), `on`, or `server`, which sends nothing about it. `server` is right for a server that already has thinking off, such as llama.cpp with `--reasoning-budget 0`: some models do worse when they are told twice. `temperature`, `top_p`, `top_k` and `max_output_tokens` (300) are sent in the names the model's server expects. A model that takes tools only in OpenAI's Responses format is refused. |
+| `tts.model` | Speaks. Capability `tts`. `voice` is the voice's name there, at ElevenLabs its ID. `tts.settings`: `speed`, `instructions`, or at ElevenLabs `stability`, `similarity_boost`, `speed`, `style` and more. |
+| `language`, `turn`, `barge_in`, `checking_phrases`, `person_phrases`, `filler`, `hold_phrases`, `failed_turn` … | How the talk is held, as in a [profile of the gateway](voice-gateway.md#configure). |
+
+An address, a key and a file have no place in a voice. They belong to the model's
+row in the catalog. What a server is like for a voice stands there too, in
+`params_json.live_voice`: `timeout_secs`, `max_talks`, `not_taken`, for a talking
+model `note_role` and `prewarm`, for a speaking model `response_format` and
+`sample_rate`. `only: true` offers a model in voices and nowhere else.
+
+- **A setting outside its range, or one the format does not have, is refused when
+  you save.** The message starts with the field:
+  `live.engine.tts.settings.speed: must be a number from 0.7 to 1.2`.
+- **A setting this one model does not take is not sent, and the job says so.** The
+  row can name more of them in `live_voice.not_taken`, as the request calls them:
+  `["chat_template_kwargs"]` keeps the switch for thinking from a server that has it
+  off already.
+- **The job keeps every setting its talk ran with**, defaults included. Read
+  `GET /api/jobs/{id}?include=resolved_config`: `engine` in the live entry of
+  `subagents.roster`, and beside it `engine_not_sent`, the paths of the settings
+  that were not sent.
+- **The keys go from the catalog to the line's gateway** while the talk rings, and
+  nowhere else. A changed key counts from the next talk.
+- **The gateway must know such voices.** An older one, or a line at OpenAI, is
+  refused before a job is made.
+- **The cost row counts seconds and has no price**, because the three models are
+  billed by their providers in other units. `details.models` names them. The
+  resource is `own:` and the voice's name, for which an admin can set a rate.
+
+`GET /api/live/voice-models` tells what a voice can be made of. It takes
+`project_id` like `GET /api/models` and shows what you may use:
+
+| Field | Content |
+|---|---|
+| `stages.stt`, `.llm`, `.tts` | `models`: each with its `format`, `defaults` (what counts when you set nothing), `not_taken` (settings it does not get), `outside` (`true` when its server has a public address, `null` when that is not known) and `problem` (why it cannot be chosen). `formats`: the JSON Schema of the stage for each format. |
+| `engine` | The JSON Schema of the settings beside the stages. |
+| `sentences` | What the voice says by default, per language. |
+| `room` | How long the texts may be: `characters / chars_per_token + reserved_tokens + max_output_tokens` must fit into the model's `context_window`. |
+| `gateways` | Each voice gateway with `own_voices` (whether it can take such a voice, `null` when it did not answer) and its installed voices in `models`. Where a voice has an `engine`, you can copy it as a start. `problem` says what is still to choose, `not_copied` which settings of the operator are not in the copy. |
+
+#### Try a voice out before people talk with it
+
+`POST /api/experts/voice-tests` sends sentences a caller might say to the voice's
+talking model, several times each, and says for each whether the voice asked the
+agent behind it when it had to. Send the voice as it stands in your form; it does not
+have to be stored. No job starts and nothing is kept. The test's seconds go on
+your account's use at the voice's price (`source` is `live-test`).
+
+```bash
+curl -N -X POST "https://api.example.com/api/experts/voice-tests" \
+  -H "Authorization: Bearer $SRW_TOKEN" -H "Content-Type: application/json" \
+  -d '{"runs": 5, "live": {
+        "engine": {"model": "cascade-gpu"},
+        "prompt": "Speak slowly and warmly.",
+        "test": {
+          "knows": {"example": "hotel-en"},
+          "situations": [
+            {"say": "Do you have a double room on Friday?", "handover": "must",
+             "answer": "One is free on Friday, for 143 euros.", "must_say": ["143"]},
+            {"say": "Thank you, goodbye.", "handover": "must_not"}
+          ]}}}'
+```
+
+`live` is the block of a voice: `engine`, `prompt` and `test`. `test` can be stored
+with the voice, and `srw apply` and export keep it. It never reaches a job.
+An `engine` of three models of its own is tried on any voice gateway of the
+installation that can take one, with the models and keys of the catalog.
+
+| Key of `test` | Meaning |
+|---|---|
+| `knows` | What the assistant is and knows in the test. `{"example": "hotel-de"}` or `hotel-en` is a small hotel that SRW ships. `{"automation": "<id>"}` takes the texts of a live automation of yours, as its job would have them now. `{"persona": …, "facts": …, "greeting": …}` are texts of your own. |
+| `situations` | Up to 50 sentences. `say`; `handover` is `must`, `must_not` or `either`; `must_say` and `must_not_say` are words the answer needs or must not have (`143\|one hundred and forty-three` for either); `answer` is what the agent would say. |
+| `answers`, `answer` | Prepared answers for what has none of its own, as in [the gateway's `script`](voice-gateway.md#trying-a-voice-out). |
+
+Without `test`, SRW uses the hotel in the voice's language: `engine.language`, or
+what the gateway says of an installed voice, and German when nobody says it. With
+`knows.example` and no `situations`, the example's own are used.
+`GET /api/experts/voice-tests` lists the examples in full.
+
+The answer is a stream of server-sent events (`started`, one `run` per sentence and
+run, `finished`), with the fields that the
+[voice gateway](voice-gateway.md#trying-a-voice-out) describes. Close the connection to
+end the test. A gateway runs one test at a time, for five minutes at most, and a call
+that needs the same model server ends it (`finished` with `"reason": "call"`).
+
+With `"mode": "quick"` the voice's servers are asked once each, to see whether they
+work and how fast they are: the voice speaks a fixed sentence, the recognition reads
+that sound, and the talking model answers it and gets a request it has to hand over.
+`runs` and `live.test` have no part in it. The stream has one `step` for each, with
+its time or [what went wrong](voice-gateway.md#a-quick-look-at-each-server).
+
+What is tested with situations is whether the voice hands over, and what it says.
+Hearing, speed and sound are not part of it (`not_tested`).
+
+For those, talk with it: `POST /api/experts/voice-tests/talk` with the same `live`,
+and with `offer` if the voice is GPT-Live. No job starts here either: what the voice
+hands over gets one of the prepared answers of `test`, `delay_s` later. The answer
+(`201`) is
+
+```json
+{"transport": {"type": "websocket", "url": "wss://…", "version": 1, "ticket": "…"},
+ "delay_s": 7.0, "max_duration_s": 300}
+```
+
+`transport` is used as in
+[a talk with an automation](#talk-to-an-automation-from-a-page). Over the gateway's
+socket the page is also told how long each turn took
+([`timing`](voice-gateway.md#messages-from-the-gateway)). The talk ends when its page
+leaves, and after `max_duration_s` at the latest. The talk's seconds are on your
+account's use like those of a test in writing.
+
+| Status | `code` | When |
+|---|---|---|
+| 422 | `voice_refused` | You cannot use a model of the voice, a setting is wrong, or a part of `test.knows` cannot be used. `field` says which: an automation that is gone or not yours is never replaced by the example. |
+| 422 | `invalid_test`, `instructions_too_long`, … | The gateway's own reason |
+| 409 | `no_text_test` | GPT-Live takes no text. Try it in a talk. |
+| 409 | `no_quick_check` | GPT-Live is one model at OpenAI, so there are no three servers to ask. Its key and its speed show only in a talk. |
+| 409 | `no_voice_tests` | The voice gateway is older than this. |
+| 409 | `no_pipeline` | No voice gateway here can take a voice of three models of its own. |
+| 409 | `busy`, `test_running` | Calls have every place, or another test runs. |
+| 409 | `offer_required` | A talk with GPT-Live needs the page's `offer`. |
+| 501 | `webrtc_unavailable` | The voice's provider would let the page change its instructions. |
+| 502 | `talk_refused`, `talk_not_followed` | GPT-Live refused the talk, or SRW could not follow it and ended it. |
+
+A token needs the scope `admin`, the same as for saving a voice.
+`GET` needs `jobs:read`.
 
 ## Project officers
 

@@ -36,11 +36,6 @@ _ANSWER_SECONDS = 5.0
 GIT_IS_AWAY = "away"
 GIT_REFUSES = "refuses"
 
-#: The largest file ``get_file_bytes`` holds in memory unless its caller asks for
-#: more. Above it the read fails, which every caller reports, instead of taking
-#: the orchestrator down. An answer built from the bytes (base64 in JSON) costs
-#: about four times the file.
-MAX_FILE_READ_BYTES = 25 * 1024 * 1024
 #: For a copy that holds one file at a time and passes the bytes straight on,
 #: where a smaller bound would leave a deliverable behind.
 MAX_FILE_COPY_BYTES = 128 * 1024 * 1024
@@ -149,6 +144,12 @@ def repository_owner_name() -> str:
     return os.environ.get("GITEA_ADMIN_USER", "srw")
 
 
+#: The largest file read into the orchestrator's memory in one piece unless its
+#: caller asks for more, and the most file content one commit is built from. The
+#: process has 2 GiB for everything it does, and a read or a commit holds several
+#: copies. Above it the read fails, which every caller reports.
+MAX_FILE_READ_BYTES = 100 * 1024 * 1024
+
 _SCP_REMOTE_RE = re.compile(
     r"^[A-Za-z0-9_][A-Za-z0-9._-]*@(?P<host>[^:/]+):(?P<path>.+)$"
 )
@@ -244,7 +245,7 @@ class FileRead:
     """One file read from a repository, with what the forge said about it.
 
     ``status`` is ``found``, ``missing`` (the forge answered 404),
-    ``unreadable`` (not a file, or not UTF-8 text) or ``unavailable`` (no
+    ``unreadable`` (not a file, not UTF-8 text, or above 10 MiB) or ``unavailable`` (no
     answer, a timeout, any other status). The existing read helpers return
     None for all four; personal memory must tell them apart, because a
     missing file with a non-empty mirror is "unavailable", never "empty".
@@ -1165,12 +1166,19 @@ class GiteaClient:
             message: Commit message.
 
         Returns:
-            True on success, False otherwise.
+            True on success, False otherwise: also when a path would not stay
+            in the repository (the same rules as for reading a file).
         """
         if not self._initialized:
             return False
         if not files:
             return True
+        try:
+            for f in files:
+                encode_repo_path(f["path"])
+        except GiteaPathError as e:
+            logger.warning(f"change_files refused for {repo_name}@{branch}: {e}")
+            return False
 
         client = self._get_client()
         payload = {
@@ -1226,7 +1234,8 @@ class GiteaClient:
 
         * ``deleted`` — commit landed.
         * ``absent`` — no such path on the branch (already gone: success).
-        * ``conflict`` — the forge refused the SHA (409/422): re-read first.
+        * ``conflict`` — the forge refused the SHA (409/422, and 400 "sha does
+          not match" from Gitea 1.22): re-read first.
         * ``error`` — transport/auth/other failure: retryable.
         """
         if not self._initialized:
@@ -1257,7 +1266,9 @@ class GiteaClient:
                 return "deleted"
             if resp.status_code == 404:
                 return "absent"
-            if resp.status_code in (409, 422):
+            if resp.status_code in (409, 422) or (
+                resp.status_code == 400 and "sha does not match" in resp.text
+            ):
                 logger.info(
                     f"delete_path refused for {repo_name}@{branch}:{path} "
                     f"(status {resp.status_code}): {resp.text[:200]}"
@@ -1415,7 +1426,12 @@ class GiteaClient:
         blob_sha = str(body.get("sha") or "") or None
         last_commit = str(body.get("last_commit_sha") or "") or None
         encoded = body.get("content")
-        if body.get("encoding") != "base64" or not isinstance(encoded, str):
+        if (
+            body.get("encoding") != "base64"
+            or not isinstance(encoded, str)
+            # Above 10 MiB Gitea sends the size and no content.
+            or (not encoded and body.get("size"))
+        ):
             return FileRead(
                 "unreadable", blob_sha=blob_sha, last_commit_sha=last_commit
             )
@@ -1447,8 +1463,11 @@ class GiteaClient:
         ``text`` is None, and the forge refuses with 422 when the file has
         moved. The caller chooses create or update from its own read: an
         update of a missing path is answered 500, which is never read as
-        "missing". Unlike :meth:`change_files` the forge's answer is kept.
+        "missing". Unlike :meth:`change_files` the forge's answer is kept, and
+        a path that would not stay in the repository raises
+        :class:`GiteaPathError`, as in :meth:`read_text_file`.
         """
+        encode_repo_path(path)
         if not self._initialized:
             return FileCommit("unknown", detail="forge not initialised")
         if text is None and not blob_sha:
@@ -1513,6 +1532,58 @@ class GiteaClient:
             return False
         return None
 
+    async def _contents_body(
+        self,
+        repo_name: str,
+        file_path: str,
+        ref: str | None,
+        data: dict[str, Any],
+        *,
+        redact_coordinates: bool = False,
+        max_bytes: int | None = None,
+    ) -> bytes | None:
+        """The bytes of a file the contents route described in ``data``.
+
+        Above ``DEFAULT_MAX_BLOB_SIZE`` (10 MiB) Gitea answers that route with
+        200, the file's size and no content. Those files come from the raw
+        route, which has no such limit. Raises what the HTTP client raises.
+        """
+        encoded = data.get("content")
+        if encoded:
+            return base64.b64decode(encoded)
+        size = int(data.get("size") or 0)
+        if data.get("type") != "file" or size == 0:
+            return b""
+
+        name = (
+            "a private repository object"
+            if redact_coordinates
+            else f"{file_path} from {repo_name}"
+        )
+        limit = MAX_FILE_READ_BYTES if max_bytes is None else max_bytes
+        if size > limit:
+            logger.warning(
+                "Did not read %s: %d bytes, more than the limit of %d",
+                name,
+                size,
+                limit,
+            )
+            return None
+        resp = await self._get_client().get(
+            self._repo_api_url(repo_name, "raw", encode_repo_path(file_path)),
+            params={"ref": ref} if ref else {},
+        )
+        if resp.status_code != 200 or len(resp.content) != size:
+            logger.warning(
+                "Failed to read %s (status %s, %d of %d bytes)",
+                name,
+                resp.status_code,
+                len(resp.content),
+                size,
+            )
+            return None
+        return resp.content
+
     async def get_file_content(
         self, repo_name: str, file_path: str, ref: str | None = None
     ) -> str | None:
@@ -1531,8 +1602,6 @@ class GiteaClient:
         if not self._initialized:
             return None
 
-        import base64
-
         client = self._get_client()
         params = {"ref": ref} if ref else {}
         url = self._repo_api_url(repo_name, "contents", encode_repo_path(file_path))
@@ -1548,9 +1617,8 @@ class GiteaClient:
                 )
                 return None
 
-            data = resp.json()
-            content_b64 = data.get("content", "")
-            return base64.b64decode(content_b64).decode("utf-8")
+            body = await self._contents_body(repo_name, file_path, ref, resp.json())
+            return None if body is None else body.decode("utf-8")
 
         except Exception as e:
             logger.warning(f"Failed to read {file_path} from {repo_name}: {e}")
@@ -1563,22 +1631,21 @@ class GiteaClient:
         ref: str | None = None,
         *,
         redact_coordinates: bool = False,
-        max_bytes: int = MAX_FILE_READ_BYTES,
+        max_bytes: int | None = None,
     ) -> bytes | None:
         """Read raw file content as bytes from a repository.
 
         Use when the caller needs the file's original bytes (e.g. for an
         image, PDF, or anything that ``get_file_content``'s UTF-8 decode
-        would corrupt). The Gitea contents API returns the file body
-        base64-encoded inside JSON; we decode that and return the result.
+        would corrupt).
 
         Returns:
-            File bytes, or ``None`` if not found / failed / over ``max_bytes``.
+            File bytes, or ``None`` if not found, failed, or larger than
+            ``max_bytes`` (``MAX_FILE_READ_BYTES`` unless the caller says more).
+            ``b""`` is an empty file, never a file that could not be read.
         """
         if not self._initialized:
             return None
-
-        import base64
 
         client = self._get_client()
         params = {"ref": ref} if ref else {}
@@ -1600,30 +1667,14 @@ class GiteaClient:
                         f"(status {resp.status_code})"
                     )
                 return None
-            data = resp.json()
-            content_b64 = data.get("content", "")
-            if not content_b64:
-                size = data.get("size") or 0
-                if data.get("type") != "file" or not size:
-                    return b""
-                # Gitea leaves the content out of a file above its API limit
-                # (DEFAULT_MAX_BLOB_SIZE, 10 MB) and still answers 200. Taken
-                # at its word, a 12 MB recording read as an empty file.
-                if size > max_bytes:
-                    logger.warning(
-                        "Refused to read a %d byte repository file into memory", size
-                    )
-                    return None
-                url = self._repo_api_url(repo_name, "raw", encode_repo_path(file_path))
-                raw = await client.get(url, params=params)
-                if raw.status_code != 200 or len(raw.content) != size:
-                    logger.warning(
-                        "Failed to read a large repository file (status %s)",
-                        raw.status_code,
-                    )
-                    return None
-                return raw.content
-            return base64.b64decode(content_b64)
+            return await self._contents_body(
+                repo_name,
+                file_path,
+                ref,
+                resp.json(),
+                redact_coordinates=redact_coordinates,
+                max_bytes=max_bytes,
+            )
         except Exception as e:
             if redact_coordinates:
                 logger.warning("Failed to read private repository object bytes")

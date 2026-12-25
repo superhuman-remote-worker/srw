@@ -15,11 +15,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-import yaml
+from shared.runtime.knowledge.note_header import parse_note
 
-# Leading '---' line, YAML, closing '---' line, then the body (mirrors
-# src/core/skill_format.py — the established frontmatter-parse convention).
-_FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n?(.*)$", re.DOTALL)
 # OKF/slug id shape — lowercase, digits, hyphens; the shape kb_write generates.
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # Standard markdown link: [text](target). Images ![...] are excluded by the
@@ -73,17 +70,9 @@ def parse_note_md(text: str) -> Tuple[Optional[Dict[str, Any]], str]:
     Returns ``(None, text)`` when there is no frontmatter block. Raises
     ``ValueError`` when a frontmatter block is present but is not valid YAML or
     does not parse to a mapping (callers that lint turn this into a finding).
+    Values follow YAML 1.2: a date or ``18:30`` is text (``note_header``).
     """
-    m = _FRONTMATTER_RE.match(text)
-    if not m:
-        return None, text
-    try:
-        fm = yaml.safe_load(m.group(1))
-    except yaml.YAMLError as e:
-        raise ValueError(f"invalid frontmatter YAML: {e}") from e
-    if not isinstance(fm, dict):
-        raise ValueError("frontmatter must be a mapping")
-    return fm, m.group(2)
+    return parse_note(text)
 
 
 @dataclass

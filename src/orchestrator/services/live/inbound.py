@@ -9,6 +9,9 @@ admission (which binds the session and hands it to the connector's pod), and
 records the fire. No automation, a spent daily budget or a refused admission
 rejects the session with SIP 480 through the pod.
 
+A page starts a talk on the same automation itself (``services/live/start.py``)
+and shares everything after "which automation": :func:`admit_session`.
+
 An external server that receives the provider's webhook itself does not come
 here: it creates the live job with ``POST /api/jobs`` (§3.2).
 """
@@ -25,6 +28,7 @@ from fastapi import HTTPException
 
 from orchestrator.services.application_tasks import drain_task_mapping
 from orchestrator.services.live.admission import REJECT_STATUS
+from orchestrator.services.live.direct import TRANSPORT as DIRECT
 from orchestrator.services.live.pods import LivePodClient, LivePodError
 from orchestrator.services.live.store import LiveSessionStore
 from shared.connectors.builtin import spec_for_type
@@ -47,6 +51,9 @@ class LiveTaskRegistry:
         self.owner = uuid4().hex
         self.tasks: dict[str, asyncio.Task] = {}
         self.stopping = False
+        #: What a finished task answered, while the same request may come again
+        #: (:meth:`keep`). In this process only.
+        self.kept: dict[str, str] = {}
 
     def start(self, key: str, coroutine: Any) -> asyncio.Task | None:
         existing = self.tasks.get(key)
@@ -68,6 +75,10 @@ class LiveTaskRegistry:
 
         task.add_done_callback(done)
         return task
+
+    def keep(self, key: str, answer: str, seconds: float) -> None:
+        self.kept[key] = answer
+        asyncio.get_running_loop().call_later(seconds, self.kept.pop, key, None)
 
     async def drain(self) -> None:
         self.stopping = True
@@ -150,8 +161,12 @@ async def receive_webhook(
     return {"received": True}
 
 
-def job_from_automation(automation: Mapping[str, Any], provider_session_id: str) -> Any:
-    """The live job a live automation fires for one session."""
+def job_from_automation(
+    automation: Mapping[str, Any], provider_session_id: str, *, place: str | None = None
+) -> Any:
+    """The live job a live automation fires for one session. ``place`` (the
+    device a page's talk was started at) is one more line of its description,
+    so that a tool can name the right display."""
     from orchestrator.schemas.job_create import JobCreate
 
     shape = automation.get("job_shape") or {}
@@ -168,8 +183,11 @@ def job_from_automation(automation: Mapping[str, Any], provider_session_id: str)
     )
     if expert == "worker_base":
         expert = None
+    description = automation.get("prompt") or ""
+    if place:
+        description = f"{description}\n\nThe talk was started at: {place}".strip()
     body: dict[str, Any] = {
-        "description": automation.get("prompt") or "",
+        "description": description,
         "expert": expert,
         "config_override": config_override or None,
         "priority": automation.get("priority") or 5,
@@ -190,8 +208,9 @@ def job_from_automation(automation: Mapping[str, Any], provider_session_id: str)
     if "workspace" in shape:
         # The tri-state survives: a missing key is the default, null is none.
         body["workspace"] = shape["workspace"]
-    if shape.get("network_tier") is not None:
-        body["network_tier"] = shape["network_tier"]
+    for field in ("network_tier", "voice", "voice_prompt"):
+        if shape.get(field) is not None:
+            body[field] = shape[field]
     return JobCreate(**body)
 
 
@@ -203,23 +222,102 @@ async def _reject(
     status: SessionStatus,
     reason: str,
 ) -> None:
-    try:
-        await dependencies.pods.reject(
-            str(connector["id"]),
-            str(session["id"]),
-            session["provider_session_id"],
-            REJECT_STATUS,
-        )
-    except LivePodError as exc:
-        logger.warning(
-            "Live session %s not rejected at the pod: %s", session["id"], exc
-        )
+    # A page's GPT-Live talk rings nowhere: the engine has not heard of it yet.
+    if session.get("transport") != DIRECT:
+        try:
+            await dependencies.pods.reject(
+                str(connector["id"]),
+                str(session["id"]),
+                session["provider_session_id"],
+                REJECT_STATUS,
+            )
+        except LivePodError as exc:
+            logger.warning(
+                "Live session %s not rejected at the pod: %s", session["id"], exc
+            )
     if status == SessionStatus.REJECTED:
         await dependencies.sessions.transition(
             session["id"], status, close_reason=reason
         )
     else:
         await dependencies.sessions.transition(session["id"], status, error=reason)
+
+
+@dataclass(frozen=True)
+class AdmittedSession:
+    """What became of one counted fire: its job, or why there is none."""
+
+    job: dict[str, Any] | None = None
+    refusal: HTTPException | None = None
+
+
+async def admit_session(
+    session: Mapping[str, Any],
+    connector: Mapping[str, Any],
+    automation: Mapping[str, Any],
+    dependencies: LiveInboundDependencies,
+    *,
+    place: str | None = None,
+) -> AdmittedSession:
+    """Admit the automation's job for a recorded session whose fire is counted,
+    and record the fire. Admission binds the session and hands it to the
+    connector's pod; a refused one rejects the session there."""
+    db = dependencies.db
+    automation_id = str(automation["id"])
+    try:
+        command = job_from_automation(
+            automation, session["provider_session_id"], place=place
+        )
+        job = await dependencies.admit_as_owner(str(automation["owner_id"]), command)
+    except HTTPException as exc:
+        reason = _detail(exc)
+        logger.warning(
+            "Live session %s: the automation's job was refused (HTTP %s)",
+            session["id"],
+            exc.status_code,
+        )
+        await db.record_live_automation_fire(
+            automation_id, job_id=None, status=f"refused: {reason}"
+        )
+        await _reject(
+            dependencies,
+            session,
+            connector,
+            status=SessionStatus.FAILED,
+            reason=f"admission refused: {reason}",
+        )
+        return AdmittedSession(refusal=exc)
+    except Exception as exc:
+        logger.exception("Live session %s: admission failed", session["id"])
+        await db.record_live_automation_fire(
+            automation_id, job_id=None, status=f"failed: {type(exc).__name__}"
+        )
+        await _reject(
+            dependencies,
+            session,
+            connector,
+            status=SessionStatus.FAILED,
+            reason=f"admission failed: {type(exc).__name__}: {str(exc)[:300]}",
+        )
+        return AdmittedSession(
+            refusal=HTTPException(500, "The live talk's job could not be created")
+        )
+    # The created job row carries no context, so the handoff cannot name the
+    # automation that fired: the session learns it here.
+    await dependencies.sessions.note_admission(
+        session["id"], automation_id=automation_id
+    )
+    await db.record_live_automation_fire(
+        automation_id,
+        job_id=str(job["id"]),
+        # A voice that broke leaves a job that failed as it was made.
+        status=(
+            f"failed: {str(job.get('error_message'))[:500]}"
+            if job.get("status") == "failed"
+            else None
+        ),
+    )
+    return AdmittedSession(job=job)
 
 
 async def start_inbound(
@@ -255,45 +353,4 @@ async def start_inbound(
             reason="fire_limit",
         )
         return
-    try:
-        command = job_from_automation(automation, session["provider_session_id"])
-        job = await dependencies.admit_as_owner(str(automation["owner_id"]), command)
-    except HTTPException as exc:
-        reason = _detail(exc)
-        logger.warning(
-            "Live session %s: the automation's job was refused (HTTP %s)",
-            session["id"],
-            exc.status_code,
-        )
-        await db.record_live_automation_fire(
-            automation_id, job_id=None, status=f"refused: {reason}"
-        )
-        await _reject(
-            dependencies,
-            session,
-            connector,
-            status=SessionStatus.FAILED,
-            reason=f"admission refused: {reason}",
-        )
-        return
-    except Exception as exc:
-        logger.exception("Live session %s: admission failed", session["id"])
-        await db.record_live_automation_fire(
-            automation_id, job_id=None, status=f"failed: {type(exc).__name__}"
-        )
-        await _reject(
-            dependencies,
-            session,
-            connector,
-            status=SessionStatus.FAILED,
-            reason=f"admission failed: {type(exc).__name__}: {str(exc)[:300]}",
-        )
-        return
-    # The created job row carries no context, so the handoff cannot name the
-    # automation that fired: the session learns it here.
-    await dependencies.sessions.note_admission(
-        session["id"], automation_id=automation_id
-    )
-    await db.record_live_automation_fire(
-        automation_id, job_id=str(job["id"]), status=None
-    )
+    await admit_session(session, connector, automation, dependencies)

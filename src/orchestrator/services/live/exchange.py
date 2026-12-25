@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
@@ -29,6 +29,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from orchestrator.services.endpoint_tls import LIVE_VOICE_REFUSAL
+from orchestrator.services.live.backup import switched_in_talk
 from orchestrator.services.live.ledger import record_session_usage
 from orchestrator.services.live.store import (
     MAX_EVENTS_PER_WRITE,
@@ -151,6 +152,23 @@ async def live_engine(db: Any, model: str) -> dict[str, Any] | None:
     }
 
 
+async def line_engine(
+    db: Any, line_model: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """``(the engine of a line's own model, why it has none)``. Every talk on the
+    line needs it, whichever voice speaks: its address and key are the line's."""
+    try:
+        engine = await live_engine(db, line_model) if line_model else None
+    except LivePinnedEndpoint as exc:
+        return None, str(exc)
+    if engine is None:
+        return None, (
+            f"The line's live voice model {line_model!r} is missing, switched off or "
+            "has no key (Admin → Models)."
+        )
+    return engine, None
+
+
 class LiveExchange:
     def __init__(
         self,
@@ -252,6 +270,10 @@ class LiveExchange:
         if any(event["kind"] not in JOURNAL_KINDS for event in events):
             return LiveOutcome(422, {"error": "unknown_event_kind"})
         inserted = await self.sessions.write_events(session_id, events)
+        for switched in filter(None, map(switched_in_talk, events)):
+            await self.sessions.note_backup(
+                session_id, **switched, since=datetime.now(timezone.utc)
+            )
         return LiveOutcome(200, {"inserted": inserted})
 
     async def lease(
@@ -263,10 +285,12 @@ class LiveExchange:
         owned, until = await self.sessions.lease(
             session_id, pod.identity_id, release=body.release
         )
-        return LiveOutcome(
-            200,
-            {"owned": owned, "lease_until": until.isoformat() if until else None},
-        )
+        answer = {"owned": owned, "lease_until": until.isoformat() if until else None}
+        if owned:
+            # The pod asks every 10 s: while the job is on its way the voice asks
+            # for patience, and one that is over answers nobody.
+            answer["job_over"] = await self.sessions.job_over(session.get("job_id"))
+        return LiveOutcome(200, answer)
 
     async def adopt(self, pod: LivePod) -> LiveOutcome:
         sessions = await self.sessions.adoptable(pod.connector_id, pod.identity_id)

@@ -911,6 +911,8 @@ export interface LlmEndpoint {
   transport_kind: string | null;
   /** The adapter of a search, fetch or speech service (no model list to discover); null for a model server. */
   service_adapter?: string | null;
+  /** Whether Discover has something to list: every model server, and ElevenLabs. */
+  discoverable?: boolean;
   created_at: string | null;
   updated_at: string | null;
   models: never[];
@@ -1115,6 +1117,10 @@ export interface CatalogModel {
   context_window_source: 'explicit' | 'family_default';
   reasoning_level: string | null;
   params_json: Record<string, unknown> | null;
+  /** What the row adds to every request (`params_json.request_fields`). Read-only here. */
+  request_fields?: Record<string, unknown> | null;
+  /** The settings those fields override, and a missing price. Read-only, computed server-side. */
+  request_fields_warnings?: CatalogRequestFieldsWarning[];
   enabled: boolean;
   seeded_from: string | null;
   notes: string | null;
@@ -1141,6 +1147,22 @@ export interface CatalogModel {
   maker?: ModelMaker | null;
   /** The key that applies while `color` is null. Read-only. */
   default_color?: ModelColorKey;
+}
+
+/** Something to know about a row's request fields; `message` is English. */
+export interface CatalogRequestFieldsWarning {
+  code: string;
+  /** The field it is about, '' for the row as a whole. */
+  field: string;
+  message: string;
+}
+
+/** A row's own price in USD per million tokens (`params_json.rate_usd_per_million_tokens`). */
+export interface CatalogRowPrices {
+  input: number;
+  output: number;
+  cached_input?: number;
+  cache_write?: number;
 }
 
 export type CatalogModelAccessFlag = 'everyone' | 'restricted';
@@ -1419,6 +1441,8 @@ export interface SubscriptionDiscoveredModel {
   registered: boolean;
   catalog_id: string | null;
   routing_drift: boolean;
+  /** `params_json` its row gets: only for a service with an API of its own (ElevenLabs). */
+  params?: Record<string, unknown>;
 }
 
 /** Result of a subscription-aware endpoint discovery. */
@@ -1431,6 +1455,17 @@ export interface SubscriptionDiscoveryResult {
   unreadable_account_ids: string[];
   /** False when enrichment failed — sources are unknown, not absent. */
   attribution_complete: boolean;
+}
+
+/** Discover on ElevenLabs' endpoint: its models are added all or some, as the proxy's are. */
+export interface ImportableDiscoveryResult {
+  subscription: false;
+  importable: true;
+  ok: boolean;
+  status: number | null;
+  error: string | null;
+  probe_url: string;
+  models: SubscriptionDiscoveredModel[];
 }
 
 /** Outcome of a bulk catalog import. */
@@ -2563,6 +2598,8 @@ export interface KnowledgeSearchResponse {
   notes: KnowledgeNote[];
   query: string;
   total: number;
+  /** `words` when no embedding model answered. Missing from an older orchestrator. */
+  mode?: 'hybrid' | 'words';
 }
 
 // =============================================================================
@@ -2974,6 +3011,10 @@ export interface JobCreateRequest {
   execution_lane?: 'pinned' | 'stateless';
   /** Start inside a live session (needs execution.session; set by live automations). */
   live_session?: boolean;
+  /** The voice a live job speaks with: a stored voice's id or name, or one written out. */
+  voice?: string | {inline: Record<string, unknown>};
+  /** What the voice should know for this live job. */
+  voice_prompt?: string;
   /** Overrides the Expert's `phases` setting for this job. API callers only:
    *  the Cockpit's form never sends it. */
   phases?: boolean;

@@ -290,22 +290,26 @@ func (x *exchange) authorize(ctx context.Context, token string, job string) int 
 	}
 	return 200
 }
-func (x *exchange) claim(ctx context.Context, id string, release bool) (bool, time.Time, error) {
+
+// claim takes, renews or releases the session's lease. The answer also says
+// whether the session's job is over and will never join (jobOver).
+func (x *exchange) claim(ctx context.Context, id string, release bool) (owned bool, until time.Time, jobOver bool, err error) {
 	var answer struct {
-		Owned bool      `json:"owned"`
-		Until time.Time `json:"lease_until"`
+		Owned   bool      `json:"owned"`
+		Until   time.Time `json:"lease_until"`
+		JobOver bool      `json:"job_over"`
 	}
 	status, err := x.call(ctx, sessionPath(id)+"/lease", map[string]any{"release": release}, &answer)
 	if err != nil || status >= 500 {
-		return false, time.Time{}, errUnavailable
+		return false, time.Time{}, false, errUnavailable
 	}
 	if status != 200 {
-		return false, time.Time{}, nil
+		return false, time.Time{}, false, nil
 	}
 	if answer.Until.IsZero() {
 		answer.Until = x.clock.Now().Add(30 * time.Second)
 	}
-	return answer.Owned && x.clock.Now().Before(answer.Until), answer.Until, nil
+	return answer.Owned && x.clock.Now().Before(answer.Until), answer.Until, answer.JobOver, nil
 }
 func sessionPath(id string) string { return "/v1/live/sessions/" + url.PathEscape(id) }
 func (x *exchange) retry(ctx context.Context, path string, body any) bool {
@@ -330,6 +334,20 @@ type engineError struct {
 	Status  int    `json:"status"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// The refusal of the backup, when that was tried too.
+	Backup *engineError `json:"backup,omitempty"`
+}
+
+// stillRings: the engine refused the voice and not the call. A call that is
+// gone, or that was decided already, takes no other voice either.
+func (e *engineError) stillRings() bool {
+	switch e.Code {
+	case "decision_already_made":
+		return false
+	case "model_not_found":
+		return true
+	}
+	return e.Status != 404 && e.Status != 410
 }
 
 func enginePost(ctx context.Context, client *http.Client, c credential, provider, action string, body any) *engineError {
@@ -339,7 +357,7 @@ func enginePost(ctx context.Context, client *http.Client, c credential, provider
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.APIBase, "/")+"/live/sessions/"+url.PathEscape(provider)+"/"+action, bytes.NewReader(b))
 	if err != nil {
-		return &engineError{0, "transport_error", "engine request failed"}
+		return &engineError{Code: "transport_error", Message: "engine request failed"}
 	}
 	req.Header = c.headers()
 	if body != nil {
@@ -347,7 +365,7 @@ func enginePost(ctx context.Context, client *http.Client, c credential, provider
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return &engineError{0, "transport_error", "engine request failed"}
+		return &engineError{Code: "transport_error", Message: "engine request failed"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -372,7 +390,7 @@ func enginePost(ctx context.Context, client *http.Client, c credential, provider
 		code = "engine_error"
 	}
 	// Error messages can echo keys, headers, instructions or caller data. Return a fixed message.
-	return &engineError{resp.StatusCode, code, "engine request refused"}
+	return &engineError{Status: resp.StatusCode, Code: code, Message: "engine request refused"}
 }
 func regexpCode(s string) bool {
 	if len(s) == 0 || len(s) > 100 {

@@ -122,6 +122,7 @@ from orchestrator.routers import (
     vm_resource_inventory as vm_resource_inventory_routes,
     vm_workspace_cleanup_authority as vm_workspace_cleanup_authority_routes,
     voice as voice_routes,
+    voice_tests as voice_test_routes,
     live as live_routes,
     wopi_router,
     workspace_access as workspace_access_routes,
@@ -387,6 +388,9 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     app.state.job_assignment_dependencies_factory = (
         lambda: controls_composition.job_assignment_dependencies(resources)
     )
+    app.state.voice_test_dependencies_factory = (
+        lambda: live_composition.voice_test_dependencies(resources)
+    )
     app.state.expert_catalog_dependencies_factory = (
         lambda: catalogue_composition.expert_catalog_dependencies(resources)
     )
@@ -521,6 +525,8 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(capacity_routes.router)
     app.include_router(user_administration_routes.router)
     app.include_router(job_diagnostics_routes.router)
+    # Before the experts: ``/api/experts/{expert_id}`` would take its path.
+    app.include_router(voice_test_routes.router)
     app.include_router(expert_catalog_routes.router)
     app.include_router(datasources_routes.router)
     app.include_router(connector_drivers_routes.router)

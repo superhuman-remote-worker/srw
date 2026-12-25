@@ -2,7 +2,9 @@
 SRW's voice gateway (local_voice_gateway.md §4): a GPT-Live-compatible
 endpoint the phone-line driver (srw.gpt-live-sip/v1) accepts calls at. It
 takes calls from Asterisk over ARI, gets each call's audio on its media
-listener, and talks through the profile a line's catalog model names.
+listener, and talks through the profile a line's catalog model names. With
+voiceGateway.audioSocket a page talks to it as well, over a WebSocket on a
+listener of its own; a gateway for pages only has no Asterisk part.
 
 * One replica, recreated on change: calls live in its memory. A rollout ends
   the calls in progress (handed-over calls survive: Asterisk bridges them);
@@ -11,7 +13,8 @@ listener, and talks through the profile a line's catalog model names.
   driver's pods (srw.io/driver-egress): the driver pod's egress is pinned to
   this Service's pods, and this policy admits only those pods and the
   orchestrator (Admin -> Models tests and imports the endpoint).
-* The media listener admits Asterisk only.
+* The media listener admits Asterisk only; the audio socket's listener
+  (18442) admits what fronts the installation. The API port is on no Ingress.
 * Secrets are files from Secrets; the ConfigMap holds none.
 */ -}}
 {{- if .Values.voiceGateway.enabled }}
@@ -96,9 +99,16 @@ spec:
             - name: api
               containerPort: 18440
               protocol: TCP
+            {{- if include "srw.voicePhone" . }}
             - name: media
               containerPort: 18441
               protocol: TCP
+            {{- end }}
+            {{- if include "srw.voiceAudioSocket" . }}
+            - name: live-audio
+              containerPort: 18442
+              protocol: TCP
+            {{- end }}
           readinessProbe:
             tcpSocket:
               port: api
@@ -137,8 +147,10 @@ spec:
                   items:
                     - key: api-key
                       path: api-key
+                    {{- if include "srw.voicePhone" . }}
                     - key: asterisk-password
                       path: asterisk-password
+                    {{- end }}
               {{- range $gateway.lines }}
               - secret:
                   name: {{ .webhookSecret.name }}
@@ -179,6 +191,27 @@ spec:
       protocol: TCP
   selector:
     {{- include "srw.componentSelectorLabels" (dict "context" . "component" "voice-gateway") | nindent 4 }}
+{{- if include "srw.voiceAudioSocket" . }}
+---
+# The pages' way in. A Service of its own: the API's carries the driver's
+# egress, and only this one is behind the Ingress.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "srw.voiceGatewayAudioName" . }}
+  labels:
+    {{- include "srw.componentLabels" (dict "context" . "component" "voice-gateway") | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: live-audio
+      port: 18442
+      targetPort: 18442
+      protocol: TCP
+  selector:
+    {{- include "srw.componentSelectorLabels" (dict "context" . "component" "voice-gateway") | nindent 4 }}
+{{- end }}
+{{- if include "srw.voicePhone" . }}
 ---
 apiVersion: v1
 kind: Service
@@ -195,6 +228,7 @@ spec:
       protocol: TCP
   selector:
     {{- include "srw.componentSelectorLabels" (dict "context" . "component" "voice-gateway") | nindent 4 }}
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -223,6 +257,29 @@ spec:
       ports:
         - protocol: TCP
           port: 18440
+    {{- if include "srw.voiceAudioSocket" . }}
+    # The pages' audio, from whatever fronts the installation. Its guards are
+    # the one-time ticket and the Origin check; the selectors narrow who may
+    # even connect.
+    {{- $edge := $gateway.audioSocket.networkPolicy }}
+    {{- $single := include "srw.singleOrigin" . }}
+    - ports:
+        - protocol: TCP
+          port: 18442
+      {{- if or $edge.edgeNamespaceSelector $edge.edgePodSelector }}
+      from:
+        - namespaceSelector:
+            {{- toYaml $edge.edgeNamespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml $edge.edgePodSelector | nindent 12 }}
+      {{- else if $single }}
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "srw.componentSelectorLabels" (dict "context" . "component" "single-origin-gateway") | nindent 14 }}
+      {{- end }}
+    {{- end }}
+    {{- if include "srw.voicePhone" . }}
     # Each call's audio: Asterisk only. A hostNetwork Asterisk connects from
     # its node, which the CNI admits for pods on that node (the gateway is
     # scheduled there); mediaSourceCidrs adds other sources.
@@ -237,4 +294,5 @@ spec:
       ports:
         - protocol: TCP
           port: 18441
+    {{- end }}
 {{- end }}

@@ -443,7 +443,7 @@ def test_materialize_without_an_indexer_still_commits_the_note(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {"status": "committed", "indexed": False}
-    assert materialize.await_args.kwargs["store"] is None
+    assert materialize.await_args.kwargs["store"] is not None
     assert materialize.await_args.kwargs["embedding_service"] is None
     assert wired.operations.logger.info.called
 
@@ -465,7 +465,7 @@ def test_materialize_degrades_when_the_indexer_cannot_be_built(monkeypatch):
     )
 
     assert response.status_code == 200
-    assert materialize.await_args.kwargs["store"] is None
+    assert materialize.await_args.kwargs["store"] is not None
     assert wired.operations.logger.warning.called
 
 

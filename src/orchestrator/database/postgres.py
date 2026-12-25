@@ -852,6 +852,11 @@ def project_officer_harvested_state(value: Any) -> Dict[str, Any]:
     }
 
 
+# In ``agents.metadata``: the job the agent named in its last heartbeat. Beside
+# ``agents.current_job_id``, which empties when that job is deleted while the
+# agent's process still works on it.
+REPORTED_JOB_METADATA_KEY = "reported_job_id"
+
 _LEASE_RECOVERY_CONTEXT_KEY = "_lease_recovery"
 LEASE_RECOVERY_UNCHANGED_LIMIT = 3
 LEASE_RECOVERY_AUDIT_TIMEOUT_SECONDS = 5.0
@@ -5329,6 +5334,7 @@ class PostgresDB:
         officer_role: str | None = None,
         creator_grant_id: str | None = None,
         create_key: Any = None,
+        live_voice: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -5807,6 +5813,8 @@ class PostgresDB:
                 # custom-image Expert that job admission did not select.
                 harness_image=harness_image,
                 network_tier=network_choice.tier,
+                # A live job's own ``voice`` and ``voice_prompt``.
+                **(live_voice or {}),
             )
             return written
 
@@ -6403,6 +6411,9 @@ class PostgresDB:
                 await revoke_execution_leases(
                     conn, job_id=uuid_val, reason="job_deleted"
                 )
+                from orchestrator.services.live.store import delete_job_talks
+
+                await delete_job_talks(conn, uuid_val)
                 if prepared_stateless:
                     queue_result = await conn.execute(
                         "DELETE FROM run_queue "
@@ -32629,6 +32640,10 @@ class PostgresDB:
         dispatch cooldown (but not after a pause — paused jobs clear the agent
         before the heartbeat fires).
 
+        A heartbeat that names a deleted job is taken like any other: the
+        agent keeps the status it reports, ``current_job_id`` stays empty and
+        the named job is kept in ``metadata`` (:data:`REPORTED_JOB_METADATA_KEY`).
+
         Args:
             agent_id: Agent UUID
             status: Agent status (booting, ready, working, completed, failed)
@@ -32794,8 +32809,8 @@ class PostgresDB:
             # binds the thread to a pod that's about to disappear — see
             # the 2026-05-24 thread 352144ea regression.
             # Build the UPDATE dynamically: status / current_job_id /
-            # last_heartbeat always change; the metadata merge,
-            # last_completed_at and aux_degraded are conditional. The local
+            # last_heartbeat / metadata always change; last_completed_at and
+            # aux_degraded are conditional. The local
             # positional-arg helper keeps the $N indices correct no matter
             # which optional clauses are present (the previous hand-numbered
             # two-branch form made adding a column an index-shuffling hazard).
@@ -32817,13 +32832,14 @@ class PostgresDB:
                 f"AND {incoming_status} = 'ready' THEN 'session' "
                 f"ELSE {incoming_status} END"
             )
+            job_index = len(params)
             set_clauses = [
                 f"status = {status_expr}",
                 f"current_job_id = {_p(job_uuid)}",
                 "last_heartbeat = CURRENT_TIMESTAMP",
             ]
+            metrics_payload: Dict[str, Any] = dict(metrics or {})
             if metrics:
-                metrics_payload: Dict[str, Any] = dict(metrics)
                 # Registration alone mints this exact-process authority.
                 metrics_payload.pop("dispatch_process_generation", None)
                 graph_progress = metrics_payload.get("graph_progress")
@@ -32833,9 +32849,12 @@ class PostgresDB:
                         metrics_payload["graph_progress_seen_at"] = datetime.now(
                             timezone.utc
                         ).isoformat()
-                set_clauses.append(
-                    f"metadata = metadata || {_p(json.dumps(metrics_payload))}::jsonb"
-                )
+            metrics_payload[REPORTED_JOB_METADATA_KEY] = (
+                str(job_uuid) if job_uuid else None
+            )
+            set_clauses.append(
+                f"metadata = metadata || {_p(json.dumps(metrics_payload))}::jsonb"
+            )
             if set_completed:
                 set_clauses.append("last_completed_at = CURRENT_TIMESTAMP")
             if aux_degraded is not None:
@@ -32873,7 +32892,15 @@ class PostgresDB:
                 # Compatibility mode still pins the binding observed by this
                 # request. Strict/protected rows never take this branch.
                 query += f" AND thread_id = {_p(bound_thread_id)}"
-            result = await conn.execute(query, *params)
+            try:
+                result = await conn.execute(query, *params)
+            except asyncpg.ForeignKeyViolationError:
+                if job_uuid is None:
+                    raise
+                # The job was deleted under the agent. Its heartbeat still
+                # counts, without the reference the row can no longer hold.
+                params[job_index] = None
+                result = await conn.execute(query, *params)
 
             if result != "UPDATE 1":
                 # The agent row existed at admission. A conditional miss is
@@ -35123,8 +35150,15 @@ class PostgresDB:
         job_id: str | None = None,
         operation: str | None = None,
         lease_seconds: int = 300,
+        expected_blob_sha: str | None = None,
+        write_mode: str | None = None,
     ) -> Dict[str, Any]:
-        """Persist and lease retry intent before the canonical git mutation."""
+        """Persist and lease retry intent before the canonical git mutation.
+
+        A caller asks now, so only an attempt in flight stands in its way: a
+        write refused earlier, or one that waits for its next repeat, is taken
+        up again at once, with this caller's version and mode.
+        """
         project_uuid = UUID(project_id)
         job_uuid = UUID(job_id) if job_id else None
         attempt_token = uuid4()
@@ -35158,11 +35192,12 @@ class PostgresDB:
                         (project_id, note_id, content, content_hash, job_id,
                          canonical_state, projection_state, retry_state,
                          attempts, attempt_token, lease_expires_at,
-                         last_attempted_at, next_retry_at, operation, updated_at)
+                         last_attempted_at, next_retry_at, operation,
+                         expected_blob_sha, write_mode, updated_at)
                     VALUES ($1, $2, $3, $4, $5, 'pending_sync', 'pending',
                             'retryable', 1, $6,
                             now() + make_interval(secs => $8::double precision),
-                            now(), now(), $7, now())
+                            now(), now(), $7, $9, $10, now())
                     ON CONFLICT (project_id, note_id, content_hash)
                         WHERE canonical_state IN ('pending_sync', 'failed')
                     DO NOTHING
@@ -35176,6 +35211,8 @@ class PostgresDB:
                     attempt_token,
                     operation,
                     float(lease_seconds),
+                    expected_blob_sha,
+                    write_mode,
                 )
                 if row is None:
                     row = await conn.fetchrow(
@@ -35184,6 +35221,10 @@ class PostgresDB:
                            SET content = $3,
                                job_id = COALESCE($5, job_id),
                                operation = COALESCE($7, operation),
+                               expected_blob_sha = $9,
+                               write_mode = $10,
+                               canonical_state = 'pending_sync',
+                               retry_state = 'retryable',
                                attempts = attempts + 1,
                                attempt_token = $6,
                                lease_expires_at = now() + make_interval(
@@ -35194,8 +35235,6 @@ class PostgresDB:
                          WHERE project_id = $1 AND note_id = $2
                            AND content_hash = $4
                            AND canonical_state IN ('pending_sync', 'failed')
-                           AND retry_state = 'retryable'
-                           AND COALESCE(next_retry_at, now()) <= now()
                            AND COALESCE(lease_expires_at, 'epoch') <= now()
                         RETURNING *
                         """,
@@ -35207,6 +35246,8 @@ class PostgresDB:
                         attempt_token,
                         operation,
                         float(lease_seconds),
+                        expected_blob_sha,
+                        write_mode,
                     )
                 if row is None:
                     row = await conn.fetchrow(
@@ -35242,7 +35283,12 @@ class PostgresDB:
         operation: str | None = None,
         retry_after_seconds: int = 60,
         attempt_token: str | None = None,
+        expected_blob_sha: str | None = None,
+        write_mode: str | None = None,
     ) -> Optional[Dict[str, Any]]:
+        """Settle one attempt. ``expected_blob_sha`` and ``write_mode`` are what
+        the attempt found when its caller named neither; a repeat is held to
+        them."""
         canonical_state = (
             "canonical" if canonical else ("failed" if permanent else "pending_sync")
         )
@@ -35269,6 +35315,8 @@ class PostgresDB:
                        branch = COALESCE($9, branch),
                        path = COALESCE($10, path),
                        operation = COALESCE(operation, $11),
+                       expected_blob_sha = COALESCE(expected_blob_sha, $14),
+                       write_mode = COALESCE(write_mode, $15),
                        updated_at = now()
                  WHERE id = $1
                    AND ($13::uuid IS NULL OR attempt_token = $13::uuid)
@@ -35287,6 +35335,8 @@ class PostgresDB:
                 operation,
                 float(retry_after_seconds),
                 UUID(attempt_token) if attempt_token else None,
+                expected_blob_sha,
+                write_mode,
             )
         return dict(row) if row else None
 
@@ -57209,11 +57259,16 @@ class PostgresDB:
     async def mark_stuck_working_agents_ready(self) -> int:
         """Reset agents whose self-reported status is internally inconsistent.
 
-        An agent reporting ``status='working'`` while ``current_job_id IS NULL``
-        is in a state that no normal lifecycle transition can produce — the
-        heartbeat handler updates status and current_job_id atomically, so an
-        agent without a job should be 'ready', not 'working'. Flip the row to
+        An agent reporting ``status='working'`` without naming a job is in a
+        state that no normal lifecycle transition can produce — the heartbeat
+        handler updates status and current_job_id atomically, so an agent
+        without a job should be 'ready', not 'working'. Flip the row to
         'ready' so the dispatcher can use the slot.
+
+        An empty ``current_job_id`` alone does not say that: deleting a job
+        empties it at once, while the agent's process works on until it hears
+        of it. Such an agent answers the next job with 409, so it stays
+        'working' until its own heartbeat names no job any more.
 
         Defense in depth for ``_reset_to_idle()`` failures (heartbeat that
         never landed, exception during cleanup, agent process crash mid-
@@ -57230,7 +57285,9 @@ class PostgresDB:
                 SET status = 'ready'
                 WHERE status = 'working'
                   AND current_job_id IS NULL
-                """
+                  AND metadata->>$1::text IS NULL
+                """,
+                REPORTED_JOB_METADATA_KEY,
             )
         if result.startswith("UPDATE "):
             return int(result.split()[1])
@@ -59731,6 +59788,9 @@ class PostgresDB:
                         await revoke_connector_driver_identities(
                             conn, connector_id=str(uuid_val), reason="connector_deleted"
                         )
+                        from orchestrator.services.live.store import delete_line_talks
+
+                        await delete_line_talks(conn, uuid_val)
                     result = await conn.execute(
                         "DELETE FROM datasources WHERE id = $1",
                         uuid_val,
@@ -63524,7 +63584,8 @@ class PostgresDB:
         """Live references that block deletion (decision 15).
 
         Active threads, pending/unstarted jobs, pinned automations, and default
-        pointers must be repointed first. Finished/running jobs never block
+        pointers must be repointed first, and for a voice the live automations
+        and the experts that speak with it. Finished/running jobs never block
         because their resolved config is already frozen.
         """
         blockers: List[Dict[str, Any]] = []
@@ -63601,7 +63662,10 @@ class PostgresDB:
             }
             for d in project_defaults
         ]
-        return blockers
+        from orchestrator.services.live.voice_uses import uses_of_voice
+
+        # A voice is named elsewhere: by live automations and by rosters.
+        return blockers + await uses_of_voice(self, str(expert_id))
 
     async def delete_expert(self, expert_id: str) -> bool:
         from orchestrator.services.manifest_store import ManifestStore
@@ -64574,6 +64638,10 @@ class PostgresDB:
             for r in rows
         ]
 
+    #: A model that is only a part of voices (``shared.live_voice.row``) is no
+    #: chat, dictation or read-aloud model for anybody.
+    _NOT_ONLY_FOR_VOICES = "COALESCE(params_json #>> '{live_voice,only}', '') <> 'true'"
+
     async def list_models_by_capability_alphabetical(
         self, capability: str, *, include_restricted: bool = False
     ) -> List[Dict[str, Any]]:
@@ -64591,14 +64659,15 @@ class PostgresDB:
         restricted model is never a system default (restricted_models.md
         decision 6). A per-user fallback passes ``include_restricted=True``
         and filters with ``model_allowed`` itself, so a user a restricted row
-        is open to can still fall back to it.
+        is open to can still fall back to it. A row that is marked as a model
+        for voices only is never one.
         """
         access_clause = "" if include_restricted else "AND access = 'everyone' "
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"SELECT {self._MODEL_FIELDS} FROM models "
                 "WHERE $1 = ANY(capabilities) AND enabled = TRUE "
-                f"{access_clause}"
+                f"AND {self._NOT_ONLY_FOR_VOICES} {access_clause}"
                 "ORDER BY display_label ASC, created_at ASC",
                 capability,
             )
@@ -64621,7 +64690,7 @@ class PostgresDB:
             rows = await conn.fetch(
                 "SELECT cap, COUNT(*)::INT AS n "
                 "FROM models, unnest(capabilities) AS cap "
-                "WHERE enabled = TRUE "
+                f"WHERE enabled = TRUE AND {self._NOT_ONLY_FOR_VOICES} "
                 "GROUP BY cap"
             )
         counts: Dict[str, int] = {c: 0 for c in self._CATALOG_CAPABILITIES}
@@ -64729,6 +64798,24 @@ class PostgresDB:
             key, {"model": model}, updated_by=updated_by, **extra
         )
 
+    async def set_default_voice(
+        self,
+        kind: str,
+        expert_id: str,
+        *,
+        updated_by: str | None = None,
+        source: str | None = None,
+    ) -> None:
+        """Make a stored voice the default ``live_voice`` or
+        ``live_voice_fallback``. It takes the place of a model there; as a
+        *model* the kind has no default then."""
+        await self.upsert_system_setting(
+            self._default_llm_model_key(kind),
+            {"expert": str(expert_id)},
+            updated_by=updated_by,
+            source=source,
+        )
+
     async def pin_default_llm_model_if_unset(
         self,
         kind: str,
@@ -64796,9 +64883,10 @@ class PostgresDB:
     # Kinds whose slot stays empty without an explicit pin (no first-enabled
     # fallback): an enabled image row spends money per call, so the agent's
     # generate_image tool appears only after an admin or the user pins one
-    # (image_generation decision D1, 2026-11-17). Mirrors
+    # (image_generation decision D1, 2026-11-17). Nor does a voice speak that
+    # nobody chose. Mirrors
     # ``orchestrator.schemas.model_catalog.PIN_ONLY_CAPABILITIES``.
-    _PIN_ONLY_CAPABILITIES = frozenset({"image_generation"})
+    _PIN_ONLY_CAPABILITIES = frozenset({"live_voice", "image_generation"})
 
     async def resolve_default_for_capability(self, capability: str) -> str | None:
         """Resolve the effective default model ID for a capability.
@@ -64818,8 +64906,8 @@ class PostgresDB:
           verbatim.
         - Returns ``None`` only when no pin exists AND no enabled catalog
           row is available.
-        - A pin-only capability (``image_generation``) never falls back: no
-          valid pin means ``None``.
+        - A pin-only capability (``image_generation``, ``live_voice``) never
+          falls back: no valid pin means ``None``.
         - A pin naming a restricted row is treated as absent, like a disabled
           one, and the fallback skips restricted rows: a restricted model is
           never a system default (restricted_models.md decision 6).

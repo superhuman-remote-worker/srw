@@ -2672,6 +2672,8 @@
     }
   },
   "additionalProperties": true,
+  "if": { "properties": { "driver": { "const": "live" } }, "required": ["driver"] },
+  "then": { "$ref": "#/$defs/voiceExpert" },
   "$defs": {
     "subagentRosterEntry": {
       "type": "object",
@@ -2756,9 +2758,17 @@
               "type": "string",
               "description": "The exact first words, including the AI disclosure."
             },
+            "engine": {
+              "$ref": "#/$defs/voiceEngine",
+              "description": "The expert's own voice: what speaks when the job names none. Without it the line's model speaks. A voice the job names (`voice`) takes the place of `engine` and `prompt` together; the other keys stay."
+            },
+            "prompt": {
+              "type": "string",
+              "description": "How the voice speaks (plain prose). It stands after persona and facts under \"How you speak\"."
+            },
             "voice": {
               "type": "string",
-              "description": "The voice engine's voice, e.g. `marin`."
+              "description": "The name of a voice for a line without `engine`, e.g. `marin`; with an `engine` the name stands there."
             },
             "answer_timeout_s": {
               "type": "number",
@@ -2788,6 +2798,462 @@
         }
       },
       "additionalProperties": true
+    },
+    "voiceEngine": {
+      "description": "What a voice is made of: one model that hears and speaks (`model`), or three of its own (`stt`, `llm`, `tts`), never both. It never holds an address or a key; those belong to the models (Admin → Models).",
+      "oneOf": [
+        { "$ref": "#/$defs/voiceModel" },
+        { "$ref": "#/$defs/voiceStages" }
+      ]
+    },
+    "voiceModel": {
+      "type": "object",
+      "description": "A voice that is one model, which hears and speaks: GPT-Live, or a voice installed in the voice gateway (Admin → Models, capability `live_voice`).",
+      "properties": {
+        "model": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "The live voice model, e.g. `gpt-live-1.2`."
+        },
+        "voice": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "The voice's name at its engine, e.g. `marin`. Omit it for the model's default."
+        },
+        "voice_label": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "What people call the voice; shown, never sent."
+        },
+        "speech_eagerness": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "description": "How soon GPT-Live answers in a pause. Other models ignore it."
+        }
+      },
+      "required": ["model"],
+      "additionalProperties": false
+    },
+    "voiceStages": {
+      "description": "A voice put together from three models of the catalog: `stt` hears (capability `whisper`), `llm` talks (`chat`), `tts` speaks (`tts`). `settings` belong to the format the model's server speaks. A setting that is not set is not sent, or has the default named here. This is `shared.live_voice.engine_schema()`.",
+      "type": "object",
+      "properties": {
+        "language": {
+          "enum": [
+            "de",
+            "en"
+          ],
+          "default": "de"
+        },
+        "turn": {
+          "type": "object",
+          "properties": {
+            "vad_confidence": {
+              "type": "number",
+              "minimum": 0.05,
+              "maximum": 0.99,
+              "default": 0.7,
+              "x-srw-group": "Advanced"
+            },
+            "vad_start_secs": {
+              "type": "number",
+              "minimum": 0.05,
+              "maximum": 1.0,
+              "default": 0.2,
+              "x-srw-group": "Advanced"
+            },
+            "vad_stop_secs": {
+              "type": "number",
+              "minimum": 0.05,
+              "maximum": 2.0,
+              "default": 0.2,
+              "x-srw-group": "Advanced"
+            },
+            "vad_min_volume": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0,
+              "default": 0.6,
+              "x-srw-group": "Advanced"
+            },
+            "smart_turn": {
+              "type": "boolean",
+              "default": true,
+              "x-srw-group": "Advanced"
+            },
+            "smart_turn_stop_secs": {
+              "type": "number",
+              "minimum": 0.3,
+              "maximum": 10.0,
+              "default": 2.0,
+              "description": "The longest wait at a pause."
+            },
+            "speech_timeout_secs": {
+              "type": "number",
+              "minimum": 0.1,
+              "maximum": 5.0,
+              "default": 0.6,
+              "x-srw-group": "Advanced"
+            }
+          },
+          "additionalProperties": false
+        },
+        "barge_in": {
+          "type": "object",
+          "properties": {
+            "min_speech_secs": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 3.0,
+              "default": 0.5
+            },
+            "min_words": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10,
+              "default": 2
+            },
+            "backchannels": {
+              "type": "array",
+              "maxItems": 300,
+              "items": {
+                "type": "string",
+                "maxLength": 80,
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "checking_phrases": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "description": "What it may say when it looks something up; it picks one. None: in its own words."
+        },
+        "person_phrases": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "description": "What it may say when the caller wants a person; it picks one. No promise: whether they are put through is decided afterwards."
+        },
+        "filler": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Said when it looks something up and said nothing itself."
+        },
+        "hold_after_secs": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 60.0,
+          "default": 6.0
+        },
+        "hold_max": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10,
+          "default": 2,
+          "x-srw-group": "Advanced"
+        },
+        "hold_later_secs": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 120.0,
+          "default": 15.0,
+          "x-srw-group": "Advanced"
+        },
+        "hold_phrases": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "hold_longer": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "failed_turn": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Said when it did not understand."
+        },
+        "failed_talk": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Said before it ends because it failed."
+        },
+        "stt": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "settings": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        },
+        "llm": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "thinking": {
+              "enum": [
+                "off",
+                "on",
+                "server"
+              ],
+              "default": "off",
+              "description": "server: send nothing about it. Right for a server that already has thinking off, such as llama.cpp with `--reasoning-budget 0`.",
+              "x-srw-group": "Advanced"
+            },
+            "temperature": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            },
+            "top_p": {
+              "type": "number",
+              "minimum": 0.01,
+              "maximum": 1,
+              "x-srw-group": "Advanced"
+            },
+            "top_k": {
+              "type": "integer",
+              "minimum": 0,
+              "x-srw-group": "Advanced"
+            },
+            "max_output_tokens": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 4096,
+              "default": 300,
+              "description": "The longest reply, in tokens."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        },
+        "tts": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "voice": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "voice_label": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "settings": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stt",
+        "llm",
+        "tts"
+      ]
+    },
+    "voiceExpert": {
+      "type": "object",
+      "description": "An expert that is a voice and nothing else (`driver: live` at its top). A live job names it with `voice`, a roster entry with `$ref`. Who the assistant is and what it knows (persona, facts, greeting, texts) belong to the job's expert and are refused here.",
+      "properties": {
+        "driver": { "const": "live" },
+        "live": {
+          "type": "object",
+          "properties": {
+            "engine": { "$ref": "#/$defs/voiceEngine" },
+            "prompt": {
+              "type": "string",
+              "description": "How the voice speaks (plain prose)."
+            },
+            "test": { "$ref": "#/$defs/voiceTest" }
+          },
+          "required": ["engine"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["driver", "live"]
+    },
+    "voiceTest": {
+      "description": "Sentences to try the voice out with, kept with it. No job and no talk ever gets them. `knows`: what the assistant knows in the test, one of an example SRW ships (`example`), a live automation (`automation`) or own texts. This is `shared.live_voice.tryout.TEST_SCHEMA`.",
+      "type": "object",
+      "properties": {
+        "knows": {
+          "type": "object",
+          "properties": {
+            "example": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "automation": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "persona": {
+              "type": "string",
+              "maxLength": 48000
+            },
+            "facts": {
+              "type": "string",
+              "maxLength": 48000
+            },
+            "greeting": {
+              "type": "string",
+              "maxLength": 1400
+            }
+          },
+          "additionalProperties": false
+        },
+        "situations": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "properties": {
+              "say": {
+                "type": "string",
+                "maxLength": 1000,
+                "minLength": 1,
+                "pattern": "\\S",
+                "description": "What a caller says."
+              },
+              "handover": {
+                "enum": [
+                  "must",
+                  "must_not",
+                  "either"
+                ],
+                "description": "Whether the voice must hand it over."
+              },
+              "must_say": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^[^|]*\\w[^|]*(\\|[^|]*\\w[^|]*)*$"
+                },
+                "description": "Words the voice must say, the answer it passes on included; a|b for either."
+              },
+              "must_not_say": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^[^|]*\\w[^|]*(\\|[^|]*\\w[^|]*)*$"
+                },
+                "description": "Words it must not say."
+              },
+              "answer": {
+                "type": "string",
+                "maxLength": 1500,
+                "minLength": 1,
+                "pattern": "\\S",
+                "description": "What comes back when it hands this over."
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "say",
+              "handover"
+            ]
+          }
+        },
+        "answers": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "properties": {
+              "keywords": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^[^|]*\\w[^|]*(\\|[^|]*\\w[^|]*)*$"
+                }
+              },
+              "answer": {
+                "type": "string",
+                "maxLength": 1500,
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "keywords",
+              "answer"
+            ]
+          },
+          "description": "Prepared answers: the first whose words the caller said."
+        },
+        "answer": {
+          "type": "string",
+          "maxLength": 1500,
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "The answer when no other fits."
+        }
+      },
+      "additionalProperties": false
     },
     "llmPhaseOverride": {
       "type": "object",

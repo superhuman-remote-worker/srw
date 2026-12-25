@@ -15,12 +15,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from orchestrator.services.grants_service import resolve_grants_for
+from orchestrator.services.live.voices import is_voice_expert
 from shared.runtime.core.expert_resolution import (
     validate_expert_persona_placeholders,
     with_role_tag,
 )
 from shared.runtime.core.loader import canonical_config_name
 from shared.runtime.core.srw_manifest_config import read_srw_config
+from shared.runtime.live.live_block import IS_A_VOICE
 
 logger = logging.getLogger(__name__)
 
@@ -487,6 +489,15 @@ async def personal_defaults_allowed(
     return bool(grants.get("personal_default_experts", True))
 
 
+def require_no_voice(row: dict[str, Any]) -> dict[str, Any]:
+    """The expert of a job or a chat, unless it is a voice: that would run as a
+    worker with every tool, without a word."""
+    if is_voice_expert(row):
+        name = row.get("display_name") or row.get("name") or "The expert"
+        raise ExpertSelectionError(f"{name}: {IS_A_VOICE}")
+    return row
+
+
 async def validate_explicit_expert(
     db,
     *,
@@ -504,6 +515,7 @@ async def validate_explicit_expert(
     )
     if not row:
         raise ExpertSelectionError("Expert is unavailable")
+    require_no_voice(row)
     if row["expert_type"] != expert_type:
         # Universal experts (U1, D4): every expert is usable in every role —
         # `resolve_config` re-roots the row's fragment onto the requested
@@ -574,7 +586,7 @@ async def resolve_root_expert(
         )
         if project:
             return ExpertSelection(
-                expert=project,
+                expert=require_no_voice(project),
                 source="project",
                 project_override=(
                     None
@@ -595,11 +607,13 @@ async def resolve_root_expert(
         # The DB constraints guarantee type and the set endpoint guarantees
         # ownership.  Re-check ownership to fail closed if old/manual data exists.
         if personal and str(personal.get("owner_id")) == str(user_id):
-            return ExpertSelection(expert=personal, source="user")
+            return ExpertSelection(expert=require_no_voice(personal), source="user")
 
     application = await db.get_application_expert_default(expert_type)
     if application:
-        return ExpertSelection(expert=application, source="application")
+        return ExpertSelection(
+            expert=require_no_voice(application), source="application"
+        )
     raise DefaultExpertUnavailable(
         f"No application {expert_type} expert default is configured"
     )
@@ -612,6 +626,7 @@ __all__ = [
     "ExpertSelectionError",
     "load_seed_bundle",
     "personal_defaults_allowed",
+    "require_no_voice",
     "resolve_root_expert",
     "seed_managed_default_experts",
     "validate_explicit_expert",

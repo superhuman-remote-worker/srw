@@ -44,6 +44,7 @@ from orchestrator.services.completion_effect_reconciliation import (
     probe_completion_pull_request,
 )
 from orchestrator.services.datasource_policy import default_datasource_selection
+from orchestrator.services.gitea import MAX_FILE_READ_BYTES
 from shared.content_redaction import sanitize_text
 
 logger = logging.getLogger(__name__)
@@ -1706,6 +1707,12 @@ async def merge_loop_job_contribution(
             for entry in main_tree
             if entry.get("type") == "blob" and entry.get("path")
         }
+
+        sizes = {
+            str(entry.get("path")): int(entry.get("size") or 0) for entry in branch_tree
+        }
+        if sum(sizes.get(path, 0) for _, path in resolved) > MAX_FILE_READ_BYTES:
+            return await _fallback("the deliverables are too large for one commit")
 
         files: list[dict[str, str]] = []
         for canonical, path in resolved:

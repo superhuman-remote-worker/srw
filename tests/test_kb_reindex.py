@@ -17,8 +17,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.runtime.services.knowledge_store import KbWatermark
-from shared.runtime.knowledge.chunker import CHUNKER_VERSION, note_centroid
+from shared.runtime.services.knowledge_store import (
+    ANY_VERSION,
+    KbWatermark,
+    StoredNote,
+)
+from shared.runtime.knowledge.chunker import CHUNKER_VERSION
 from shared.runtime.knowledge.gardener import parse_note_md
 
 from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
@@ -73,33 +77,11 @@ def _make_deps(
 
     store = AsyncMock()
     store.get_watermark.return_value = watermark
-    # One shared dict so clear_note_stamps below is observable by the later
-    # get_indexed_blob_shas call, the way the real table is.
-    indexed_map = dict(indexed or {})
-    store.get_indexed_blob_shas.return_value = indexed_map
-
-    async def _clear_note_stamps(_kb_id, *, embedding_version=None, batch_size=200):
-        # Mirror the UPDATE: the stamp goes NULL, the *row* stays. Dropping the
-        # keys instead would quietly empty plan_reindex's delete set, so a test
-        # store that "cleared" harder than Postgres would hide a real bug.
-        # embedding_version narrows it to rows from a *different* version; this
-        # fake store stamps everything with the current one, so a targeted call
-        # clears nothing — which is the production case worth modelling.
-        stamped = [
-            path
-            for path, sha in indexed_map.items()
-            if sha is not None and embedding_version is None
-        ]
-        for path in stamped:
-            indexed_map[path] = None
-        return len(stamped)
-
-    store.clear_note_stamps = AsyncMock(side_effect=_clear_note_stamps)
-    store.adopt_legacy_row.return_value = None
-    store.upsert_kb_note.return_value = uuid.uuid4()
-    store.replace_note_chunks.return_value = 1
+    store.get_indexed_blob_shas.return_value = dict(indexed or {})
+    store.store_note_text.return_value = StoredNote(True, "sha", embedded=False)
+    store.mark_notes_for_embedding.return_value = 0
     store.delete_kb_note.return_value = True
-    store.list_learnings_without_derived_type.return_value = {}
+    store.list_notes_without_properties.return_value = {}
 
     svc = MagicMock()
     svc.model = "qwen3-embedding-8b"
@@ -110,6 +92,12 @@ def _make_deps(
 
     svc.embed_batch = AsyncMock(side_effect=_batch)
     return gitea, store, svc
+
+
+def _stored(store):
+    """What the last note was stored with: its fields and everything else."""
+    kwargs = dict(store.store_note_text.await_args.kwargs)
+    return {**kwargs.pop("fields"), **kwargs}
 
 
 def _watermark_commits(store):
@@ -364,75 +352,48 @@ from orchestrator.services.kb_reindex import (  # noqa: E402
 
 def _index_store() -> AsyncMock:
     store = AsyncMock()
-    store.upsert_kb_note.return_value = uuid.uuid4()
-    store.adopt_legacy_row.return_value = None
+    store.store_note_text.return_value = StoredNote(True, "sha", embedded=False)
     return store
 
 
-def _embedder(dims: int = 3) -> AsyncMock:
-    svc = AsyncMock()
-    svc.embed_batch.side_effect = lambda texts: [[0.1] * dims for _ in texts]
-    return svc
-
-
 class TestIndexSingleNote:
-    def test_indexes_a_note_and_stamps_it_last(self):
+    def test_stores_the_note_with_its_version_and_asks_no_embedding_server(self):
         store = _index_store()
-        kb_id = uuid.uuid4()
-        calls = []
-        for name in (
-            "adopt_legacy_row",
-            "upsert_kb_note",
-            "replace_note_chunks",
-            "replace_note_links",
-            "stamp_note_indexed",
-        ):
-            getattr(store, name).side_effect = lambda *a, _n=name, **k: calls.append(
-                _n
-            ) or (uuid.uuid4() if _n == "upsert_kb_note" else None)
-
         outcome = asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
-                kb_id=kb_id,
+                kb_id=uuid.uuid4(),
                 path="knowledge/chose-jwt.md",
-                text=_note_md("chose-jwt"),
+                text=_note_md("chose-jwt", "See [[other]]."),
                 blob_sha="deadbeef",
                 embedding_stamp=EMBEDDING_VERSION,
             )
         )
+        assert (outcome.status, outcome.embedded) == ("indexed", False)
+        assert (outcome.note_id, outcome.chunks) == ("chose-jwt", 1)
+        stored = _stored(store)
+        assert stored["blob_sha"] == "deadbeef"
+        assert stored["embedding_version"] == EMBEDDING_VERSION
+        assert stored["links"] == ["other"]
+        assert [c.chunk_ix for c in stored["chunks"]] == [0]
+        assert stored["expected"] is ANY_VERSION
 
-        assert outcome.status == "indexed"
-        assert outcome.note_id == "chose-jwt"
-        assert outcome.chunks == 1
-        assert calls == [
-            "adopt_legacy_row",
-            "upsert_kb_note",
-            "replace_note_chunks",
-            "replace_note_links",
-            "stamp_note_indexed",
-        ]
-
-    def test_upserts_unstamped_then_stamps_the_blob_sha(self):
+    def test_a_row_with_another_version_is_named(self):
         store = _index_store()
-        asyncio.run(
+        store.store_note_text.return_value = StoredNote(False, "newer")
+        outcome = asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/n.md",
                 text=_note_md("n"),
-                blob_sha="cafe1234",
+                blob_sha="mine",
                 embedding_stamp=EMBEDDING_VERSION,
+                expected="older",
             )
         )
-        upsert_kwargs = store.upsert_kb_note.await_args.kwargs
-        assert upsert_kwargs["blob_sha"] is None
-        assert upsert_kwargs["embedding_version"] is None
-        stamp_args = store.stamp_note_indexed.await_args.args
-        assert stamp_args[1] == "cafe1234"
-        assert stamp_args[2] == EMBEDDING_VERSION
+        assert (outcome.status, outcome.blob_sha) == ("moved", "newer")
+        assert _stored(store)["expected"] == "older"
 
     def test_an_agent_rendered_description_with_backslashes_reaches_the_row(self):
         # End to end over the two halves: the agent's renderer writes the
@@ -445,7 +406,6 @@ class TestIndexSingleNote:
         outcome = asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/cfg.md",
                 text=_render_note_md(
@@ -462,14 +422,13 @@ class TestIndexSingleNote:
             )
         )
         assert outcome.status == "indexed"
-        assert store.upsert_kb_note.await_args.kwargs["description"] == description
+        assert _stored(store)["description"] == description
 
     def test_malformed_frontmatter_returns_malformed_and_writes_nothing(self):
         store = _index_store()
         outcome = asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/bad.md",
                 text="---\nid: [unclosed\n---\n# Bad\n",
@@ -479,19 +438,17 @@ class TestIndexSingleNote:
         )
         assert outcome.status == "malformed"
         assert outcome.detail
-        store.upsert_kb_note.assert_not_awaited()
-        store.stamp_note_indexed.assert_not_awaited()
+        store.store_note_text.assert_not_awaited()
 
     def test_a_store_failure_raises_note_index_error_carrying_the_okf_id(self):
         store = _index_store()
         boom = RuntimeError("value too long for type character varying(100)")
-        store.replace_note_links.side_effect = boom
+        store.store_note_text.side_effect = boom
 
         with pytest.raises(NoteIndexError) as excinfo:
             asyncio.run(
                 index_single_note(
                     store=store,
-                    embedding_service=_embedder(),
                     kb_id=uuid.uuid4(),
                     path="knowledge/wedged.md",
                     text=_note_md("wedged"),
@@ -501,14 +458,12 @@ class TestIndexSingleNote:
             )
         assert excinfo.value.note_id == "wedged"
         assert excinfo.value.cause is boom
-        store.stamp_note_indexed.assert_not_awaited()
 
-    def test_passes_movable_paths_to_adoption(self):
+    def test_passes_movable_paths_on(self):
         store = _index_store()
         asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/n.md",
                 text=_note_md("n"),
@@ -517,57 +472,14 @@ class TestIndexSingleNote:
                 movable_paths=["knowledge/old.md"],
             )
         )
-        assert store.adopt_legacy_row.await_args.kwargs["movable_paths"] == [
-            "knowledge/old.md"
-        ]
+        assert _stored(store)["movable_paths"] == ["knowledge/old.md"]
 
-    def test_over_the_chunk_cap_defers_without_embedding(self):
-        store = _index_store()
-        embedder = _embedder()
-        # Six ~600-token sections chunk to six chunks, over a cap of 2.
-        body = "\n\n".join(f"## Section {i}\n\n" + ("word " * 600) for i in range(6))
-        outcome = asyncio.run(
-            index_single_note(
-                store=store,
-                embedding_service=embedder,
-                kb_id=uuid.uuid4(),
-                path="knowledge/dump.md",
-                text=f"---\nid: dump\ntype: learning\n---\n# Dump\n\n{body}\n",
-                blob_sha="sha",
-                embedding_stamp=EMBEDDING_VERSION,
-                max_chunks=2,
-            )
-        )
-        assert outcome.status == "oversized"
-        assert outcome.note_id == "dump"
-        assert outcome.chunks > 2
-        embedder.embed_batch.assert_not_awaited()
-        store.upsert_kb_note.assert_not_awaited()
-
-    def test_under_the_cap_indexes_normally(self):
-        store = _index_store()
-        outcome = asyncio.run(
-            index_single_note(
-                store=store,
-                embedding_service=_embedder(),
-                kb_id=uuid.uuid4(),
-                path="knowledge/small.md",
-                text=_note_md("small"),
-                blob_sha="sha",
-                embedding_stamp=EMBEDDING_VERSION,
-                max_chunks=8,
-            )
-        )
-        assert outcome.status == "indexed"
-        store.stamp_note_indexed.assert_awaited_once()
-
-    def test_no_cap_indexes_a_large_note(self):
+    def test_a_large_note_is_stored_whole(self):
         store = _index_store()
         body = "\n\n".join(f"## Section {i}\n\n" + ("word " * 600) for i in range(6))
         outcome = asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/dump.md",
                 text=f"---\nid: dump\ntype: learning\n---\n# Dump\n\n{body}\n",
@@ -583,7 +495,6 @@ class TestIndexSingleNote:
         asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/n.md",
                 text=_note_md("n"),
@@ -592,7 +503,7 @@ class TestIndexSingleNote:
                 retrieval_messages=["when does the sweep run?"],
             )
         )
-        kwargs = store.upsert_kb_note.await_args.kwargs
+        kwargs = _stored(store)
         assert kwargs["retrieval_messages"] == ["when does the sweep run?"]
 
     def test_omitted_retrieval_messages_leave_the_row_alone(self):
@@ -600,7 +511,6 @@ class TestIndexSingleNote:
         asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/n.md",
                 text=_note_md("n"),
@@ -608,7 +518,7 @@ class TestIndexSingleNote:
                 embedding_stamp=EMBEDDING_VERSION,
             )
         )
-        assert store.upsert_kb_note.await_args.kwargs["retrieval_messages"] is None
+        assert _stored(store)["retrieval_messages"] is None
 
     def test_forwards_the_writing_job_to_the_row(self):
         # knowledge_index.job_id is the provenance behind kb_list(job_id=...).
@@ -619,7 +529,6 @@ class TestIndexSingleNote:
         asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/n.md",
                 text=_note_md("n"),
@@ -628,7 +537,7 @@ class TestIndexSingleNote:
                 job_id=writing_job,
             )
         )
-        assert store.upsert_kb_note.await_args.kwargs["job_id"] == writing_job
+        assert _stored(store)["job_id"] == writing_job
 
     def test_an_omitted_job_id_leaves_the_row_alone(self):
         # The sweep's every call: it re-indexes notes it did not write and has
@@ -637,7 +546,6 @@ class TestIndexSingleNote:
         asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/n.md",
                 text=_note_md("n"),
@@ -645,7 +553,7 @@ class TestIndexSingleNote:
                 embedding_stamp=EMBEDDING_VERSION,
             )
         )
-        assert store.upsert_kb_note.await_args.kwargs["job_id"] is None
+        assert _stored(store)["job_id"] is None
 
     def test_forwards_both_timestamps_from_the_file(self):
         # created_at was already forwarded; modified_at was not passed at all,
@@ -654,7 +562,6 @@ class TestIndexSingleNote:
         asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/n.md",
                 text=(
@@ -667,7 +574,7 @@ class TestIndexSingleNote:
                 embedding_stamp=EMBEDDING_VERSION,
             )
         )
-        kwargs = store.upsert_kb_note.await_args.kwargs
+        kwargs = _stored(store)
         assert kwargs["created_at"].isoformat() == "2026-01-15T10:30:00+00:00"
         assert kwargs["modified_at"].isoformat() == "2026-02-20T09:00:00+00:00"
 
@@ -676,7 +583,6 @@ class TestIndexSingleNote:
         asyncio.run(
             index_single_note(
                 store=store,
-                embedding_service=_embedder(),
                 kb_id=uuid.uuid4(),
                 path="knowledge/n.md",
                 text=_note_md("n"),
@@ -684,7 +590,7 @@ class TestIndexSingleNote:
                 embedding_stamp=EMBEDDING_VERSION,
             )
         )
-        kwargs = store.upsert_kb_note.await_args.kwargs
+        kwargs = _stored(store)
         assert kwargs["created_at"] is None
         assert kwargs["modified_at"] is None
 
@@ -738,7 +644,7 @@ class TestDerivedNoteType:
         )
 
     def _indexed_before(self, contents):
-        """A KB at HEAD whose rows are older than the derived type."""
+        """A KB at HEAD whose rows are older than the column for the header."""
         shas = {path: f"sha-{n}" for n, path in enumerate(contents)}
         gitea, store, svc = _make_deps(
             watermark=KbWatermark(
@@ -748,7 +654,7 @@ class TestDerivedNoteType:
             indexed=shas,
             contents=contents,
         )
-        store.list_learnings_without_derived_type.return_value = dict(shas)
+        store.list_notes_without_properties.return_value = dict(shas)
         return gitea, store, svc
 
     @pytest.mark.asyncio
@@ -765,14 +671,17 @@ class TestDerivedNoteType:
 
         assert (result["status"], result["upserted"]) == ("completed", 0)
         svc.embed_batch.assert_not_awaited()
-        store.upsert_kb_note.assert_not_awaited()
-        (call,) = store.set_derived_types.await_args_list
-        assert call.args[1] == [
+        store.store_note_text.assert_not_awaited()
+        (call,) = store.store_headers.await_args_list
+        stored = [(h["path"], h["blob_sha"], h["derived_type"]) for h in call.args[1]]
+        assert stored == [
             ("knowledge/c.md", "sha-2", "plan"),
             ("knowledge/issues/a.md", "sha-0", "issue"),
+            ("knowledge/issues/b.md", "sha-1", None),
         ]
-        store.mark_types_derived.assert_awaited_once()
-        assert "2 of 3 indexed learning(s) name no type" in caplog.text
+        assert call.args[1][0]["properties"] == {"tags": ["plan"]}
+        store.mark_headers_read.assert_awaited_once()
+        assert "headers of 3 indexed note(s); 2 name no type" in caplog.text
         assert "plan 1, issue 1" in caplog.text or "issue 1, plan 1" in caplog.text
 
     @pytest.mark.asyncio
@@ -780,13 +689,13 @@ class TestDerivedNoteType:
         gitea, store, svc = self._indexed_before(
             {"knowledge/issues/a.md": "# A\n\nBody\n"}
         )
-        store.list_learnings_without_derived_type.return_value = {
+        store.list_notes_without_properties.return_value = {
             "knowledge/issues/a.md": "an-older-blob",
             "knowledge/issues/gone.md": "sha-9",
         }
         await self._run(gitea=gitea, store=store, svc=svc)
-        store.set_derived_types.assert_not_awaited()
-        store.mark_types_derived.assert_awaited_once()
+        store.store_headers.assert_not_awaited()
+        store.mark_headers_read.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_an_unreadable_file_keeps_the_kb_open_for_the_next_sweep(self):
@@ -795,16 +704,16 @@ class TestDerivedNoteType:
         )
         result = await self._run(gitea=gitea, store=store, svc=svc)
         assert result["errors"] == 0
-        store.set_derived_types.assert_awaited_once()
-        store.mark_types_derived.assert_not_awaited()
+        store.store_headers.assert_awaited_once()
+        store.mark_headers_read.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_failure_does_not_fail_the_reindex(self):
         gitea, store, svc = self._indexed_before({"knowledge/issues/a.md": "# A\n"})
-        store.set_derived_types.side_effect = TimeoutError()
+        store.store_headers.side_effect = TimeoutError()
         result = await self._run(gitea=gitea, store=store, svc=svc)
         assert (result["status"], result["errors"]) == ("completed", 0)
-        store.mark_types_derived.assert_not_awaited()
+        store.mark_headers_read.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_new_kb_reads_no_file_twice(self):
@@ -813,25 +722,14 @@ class TestDerivedNoteType:
             tree=[{"path": "knowledge/issues/a.md", "type": "blob", "sha": "s"}],
             contents={"knowledge/issues/a.md": "# A\n\nBody\n"},
         )
-        store.list_learnings_without_derived_type.return_value = {
+        store.list_notes_without_properties.return_value = {
             "knowledge/issues/a.md": "s"
         }
         await self._run(gitea=gitea, store=store, svc=svc)
-        written = store.upsert_kb_note.await_args.kwargs
+        written = _stored(store)
         assert (written["note_type"], written["derived_type"]) == ("learning", "issue")
         assert gitea.get_file_content.await_count == 1
-        store.mark_types_derived.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_the_embedded_text_keeps_the_files_type(self):
-        """So a type derived later needs no new embedding."""
-        gitea, store, svc = _make_deps(
-            tree=[{"path": "knowledge/issues/a.md", "type": "blob", "sha": "s"}],
-            contents={"knowledge/issues/a.md": "# A\n\nBody\n"},
-        )
-        await self._run(gitea=gitea, store=store, svc=svc)
-        (texts,) = svc.embed_batch.await_args.args
-        assert "(a learning note)" in texts[0]
+        store.mark_headers_read.assert_awaited_once()
 
 
 class TestNoteFieldsCreatedAt:
@@ -924,7 +822,7 @@ class TestReindexKbShortCircuits:
             kb_id=kb,
             indexed_commit="headsha",
             pipeline_version=CURRENT_VERSION,
-            types_derived_at=datetime.now(timezone.utc),
+            headers_read_at=datetime.now(timezone.utc),
         )
         gitea, store, svc = _make_deps(head="headsha", watermark=wm)
         result = await reindex_kb(
@@ -1013,31 +911,12 @@ class TestReindexKbIncremental:
         gitea.get_file_content.assert_awaited_once_with(
             "r", "knowledge/changed.md", ref="headsha"
         )
-        # adopt-then-upsert ordering for the legacy-collision guard
-        store.adopt_legacy_row.assert_awaited_once_with(
-            kb, "changed", "knowledge/changed.md", movable_paths=[]
-        )
-        up_kwargs = store.upsert_kb_note.await_args[1]
-        assert up_kwargs["kb_id"] == kb
-        assert up_kwargs["path"] == "knowledge/changed.md"
-        # the note lands UNSTAMPED — blob_sha/embedding_version mean "chunks
-        # durable" and are set by stamp_note_indexed only after the chunk write
-        assert up_kwargs["blob_sha"] is None
-        assert up_kwargs["embedding_version"] is None
-        # chunks persisted with the note row id
-        rc_kwargs = store.replace_note_chunks.await_args[1]
-        assert rc_kwargs["kb_id"] == kb
-        assert rc_kwargs["embedding_version"] == endpoint_stamp
-        assert len(rc_kwargs["chunks"]) >= 1
-        # ... then the stamp, carrying the git blob + pipeline version + the
-        # whole-note centroid of the chunk embeddings (PR4d).
-        expected_centroid = note_centroid([c["embedding"] for c in rc_kwargs["chunks"]])
-        store.stamp_note_indexed.assert_awaited_once_with(
-            store.upsert_kb_note.return_value,
-            "NEW",
-            endpoint_stamp,
-            centroid=expected_centroid,
-        )
+        stored = _stored(store)
+        assert (stored["kb_id"], stored["path"]) == (kb, "knowledge/changed.md")
+        assert (stored["blob_sha"], stored["expected"]) == ("NEW", "OLD")
+        assert stored["embedding_version"] == endpoint_stamp
+        assert len(stored["chunks"]) >= 1
+        svc.embed_batch.assert_not_awaited()
         # watermark advanced to head with the current pipeline version
         wm_kwargs = store.upsert_watermark.await_args[1]
         assert wm_kwargs["indexed_commit"] == "headsha"
@@ -1117,15 +996,13 @@ class TestReindexKbIncremental:
 
         assert result["status"] == "completed"
         assert result["upserted"] == 1
-        note_kwargs = store.upsert_kb_note.await_args.kwargs
+        note_kwargs = _stored(store)
         assert note_kwargs["kb_id"] == kb_id
         assert note_kwargs["path"] == "knowledge/nested/note.md"
         assert note_kwargs["note_id"] == "note"  # basename, never nested path
-        assert "External vault insight" in note_kwargs["content"]
-        assert store.replace_note_links.await_args.kwargs["targets"] == ["related-note"]
-        # KnowledgeStore.upsert_kb_note derives note-level search_doc from this
-        # content in SQL; the chunk write likewise derives its sparse document.
-        assert store.replace_note_chunks.await_count == 1
+        assert "External vault insight" in note_kwargs["body"]
+        assert _stored(store)["links"] == ["related-note"]
+        assert len(note_kwargs["chunks"]) == 1
         wm_kwargs = store.upsert_watermark.await_args[1]
         assert wm_kwargs["indexed_commit"] == "head-sha"
         assert wm_kwargs["pipeline_version"] == CURRENT_VERSION
@@ -1166,7 +1043,7 @@ class TestReindexKbIncremental:
         fm, body = parse_note_md(note_text)
         expected = note_fields("knowledge/changed.md", fm, body)
         assert expected["priority"] == 0  # sanity: the fixture says "high"
-        up_kwargs = store.upsert_kb_note.await_args[1]
+        up_kwargs = _stored(store)
         assert up_kwargs["priority"] == expected["priority"]
 
     @pytest.mark.asyncio
@@ -1206,7 +1083,7 @@ class TestReindexKbIncremental:
         fm, body = parse_note_md(note_text)
         expected = note_fields("knowledge/changed.md", fm, body)
         assert expected["priority"] is None  # sanity: no priority: line
-        up_kwargs = store.upsert_kb_note.await_args[1]
+        up_kwargs = _stored(store)
         assert up_kwargs["priority"] is None
 
     @pytest.mark.asyncio
@@ -1242,7 +1119,7 @@ class TestReindexKbIncremental:
             kb_id=kb,
             repo_name="r",
         )
-        up_kwargs = store.upsert_kb_note.await_args[1]
+        up_kwargs = _stored(store)
         assert up_kwargs["created_at"] == datetime(
             2026, 1, 15, 10, 30, tzinfo=timezone.utc
         )
@@ -1273,7 +1150,7 @@ class TestReindexKbIncremental:
             kb_id=kb,
             repo_name="r",
         )
-        up_kwargs = store.upsert_kb_note.await_args[1]
+        up_kwargs = _stored(store)
         assert up_kwargs["created_at"] is None
 
     @pytest.mark.asyncio
@@ -1308,47 +1185,10 @@ class TestReindexKbIncremental:
         assert calls[-1] == (kb, 1, 1)  # finalize — 1 of 1 durably stamped
 
     @pytest.mark.asyncio
-    async def test_stamp_centroid_spans_multiple_chunks(self):
-        # A genuinely multi-chunk note: the stamped centroid must be the
-        # per-dimension mean of ALL the note's chunk vectors (not just the first),
-        # so find_near_duplicate_pairs compares a faithful whole-note vector.
-        kb = uuid.uuid4()
-        wm = KbWatermark(
-            kb_id=kb, indexed_commit="old", pipeline_version=CURRENT_VERSION
-        )
-        body = "alpha " * 2000  # far over target_tokens -> splits into pieces
-        gitea, store, svc = _make_deps(
-            head="headsha",
-            watermark=wm,
-            tree=[{"path": "knowledge/big.md", "type": "blob", "sha": "NEW"}],
-            indexed={"knowledge/big.md": "OLD"},
-            contents={"knowledge/big.md": _note_md("big", body)},
-        )
-
-        async def _batch(texts):
-            # A distinct vector per chunk so the mean is non-trivial.
-            return [[float(i), float(i) * 2] for i in range(len(texts))]
-
-        svc.embed_batch = AsyncMock(side_effect=_batch)
-
-        await reindex_kb(
-            gitea_client=gitea,
-            store=store,
-            embedding_service=svc,
-            kb_id=kb,
-            repo_name="r",
-        )
-        chunks = store.replace_note_chunks.await_args[1]["chunks"]
-        assert len(chunks) >= 2  # guard: the note really did split
-        centroid = store.stamp_note_indexed.await_args.kwargs["centroid"]
-        assert centroid == note_centroid([c["embedding"] for c in chunks])
-
-    @pytest.mark.asyncio
     async def test_populates_links_from_body_markdown(self):
         # The reindexer extracts a note's outbound body markdown links and writes
         # them to the link table (the kg-less kb_related backend). Link targets
-        # are the basenames of `[...](slug.md)` links; the stamp lands only after
-        # links are written (same "durable-then-stamp" invariant as chunks).
+        # are the basenames of `[...](slug.md)` links.
         kb = uuid.uuid4()
         wm = KbWatermark(
             kb_id=kb, indexed_commit="old", pipeline_version=CURRENT_VERSION
@@ -1361,10 +1201,6 @@ class TestReindexKbIncremental:
             indexed={"knowledge/changed.md": "OLD"},
             contents={"knowledge/changed.md": _note_md("changed", body)},
         )
-        order = []
-        store.replace_note_links.side_effect = lambda *a, **k: order.append("links")
-        store.stamp_note_indexed.side_effect = lambda *a, **k: order.append("stamp")
-
         result = await reindex_kb(
             gitea_client=gitea,
             store=store,
@@ -1373,13 +1209,7 @@ class TestReindexKbIncremental:
             repo_name="r",
         )
         assert result["status"] == "completed"
-        link_kwargs = store.replace_note_links.await_args[1]
-        assert link_kwargs["kb_id"] == kb
-        assert link_kwargs["source_id"] == "changed"
-        assert link_kwargs["source_note_row"] == store.upsert_kb_note.return_value
-        assert link_kwargs["targets"] == ["other-note", "third"]
-        # links written before the stamp
-        assert order == ["links", "stamp"]
+        assert _stored(store)["links"] == ["other-note", "third"]
 
     @pytest.mark.asyncio
     async def test_link_targets_include_wikilinks_and_related_frontmatter(self):
@@ -1411,7 +1241,7 @@ class TestReindexKbIncremental:
             repo_name="r",
         )
         assert result["status"] == "completed"
-        targets = store.replace_note_links.await_args[1]["targets"]
+        targets = _stored(store)["links"]
         assert sorted(targets) == [
             "body_wikilink",
             "from_frontmatter",
@@ -1439,7 +1269,9 @@ class TestReindexKbIncremental:
         )
         assert result["status"] == "completed"
         assert result["deleted"] == 1
-        store.delete_kb_note.assert_awaited_once_with(kb, "knowledge/gone.md")
+        store.delete_kb_note.assert_awaited_once_with(
+            kb, "knowledge/gone.md", expected="x"
+        )
 
     @pytest.mark.asyncio
     async def test_same_id_git_rename_moves_before_path_upsert(self):
@@ -1456,11 +1288,6 @@ class TestReindexKbIncremental:
             indexed={old_path: "same-blob"},
             contents={new_path: _note_md("stable-id")},
         )
-        order = []
-        store.adopt_legacy_row.side_effect = lambda *a, **k: order.append("move")
-        store.upsert_kb_note.side_effect = lambda **k: (
-            order.append("upsert") or uuid.uuid4()
-        )
         # In production the move means the old path no longer matches a row.
         store.delete_kb_note.return_value = False
 
@@ -1474,11 +1301,10 @@ class TestReindexKbIncremental:
 
         assert result["status"] == "completed"
         assert result["upserted"] == 1
-        assert order[:2] == ["move", "upsert"]
-        store.adopt_legacy_row.assert_awaited_once_with(
-            kb, "stable-id", new_path, movable_paths=[old_path]
+        assert _stored(store)["movable_paths"] == [old_path]
+        store.delete_kb_note.assert_awaited_once_with(
+            kb, old_path, expected="same-blob"
         )
-        store.delete_kb_note.assert_awaited_once_with(kb, old_path)
 
     @pytest.mark.asyncio
     async def test_duplicate_id_does_not_steal_still_canonical_note(self):
@@ -1504,7 +1330,7 @@ class TestReindexKbIncremental:
         # This message does NOT name uq_knowledge_project_note, so it stays on
         # the generic-error path (not the skip-with-advisory path below) —
         # errors == 1 / status == "partial" is correct here, do not "fix" it.
-        store.upsert_kb_note.side_effect = RuntimeError("duplicate note id")
+        store.store_note_text.side_effect = RuntimeError("duplicate note id")
 
         result = await reindex_kb(
             gitea_client=gitea,
@@ -1517,9 +1343,7 @@ class TestReindexKbIncremental:
         assert result["status"] == "partial"
         assert result["errors"] == 1
         assert result["indexed_commit"] == "old"
-        store.adopt_legacy_row.assert_awaited_once_with(
-            kb, "stable-id", duplicate, movable_paths=[]
-        )
+        assert _stored(store)["movable_paths"] == []
         store.upsert_watermark.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1542,7 +1366,7 @@ class TestReindexKbIncremental:
             indexed={holder: "same"},
             contents={loser: _note_md("README")},
         )
-        store.upsert_kb_note.side_effect = _dup_exc("README")
+        store.store_note_text.side_effect = _dup_exc("README")
         store.find_note_id_owner.return_value = {"path": holder, "id": "README"}
 
         result = await reindex_kb(
@@ -1619,7 +1443,7 @@ class TestReindexKbIncremental:
         assert result["errors"] == 0
         assert result["skipped"] == 1
         assert result["upserted"] == 1
-        assert store.upsert_kb_note.await_args[1]["path"] == good
+        assert _stored(store)["path"] == good
         kwargs = store.upsert_watermark.await_args_list[-1].kwargs
         assert kwargs["status"] == "ready"
         assert kwargs["advisory"] == (
@@ -1685,7 +1509,7 @@ class TestReindexKbIncremental:
             indexed={holder: "same"},
             contents={loser: _note_md("README"), bad: "---\n: bad: [yaml\n---\nbody"},
         )
-        store.upsert_kb_note.side_effect = _dup_exc("README")
+        store.store_note_text.side_effect = _dup_exc("README")
         store.find_note_id_owner.return_value = {"path": holder, "id": "README"}
 
         result = await reindex_kb(
@@ -1748,18 +1572,27 @@ class TestReindexKbIncremental:
         assert result["status"] == "completed"
         assert result["full"] is False
         assert result["indexed_commit"] == "new-unrelated-head"
-        store.upsert_kb_note.assert_awaited_once()
-        store.delete_kb_note.assert_awaited_once_with(kb, "knowledge/removed.md")
+        store.store_note_text.assert_awaited_once()
+        assert store.delete_kb_note.await_args.args == (kb, "knowledge/removed.md")
 
     @pytest.mark.asyncio
-    async def test_pipeline_version_change_forces_full_rebuild(self):
+    @pytest.mark.parametrize(
+        ("pipeline", "stored"),
+        [
+            # Files are read as text differently: every one is read again.
+            (CURRENT_VERSION.replace("parser-v1", "parser-v0"), 2),
+            # Another model: the stored text gets other vectors, no file is read.
+            (CURRENT_VERSION.replace("qwen3", "old-model"), 0),
+        ],
+    )
+    async def test_what_a_pipeline_change_costs(self, pipeline, stored):
+        assert pipeline != CURRENT_VERSION
         kb = uuid.uuid4()
-        wm = KbWatermark(
-            kb_id=kb, indexed_commit="old", pipeline_version="old-model:1024:c0"
-        )
         gitea, store, svc = _make_deps(
             head="headsha",
-            watermark=wm,
+            watermark=KbWatermark(
+                kb_id=kb, indexed_commit="old", pipeline_version=pipeline
+            ),
             tree=self._tree(),
             indexed={"knowledge/changed.md": "NEW", "knowledge/same.md": "same1"},
             contents={
@@ -1774,9 +1607,15 @@ class TestReindexKbIncremental:
             kb_id=kb,
             repo_name="r",
         )
-        # matching blob_shas notwithstanding, EVERY note re-embeds
-        assert result["upserted"] == 2
-        assert result["full"] is True
+        assert (result["upserted"], result["full"]) == (stored, bool(stored))
+        # Unchanged chunks keep their vectors; notes of another model are due.
+        assert all(
+            c.kwargs["keep_vectors"] for c in store.store_note_text.await_args_list
+        )
+        store.mark_notes_for_embedding.assert_awaited_once_with(kb, EMBEDDING_VERSION)
+        assert store.upsert_watermark.await_args.kwargs["pipeline_version"] == (
+            CURRENT_VERSION
+        )
 
     @pytest.mark.asyncio
     async def test_no_watermark_means_full_rebuild(self):
@@ -1854,136 +1693,26 @@ class TestSkipAdvisoryText:
         assert len(_combined_advisory(None, "m" * 2500)) == 2000
 
 
-class TestRebuildIsResumable:
-    """A rebuild killed mid-run must not restart from note zero.
-
-    Indexing is an in-process task, so an orchestrator rollout kills it. The
-    fact that drove ``full`` (pipeline_version) used to be recorded on success
-    only, so the next run re-derived it and re-embedded everything the dead run
-    had finished — on dev a 2635-note vault went back to 0 on each of three
-    consecutive deploys and never converged.
-    """
-
-    def _tree(self):
-        return [
-            {"path": "knowledge/a.md", "type": "blob", "sha": "sa"},
-            {"path": "knowledge/b.md", "type": "blob", "sha": "sb"},
-        ]
-
-    def _contents(self):
-        return {
-            "knowledge/a.md": _note_md("a"),
-            "knowledge/b.md": _note_md("b"),
-        }
+class TestAnInterruptedFirstIndexGoesOn:
+    """Indexing is an in-process task, so an orchestrator rollout kills it. What
+    was stored counts: the next run only takes what is missing."""
 
     @pytest.mark.asyncio
-    async def test_full_rebuild_clears_stamps_and_records_pipeline_up_front(self):
+    async def test_the_pipeline_is_recorded_first_and_the_diff_decides(self):
         kb = uuid.uuid4()
-        wm = KbWatermark(kb_id=kb, indexed_commit="old", pipeline_version="stale:1")
         gitea, store, svc = _make_deps(
             head="headsha",
-            watermark=wm,
-            tree=self._tree(),
-            indexed={"knowledge/a.md": "sa", "knowledge/b.md": "sb"},
-            contents=self._contents(),
-        )
-
-        result = await reindex_kb(
-            gitea_client=gitea,
-            store=store,
-            embedding_service=svc,
-            kb_id=kb,
-            repo_name="r",
-        )
-
-        assert result["full"] is True
-        # Matching blob_shas notwithstanding, every note still re-embeds — the
-        # invalidation, not a forced work list, is what selects them.
-        assert result["upserted"] == 2
-        # embedding_version=None is the wholesale sweep: the pipeline really did
-        # change, so every stamped row is stale.
-        store.clear_note_stamps.assert_awaited_once_with(kb, embedding_version=None)
-        # The pipeline version is durable BEFORE the first embed, so a crash
-        # from here on resumes instead of re-deriving full=True.
-        early = store.upsert_watermark.await_args_list[0].kwargs
-        assert early["pipeline_version"].startswith("qwen3-embedding-8b")
-        assert early["status"] == "indexing"
-        assert early["indexed_commit"] == "old"  # not advanced yet
-
-    @pytest.mark.asyncio
-    async def test_interrupted_rebuild_resumes_and_skips_finished_notes(self):
-        """The whole point: run 2 embeds only what run 1 didn't finish."""
-        kb = uuid.uuid4()
-        wm = KbWatermark(kb_id=kb, indexed_commit=None, pipeline_version="stale:1")
-        gitea, store, svc = _make_deps(
-            head="headsha",
-            watermark=wm,
-            tree=self._tree(),
-            indexed={},
-            contents=self._contents(),
-        )
-        # Run 1 dies after 'a' is stamped and before 'b' is.
-        store.stamp_note_indexed.side_effect = [None, RuntimeError("pod terminated")]
-        first = await reindex_kb(
-            gitea_client=gitea,
-            store=store,
-            embedding_service=svc,
-            kb_id=kb,
-            repo_name="r",
-        )
-        assert first["upserted"] == 1
-        assert first["errors"] == 1
-
-        # Run 2 sees the watermark run 1 wrote up front: same pipeline version,
-        # so no forced rebuild, and 'a' carries a matching stamp.
-        resumed_wm = KbWatermark(
-            kb_id=kb,
-            indexed_commit=None,
-            pipeline_version=store.upsert_watermark.await_args_list[0].kwargs[
-                "pipeline_version"
+            watermark=KbWatermark(kb_id=kb, indexed_commit=None, pipeline_version=None),
+            tree=[
+                {"path": "knowledge/a.md", "type": "blob", "sha": "sa"},
+                {"path": "knowledge/b.md", "type": "blob", "sha": "sb"},
             ],
+            indexed={"knowledge/a.md": "sa"},  # stored before the kill
+            contents={
+                "knowledge/a.md": _note_md("a"),
+                "knowledge/b.md": _note_md("b"),
+            },
         )
-        gitea2, store2, svc2 = _make_deps(
-            head="headsha",
-            watermark=resumed_wm,
-            tree=self._tree(),
-            indexed={"knowledge/a.md": "sa"},
-            contents=self._contents(),
-        )
-
-        second = await reindex_kb(
-            gitea_client=gitea2,
-            store=store2,
-            embedding_service=svc2,
-            kb_id=kb,
-            repo_name="r",
-        )
-
-        assert second["full"] is False
-        assert second["upserted"] == 1  # 'b' only — 'a' was NOT re-embedded
-        store2.clear_note_stamps.assert_not_awaited()
-        embedded = [c.args[0] for c in svc2.embed_batch.await_args_list]
-        assert not any("# a" in "".join(texts) for texts in embedded)
-
-    @pytest.mark.asyncio
-    async def test_never_completed_index_keeps_its_existing_stamps(self):
-        """The live dev case: a first index killed by a rollout.
-
-        ``pipeline_version`` is NULL only because no run ever *finished*, so the
-        notes already stamped are current. Wiping them would re-embed exactly
-        the work this change exists to keep — and on a 2635-note vault that
-        wipe is also what blew the 60s statement timeout.
-        """
-        kb = uuid.uuid4()
-        wm = KbWatermark(kb_id=kb, indexed_commit=None, pipeline_version=None)
-        gitea, store, svc = _make_deps(
-            head="headsha",
-            watermark=wm,
-            tree=self._tree(),
-            indexed={"knowledge/a.md": "sa"},  # 'a' finished before the kill
-            contents=self._contents(),
-        )
-
         result = await reindex_kb(
             gitea_client=gitea,
             store=store,
@@ -1991,61 +1720,41 @@ class TestRebuildIsResumable:
             kb_id=kb,
             repo_name="r",
         )
-
-        # Targeted sweep (rows from another embedding version), not wholesale.
-        kwargs = store.clear_note_stamps.await_args.kwargs
-        assert kwargs["embedding_version"] is not None
-        # ...so 'a' keeps its stamp and only 'b' is embedded.
         assert result["upserted"] == 1
-        embedded = [c.args[0] for c in svc.embed_batch.await_args_list]
-        assert not any("# a" in "".join(texts) for texts in embedded)
+        assert _stored(store)["path"] == "knowledge/b.md"
+        early = store.upsert_watermark.await_args_list[0].kwargs
+        assert early["pipeline_version"] == CURRENT_VERSION
+        assert (early["status"], early["indexed_commit"]) == ("indexing", None)
 
     @pytest.mark.asyncio
-    async def test_cleared_stamps_still_delete_removed_paths(self):
-        """Invalidation must not swallow the deletion set.
-
-        ``clear_note_stamps`` NULLs the stamp but keeps the row, so a path that
-        left the tree is still visible to ``plan_reindex``'s delete arm.
-        """
-        kb = uuid.uuid4()
-        wm = KbWatermark(kb_id=kb, indexed_commit="old", pipeline_version="stale:1")
-        gitea, store, svc = _make_deps(
-            head="headsha",
-            watermark=wm,
+    async def test_without_an_embedding_model_the_notes_are_stored(self):
+        gitea, store, _svc = _make_deps(
             tree=[{"path": "knowledge/a.md", "type": "blob", "sha": "sa"}],
-            indexed={"knowledge/a.md": "sa", "knowledge/gone.md": "sg"},
             contents={"knowledge/a.md": _note_md("a")},
         )
-
         result = await reindex_kb(
             gitea_client=gitea,
             store=store,
-            embedding_service=svc,
-            kb_id=kb,
+            embedding_service=None,
+            kb_id=uuid.uuid4(),
             repo_name="r",
         )
-
-        assert result["deleted"] == 1
-        store.delete_kb_note.assert_awaited_once_with(kb, "knowledge/gone.md")
+        assert (result["status"], result["upserted"]) == ("completed", 1)
+        assert _stored(store)["embedding_version"] is None
+        store.mark_notes_for_embedding.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_failed_invalidation_falls_back_to_forced_full_pass(self):
-        """Resumability is an optimization; a correct work list is not.
-
-        If the stamps cannot be cleared, the run must still re-embed every note
-        rather than trusting a diff that would skip the stale-but-stamped ones.
-        """
+    async def test_a_note_stored_meanwhile_keeps_the_watermark_back(self):
         kb = uuid.uuid4()
-        wm = KbWatermark(kb_id=kb, indexed_commit="old", pipeline_version="stale:1")
         gitea, store, svc = _make_deps(
-            head="headsha",
-            watermark=wm,
-            tree=self._tree(),
-            indexed={"knowledge/a.md": "sa", "knowledge/b.md": "sb"},
-            contents=self._contents(),
+            watermark=KbWatermark(
+                kb_id=kb, indexed_commit="old", pipeline_version=CURRENT_VERSION
+            ),
+            tree=[{"path": "knowledge/a.md", "type": "blob", "sha": "new"}],
+            indexed={"knowledge/a.md": "old"},
+            contents={"knowledge/a.md": _note_md("a")},
         )
-        store.clear_note_stamps.side_effect = RuntimeError("read-only transaction")
-
+        store.store_note_text.return_value = StoredNote(False, "newer still")
         result = await reindex_kb(
             gitea_client=gitea,
             store=store,
@@ -2053,9 +1762,9 @@ class TestRebuildIsResumable:
             kb_id=kb,
             repo_name="r",
         )
-
-        assert result["full"] is True
-        assert result["upserted"] == 2  # forced, despite matching blob_shas
+        assert (result["status"], result["upserted"]) == ("completed", 0)
+        assert result["indexed_commit"] == "old"
+        assert _watermark_commits(store)[-1] == "old"
 
 
 class TestReindexKbFailureHonesty:
@@ -2124,62 +1833,18 @@ class TestReindexKbFailureHonesty:
 
         assert result["status"] == "completed"
         assert result["skipped"] == 1
-        store.delete_kb_note.assert_awaited_once_with(kb, "knowledge/bad.md")
+        store.delete_kb_note.assert_awaited_once_with(
+            kb, "knowledge/bad.md", expected="old"
+        )
 
     @pytest.mark.asyncio
-    async def test_embed_failure_counts_error_and_blocks_watermark(self):
+    async def test_a_store_failure_counts_as_an_error_and_blocks_the_watermark(self):
         gitea, store, svc = _make_deps(
             head="headsha",
             tree=[{"path": "knowledge/a.md", "type": "blob", "sha": "s"}],
             contents={"knowledge/a.md": _note_md("a")},
         )
-        svc.embed_batch = AsyncMock(side_effect=RuntimeError("provider down"))
-        result = await reindex_kb(
-            gitea_client=gitea,
-            store=store,
-            embedding_service=svc,
-            kb_id=uuid.uuid4(),
-            repo_name="r",
-        )
-        assert result["status"] == "partial"
-        assert result["errors"] == 1
-        store.upsert_kb_note.assert_not_awaited()  # embed-first ordering
-        assert "headsha" not in _watermark_commits(store)
-
-    @pytest.mark.asyncio
-    async def test_chunk_write_failure_leaves_note_unstamped(self):
-        """Live gap 2026-07-05: chunk INSERTs failed (missing pgvector codec)
-        AFTER the note upsert had stamped blob_sha — the diff then saw the note
-        as up-to-date with zero chunks. The stamp must not survive a chunk-write
-        failure."""
-        gitea, store, svc = _make_deps(
-            head="headsha",
-            tree=[{"path": "knowledge/a.md", "type": "blob", "sha": "s"}],
-            contents={"knowledge/a.md": _note_md("a")},
-        )
-        store.replace_note_chunks.side_effect = RuntimeError(
-            "invalid input for query argument $6"
-        )
-        result = await reindex_kb(
-            gitea_client=gitea,
-            store=store,
-            embedding_service=svc,
-            kb_id=uuid.uuid4(),
-            repo_name="r",
-        )
-        assert result["status"] == "partial"
-        assert result["errors"] == 1
-        store.stamp_note_indexed.assert_not_awaited()
-        assert "headsha" not in _watermark_commits(store)
-
-    @pytest.mark.asyncio
-    async def test_stamp_failure_counts_error_and_blocks_watermark(self):
-        gitea, store, svc = _make_deps(
-            head="headsha",
-            tree=[{"path": "knowledge/a.md", "type": "blob", "sha": "s"}],
-            contents={"knowledge/a.md": _note_md("a")},
-        )
-        store.stamp_note_indexed.side_effect = RuntimeError("db blip")
+        store.store_note_text.side_effect = RuntimeError("db blip")
         result = await reindex_kb(
             gitea_client=gitea,
             store=store,
@@ -2205,7 +1870,7 @@ class TestReindexKbWedgeWarning:
             tree=[{"path": "knowledge/bad.md", "type": "blob", "sha": "s"}],
             contents={"knowledge/bad.md": _note_md("bad")},
         )
-        store.upsert_kb_note.side_effect = RuntimeError("boom")  # generic, persistent
+        store.store_note_text.side_effect = RuntimeError("boom")  # generic, persistent
 
         warned = 0
         for streak in (1, 2, 3, 4, 5):
@@ -3055,7 +2720,7 @@ class TestReindexKbReconciliation:
             ],
             contents={"knowledge/file-a.md": good, "knowledge/file-b.md": broken},
         )
-        store.replace_note_chunks.side_effect = RuntimeError("db hiccup")
+        store.store_note_text.side_effect = RuntimeError("db hiccup")
         store.reconcile_orphans.return_value = 0
         result = await self._run(uuid.uuid4(), store, gitea, svc)
         assert result["errors"] == 1 and result["skipped"] == 1

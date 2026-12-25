@@ -253,6 +253,28 @@
   opacity: 0.7;
 }
 
+/* Under the workspace: what it costs a live talk. */
+.workspace-wait {
+  margin: 0.25rem 0 0;
+  font-size: 0.85rem;
+}
+
+.field-error {
+  font-size: 0.8rem;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.voice-warnings {
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius-control);
+  background: var(--warning-tint);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+
+  p { margin: 0; }
+}
+
 /* Why a read-only editor has no Save (a project viewer's look at another
    member's automation, opened from the legion or the list). */
 .editor-read-only {
@@ -329,8 +351,10 @@
   }
   .row-actions {
     align-self: stretch;
-    flex-wrap: wrap;
-    justify-content: space-between;
+    // The switch stays left, the action and the menu stand at the thumb.
+    app-switch {
+      margin-right: auto;
+    }
   }
 
   .editor-actions {

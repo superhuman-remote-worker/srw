@@ -399,6 +399,8 @@ async def inject_dispatch_credentials(
     # (`inject_model_credentials`): always the catalog row's, `None` when it
     # has none, so a caller cannot pick it and a re-dispatch cannot keep it.
     llm_over["served_model"] = meta.served_model_id if meta is not None else None
+    # The row's own request fields, under the same rule.
+    llm_over["request_fields"] = meta.request_fields_wire if meta is not None else None
     # The API shape the model is called with, for a harness that speaks only
     # one (e.g. Anthropic Messages). Same `None` sentinel as `served_model`.
     llm_over["client_protocol"] = (

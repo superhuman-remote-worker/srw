@@ -35,6 +35,12 @@ the expert's manifest, and it can be loaded when the agent chooses, at the
 start of a phase, or before a tool runs. The `use_skill` tool comes with the
 skills.
 
+A **voice** is an expert that only speaks: a live voice model and a few lines on
+how it talks. A live job, which talks with a person on the phone or from a page,
+has an ordinary expert for what the assistant is and knows, and a voice beside
+it. Another voice can be chosen without touching the expert
+([how](api.md#choose-the-voice-of-a-live-job)).
+
 ### Workspace
 
 A workspace is *where* the work happens. Choose one of four tiers:
@@ -109,6 +115,10 @@ A job and an Autonomous session apply the setting. A Read-only or Auto-accept
 session that would decline shows you the question instead, with **Always
 accept in this session**. A question that needs typed input or a link to open
 always comes to you in such a session, and is declined anywhere else.
+With every call, a job tells the server whom it serves, in the request's
+`_meta`: `srw.io/job-id`, and `srw.io/live-session-id` while it is the back
+office of a live conversation. A server that also drives a display can find the
+right one that way. They are plain ids, not a proof of who is calling.
 
 ### The runtime
 

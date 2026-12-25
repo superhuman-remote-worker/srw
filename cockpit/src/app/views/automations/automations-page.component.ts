@@ -1,7 +1,10 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  ElementRef,
+  Injector,
   OnInit,
+  afterNextRender,
   computed,
   inject,
   signal,
@@ -12,14 +15,17 @@ import {ActivatedRoute, Router, RouterLink} from '@angular/router';
 import {DatePipe} from '@angular/common';
 import {FormsModule} from '@angular/forms';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
-import {catchError, of} from 'rxjs';
+import {catchError, map, of} from 'rxjs';
 
 import {AppButtonComponent} from '../../ui/button';
 import {AppIconComponent} from '../../ui/icon';
+import {AppIconButtonComponent} from '../../ui/icon-button';
 import {AppInputComponent} from '../../ui/input';
+import {AppMenuComponent, AppMenuItemComponent, AppMenuTriggerDirective} from '../../ui/menu';
 import {AppSelectComponent} from '../../ui/select';
 import {AppSwitchComponent} from '../../ui/switch';
 import {AppTextareaComponent} from '../../ui/textarea';
+import {AppTooltipDirective} from '../../ui/tooltip';
 import {AppBadgeComponent} from '../../ui/badge';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
@@ -31,18 +37,23 @@ interface SelectOption {
 
 import {ApiService} from '../../core/services/api.service';
 import {UserService} from '../../core/services/user.service';
+import {LiveTalkService} from '../../core/services/live-talk.service';
 import {ViewModeService} from '../../core/services/view-mode.service';
+import {ViewportService} from '../../core/services/viewport.service';
 import {
   Automation,
   AutomationsService,
   CreateAutomationRequest,
+  VoiceIfNone,
 } from '../../core/services/automations.service';
+import {WorkspacePreview} from '../../core/models/workspace.model';
 import {WorkspaceChoice, WorkspaceBinding} from '../../core/models/workspace-template.model';
 import {WorkspacePickerComponent} from '../agent-settings/workspace-picker.component';
 import {DatasourcesGroupComponent} from '../agent-settings/datasources-group.component';
 import {choiceRequestFields} from '../workspaces/workspace-template-utils';
 import {
   Expert,
+  ExpertDetail,
   Project,
   EligibleDatasource,
   NetworkDefaults,
@@ -50,7 +61,10 @@ import {
   ProjectMemberRole,
 } from '../../core/models/api.model';
 import {projectRoles} from '../../core/util/job-control';
+import {focusRefused} from '../../core/util/focus-refused';
 import {uuidParam} from '../../core/util/uuid-param';
+import {Voice} from '../../core/models/voice.model';
+import {VoiceTextFieldComponent} from '../voice-pipelines/voice-text-field.component';
 import {CronPreviewComponent} from './cron-preview.component';
 import {EscapeHatchPanelComponent} from './escape-hatch-panel.component';
 
@@ -76,6 +90,10 @@ interface EditorState {
   connectorAliases: Record<string, string>;
   primaryConnectorId: string;
   workspaceChoice: WorkspaceChoice;
+  /** A live automation's voice: '' for none, a stored one's id, or
+   *  `INLINE_VOICE` for one written into the automation. */
+  voice: string;
+  voicePrompt: string;
   /** The Network select's value; null is the default. */
   networkTier: NetworkTier | null;
   /** The automation's own network when the editor opened (null: none, or a
@@ -100,7 +118,15 @@ interface EditorState {
   showAdvanced: boolean;
 }
 
+type RecommendedBackend = NonNullable<ExpertDetail['workspace_preference']>['backend'];
+
 const SOFT_CAP = 20;
+const INLINE_VOICE = 'inline';
+
+/** What the server's word on the texts for the voice depends on. */
+function voicePart({expert, primaryConnectorId, voice, voicePrompt}: EditorState): string {
+  return JSON.stringify([expert, primaryConnectorId, voice, voicePrompt]);
+}
 
 /**
  * Whether the caller may change an automation: Save, Run now, Delete and the
@@ -142,10 +168,15 @@ export function mayEditAutomation(
     TranslocoPipe,
     AppButtonComponent,
     AppIconComponent,
+    AppIconButtonComponent,
     AppInputComponent,
+    AppMenuComponent,
+    AppMenuItemComponent,
+    AppMenuTriggerDirective,
     AppSelectComponent,
     AppSwitchComponent,
     AppTextareaComponent,
+    AppTooltipDirective,
     AppBadgeComponent,
     AppSpinnerComponent,
     SidebarToggleComponent,
@@ -153,6 +184,7 @@ export function mayEditAutomation(
     EscapeHatchPanelComponent,
     WorkspacePickerComponent,
     DatasourcesGroupComponent,
+    VoiceTextFieldComponent,
   ],
   templateUrl: './automations-page.component.html',
   styleUrl: './automations-page.component.scss',
@@ -166,6 +198,10 @@ export class AutomationsPageComponent implements OnInit {
   private readonly projectNameOf = injectProjectName();
   private readonly users = inject(UserService);
   private readonly viewMode = inject(ViewModeService);
+  readonly liveTalk = inject(LiveTalkService);
+  protected readonly viewport = inject(ViewportService);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef, {optional: true});
+  private readonly injector = inject(Injector);
 
   readonly automations = this.service.automations;
   readonly isLoading = this.service.isLoading;
@@ -182,7 +218,10 @@ export class AutomationsPageComponent implements OnInit {
    *  from the job form's preview. With a project the picker reads that
    *  project's own, so this stays unused there. */
   readonly networkPreview = signal<NetworkDefaults | null>(null);
+  /** The installation's default workspace, from the same preview. */
+  readonly workspacePreview = signal<WorkspacePreview | null>(null);
   private networkPreviewFor = -1;
+  readonly workspacePicker = viewChild(WorkspacePickerComponent);
   readonly livePicker = viewChild<DatasourcesGroupComponent>('livePicker');
   readonly additionalPicker = viewChild<DatasourcesGroupComponent>('additionalPicker');
   readonly liveConnectors = computed(() => this.connectors().filter((c) => c.type === 'gpt_live_sip'));
@@ -191,6 +230,96 @@ export class AutomationsPageComponent implements OnInit {
     const selected = new Set(this.editor()?.connectorIds ?? []);
     return this.liveConnectors().filter((c) => selected.has(c.id));
   });
+
+  /** The voices the person may use: null until they are read, once a live
+   *  automation is open. */
+  readonly voices = signal<Voice[] | 'failed' | null>(null);
+  private voicesLoading = false;
+  readonly voiceErrors = signal<Partial<Record<'voice' | 'voice_prompt', string>>>({});
+  /** The server's answer, with the expert and the line it was given for. */
+  private readonly savedVoiceIfNone = signal<{expert: string; line: string; answer: VoiceIfNone} | null>(null);
+  /** Who would speak without a choice. Null when the form no longer shows the
+   *  expert and the line the server answered for: nobody guesses then. */
+  readonly voiceIfNone = computed(() => {
+    const editor = this.editor();
+    const saved = this.savedVoiceIfNone();
+    if (!editor || !saved || saved.expert !== editor.expert || saved.line !== editor.primaryConnectorId) return null;
+    const {name, model, problem} = saved.answer;
+    return {name: name && (model && model !== name ? `${name} · ${model}` : name), problem};
+  });
+  /** What the server says of the texts for the voice, with the form it said it of. */
+  private readonly savedWarnings = signal<{form: string; texts: string[]; justSaved: boolean} | null>(null);
+  readonly voiceWarnings = computed(() => {
+    const [saved, editor] = [this.savedWarnings(), this.editor()];
+    return saved && editor && saved.form === voicePart(editor) ? saved.texts : [];
+  });
+  /** The form stays open after a save the server warned of. */
+  readonly savedWithWarnings = computed(() => this.voiceWarnings().length > 0 && !!this.savedWarnings()?.justSaved);
+  readonly voiceOptions = computed<SelectOption[]>(() => {
+    const voices = this.voices();
+    const options = Array.isArray(voices) ? voices.map((voice) => ({value: voice.id, label: voice.display_name})) : [];
+    const chosen = this.editor()?.voice;
+    // A select whose value is not among its options renders blank.
+    if (!chosen || options.some((option) => option.value === chosen)) return options;
+    const label = chosen === INLINE_VOICE ? this.transloco.translate('automations.editor.voiceInline')
+      : Array.isArray(voices) ? this.transloco.translate('automations.editor.voiceUnavailable')
+        : voices ? chosen : '…';
+    return [{value: chosen, label}, ...options];
+  });
+
+  /** What an expert recommends as its workspace (`spec.workspacePreference`). */
+  private readonly expertWorkspace = signal<{expert: string; backend: RecommendedBackend | null} | null>(null);
+  /** The recommendation the picker preselects, as New Job does: for a new live
+   *  automation only. A stored one keeps what it has. */
+  readonly workspaceRecommendation = computed(() => {
+    const read = this.expertWorkspace();
+    return this.asksRecommendation() && read?.expert === this.editor()?.expert ? read?.backend ?? null : null;
+  });
+  readonly recommendedBy = computed(() => this.experts().find((e) => e.id === this.editor()?.expert)?.display_name ?? '');
+  private readonly asksRecommendation = computed(() => {
+    const editor = this.editor();
+    return editor?.mode === 'create' && editor.triggerType === 'live';
+  });
+  /** Whether a talk has to wait for the agent until a workspace has started. */
+  readonly workspaceKeepsTalkWaiting = computed(() => {
+    const mode = this.editor()?.triggerType === 'live' ? this.workspacePicker()?.effectiveMode?.() : null;
+    return mode === 'container' || mode === 'vm';
+  });
+
+  private loadExpertWorkspace(): void {
+    const expert = this.editor()?.expert;
+    if (!expert || !this.asksRecommendation() || this.expertWorkspace()?.expert === expert) return;
+    this.api.getExpertDetail(expert, {role: 'worker'}).subscribe((detail) => {
+      if (detail && this.editor()?.expert === expert) {
+        this.expertWorkspace.set({expert, backend: detail.workspace_preference?.backend ?? null});
+      }
+    });
+  }
+
+  private loadVoices(): void {
+    if (this.editor()?.triggerType !== 'live' || this.voicesLoading || Array.isArray(this.voices())) return;
+    this.voicesLoading = true;
+    this.api.listVoices().pipe(catchError(() => of('failed' as const))).subscribe((voices) => {
+      this.voicesLoading = false;
+      this.voices.set(voices);
+    });
+  }
+
+  /** A list's row does not say who would speak, nor whether the texts leave
+   *  room for a talk: one read of the automation does. */
+  private loadVoiceFacts(automation: Automation): void {
+    const editor = this.editor()!;
+    const {expert, primaryConnectorId: line} = editor;
+    const generation = this.editorGeneration;
+    const known = automation.voice_if_none !== undefined;
+    const read$ = known ? of(automation) : this.service.get(automation.id);
+    read$.pipe(catchError(() => of(null))).subscribe((row) => {
+      if (!row || generation !== this.editorGeneration) return;
+      const {voice_if_none: answer, voice_warnings: texts} = row;
+      if (answer) this.savedVoiceIfNone.set({expert, line, answer});
+      if (texts?.length) this.savedWarnings.set({form: voicePart(editor), texts, justSaved: false});
+    });
+  }
 
   private loadConnectors(projectId: string | null): void {
     const request = ++this.connectorRequest;
@@ -254,7 +383,7 @@ export class AutomationsPageComponent implements OnInit {
     );
   }
 
-  /** The workspace picker reads its own project. Fetch the installation default once otherwise. */
+  /** The workspace picker reads its own project. Fetch the installation defaults once otherwise. */
   private loadNetworkPreview(): void {
     const current = this.editor();
     if (!current || current.projectId) return;
@@ -262,8 +391,11 @@ export class AutomationsPageComponent implements OnInit {
     if (this.networkPreviewFor === generation) return;
     this.networkPreviewFor = generation;
     this.networkPreview.set(null);
+    this.workspacePreview.set(null);
     this.api.previewToolGroups({expert_type: 'worker', project_id: null}).subscribe((preview) => {
-      if (generation === this.editorGeneration) this.networkPreview.set(preview?.network ?? null);
+      if (generation !== this.editorGeneration) return;
+      this.networkPreview.set(preview?.network ?? null);
+      this.workspacePreview.set(preview?.workspace ?? null);
     });
   }
 
@@ -525,6 +657,9 @@ export class AutomationsPageComponent implements OnInit {
     opts: {readOnly?: boolean} = {},
   ): void {
     this.errorMessage.set(null);
+    this.voiceErrors.set({});
+    this.savedVoiceIfNone.set(null);
+    this.savedWarnings.set(null);
     this.connectorContext.set(`automation:${++this.editorGeneration}`);
     this.loadConnectors(automation?.project_id ?? prefillProjectId);
     if (automation) {
@@ -542,6 +677,8 @@ export class AutomationsPageComponent implements OnInit {
         connectorAliases: Object.fromEntries(Object.entries(automation.job_shape?.execution?.connectors ?? {}).map(([alias, c]) => [c.ref.uid, alias])),
         primaryConnectorId: automation.trigger_connector_id ?? automation.job_shape?.execution?.connectors?.[automation.job_shape?.primary_connector ?? '']?.ref.uid ?? '',
         workspaceChoice: workspaceChoiceOf(automation.job_shape?.workspace, automation.config_override),
+        voice: typeof automation.job_shape?.voice === 'object' ? INLINE_VOICE : automation.job_shape?.voice ?? '',
+        voicePrompt: automation.job_shape?.voice_prompt ?? '',
         networkTier: automation.job_shape?.network_tier ?? null,
         storedNetworkTier: automation.job_shape?.network_tier ?? null,
         id: automation.id,
@@ -561,6 +698,7 @@ export class AutomationsPageComponent implements OnInit {
         projectId: automation.project_id,
         showAdvanced: false,
       });
+      if (automation.trigger_type === 'live') this.loadVoiceFacts(automation);
     } else {
       this.editor.set({
         mode: 'create',
@@ -575,6 +713,8 @@ export class AutomationsPageComponent implements OnInit {
         connectorAliases: {},
         primaryConnectorId: '',
         workspaceChoice: {kind: 'default'},
+        voice: '',
+        voicePrompt: '',
         networkTier: null,
         storedNetworkTier: null,
         id: null,
@@ -595,6 +735,7 @@ export class AutomationsPageComponent implements OnInit {
         showAdvanced: false,
       });
     }
+    this.loadVoices();
     this.loadNetworkPreview();
   }
 
@@ -626,9 +767,17 @@ export class AutomationsPageComponent implements OnInit {
       && (current.original?.trigger_type === 'live' || value === 'live' || current.original?.officer_role === 'wake')) return;
     this.editor.set({...current, [field]: value,
       connectorsChanged: current.connectorsChanged || field === 'useDefaultConnectors',
-      workspaceChanged: current.workspaceChanged || field === 'workspaceChoice',
+      // A new automation has nothing stored that its default would replace.
+      workspaceChanged: field !== 'workspaceChoice' ? current.workspaceChanged
+        : current.mode === 'edit' || (value as WorkspaceChoice).kind !== 'default',
     });
-    if (field === 'triggerType') this.loadNetworkPreview();
+    if (field === 'voice') this.voiceErrors.update(({voice_prompt}) => (voice_prompt ? {voice_prompt} : {}));
+    if (field === 'voicePrompt') this.voiceErrors.update(({voice}) => (voice ? {voice} : {}));
+    if (field === 'triggerType' || field === 'expert') this.loadExpertWorkspace();
+    if (field === 'triggerType') {
+      this.loadVoices();
+      this.loadNetworkPreview();
+    }
   }
 
   saveEditor(): void {
@@ -677,6 +826,12 @@ export class AutomationsPageComponent implements OnInit {
         delete shape.workspace;
         Object.assign(shape, choiceRequestFields(e.workspaceChoice));
       }
+      if (live) {
+        if (!e.voice) delete shape.voice;
+        else if (e.voice !== INLINE_VOICE) shape.voice = e.voice;
+        if (e.voicePrompt.trim()) shape.voice_prompt = e.voicePrompt.trim();
+        else delete shape.voice_prompt;
+      }
       body.job_shape = shape;
     }
     const model = e.model.trim();
@@ -719,17 +874,28 @@ export class AutomationsPageComponent implements OnInit {
       body.project_id = e.projectId;
     }
     this.errorMessage.set(null);
+    this.voiceErrors.set({});
     const op$ =
       e.mode === 'create'
         ? this.service.create(body)
         : this.service.update(e.id!, body);
     op$.subscribe({
-      next: () => {
-        this.closeEditor();
+      next: (saved) => {
+        if (saved?.voice_warnings?.length) {
+          this.openEditor(saved);
+          this.savedWarnings.update((said) => said && {...said, justSaved: true});
+          // Save stands below it, on a phone by more than a screen.
+          const page = this.host?.nativeElement;
+          if (page) afterNextRender({read: () => page.querySelector('.voice-warnings')?.scrollIntoView({block: 'center'})}, {injector: this.injector});
+        } else this.closeEditor();
         this.refreshList();
       },
       error: (err) => {
-        this.errorMessage.set(this._formatError(err));
+        const refused = voiceRefusal(err);
+        if (refused) {
+          this.voiceErrors.set({[refused.field]: refused.message});
+          focusRefused(this.host, this.injector);
+        } else this.errorMessage.set(this._formatError(err));
       },
     });
   }
@@ -748,6 +914,12 @@ export class AutomationsPageComponent implements OnInit {
       next: () => this.refreshList(),
       error: (err) => this.errorMessage.set(this._formatError(err)),
     });
+  }
+
+  /** Talks to a live automation from this page; the shell shows the talk. */
+  call(row: Automation): void {
+    if (!this.canChange(row)) return;
+    void this.liveTalk.call(row);
   }
 
   remove(row: Automation): void {
@@ -818,6 +990,13 @@ export class AutomationsPageComponent implements OnInit {
     }
     return this.transloco.translate('automations.errors.generic');
   }
+}
+
+/** The server's refusal of a live automation's voice, or of the text for it. */
+function voiceRefusal(error: unknown): {field: 'voice' | 'voice_prompt'; message: string} | null {
+  const detail = (error as {error?: {detail?: {code?: unknown; field?: unknown; message?: unknown}}} | null)?.error?.detail;
+  if (detail?.code !== 'voice_refused' || typeof detail.message !== 'string') return null;
+  return {field: detail.field === 'voice_prompt' ? 'voice_prompt' : 'voice', message: detail.message};
 }
 
 /** Convert the preset picker state into a 5-field cron expression. */

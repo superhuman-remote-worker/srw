@@ -245,6 +245,10 @@ class ToolContext:
     )
     datasources: Dict[str, Any] = field(default_factory=dict)
     config: Dict[str, Any] = field(default_factory=dict)
+    # The version (Git blob id) of each knowledge note this runtime has read in
+    # full or written, by (knowledge base, note). Replacing a note's whole text
+    # sends it along, so nobody else's change is overwritten unseen.
+    kb_versions: Dict[tuple[str, str], Optional[str]] = field(default_factory=dict)
     redaction_secrets: tuple = ()  # Credential values to withhold from this context's tool output that its
     # own workspace does not reveal — a worktree child's fresh WorkspaceManager
     # knows none of the parent's repository tokens (tool_output_redaction.py).
@@ -361,6 +365,11 @@ class ToolContext:
         None  # Why the job's own live session ended (``end_live_session``,
         # called by the voice subagent's runtime). Consumed by check_todos,
         # which writes the ``live_session_ended`` state flag.
+    )
+    live_session_failure: Optional[str] = (
+        None  # Why that session failed instead of ending, as a sentence for a
+        # person (``end_live_session``); None after an ordinary end. Part of
+        # the same flag.
     )
     _live_lease: Optional[Any] = field(
         default=None, repr=False
@@ -1114,16 +1123,18 @@ class ToolContext:
             self._replan_request = None
         return reason
 
-    def end_live_session(self, reason: str) -> None:
+    def end_live_session(self, reason: str, *, failure: Optional[str] = None) -> None:
         """The job's own live session ended: ask for the strategic phase.
 
         Called by the subagent runtime when the primary voice subagent
         settles because its session ended. Parks the reason for the
         ``live_session_ended`` state flag and requests the replan (``live
         session ended: <reason>``) in one step, so ``check_todos`` never sees
-        one without the other.
+        one without the other. ``failure``: why the session failed instead of
+        ending; the job then stops with it (``live_failure_stop``).
         """
         with self._phase_request_lock:
+            self.live_session_failure = failure
             self._live_session_end = str(reason or "ended")
             self._replan_request = live_session_replan_reason(self._live_session_end)
 

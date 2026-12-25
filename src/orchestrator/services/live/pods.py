@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 #: inside the provider's 15 s window).
 HANDOFF_TIMEOUT_SECONDS = 14.0
 REJECT_TIMEOUT_SECONDS = 5.0
+READY_TIMEOUT_SECONDS = 5.0
 
 _READY_POD = """
 SELECT image_digest FROM connector_driver_identities
@@ -37,12 +38,22 @@ SELECT image_digest FROM connector_driver_identities
 
 
 class LivePodError(Exception):
-    """The pod could not take the request (not ready, refused, timed out)."""
+    """The pod could not take the request (not ready, refused, timed out).
+    ``backup``: ``{status, code}`` of the backup voice, when the engine refused
+    that one too."""
 
-    def __init__(self, message: str, *, status: int = 0, code: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int = 0,
+        code: str | None = None,
+        backup: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.backup = backup
 
 
 @dataclass(frozen=True)
@@ -87,16 +98,25 @@ class LivePodClient:
             raise LivePodError("The line's connector pod is not ready")
         return PodTarget(connector_id=str(connector_id), url=url)
 
-    async def _post(
-        self, target: PodTarget, path: str, body: dict[str, Any], *, timeout: float
+    async def _call(
+        self,
+        target: PodTarget,
+        path: str,
+        body: dict[str, Any] | None,
+        *,
+        timeout: float,
     ) -> dict[str, Any]:
+        """``POST`` a body, ``GET`` without one."""
         headers = {"Authorization": f"Bearer {live_control_token(target.connector_id)}"}
         try:
             async with httpx.AsyncClient(
                 timeout=timeout, transport=self._transport
             ) as client:
-                response = await client.post(
-                    target.url + path, json=body, headers=headers
+                response = await client.request(
+                    "GET" if body is None else "POST",
+                    target.url + path,
+                    json=body,
+                    headers=headers,
                 )
         except httpx.HTTPError as exc:
             raise LivePodError(
@@ -122,12 +142,23 @@ class LivePodClient:
                     else response.status_code
                 ),
                 code=code if isinstance(code, str) else None,
+                backup=(
+                    error["backup"] if isinstance(error.get("backup"), dict) else None
+                ),
             )
         return answer
 
+    async def transports(self, connector_id: str) -> list[str]:
+        """The ways of carrying sound the pod's driver takes. None: a driver from
+        before it said so."""
+        target = await self.target(connector_id)
+        ready = await self._call(target, "/readyz", None, timeout=READY_TIMEOUT_SECONDS)
+        named = ready.get("transports")
+        return [str(name) for name in named] if isinstance(named, list) else []
+
     async def handoff(self, connector_id: str, handoff: dict[str, Any]) -> dict:
         target = await self.target(connector_id)
-        return await self._post(
+        return await self._call(
             target, "/v1/sessions", handoff, timeout=HANDOFF_TIMEOUT_SECONDS
         )
 
@@ -135,7 +166,7 @@ class LivePodClient:
         self, connector_id: str, session_id: str, provider_session_id: str, code: int
     ) -> None:
         target = await self.target(connector_id)
-        await self._post(
+        await self._call(
             target,
             f"/v1/sessions/{session_id}/reject",
             {"provider_session_id": provider_session_id, "status_code": int(code)},

@@ -360,6 +360,46 @@ describe('ApiService.getJobPullRequestStatus', () => {
   });
 });
 
+describe('ApiService: a stored voice', () => {
+  let api: ApiService;
+  let http: HttpTestingController;
+  beforeEach(() => {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      ApiService, provideHttpClient(), provideHttpClientTesting(), {provide: AppToastService, useValue: {}},
+      {provide: TranslocoService, useValue: {translate: (k: string) => k}}, {provide: ErrorMessageService, useValue: {}},
+    ]});
+    api = TestBed.inject(ApiService);
+    http = TestBed.inject(HttpTestingController);
+  });
+  afterEach(() => http.verify());
+
+  it('shares it with nothing but the switch, and reads the version that leaves', async () => {
+    const shared = firstValueFrom(api.shareVoice('x-41', true));
+    const request = http.expectOne((r) => r.method === 'PUT' && r.url.endsWith('/experts/x-41'));
+    expect(request.request.body).toEqual({is_global: true});
+    request.flush({id: 'x-41', manifest_resource_version: 23});
+    expect(await shared).toBe(23);
+    const back = firstValueFrom(api.shareVoice('x-41', false));
+    const second = http.expectOne((r) => r.method === 'PUT');
+    expect(second.request.body).toEqual({is_global: false});
+    second.flush({id: 'x-41'});
+    expect(await back).toBeNull();
+  });
+
+  it('reads whose it is and whether everybody may use it, and calls it private where nobody says', async () => {
+    const read = async (answer: object) => {
+      const details = firstValueFrom(api.getVoiceDetails('x-41'));
+      http.expectOne((r) => r.url.endsWith('/experts/x-41')).flush(answer);
+      return details;
+    };
+    const live = {engine: {model: 'cascade-41'}, prompt: 'Calm.'};
+    expect(await read({is_global: true, owner_id: 'u-7', uses: [], voice_warnings: ['Off.'], config: {driver: 'live', live}}))
+      .toEqual({uses: [], warnings: ['Off.'], shared: true, owner: 'u-7', live});
+    expect(await read({})).toEqual({uses: null, warnings: [], shared: false, owner: null, live: null});
+  });
+});
+
 describe('ApiService.transcribeVoice', () => {
   let api: ApiService;
   let httpMock: HttpTestingController;

@@ -30,6 +30,20 @@ function createService(mockHttp?: any) {
 }
 
 describe('AdminProvidersService', () => {
+  it('names a stored voice or a model for the voice of the installation', () => {
+    const {service, http} = createService();
+    service.setDefault('live_voice', {expert: 'x-41'}).subscribe();
+    service.setDefault('live_voice_fallback', {model: 'cascade-cpu'}).subscribe();
+    service.setDefault('chat', 'gemma-4-12b-it').subscribe();
+    expect(http.put.mock.calls.map(([url, body]: [string, unknown]) => [url.split('/admin/')[1], body])).toEqual([
+      ['providers/defaults/live_voice', {expert: 'x-41'}],
+      ['providers/defaults/live_voice_fallback', {model: 'cascade-cpu'}],
+      ['providers/defaults/chat', {model: 'gemma-4-12b-it'}],
+    ]);
+    service.getDefaultVoices().subscribe();
+    expect(http.get).toHaveBeenLastCalledWith(expect.stringMatching(/\/admin\/providers\/defaults\/live-voices$/));
+  });
+
   describe('system api keys', () => {
     it('loads keys from /admin/providers/keys', () => {
       const http = {

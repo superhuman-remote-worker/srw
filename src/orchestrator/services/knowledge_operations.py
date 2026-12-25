@@ -13,6 +13,8 @@ not the note.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -31,7 +33,8 @@ from orchestrator.schemas.knowledge import (
 from orchestrator.services.kb_reindex import derived_note_type
 from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
 from shared.backlog_tags import OFFICER_ONLY_TAGS, normalize_tag
-from shared.runtime.services.knowledge_store import SHOWN_NOTE_TYPE_SQL
+from shared.runtime.knowledge.note_changes import NoteChange
+from shared.runtime.services.knowledge_store import SHOWN_NOTE_TYPE_SQL, json_object
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
     from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
@@ -39,6 +42,10 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
 # The note view lists at most this many direct links; the answer's
 # ``relationships_total`` counts them all.
 NOTE_VIEW_LINK_LIMIT = 100
+
+# How long a search waits for the embedding of its query before it goes on with
+# the words alone.
+QUERY_EMBEDDING_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -69,8 +76,11 @@ def _with_shown_type(row: dict[str, Any]) -> dict[str, Any]:
 
     ``note_type`` is the type to show. When the note's file names none it comes
     from its tag or folder, and ``note_type_derived`` says so: such an issue is
-    in no backlog, and such a plan does not expire.
+    in no backlog, and such a plan does not expire. ``properties`` is the
+    file's whole header.
     """
+    if "properties" in row:
+        row["properties"] = json_object(row["properties"])
     derived = row.pop("derived_type", None)
     row["note_type_derived"] = derived is not None
     if derived is not None:
@@ -304,7 +314,8 @@ async def materialize_knowledge_note(
     dependencies: KnowledgeOperationDependencies,
 ) -> dict[str, Any]:
     """Commit one rendered note to ``knowledge/<slug>.md`` in the project's KB
-    repo. **Internal** (P4b) — requires ``X-Internal-Key``.
+    repo, or apply a change to an existing one. **Internal** (P4b) — requires
+    ``X-Internal-Key``.
 
     Step 3 of knowledge-base/knowledge/features/knowledge_base_repo_separation.md: the agent used
     to write this file into its workspace checkout, which welded the vault to
@@ -319,14 +330,16 @@ async def materialize_knowledge_note(
     landed and the sweep will finish the job.
     """
     from orchestrator.services.kb_materialize import (
+        materialize_knowledge_change,
         materialize_knowledge_note as _materialize_note,
     )
 
-    # Slice A: hand the materialiser an indexer so the note is searchable when
-    # this call returns. Both legs are optional by design — a deployment with
-    # no resolvable embedding service commits the note and lets the sweep
-    # index it, which is exactly the pre-Slice-A behaviour.
-    store = None
+    # The note's text is stored with the write, whatever becomes of its vectors:
+    # an installation without an embedding model, or with a broken one, still
+    # reads, lists and finds its notes by their words.
+    from shared.runtime.services.knowledge_store import KnowledgeStore
+
+    store = KnowledgeStore(db=dependencies.vector_db, embedding_service=None)
     svc = None
     try:
         from orchestrator.services.knowledge_index import build_kb_embedding_service
@@ -334,33 +347,38 @@ async def materialize_knowledge_note(
         svc = await build_kb_embedding_service(
             dependencies=dependencies.knowledge_index
         )
-        if svc is not None:
-            from shared.runtime.services.knowledge_store import KnowledgeStore
-
-            store = KnowledgeStore(db=dependencies.vector_db, embedding_service=svc)
-        else:
-            # INFO, not WARNING: a deployment with no system embedding is a
-            # valid degraded configuration, not a fault. But it silently
-            # disables inline indexing for EVERY write in the deployment, so
-            # it needs one log line an operator can find — without it the
-            # only evidence is `indexed=deferred:no-indexer` in a transcript.
+        if svc is None:
             dependencies.logger.info(
                 "kb-materialize: no embedding service resolvable for project "
-                "%s — the note will commit and be indexed by the next sweep "
+                "%s — the note is found by its words only "
                 "(check the system embedding in Settings → Models)",
                 project_id,
             )
     except Exception:
         dependencies.logger.warning(
-            "kb-materialize: no inline indexer for project %s — the note will "
-            "commit and be indexed by the next sweep",
+            "kb-materialize: no embedding version for project %s — the note is "
+            "found by its words until it is embedded",
             project_id,
             exc_info=True,
         )
-        store = None
-        svc = None
 
-    return await _materialize_note(
+    if body.change is not None:
+        result = await materialize_knowledge_change(
+            postgres_db=dependencies.store,
+            gitea_client=dependencies.gitea_client,
+            project_id=project_id,
+            slug=body.slug,
+            change=NoteChange.from_json(body.change.model_dump()),
+            job_id=body.job_id,
+            expected_blob_sha=body.expected_blob_sha,
+            path_hint=await _indexed_note_path(dependencies, project_id, body.slug),
+            store=store,
+            embedding_service=svc,
+            retrieval_messages=body.retrieval_messages,
+        )
+        dependencies.knowledge_index.wake_embedder()
+        return result
+    result = await _materialize_note(
         postgres_db=dependencies.store,
         gitea_client=dependencies.gitea_client,
         project_id=project_id,
@@ -373,6 +391,8 @@ async def materialize_knowledge_note(
         expected_blob_sha=body.expected_blob_sha,
         mode=body.mode,
     )
+    dependencies.knowledge_index.wake_embedder()
+    return result
 
 
 async def record_knowledge_projection(
@@ -394,55 +414,99 @@ async def record_knowledge_projection(
     return result
 
 
+class _TimedEmbeddings:
+    """The embedding service with a limit on how long a query may wait for it.
+
+    A person sits in front of this search. The provider client waits minutes for
+    a stuck server; ``search_chunks`` turns the timeout into a search by words.
+    """
+
+    def __init__(self, service: Any):
+        self._service = service
+
+    async def embed(self, text: str) -> list[float]:
+        return await asyncio.wait_for(
+            self._service.embed(text), QUERY_EMBEDDING_TIMEOUT_SECONDS
+        )
+
+
 async def search_knowledge(
     project_id: str,
     body: KnowledgeSearchRequest,
     *,
     dependencies: KnowledgeOperationDependencies,
 ) -> dict[str, Any]:
-    """Hybrid search over project knowledge base. F5: member-only."""
+    """Search a project's notes by meaning and words. F5: member-only.
+
+    The engine is the agents' ``kb_search`` (``KnowledgeStore.search_chunks``)
+    with the installation's embedding model from the catalog. Never the
+    environment's: the orchestrator has no ``EMBEDDING_*``, and that service's
+    default is api.openai.com, which would receive the text of every search.
+
+    That engine knows active notes only. Notes that contain the words and are
+    not among its hits, closed ones above all, get up to a quarter of the places.
+    ``mode`` is ``words`` when no embedding model answered, else ``hybrid``.
+    """
+    from orchestrator.services.knowledge_index import build_kb_embedding_service
+    from shared.runtime.knowledge.chunker import embedding_version_for_service
+    from shared.runtime.services.knowledge_store import KnowledgeStore
+
+    query = body.query.strip()
+    if not query:
+        return {"notes": [], "query": body.query, "total": 0, "mode": "words"}
     try:
+        service = await build_kb_embedding_service(
+            dependencies=dependencies.knowledge_index
+        )
+    except Exception as e:
+        dependencies.logger.warning(
+            "Knowledge search in project %s runs by words only: %s", project_id, e
+        )
+        service = None
+    try:
+        found = await KnowledgeStore(
+            db=dependencies.vector_db,
+            embedding_service=_TimedEmbeddings(service) if service else None,
+        ).search_chunks(
+            [uuid.UUID(str(project_id))],
+            query,
+            embedding_version=(
+                embedding_version_for_service(service) if service else None
+            ),
+            match_count=body.limit,
+        )
+        hits = [record.id for record in found]
         async with dependencies.vector_db.acquire() as conn:
-            # Try dense+sparse search if embedding service available
-            embedding = None
-            try:
-                from shared.runtime.services.embedding_service import (
-                    get_embedding_service,
-                )
-
-                svc = get_embedding_service()
-                embedding = await svc.embed(body.query)
-            except Exception:
-                pass  # Fall back to sparse-only search
-
-            if embedding:
-                rows = await conn.fetch(
-                    "SELECT * FROM knowledge_hybrid_search($1, $2::vector, $3, $4)",
-                    body.query,
-                    str(embedding),
-                    project_id,
-                    body.limit,
-                )
-            else:
-                # Sparse-only fallback: tsvector keyword search
-                rows = await conn.fetch(
-                    "SELECT * FROM knowledge_index "
-                    "WHERE project_id = $1 AND search_doc @@ websearch_to_tsquery($2) "
-                    "ORDER BY ts_rank_cd(search_doc, websearch_to_tsquery($2)) DESC "
-                    "LIMIT $3",
-                    project_id,
-                    body.query,
-                    body.limit,
-                )
-
-            notes = []
-            for r in rows:
-                d = _with_shown_type(dict(r))
-                d.pop("embedding", None)
-                d.pop("search_doc", None)
-                notes.append(d)
-
-        return {"notes": notes, "query": body.query, "total": len(notes)}
+            left_out = await conn.fetch(
+                "SELECT id FROM knowledge_index "
+                "WHERE project_id = $1 AND NOT (id = ANY($2::uuid[])) "
+                "AND search_doc @@ websearch_to_tsquery('english', $3) "
+                "ORDER BY ts_rank_cd(search_doc, "
+                "websearch_to_tsquery('english', $3)) DESC, id "
+                "LIMIT $4",
+                project_id,
+                hits,
+                query,
+                max(body.limit // 4, body.limit - len(hits)),
+            )
+            ids = hits[: body.limit - len(left_out)] + [r["id"] for r in left_out]
+            rows = await conn.fetch(
+                "SELECT * FROM knowledge_index WHERE id = ANY($1::uuid[]) "
+                "ORDER BY array_position($1::uuid[], id)",
+                ids,
+            )
+        notes = []
+        for r in rows:
+            d = _with_shown_type(dict(r))
+            d.pop("embedding", None)
+            d.pop("search_doc", None)
+            notes.append(d)
+        return {
+            "notes": notes,
+            "query": body.query,
+            "total": len(notes),
+            "mode": "words" if getattr(found, "lexical_fallback", False) else "hybrid",
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -645,6 +709,10 @@ async def update_knowledge_note(
                 )
                 idx += 1
 
+            updates.append(f"properties = ${idx}::text::jsonb")
+            properties = materialization.get("canonical_properties")
+            params.append(None if properties is None else json.dumps(properties))
+            idx += 1
             updates.append("modified_at = NOW()")
             set_clause = ", ".join(updates)
             projected = await conn.fetchval(

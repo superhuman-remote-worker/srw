@@ -535,6 +535,7 @@ def overlay_live_llm(child_llm: Any, live: Any) -> Any:
         "max_request_image_bytes",
         "max_request_images",
         "served_model",
+        "request_fields",
         "tls_pinned_cert",
     ):
         value = getattr(live, key, None)
@@ -940,6 +941,7 @@ def rebase_context(
     ctx._replan_request = None
     # A child has no live session of its own and never holds its parent's lease.
     ctx._live_session_end = None
+    ctx.live_session_failure = None
     ctx._live_lease = None
     ctx._phase_request_lock = threading.Lock()
     ctx._reply_drain_requested = False

@@ -1,15 +1,12 @@
 import {
   ChangeDetectionStrategy,
   Component,
-  ElementRef,
-  afterRenderEffect,
   computed,
   effect,
   inject,
   input,
   signal,
   untracked,
-  viewChild,
 } from '@angular/core';
 import { TranslocoModule, TranslocoService } from '@jsverse/transloco';
 import { LiveSession, isActiveLiveSession } from '../../core/models/live-session.model';
@@ -17,14 +14,14 @@ import { LiveSessionService, LiveSessionWatch } from '../../core/services/live-s
 import { ApiService } from '../../core/services/api.service';
 import { ViewportService } from '../../core/services/viewport.service';
 import { AppBadgeComponent, BadgeTone } from '../../ui/badge';
-import { AppButtonComponent } from '../../ui/button';
 import { sessionDuration, projectCallTimeline } from './live-session-timeline';
+import { LiveTranscriptComponent } from './live-transcript.component';
 
 @Component({
   selector: 'app-job-live-session-card',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [TranslocoModule, AppBadgeComponent, AppButtonComponent],
+  imports: [TranslocoModule, AppBadgeComponent, LiveTranscriptComponent],
   templateUrl: './job-live-session-card.component.html',
   styleUrl: './job-live-session-card.component.scss',
 })
@@ -35,6 +32,22 @@ export class JobLiveSessionCardComponent {
     const key = `jobs.liveSessions.reason.${reason}`;
     const translated = this.transloco.translate(key);
     return translated === key ? reason : translated;
+  });
+  /** The backup voice had to speak, since when and why. */
+  readonly backup = computed(() => {
+    const backup = this.session().backup;
+    if (!backup) return null;
+    const time = backup.since
+      ? new Date(backup.since).toLocaleTimeString(this.transloco.getActiveLang(), {
+          hour: '2-digit',
+          minute: '2-digit',
+          hourCycle: 'h23',
+        })
+      : '';
+    return {
+      key: `jobs.liveSessions.backup.${backup.since ? 'since' : 'start'}`,
+      params: { name: backup.voice?.name ?? '', reason: backup.reason, time },
+    };
   });
   readonly jobId = input.required<string>();
   readonly initialSession = input.required<LiveSession>();
@@ -50,8 +63,6 @@ export class JobLiveSessionCardComponent {
   readonly terminal = computed(() => !isActiveLiveSession(this.session()));
   readonly now = signal(Date.now());
   readonly duration = computed(() => sessionDuration(this.session(), this.now()));
-  readonly following = signal(true);
-  readonly transcript = viewChild<ElementRef<HTMLElement>>('transcript');
   readonly tone = computed<BadgeTone>(() => {
     switch (this.session().status) {
       case 'active':
@@ -79,7 +90,6 @@ export class JobLiveSessionCardComponent {
       this.identity();
       const watch = untracked(() => this.service.watchSession(this.jobId(), this.initialSession()));
       this.watch.set(watch);
-      this.following.set(true);
       onCleanup(() => watch.destroy());
     });
     effect(() => {
@@ -93,23 +103,6 @@ export class JobLiveSessionCardComponent {
       const timer = setInterval(() => this.now.set(Date.now()), 1000);
       onCleanup(() => clearInterval(timer));
     });
-    afterRenderEffect(() => {
-      this.journal();
-      const target = this.transcript()?.nativeElement;
-      if (target && this.following()) target.scrollTop = target.scrollHeight;
-    });
-  }
-
-  onScroll(): void {
-    const target = this.transcript()?.nativeElement;
-    if (target)
-      this.following.set(target.scrollHeight - target.scrollTop - target.clientHeight < 48);
-  }
-
-  jumpToLatest(): void {
-    this.following.set(true);
-    const target = this.transcript()?.nativeElement;
-    if (target) target.scrollTop = target.scrollHeight;
   }
 }
 

@@ -23,6 +23,8 @@ The mapping follows the vocabulary the Cockpit advertises
 of routes has a ``:read`` scope for GET/HEAD/OPTIONS and a ``:write`` scope for
 everything else — unless the route's effect says otherwise: a GET that mints
 a credential or writes is gated as that write (:data:`READS_THAT_WRITE`).
+One route has a scope of its own, ``live:start``: the page that starts a talk
+needs no right to change jobs, and ``jobs:write`` does not open it.
 Surfaces outside jobs/chat/knowledge need ``admin``, which is also a superset
 of every other scope. Internal agent routes, credential management (SRW API
 keys, MCP tokens, SSH keys — the short-lived SSH attach exchange aside),
@@ -86,6 +88,9 @@ _CATALOG = _Family("jobs:read", ADMIN_SCOPE)
 # POST-shaped reads on manifests: validate and export compute from the request
 # alone, and a preview resolves against stored resources the caller may read.
 _MANIFEST_READ = _Family("jobs:read", "jobs:read")
+# A page's talk on a live automation: one route with a scope of its own, for a
+# server that may do nothing else.
+_LIVE_START = _Family("live:start", "live:start")
 # Apply a manifest, delete a stored resource.
 _RESOURCES_WRITE = _Family("resources:write", "resources:write")
 _ADMIN = _Family(ADMIN_SCOPE, ADMIN_SCOPE)
@@ -191,6 +196,8 @@ _RULES: tuple[_Rule, ...] = (
     # A session's agent, with its runtime-actor credential (personal memory).
     _prefix("/api/session-runtime", _REFUSED),
     _prefix("/api/mail-runtime", _REFUSED),
+    # What a voice can be made of: names of models, as GET /api/models.
+    _exact("/api/live/voice-models", _CATALOG, "GET"),
     # A live connector's public webhook: the provider signs it; no token.
     _prefix("/api/live", _REFUSED),
     # -- Reads that write -----------------------------------------------------
@@ -285,6 +292,7 @@ _RULES: tuple[_Rule, ...] = (
     _prefix(f"{_PROJECT}/run-records", _JOBS),
     _prefix(f"{_PROJECT}/backlog", _JOBS),
     _prefix(f"{_PROJECT}/loop", _JOBS),
+    _exact("/api/automations/{automation_id}/live-sessions", _LIVE_START, "POST"),
     _prefix("/api/automations", _JOBS),
     _prefix("/api/bench", _JOBS),
     _prefix("/api/uploads", _JOBS),

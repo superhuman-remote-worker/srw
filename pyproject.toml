@@ -36,6 +36,7 @@ orchestrator = [
   "database/migrations/*/*.sql",
   "database/queries/*.sql",
   "database/queries/**/*.sql",
+  "services/live/examples/*.yaml",
 ]
 mcp_server = ["templates/*.html"]
 voice_gateway = ["config.example.yaml", "requirements.txt", "asterisk/addon.example.yaml"]
@@ -600,6 +601,16 @@ ignore_imports = [
     "orchestrator.operator_cli.stateless_wake_acceptance -> orchestrator.application",
     "orchestrator.operator_cli.stateless_wake_acceptance -> orchestrator.application.controls",
     "orchestrator.operator_cli.stateless_wake_acceptance -> orchestrator.application.transport",
+]
+
+[[tool.importlinter.contracts]]
+name = "The voice contract uses the standard library only"
+# The voice gateway's image carries shared.live_voice and nothing else of shared.
+type = "forbidden"
+source_modules = ["shared.live_voice"]
+forbidden_modules = [
+  "agent", "orchestrator", "mcp_server", "vm_controller", "voice_gateway",
+  "aiohttp", "httpx", "jsonschema", "pydantic", "yaml",
 ]
 
 [[tool.importlinter.contracts]]

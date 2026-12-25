@@ -1,12 +1,13 @@
 """The three OpenAI-compatible stages as Pipecat services; knowledge-base/knowledge/features/local_voice_gateway.md §4.3.
 
-- ``TranscriptionSTT``: one ``/audio/transcriptions`` request per stretch of
+- ``TranscriptionSTT``: one request in the stage's format per stretch of
   caller speech (Pipecat segments it by VAD), JSON response.
 - ``VoiceLLM``: Pipecat's OpenAI chat service with the profile's
   ``extra_body`` (e.g. thinking off) and note-role mapping.
-- ``SpeechTTS``: one streamed ``/audio/speech`` request per sentence, PCM or
-  WAV at any rate, resampled to 16 kHz. ``SpokenTextAggregator`` cuts the
-  reply into those sentences; a long first sentence starts at a clause.
+- ``SpeechTTS``: one streamed request per sentence in the stage's format
+  (``formats.speech_request``), PCM or WAV at any rate, resampled to 16 kHz.
+  ``SpokenTextAggregator`` cuts the reply into those sentences; a long first
+  sentence starts at a clause.
   Short texts that recur (the filler, the greeting, the holding phrases the
   rules prescribe) are kept in ``PHRASES``, in memory, and replayed at once.
 
@@ -15,23 +16,42 @@ Nothing here logs what was said; errors carry status codes only.
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import json
+import logging
 import re
+import secrets
 import struct
 import time
+import uuid
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+)
+from contextlib import aclosing
+from dataclasses import dataclass, field, fields
 
 import aiohttp
+import openai
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
-    ErrorFrame,
     Frame,
+    FunctionCallFromLLM,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
+    TTSSpeakFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.settings import STTSettings, TTSSettings
 from pipecat.services.stt_service import SegmentedSTTService
@@ -44,10 +64,46 @@ from pipecat.utils.text.simple_text_aggregator import (
 from pipecat.utils.time import time_now_iso8601
 
 from voice_gateway.engines.cascade.clauses import clause_end
-from voice_gateway.engines.cascade.prompt import HANDED_ON
-from voice_gateway.engines.cascade.settings import LlmSettings, SttSettings, TtsSettings
+from voice_gateway.engines.cascade.failures import (
+    CUT_OFF,
+    EMPTY,
+    ERROR,
+    ERROR_BYTES,
+    NO_ANSWER,
+    NOT_AUDIO,
+    NOT_REACHED,
+    UNREADABLE,
+    StageFailure,
+    codes,
+    is_permanent,
+    is_text,
+    refused,
+)
+from voice_gateway.engines.cascade.formats import (
+    chat_params,
+    left_out,
+    speech_request,
+    transcription_request,
+)
+from voice_gateway.engines.cascade.prompt import (
+    DELEGATE_TOOL,
+    HANDED_ON,
+    delegate_schema,
+)
+from voice_gateway.engines.cascade.settings import (
+    LlmSettings,
+    Stage,
+    SttSettings,
+    TtsSettings,
+    answer_tokens,
+)
 from voice_gateway.engines.cascade.timings import Timings
+from voice_gateway.engines.cascade.transport import MS_PER_CHAR, heard_prefix
+from voice_gateway.engines.cascade.window import Window, characters
 from voice_gateway.interfaces import SAMPLE_RATE
+
+# Settings and statuses only, like the rest of the gateway.
+logger = logging.getLogger(__name__)
 
 #: Whisper's best-known German inventions on silence and noise. A stretch
 #: that transcribes to exactly one of these was not speech.
@@ -68,12 +124,46 @@ WHISPER_PHANTOMS = frozenset(
 )
 
 
-def _headers(key: str | None) -> dict:
-    return {"Authorization": f"Bearer {key}"} if key else {}
+#: For the requests of the recognition and the voice.
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=60, sock_connect=5, sock_read=20)
+#: Models whose missing settings the log already named.
+_named: set[tuple[str, str]] = set()
+
+
+def _told(stage: Stage) -> Stage:
+    """The stage; the log names, once, what its model is not sent."""
+    for name in left_out(stage):
+        if (stage.model, name) not in _named:
+            _named.add((stage.model, name))
+            logger.warning("%s takes no %s: not sent", stage.model, name)
+    return stage
+
+
+async def _refused(stage: str, response: aiohttp.ClientResponse) -> StageFailure:
+    """The failure of an error answer; its text is read for a code only, and
+    the status counts without it."""
+    body = b""
+    try:
+        async with asyncio.timeout(1):
+            async for piece in response.content.iter_chunked(ERROR_BYTES):
+                body += piece
+                if len(body) >= ERROR_BYTES:
+                    break
+    except (aiohttp.ClientError, OSError):
+        pass
+    return refused(stage, response.status, body)
+
+
+def _lost(stage: str, exc: Exception, answered: bool) -> StageFailure:
+    """The failure of a request whose connection or time ran out."""
+    kind = CUT_OFF if answered else NOT_REACHED
+    if isinstance(exc, TimeoutError):
+        kind = NO_ANSWER
+    return StageFailure(stage, kind, cause=exc)
 
 
 class TranscriptionSTT(SegmentedSTTService):
-    """Per-stretch transcription over ``POST {base_url}/audio/transcriptions``."""
+    """One request per stretch of speech, in the stage's format (``api``)."""
 
     def __init__(
         self,
@@ -82,6 +172,9 @@ class TranscriptionSTT(SegmentedSTTService):
         language: str,
         http: aiohttp.ClientSession,
         timings: Timings,
+        on_failure: Callable[[StageFailure], Awaitable[None]],
+        on_answer: Callable[[str], None],
+        on_silence: Callable[[], Awaitable[None]],
         **kwargs,
     ):
         super().__init__(
@@ -90,42 +183,59 @@ class TranscriptionSTT(SegmentedSTTService):
             settings=STTSettings(model=settings.model, language=None),
             **kwargs,
         )
-        self._stage = settings
+        self._stage = _told(settings)
         self._language = language
         self._http = http
         self._timings = timings
+        self._on_failure = on_failure
+        self._on_answer = on_answer
+        self._on_silence = on_silence
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
-        form = aiohttp.FormData()
-        form.add_field("file", audio, filename="speech.wav", content_type="audio/wav")
-        form.add_field("model", self._stage.model)
-        form.add_field("language", self._language)
-        form.add_field("response_format", "json")
-        form.add_field("temperature", "0")
-        if self._stage.prompt:
-            form.add_field("prompt", self._stage.prompt)
-        for key, value in self._stage.extra_body.items():
-            form.add_field(key, str(value))
         started = time.monotonic()
         try:
-            async with self._http.post(
-                self._stage.base_url + "/audio/transcriptions",
-                data=form,
-                headers=_headers(self._stage.api_key),
-            ) as response:
-                if response.status != 200:
-                    yield ErrorFrame(error=f"STT answered {response.status}")
-                    return
-                body = await response.json(content_type=None)
-        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            yield ErrorFrame(error=f"STT request failed: {type(exc).__name__}")
+            text = await self._transcribed(audio)
+        except StageFailure as failure:
+            await self._on_failure(failure)
             return
+        self._on_answer("stt")
         self._timings.stt((time.monotonic() - started) * 1000)
-        text = body.get("text", "") if isinstance(body, dict) else ""
-        text = cut_loop(" ".join(str(text).split()))
+        text = cut_loop(" ".join(text.split()))
         if not text or text.lower().rstrip(".!") in WHISPER_PHANTOMS:
+            await self._on_silence()
             return
         yield TranscriptionFrame(text, "", time_now_iso8601())
+
+    async def _transcribed(self, audio: bytes) -> str:
+        """What was said, "" for no speech; ``StageFailure`` if the server
+        did not say."""
+        request = transcription_request(self._stage, language=self._language)
+        form = aiohttp.FormData()
+        form.add_field("file", audio, filename="speech.wav", content_type="audio/wav")
+        for name, value in request.form:
+            form.add_field(name, value)
+        answered = False
+        try:
+            async with (
+                asyncio.timeout(self._stage.timeout_secs),
+                self._http.post(
+                    request.url,
+                    data=form,
+                    headers=request.headers,
+                    allow_redirects=request.redirects,
+                ) as response,
+            ):
+                answered = True
+                if response.status != 200:
+                    raise await _refused("stt", response)
+                body = await response.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            raise _lost("stt", exc, answered) from None
+        except ValueError as exc:
+            raise StageFailure("stt", UNREADABLE, cause=exc) from None
+        if not isinstance(body, dict) or "text" not in body:
+            raise StageFailure("stt", UNREADABLE)
+        return str(body["text"] or "")
 
 
 #: Digits and number words. A phone number or a postcode says "fünf fünf
@@ -190,13 +300,46 @@ class _MarkupLoop(Exception):
     """A reply that only repeats special-token markup."""
 
 
+#: Pauses before the talking model is asked again, and the statuses after
+#: which it is. The client would do the same, but also for a spent balance,
+#: and a request out of time would not tell the status any more.
+_RETRY_SECS = (0.5, 1.0)
+_TRY_AGAIN = frozenset({408, 409, 429, *range(500, 600)})
+
+
+def _llm_failure(exc: Exception, answered: bool) -> StageFailure:
+    """What the client raised, without its text."""
+    if isinstance(exc, StageFailure):
+        return exc
+    if isinstance(exc, openai.APIStatusError):
+        return refused("llm", exc.status_code, exc.body)
+    if isinstance(exc, TimeoutError | openai.APITimeoutError):
+        return StageFailure("llm", NO_ANSWER, cause=exc)
+    if isinstance(exc, openai.APIConnectionError):
+        return StageFailure("llm", CUT_OFF if answered else NOT_REACHED, cause=exc)
+    if isinstance(exc, openai.APIError):  # an error inside the stream
+        return StageFailure(
+            "llm",
+            ERROR,
+            permanent=is_permanent(exc.body),
+            cause=exc,
+            codes=codes(exc.body),
+        )
+    if isinstance(exc, ValueError):
+        return StageFailure("llm", UNREADABLE, cause=exc)
+    return StageFailure("llm", CUT_OFF if answered else NOT_REACHED, cause=exc)
+
+
 class VoiceLLM(OpenAILLMService):
     """Streaming chat completions with the delegate tool, thinking off.
 
     ``prepare`` sees the context before each request; returning False skips
     the request (the engine's bookkeeping, see ``engine.CascadeEngine``).
     ``on_reply(spoke, called)`` hears how each request that ran to its end
-    went (not one an interruption cancelled)."""
+    went (not one an interruption cancelled), ``on_failure`` how one failed.
+
+    Whatever goes wrong ends here: Pipecat would log the provider's own text
+    and, for some statuses, stop using the server for the rest of the call."""
 
     def __init__(
         self,
@@ -204,8 +347,10 @@ class VoiceLLM(OpenAILLMService):
         *,
         system: str,
         timings: Timings,
-        prepare: Callable[[object], bool] | None = None,
-        on_reply: Callable[[bool, bool], None] | None = None,
+        prepare: Callable[[object], bool],
+        on_reply: Callable[[bool, bool], Awaitable[None]],
+        on_failure: Callable[[StageFailure], Awaitable[None]],
+        forgotten: Callable[[str], str | None] = lambda said: None,
         **kwargs,
     ):
         super().__init__(
@@ -214,18 +359,29 @@ class VoiceLLM(OpenAILLMService):
             settings=OpenAILLMService.Settings(
                 model=settings.model,
                 system_instruction=system,
-                temperature=settings.temperature,
-                max_tokens=settings.max_tokens,
             ),
             **kwargs,
         )
-        self._stage = settings
+        self._client.max_retries = 0  # ``get_chat_completions`` asks again
+        self._stage = _told(settings)
         self._timings = timings
         self._prepare = prepare
         self._on_reply = on_reply
+        #: The request a reply without a call should have handed on.
+        self._forgotten = forgotten
+        self._on_failure = on_failure
+        #: Of the response in flight: whether its server answered, whether a
+        #: chunk held a choice, and why it finished.
+        self._answered = False
+        self._chosen = False
+        self._finish: str | None = None
+        #: Whether the last reply used up its tokens without a word or a call.
+        self.ran_out = False
         self._first_token = False
-        #: Whether the response in flight said anything before a tool call.
+        #: Whether the response in flight said anything before a tool call,
+        #: and what.
         self.spoke = False
+        self.said = ""
         #: Whether the response in flight called a tool.
         self.called = False
         #: Whether a request is in flight.
@@ -235,6 +391,30 @@ class VoiceLLM(OpenAILLMService):
         self.started = 0
         self._held = ""
         self._markup = 0
+        window = settings.context_window
+        self._window = window and Window(window, answer_tokens(settings))
+        #: Characters of the last request, to be set against its tokens.
+        self._asked = 0
+
+    async def close(self) -> None:
+        """Its connections, and with them the key in their headers."""
+        await self._client.close()
+
+    def shorten(self, context, open_calls: Collection[str]) -> int:
+        """Leave out the oldest turns of a talk that outgrows the model's
+        window; how many messages went."""
+        if not self._window:
+            return 0
+        self._compose_system_instruction()
+        fixed = characters(self._settings.system_instruction) + characters(
+            delegate_schema()
+        )
+        before = context.messages
+        messages = self._window.cut(before, fixed, open_calls)
+        if messages is None:
+            return 0
+        context.set_messages(messages)
+        return len(before) - len(messages)
 
     async def prewarm(self, context) -> None:
         """One 1-token completion over the call's fixed prefix; the server's
@@ -246,43 +426,114 @@ class VoiceLLM(OpenAILLMService):
             convert_developer_to_user=not self.supports_developer_role,
         )
         params = self.build_chat_completion_params(params)
+        asked = self._asked
         params.pop("stream_options", None)
-        params.pop("max_completion_tokens", None)
-        params.update(stream=False, max_tokens=1)
+        params.update({"stream": False, self._stage.max_tokens_field: 1})
         try:
-            await self._client.chat.completions.create(**params)
-        except Exception:  # noqa: BLE001 - a cold cache only costs latency
-            pass
+            answer = await self._client.chat.completions.create(**params)
+            self._counted(asked, answer.usage)
+        except Exception as exc:  # noqa: BLE001 - a cold cache only costs latency
+            failure = _llm_failure(exc, False)
+            # A refused key: no use to wait for the caller's first words. What
+            # was wrong with this one request may be its one token or that it
+            # is no stream, so it says nothing about a turn.
+            if failure.permanent and failure.status not in (400, 422):
+                await self._on_failure(failure)
 
     def build_chat_completion_params(self, params_from_context) -> dict:
         params = super().build_chat_completion_params(params_from_context)
         params["messages"] = note_messages(params["messages"], self._stage.note_role)
-        if self._stage.extra_body:
-            params["extra_body"] = {
-                **params.get("extra_body", {}),
-                **self._stage.extra_body,
-            }
-        return params
+        self._asked = characters(params["messages"]) + characters(params.get("tools"))
+        return chat_params(self._stage, params)
+
+    def _counted(self, asked: int, usage) -> None:
+        if self._window and usage is not None:
+            self._window.counted(asked, usage.prompt_tokens)
 
     async def _process_context(self, context):
-        self.spoke = False
+        self.spoke, self.said = False, ""
         self.called = False
         self._first_token = False
         self._held = ""  # a lone "<" at a reply's end is no speech either
         self._markup = 0
-        if self._prepare is not None and not self._prepare(context):
+        self._answered = self._chosen = False
+        self._finish = None
+        if not self._prepare(context):
             return
         self.generating = True
         self.started += 1
         self._timings.llm_started()
+        failure = None
         try:
             await super()._process_context(context)
+            if not self._chosen:
+                failure = StageFailure("llm", EMPTY)
         except _MarkupLoop:
             pass  # what was speakable went out already
+        except Exception as exc:  # noqa: BLE001 - see the class
+            failure = _llm_failure(exc, self._answered)
         finally:
             self.generating = False
-        if self._on_reply is not None:
-            self._on_reply(self.spoke, self.called)
+        if failure is not None:
+            await self._on_failure(failure)
+            return
+        if not self.called and (request := self._forgotten(self.said)):
+            await self._call_for_the_model(context, request)
+        self.ran_out = self._finish == "length" and not (self.spoke or self.called)
+        await self._on_reply(self.spoke, self.called)
+
+    async def _call_for_the_model(self, context, request: str) -> None:
+        """The call its reply lacks, at the place where the model's would come:
+        from here on nothing tells the two apart."""
+        # Nine letters and digits: the form Mistral's models insist on.
+        call = FunctionCallFromLLM(
+            context=context,
+            tool_call_id=uuid.uuid4().hex[:9],
+            function_name=DELEGATE_TOOL,
+            arguments={"request": request},
+        )
+        await self.run_function_calls([call])
+
+    async def get_chat_completions(self, context):
+        """The reply's chunks, each within the stage's time. A server that is
+        busy or fails before its answer is asked again while there is time."""
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + self._stage.timeout_secs
+        waits, failure = list(_RETRY_SECS), None
+        while True:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    stream = await super().get_chat_completions(context)
+                break
+            except (openai.APIError, TimeoutError) as exc:
+                late = failure is not None and isinstance(exc, TimeoutError)
+                failure = failure if late else _llm_failure(exc, False)
+                again = failure.status is None or failure.status in _TRY_AGAIN
+                if late or failure.permanent or not again or not waits:
+                    raise failure from None
+                if clock() + waits[0] >= deadline:
+                    raise failure from None
+                await asyncio.sleep(waits.pop(0))
+        self._answered = True
+        return self._in_time(stream, deadline)
+
+    async def _in_time(self, stream, deadline: float):
+        chunks = aiter(stream)
+        try:
+            while True:
+                async with asyncio.timeout_at(deadline):
+                    chunk = await anext(chunks, None)
+                if chunk is None:
+                    return
+                deadline = asyncio.get_running_loop().time() + self._stage.timeout_secs
+                self._counted(self._asked, chunk.usage)
+                if chunk.choices:
+                    self._chosen = True
+                    self._finish = chunk.choices[0].finish_reason or self._finish
+                yield chunk
+        finally:
+            await chunks.aclose()
+            await stream.close()
 
     def _token(self):
         if not self._first_token:
@@ -302,6 +553,7 @@ class VoiceLLM(OpenAILLMService):
             return
         if text.strip():
             self.spoke = True
+        self.said += text
         await super()._push_llm_text(text)
 
     async def run_function_calls(self, function_calls):
@@ -497,6 +749,25 @@ class SpokenTextAggregator(SimpleTextAggregator):
         await super().reset()
 
 
+#: Lets two keys be told apart in this process and says nothing outside it.
+_FINGERPRINT_KEY = secrets.token_bytes(32)
+
+
+def voice_identity(stage: TtsSettings, voice: str, language: str) -> str:
+    """Everything that decides how a text sounds: the whole stage, so that no
+    setting is forgotten, with the voice this call uses. Of the API key it
+    holds a fingerprint (another account may have another voice behind the
+    same name)."""
+    parts = {f.name: getattr(stage, f.name) for f in fields(stage)}
+    key = (parts.pop("api_key") or "").encode()
+    parts |= {
+        "key": hmac.digest(_FINGERPRINT_KEY, key, "sha256").hex(),
+        "voice": voice,
+        "language": language,
+    }
+    return json.dumps(parts, sort_keys=True, default=repr)
+
+
 class PhraseCache:
     """Synthesised audio of short texts, shared by the process's calls.
 
@@ -504,45 +775,68 @@ class PhraseCache:
     llama.cpp takes about a second for "Einen Moment, ich schaue nach.")
     makes the caller wait for every piece; the filler, the greeting and the
     holding phrases the rules prescribe recur in every call, so the second
-    time they play at once. The voice's own speech, in memory only (A5), and
-    never the caller's.
+    time they play at once. Only sentences known beforehand are kept, in
+    memory only (A5): never what the LLM said in a talk, and never the
+    caller's voice.
+
+    A key is the voice (``voice_identity``) and the text. Each voice has its
+    own number of sentences, so a busy one pushes out only its own. A second
+    of sound is 32 KB: about 75 KB for a sentence and 0.8 MB for all of a
+    profile's own. When all voices together are over ``max_bytes``, the one
+    that spoke longest ago gives up its oldest sentences first.
     """
 
-    def __init__(self, max_entries: int = 64, max_chars: int = 80):
-        self.max_entries = max_entries
+    def __init__(
+        self,
+        max_per_voice: int = 64,
+        max_chars: int = 80,
+        max_bytes: int = 64 * 1024 * 1024,
+    ):
+        self.max_per_voice = max_per_voice
         self.max_chars = max_chars
-        self._entries: OrderedDict[tuple, bytes] = OrderedDict()
+        self.max_bytes = max_bytes
+        #: Bytes of sound in it.
+        self.size = 0
+        #: Per voice its sentences; both with the last used at the end.
+        self._voices: OrderedDict[str, OrderedDict[str, bytes]] = OrderedDict()
 
-    def key(self, stage: TtsSettings, voice: str, text: str) -> tuple | None:
-        if not stage.cache_phrases or len(text) > self.max_chars:
+    def get(self, key: tuple[str, str] | None) -> bytes | None:
+        voice, text = key or ("", "")
+        sentences = self._voices.get(voice, {})
+        if text not in sentences:
             return None
-        extra = tuple(sorted((k, repr(v)) for k, v in stage.extra_body.items()))
-        # The LLM's "Einen Moment, ich schaue nach.\n" is the filler too.
-        return (
-            stage.base_url,
-            stage.model,
-            voice,
-            stage.speed,
-            extra,
-            " ".join(text.split()),
-        )
+        self._voices.move_to_end(voice)
+        sentences.move_to_end(text)
+        return sentences[text]
 
-    def get(self, key: tuple | None) -> bytes | None:
-        if key is None or key not in self._entries:
-            return None
-        self._entries.move_to_end(key)
-        return self._entries[key]
-
-    def put(self, key: tuple | None, pcm: bytes) -> None:
-        if key is None or not pcm:
+    def put(self, key: tuple[str, str] | None, pcm: bytes) -> None:
+        if key is None or not pcm or len(pcm) > self.max_bytes:
             return
-        self._entries[key] = pcm
-        self._entries.move_to_end(key)
-        while len(self._entries) > self.max_entries:
-            self._entries.popitem(last=False)
+        voice, text = key
+        sentences = self._voices.setdefault(voice, OrderedDict())
+        self._voices.move_to_end(voice)
+        self.size += len(pcm) - len(sentences.pop(text, b""))
+        sentences[text] = pcm
+        if len(sentences) > self.max_per_voice:
+            self._drop_oldest(voice)
+        while self.size > self.max_bytes:
+            self._drop_oldest(next(iter(self._voices)))
+
+    def _drop_oldest(self, voice: str) -> None:
+        sentences = self._voices[voice]
+        _, pcm = sentences.popitem(last=False)
+        self.size -= len(pcm)
+        if not sentences:
+            del self._voices[voice]
 
     def clear(self) -> None:
-        self._entries.clear()
+        self._voices.clear()
+        self.size = 0
+
+
+def _same(text: str) -> str:
+    """The LLM's "Einen Moment, ich schaue nach.\\n" is the filler too."""
+    return " ".join(text.split())
 
 
 PHRASES = PhraseCache()
@@ -550,8 +844,45 @@ PHRASES = PhraseCache()
 _REPLAY_BYTES = SAMPLE_RATE * 2 // 10
 
 
+@dataclass
+class Utterance:
+    """Sentences that belong together: a reply, or words said on the voice's
+    own. When one gets no sound, the rest is not said either."""
+
+    #: The sentences, for words that are said as they are.
+    sentences: list[str] = field(default_factory=list)
+    #: What a failure means: the unsaid sentences are due again.
+    again: bool = False
+    #: Nobody misses it (the filler, a holding phrase).
+    spare: bool = False
+    #: How many of the sentences came to the TTS, and how many had sound.
+    asked: int = 0
+    said: int = 0
+    failed: bool = False
+    #: Whether the sentence that failed had begun to sound.
+    broken: bool = False
+    #: Whether the server gave a whole sentence of it, and whether it gave
+    #: none for one.
+    served: bool = False
+    silent: bool = False
+
+
+#: The utterance a ``TTSSpeakFrame`` belongs to, in its metadata.
+UTTERANCE = "utterance"
+
+
+def speak(utterance: Utterance, *, append_to_context: bool = True) -> list[Frame]:
+    """The frames that say an utterance's sentences, one TTS request each."""
+    frames = []
+    for sentence in utterance.sentences:
+        frame = TTSSpeakFrame(sentence, append_to_context=append_to_context)
+        frame.metadata[UTTERANCE] = utterance
+        frames.append(frame)
+    return frames
+
+
 class SpeechTTS(TTSService):
-    """One streamed ``POST {base_url}/audio/speech`` per sentence."""
+    """One streamed request per sentence, in the stage's format (``api``)."""
 
     def __init__(
         self,
@@ -561,6 +892,9 @@ class SpeechTTS(TTSService):
         language: str,
         http: aiohttp.ClientSession,
         timings: Timings,
+        phrases: set[str],
+        on_failure: Callable[[StageFailure, Utterance | None], Awaitable[None]],
+        on_answer: Callable[[str], None],
         **kwargs,
     ):
         # One context per sentence, so each sentence's length is known for
@@ -580,16 +914,33 @@ class SpeechTTS(TTSService):
         self._text_aggregator = SpokenTextAggregator(
             clause_chars=settings.clause_chars, language=language
         )
-        self._stage = settings
+        self._stage = _told(settings)
         self._voice = voice
+        self._language = language
         self._http = http
         self._timings = timings
+        self._on_failure = on_failure
+        self._on_answer = on_answer
+        self._utterance = Utterance()
+        self._identity = voice_identity(settings, voice, language)
+        #: The sentences whose sound may be kept for other calls; the engine
+        #: adds the greeting when it comes.
+        self._phrases = phrases
+        #: Sentences this call prepared for the case that a stage fails, kept
+        #: whatever the phrase cache does.
+        self._prepared: dict[str, bytes] = {}
         #: Milliseconds of audio per TTS context, for "what was heard" maths.
         self.durations: dict[str, float] = {}
+        #: Those whose sound broke off: how long it is does not say how long
+        #: the sentence would have been.
+        self._broken: set[str] = set()
         self._sentence_context: str | None = None
 
     def sentence_ms(self, context_id: str | None) -> float | None:
-        return self.durations.get(context_id) if context_id else None
+        """How long the whole sentence sounds, None while nobody knows."""
+        if context_id is None or context_id in self._broken:
+            return None
+        return self.durations.get(context_id)
 
     async def _push_tts_frames(self, src_frame, *args, **kwargs):
         """One sentence's request, then its context is closed at once.
@@ -610,14 +961,49 @@ class SpeechTTS(TTSService):
                 )
             await self.remove_audio_context(context_id)
 
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Follow which utterance is being said, and tell how it went."""
+        if isinstance(frame, LLMFullResponseStartFrame):
+            self._utterance = Utterance()
+        if not isinstance(frame, TTSSpeakFrame):
+            await super().process_frame(frame, direction)
+            if isinstance(frame, LLMFullResponseEndFrame):
+                await self._said(self._utterance)
+            return
+        reply = self._utterance
+        self._utterance = frame.metadata.get(UTTERANCE) or Utterance([frame.text])
+        try:
+            await super().process_frame(frame, direction)
+            self._utterance.asked += 1
+            if self._utterance.asked == len(self._utterance.sentences):
+                await self._said(self._utterance)
+        finally:
+            self._utterance = reply
+
+    async def _said(self, utterance: Utterance) -> None:
+        """An utterance came to its end. One sentence without sound is
+        nothing (a lone dash has none), all of them are a failure."""
+        if utterance.failed:
+            return
+        if utterance.silent and not utterance.said:
+            await self._fail(StageFailure("tts", EMPTY))
+        elif utterance.served:
+            self._on_answer("tts")
+
+    async def _fail(self, failure: StageFailure) -> None:
+        self._utterance.failed = True
+        await self._on_failure(failure, self._utterance)
+
     async def run_tts(
         self, text: str, context_id: str
     ) -> AsyncGenerator[Frame | None, None]:
-        body = self._body(text)
         self._sentence_context = context_id
+        utterance = self._utterance
+        if utterance.failed:
+            return
         self._timings.tts_requested()
-        key = PHRASES.key(self._stage, self._voice, text)
-        cached = PHRASES.get(key)
+        key = self._key(text)
+        cached = self._prepared.get(_same(text)) or PHRASES.get(key)
         if cached is not None:
             self._timings.tts_first_audio(0)
             await self.stop_ttfb_metrics()
@@ -629,35 +1015,14 @@ class SpeechTTS(TTSService):
                     context_id=context_id,
                 )
             self.durations[context_id] = len(cached) / (SAMPLE_RATE * 2 / 1000)
+            utterance.said += 1
             return
         started = time.monotonic()
-        resampler = create_stream_resampler()
-        wav = _WavStream() if self._stage.response_format == "wav" else None
-        rate = self._stage.sample_rate
-        carry = b""
         produced = 0
         kept = bytearray() if key is not None else None
         try:
-            async with self._http.post(
-                self._stage.base_url + "/audio/speech",
-                json=body,
-                headers=_headers(self._stage.api_key),
-            ) as response:
-                if response.status != 200:
-                    yield ErrorFrame(error=f"TTS answered {response.status}")
-                    return
-                async for chunk in response.content.iter_chunked(4096):
-                    if wav is not None:
-                        chunk = wav.feed(chunk)
-                        rate = wav.rate or rate
-                    chunk = carry + chunk
-                    usable = len(chunk) - len(chunk) % 2
-                    chunk, carry = chunk[:usable], chunk[usable:]
-                    if not chunk:
-                        continue
-                    pcm = await resampler.resample(chunk, rate, SAMPLE_RATE)
-                    if not pcm:
-                        continue
+            async with aclosing(self._sound(text)) as sound:
+                async for pcm in sound:
                     if not produced:
                         self._timings.tts_first_audio(
                             (time.monotonic() - started) * 1000
@@ -667,68 +1032,146 @@ class SpeechTTS(TTSService):
                     if kept is not None:
                         kept += pcm
                     yield TTSAudioRawFrame(pcm, SAMPLE_RATE, 1, context_id=context_id)
-                tail = await resampler.flush()
-                if tail:
-                    produced += len(tail)
-                    if kept is not None:
-                        kept += tail
-                    yield TTSAudioRawFrame(tail, SAMPLE_RATE, 1, context_id=context_id)
-                # Only a whole answer (a barge-in cancels this generator first).
-                if kept is not None:
-                    PHRASES.put(key, bytes(kept))
-        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            yield ErrorFrame(error=f"TTS request failed: {type(exc).__name__}")
+            utterance.served = True
+            if produced:
+                utterance.said += 1
+            else:
+                utterance.silent = True
+            # Only a whole answer (a barge-in cancels this generator first).
+            if kept is not None:
+                PHRASES.put(key, bytes(kept))
+        except StageFailure as failure:
+            utterance.broken = produced > 0
+            self._broken.add(context_id)
+            await self._fail(failure)
         finally:
             self.durations[context_id] = produced / (SAMPLE_RATE * 2 / 1000)
+
+    async def _sound(self, text: str) -> AsyncGenerator[bytes, None]:
+        """One sentence as the server sends it, PCM at the gateway's rate;
+        ``StageFailure`` when that is not a whole answer of sound."""
+        clock = asyncio.get_running_loop().time
+        resampler = create_stream_resampler()
+        wav = _WavStream() if self._stage.response_format == "wav" else None
+        rate, carry, first = self._stage.sample_rate, b"", True
+        response = None
+        deadline = clock() + self._stage.timeout_secs
+        try:
+            async with asyncio.timeout_at(deadline):
+                response = await self._request(text)
+                if response.status != 200:
+                    raise await _refused("tts", response)
+            chunks = response.content.iter_chunked(4096)
+            while True:
+                async with asyncio.timeout_at(deadline):
+                    chunk = await anext(chunks, None)
+                if chunk is None:
+                    break
+                deadline = clock() + self._stage.timeout_secs
+                if first and is_text(response.content_type, chunk):
+                    raise StageFailure("tts", NOT_AUDIO)
+                first = False
+                if wav is not None:
+                    chunk = wav.feed(chunk)
+                    rate = wav.rate or rate
+                chunk = carry + chunk
+                usable = len(chunk) - len(chunk) % 2
+                chunk, carry = chunk[:usable], chunk[usable:]
+                if chunk and (
+                    pcm := await resampler.resample(chunk, rate, SAMPLE_RATE)
+                ):
+                    yield pcm
+            if tail := await resampler.flush():
+                yield tail
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            raise _lost("tts", exc, response is not None) from None
+        except ValueError as exc:  # not the WAV that was asked for
+            raise StageFailure("tts", NOT_AUDIO, cause=exc) from None
+        finally:
+            if response is not None:
+                response.release()
+
+    def _key(self, text: str) -> tuple[str, str] | None:
+        """Where the phrase cache has this text, None if it is not kept."""
+        text = _same(text)
+        if (
+            not self._stage.cache_phrases
+            or text not in self._phrases
+            or len(text) > PHRASES.max_chars
+        ):
+            return None
+        return (self._identity, text)
 
     def uncached(self, texts) -> list[str]:
         """The texts the phrase cache would keep and does not have yet."""
         out = []
         for text in texts:
-            key = PHRASES.key(self._stage, self._voice, text)
+            key = self._key(text)
             if key is not None and PHRASES.get(key) is None:
                 out.append(text)
         return out
 
     async def prewarm(self, texts) -> None:
         """Synthesise phrases into the cache without playing them."""
-        for text in texts:
-            key = PHRASES.key(self._stage, self._voice, text)
-            if key is None or PHRASES.get(key) is not None:
-                continue
-            resampler = create_stream_resampler()
-            wav = _WavStream() if self._stage.response_format == "wav" else None
-            rate, carry, kept = self._stage.sample_rate, b"", bytearray()
-            try:
-                async with self._http.post(
-                    self._stage.base_url + "/audio/speech",
-                    json=self._body(text),
-                    headers=_headers(self._stage.api_key),
-                ) as response:
-                    if response.status != 200:
-                        continue
-                    async for chunk in response.content.iter_chunked(4096):
-                        if wav is not None:
-                            chunk = wav.feed(chunk)
-                            rate = wav.rate or rate
-                        chunk = carry + chunk
-                        usable = len(chunk) - len(chunk) % 2
-                        chunk, carry = chunk[:usable], chunk[usable:]
-                        if chunk:
-                            kept += await resampler.resample(chunk, rate, SAMPLE_RATE)
-                    kept += await resampler.flush()
-            except (aiohttp.ClientError, TimeoutError, ValueError):
-                continue  # a cold phrase only costs latency
-            PHRASES.put(key, bytes(kept))
+        for text in self.uncached(texts):
+            if (pcm := await self._made(text)) is not None:
+                PHRASES.put(self._key(text), pcm)
 
-    def _body(self, text: str) -> dict:
-        body = {
-            "model": self._stage.model,
-            "input": text,
-            "voice": self._voice,
-            "response_format": self._stage.response_format,
-            **self._stage.extra_body,
-        }
-        if self._stage.speed is not None:
-            body["speed"] = self._stage.speed
-        return body
+    def has(self, texts) -> bool:
+        """Whether this call holds the sound of all these sentences itself
+        (``prepare``)."""
+        return all(_same(text) in self._prepared for text in texts)
+
+    def recall(self, texts) -> bool:
+        """Take the sentences the phrase cache has for this call; ``has``."""
+        for text in texts:
+            pcm = PHRASES.get(self._key(text))
+            if pcm is not None:
+                self._prepared.setdefault(_same(text), pcm)
+        return self.has(texts)
+
+    async def prepare(self, texts) -> None:
+        """Synthesise sentences this call may need when its voice is gone."""
+        self.recall(texts)
+        for text in texts:
+            if self.has([text]) or not (pcm := await self._made(text)):
+                continue
+            self._prepared[_same(text)] = pcm
+            PHRASES.put(self._key(text), pcm)
+
+    async def _made(self, text: str) -> bytes | None:
+        """A sentence's sound, or None: a cold phrase only costs latency. A
+        failure no second try can help is told at once."""
+        try:
+            async with aclosing(self._sound(text)) as sound:
+                return b"".join([piece async for piece in sound])
+        except StageFailure as failure:
+            if failure.permanent:
+                await self._on_failure(failure, None)
+            return None
+
+    async def append_to_audio_context(self, context_id: str, frame) -> None:
+        """What a failure left unsaid does not count as said: of a sentence
+        that broke off only what its sound was long enough for."""
+        if isinstance(frame, TTSTextFrame) and self._utterance.failed:
+            heard_ms = self.durations.get(context_id, 0)
+            whole_ms = max(1, len(frame.text)) * MS_PER_CHAR
+            part = heard_prefix(frame.text, heard_ms / whole_ms)
+            if part:
+                frame.text = f"{part} …"
+            else:
+                frame.append_to_context = False
+        await super().append_to_audio_context(context_id, frame)
+
+    def _request(self, text: str):
+        """The streamed request for one sentence, to be entered."""
+        request = speech_request(
+            self._stage, voice=self._voice, language=self._language, text=text
+        )
+        return self._http.post(
+            request.url,
+            params=request.params,
+            json=request.json,
+            headers=request.headers,
+            allow_redirects=request.redirects,
+        )

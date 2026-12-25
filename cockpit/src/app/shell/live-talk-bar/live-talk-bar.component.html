@@ -1,0 +1,122 @@
+@if (live.talk(); as talk) {
+  <section
+    class="talk"
+    [attr.data-phase]="talk.phase"
+    [attr.data-state]="live.state()"
+    [attr.aria-label]="'liveTalk.title' | transloco"
+  >
+    <div class="bar">
+      <span class="level" aria-hidden="true" [style.--loudness]="loudness()">
+        <app-icon size="md">{{ icon() }}</app-icon>
+      </span>
+      <div class="who">
+        <div class="name-line">
+          <strong class="name" [title]="talk.name">{{ talk.name }}</strong>
+          <app-badge class="assistant" tone="info" size="xs">{{ 'liveTalk.assistant' | transloco }}</app-badge>
+        </div>
+        @if (live.active()) {
+          <p class="status">
+            <span class="state">{{ status() | transloco }}</span>
+            @if (duration(); as time) {
+              <span class="time">{{ time }}</span>
+            }
+          </p>
+        } @else {
+          <p class="status outcome">
+            <span>{{ talk.outcome }}</span>
+            @if (duration(); as time) {
+              <span class="time">{{ time }}</span>
+            }
+          </p>
+        }
+      </div>
+      <!-- The states change with every sentence and would be read out over the voice. -->
+      <span class="sr-only" role="status">{{
+        talk.phase === 'talking' ? ('liveTalk.connected' | transloco) : live.active() ? (status() | transloco) : talk.outcome
+      }}</span>
+      <div class="controls">
+        @if (talk.automationId && (talk.phase === 'talking' || timeline().length)) {
+          <app-icon-button
+            class="transcript-toggle"
+            [ariaLabel]="(transcriptOpen() ? 'liveTalk.hideTranscript' : 'liveTalk.showTranscript') | transloco"
+            [tooltip]="(transcriptOpen() ? 'liveTalk.hideTranscript' : 'liveTalk.showTranscript') | transloco"
+            (clicked)="transcriptOpen.set(!transcriptOpen())"
+          >
+            <app-icon size="inherit">{{ transcriptOpen() ? 'speaker_notes_off' : 'speaker_notes' }}</app-icon>
+          </app-icon-button>
+        }
+        @if (live.active()) {
+          @if (talk.phase === 'talking') {
+            <app-button
+              class="mute"
+              [variant]="live.muted() ? 'warning' : 'secondary'"
+              size="sm"
+              [ariaLabel]="(live.muted() ? 'liveTalk.unmute' : 'liveTalk.mute') | transloco"
+              (clicked)="live.toggleMute()"
+            >
+              <app-icon size="inherit">{{ live.muted() ? 'mic_off' : 'mic' }}</app-icon>
+              <span class="label">{{ (live.muted() ? 'liveTalk.unmute' : 'liveTalk.mute') | transloco }}</span>
+            </app-button>
+            <app-button
+              class="interrupt"
+              variant="secondary"
+              size="sm"
+              [disabled]="live.state() !== 'speaking'"
+              [ariaLabel]="'liveTalk.interrupt' | transloco"
+              (clicked)="live.interrupt()"
+            >
+              <app-icon size="inherit">front_hand</app-icon>
+              <span class="label">{{ 'liveTalk.interrupt' | transloco }}</span>
+            </app-button>
+          }
+          <app-button class="end" variant="danger" size="sm" (clicked)="live.end()">
+            <app-icon size="inherit">call_end</app-icon>
+            {{ (talk.phase === 'connecting' ? 'liveTalk.cancel' : 'liveTalk.end') | transloco }}
+          </app-button>
+        } @else {
+          @if (talk.jobId) {
+            <a class="job-link" [routerLink]="['/jobs', talk.jobId]" (click)="transcriptOpen.set(false)">{{ 'liveTalk.openJob' | transloco }}</a>
+          }
+          @if (talk.phase === 'failed' && talk.automationId) {
+            <app-button class="again" variant="primary" size="sm" (clicked)="live.again()">
+              {{ 'liveTalk.again' | transloco }}
+            </app-button>
+          }
+          <app-button class="close" variant="secondary" size="sm" (clicked)="live.dismiss()">
+            {{ 'liveTalk.close' | transloco }}
+          </app-button>
+        }
+      </div>
+    </div>
+    @if (live.problem()) {
+      <p class="note problem" role="alert">
+        <app-icon size="sm">warning</app-icon>
+        <span>{{ live.problem() }}</span>
+      </p>
+    }
+    <!-- Before the first word, and with the transcript from then on. -->
+    @if (live.active() && !live.lines().length && !panelShown()) {
+      <p class="note">{{ notice() | transloco }}</p>
+    }
+    @if (panelShown()) {
+      <div class="panel">
+        @if (live.active()) {
+          <p class="note">{{ 'liveTalk.notice' | transloco }}</p>
+        }
+        <app-live-transcript
+          [ownTalk]="true"
+          [timeline]="timeline()"
+          [emptyText]="'liveTalk.transcriptEmpty' | transloco"
+        />
+        @if (talk.jobId && live.active()) {
+          <p class="panel-foot">
+            <!-- The job's page shows the talk itself, and on a phone this lies over it. -->
+            <a class="job-link" [routerLink]="['/jobs', talk.jobId]" (click)="transcriptOpen.set(false)">{{
+              'liveTalk.openJob' | transloco
+            }}</a>
+          </p>
+        }
+      </div>
+    }
+  </section>
+}

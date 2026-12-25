@@ -2,7 +2,7 @@
 
 Everything above ``TestMaterializeEndpointIndexesInline`` REPLICATES the
 endpoint logic locally rather than importing it: the Pydantic models, the lazy
-``_get_knowledge_graph`` singleton, ``HTTPException`` and six handler bodies
+``_get_knowledge_graph`` singleton, ``HTTPException`` and five handler bodies
 are all copies kept in this file. They therefore pin the shape those handlers
 were written to, not the shipped code — the production owners are
 ``orchestrator.services.knowledge_operations`` (handlers),
@@ -14,8 +14,9 @@ singleton), and ``tests/test_knowledge_access.py`` plus
 ``TestMaterializeEndpointIndexesInline`` is the exception: it drives the real
 ``orchestrator.routers.knowledge.materialize_knowledge_note``.
 
-The note's links are tested against the shipped code in
-``tests/test_knowledge_note_view_links_real_postgres.py``.
+The note's links and the search are tested against the shipped code in
+``tests/test_knowledge_note_view_links_real_postgres.py`` and
+``tests/test_knowledge_search_real_postgres.py``.
 
 Covers sections 16.1–16.9 of persistent_agent_tests.md:
   - _get_knowledge_graph() (lazy singleton)
@@ -24,7 +25,6 @@ Covers sections 16.1–16.9 of persistent_agent_tests.md:
   - GET    /api/projects/{project_id}/knowledge/summary
   - GET    /api/projects/{project_id}/knowledge
   - GET    /api/projects/{project_id}/knowledge/{note_id}
-  - POST   /api/projects/{project_id}/knowledge/search
   - PATCH  /api/projects/{project_id}/knowledge/{note_id}
   - DELETE /api/projects/{project_id}/knowledge/{note_id}
 """
@@ -242,61 +242,6 @@ async def get_knowledge_note(
         result.pop("search_doc", None)
 
         return result
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(500, str(e)) from e
-
-
-async def search_knowledge(
-    project_id: str,
-    body: KnowledgeSearchRequest,
-    postgres_db,
-    vector_db,
-    embedding_func=None,
-) -> dict[str, Any]:
-    """16.7: POST /api/projects/{project_id}/knowledge/search"""
-    project = await postgres_db.get_project(project_id)
-    if not project:
-        raise HTTPException(404, f"Project '{project_id}' not found")
-
-    try:
-        conn = vector_db
-
-        embedding = None
-        if embedding_func:
-            try:
-                embedding = await embedding_func(body.query)
-            except Exception:
-                pass
-
-        if embedding:
-            rows = await conn.fetch(
-                "SELECT * FROM knowledge_hybrid_search($1, $2::vector, $3, $4)",
-                body.query,
-                str(embedding),
-                project_id,
-                body.limit,
-            )
-        else:
-            rows = await conn.fetch(
-                "SELECT * FROM knowledge_index "
-                "WHERE project_id = $1 AND search_doc @@ websearch_to_tsquery($2) "
-                "ORDER BY ts_rank_cd(search_doc, websearch_to_tsquery($2)) DESC "
-                "LIMIT $3",
-                project_id,
-                body.query,
-                body.limit,
-            )
-
-        notes = []
-        for r in rows:
-            d = dict(r)
-            d.pop("embedding", None)
-            d.pop("search_doc", None)
-            notes.append(d)
-
-        return {"notes": notes, "query": body.query, "total": len(notes)}
     except HTTPException:
         raise
     except Exception as e:
@@ -840,99 +785,6 @@ class TestGetKnowledgeNote:
 
 
 # =============================================================================
-# 16.7: POST /api/projects/{project_id}/knowledge/search
-# =============================================================================
-
-
-class TestSearchKnowledge:
-    """Tests for the knowledge search endpoint."""
-
-    @pytest.mark.asyncio
-    async def test_404_when_project_not_found(self):
-        db = _make_postgres_db(project_exists=False)
-        conn = _make_conn()
-        body = KnowledgeSearchRequest(query="test")
-        with pytest.raises(HTTPException) as exc_info:
-            await search_knowledge("proj-1", body, db, conn)
-        assert exc_info.value.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_dense_sparse_search_with_embedding(self):
-        db = _make_postgres_db()
-        conn = _make_conn()
-        conn.fetch.return_value = [
-            {"note_id": "n1", "content": "text", "embedding": [0.1], "search_doc": "tv"}
-        ]
-
-        async def embed_fn(q):
-            return [0.1, 0.2, 0.3]
-
-        body = KnowledgeSearchRequest(query="test")
-        await search_knowledge("proj-1", body, db, conn, embedding_func=embed_fn)
-        # Should use hybrid search function
-        query = conn.fetch.call_args[0][0]
-        assert "knowledge_hybrid_search" in query
-
-    @pytest.mark.asyncio
-    async def test_sparse_only_fallback_when_no_embedding(self):
-        db = _make_postgres_db()
-        conn = _make_conn()
-        body = KnowledgeSearchRequest(query="test")
-        await search_knowledge("proj-1", body, db, conn, embedding_func=None)
-        query = conn.fetch.call_args[0][0]
-        assert "websearch_to_tsquery" in query
-
-    @pytest.mark.asyncio
-    async def test_sparse_fallback_when_embedding_fails(self):
-        db = _make_postgres_db()
-        conn = _make_conn()
-
-        async def embed_fn(q):
-            raise Exception("embedding service down")
-
-        body = KnowledgeSearchRequest(query="test")
-        await search_knowledge("proj-1", body, db, conn, embedding_func=embed_fn)
-        query = conn.fetch.call_args[0][0]
-        assert "websearch_to_tsquery" in query
-
-    @pytest.mark.asyncio
-    async def test_removes_embedding_and_search_doc(self):
-        db = _make_postgres_db()
-        conn = _make_conn()
-        conn.fetch.return_value = [
-            {"note_id": "n1", "content": "text", "embedding": [0.1], "search_doc": "tv"}
-        ]
-        body = KnowledgeSearchRequest(query="test")
-        result = await search_knowledge("proj-1", body, db, conn)
-        for note in result["notes"]:
-            assert "embedding" not in note
-            assert "search_doc" not in note
-
-    @pytest.mark.asyncio
-    async def test_returns_query_and_total(self):
-        db = _make_postgres_db()
-        conn = _make_conn()
-        conn.fetch.return_value = [
-            {"note_id": "n1", "content": "text"},
-            {"note_id": "n2", "content": "text2"},
-        ]
-        body = KnowledgeSearchRequest(query="my search")
-        result = await search_knowledge("proj-1", body, db, conn)
-        assert result["query"] == "my search"
-        assert result["total"] == 2
-
-    @pytest.mark.asyncio
-    async def test_500_on_database_error(self):
-        db = _make_postgres_db()
-        conn = _make_conn()
-        conn.fetch.side_effect = Exception("DB error")
-        body = KnowledgeSearchRequest(query="test")
-        with pytest.raises(HTTPException) as exc_info:
-            await search_knowledge("proj-1", body, db, conn)
-        assert exc_info.value.status_code == 500
-
-
-# =============================================================================
 # 16.8: PATCH /api/projects/{project_id}/knowledge/{note_id}
 # =============================================================================
 
@@ -1223,7 +1075,8 @@ class TestMaterializeEndpointIndexesInline:
             )
 
         assert result["status"] == "committed"
-        assert captured["store"] is None
+        # The text is stored all the same; only the vectors are missing.
+        assert captured["store"] is not None
         assert captured["embedding_service"] is None
 
     @pytest.mark.asyncio
@@ -1262,5 +1115,6 @@ class TestMaterializeEndpointIndexesInline:
             )
 
         assert result["status"] == "committed"
-        assert captured["store"] is None
+        # The text is stored all the same; only the vectors are missing.
+        assert captured["store"] is not None
         assert captured["embedding_service"] is None

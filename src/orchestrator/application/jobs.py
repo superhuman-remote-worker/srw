@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -99,6 +100,7 @@ from orchestrator.services.job_admission_workspace import (
     JobAdmissionWorkspaceDependencies,
 )
 from orchestrator.services.job_mutation_controls import JobCancelResponse
+from orchestrator.services.live.direct import DirectTalk
 
 logger = logging.getLogger(__name__)
 
@@ -732,16 +734,32 @@ async def _load_expert(
     return await resources.postgres_db.get_expert_by_id(expert_id)
 
 
-def _live_admission_dependencies(resources: ApplicationResources):
+def _live_admission_dependencies(resources: ApplicationResources, **told: Any):
     from orchestrator.application.live import live_admission_dependencies
 
-    return live_admission_dependencies(resources)
+    return live_admission_dependencies(resources, **told)
 
 
 async def create_bench_job(
-    resources: ApplicationResources, creator_id: str, command: JobCreate
+    resources: ApplicationResources,
+    creator_id: str,
+    command: JobCreate,
+    *,
+    briefing: str = "",
+    fired: bool = False,
+    attended: bool = False,
+    direct: DirectTalk | None = None,
+    failed_voice: str = "",
 ) -> dict[str, Any]:
-    """Compose trusted in-process admission with deferred creator revalidation."""
+    """Compose trusted in-process admission with deferred creator revalidation.
+
+    ``briefing`` is what the page that starts a live job's talk tells its voice
+    (``services/live/start.py``), ``fired`` says that a live automation starts
+    the job, ``attended`` that such a page waits for the answer, ``direct`` is
+    its own connection with the engine, and ``failed_voice`` why its talk begins on
+    another line with the backup voice. None of them is part of the job request,
+    so no other caller can name them.
+    """
     from functools import partial
 
     from orchestrator.services.job_admission_creator import authenticate_job_creator
@@ -772,7 +790,18 @@ async def create_bench_job(
         command=command,
         actor=JobAdmissionActor(forwarded_user_id=creator_id),
         origin="internal_rest",
-        dependencies=job_admission_dependencies(resources, scope_factory),
+        dependencies=replace(
+            job_admission_dependencies(resources, scope_factory),
+            live=partial(
+                _live_admission_dependencies,
+                resources,
+                briefing=briefing,
+                fired=fired,
+                attended=attended,
+                direct=direct,
+                failed_voice=failed_voice,
+            ),
+        ),
     )
 
 

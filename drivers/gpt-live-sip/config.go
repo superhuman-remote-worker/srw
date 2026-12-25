@@ -36,6 +36,10 @@ const (
 	defaultIdleNudgeMax = 2
 )
 
+// A page talk always ends after silence, after this long on a line without
+// idle_hangup_s: a page that vanished tells nobody.
+const pageIdleHangup = 60 * time.Second
+
 type limits struct {
 	MaxDuration int `json:"max_duration_s"`
 	Fallback    int `json:"no_job_fallback_s"`
@@ -51,6 +55,7 @@ type connectorConfig struct {
 	GreetingRetry  *int   `json:"greeting_retry_ms"`
 	IdleNudge      *int   `json:"idle_nudge_ms"`
 	IdleNudgeMax   *int   `json:"idle_nudge_max"`
+	IdleHangup     *int   `json:"idle_hangup_s"`
 }
 type requestFile struct {
 	ProtocolVersion string `json:"protocol_version"`
@@ -80,6 +85,9 @@ type config struct {
 	// Zero turns the quiet-line nudge off (the test default).
 	idleNudge    time.Duration
 	idleNudgeMax int
+	// Zero, the default, never ends a phone call because the line is quiet
+	// (a page talk: pageIdleHangup).
+	idleHangup time.Duration
 }
 
 func loadConfig(getenv func(string) string) (*config, error) {
@@ -184,7 +192,14 @@ func parseConfig(r requestFile, identity string) (*config, error) {
 		}
 		idleMax = *v
 	}
-	return &config{connectorID: r.Connector.ID, exchangeURL: strings.TrimRight(r.Exchange.URL, "/"), identity: identity, controlToken: r.Control.Token, port: strconv.Itoa(r.Service.Port), transferTarget: r.Connector.Config.TransferTarget, limits: l, greetingDelay: delay, greetingRetry: retry, greetingStartWait: defaultGreetingStartWait, idleNudge: idle, idleNudgeMax: idleMax}, nil
+	hangup := time.Duration(0)
+	if v := r.Connector.Config.IdleHangup; v != nil {
+		if *v < 0 || *v > 600 {
+			return nil, errors.New("idle_hangup_s must be 0..600")
+		}
+		hangup = time.Duration(*v) * time.Second
+	}
+	return &config{connectorID: r.Connector.ID, exchangeURL: strings.TrimRight(r.Exchange.URL, "/"), identity: identity, controlToken: r.Control.Token, port: strconv.Itoa(r.Service.Port), transferTarget: r.Connector.Config.TransferTarget, limits: l, greetingDelay: delay, greetingRetry: retry, greetingStartWait: defaultGreetingStartWait, idleNudge: idle, idleNudgeMax: idleMax, idleHangup: hangup}, nil
 }
 func (l limits) valid() bool {
 	return l.MaxDuration >= 60 && l.MaxDuration <= 14400 && l.Fallback >= 1 && l.Fallback <= 120

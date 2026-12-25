@@ -46,6 +46,7 @@ _CONFIG_KEYS = {
     "greeting_retry_ms",
     "idle_nudge_ms",
     "idle_nudge_max",
+    "idle_hangup_s",
 }
 #: Bounds the pod's own config parser enforces (drivers/gpt-live-sip/config.go).
 _GREETING_BOUNDS = {
@@ -54,6 +55,7 @@ _GREETING_BOUNDS = {
     "idle_nudge_ms": 30000,
 }
 _IDLE_NUDGE_MAX = 5
+_IDLE_HANGUP_MAX_S = 600
 
 
 def _webhook_secret_ok(secret: Any) -> bool:
@@ -91,7 +93,7 @@ class GptLiveSipDriver(DatasourceDriver):
         ctx: ValidationContext,
     ) -> NormalizedConnector:
         if draft.connection_url:
-            raise HTTPException(400, "A phone line connector has no URL")
+            raise HTTPException(400, "A voice line connector has no URL")
         credentials = self.stored_credentials(draft, existing)
         if credentials is not None:
             secret = credentials.get("webhook_secret")
@@ -100,18 +102,18 @@ class GptLiveSipDriver(DatasourceDriver):
             ):
                 raise HTTPException(
                     400,
-                    "A phone line's credentials are {webhook_secret}: the "
+                    "A voice line's credentials are {webhook_secret}: the "
                     "provider's webhook signing secret (whsec_…)",
                 )
         config = draft.config
         if config is None and existing is None:
-            raise HTTPException(400, "A phone line needs a live voice model")
+            raise HTTPException(400, "A voice line needs a live voice model")
         if config is not None:
             config = {k: v for k, v in dict(config).items() if k not in _DERIVED}
             unknown = set(config) - _CONFIG_KEYS
             if unknown:
                 raise HTTPException(
-                    400, f"Unknown phone line settings: {', '.join(sorted(unknown))}"
+                    400, f"Unknown voice line settings: {', '.join(sorted(unknown))}"
                 )
             if "max_duration_s" in config and not _int_in(
                 config["max_duration_s"], 60, 14400
@@ -128,6 +130,12 @@ class GptLiveSipDriver(DatasourceDriver):
                 config["idle_nudge_max"], 0, _IDLE_NUDGE_MAX
             ):
                 raise HTTPException(400, f"idle_nudge_max is 0 to {_IDLE_NUDGE_MAX}")
+            if "idle_hangup_s" in config and not _int_in(
+                config["idle_hangup_s"], 0, _IDLE_HANGUP_MAX_S
+            ):
+                raise HTTPException(
+                    400, f"idle_hangup_s is 0 to {_IDLE_HANGUP_MAX_S} seconds"
+                )
             target = config.get("transfer_target")
             if target is not None and (
                 not isinstance(target, str) or not _TRANSFER.fullmatch(target)
@@ -135,7 +143,7 @@ class GptLiveSipDriver(DatasourceDriver):
                 raise HTTPException(400, "transfer_target is a sip: or tel: URI")
             model = config.get("model")
             if not isinstance(model, str) or not model.strip():
-                raise HTTPException(400, "A phone line needs a live voice model")
+                raise HTTPException(400, "A voice line needs a live voice model")
             config["model"] = model.strip()
             await self._refuse_a_model_the_user_may_not_use(
                 config["model"], existing=existing, ctx=ctx

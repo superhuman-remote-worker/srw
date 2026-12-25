@@ -25,6 +25,7 @@ import pytest
 
 from shared.runtime.core import chunk_planner
 from orchestrator.services.kb_reindex import index_single_note, reindex_kb
+from shared.runtime.services.knowledge_store import StoredNote
 
 # How long one simulated vocab load holds its thread. The loop's heartbeat must
 # never go this long without running; the bound below leaves room for a busy CI
@@ -107,18 +108,13 @@ def _deps(notes):
     store = AsyncMock()
     store.get_watermark.return_value = None
     store.get_indexed_blob_shas.return_value = {}
-    store.clear_note_stamps.return_value = 0
-    store.adopt_legacy_row.return_value = None
-    store.upsert_kb_note.return_value = uuid.uuid4()
+    store.mark_notes_for_embedding.return_value = 0
+    store.store_note_text.return_value = StoredNote(True, "sha")
 
     svc = MagicMock()
     svc.model = "qwen3-embedding-8b"
     svc.expected_dimensions = 4096
 
-    async def _batch(texts):
-        return [[0.1] for _ in texts]
-
-    svc.embed_batch = AsyncMock(side_effect=_batch)
     return gitea, store, svc
 
 
@@ -151,27 +147,24 @@ class TestReindexKeepsTheLoopResponsive:
         assert result["status"] == "completed"
         assert result["upserted"] == len(notes)
         assert result["errors"] == 0
-        assert svc.embed_batch.await_count == len(notes)
+        assert store.store_note_text.await_count == len(notes)
 
     @pytest.mark.asyncio
-    async def test_inline_materialize_precount_does_not_block_the_loop(
+    async def test_storing_a_note_inside_a_request_does_not_block_the_loop(
         self, unreachable_tokenizer
     ):
-        # The materialisation endpoint indexes inline, inside a request, and
-        # counts chunks against its cap before embedding. That pre-count is the
-        # first tokenizer call a freshly started orchestrator is likely to make.
-        _, store, svc = _deps([])
+        # The first tokenizer call a freshly started orchestrator is likely to
+        # make.
+        _, store, _svc = _deps([])
 
         outcome, gap = await _run_with_heartbeat(
             index_single_note(
                 store=store,
-                embedding_service=svc,
                 kb_id=uuid.uuid4(),
                 path="knowledge/inline.md",
                 text=_note("inline"),
                 blob_sha="sha-inline",
                 embedding_stamp="stamp",
-                max_chunks=8,
             )
         )
 
@@ -180,7 +173,7 @@ class TestReindexKeepsTheLoopResponsive:
         )
         assert unreachable_tokenizer.loads == 1
         assert outcome.status == "indexed"
-        store.stamp_note_indexed.assert_awaited_once()
+        store.store_note_text.assert_awaited_once()
 
 
 class TestCountTextTokensDegradation:

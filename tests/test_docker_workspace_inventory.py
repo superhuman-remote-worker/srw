@@ -373,6 +373,8 @@ class _InventoryConnection:
             return "DELETE 0"
         if sql.startswith("DELETE FROM run_queue"):
             return "DELETE 0"
+        if sql.startswith("DELETE FROM live_sessions"):
+            return "DELETE 0"
         if sql.startswith("DELETE FROM jobs"):
             return (
                 "DELETE 1"

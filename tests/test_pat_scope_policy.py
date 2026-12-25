@@ -104,7 +104,7 @@ class TestEveryMountedRouteIsClassified:
 
     def test_live_session_webhook_refuses_pats(self, endpoints):
         # A live connector's webhook is signed by the provider; no token.
-        live = [e for e in endpoints if e.path.startswith("/api/live/")]
+        live = [e for e in endpoints if e.path.startswith("/api/live/webhooks/")]
         assert live
         assert all(classify_route(e.method, e.path) == REFUSED for e in live)
 
@@ -300,6 +300,17 @@ class TestClassifyRoute:
             # chat:read, which the read checks.
             ("GET", "/api/me/legion", "jobs:read"),
             ("GET", "/api/me/legionnaires", UNMAPPED),
+            # A page's talk (browser_live_talk.md §4.8): one route, one scope
+            # of its own; its neighbours stay the job family's.
+            (
+                "POST",
+                "/api/automations/{automation_id}/live-sessions",
+                "live:start",
+            ),
+            ("POST", "/api/automations/{automation_id}/run-now", "jobs:write"),
+            ("PATCH", "/api/automations/{automation_id}", "jobs:write"),
+            ("GET", "/api/automations/{automation_id}", "jobs:read"),
+            ("GET", "/api/automations/{automation_id}/live-sessions", "jobs:read"),
             ("GET", "/api/jobsearch", UNMAPPED),
             ("GET", "/api/workspace-cache", "jobs:read"),
             ("GET", "/api/workspace/status", "admin"),

@@ -232,7 +232,7 @@ async def test_worker_setup_runs_the_worker_order(log):
     agent._workspace_manager = MagicMock()
     agent._datasource_connections = {}
     agent._datasource_clients = {}
-    agent.config = SimpleNamespace(display_name="Expert")
+    agent.config = SimpleNamespace(display_name="Expert", extra={})
 
     def readme(*args, **kwargs):
         log.append(("readme", "inject", []))

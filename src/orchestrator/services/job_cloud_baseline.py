@@ -1151,7 +1151,9 @@ async def apply_diff_to_cloud(
                     repo_name, gitea_path, ref=head, max_bytes=MAX_FILE_COPY_BYTES
                 )
                 if new_content is None:
-                    errors.append(f"{gitea_path}: file missing in Gitea HEAD")
+                    errors.append(
+                        f"{gitea_path}: missing in Gitea HEAD, or too large to read"
+                    )
                     continue
                 await backend.put_project_folder_file_bytes(
                     handle, path=rel, content=new_content

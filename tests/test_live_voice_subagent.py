@@ -10,8 +10,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import socket
 import time
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict
 from unittest.mock import AsyncMock, MagicMock
@@ -35,6 +38,7 @@ from agent.subagents.live import (
     live_lease_from_payload,
     voice_briefing,
 )
+from shared.runtime.live.live_block import find_live_entry
 from tests._fake_live_pod import INTERNAL_KEY, LEASE, FakeLivePod
 from tests.test_subagent_background_runtime import StrictLedger
 from tests.test_subagent_runtime import call, make_parent, runtime_for
@@ -103,6 +107,33 @@ async def start_voice(runtime) -> str:
 
 def report_of(runtime, handle: str) -> str:
     return runtime._background[handle].envelope
+
+
+def iso_ago(seconds: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+
+
+def ago(
+    pod: FakeLivePod,
+    sid: str,
+    seconds: float,
+    speaker: str = "",
+    text: str = "",
+    *,
+    delegation: str = "",
+) -> str:
+    """Something said, or handed over, too long ago for the pod's replay: only
+    the journal has it. Returns the delegation's id."""
+    row: Dict[str, Any] = {
+        "event_id": f"evt_{uuid.uuid4().hex[:12]}",
+        "created_at": iso_ago(seconds),
+    }
+    if delegation:
+        row |= {"kind": "delegation", "delegation_id": delegation}
+    else:
+        row |= {"kind": "transcript", "speaker": speaker, "text": text}
+    pod.journal_row(sid, row)
+    return delegation
 
 
 class TestHelpers:
@@ -181,6 +212,48 @@ class TestHelpers:
         transcript.add("assistant", "Yes.", event_id="e3")
         assert [t.text for t in transcript.turns] == ["Do you have a car park?", "Yes."]
         assert transcript.render() == "Caller: Do you have a car park?\nAssistant: Yes."
+
+    def test_the_late_end_of_a_sentence_goes_to_its_sentence(self):
+        """As GPT-Live sent it: the voice began before the question was written
+        to its end, and the next request began with "Caller: ?"."""
+        transcript = Transcript()
+        for speaker, text, start in (
+            ("caller", "Was steht heute noch", 7600),
+            ("caller", " an", 8400),
+            ("assistant", "Die Müll", 8400),
+            ("caller", "? ", 8600),
+            ("assistant", "tonne", 8600),
+            ("assistant", " sollte raus.", 8800),
+            ("caller", "Zeig mir den Planer", 14200),
+        ):
+            transcript.add(speaker, text, start, None, start + 200)
+        assert transcript.render() == (
+            "Caller: Was steht heute noch an?\n"
+            "Assistant: Die Mülltonne sollte raus.\n"
+            "Caller: Zeig mir den Planer"
+        )
+
+    def test_somebody_who_interrupts_has_a_turn_of_their_own(self):
+        transcript = Transcript()
+        transcript.add("caller", "And tomorrow?", 1000, None, 1800)
+        transcript.add("assistant", "Tomorrow we have", 2600, None, 3400)
+        transcript.add("caller", "Stop", 3600, None, 3800)
+        transcript.add("assistant", " a", 3600, None, 3800)
+        transcript.add("caller", ", thanks.", 3800, None, 4000)
+        transcript.add("assistant", "Fine.", 6000, None, 6200)
+        assert [t.text for t in transcript.turns] == [
+            "And tomorrow?",
+            "Tomorrow we have a",
+            "Stop, thanks.",
+            "Fine.",
+        ]
+
+    def test_without_a_clock_a_turn_ends_when_the_other_side_speaks(self):
+        for start, end in ((None, None), (0, 0)):
+            transcript = Transcript()
+            for speaker, text in (("caller", "A"), ("assistant", "B"), ("caller", "C")):
+                transcript.add(speaker, text, start, None, end)
+            assert [t.text for t in transcript.turns] == ["A", "B", "C"]
 
     def test_the_request_is_the_callers_last_stretch_before_the_delegation(self):
         settings = LiveSessionSettings.from_config(
@@ -393,6 +466,157 @@ class TestLiveSubagent:
         waited = await runtime.wait_agent(handle, 10)
         assert waited["result"] == "ready"  # never surfaced as a live question
         assert "[follow_up] Please call me back." in report_of(runtime, handle)
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("created_at", [None, "", "2026-01-02T03:04:05"])
+    async def test_an_early_question_without_a_usable_time(
+        self, tmp_path, pod, created_at
+    ):
+        sid = pod.open_session()
+        ago(pod, sid, 14, "caller", "What about room 7741?")
+        early = ago(pod, sid, 13, delegation="item_early")
+        pod.journal[sid][-1]["created_at"] = created_at
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["question"]["delegation_id"] == early
+        assert "waited" not in waited["question"]
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_question_from_before_the_job_is_asked_live(self, tmp_path, pod):
+        """Asked 13 s before the job joined. The pod told the caller that it takes
+        longer, which settles nothing, and the talk went on."""
+        sid = pod.open_session()
+        ago(pod, sid, 14, "caller", "What did we agree on for room 7741?")
+        early = ago(pod, sid, 13, delegation="item_early")
+        asked = pod.journal[sid][-1]["created_at"]
+        ago(pod, sid, 12, "assistant", "One moment, I'll check.")
+        pod.journal_row(
+            sid,
+            {
+                "event_id": f"srw_waiting_{sid}_{early}",
+                "kind": "instruction",
+                "speaker": "recorder",
+                "text": "Tell the caller that it takes a little longer.",
+                "delegation_id": early,
+                "created_at": iso_ago(5),
+            },
+        )
+        ago(pod, sid, 4, "assistant", "It takes a little longer.")
+        ago(pod, sid, 3, "caller", "Is there parking?")
+        ago(pod, sid, 2, "assistant", "Yes, behind the house.")
+        ctx = parent_with_session(tmp_path, pod, sid, answer_timeout_s=30)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["result"] == "question"
+        question = waited["question"]
+        assert question["delegation_id"] == early
+        assert question["request"] == "What did we agree on for room 7741?"
+        assert question["asked_at"] == asked
+        ago_s = re.search(r"asked this (\d+) s ago", question["waited"])
+        assert 13 <= int(ago_s[1]) <= 23
+        assert "answer it first" in question["waited"]
+        # What was said since: whether they took it back stands there.
+        assert question["transcript_tail"].endswith("Assistant: Yes, behind the house.")
+        # The time for the answer begins now, not when it was asked.
+        left = datetime.fromisoformat(question["answer_by"]) - datetime.now(
+            timezone.utc
+        )
+        assert 25 < left.total_seconds() <= 30
+
+        answered = await runtime.message_agent(
+            handle, "Late check-out until 14:20.", reply_to=early
+        )
+        assert answered["result"] == "answered"
+        [said] = pod.session(sid).appends
+        assert said["kind"] == "commentary" and said["delegation_id"] == early
+        assert said["text"] == "Late check-out until 14:20."
+        pod.close(sid)
+        await runtime.wait_agent(handle, 10)
+        report = report_of(runtime, handle)
+        assert "→ answered: Late check-out until 14:20." in report
+        assert "## Follow-ups" not in report
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_questions_from_before_the_job_come_in_their_order(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session()
+        ago(pod, sid, 40, "caller", "When does the pool open?")
+        first = ago(pod, sid, 40, delegation="item_pool")
+        ago(pod, sid, 20, "assistant", "One moment.")
+        ago(pod, sid, 20, "caller", "And what does breakfast cost?")
+        second = ago(pod, sid, 20, delegation="item_breakfast")
+        ago(pod, sid, 15, "assistant", "I'll check that too.")
+        ago(pod, sid, 12, "caller", "Can I bring a dog?")
+        settled = ago(pod, sid, 12, delegation="item_dog")
+        # The pod gave this one up: the caller was told not to wait for it.
+        pod.journal_row(
+            sid,
+            {"kind": "fallback", "speaker": "recorder", "delegation_id": settled},
+        )
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["question"]["delegation_id"] == first
+        assert "asked this 40 s ago" in waited["question"]["waited"]
+        [other] = waited["other_open_questions"]
+        assert other["delegation_id"] == second
+        await runtime.message_agent(handle, "At 6:30.", reply_to=first)
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["question"]["delegation_id"] == second
+        assert "asked this 20 s ago" in waited["question"]["waited"]
+        await runtime.message_agent(handle, "14.50 euros.", reply_to=second)
+        assert (await runtime.wait_agent(handle, 0.2))["result"] == "timeout"
+        # A question asked now did not wait.
+        pod.say(sid, "assistant", "Breakfast is 14.50 euros.")
+        pod.say(sid, "caller", "And the sauna?")
+        pod.delegate(sid)
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["question"]["request"] == "And the sauna?"
+        assert "waited" not in waited["question"]
+        pod.close(sid)
+        await runtime.wait_agent(handle, 10)
+        assert "[follow_up] Can I bring a dog?" in report_of(runtime, handle)
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_caller_who_left_before_the_job_came_is_a_follow_up(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session()
+        ago(pod, sid, 50, "caller", "Please keep room 7741 for me.")
+        early = ago(pod, sid, 50, delegation="item_early")
+        pod.journal_row(
+            sid,
+            {
+                "kind": "instruction",
+                "speaker": "recorder",
+                "text": "Tell the caller that it takes a little longer.",
+                "delegation_id": early,
+                "created_at": iso_ago(42),
+            },
+        )
+        pod.close(sid)
+        pod.session(sid).forgotten = True
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: report_of(runtime, handle))
+        report = report_of(runtime, handle)
+        assert "[unanswered] Please keep room 7741 for me." in report
+        follow_ups = report.split("## Follow-ups to handle now", 1)[1]
+        assert "- Please keep room 7741 for me." in follow_ups
+        assert pod.session(sid).appends == []
         await runtime.close()
 
     @pytest.mark.asyncio
@@ -717,8 +941,298 @@ class TestLiveSubagent:
     async def test_reply_to_is_for_live_voice_subagents_only(self, tmp_path):
         ctx, _ = make_parent(tmp_path)
         runtime = runtime_for(ctx, ledger=StrictLedger())
-        result = await runtime.message_agent("explorer-0000", "x", reply_to="item_1")
-        assert result["result"] in {"invalid", "not_found"}
+        for only_live in ({"reply_to": "item_1"}, {"then_wait": True}):
+            result = await runtime.message_agent("explorer-0000", "x", **only_live)
+            assert result == {
+                "result": "invalid",
+                "handle": "explorer-0000",
+                "error": "reply_to, call_action and then_wait apply to live voice "
+                "subagents only",
+            }
+        await runtime.close()
+
+
+def lookup_tool(answer: str):
+    """An ordinary tool of the job, such as one of an MCP server."""
+    from langchain_core.tools import StructuredTool
+
+    async def room_rate(room: str) -> str:
+        """The rate of a room."""
+        return f"{room}: {answer}"
+
+    return StructuredTool.from_function(coroutine=room_rate, name="room_rate")
+
+
+async def run_step(ctx, tools, *calls) -> Dict[str, str]:
+    """One step of the job: its calls through the worker's real tool node.
+    Returns each tool's answer by name."""
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langgraph.graph import END, START, StateGraph
+
+    from agent.core.state import UniversalAgentState
+    from agent.graph import create_audited_tool_node
+    from agent.tools.delegation import create_delegation_tools
+    from shared.runtime.core.loader import LimitsConfig
+
+    node = create_audited_tool_node(
+        [*create_delegation_tools(ctx, ["message_agent", "wait_agent"]), *tools],
+        SimpleNamespace(
+            agent_id="desk", limits=LimitsConfig(), llm=SimpleNamespace(model=None)
+        ),
+        tool_context=ctx,
+    )
+    graph = StateGraph(UniversalAgentState)
+    graph.add_node("tools", node)
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    step = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": name, "id": f"c{number}", "args": args}
+            for number, (name, args) in enumerate(calls)
+        ],
+    )
+    result = await graph.compile().ainvoke(
+        {
+            "messages": [step],
+            "job_id": "parent-job",
+            "iteration": 1,
+            "is_strategic_phase": False,
+            "phase_number": 0,
+            "metadata": {},
+        }
+    )
+    return {
+        message.name: str(message.content)
+        for message in result["messages"]
+        if isinstance(message, ToolMessage)
+    }
+
+
+class TestStepsOfALookup:
+    """What one step of the job may do while a person waits
+    (browser_live_talk §4.6)."""
+
+    @pytest.mark.asyncio
+    async def test_the_holding_line_and_the_lookup_are_one_step(self, tmp_path, pod):
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+
+        answers = await run_step(
+            ctx,
+            [lookup_tool("81 euros")],
+            ("message_agent", {"handle": handle, "message": "Say: One moment."}),
+            ("room_rate", {"room": "Room 7"}),
+        )
+
+        assert answers["room_rate"] == "Room 7: 81 euros"
+        assert json.loads(answers["message_agent"])["result"] == "steered"
+        (append,) = pod.session(sid).appends
+        assert append["text"] == "Say: One moment."
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_an_answer_and_the_wait_for_the_next_question_are_one_step(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "What does Room 7 cost?")
+        first = pod.delegate(sid)
+        asked = await runtime.wait_agent(handle, 10)
+        assert "then_wait=true" in asked["how_to_answer"]
+
+        step = asyncio.create_task(
+            run_step(
+                ctx,
+                [],
+                (
+                    "message_agent",
+                    {
+                        "handle": handle,
+                        "message": "It costs 81 euros.",
+                        "reply_to": first,
+                        "then_wait": True,
+                    },
+                ),
+            )
+        )
+        await pod.wait_for(lambda: len(pod.session(sid).appends) == 1)
+        await asyncio.sleep(0.05)
+        assert not step.done()  # it waits
+        pod.say(sid, "caller", "Does that include breakfast?")
+        second = pod.delegate(sid)
+
+        outcome = json.loads((await step)["message_agent"])
+        assert outcome["result"] == "answered"
+        assert outcome["reply_to"] == first
+        assert outcome["next"]["result"] == "question"
+        assert outcome["next"]["question"]["delegation_id"] == second
+        assert "breakfast" in outcome["next"]["question"]["request"]
+
+        step = asyncio.create_task(
+            runtime.message_agent(
+                handle, "Yes, it does.", reply_to=second, then_wait=True
+            )
+        )
+        await pod.wait_for(lambda: len(pod.session(sid).appends) == 2)
+        pod.close(sid)
+        assert (await step)["next"]["result"] == "ready"
+        assert (await step)["next"]["outcome"] == "completed"
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_caller_is_handed_over_and_the_end_comes_back_in_the_same_step(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session(transfer_target="tel:+10000000000")
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "I want to speak to somebody.")
+        question = pod.delegate(sid)
+        asked = await runtime.wait_agent(handle, 10)
+        # Said with the question: an answer that only promises it calls nobody.
+        assert 'call_action="transfer"' in asked["how_to_answer"]
+        assert "nobody is called" in asked["how_to_answer"]
+
+        step = asyncio.create_task(
+            runtime.message_agent(
+                handle,
+                "I am putting you through.",
+                reply_to=question,
+                call_action="transfer",
+                then_wait=True,
+            )
+        )
+        await pod.wait_for(lambda: len(pod.session(sid).transfers) == 1)
+        pod.close(sid)
+        outcome = await asyncio.wait_for(step, 5)
+        assert outcome["transfer"] == {"result": "transferring"}
+        assert outcome["next"]["result"] == "ready"
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_refused_transfer_is_known_before_any_wait(self, tmp_path, pod):
+        """The caller has just heard that somebody comes."""
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "I want to speak to somebody.")
+        question = pod.delegate(sid)
+        await runtime.wait_agent(handle, 10)
+
+        outcome = await asyncio.wait_for(
+            runtime.message_agent(
+                handle,
+                "I am putting you through.",
+                reply_to=question,
+                call_action="transfer",
+                then_wait=True,
+            ),
+            2,
+        )
+
+        assert outcome["result"] == "answered"
+        assert outcome["transfer"]["result"] == "refused"
+        assert outcome["next"]["result"] == "not_waited"
+        assert "nobody was called" in outcome["next"]["error"]
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_the_wait_never_starts_while_a_person_waits_for_an_answer(
+        self, tmp_path, pod
+    ):
+        """A holding line sent with ``then_wait`` must not sit out the wait
+        while its question is open."""
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "What does Room 7 cost?")
+        question = pod.delegate(sid)
+        await runtime.wait_agent(handle, 10)
+        line = {"handle": handle, "message": "Say: One moment.", "then_wait": True}
+
+        sent = await asyncio.wait_for(runtime.message_agent(**line), 2)
+
+        assert sent["result"] == "steered"
+        assert sent["next"] == {
+            "result": "not_waited",
+            "open_question": question,
+            "error": "this question still waits for your answer; send it with reply_to",
+        }
+
+        # Beside a lookup, a message that asks to wait keeps its own turn.
+        answers = await asyncio.wait_for(
+            run_step(
+                ctx,
+                [lookup_tool("81 euros")],
+                ("message_agent", line),
+                ("room_rate", {"room": "Room 7"}),
+            ),
+            5,
+        )
+        assert answers["room_rate"].startswith("Not executed: `room_rate`")
+        assert json.loads(answers["message_agent"])["next"]["result"] == "not_waited"
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_restart_during_the_wait_does_not_repeat_the_answer(
+        self, tmp_path, pod
+    ):
+        """The step that answered and waited runs again after a restart. The
+        journal knows the answer: the voice does not hear it twice, and the
+        step goes on waiting."""
+        sid = pod.open_session()
+        pod.say(sid, "caller", "What does Room 7 cost?")
+        first = pod.delegate(sid)
+        pod.journal_row(
+            sid,
+            {
+                "event_id": "job_before",
+                "kind": "answer",
+                "speaker": "job",
+                "text": "It costs 81 euros.",
+                "delegation_id": first,
+            },
+        )
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+
+        # At once, before the new run has read the journal.
+        step = asyncio.create_task(
+            runtime.message_agent(
+                handle, "It costs 81 euros.", reply_to=first, then_wait=True
+            )
+        )
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        await asyncio.sleep(0.1)
+        assert not step.done()
+        pod.say(sid, "caller", "Does that include breakfast?")
+        second = pod.delegate(sid)
+
+        outcome = await step
+        assert outcome["result"] == "answered"
+        assert outcome["next"]["question"]["delegation_id"] == second
+        assert pod.session(sid).appends == []
+        # Other words for that question are no repetition: they are not
+        # reported as said.
+        more = await runtime.message_agent(handle, "And a view.", reply_to=first)
+        assert more["result"] == "unknown_question"
         await runtime.close()
 
 
@@ -836,6 +1350,235 @@ class TestSessionStates:
         await runtime.close()
 
 
+class TestVoiceFailed:
+    """A talk whose voice failed tells the job so; a talk that ended does not
+    (browser_live_talk §4.11)."""
+
+    async def _settled(self, tmp_path, pod, sid):
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        return ctx, runtime, handle
+
+    @pytest.mark.asyncio
+    async def test_the_error_before_the_close_is_the_jobs_failure(self, tmp_path, pod):
+        sid = pod.open_session()
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "Do you have a room for the fourth of May?")
+        pod.delegate(sid)
+        assert (await runtime.wait_agent(handle, 10))["result"] == "question"
+        pod.fail_voice(sid, "llm: 401")
+
+        waited = await runtime.wait_agent(handle, 10)
+
+        failure = (
+            "The live session's voice failed (talking model: HTTP 401, the API "
+            "key was refused)."
+        )
+        assert waited["result"] == "ready" and waited["error"] == failure
+        assert ctx.consume_live_session_end() == "voice_failed"
+        assert ctx.live_session_failure == failure
+        report = report_of(runtime, handle)
+        assert f"Ended: voice_failed. {failure} The conversation broke off" in report
+        # Nothing of the talk is lost.
+        assert "Caller: Do you have a room for the fourth of May?" in report
+        assert "[unanswered] Do you have a room for the fourth of May?" in report
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("forgotten", [True, False])
+    async def test_a_failure_from_before_the_attach_comes_from_the_journal(
+        self, tmp_path, pod, forgotten
+    ):
+        sid = pod.open_session(forgotten=forgotten)
+        pod.say(sid, "caller", "Is breakfast included?")
+        pod.fail_voice(sid, "tts: 429")
+        session = pod.session(sid)
+        session.history = [(time.monotonic() - 10, e) for _, e in session.history]
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == "voice_failed"
+        assert ctx.live_session_failure == (
+            "The live session's voice failed (speech output: HTTP 429, too many "
+            "requests or no credit left)."
+        )
+        assert "Caller: Is breakfast included?" in report_of(runtime, handle)
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_close_whose_error_the_stream_lost_reads_the_journal(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session()
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        await pod.wait_for(lambda: bool(pod.session(sid).subscribers))
+        pod.fail_voice(sid, "stt: no answer", stream_error=False)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.live_session_failure == (
+            "The live session's voice failed (speech recognition: no answer)."
+        )
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_close_without_any_error_still_fails(self, tmp_path, pod):
+        sid = pod.open_session(status="ended", forgotten=True, close_reason="unknown")
+        pod.journal_row(
+            sid,
+            {
+                "event_id": "evt_only_the_close",
+                "kind": "closed",
+                "payload": {"reason": "unknown", "raw_reason": "voice_failed"},
+            },
+        )
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.live_session_failure == (
+            "The live session's voice failed (no reason was recorded)."
+        )
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_the_failure_stands_when_another_end_wins_the_race(
+        self, tmp_path, pod
+    ):
+        """The caller hangs up while the gateway is closing the failed talk."""
+        sid = pod.open_session()
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.engine_error(sid, "voice_failed", "llm: 402")
+        pod.close(sid, "remote_hangup")
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == "voice_failed"
+        assert "HTTP 402, no credit left" in ctx.live_session_failure
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["stage_failed", "rate_limited", None])
+    @pytest.mark.parametrize("missed", [True, False])
+    async def test_any_other_error_is_no_failure(self, tmp_path, pod, code, missed):
+        """One failed turn, then the talk went on and the person hung up."""
+        sid = pod.open_session()
+        if missed:
+            pod.engine_error(sid, code, "tts: 500")
+            pod.close(sid)
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+        if not missed:
+            await pod.wait_for(lambda: pod.session(sid).attached == 1)
+            pod.engine_error(sid, code, "tts: 500")
+            pod.close(sid)
+
+        waited = await runtime.wait_agent(handle, 10)
+
+        assert "error" not in waited
+        assert ctx.consume_live_session_end() == "remote_hangup"
+        assert ctx.live_session_failure is None
+        assert "Ended: remote_hangup.\n" in report_of(runtime, handle)
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reason", ["expired", "connection_lost", "close_requested", "unknown", "idle"]
+    )
+    async def test_every_ordinary_end_is_no_failure(self, tmp_path, pod, reason):
+        sid = pod.open_session()
+        pod.close(sid, reason)
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == reason
+        assert ctx.live_session_failure is None
+        silence = (
+            "Ended: idle. Nobody spoke any more, so the line ended the session. "
+            "That is a normal end, not a fault.\n"
+        )
+        assert (silence in report_of(runtime, handle)) is (reason == "idle")
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "detail"),
+        [
+            (
+                "handoff failed: engine request refused, HTTP 401 invalid_api_key",
+                "engine request refused, HTTP 401 invalid_api_key",
+            ),
+            ("accept failed: HTTP 500 server_error", "HTTP 500 server_error"),
+            (
+                "accept failed: HTTP 409 busy",
+                "every place at its voice was taken, try again later",
+            ),
+            (
+                "handoff failed: engine request refused, HTTP 409 busy",
+                "every place at its voice was taken, try again later",
+            ),
+            (None, "no reason was recorded"),
+        ],
+    )
+    async def test_a_handover_that_failed_is_the_jobs_failure(
+        self, tmp_path, pod, error, detail
+    ):
+        sid = pod.open_session(status="failed", forgotten=True, error=error)
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == "failed"
+        assert ctx.live_session_failure == (
+            f"The live session could not start: its line did not take it ({detail})."
+        )
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "accept failed: HTTP 404 session_not_found",
+            "handoff failed: engine request refused, HTTP 404 session_not_found",
+        ],
+    )
+    async def test_a_caller_gone_before_the_accept_is_a_missed_call(
+        self, tmp_path, pod, error
+    ):
+        """The engine knows no such call any more: the person hung up while it
+        rang. Hanging up is no failure."""
+        sid = pod.open_session(status="failed", forgotten=True, error=error)
+        ctx, runtime, handle = await self._settled(tmp_path, pod, sid)
+
+        await runtime.wait_agent(handle, 10)
+
+        assert ctx.consume_live_session_end() == "failed"
+        assert ctx.live_session_failure is None
+        await runtime.close()
+
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            ("llm: 401", "talking model: HTTP 401, the API key was refused"),
+            (
+                "stt: HTTP 503",
+                "speech recognition: HTTP 503, the provider had an error",
+            ),
+            ("tts: 418", "speech output: HTTP 418"),
+            ("speech: no answer", "speech: no answer"),
+            ("the model would not load", "the model would not load"),
+            ("  ", "no reason was recorded"),
+        ],
+    )
+    def test_stage_and_status_in_a_persons_words(self, message, expected):
+        assert live_mod.voice_failure_reason(message) == expected
+
+
 class TestLeaseStaysInProcess:
     @pytest.mark.asyncio
     async def test_the_lease_never_reaches_logs_reports_or_the_journal(
@@ -932,7 +1675,43 @@ class TestLiveJob:
         missing = {"_deployment_dir": str(tmp_path), "live": {"facts_file": "x.md"}}
         assert voice_briefing(missing) == ""
         assert voice_briefing({"live": {"facts": "  "}}) == ""
+        assert "Late check-in" in voice_briefing(
+            {**missing, "live": {**missing["live"], "voice_prompt": "Late check-in."}}
+        )
         assert voice_briefing(None) == ""
+
+    def test_the_briefing_holds_what_the_job_adds_and_not_how_the_voice_speaks(self):
+        entry = {
+            "live": {
+                "facts": "Parking is free.",
+                "voice_prompt": "Room 12 is closed today.",
+                "prompt": "Speak in short sentences.",
+            }
+        }
+        assert voice_briefing(entry).endswith(
+            "<voice_facts>\nParking is free.\n\nRoom 12 is closed today.\n"
+            "</voice_facts>"
+        )
+        assert "Speak in short" not in voice_briefing(entry)
+
+    @pytest.mark.asyncio
+    async def test_the_attached_voice_is_the_one_the_orchestrator_speaks_with(
+        self, tmp_path, pod
+    ):
+        """Two live entries: the roster's default speaks, not the first."""
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid, facts="Day desk facts.")
+        block = ctx.config["subagents"]
+        night = {**block["roster"]["voice"], "live": {"facts": "Night desk facts."}}
+        block["roster"]["night"], block["default"] = night, "night"
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+
+        exchange = await attach_live_session(ctx)
+
+        assert find_live_entry(ctx.config)[0] == "night"
+        assert exchange[0].tool_calls[0]["args"]["subagent_type"] == "night"
+        assert "Night desk facts." in exchange[1].content
+        await runtime.close()
 
     @pytest.mark.asyncio
     async def test_other_jobs_are_untouched(self, tmp_path):

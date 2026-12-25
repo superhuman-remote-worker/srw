@@ -41,8 +41,11 @@ from shared.runtime.core.srw_manifest_config import (
     srw_private_config,
     validate_srw_asset_name,
 )
+from shared.runtime.live.live_block import LIVE_DRIVER, is_live
 
 from orchestrator.services.expert_catalog_contracts import ExpertCatalogDependencies
+from orchestrator.services.live.voices import is_voice_expert, voice_config
+from orchestrator.services.manifest_experts import project_expert_resource
 from orchestrator.services.model_availability import (
     REASON_NOT_ALLOWED,
     stale_account_model_reason,
@@ -123,6 +126,7 @@ def expert_info_from_dir(entry: Path, *, library: bool = False) -> ExpertInfo | 
                 "subagent" if library else expert_type, data.get("tags")
             ),
             expert_type=expert_type,
+            driver=LIVE_DRIVER if is_live(data) else None,
         )
     except Exception as e:
         logger.warning(f"Failed to parse expert config {config_path}: {e}")
@@ -313,6 +317,49 @@ def db_expert_to_bundle_src(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _voice_detail(row: dict[str, Any]) -> dict[str, Any]:
+    """The detail of a voice: its own block. It stands on no base, so no tool,
+    no model and no prompt of an expert is shown for it."""
+    return {
+        "id": str(row["id"]),
+        "name": row["name"],
+        "display_name": row["display_name"],
+        "description": row.get("description") or "",
+        "icon": row["icon"],
+        "color": row["color"],
+        "tags": row.get("tags") or [],
+        "expert_type": row["expert_type"],
+        "driver": LIVE_DRIVER,
+        "source": "global" if row.get("is_global") else "user",
+        "is_global": bool(row.get("is_global")),
+        "scope": _scope_of(row),
+        "storage_kind": "db",
+        "owner_id": str(row["owner_id"]) if row.get("owner_id") else None,
+        "manifest": redact_public_config_override(row.get("manifest")),
+        "harness_adapter": row.get("harness_adapter", SRW_HARNESS_ADAPTER),
+        "config": redact_public_config_override(voice_config(row)),
+        "settings_matrix": {},
+        "effective_models": None,
+        "instructions": None,
+        "persona": None,
+        "enumerate_only": {},
+    }
+
+
+def _driver_of(row: dict[str, Any]) -> dict[str, Any]:
+    """The computed ``driver`` of a list row, and for a voice its ``engine`` and
+    the ``scope`` its manifest stands in."""
+    if not is_voice_expert(row):
+        return {"driver": None}
+    engine = (voice_config(row).get("live") or {}).get("engine")
+    return {"driver": LIVE_DRIVER, "engine": engine, "scope": _scope_of(row)}
+
+
+def _scope_of(row: dict[str, Any]) -> dict[str, Any] | None:
+    """``{kind, name}`` as in its manifest: Account, Project or Catalog."""
+    return ((row.get("manifest") or {}).get("metadata") or {}).get("scope")
+
+
 class ExpertCatalogService:
     def __init__(self, deps: ExpertCatalogDependencies) -> None:
         self.deps = deps
@@ -388,7 +435,11 @@ class ExpertCatalogService:
         return next((e for e in self.state.library if e.id == expert_id), None)
 
     async def list_experts(
-        self, type: str | None = None, *, user: dict[str, Any]
+        self,
+        type: str | None = None,
+        driver: str | None = None,
+        *,
+        user: dict[str, Any],
     ) -> list[dict[str, Any]]:
         """List experts: bundled (disk) + DB rows visible to the caller (owned +
         project-linked + global), each tagged with ``source``. **P4e** — approved
@@ -401,6 +452,11 @@ class ExpertCatalogService:
         ``subagent``. Without ``type`` the listing is unchanged: bundled experts
         + DB rows, never the library. A bundled expert's role is inferred from
         its chain root; every entry's ``tags`` includes its role.
+
+        ``driver`` is computed per row: ``live`` for a voice, which is no
+        expert a job or a chat could run on. Voices are left out unless
+        ``driver="live"`` asks for them, and then only they are listed, each
+        with its ``engine`` (what it is made of).
         """
         if self.state.experts is None:
             self.state.experts = self.scan_experts()
@@ -466,11 +522,13 @@ class ExpertCatalogService:
                         if r.get("managed_key")
                         else ("global" if r["is_global"] else "user")
                     ),
+                    "is_global": bool(r["is_global"]),
                     "storage_kind": "db",
                     "managed_key": r.get("managed_key"),
                     "owner_id": str(r["owner_id"]) if r.get("owner_id") else None,
                     "harness_adapter": r.get("harness_adapter", SRW_HARNESS_ADAPTER),
                     "manifest_uid": r.get("manifest_uid"),
+                    **_driver_of(r),
                 }
                 for r in rows
             ]
@@ -505,6 +563,7 @@ class ExpertCatalogService:
                     item["tags"] = document["metadata"].get("tags", [])
                     item["harness_adapter"] = document["spec"]["runtime"].get("adapter")
                     item["manifest_uid"] = str(resource["id"])
+                    item.update(_driver_of(project_expert_resource({}, resource)))
             bound = {
                 item["manifest_uid"]
                 for item in result
@@ -516,7 +575,7 @@ class ExpertCatalogService:
                 if item["storage_kind"] == "db"
                 or (item.get("manifest_uid") and item["manifest_uid"] not in bound)
             ]
-        return result
+        return [item for item in result if item.get("driver") == driver]
 
     async def reload_experts(self) -> dict[str, Any]:
         """Force reload of expert configurations cache. **Admin only** (P4d) —
@@ -632,6 +691,8 @@ class ExpertCatalogService:
                     "instructions": None,
                     "enumerate_only": {},
                 }
+            if is_voice_expert(row):
+                return _voice_detail(row)
             # The role base, fully merged (expert_base + overlay) — the same base
             # `resolve_config` puts under a DB fragment at dispatch: the row's own
             # role, or the requested one for a cross-role preview.
@@ -731,6 +792,7 @@ class ExpertCatalogService:
                     if row.get("managed_key")
                     else ("global" if row.get("is_global") else "user")
                 ),
+                "is_global": bool(row.get("is_global")),
                 "storage_kind": "db",
                 "managed_key": row.get("managed_key"),
                 "workspace_preference": (row.get("manifest") or {})
@@ -1016,7 +1078,16 @@ class ExpertCatalogService:
                 raise HTTPException(
                     status_code=404, detail=f"Expert not found: {expert_id}"
                 )
-            return detail
+            if detail.get("driver") == LIVE_DRIVER and (
+                user.get("is_admin") or detail["owner_id"] == _uid
+            ):
+                # What a deletion would name, for those who may delete it.
+                from orchestrator.services.live.voice_uses import uses_of_voice
+
+                detail["uses"] = await uses_of_voice(self.store, expert_id)
+            from orchestrator.services.live.own_voices import expert_voice_warnings
+
+            return {**detail, **await expert_voice_warnings(self.store, row)}
 
         if expert_id in {
             "default",
@@ -1605,8 +1676,11 @@ class ExpertCatalogService:
             return None
         return repos[0].get("name")
 
-    async def list_project_experts(self, project_id: str) -> list[dict[str, Any]]:
-        """List DB-backed experts linked to a project.
+    async def list_project_experts(
+        self, project_id: str, driver: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List DB-backed experts linked to a project; its voices only with
+        ``driver="live"``, as in :meth:`list_experts`.
 
         During the safe migration, an old project's ``experts/`` directory remains
         a read-only fallback when it has no structured links yet.
@@ -1626,11 +1700,13 @@ class ExpertCatalogService:
                     "source": "project",
                     "storage_kind": "db",
                     "default_for": row.get("default_for"),
+                    **_driver_of(row),
                 }
                 for row in linked
+                if is_voice_expert(row) == (driver == LIVE_DRIVER)
             ]
 
-        if not self.deps.forge.is_initialized:
+        if driver is not None or not self.deps.forge.is_initialized:
             return []
 
         repo_name = await self.get_project_jobs_repo(project_id)

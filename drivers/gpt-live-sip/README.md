@@ -23,13 +23,19 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
 
 - Admission has a shared 12-second deadline, including lease and credential
   requests. Its result is stored even if the initiating HTTP client disconnects.
-  Accept itself is never retried. Exchange state writes happen in the background
+  Accept itself is never retried. A handoff may bring a `backup` (`model` and
+  `accept`, another voice for the same line): when the engine refuses the call's
+  own voice, the call is accepted once with that one, in the same 12 seconds, and
+  the answer has `backup`, the refusal of the first (`status`, `code`). When both
+  are refused, the answer is the first refusal, with the second as its `backup`.
+  A call that is gone or was decided already gets no second accept. Exchange state writes happen in the background
   and are ordered before the session's journal rows.
 - REST refusals preserve a bounded, validated error code but use a fixed message.
   Upstream REST messages can echo credentials or caller data. Transport failures
   have status `0`, code `transport_error`. Engine event messages remain in the
   specified journal/SSE shapes and never enter logs.
-- An omitted voice defaults to `marin`, as in the Python client. An empty greeting
+- An omitted voice defaults to `marin`, as in the Python client. A voice of one's
+  own is `{"id": …}`. An empty greeting
   or fallback suppresses that recorder append; the driver invents no call text.
 - GPT-Live does not speak first. An instructions append that arrives before the
   call's audio is running is taken as context, and the voice waits for the
@@ -41,9 +47,7 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
   If no assistant transcript arrives within `greeting_retry_ms` (default 2500;
   0 turns the retry off), the driver re-sends the same text once, as
   `srw_greeting_retry_{session}`, on the same sideband. Both settings are
-  optional `connector.config` keys (delay 0..10000, retry 0..30000). The
-  orchestrator's phone-line schema does not offer them yet, so lines run the
-  defaults.
+  optional `connector.config` keys (delay 0..10000, retry 0..30000).
 - The greeting goes out at most once per session, and so does the retry. A
   reconnect or adoption never greets again: adoption restores
   `sent_event_ids`. If the sideband changes during the retry window, the retry
@@ -51,6 +55,27 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
   events (without call text): `greeting_sent` (`after_accept_ms`, `started`),
   `greeting_retry_sent`, `greeting_retry_skipped` (`assistant_spoke` or
   `sideband_changed`), and `greeting_skipped` (`already_sent`).
+- A question before the job is there: the journal keeps it, and the job reads it
+  there and answers it when it joins. Until then `no_job_fallback_s` (default 8,
+  1..120) is when the voice first says something about an open question, and
+  after how long it may say the next thing. What it says depends on the job:
+  - It is on its way: the handoff's `waiting_instruction`, as an instructions
+    append with the question's delegation id (`srw_waiting_{session}_{delegation}`,
+    journal kind `instruction`), once, in a pause of at least a second. It settles
+    nothing: the question stays open, and the caller may ask other things.
+  - It is over, or not there 90 seconds after the talk began: `texts.fallback`,
+    as commentary (`srw_fallback_{session}_{delegation}`, journal kind
+    `fallback`). This settles the question. The job does not answer it in the talk
+    any more, and its report names it as a follow-up. A job that has a workspace
+    to start joined after 39 to 60 seconds in our tests; 90 is half as long again.
+  - The lease's answer (every 10 seconds) says whether the job is over:
+    `job_over`. An older orchestrator does not send it, and sends no
+    `waiting_instruction` either: then the fallback comes after
+    `no_job_fallback_s`, as before.
+  - One sentence concerns all questions that are open. It has the id of the latest;
+    for a fallback the journal has a row for each (`said_with` names the latest).
+  - After an adoption the new process does not know the questions asked before and
+    says nothing about them. The job still answers them.
 - The quiet-line nudge: once the voice has spoken, if nothing happens on the
   line for `idle_nudge_ms` (default 8000; 0 turns it off) while no delegation
   waits for its answer, the driver sends the handoff's `idle_instruction` as
@@ -59,10 +84,53 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
   happens" means a transcript delta of either side (GPT-Live streams both with
   the audio), a delegation, or an append. A commentary or thinking append for a
   delegation settles it, the no-job fallback included; an instructions append
-  does not. At most `idle_nudge_max` nudges (default 2, 0..5) go out until the
-  caller speaks again. Both are optional `connector.config` keys; an empty
-  `idle_instruction` (an older orchestrator) sends nothing. Log event:
+  does not, so nobody is asked whether they are still there while a question
+  waits for the job. At most `idle_nudge_max` nudges (default 2, 0..5) go out
+  until the caller speaks again. Both are optional `connector.config` keys; an
+  empty `idle_instruction` (an older orchestrator) sends nothing. Log event:
   `idle_nudge_sent` (`nudge`, the count since the caller last spoke).
+- The end after silence: with `idle_hangup_s` set (0..600; default 0, never),
+  the driver hangs up once nothing has happened on the line for that long and
+  no question is open. It journals `srw_idle_hangup_{session}` with
+  `{"reason": "idle"}`, and the session's close reason is `idle` (`raw_reason`
+  keeps the engine's word). A refused hang-up is tried again. Beside the nudge:
+  - A nudge counts as something that happens, and so do the voice's words after
+    it. A shorter `idle_nudge_ms` therefore asks first, up to `idle_nudge_max`
+    times, and the time runs from the last of them. If both fall due at once,
+    the line hangs up without asking.
+  - It does not need the voice to have spoken. A line nobody uses ends too,
+    counted from the greeting (or from the accept without one), never before
+    the greeting went out.
+  - The latest delegation decides whether a question is open: the job answers
+    earlier ones together with it. The nudge still waits for every delegation.
+  - After a sideband reconnect the time starts again. After an adoption it
+    starts with the first sign of life, because the new process does not know
+    which questions are open.
+  Log event: `idle_hangup`.
+- A page talk (`transport: "webrtc"` with `accepted_at`): a page has the talk
+  with the engine directly, the orchestrator created it, and the driver joins
+  one that is running. It attaches as to a phone call and does the same work,
+  except:
+  - There is no accept, and the first greeting is in the create. The handoff has
+    it too (`greeting_instruction`): when neither side has a transcript 6 seconds
+    after `session.started` (or `greeting_retry_ms`, if that is longer; 0 turns it
+    off), the driver sends it once, as `srw_greeting_retry_{session}`, with the
+    log event `greeting_retry_sent`. It does not after a sideband reconnect or an
+    adoption, because words may have been missed.
+  - The handoff leaves `accept.instructions` empty. A driver from before page talks
+    needs them for a phone call and answers `invalid_handoff`, so it never accepts
+    a page talk. A driver of today refuses a transport it does not know, and
+    `/readyz` lists those it takes (`transports`).
+  - It ends with `session.close` on the sideband, for the maximum duration, the
+    end after silence and the job's hang-up (409 `not_active` while there is no
+    sideband). A close without effect goes out again on the next sideband and
+    after 10 seconds, not at every tick.
+  - The end after silence is always on: 60 seconds when `idle_hangup_s` is 0.
+  - It cannot be transferred: 400 `missing_target`, whatever the line's target.
+  - The engine repeats a talk's settings, instructions included, in
+    `session.started`. The journal and the event stream keep only `id`, `model`
+    and `expires_at` of them.
+  Log event: `page_talk`.
 - The 8 MiB WebSocket limit and 1 MiB exchange limit conflict for oversized
   individual journal rows. Such a row becomes a `kind: error` row with code
   `journal_event_too_large`, original kind, serialized byte size, and SHA-256

@@ -328,6 +328,9 @@ class JobControlDependencies:
     ) = None
     #: ``job_vm_without_charge.JobVMWithoutCharge``
     job_vm_without_charge: Any = None
+    #: Ends the job's running talks and writes their cost, before a Delete
+    #: takes the talks away with the job (services/live/retire.py).
+    end_live_talks: Callable[[str], Awaitable[None]] | None = None
 
 
 class JobControlOperations:
@@ -730,6 +733,9 @@ class JobControlOperations:
                 # A finished job's own teardown may still be settling, which
                 # the workspace step below waits for, so it is asked after.
                 await self._refuse_delete_of_kept_workspace(job_id)
+            end_live_talks = getattr(d, "end_live_talks", None)
+            if end_live_talks is not None:
+                await end_live_talks(job_id)
 
             stateless = job.get("execution_lane") == "stateless"
             with_vm = (

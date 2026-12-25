@@ -101,6 +101,12 @@ _DRAIN_OUTCOME = "interrupted:drain"
 #: admission: at a boundary (drain), or while its effect-authority proof was
 #: in flight, which the fence then fails (authority).
 _HANDED_OVER_ENDS = frozenset({_DRAIN_OUTCOME, "interrupted:authority"})
+#: How long ``message_agent(then_wait=true)`` waits. A question or the end of
+#: the session ends it at once; the limit lets the parent look up now and then.
+THEN_WAIT_S = 120.0
+#: The results of a message a live voice got (``LiveVoiceDriver.answer`` and
+#: a steer). After any other the parent has something to decide first.
+_LIVE_DELIVERED = frozenset({"answered", "answered_late", "steered"})
 
 
 def stopped_not_started_text() -> str:
@@ -1606,21 +1612,22 @@ class SubagentRuntime:
                 # The voice subagent failed: the job has lost its session.
                 ended = "the voice subagent failed"
             if ended is not None:
-                self._live_session_over(ended)
+                self._live_session_over(ended, getattr(driver, "failure", None))
         await self._notify_changed()
 
-    def _live_session_over(self, reason: str) -> None:
+    def _live_session_over(self, reason: str, failure: Optional[str] = None) -> None:
         """The job's own session ended: its phase ends for the strategic one.
 
         Before the wake-up of ``wait_agent``, so the ``check_todos`` after
         that tool call already finds the request. Only the primary session's
         voice subagent does this (a hang-up, the line's maximum duration,
         ``stop_agent``, a session that failed or never connected, a voice
-        subagent that failed); a detach never does.
+        subagent that failed); a detach never does. ``failure`` says why the
+        session failed instead of ending: the job then ends with it.
         """
         end = getattr(self.parent_context, "end_live_session", None)
         if callable(end):
-            end(reason)
+            end(reason, failure=failure)
             return
         replan = getattr(self.parent_context, "request_replan", None)
         if callable(replan):
@@ -1683,28 +1690,39 @@ class SubagentRuntime:
             for q in run.questions
             if q.get("status") == "open" and q is not question
         ]
+        view = {
+            key: question.get(key)
+            for key in (
+                "delegation_id",
+                "request",
+                "transcript_tail",
+                "asked_at",
+                "answer_by",
+            )
+        }
+        if question.get("waited_s", 0) > 0:
+            view["waited"] = (
+                f"The caller asked this {question['waited_s']} s ago, before it "
+                "could reach you, and still waits: answer it first. "
+                "transcript_tail includes what was said since."
+            )
         return {
             "result": "question",
             "handle": run.handle,
             "subagent_type": run.subagent_type,
             "status": run.status,
-            "question": {
-                key: question.get(key)
-                for key in (
-                    "delegation_id",
-                    "request",
-                    "transcript_tail",
-                    "asked_at",
-                    "answer_by",
-                )
-            },
+            "question": view,
             "other_open_questions": still_open,
             "how_to_answer": (
                 "message_agent(handle, message=<the answer in plain words for "
-                "the caller>, reply_to=<delegation_id>) before answer_by; "
-                "after that the caller is told it is noted and it becomes a "
-                "follow-up. Answering a question also settles the open ones "
-                "asked before it."
+                "the caller>, reply_to=<delegation_id>, then_wait=true) before "
+                "answer_by; after that the caller is told it is noted and it "
+                "becomes a follow-up. Answering a question also settles the "
+                "open ones asked before it. then_wait returns the caller's "
+                "next question in the same step, under `next`. A caller who "
+                "wants a person is handed over only if this same message also "
+                'has call_action="transfer", where the line can transfer; '
+                "without it nobody is called, whatever the message says."
             ),
         }
 
@@ -2015,13 +2033,15 @@ class SubagentRuntime:
         *,
         reply_to: Optional[str] = None,
         call_action: Optional[str] = None,
+        then_wait: bool = False,
     ) -> Dict[str, Any]:
         """Steer a live child or durably revive one terminal generation.
 
         For a live voice child, ``reply_to`` answers one of its questions (the
-        voice speaks ``message``), no ``reply_to`` steers the voice, and
+        voice speaks ``message``), no ``reply_to`` steers the voice,
         ``call_action="transfer"`` hands the caller to a person after
-        ``message`` is spoken. A finished session is never revived.
+        ``message`` is spoken, and ``then_wait`` waits for its next question
+        or its end (:meth:`_then_wait`). A finished session is never revived.
         """
         name = self._live_handle(str(handle or "").strip())
         text = str(message or "").strip()
@@ -2031,12 +2051,18 @@ class SubagentRuntime:
         async with self._state_lock:
             live_run = self._background.get(name)
         if live_run is not None and is_live_entry(live_run.entry):
-            return await self._message_live(live_run, text, reply_to, call_action)
-        if reply_to or call_action:
+            outcome = await self._message_live(live_run, text, reply_to, call_action)
+            if then_wait and outcome["result"] in _LIVE_DELIVERED:
+                outcome["next"] = await self._then_wait(
+                    live_run, outcome.get("transfer")
+                )
+            return outcome
+        if reply_to or call_action or then_wait:
             return {
                 "result": "invalid",
                 "handle": name,
-                "error": "reply_to and call_action apply to live voice subagents only",
+                "error": "reply_to, call_action and then_wait apply to live voice "
+                "subagents only",
             }
 
         async with self._state_lock:
@@ -2149,6 +2175,42 @@ class SubagentRuntime:
             outcome["transfer"] = await driver.transfer()
         await self._notify_changed()
         return {"handle": run.handle, **outcome}
+
+    async def _then_wait(
+        self, run: BackgroundRun, transfer: Optional[Mapping[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """The wait after a message, in the same step: what ``wait_agent``
+        returns for ``run``. The model's step between an answer and that
+        wait is one in which the next question lies unread.
+
+        It never starts while a question the parent has read is unanswered:
+        the person would sit out the wait (a holding line sent with
+        ``then_wait``). Nor after a ``transfer`` that failed: the person has
+        just heard that somebody comes.
+        """
+
+        if transfer is not None and transfer.get("result") != "transferring":
+            return {
+                "result": "not_waited",
+                "error": "nobody was called; tell the caller so and offer to "
+                "take a message",
+            }
+        owed = next(
+            (
+                q
+                for q in run.questions
+                if q.get("status") == "open" and q.get("surfaced")
+            ),
+            None,
+        )
+        if owed is not None:
+            return {
+                "result": "not_waited",
+                "open_question": owed["delegation_id"],
+                "error": "this question still waits for your answer; send it "
+                "with reply_to",
+            }
+        return await self.wait_agent(run.handle, THEN_WAIT_S)
 
     async def _hydrate_terminal_handle(self, handle: str) -> Optional[BackgroundRun]:
         """Cold-load one terminal background child under exact parent authority."""
@@ -2549,6 +2611,12 @@ class SubagentRuntime:
             seen.add(handle)
             handle = self._live_successors[handle]
         return handle
+
+    def is_live_voice(self, handle: Any) -> bool:
+        """Whether ``handle`` names a live voice child of this parent. A
+        message to one starts no child and waits for nothing."""
+        run = self._background.get(self._live_handle(str(handle or "").strip()))
+        return run is not None and is_live_entry(run.entry)
 
     def has_completion_blockers(self) -> bool:
         """True while work or a locally undrained committed report remains."""

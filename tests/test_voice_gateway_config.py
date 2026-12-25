@@ -9,11 +9,14 @@ from pathlib import Path
 
 import pytest
 import yaml
+from aiohttp.test_utils import TestClient, TestServer
 
 from shared.runtime.live.webhook import sign_webhook as runtime_sign
 from shared.runtime.live.webhook import verify_webhook
 from voice_gateway.config import ConfigError, load_config
-from voice_gateway.server import sign_webhook
+from voice_gateway.engines import cascade
+from voice_gateway.engines.cascade.settings import PipelineDefaults
+from voice_gateway.server import Gateway, sign_webhook
 
 PYTHON = sys.executable
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -41,6 +44,55 @@ def config_file(tmp_path):
     path = tmp_path / "gateway.yaml"
     path.write_text(yaml.safe_dump(raw))
     return path, raw
+
+
+def test_the_older_source_is_a_list_of_one(config_file):
+    path, raw = config_file
+    assert load_config(path).sources == ({"kind": "scripted"},)
+    path.write_text(yaml.safe_dump({**raw, "source": {"kind": "socket"}}))
+    config = load_config(path)
+    assert config.sources == ({"kind": "socket"},)
+    assert config.source == {"kind": "socket"}
+
+
+@pytest.mark.parametrize("lines", [[], None, "absent"])
+def test_a_gateway_for_pages_alone_needs_no_line(config_file, lines):
+    """What the chart renders with the socket on and no phone."""
+    path, raw = config_file
+    raw = {**raw, "lines": lines}
+    if lines == "absent":
+        del raw["lines"]
+    raw["sources"] = [
+        {
+            "kind": "socket",
+            "listen": "0.0.0.0:18442",
+            "public_url": "wss://srw.example.com/live-audio",
+            "allowed_origins": ["https://srw.example.com"],
+        }
+    ]
+    path.write_text(yaml.safe_dump(raw))
+    config = load_config(path)
+    assert config.lines == {}
+    gateway = Gateway(config)
+    assert gateway.sources == (gateway.socket,)
+    assert gateway.socket.settings.port == 18442
+
+
+def test_a_gateway_has_every_way_in_of_its_config(config_file):
+    path, raw = config_file
+    raw["sources"] = [
+        {"kind": "socket", "listen": "127.0.0.1:18777"},
+        {"kind": "scripted"},
+    ]
+    path.write_text(yaml.safe_dump(raw))
+    gateway = Gateway(load_config(path))
+    assert [type(s).__name__ for s in gateway.sources] == [
+        "SocketSource",
+        "ScriptedCallSource",
+    ]
+    assert gateway.socket is gateway.sources[0]
+    # The test-control API's calls need no page.
+    assert gateway.source is gateway.sources[1]
 
 
 def test_load_relative_secret_files_and_defaults(config_file):
@@ -71,6 +123,22 @@ def test_load_relative_secret_files_and_defaults(config_file):
         ({"profiles": {"bad": {"engine": "scripted", "x": 1}}}, "takes no settings"),
         ({"profiles": {"bad": None}}, "must be a mapping"),
         ({"source": "asterisk"}, "source must"),
+        ({"sources": {"kind": "socket"}}, "sources must be a nonempty list"),
+        ({"sources": []}, "sources must be a nonempty list"),
+        ({"sources": ["socket"]}, "each of sources must be a mapping with a kind"),
+        ({"sources": [{"listen": "127.0.0.1:1"}]}, "each of sources must"),
+        ({"sources": [{"kind": "carrier-pigeon"}]}, "carrier-pigeon|kind must"),
+        (
+            {"source": {"kind": "scripted"}, "sources": [{"kind": "scripted"}]},
+            "give source or sources, not both",
+        ),
+        (
+            {"sources": [{"kind": "scripted"}, {"kind": "socket", "lead_ms": 1}]},
+            r"sources\[1\]: source.lead_ms must",
+        ),
+        ({"sources": [{"kind": "socket"}] * 2}, "sources may name one socket"),
+        ({"lines": [], "sources": [{"kind": "scripted"}]}, "lines must"),
+        ({"lines": {}, "sources": [{"kind": "socket"}]}, "lines must"),
         ({"test_control": "false"}, "true or false"),
         ({"allow_remote_test_control": "yes"}, "true or false"),
         ({"webhook_verify_ssl": "no"}, "true or false"),
@@ -168,3 +236,114 @@ def test_gateway_does_not_import_application_runtime():
         assert "from shared.runtime" not in path.read_text()
         assert "from agent" not in path.read_text()
         assert "from orchestrator" not in path.read_text()
+
+
+def test_the_operators_part_of_a_pushed_voice(config_file):
+    path, raw = config_file
+    assert load_config(path).pipeline_defaults == PipelineDefaults(None, 200)
+    (path.parent / "vad.onnx").touch()
+    given = {"turn": {"vad_model_file": "vad.onnx"}, "playout_lead_ms": 320}
+    path.write_text(yaml.safe_dump({**raw, "pipeline_defaults": given}))
+    model = str(path.parent / "vad.onnx")
+    assert load_config(path).pipeline_defaults == PipelineDefaults(model, 320)
+    for wrong, message in (
+        ({"turn": {"vad_model_file": "missing.onnx"}}, "must be an existing file"),
+        ({"turn": {"smart_turn": False}}, "pipeline_defaults.turn"),
+        ({"filler": "Moment."}, "pipeline_defaults"),
+        ({"playout_lead_ms": 5}, "pipeline_defaults.playout_lead_ms"),
+        ([], "pipeline_defaults"),
+        ("x", "pipeline_defaults"),
+    ):
+        path.write_text(yaml.safe_dump({**raw, "pipeline_defaults": wrong}))
+        with pytest.raises(ConfigError, match=message):
+            load_config(path)
+
+
+# -- what a list of the voices tells -------------------------------------------------------
+
+
+def _voice(tmp_path, **more) -> dict:
+    (tmp_path / "stage-key").write_text("the-stage-key\n")
+    stages = {
+        "stt": {"api": "elevenlabs", "model": "scribe_v3"},
+        "llm": {"model": "gemma-4-12b-it", "extra_body": {"note": "in-the-request"}},
+        "tts": {"model": "eleven_flash_v2_5", "api": "elevenlabs", "voice": "voice-id"},
+    }
+    for stage, body in stages.items():
+        body["base_url"] = f"http://{stage}.example:8000/v1"
+        body["api_key_file"] = "stage-key"
+    (tmp_path / "own.onnx").touch()
+    return {
+        "engine": "cascade",
+        "prompt": "The operator's words.",
+        "turn": {"vad_model_file": "own.onnx"},
+        **stages,
+        **more,
+    }
+
+
+async def _listed(path) -> tuple[list[dict], str]:
+    gateway = Gateway(load_config(path))
+    headers = {"Authorization": "Bearer test-api-key"}
+    async with TestClient(TestServer(gateway.app), headers=headers) as client:
+        response = await client.get("/v1/models")
+        text = await response.text()
+    return json.loads(text)["data"], text
+
+
+@pytest.mark.asyncio
+async def test_the_list_says_what_is_behind_each_voice(
+    config_file, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(cascade, "available", lambda: True)
+    monkeypatch.setattr(cascade, "preload", lambda: None)
+    path, raw = config_file
+    # The operator's part, which a copy gets as well.
+    raw["pipeline_defaults"] = {"turn": {"vad_model_file": "own.onnx"}}
+    raw["profiles"] = {
+        "cascade-gpu": _voice(
+            tmp_path, description="  Runs in the house.\n", language="EN"
+        ),
+        "cascade-plain": _voice(tmp_path),
+        "line-test": {"engine": "echo", "description": "Plays you back."},
+        "scripted": {"engine": "scripted", "description": ""},
+    }
+    path.write_text(yaml.safe_dump(raw))
+    data, text = await _listed(path)
+    common = {
+        "object": "model",
+        "owned_by": "srw-voice-gateway",
+        "capabilities": ["live_voice"],
+    }
+    copies = [each.pop("engine") for each in data[:2]]
+    assert [copy["language"] for copy in copies] == ["en", "de"]
+    for copy in copies:
+        assert copy["stt"] == {"model": "scribe_v3"}
+        assert copy["llm"]["model"] == "gemma-4-12b-it"
+        assert copy["tts"] == {"model": "eleven_flash_v2_5", "voice": "voice-id"}
+    behind = {
+        "format": {"stt": "elevenlabs", "llm": "openai-chat", "tts": "elevenlabs"},
+        "not_copied": ["llm.extra_body.note", "prompt"],
+    }
+    assert data == [
+        {
+            "id": "cascade-gpu",
+            **common,
+            "description": "Runs in the house.",
+            **behind,
+        },
+        {"id": "cascade-plain", **common, **behind},
+        {"id": "line-test", **common, "description": "Plays you back."},
+        {"id": "scripted", **common},
+    ]
+    for private in ("example", "stage-key", ".onnx", "in-the-request", "operator"):
+        assert private not in text
+
+
+@pytest.mark.parametrize("wrong", [7, "x" * 301, ["a"]])
+def test_a_description_is_a_short_text(config_file, wrong):
+    path, raw = config_file
+    raw["profiles"]["scripted"]["description"] = wrong
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ConfigError, match="profile scripted.*description"):
+        load_config(path)

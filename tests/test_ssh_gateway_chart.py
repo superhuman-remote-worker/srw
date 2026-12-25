@@ -799,6 +799,32 @@ def test_cors_middleware_allows_the_service_worker_bypass_header(
     assert "ngsw-bypass" in allow_headers
 
 
+def test_cors_middleware_allows_every_header_the_cockpit_sends(
+    default_docs: list[dict],
+) -> None:
+    """Traefik answers the preflight, so one header missing here and the browser
+    never sends the request: no start of a talk, no Canvas save, no new officer
+    where the API has a host of its own, which is the chart's default.
+    """
+    sources = Path(__file__).resolve().parents[1] / "cockpit" / "src" / "app"
+    name = r"(X-[A-Za-z-]+|If-[A-Za-z-]+|Idempotency-Key|ngsw-bypass)"
+    sent = {
+        found
+        for path in sources.rglob("*.ts")
+        if not path.name.endswith(".spec.ts")
+        for found in re.findall(
+            rf"""['"]{name}['"]\s*:|\.set\(\s*['"]{name}['"]|_HEADER = ['"]{name}['"]""",
+            path.read_text(encoding="utf-8"),
+        )
+        for found in found
+        if found
+    }
+    assert {"Idempotency-Key", "If-Match", "X-Admin-View-As", "X-CSRF"} <= sent
+    middleware = _one(default_docs, "Middleware", "cors")
+    allowed = middleware["spec"]["headers"]["accessControlAllowHeaders"]
+    assert sent - set(allowed) == set()
+
+
 def test_tcp_listener_is_off_by_default(docs: list[dict]) -> None:
     services = _find(docs, "Service", "ssh-gateway")
     assert services

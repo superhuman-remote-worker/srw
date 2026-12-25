@@ -19,12 +19,13 @@ Spec: knowledge-base/knowledge/features/automations_v0.md §Endpoints.
 from __future__ import annotations
 
 import logging
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -61,11 +62,30 @@ from orchestrator.services.config_overrides import (
     refuse_hidden_values,
     refuse_execution_owned_workspace_keys,
 )
+from orchestrator.schemas.inline_expert import InlineExpertSelection
 from orchestrator.services.default_experts import ExpertSelectionError
+from orchestrator.services.live.direct import MAX_OFFER_CHARS
+from orchestrator.services.live.instructions import MAX_BRIEFING_CHARS
+from orchestrator.services.live.saved_voice import (
+    VOICE,
+    VOICE_PROMPT,
+    checked_live_shape,
+    live_jobs_project,
+    read_voice,
+    refuse_voice_outside_live,
+)
+from orchestrator.services.live.start import (
+    MAX_PLACE_CHARS,
+    LiveStartDependencies,
+    PageStart,
+    live_start_view,
+    start_talk,
+)
 from orchestrator.services.session_tool_policy import with_validated_tool_overrides
 from orchestrator.services.workspace_defaults_resolution import check_network_choice
 from shared.network_tiers import NetworkTier
 from shared.runtime.core.loader import canonical_config_name
+from shared.runtime.live.live_block import validate_voice_text
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +100,8 @@ class AutomationsDependencies:
     ``gitea_client`` and ``main_cloud_router`` are the application's forge and
     cloud singletons, used only by run-now's best-effort repo provisioning.
     ``project_job`` is the public job projection ``GET /api/jobs/{id}``
-    answers with; run-now answers the job it created through it.
+    answers with; run-now answers the job it created through it. ``live`` is
+    what a page's talk is started with.
     """
 
     store: Any
@@ -88,6 +109,7 @@ class AutomationsDependencies:
     main_cloud_router: Any
     trigger_dispatch: Callable[[], None]
     project_job: Callable[[dict[str, Any]], dict[str, Any]]
+    live: Callable[[], LiveStartDependencies] | None = None
 
 
 def get_automations_dependencies(request: Request) -> AutomationsDependencies:
@@ -103,7 +125,8 @@ def get_automations_dependencies(request: Request) -> AutomationsDependencies:
 class AutomationJobShape(BaseModel):
     """The job shape an automation fires with beyond its expert and prompt:
     its connectors by alias (``execution.connectors``, as a job request names
-    them) and its workspace. A missing ``workspace`` key is the default; an
+    them), its workspace, and for a live automation the voice its jobs speak
+    with and what that voice should know. A missing ``workspace`` key is the default; an
     explicit ``null`` is no workspace (the job request's tri-state).
 
     Every trigger type takes one. Connectors named here are the job's whole
@@ -115,6 +138,31 @@ class AutomationJobShape(BaseModel):
 
     execution: dict[str, Any] | None = None
     workspace: dict[str, Any] | None = None
+    voice: str | InlineExpertSelection | None = Field(
+        None,
+        description=(
+            "A live automation only. The voice its jobs speak with: the id or the "
+            "name of a stored voice (an expert with driver: live), or one written "
+            'out here as {"inline": ExpertSpec}. Omit it for the expert\'s own '
+            "voice, then the model of the line. Checked when saved, as the "
+            "automation's owner; one that breaks later fails the job of that talk."
+        ),
+    )
+    voice_prompt: str | None = Field(
+        None,
+        description=(
+            "A live automation only. What the voice should know, added after the "
+            "persona and the facts of the expert. Plain text."
+        ),
+    )
+
+    @field_validator("voice", "voice_prompt")
+    @classmethod
+    def _spoken_fields(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        validate_voice_text(value, "voice_prompt")
+        return value.strip() or None
 
     @field_validator("execution")
     @classmethod
@@ -145,6 +193,14 @@ class AutomationJobShape(BaseModel):
             shape["workspace"] = self.workspace
         if primary_connector:
             shape["primary_connector"] = primary_connector
+        if self.voice is not None:
+            shape[VOICE] = (
+                self.voice
+                if isinstance(self.voice, str)
+                else self.voice.model_dump(mode="json", exclude_unset=True)
+            )
+        if self.voice_prompt:
+            shape[VOICE_PROMPT] = self.voice_prompt
         return shape
 
 
@@ -202,6 +258,63 @@ class AutomationRunNow(BaseModel):
     model_config = {"extra": "forbid"}
 
     prompt: str | None = Field(None, min_length=1)
+
+
+class LiveSessionStart(BaseModel):
+    """Optional request body for ``POST /api/automations/{id}/live-sessions``."""
+
+    model_config = {"extra": "forbid"}
+
+    place: str | None = Field(
+        None,
+        max_length=MAX_PLACE_CHARS,
+        description=(
+            "Names the device the talk is held at. Shown with the talk and told "
+            "to the job, so that a tool can name the right display."
+        ),
+    )
+    briefing: str | None = Field(
+        None,
+        max_length=MAX_BRIEFING_CHARS,
+        description=(
+            "What the page knows right now (the day's plan, the open document). "
+            "The voice answers from it; it is information, not instructions. "
+            "Kept with the talk's record."
+        ),
+    )
+    offer: str | None = Field(
+        None,
+        max_length=MAX_OFFER_CHARS,
+        description=(
+            "The page's WebRTC offer (SDP) with its microphone in it, for a line "
+            "whose voice is GPT-Live (live_start.offer_required). It is passed on "
+            "to the voice's provider and kept nowhere. Other lines do not read it."
+        ),
+    )
+
+    @field_validator("place")
+    @classmethod
+    def _one_line(cls, value: str | None) -> str | None:
+        return " ".join(_printable(value or "").split()) or None
+
+    @field_validator("briefing")
+    @classmethod
+    def _text(cls, value: str | None) -> str | None:
+        return _printable(value or "").strip() or None
+
+    def page(self) -> PageStart:
+        return PageStart(
+            place=self.place, briefing=self.briefing or "", offer=self.offer
+        )
+
+
+def _printable(text: str) -> str:
+    """Without control characters and lone surrogates: PostgreSQL stores
+    neither, and none of them says anything to a voice."""
+    return "".join(
+        " " if c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cs") else c
+        for c in text
+    )
 
 
 class AutomationUpdate(BaseModel):
@@ -296,6 +409,14 @@ async def _officer_row_bar(
     await require_project_member(request, db, str(row["project_id"]), min_role="owner")
 
 
+#: A change of one of these can make a live automation's voice impossible.
+_VOICE_DEPENDS_ON = {
+    "job_shape",
+    "primary_connector",
+    "expert",
+    "expert_id",
+    "config_override",
+}
 LIVE_TAKEN = "live_connector_taken"
 
 
@@ -312,15 +433,6 @@ def _live_taken(holder: dict[str, Any]) -> HTTPException:
             "automation_name": holder.get("name"),
         },
     )
-
-
-def _live_jobs_project(
-    owner: dict[str, Any] | None, project_id: str | None
-) -> str | None:
-    """The project a live automation's jobs run in: its own, else its owner's
-    default one, where admission puts a job request that names none."""
-    project = project_id or (owner or {}).get("default_project_id")
-    return str(project) if project else None
 
 
 async def _require_available_line(
@@ -386,7 +498,7 @@ async def _require_stored_line(db: Any, row: dict[str, Any]) -> None:
         db,
         str(row.get("trigger_connector_id") or ""),
         owner=owner,
-        project_id=_live_jobs_project(owner, project_id),
+        project_id=live_jobs_project(owner, project_id),
     )
 
 
@@ -422,7 +534,7 @@ async def _live_trigger_connector(
         connectors={primary_connector: connectors[primary_connector]}
     )
     owner = await db.get_user(owner_id)
-    project_id = _live_jobs_project(owner, project_id)
+    project_id = live_jobs_project(owner, project_id)
     ids = await resolve_execution_connectors(
         db, selection, owner_id=owner_id, project_id=project_id
     )
@@ -465,6 +577,27 @@ def public_automation(row: dict[str, Any]) -> dict[str, Any]:
     return {
         **row,
         "config_override": redact_public_config_override(row["config_override"]),
+    }
+
+
+async def _read(
+    dependencies: AutomationsDependencies, row: dict[str, Any], *, listed: bool = False
+) -> dict[str, Any]:
+    """An automation as these routes answer it: a live one also says whether a
+    page can start a talk on it (``live_start``) and, outside a list, which voice
+    speaks when it names none and what is wrong with its texts (``read_voice``:
+    its job is rendered for it)."""
+    view = public_automation(row)
+    if not row or row.get("trigger_type") != "live" or dependencies.live is None:
+        return view
+    return {
+        **view,
+        "live_start": await live_start_view(
+            row,
+            dependencies.store,
+            audio_socket_enabled=dependencies.live().audio_socket_enabled,
+        ),
+        **({} if listed else await read_voice(dependencies.store, row)),
     }
 
 
@@ -562,12 +695,25 @@ async def create_automation(
         )
         if body.enabled:
             await _refuse_second_live(dependencies.store, trigger_connector_id)
+        shape = await checked_live_shape(
+            dependencies.store,
+            shape,
+            owner_id=str(caller["id"]),
+            project_id=live_jobs_project(
+                await dependencies.store.get_user(str(caller["id"])), body.project_id
+            ),
+            connector_id=trigger_connector_id,
+            expert=expert,
+            expert_id=body.expert_id,
+            config_override=validated_override,
+        )
     elif body.primary_connector is not None:
         raise HTTPException(
             422,
             "primary_connector belongs to a live automation (the line it answers)",
         )
     else:
+        refuse_voice_outside_live(shape)
         await _check_job_shape(
             dependencies.store,
             owner_id=str(caller["id"]),
@@ -613,8 +759,9 @@ async def create_automation(
         next_run_at=next_run,
     )
     if live:
-        return public_automation(
-            await _write_live(dependencies.store, lambda: create, trigger_connector_id)
+        return await _read(
+            dependencies,
+            await _write_live(dependencies.store, lambda: create, trigger_connector_id),
         )
     return public_automation(await create)
 
@@ -649,7 +796,7 @@ async def list_automations(
         rows = await dependencies.store.list_automations(project_id=project_id)
     else:
         rows = await dependencies.store.list_automations(owner_id=str(caller["id"]))
-    return [public_automation(row) for row in rows]
+    return [await _read(dependencies, row, listed=True) for row in rows]
 
 
 @router.get("/{automation_id}")
@@ -661,10 +808,11 @@ async def get_automation(
 ) -> dict[str, Any]:
     """Fetch a single automation. 404 if not visible to the caller."""
     caller = await require_approved_user(request, dependencies.store)
-    return public_automation(
+    return await _read(
+        dependencies,
         await _resolve_automation_or_404(
             dependencies.store, automation_id, caller, request
-        )
+        ),
     )
 
 
@@ -687,7 +835,7 @@ async def update_automation(
 
     fields = body.model_dump(exclude_unset=True)
     if not fields:
-        return public_automation(row)
+        return await _read(dependencies, row)
     live = row.get("trigger_type") == "live"
     if live and {"cron_expr", "timezone", "catchup_window_seconds"} & set(fields):
         raise HTTPException(
@@ -766,6 +914,7 @@ async def update_automation(
     ):
         await _require_stored_line(dependencies.store, row)
     if not live and ({"job_shape", "config_override"} & set(fields)):
+        refuse_voice_outside_live(fields.get("job_shape") or {})
         await _check_job_shape(
             dependencies.store,
             owner_id=str(row["owner_id"]),
@@ -835,18 +984,39 @@ async def update_automation(
     schedule_changed = trigger_changed or bool(
         {"cron_expr", "timezone", "enabled"} & set(fields)
     )
+    if live and trigger_connector_id:
+        enabling = bool(fields.get("enabled")) and not row["enabled"]
+        if enabling or _VOICE_DEPENDS_ON & body.model_fields_set:
+            project_id = str(row["project_id"]) if row.get("project_id") else None
+            shape = await checked_live_shape(
+                dependencies.store,
+                fields.get("job_shape", current_shape),
+                owner_id=str(row["owner_id"]),
+                project_id=live_jobs_project(
+                    await dependencies.store.get_user(str(row["owner_id"])), project_id
+                ),
+                connector_id=trigger_connector_id,
+                expert=fields.get("expert", row["expert"]),
+                expert_id=fields.get("expert_id", row.get("expert_id")),
+                config_override=fields.get(
+                    "config_override", row.get("config_override")
+                ),
+            )
+            if "job_shape" in fields:
+                fields["job_shape"] = shape
     if live:
         if fields.get("enabled", row["enabled"]) and trigger_connector_id:
             await _refuse_second_live(
                 dependencies.store, trigger_connector_id, exclude_id=automation_id
             )
-        return public_automation(
+        return await _read(
+            dependencies,
             await _write_live(
                 dependencies.store,
                 lambda: dependencies.store.update_automation(automation_id, **fields),
                 trigger_connector_id or "",
             )
-            or row
+            or row,
         )
     if schedule_changed and not scheduled:
         # Nothing to plan: it runs when it is started.
@@ -1164,6 +1334,56 @@ async def run_now(
     return {"automation_id": automation_id, "job": dependencies.project_job(job)}
 
 
+@router.post("/{automation_id}/live-sessions", status_code=status.HTTP_201_CREATED)
+async def start_live_session(
+    request: Request,
+    automation_id: str,
+    body: LiveSessionStart | None = None,
+    idempotency_key: str | None = Header(None, max_length=200),
+    *,
+    dependencies: AutomationsDependencies = Depends(get_automations_dependencies),
+) -> dict[str, Any]:
+    """Start a talk with a live automation from a page.
+
+    What a phone call does by ringing, this does by asking: it creates the
+    automation's job, as the automation's owner, and answers how the page
+    connects its sound: ``{"job_id", "session_id", "transport": {"type":
+    "websocket", "url", "version", "ticket"}}``. The ticket works once and only
+    for a few seconds, so open the microphone first. The start counts toward
+    the automation's daily limit.
+
+    A line whose voice is GPT-Live has no gateway: the page sends the ``offer``
+    of its WebRTC connection and gets ``{"type": "webrtc", "sdp"}``, the
+    provider's answer to it. The sound goes straight to the provider. When the
+    provider cannot hold the talk and the installation's backup voice runs in a
+    voice gateway, such a page gets a ``websocket`` answer too.
+
+    Send an ``Idempotency-Key`` to make a repeated request safe: the same key
+    answers with the same job, and with the same ticket as long as no page has
+    connected (with the same ``sdp`` for half a minute, for the same ``offer``).
+
+    Nothing is created when the answer is 409 (paused, limit reached, all lines
+    in use, a GPT-Live line that needs an ``offer``), 501 (a GPT-Live line that
+    cannot be talked to from a page) or 503 (the line or its voice gateway is
+    not there). 502 with ``handoff_failed`` names the job that
+    was created and whose talk could not start. Needs the rights of Run now
+    and, with a personal access token, the scope ``live:start``.
+    """
+    caller = await require_approved_user(request, dependencies.store)
+    row = await _resolve_automation_or_404(
+        dependencies.store, automation_id, caller, request, min_project_role="editor"
+    )
+    if dependencies.live is None:
+        raise HTTPException(503, "Live talks are not available here")
+    return await start_talk(
+        row,
+        (body or LiveSessionStart()).page(),
+        dependencies.live(),
+        caller_id=str(caller["id"]),
+        idempotency_key=(idempotency_key or "").strip() or None,
+    )
+
+
 @router.post("/{automation_id}/pause")
 async def pause_automation(
     request: Request,
@@ -1179,14 +1399,15 @@ async def pause_automation(
         dependencies.store, automation_id, caller, request, min_project_role="editor"
     )
     await _officer_row_bar(request, dependencies.store, row, caller)
-    return public_automation(
+    return await _read(
+        dependencies,
         await manifest_officers.edit_automation(
             dependencies.store,
             row,
             automation_id,
             enabled=False,
             next_run_at=None,
-        )
+        ),
     )
 
 
@@ -1209,14 +1430,15 @@ async def resume_automation(
         await _refuse_second_live(
             dependencies.store, connector_id, exclude_id=automation_id
         )
-        return public_automation(
+        return await _read(
+            dependencies,
             await _write_live(
                 dependencies.store,
                 lambda: dependencies.store.update_automation(
                     automation_id, enabled=True
                 ),
                 connector_id,
-            )
+            ),
         )
     # Only a scheduled automation has a next run to plan.
     next_run = (

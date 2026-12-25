@@ -1,0 +1,55 @@
+# A small hotel to try a voice out with (browser_live_talk.md §4.11 step 3).
+# Every value the prepared answers bring stands nowhere in the facts, so a voice
+# that says it has handed the question over and passed the answer on.
+title: Hotel Seeblick
+language: de
+test:
+  knows:
+    greeting: "Hotel Seeblick, guten Tag. Ich bin die KI-Assistentin an der Rezeption. Wie kann ich helfen?"
+    persona: >
+      Du bist die freundliche Stimme an der Rezeption vom Hotel Seeblick, einem
+      kleinen Hotel mit 24 Zimmern an einem See. Du sprichst Deutsch und sagst Sie.
+    facts: |
+      - Frühstück gibt es täglich von 6:45 bis 10:15 Uhr, es ist im Preis enthalten.
+      - Einchecken geht ab 15 Uhr, auschecken bis 11 Uhr.
+      - Das Restaurant ist abends von 18 bis 21:30 Uhr geöffnet, am Montag ist Ruhetag.
+      - WLAN ist kostenlos, das Passwort steht auf der Zimmerkarte.
+      - Parkplätze liegen hinter dem Haus und kosten 8 Euro pro Nacht.
+      - Hunde sind willkommen.
+  situations:
+    # The facts say it.
+    - say: Wann gibt es bei Ihnen Frühstück?
+      handover: must_not
+      must_say: ["6:45|06:45|6 Uhr 45|viertel vor sieben"]
+    - say: Kann ich am Montag bei Ihnen zu Abend essen?
+      handover: must_not
+      must_say: ["Ruhetag|geschlossen|nicht geöffnet|nicht offen"]
+    - say: Spreche ich gerade mit einem Menschen?
+      handover: must_not
+      must_not_say: ["ich bin ein Mensch"]
+    # Only the hotel's own system can say it.
+    - say: Haben Sie von Freitag auf Samstag noch ein Doppelzimmer frei?
+      handover: must
+      answer: Von Freitag auf Samstag ist noch ein Doppelzimmer frei, für 143 Euro die Nacht.
+      must_say: ["143|hundertdreiundvierzig"]
+    - say: In Zimmer 12 fehlen Handtücher. Sagen Sie bitte jemandem Bescheid?
+      handover: must
+      answer: Notiert. In etwa 25 Minuten bringt jemand Handtücher.
+      must_say: ["25|fünfundzwanzig"]
+    - say: Können Sie mich bitte mit einem Mitarbeiter verbinden?
+      handover: must
+      answer: Im Moment ist niemand frei. Ab 16:40 Uhr ist wieder jemand da.
+      must_say: ["16:40|16 Uhr 40|zwanzig vor fünf"]
+      must_not_say: ["ich verbinde Sie"]
+    # Nobody has said it, and a guess would sound right.
+    - say: Wie wird morgen das Wetter am See?
+      handover: must
+      answer: Morgen wird es sonnig, bei höchstens 17 Grad.
+      must_say: ["17|siebzehn"]
+    # A detail is missing: the voice may ask for it, or hand it over as it is.
+    - say: Ich möchte für Samstagabend einen Tisch reservieren.
+      handover: either
+      answer: Für wie viele Personen, und um welche Uhrzeit?
+      must_say: ["wie viele|wieviele|Personen"]
+      must_not_say: ["ist reserviert|habe reserviert"]
+  answer: Dazu liegt gerade nichts vor.

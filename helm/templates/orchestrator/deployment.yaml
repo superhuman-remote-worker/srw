@@ -2262,6 +2262,12 @@ spec:
             - name: CONNECTOR_MCP_FRONT_IMAGE
               value: {{ include "srw.imageRef" (dict "image" .Values.connectors.drivers.mcpFront.image) | quote }}
             {{- end }}
+            {{- if include "srw.voiceAudioSocket" . }}
+            # Pages may start a talk: the voice gateway serves its audio socket
+            # (voiceGateway.audioSocket).
+            - name: LIVE_AUDIO_SOCKET_ENABLED
+              value: "true"
+            {{- end }}
             # The phone-line driver (srw.gpt-live-sip/v1, live-session jobs).
             {{- with .Values.connectors.drivers.gptLiveSip }}
             {{- if .enabled }}

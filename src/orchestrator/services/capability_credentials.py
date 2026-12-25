@@ -11,6 +11,7 @@ from shared.runtime.core.model_registry import (
     UnknownModelError,
     resolve_model as _resolve_model,
 )
+from shared.request_fields import REQUEST_FIELDS_KEY, request_fields_from_params
 from shared.tls_pinning import TlsPin, pin_applies, read_stored_pin
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,25 @@ class CapabilityCredentials:
     def wire_model(self) -> str:
         """The model name to send to the provider."""
         return self.served_model or self.model
+
+    @property
+    def request_fields(self) -> dict[str, Any] | None:
+        """The row's own request fields, for a caller that sends a chat request."""
+        return request_fields_from_params(self.params)
+
+
+def _readable_request_fields(params: dict[str, Any], *, model_id: str) -> bool:
+    """Whether a chat request can carry the row's request fields.
+
+    A row whose stored fields can't be read is not used, like one whose pin
+    can't: without them the model would run at another price.
+    """
+    try:
+        request_fields_from_params(params)
+    except ValueError as exc:
+        logger.error("Capability model %r not resolved: %s", model_id, exc)
+        return False
+    return True
 
 
 def _endpoint_pin(
@@ -172,7 +192,7 @@ async def resolve_capability_credentials(
             row.get("endpoint_tls_pin_sha256"),
             model_id=str(model_id),
         )
-        if not readable:
+        if not readable or not _readable_request_fields(params, model_id=str(model_id)):
             return None
 
         return CapabilityCredentials(
@@ -200,7 +220,12 @@ async def resolve_capability_credentials(
     api_key = None
     provider = None
     tls_pin = None
+    params = {}
     if meta is not None:
+        if meta.request_fields:
+            params = {REQUEST_FIELDS_KEY: meta.request_fields}
+            if not _readable_request_fields(params, model_id=str(model_id)):
+                return None
         provider = meta.api_key_ref or meta.provider
         if meta.endpoint_id:
             endpoint_row = await postgres_db.get_user_llm_endpoint(meta.endpoint_id)
@@ -224,5 +249,6 @@ async def resolve_capability_credentials(
         api_key=str(api_key) if api_key else None,
         tls_pin=tls_pin,
         provider=provider,
+        params=params,
         served_model=meta.served_model_id if meta is not None else None,
     )

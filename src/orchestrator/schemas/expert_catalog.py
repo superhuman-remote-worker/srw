@@ -16,6 +16,9 @@ class ExpertInfo(BaseModel):
     color: str = "#cba6f7"
     tags: list[str] = []
     expert_type: Literal["worker", "session"] = "worker"
+    #: ``live``: a voice for live jobs and nothing else. Computed from the
+    #: definition, never stored beside it.
+    driver: Literal["live"] | None = None
 
 
 _ALLOWED_EXPERT_PROMPT_KEYS = {
@@ -67,6 +70,8 @@ class ExpertCreate(BaseModel):
     tags: list[str] = []
     config: dict[str, Any] = {}
     prompts: dict[str, Any] = {}
+    #: Shared with everybody. Only an admin, and only a voice.
+    is_global: bool = False
 
     @field_validator("prompts")
     @classmethod
@@ -84,6 +89,8 @@ class ExpertUpdate(BaseModel):
     tags: list[str] | None = None
     config: dict[str, Any] | None = None
     prompts: dict[str, Any] | None = None
+    #: As on create; ``false`` by the owner takes it back. ``null`` says nothing.
+    is_global: bool | None = None
 
     @field_validator("prompts")
     @classmethod

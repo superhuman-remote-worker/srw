@@ -19,8 +19,10 @@ import yaml
 from orchestrator.services.connector_egress import SERVICE_EGRESS_ANNOTATION
 from orchestrator.services.connector_service_launch import label_value
 from shared.connectors.builtin import GPT_LIVE_SIP_SPEC
+from shared.live_voice.row import row_problem
 from voice_gateway.asterisk.render import load_values, render
 from voice_gateway.config import load_config
+from voice_gateway.engines.cascade.settings import PipelineDefaults, pipeline_defaults
 
 ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "helm"
@@ -179,12 +181,16 @@ def test_on_renders_the_gateway_and_the_addon(voice_docs):
 
 
 def _files(tmp_path: Path, text: str, secrets: dict[str, str]) -> Path:
-    """The config with /run/srw-voice moved under tmp_path, its secrets there."""
-    run = tmp_path / "run"
+    """The config with /run/srw-voice moved under tmp_path, its secrets there,
+    and the image's models beside it."""
+    run, models = tmp_path / "run", tmp_path / "models"
+    models.mkdir(exist_ok=True)
+    (models / "silero_vad-v6.2.3.onnx").touch()
     for name, value in secrets.items():
         (run / name).parent.mkdir(parents=True, exist_ok=True)
         (run / name).write_text(value)
     path = tmp_path / "config.yaml"
+    text = text.replace("/opt/srw-voice/models", str(models))
     path.write_text(text.replace("/run/srw-voice", str(run)))
     return path
 
@@ -213,6 +219,25 @@ def test_the_gateway_reads_its_rendered_config(voice_docs, tmp_path):
     assert config.source["ari_url"] == f"http://{FULL}-asterisk-ari.srw.svc:8088"
     assert config.source["media_listen"] == "0.0.0.0:18441"
     assert config.test_control is False
+    model = config.pipeline_defaults.vad_model_file
+    assert model == str(tmp_path / "models/silero_vad-v6.2.3.onnx")
+
+
+def test_a_pushed_voice_gets_the_images_model_of_speech(voice_docs, tmp_path):
+    """The file is the one the image carries; the gateway refuses the config
+    when it is not there."""
+    given = _config(voice_docs)["pipeline_defaults"]
+    path = given["turn"]["vad_model_file"]
+    dockerfile = (ROOT / "docker/Dockerfile.voice-gateway").read_text()
+    assert f"    {path}\n" in dockerfile and list(given) == ["turn"]
+    model = tmp_path / "vad.onnx"
+    model.touch()
+    given = {"turn": {"vad_model_file": str(model)}, "playout_lead_ms": 260}
+    changed = _merge(VOICE, {"voiceGateway": {"pipelineDefaults": given}})
+    assert _config(_docs(tmp_path, changed))["pipeline_defaults"] == given
+    assert pipeline_defaults(given) == PipelineDefaults(str(model), 260)
+    none = _merge(VOICE, {"voiceGateway": {"pipelineDefaults": None}})
+    assert "pipeline_defaults" not in _config(_docs(tmp_path, none))
 
 
 def test_the_renderer_reads_the_addons_values(voice_docs, tmp_path):
@@ -451,6 +476,110 @@ def test_the_profiles_are_seeded_as_live_voice_rows(voice_docs):
     }
 
 
+CASCADES = {
+    "calm": {
+        "engine": "cascade",
+        "stt": {"base_url": "http://stt.voice.svc:8000/v1/", "model": "org/whisper-7"},
+        "llm": {
+            "base_url": "http://llm.voice.svc:8080/v1",
+            "model": "gemma-7b",
+            "context_window": 12288,
+            "max_talks": 2,
+            "note_role": "user",
+            "temperature": 0.3,
+            "extra_body": {"cache_prompt": True},
+        },
+        "tts": {
+            "base_url": "http://stt.voice.svc:8000/v1",
+            "model": "says-7",
+            "voice": "10",
+            "response_format": "wav",
+        },
+    },
+    "hosted": {
+        "engine": "cascade",
+        "stt": {"base_url": "http://other.svc:8000/v1", "model": "org/whisper-7"},
+        "llm": {"base_url": "http://llm.voice.svc:8080/v1", "model": "gemma-7b"},
+        "tts": {
+            "api": "elevenlabs",
+            "base_url": "https://api.elevenlabs.io/v1",
+            "model": "eleven_v4_turbo",
+            "voice": "/run/voices/clip.wav",
+            "api_key_file": "/run/srw-voice/profiles/elevenlabs",
+        },
+    },
+}
+HOSTED_KEY = {"name": "elevenlabs", "secretName": "voice-keys", "key": "eleven"}
+
+
+def test_the_models_behind_the_voices_are_seeded_for_voices_only(tmp_path):
+    """With them a user puts a voice together, or starts from an installed one."""
+    values = {
+        "voiceGateway": {
+            "profiles": {**PROFILES, **CASCADES},
+            "profileSecrets": [HOSTED_KEY],
+        }
+    }
+    docs = _docs(tmp_path, _merge(VOICE, values))
+    _gateway, *servers = _payload(docs)["systemEndpoints"]
+    house, llm, hosted = servers
+    # One endpoint per address and key; a model is seeded once.
+    assert {s["label"]: s["baseUrl"] for s in servers} == {
+        "Voice models at stt.voice.svc:8000/v1": "http://stt.voice.svc:8000/v1",
+        "Voice models at llm.voice.svc:8080/v1": "http://llm.voice.svc:8080/v1",
+        "Voice models at api.elevenlabs.io/v1 (elevenlabs)": (
+            "https://api.elevenlabs.io/v1"
+        ),
+    }
+    assert house["models"] == [
+        {
+            "id": "org/whisper-7-voice",
+            "servedModelId": "org/whisper-7",
+            "displayName": "org/whisper-7 (voice)",
+            "capabilities": ["whisper"],
+            "params": {"live_voice": {"only": True}},
+            "enabled": True,
+        },
+        {
+            "id": "says-7-voice",
+            "servedModelId": "says-7",
+            "displayName": "says-7 (voice)",
+            "capabilities": ["tts"],
+            "params": {
+                "voice": "10",
+                "live_voice": {"only": True, "response_format": "wav"},
+            },
+            "enabled": True,
+        },
+    ]
+    [talks] = llm["models"]
+    assert (talks["capabilities"], talks["contextWindow"]) == (["chat"], 12288)
+    assert talks["params"] == {
+        "live_voice": {"only": True, "max_talks": 2, "note_role": "user"},
+        "request_fields": {"cache_prompt": True},
+    }
+    assert hosted["models"][0]["params"] == {
+        "provider": "elevenlabs",
+        "live_voice": {"only": True},
+    }
+    # Only the names of the Secret and its key leave the profile, for the Job.
+    assert "apiKeyEnv" not in house and "secret" not in hosted
+    job = docs[("Job", f"{FULL}-llm-seed")]["spec"]["template"]["spec"]
+    env = {item["name"]: item for item in job["containers"][0]["env"]}
+    assert env[hosted["apiKeyEnv"]]["valueFrom"]["secretKeyRef"] == {
+        "name": "voice-keys",
+        "key": "eleven",
+    }
+    for server in servers:
+        for row in server["models"]:
+            facts = row["params"]["live_voice"]
+            assert row_problem(facts, row["capabilities"]) is None
+
+    without = _merge(values, {"voiceGateway": {"catalog": {"stages": False}}})
+    docs = _docs(tmp_path, _merge(VOICE, without))
+    assert len(_payload(docs)["systemEndpoints"]) == 1
+
+
 def test_the_gateway_joins_an_existing_seed(tmp_path):
     seed = {
         "llm": {
@@ -500,6 +629,162 @@ def test_an_existing_secret_replaces_the_generated_one(tmp_path):
 # =============================================================================
 
 
+SOCKET = {"voiceGateway": {"audioSocket": {"enabled": True}}}
+PAGES_ONLY = {
+    "voiceGateway": {
+        "enabled": True,
+        "profiles": PROFILES,
+        "audioSocket": {"enabled": True},
+    }
+}
+SINGLE_ORIGIN = {
+    "exposure": {"mode": "single-origin", "singleOrigin": {"address": "192.0.2.80"}},
+    "opencloud": {"enabled": False},
+    "databases": {"neo4j": {"boltTls": {"enabled": False}}},
+}
+
+
+def _config(docs: dict) -> dict:
+    text = docs[("ConfigMap", f"{FULL}-voice-gateway")]["data"]["gateway.yaml"]
+    return yaml.safe_load(text)
+
+
+def _routes_to(docs: dict, service: str) -> list[tuple[str, str]]:
+    """(host, path) of every Ingress path that leads to ``service``."""
+    return [
+        (rule.get("host", ""), path["path"])
+        for (kind, _), doc in docs.items()
+        if kind == "Ingress"
+        for rule in doc["spec"]["rules"]
+        for path in rule["http"]["paths"]
+        if path["backend"]["service"]["name"] == service
+    ]
+
+
+def test_without_the_audio_socket_nothing_of_it_is_rendered(voice_docs):
+    assert "source" in _config(voice_docs) and "sources" not in _config(voice_docs)
+    assert ("Service", f"{FULL}-voice-gateway-audio") not in voice_docs
+    assert not _routes_to(voice_docs, f"{FULL}-voice-gateway-audio")
+    ports = _pod(voice_docs, "voice-gateway")["containers"][0]["ports"]
+    assert [p["name"] for p in ports] == ["api", "media"]
+
+
+def test_phone_and_pages_share_one_gateway(tmp_path):
+    docs = _docs(tmp_path, _merge(VOICE, SOCKET))
+    config = _config(docs)
+    assert "source" not in config
+    phone, pages = config["sources"]
+    assert phone == _config(_docs(tmp_path, VOICE))["source"]
+    assert pages["kind"] == "socket" and pages["listen"] == "0.0.0.0:18442"
+    ((host, path),) = _routes_to(docs, f"{FULL}-voice-gateway-audio")
+    assert path == "/live-audio"
+    assert pages["public_url"] == f"wss://{host}/live-audio"
+    assert pages["allowed_origins"] == [f"https://{host}"]
+    names = _voice_objects(docs)
+    assert ("Service", f"{FULL}-voice-gateway-media") in names
+    assert ("Service", f"{FULL}-voice-gateway-audio") in names
+
+
+def test_the_orchestrator_knows_whether_pages_may_talk(voice_docs, tmp_path):
+    def told(docs: dict) -> str | None:
+        env = _pod(docs, "orchestrator")["containers"][0]["env"]
+        return {e["name"]: e.get("value") for e in env}.get("LIVE_AUDIO_SOCKET_ENABLED")
+
+    assert told(voice_docs) is None
+    assert told(_docs(tmp_path, PAGES_ONLY)) == "true"
+    # The gateway itself off: the switch alone promises nothing.
+    assert told(_docs(tmp_path, SOCKET)) is None
+
+
+def test_the_api_port_is_on_no_ingress(tmp_path):
+    for extra in ({}, SINGLE_ORIGIN):
+        docs = _docs(tmp_path, _merge(PAGES_ONLY, extra))
+        assert not _routes_to(docs, f"{FULL}-voice-gateway")
+        audio = docs[("Service", f"{FULL}-voice-gateway-audio")]["spec"]["ports"]
+        assert [(p["port"], p["targetPort"]) for p in audio] == [(18442, 18442)]
+        api = docs[("Service", f"{FULL}-voice-gateway")]["spec"]["ports"]
+        assert [p["port"] for p in api] == [18440]
+
+
+def test_a_gateway_for_pages_only_has_no_asterisk_part(tmp_path):
+    docs = _docs(tmp_path, PAGES_ONLY)
+    names = {name for _, name in _voice_objects(docs)}
+    assert not {n for n in names if "asterisk" in n or n.endswith("-media")}, names
+    config = _config(docs)
+    assert [s["kind"] for s in config["sources"]] == ["socket"]
+    assert config["lines"] == []
+    pod = _pod(docs, "voice-gateway")
+    assert [p["name"] for p in pod["containers"][0]["ports"]] == ["api", "live-audio"]
+    assert {key for _, key in _mounted(pod).values()} == {"api-key"}
+    secret = docs[("Secret", f"{FULL}-voice-gateway")]
+    assert set(secret["data"]) == {"api-key"}
+    ports = [
+        port["port"]
+        for rule in docs[("NetworkPolicy", f"{FULL}-voice-gateway")]["spec"]["ingress"]
+        for port in rule["ports"]
+    ]
+    assert ports == [18440, 18442]
+
+
+def _audio_rule(docs: dict) -> dict:
+    policy = docs[("NetworkPolicy", f"{FULL}-voice-gateway")]
+    (rule,) = [r for r in policy["spec"]["ingress"] if r["ports"][0]["port"] == 18442]
+    return rule
+
+
+def test_single_origin_serves_the_socket_at_its_one_address(tmp_path):
+    docs = _docs(tmp_path, _merge(PAGES_ONLY, SINGLE_ORIGIN))
+    assert _routes_to(docs, f"{FULL}-voice-gateway-audio") == [("", "/live-audio")]
+    (pages,) = _config(docs)["sources"]
+    assert pages["public_url"] == "wss://192.0.2.80:30443/live-audio"
+    assert pages["allowed_origins"] == ["https://192.0.2.80:30443"]
+    (source,) = _audio_rule(docs)["from"]
+    labels = source["podSelector"]["matchLabels"]
+    assert labels["app.kubernetes.io/component"] == "single-origin-gateway"
+
+
+def test_who_may_reach_the_socket_can_be_narrowed(tmp_path):
+    assert "from" not in _audio_rule(_docs(tmp_path, PAGES_ONLY))
+    edge = {
+        "edgeNamespaceSelector": {
+            "matchLabels": {"kubernetes.io/metadata.name": "ingress"}
+        },
+        "edgePodSelector": {"matchLabels": {"app": "traefik"}},
+    }
+    narrowed = _merge(
+        PAGES_ONLY, {"voiceGateway": {"audioSocket": {"networkPolicy": edge}}}
+    )
+    assert _audio_rule(_docs(tmp_path, narrowed))["from"] == [
+        {
+            "namespaceSelector": edge["edgeNamespaceSelector"],
+            "podSelector": edge["edgePodSelector"],
+        }
+    ]
+
+
+def test_the_talks_at_once_can_be_limited(voice_docs, tmp_path):
+    assert "max_sessions" not in _config(voice_docs)
+    limited = _merge(PAGES_ONLY, {"voiceGateway": {"maxSessions": 3}})
+    assert _config(_docs(tmp_path, limited))["max_sessions"] == 3
+
+
+def test_an_address_and_further_origins_can_be_named(tmp_path):
+    named = {
+        "publicUrl": "wss://talk.example.org/live-audio",
+        "allowedOrigins": ["https://kiosk.example.org"],
+    }
+    docs = _docs(tmp_path, _merge(PAGES_ONLY, {"voiceGateway": {"audioSocket": named}}))
+    (pages,) = _config(docs)["sources"]
+    assert pages["public_url"] == named["publicUrl"]
+    own, *further = pages["allowed_origins"]
+    assert further == named["allowedOrigins"]
+    # The Cockpit's own origin named once more is still one entry.
+    named = {**named, "allowedOrigins": [own, *further]}
+    docs = _docs(tmp_path, _merge(PAGES_ONLY, {"voiceGateway": {"audioSocket": named}}))
+    (pages,) = _config(docs)["sources"]
+    assert pages["allowed_origins"] == [own, *further]
+
+
 def _line(**changes) -> dict:
     return {"voiceGateway": {"lines": [{**LINES[0], **changes}, LINES[1]]}}
 
@@ -544,6 +829,21 @@ def _line(**changes) -> dict:
                 VOICE, {"voiceGateway": {"catalog": {"models": {"gpt-live-1": {}}}}}
             ),
             "names no profile",
+        ),
+        (
+            _merge(PAGES_ONLY, {"asterisk": VOICE["asterisk"]}),
+            "asterisk.enabled needs a phone line",
+        ),
+        (
+            _merge(
+                PAGES_ONLY,
+                {
+                    "voiceGateway": {
+                        "audioSocket": {"publicUrl": "https://talk.example"}
+                    }
+                },
+            ),
+            "audioSocket.publicUrl",
         ),
     ],
 )

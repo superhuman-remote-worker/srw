@@ -30814,6 +30814,8 @@ CREATE TABLE public.knowledge_materialization_intents (
     projected_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    expected_blob_sha text,
+    write_mode text,
     CONSTRAINT knowledge_materialization_intents_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT knowledge_materialization_intents_canonical_state_check CHECK ((canonical_state = ANY (ARRAY['pending_sync'::text, 'canonical'::text, 'failed'::text, 'superseded'::text]))),
     CONSTRAINT knowledge_materialization_intents_projection_state_check CHECK ((projection_state = ANY (ARRAY['pending'::text, 'synced'::text, 'projection_only'::text, 'failed'::text]))),
@@ -30826,6 +30828,20 @@ CREATE TABLE public.knowledge_materialization_intents (
 --
 
 COMMENT ON TABLE public.knowledge_materialization_intents IS 'BP-08 durable canonical-file and projection convergence ledger. The file in the project KB repository is authoritative; pending/failed rows are ineligible for backlog dispatch.';
+
+
+--
+-- Name: COLUMN knowledge_materialization_intents.expected_blob_sha; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.knowledge_materialization_intents.expected_blob_sha IS 'Git blob id the write may replace; NULL when the note did not exist or the version is unknown.';
+
+
+--
+-- Name: COLUMN knowledge_materialization_intents.write_mode; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.knowledge_materialization_intents.write_mode IS 'create or update; NULL when unknown. A repeat without a version never replaces a note.';
 
 
 --

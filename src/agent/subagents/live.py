@@ -19,6 +19,10 @@ driver:
 * speaks the main agent's answer (``message_agent(reply_to=…)`` → a
   ``commentary`` append with the delegation id) and its steering
   (``message_agent`` without ``reply_to`` → an ``instructions`` append);
+* hands over a question asked before the job had joined the same way, with a
+  word that it waited: the pod keeps it open (``drivers/gpt-live-sip``, the
+  early question) unless it had to give it up (a ``fallback`` row), which makes
+  it a follow-up;
 * takes an answer to a later question as settling the earlier ones still
   open (``covered``): a caller who pauses is cut off, and the voice hands on
   the rest as the next question, which the main agent answers with
@@ -26,7 +30,10 @@ driver:
 * after ``answer_timeout_s`` without an answer, tells the caller the request
   is noted and marks the question a follow-up for after the session;
 * ends with the session's ``closed`` event and returns the transcript, the
-  questions and the follow-ups as its report.
+  questions and the follow-ups as its report;
+* says when the session did not end but **failed** (``failure``): its voice
+  broke (an ``error`` with the code ``voice_failed``), or its line never took
+  it. The job then ends as failed (``browser_live_talk.md`` §4.11).
 
 It never ends a session because its job is going away: only an explicit
 ``stop_agent`` (reason :data:`PARENT_STOP_REASON`) says goodbye and hangs up.
@@ -46,6 +53,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -69,22 +77,32 @@ import aiohttp
 
 from agent.subagents.driver import SubagentResult
 from shared.runtime.live.contract import (
+    IDLE_END,
     TERMINAL_SESSION_STATUSES,
+    VOICE_FAILED,
     AppendKind,
+    CloseReason,
     DelegationCreated,
     EngineError,
     SessionClosed,
+    SessionStatus,
     Speaker,
     TranscriptDelta,
     UsageUpdated,
     clip_append_content,
     event_from_wire,
+    refused_as_busy,
 )
+from shared.runtime.live.live_block import (
+    LIVE_DRIVER,
+    VOICE_PROMPT_KEY,
+    find_live_entry,
+)
+from shared.runtime.live.say_now import say_now
 from shared.runtime.live.voice_entry import LiveVoiceError, live_entry_text
 
 logger = logging.getLogger(__name__)
 
-LIVE_DRIVER = "live"
 #: The reason ``SubagentRuntime.stop_agent`` passes; only this one hangs up.
 PARENT_STOP_REASON = "parent requested stop"
 #: The refusal ``delegate_agent`` returns for a live entry (single attach).
@@ -108,6 +126,9 @@ _TRANSCRIPT_TAIL_TURNS = 8
 #: read as a confirmation of the exchange before it ("yes, do that";
 #: phone_calls_as_subagents §7.4 B5).
 _CONFIRMATION_MAX_WORDS = 5
+#: A delta that starts this soon after its speaker's last one goes on with it,
+#: whoever spoke meanwhile. Measured: 0 to 200 ms; a new sentence, seconds.
+_GOES_ON_MS = 500
 _GOODBYE_GRACE_S = 6.0
 #: How long an append or a stop waits for the first connection to the pod.
 _CONNECT_WAIT_S = 5.0
@@ -127,6 +148,24 @@ _ATTACH_ATTEMPTS = 5
 _APPEND_ATTEMPTS = 3
 _SPEAKER_LABEL = {"caller": "Caller", "assistant": "Assistant"}
 _TERMINAL_STATUSES = frozenset(str(status) for status in TERMINAL_SESSION_STATUSES)
+#: A voice's stages (their configuration keys) in a person's words.
+_STAGE_WORDS = {
+    "stt": "speech recognition",
+    "llm": "talking model",
+    "tts": "speech output",
+}
+#: What a provider's HTTP status means for the person who has to repair it.
+_STATUS_WORDS = {
+    401: "the API key was refused",
+    402: "no credit left",
+    403: "access was refused",
+    404: "the model or the address was not found",
+    429: "too many requests or no credit left",
+}
+_NO_REASON = "no reason was recorded"
+#: The engine's answer to an accept when it has no such call any more: the
+#: person hung up while it rang.
+_CALL_GONE = re.compile(r"\bHTTP 404\b")
 
 
 def is_live_entry(entry: Optional[Mapping[str, Any]]) -> bool:
@@ -137,10 +176,14 @@ def is_live_entry(entry: Optional[Mapping[str, Any]]) -> bool:
     return str(entry.get("driver") or "").strip().lower() == LIVE_DRIVER
 
 
-def live_entry_name(roster: Mapping[str, Any]) -> Optional[str]:
-    """The roster's live voice entry (the first one), if it has one."""
+def live_entry_name(
+    roster: Mapping[str, Any], default: Optional[str] = None
+) -> Optional[str]:
+    """The live voice entry this job's session speaks with, if there is one:
+    picked by the rule the orchestrator built the voice with."""
 
-    return next((str(n) for n, e in roster.items() if is_live_entry(e)), None)
+    found = find_live_entry({"subagents": {"default": default, "roster": roster}})
+    return found[0] if found else None
 
 
 def live_session_block(config: Any) -> Optional[Mapping[str, Any]]:
@@ -152,8 +195,37 @@ def live_session_block(config: Any) -> Optional[Mapping[str, Any]]:
     return block
 
 
+def voice_failure_reason(message: str) -> str:
+    """Why a voice failed, from the engine's ``<stage>: <status>``, for a person."""
+
+    message = message.strip()
+    stage, colon, status = message.partition(":")
+    if not colon:
+        return message or _NO_REASON
+    stage, status = stage.strip(), status.strip()
+    code = re.fullmatch(r"(?:HTTP )?([1-5]\d\d)", status)
+    if code is not None:
+        number = int(code[1])
+        status = f"HTTP {number}"
+        meaning = _STATUS_WORDS.get(number)
+        if meaning is None and number >= 500:
+            meaning = "the provider had an error"
+        if meaning:
+            status += f", {meaning}"
+    return f"{_STAGE_WORDS.get(stage, stage)}: {status}"
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _journal_time(value: Any) -> Optional[datetime]:
+    """A journal row's ``created_at``."""
+    try:
+        at = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return at if at.tzinfo is not None else None
 
 
 @dataclass(frozen=True)
@@ -214,6 +286,7 @@ class LiveSessionSettings:
     provider_session_id: str = ""
     lease_token: str = field(default="", repr=False)
     answer_timeout_s: float = DEFAULT_ANSWER_TIMEOUT_S
+    #: Both as the session's voice has to get them (``say_now``).
     follow_up: str = DEFAULT_FOLLOW_UP
     goodbye: str = DEFAULT_GOODBYE
 
@@ -239,6 +312,7 @@ class LiveSessionSettings:
         live = (entry or {}).get("live")
         live = live if isinstance(live, Mapping) else {}
         texts = live.get("texts") if isinstance(live.get("texts"), Mapping) else {}
+        model = str(block.get("model") or "")
         try:
             timeout = float(live.get("answer_timeout_s") or DEFAULT_ANSWER_TIMEOUT_S)
         except (TypeError, ValueError):
@@ -250,8 +324,8 @@ class LiveSessionSettings:
             provider_session_id=str(block.get("provider_session_id") or ""),
             lease_token=lease.token if lease else "",
             answer_timeout_s=timeout if timeout > 0 else DEFAULT_ANSWER_TIMEOUT_S,
-            follow_up=str(texts.get("follow_up") or DEFAULT_FOLLOW_UP),
-            goodbye=str(texts.get("goodbye") or DEFAULT_GOODBYE),
+            follow_up=say_now(str(texts.get("follow_up") or DEFAULT_FOLLOW_UP), model),
+            goodbye=say_now(str(texts.get("goodbye") or DEFAULT_GOODBYE), model),
         )
 
 
@@ -571,10 +645,21 @@ class Turn:
     speaker: str
     text: str
     start_ms: Optional[int] = None
+    #: The last delta's place on the talk's clock.
+    last: Tuple[Optional[int], Optional[int]] = (None, None)
+
+    def goes_on(self, start_ms: Optional[int]) -> bool:
+        """Whether a delta that starts then is the rest of what was said last."""
+        began, ended = self.last
+        if None in (began, ended, start_ms):
+            return False
+        return start_ms > began and start_ms - ended <= _GOES_ON_MS
 
 
 class Transcript:
-    """Transcript deltas grouped into turns (a turn = consecutive deltas of one speaker)."""
+    """Transcript deltas grouped into turns (a turn = consecutive deltas of one
+    speaker). The end of a sentence may arrive when the other side has already
+    begun; it goes to its sentence, and the other side's turn stays one."""
 
     def __init__(self) -> None:
         self.turns: List[Turn] = []
@@ -586,6 +671,7 @@ class Transcript:
         text: str,
         start_ms: Optional[int] = None,
         event_id: Optional[str] = None,
+        end_ms: Optional[int] = None,
     ) -> bool:
         if event_id:
             if event_id in self._seen:
@@ -593,8 +679,9 @@ class Transcript:
             self._seen.add(event_id)
         if not text:
             return False
-        if self.turns and self.turns[-1].speaker == speaker:
-            previous = self.turns[-1].text
+        own = next((t for t in self.turns[:-3:-1] if t.speaker == speaker), None)
+        if own is not None and (own is self.turns[-1] or own.goes_on(start_ms)):
+            previous = own.text
             # Deltas carry their own spacing; a new utterance of the same
             # speaker after a finished sentence may not ("open?I am ill").
             if (
@@ -604,9 +691,11 @@ class Transcript:
                 and not previous[-1].isspace()
             ):
                 text = " " + text
-            self.turns[-1].text += text
+            own.text += text
         else:
-            self.turns.append(Turn(speaker=speaker, text=text, start_ms=start_ms))
+            own = Turn(speaker=speaker, text=text, start_ms=start_ms)
+            self.turns.append(own)
+        own.last = (start_ms, end_ms)
         return True
 
     def caller_text_since(self, turn_index: int) -> str:
@@ -687,6 +776,9 @@ class LiveVoiceDriver:
         #: delegation_id → question dict (shared with ``BackgroundRun.questions``).
         self.questions: Dict[str, Dict[str, Any]] = {}
         self.close_reason: Optional[str] = None
+        #: Why the session failed instead of ending, as a sentence for a
+        #: person; ``None`` for every ordinary end.
+        self.failure: Optional[str] = None
         self.usage_seconds: Optional[float] = None
         self.attach_error: Optional[str] = None
         self._on_question = on_question
@@ -703,6 +795,11 @@ class LiveVoiceDriver:
         self._last_delegation_turn = 0
         self._seen_event_ids: Set[str] = set()
         self._journal_cursor = 0
+        #: Set once the journal was read after the first connection.
+        self._caught_up = asyncio.Event()
+        #: The answers an earlier run of this job gave (from the journal):
+        #: delegation_id → what the voice was sent.
+        self._answered_before: Dict[str, str] = {}
 
     # -- the parts of SubagentDriver the runtime uses ----------------------
     @property
@@ -743,6 +840,7 @@ class LiveVoiceDriver:
             self.running = False
             self._finished = True
             self._connect_settled.set()
+            self._caught_up.set()
             self._loop_done.set()
         return self.classify()
 
@@ -799,6 +897,15 @@ class LiveVoiceDriver:
     async def answer(self, delegation_id: str, text: str) -> Dict[str, Any]:
         """Speak the main agent's answer to one question (``message_agent(reply_to=…)``)."""
 
+        if delegation_id not in self.questions and self.running:
+            # The first step after a restart can come before the journal.
+            try:
+                await asyncio.wait_for(self._caught_up.wait(), _CONNECT_WAIT_S)
+            except asyncio.TimeoutError:
+                pass
+        if self._answered_before.get(delegation_id) == clip_append_content(text):
+            # The step that sent this answer runs again: say it only once.
+            return {"result": "answered", "reply_to": delegation_id}
         question = self.questions.get(delegation_id)
         if question is None:
             return {"result": "unknown_question", "reply_to": delegation_id}
@@ -1039,18 +1146,29 @@ class LiveVoiceDriver:
                     str(row.get("text") or ""),
                     row.get("start_ms"),
                     event_id,
+                    row.get("end_ms"),
                 )
             elif kind == "delegation" and row.get("delegation_id"):
                 delegations.append(
                     {
                         "delegation_id": str(row["delegation_id"]),
                         "turn": len(self.transcript.turns),
+                        "asked_at": _journal_time(row.get("created_at")),
                     }
                 )
             elif kind in ("answer", "follow_up") and row.get("delegation_id"):
                 answered.add(str(row["delegation_id"]))
+                if kind == "answer":
+                    self._answered_before[str(row["delegation_id"])] = str(
+                        row.get("text") or ""
+                    )
             elif kind == "fallback" and row.get("delegation_id"):
                 noted.add(str(row["delegation_id"]))
+            elif kind in ("error", "closed"):
+                payload = row.get("payload")
+                payload = payload if isinstance(payload, Mapping) else {}
+                if VOICE_FAILED in (payload.get("code"), payload.get("raw_reason")):
+                    self._voice_failed(str(row.get("text") or ""))
         for delegation_id in noted:
             # The pod's fallback answered a question while the stream was down.
             question = self.questions.get(delegation_id)
@@ -1077,7 +1195,11 @@ class LiveVoiceDriver:
                 # there: nothing to answer live, but it is a follow-up.
                 self._note_follow_up(item["delegation_id"], upto_turn=item["turn"])
                 continue
-            await self._raise_question(item["delegation_id"], upto_turn=item["turn"])
+            await self._raise_question(
+                item["delegation_id"],
+                upto_turn=item["turn"],
+                asked_at=item["asked_at"],
+            )
 
     def _request_upto(self, upto_turn: Optional[int]) -> str:
         """What the caller said since the previous delegation (advances the mark)."""
@@ -1154,8 +1276,14 @@ class LiveVoiceDriver:
         }
 
     async def _raise_question(
-        self, delegation_id: str, *, upto_turn: Optional[int] = None
+        self,
+        delegation_id: str,
+        *,
+        upto_turn: Optional[int] = None,
+        asked_at: Optional[datetime] = None,
     ) -> None:
+        """Ask the main agent. ``asked_at``: when the caller asked, for a question
+        from the journal; the time for an answer begins now all the same."""
         if delegation_id in self.questions:
             return
         request = self._request_upto(upto_turn)
@@ -1164,7 +1292,8 @@ class LiveVoiceDriver:
             "delegation_id": delegation_id,
             "request": request,
             "transcript_tail": self.transcript.render(last=_TRANSCRIPT_TAIL_TURNS),
-            "asked_at": now.isoformat(),
+            "asked_at": (asked_at or now).isoformat(),
+            "waited_s": int((now - asked_at).total_seconds()) if asked_at else 0,
             "answer_by": (
                 now + timedelta(seconds=self.settings.answer_timeout_s)
             ).isoformat(),
@@ -1205,12 +1334,33 @@ class LiveVoiceDriver:
             question["status"] = "unanswered"
         await self._changed()
 
+    def _voice_failed(self, message: str) -> None:
+        """The talk ends because its voice failed. The first report counts."""
+
+        if self.failure is None:
+            self.failure = (
+                f"The live session's voice failed ({voice_failure_reason(message)})."
+            )
+
     def _settle_from_journal(
         self, session: Mapping[str, Any], fallback: str = "ended"
     ) -> None:
         self.close_reason = str(
             session.get("close_reason") or session.get("status") or fallback
         )
+        error = str(session.get("error") or "")
+        if (
+            session.get("status") == SessionStatus.FAILED
+            and self.failure is None
+            and not _CALL_GONE.search(error)
+        ):
+            detail = re.sub(r"^(?:handoff|accept) failed:\s*", "", error)
+            if refused_as_busy(error):
+                detail = "every place at its voice was taken, try again later"
+            self.failure = (
+                "The live session could not start: its line did not take it "
+                f"({detail or _NO_REASON})."
+            )
         usage = session.get("usage_seconds")
         if isinstance(usage, (int, float)) and not isinstance(usage, bool):
             self.usage_seconds = float(usage)
@@ -1271,7 +1421,9 @@ class LiveVoiceDriver:
             self._seen_event_ids.add(event_id)
         if isinstance(event, TranscriptDelta):
             speaker = "caller" if event.speaker is Speaker.CALLER else "assistant"
-            self.transcript.add(speaker, event.text, event.start_ms, event.event_id)
+            self.transcript.add(
+                speaker, event.text, event.start_ms, event.event_id, event.end_ms
+            )
         elif isinstance(event, DelegationCreated):
             await self._raise_question(event.delegation_id)
         elif isinstance(event, UsageUpdated):
@@ -1280,10 +1432,16 @@ class LiveVoiceDriver:
             logger.info(
                 "live %s: engine error %s: %s", self.handle, event.code, event.message
             )
+            if event.code == VOICE_FAILED:
+                self._voice_failed(event.message)
         elif isinstance(event, SessionClosed):
             self.close_reason = event.reason.value
             if event.usage_seconds is not None:
                 self.usage_seconds = event.usage_seconds
+            if event.raw_reason == VOICE_FAILED and self.failure is None:
+                # The stream lost the error before this close.
+                await self._catch_up()
+                self._voice_failed("")
             return True
         return False
 
@@ -1345,6 +1503,7 @@ class LiveVoiceDriver:
                 # before the stream opened comes from here, and the stream's
                 # replay overlaps it by event_id.
                 await self._catch_up()
+                self._caught_up.set()
                 closed = await self._consume(resp)
             finally:
                 resp.close()
@@ -1366,14 +1525,23 @@ class LiveVoiceDriver:
                     continue
                 break
             if str(pod_session.get("status") or "") in _TERMINAL_STATUSES:
-                await self._catch_up()
-                self._settle_from_journal(pod_session)
+                session = await self._catch_up()
+                # The pod does not say why a session failed; its row does.
+                self._settle_from_journal(
+                    {"error": (session or {}).get("error"), **pod_session}
+                )
                 break
             if outage.elapsed() >= _UNREACHABLE_WINDOW_S:
                 await self._catch_up()
                 self.close_reason = "connection_lost"
                 break
             await self._sleep_or_stop(outage.next_delay())
+        if self.failure is not None and self.close_reason not in (
+            None,
+            str(SessionStatus.FAILED),
+        ):
+            # The engine's own reason is one the pod cannot name.
+            self.close_reason = VOICE_FAILED
         for question in self.open_questions():
             question["status"] = "unanswered"
         self._connect_settled.set()
@@ -1386,12 +1554,21 @@ class LiveVoiceDriver:
             duration = self._clock() - self._started_at
         lines.append(f"Live session {self.settings.session_id}.")
         state = self.close_reason or ("detached" if self._stop_reason else "unknown")
-        lines.append(
-            f"Ended: {state}."
-            if self.close_reason
-            else f"Status: {state} (the session may still be running; its "
-            "connector keeps covering it)."
-        )
+        if not self.close_reason:
+            lines.append(
+                f"Status: {state} (the session may still be running; its "
+                "connector keeps covering it)."
+            )
+        elif self.failure is None:
+            told = f" {IDLE_END}" if state == CloseReason.IDLE else ""
+            lines.append(f"Ended: {state}.{told}")
+        elif state == VOICE_FAILED:
+            lines.append(
+                f"Ended: {state}. {self.failure} The conversation broke off; the "
+                "other person did not end it."
+            )
+        else:
+            lines.append(f"Ended: {state}. {self.failure}")
         if self.usage_seconds is not None:
             lines.append(f"Voice duration: {self.usage_seconds:.0f} s.")
         elif duration is not None:
@@ -1451,7 +1628,7 @@ class LiveVoiceDriver:
             handle=self.handle,
             subagent_type=self.subagent_type,
             subagent_id=self.subagent_id,
-            error=None
+            error=self.failure
             if status != "error"
             else (self.attach_error or "the session ended without a close event"),
         )
@@ -1493,7 +1670,7 @@ async def attach_live_session(context: Any) -> Optional[List[Any]]:
         )
         _end_unattached(context, "the voice subagent could not start")
         return None
-    name = live_entry_name(runtime.roster)
+    name = live_entry_name(runtime.roster, runtime.default)
     if name is None:
         logger.error(
             "live-session job whose expert has no live voice entry: the "
@@ -1551,11 +1728,13 @@ async def attach_live_session(context: Any) -> Optional[List[Any]]:
 
 
 def voice_briefing(entry: Optional[Mapping[str, Any]]) -> str:
-    """The voice's facts for the back office, appended to the attach receipt.
+    """What the voice knows, for the back office: its facts and the job's
+    ``voice_prompt``, appended to the attach receipt.
 
-    The voice answers what its facts cover by itself and hands over the rest;
+    The voice answers what they cover by itself and hands over the rest;
     without them the back office would not know what the person was already
-    told (phone_calls_as_subagents §7.4 I1). ``""`` when there are none.
+    told (phone_calls_as_subagents §7.4 I1). How the voice speaks is not its
+    concern. ``""`` when there is neither.
     """
 
     live = entry.get("live") if isinstance(entry, Mapping) else None
@@ -1565,7 +1744,9 @@ def voice_briefing(entry: Optional[Mapping[str, Any]]) -> str:
         facts = live_entry_text(live, entry, "facts")
     except LiveVoiceError as exc:
         logger.warning("live-session job: the voice's facts are unreadable: %s", exc)
-        return ""
+        facts = ""
+    voice_prompt = str(live.get(VOICE_PROMPT_KEY) or "").strip()
+    facts = "\n\n".join(text for text in (facts, voice_prompt) if text)
     if not facts:
         return ""
     return (

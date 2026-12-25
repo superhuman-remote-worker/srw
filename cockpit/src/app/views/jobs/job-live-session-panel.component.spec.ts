@@ -13,7 +13,7 @@ import { ApiService } from '../../core/services/api.service';
 import { LiveSessionService } from '../../core/services/live-session.service';
 import { ViewportService } from '../../core/services/viewport.service';
 import { JobLiveSessionCardComponent, JobLiveSessionPanelComponent } from './job-live-session-panel.component';
-import { sessionDuration, projectCallTimeline } from './live-session-timeline';
+import { CallTimelineEntry, sessionDuration, projectCallTimeline } from './live-session-timeline';
 import en from '../../../assets/i18n/en.json';
 import de from '../../../assets/i18n/de-DE.json';
 
@@ -28,6 +28,21 @@ describe('session timeline projection', () => {
     expect(projectCallTimeline(rows).timeline).toEqual([
       { type: 'transcript', id: 1, speaker: 'caller', text: 'Haben Sie ein Schwimmbad?' },
       { type: 'transcript', id: 3, speaker: 'assistant', text: 'Ja.' },
+    ]);
+  });
+
+  it('puts the late end of a sentence to its sentence, also behind the question it became', () => {
+    const at = (start_ms: number) => ({ start_ms, end_ms: start_ms + 200 });
+    const rows = [
+      event(1, { text: 'Was steht heute noch', ...at(8200) }),
+      event(2, { kind: 'delegation', delegation_id: 'd-1', text: 'Was steht heute noch' }),
+      event(3, { speaker: 'assistant', text: 'Die Müll', ...at(8400) }),
+      event(4, { text: ' an?', ...at(8400) }),
+      event(5, { speaker: 'assistant', text: 'tonne.', ...at(8600) }),
+      event(6, { text: 'Danke.', ...at(12000) }),
+    ];
+    expect(projectCallTimeline(rows).timeline.map((item) => ('text' in item ? item.text : item.type))).toEqual([
+      'Was steht heute noch an?', 'backoffice', 'Die Mülltonne.', 'Danke.',
     ]);
   });
 
@@ -192,17 +207,16 @@ describe('JobLiveSessionPanelComponent / JobLiveSessionCardComponent', () => {
     Object.defineProperty(fixture.componentInstance, 'initialSession', { value: initialInput });
     Object.defineProperty(fixture.componentInstance, 'jobId', { value: signal('job-1') });
     fixture.detectChanges();
-    // Initializer-based viewChild queries need the same signal mock as inputs
-    // in this JIT harness. DOM geometry is set explicitly in the scroll specs.
-    Object.defineProperty(fixture.componentInstance, 'transcript', {
-      value: signal({
-        nativeElement: (fixture.nativeElement as HTMLElement).querySelector('.session-transcript'),
-      }),
-    });
     return {
       fixture,
       component: fixture.componentInstance,
       root: fixture.nativeElement as HTMLElement,
+      /** What the card gives to the shared transcript, rendered by its own spec. */
+      transcript: () =>
+        (fixture.nativeElement as HTMLElement).querySelector('app-live-transcript') as unknown as {
+          timeline: readonly CallTimelineEntry[];
+          emptyText: string;
+        },
       watch,
       watchSession,
       mobile,
@@ -210,44 +224,72 @@ describe('JobLiveSessionPanelComponent / JobLiveSessionCardComponent', () => {
     };
   }
 
-  it('renders consecutive fragments as one bubble and labels both speakers', () => {
-    const { root } = mount([
+  it('shows the number, the line and the usage, and hands its transcript on', () => {
+    const { root, transcript } = mount([
       event(1, { text: 'Haben Sie ein Schwimm' }),
       event(2, { text: 'bad?' }),
-      event(3, { speaker: 'assistant', text: 'Ich frage nach.' }),
     ]);
     expect(root.querySelector('h3')?.textContent).toBe('+4917600000000');
     expect(root.textContent).toContain('Empfang');
     expect(root.textContent).toContain('Usage: 42 s');
-    expect(root.querySelectorAll('.transcript-bubble')).toHaveLength(2);
-    expect(root.querySelector('.transcript-bubble')?.textContent).toContain(
-      'Haben Sie ein Schwimmbad?',
-    );
-    expect(root.querySelector('.transcript-bubble--assistant')?.textContent).toContain(
-      'Voice assistant',
-    );
+    expect(transcript().timeline).toMatchObject([
+      { type: 'transcript', speaker: 'caller', text: 'Haben Sie ein Schwimmbad?' },
+    ]);
   });
 
-  it('updates the inline back-office card when a linked answer arrives', () => {
-    const { fixture, root, watch } = mount([
-      event(1, { kind: 'delegation', delegation_id: 'd-1' }),
-      event(2, { kind: 'question', delegation_id: 'd-1', payload: { request: 'Therapiebecken?' } }),
-    ]);
-    expect(root.querySelectorAll('.backoffice-card')).toHaveLength(1);
-    expect(root.querySelector('.backoffice-card')?.getAttribute('data-state')).toBe('pending');
-    watch.events.update((rows) => [
-      ...rows,
-      event(3, { kind: 'answer', delegation_id: 'd-1', text: 'Ja, täglich geöffnet.' }),
-    ]);
+  it.each([
+    ['while it is read', session(), true, 'Loading transcript…'],
+    ['while nobody spoke', session(), false, 'Waiting for the conversation…'],
+    ['after an end without words', session({ status: 'ended' }), false, 'No transcript recorded.'],
+  ])('says what an empty transcript means %s', (_, initial, loading, words) => {
+    const { fixture, transcript, watch } = mount([], initial);
+    watch.loading.set(loading);
     fixture.detectChanges();
-    expect(root.querySelectorAll('.backoffice-card')).toHaveLength(1);
-    expect(root.querySelector('.backoffice-card')?.getAttribute('data-state')).toBe('answered');
-    expect(root.querySelector('.backoffice-response')?.textContent).toContain(
-      'Ja, täglich geöffnet.',
-    );
+    expect(transcript().emptyText).toBe(words);
   });
 
-  it('renders fallback, follow-up and steering text in German with a terminal summary', () => {
+  it('names the place of a talk from a page, which has no numbers', () => {
+    const talk = session({ from_number: null, to_number: null, place: 'Lobby display' });
+    const { root } = mount([], talk);
+    expect(root.querySelector('h3')?.textContent).toBe('Lobby display');
+    expect(root.querySelector('.session-route')?.textContent?.trim()).toBe('Started from a page');
+    expect(root.querySelector('.direction-icon')?.textContent?.trim()).toBe('web');
+  });
+
+  it.each([
+    [undefined, session()],
+    ['Voice: Evening voice', session({ voice: { name: 'Evening voice' } })],
+  ])('names the voice only when the server says it: %s', (words, initial) => {
+    const { root } = mount([], initial);
+    expect(root.querySelector('.session-voice')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(words);
+  });
+
+  it.each([
+    [undefined, null],
+    [
+      'The backup voice Spare desk spoke from the start, because the first one failed: its model is switched off',
+      { since: null, stage: null, reason: 'its model is switched off', voice: { id: null, name: 'Spare desk' } },
+    ],
+    [
+      'The backup voice Spare desk spoke from 14:03, because the first one failed: talking model: 401',
+      {
+        since: new Date(2026, 11, 24, 14, 3, 20).toISOString(),
+        stage: 'llm',
+        reason: 'talking model: 401',
+        voice: { id: 'v2', name: 'Spare desk' },
+      },
+    ],
+  ])('says that the backup voice had to speak, since when and why: %s', (words, backup) => {
+    const { root } = mount([], session({ voice: { id: 'v1', name: 'Night desk' }, backup }));
+    expect(root.querySelector('.session-backup')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(words);
+  });
+
+  it('has a heading without a number and without a place', () => {
+    const { root } = mount([], session({ from_number: null, to_number: null }));
+    expect(root.querySelector('h3')?.textContent).toBe(en.jobs.liveSessions.title);
+  });
+
+  it('lists the follow-ups after the talk in German', () => {
     const { root } = mount(
       [
         event(1, { kind: 'question', delegation_id: 'a', text: 'Termin?' }),
@@ -259,17 +301,13 @@ describe('JobLiveSessionPanelComponent / JobLiveSessionCardComponent', () => {
       session({ status: 'ended', ended_at: '2026-10-12T08:00:47Z' }),
       'de-DE',
     );
-    expect(root.textContent).toContain('Rückfrage an das Backoffice');
-    expect(root.textContent).toContain('Notiert');
-    expect(root.textContent).toContain('Follow-up');
-    expect(root.querySelector('.system-line')?.textContent).toContain('Steuerung:');
     expect(root.querySelector('.session-follow-ups')?.textContent).toContain('Termin?');
     expect(root.querySelectorAll('.session-follow-ups li')).toHaveLength(2);
   });
 
   it('keeps post-session follow-ups out of the active-session footer', () => {
-    const { root } = mount([event(1, { kind: 'follow_up', text: 'Termin vereinbaren' })]);
-    expect(root.querySelector('.backoffice-card')?.textContent).toContain('Follow-up');
+    const { root, transcript } = mount([event(1, { kind: 'follow_up', text: 'Termin vereinbaren' })]);
+    expect(transcript().timeline).toMatchObject([{ type: 'backoffice', state: 'followUp' }]);
     expect(root.querySelector('.session-follow-ups')).toBeNull();
   });
 
@@ -295,6 +333,15 @@ describe('JobLiveSessionPanelComponent / JobLiveSessionCardComponent', () => {
     expect(root.querySelector('.session-duration')?.textContent).toBe('0:43');
   });
 
+  it.each([
+    ['en', 'Ended because nobody spoke any more'],
+    ['de-DE', 'Beendet, weil niemand mehr sprach'],
+  ])('says in %s that a line ended after silence', (locale, text) => {
+    const ended = session({ status: 'ended', ended_at: '2026-10-12T08:00:47Z', close_reason: 'idle' });
+    const { root } = mount([], ended, locale);
+    expect(root.querySelector('.close-reason')?.textContent).toContain(text);
+  });
+
   it.each(['ringing', 'failed', 'rejected'] as const)(
     'renders the %s pill without the live pulse',
     (status) => {
@@ -307,34 +354,6 @@ describe('JobLiveSessionPanelComponent / JobLiveSessionCardComponent', () => {
       if (status === 'ringing') expect(root.querySelector('.session-duration')).toBeNull();
     },
   );
-
-  it('pauses scroll following when the reader scrolls up, then jumps to latest', () => {
-    const { fixture, component, root, watch } = mount([event(1)]);
-    const transcript = root.querySelector('.session-transcript') as HTMLElement;
-    Object.defineProperty(transcript, 'scrollHeight', { value: 1000, configurable: true });
-    Object.defineProperty(transcript, 'clientHeight', { value: 200 });
-    transcript.scrollTop = 300;
-    transcript.dispatchEvent(new Event('scroll'));
-    expect(component.following()).toBe(false);
-    watch.events.update((rows) => [...rows, event(2)]);
-    fixture.detectChanges();
-    expect(transcript.scrollTop).toBe(300);
-    expect(root.querySelector('.jump-latest')).not.toBeNull();
-    root.querySelector('.jump-latest app-button')?.dispatchEvent(new CustomEvent('clicked'));
-    fixture.detectChanges();
-    expect(component.following()).toBe(true);
-    expect(transcript.scrollTop).toBe(1000);
-    expect(root.querySelector('.jump-latest')).toBeNull();
-  });
-
-  it('automatically follows new transcript text while the reader is at the bottom', () => {
-    const { fixture, root, watch } = mount([event(1)]);
-    const transcript = root.querySelector('.session-transcript') as HTMLElement;
-    Object.defineProperty(transcript, 'scrollHeight', { value: 1000 });
-    watch.events.update((rows) => [...rows, event(2)]);
-    fixture.detectChanges();
-    expect(transcript.scrollTop).toBe(1000);
-  });
 
   it('keeps the same stream owner on a job-detail refresh and disposes it on close', () => {
     const { fixture, watchSession, initialInput, watch } = mount();
@@ -352,15 +371,7 @@ describe('JobLiveSessionPanelComponent / JobLiveSessionCardComponent', () => {
     mobile.set(true);
     fixture.detectChanges();
     expect(root.querySelector('.session-card--mobile')).not.toBeNull();
-    expect(root.querySelectorAll('.session-transcript')).toHaveLength(1);
-  });
-
-  it('renders transcript text as text, including untrusted markup', () => {
-    const { root } = mount([event(1, { text: '<img src=x onerror=alert(1)>' })]);
-    expect(root.querySelector('.transcript-bubble')?.textContent).toContain(
-      '<img src=x onerror=alert(1)>',
-    );
-    expect(root.querySelector('img')).toBeNull();
+    expect(root.querySelectorAll('app-live-transcript')).toHaveLength(1);
   });
 
   it('hides the panel when the job has no sessions', () => {

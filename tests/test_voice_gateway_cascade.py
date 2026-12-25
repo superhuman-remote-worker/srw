@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import struct
 
 import pytest
 import pytest_asyncio
 
-pytest.importorskip("pipecat")
+from tests._voice_venv import need_pipecat
+
+need_pipecat()
 
 import audioop  # noqa: E402 - audioop-lts, a Pipecat dependency on 3.13+
 
@@ -29,6 +32,7 @@ from pipecat.audio.vad.vad_analyzer import VADAnalyzer  # noqa: E402
 
 from voice_gateway.config import Line  # noqa: E402
 from voice_gateway.engines.cascade import parse_settings  # noqa: E402
+from voice_gateway.engines.cascade.clauses import sentences  # noqa: E402
 from voice_gateway.engines.cascade.engine import CascadeEngine  # noqa: E402
 from voice_gateway.engines.cascade.fileport import FileAudioPort  # noqa: E402
 from pipecat.processors.aggregators import async_tool_messages  # noqa: E402
@@ -46,6 +50,8 @@ from voice_gateway.engines.cascade.services import (  # noqa: E402
     strip_markup,
 )
 from voice_gateway.engines.cascade.settings import (  # noqa: E402
+    FAILED_TALK,
+    FAILED_TURN,
     HOLD_LONGER,
     HOLD_PHRASES,
 )
@@ -58,6 +64,7 @@ INSTRUCTIONS = (
 )
 GREETING = 'Greet the caller now with exactly these words, then listen: "Guten Tag, hier ist das Hotel."'
 FILLER = "Einen Moment, ich schaue nach."
+PREPARED = [*sentences(FAILED_TURN["de"]), *sentences(FAILED_TALK["de"])]
 GREETING_2 = (
     "Greet the caller now with exactly these words, then listen: "
     '"Guten Tag, hier ist das Hotel am 12. März. Ich bin eine KI."'
@@ -94,22 +101,32 @@ class Fakes:
         self.prewarms: list[dict] = []
         self.llm_replies: list = []  # each: str (text) or ("delegate", request[, text])
         self.tts_inputs: list[str] = []
-        #: Seconds between the streamed words of a reply.
+        #: Seconds between the streamed words of a reply, and between what is
+        #: said with a call and the call.
         self.word_delay = 0.0
+        #: Seconds each server takes before its answer.
+        self.slow = {"stt": 0.0, "llm": 0.0, "tts": 0.0}
+        self.call_delay = 0.0
+        #: Why a reply of words ends.
+        self.finish = "stop"
         #: Requests for the filler (prewarmed into the phrase cache at the
         #: call's start), kept out of ``tts_inputs``.
         self.filler_requests = 0
         #: Requests for the hold sentences (prewarmed at the first
         #: delegation), kept out of ``tts_inputs`` too.
         self.hold_requests = 0
+        #: Requests for the sentences prepared for a failure, kept out too.
+        self.prepared_requests = 0
         self.ms_per_char = 40
         #: So many of the next sentences are answered without any audio.
         self.silent = 0
+        self.elevenlabs_requests: list[tuple] = []
 
     async def transcriptions(self, request: web.Request) -> web.Response:
         form = await request.post()
         assert form["model"] == "stt-model" and form["language"] == "de"
         self.stt_calls += 1
+        await asyncio.sleep(self.slow["stt"])
         text = self.stt_texts.pop(0) if self.stt_texts else ""
         return web.json_response({"text": text})
 
@@ -131,6 +148,7 @@ class Fakes:
                 }
             )
         self.llm_requests.append(body)
+        await asyncio.sleep(self.slow["llm"])
         reply = self.llm_replies.pop(0) if self.llm_replies else "Gern."
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
@@ -149,6 +167,7 @@ class Fakes:
             _, ask, *said = reply
             if said:
                 await send({"role": "assistant", "content": said[0]})
+                await asyncio.sleep(self.call_delay)
             call = {
                 "index": 0,
                 "id": f"call_{len(self.llm_requests)}",
@@ -165,7 +184,7 @@ class Fakes:
                 await send({"role": "assistant", "content": word + " "})
                 if self.word_delay:
                     await asyncio.sleep(self.word_delay)
-            await send({}, "stop")
+            await send({}, self.finish)
         await response.write(b"data: [DONE]\n\n")
         return response
 
@@ -176,8 +195,11 @@ class Fakes:
             self.filler_requests += 1
         elif body["input"] in (*HOLD_PHRASES["de"], HOLD_LONGER["de"]):
             self.hold_requests += 1
+        elif body["input"] in PREPARED:
+            self.prepared_requests += 1
         else:
             self.tts_inputs.append(body["input"])
+            await asyncio.sleep(self.slow["tts"])
             if self.silent:
                 self.silent -= 1
                 return web.Response(content_type="audio/pcm")
@@ -188,11 +210,27 @@ class Fakes:
             await response.write(pcm[at : at + 9600])
         return response
 
+    async def elevenlabs(self, request: web.Request) -> web.StreamResponse:
+        self.elevenlabs_requests.append(
+            (
+                request.match_info["voice"],
+                request.headers.get("xi-api-key"),
+                "Authorization" in request.headers,
+                dict(request.query),
+                body := await request.json(),
+            )
+        )
+        response = web.StreamResponse(headers={"Content-Type": "audio/pcm"})
+        await response.prepare(request)
+        await response.write(tone(len(body["text"]) * self.ms_per_char / 1000))
+        return response
+
     async def start(self) -> str:
         app = web.Application()
         app.router.add_post("/v1/audio/transcriptions", self.transcriptions)
         app.router.add_post("/v1/chat/completions", self.completions)
         app.router.add_post("/v1/audio/speech", self.speech)
+        app.router.add_post("/v1/text-to-speech/{voice}/stream", self.elevenlabs)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -220,6 +258,9 @@ class PortSource:
 
 
 class Call:
+    #: What hears speech; None: the gateway's own model.
+    vad = EnergyVAD
+
     def __init__(self, fakes: Fakes, base: str, **overrides):
         raw = {
             "stt": {"base_url": base, "model": "stt-model"},
@@ -250,7 +291,7 @@ class Call:
         self.events: list[dict] = []
 
         def factory():
-            self.engine = CascadeEngine(self.settings, vad=EnergyVAD())
+            self.engine = CascadeEngine(self.settings, vad=self.vad and self.vad())
             return self.engine
 
         line = Line("test", "connector", b"key")
@@ -391,21 +432,23 @@ async def test_short_sentences_play_back_to_back(call, fakes):
 @pytest.mark.asyncio
 async def test_the_voice_comes_back_after_sentences_without_sound(call, fakes):
     # Pipecat stops asking a TTS for good after three such sentences in a
-    # row; the caller then heard nothing for the rest of the call.
+    # row; the caller then heard nothing for the rest of the call. Words of
+    # which nothing was heard are said again.
     fakes.silent = 3
     say = "Greet the caller now with exactly these words, then listen: "
-    await call.append("instructions", say + '"Guten Tag. Hier ist das Hotel. Hallo."')
-    await call.until(lambda: len(fakes.tts_inputs) == 3)
+    words = ["Guten Tag.", "Hier ist das Hotel.", "Hallo."]
+    await call.append("instructions", say + f'"{" ".join(words)}"')
+    await call.until(lambda: len(call.transcripts("assistant")) == 3)
     await call.quiet()
-    assert call.port.played_ms() == 0
+    assert fakes.tts_inputs == words * 2
+    assert [t.strip() for t in call.transcripts("assistant")] == words
 
     fakes.stt_texts = ["Hallo, ist da jemand?"]
     fakes.llm_replies = ["Ja, ich bin da."]
     call.port.say(tone(1.0))
-    await call.until(lambda: call.transcripts("assistant"))
+    await call.until(lambda: len(call.transcripts("assistant")) == 4)
     await call.quiet()
-    assert fakes.tts_inputs[3:] == ["Ja, ich bin da."]
-    assert call.port.played_ms() > 0
+    assert fakes.tts_inputs[6:] == ["Ja, ich bin da."]
 
 
 @pytest.mark.asyncio
@@ -424,6 +467,48 @@ async def test_a_sentence_without_sound_is_not_in_the_transcript(call, fakes):
         "Der dritte Satz.",
     ]
     assert not call.engine.output.speaking()
+
+
+@pytest.mark.asyncio
+async def test_an_elevenlabs_voice_speaks(fakes, tmp_path):
+    key = tmp_path / "elevenlabs"
+    key.write_text("el-key\n")
+    call = Call(
+        fakes,
+        fakes.base,
+        tts={
+            "api": "elevenlabs",
+            "base_url": fakes.base,
+            "model": "eleven_flash_v2_5",
+            "voice": "voice-id",
+            "api_key_file": str(key),
+            "speed": 0.9,
+            "extra_body": {"voice_settings": {"stability": 0.5}},
+        },
+    )
+    await call.accept()
+    try:
+        await call.append("instructions", GREETING)
+        await call.until(lambda: call.transcripts("assistant"))
+        await call.quiet()
+        text = "Guten Tag, hier ist das Hotel."
+        spoken = [r for r in fakes.elevenlabs_requests if r[4]["text"].strip() == text]
+        assert len(spoken) == 1
+        voice, api_key, bearer, query, body = spoken[0]
+        assert (voice, api_key, bearer) == ("voice-id", "el-key", False)
+        assert query == {"output_format": "pcm_16000"}
+        assert body == {
+            "text": body["text"],
+            "model_id": "eleven_flash_v2_5",
+            "language_code": "de",
+            "voice_settings": {"stability": 0.5, "speed": 0.9},
+        }
+        # The filler is prewarmed the same way, so its first use plays at once.
+        assert FILLER in [r[4]["text"] for r in fakes.elevenlabs_requests]
+        assert call.port.played_ms() >= 0.8 * len(text) * fakes.ms_per_char
+        assert fakes.tts_inputs == []
+    finally:
+        await call.close()
 
 
 @pytest.mark.asyncio
@@ -1102,6 +1187,96 @@ async def test_the_back_offices_line_takes_the_next_hold_sentences_place(fakes):
         await call.close()
 
 
+#: What a line's driver sends about a request whose job has not joined yet
+#: (drivers/gpt-live-sip, the early question): no exact words, and the request's id.
+TAKES_LONGER = "Tell the caller that the answer takes longer, reference 7741."
+
+
+@pytest.mark.asyncio
+async def test_a_line_about_an_open_request_leaves_it_open(fakes):
+    call = Call(
+        fakes,
+        fakes.base,
+        hold_after_secs=0.8,
+        hold_max=2,
+        hold_later_secs=2.0,
+        hold_longer="",
+    )
+    await call.accept()
+    try:
+        fakes.stt_texts = ["Was haben wir für Zimmer 12 vereinbart?"]
+        said_of_it = "Das dauert noch etwas, fragen Sie ruhig weiter."
+        fakes.llm_replies = [("delegate", "Absprache zu Zimmer 12"), said_of_it]
+        call.port.say(tone(1.0))
+        await call.until(lambda: len(delegation_ids(call)) == 1)
+        await call.until(lambda: call.transcripts("assistant"))
+        [request] = delegation_ids(call)
+        await call.append("instructions", TAKES_LONGER, request)
+        await call.until(lambda: len(call.port.voice_starts) == 3, timeout=10)
+        said = [t.strip() for t in call.transcripts("assistant")]
+        # In a hold sentence's place, in the voice's words, and the hold
+        # sentences go on: the caller still waits.
+        assert said[:2] == [FILLER, said_of_it] and said[2] in HOLD_PHRASES["de"]
+        quiet = [quiet_before(call, said, n) for n in (1, 2)]
+        assert 550 <= quiet[0] < 1750 and quiet[1] >= 1750, quiet
+        assert list(call.engine._pending) == [request]
+        assert call.engine._shown == "thinking"
+        told = fakes.llm_requests[1]["messages"][-1]
+        assert TAKES_LONGER in told["content"] and "follow it now" in told["content"]
+        # The answer is that request's result, as if nothing had been said.
+        fakes.llm_replies = ["Sie können bis 14:20 Uhr bleiben."]
+        await call.append("commentary", "Abreise 14:20.", request)
+        await call.until(lambda: "14:20" in "".join(call.transcripts("assistant")))
+        assert call.engine._pending == {}
+        last = fakes.llm_requests[-1]["messages"][-1]
+        assert "Abreise 14:20." in last["content"]
+        assert "tell the caller this now" not in last["content"]
+    finally:
+        await call.close()
+
+
+@pytest.mark.asyncio
+async def test_a_note_about_something_else_does_not_wait_for_a_hold(fakes):
+    call = Call(fakes, fakes.base, hold_after_secs=60)
+    await call.accept()
+    try:
+        await _delegated(call, fakes, "Was haben wir für Zimmer 12 vereinbart?")
+        fakes.llm_replies = ["Übrigens, die Sauna öffnet um zehn."]
+        await call.append("instructions", "Mention that the sauna opens at 10.")
+        await call.until(
+            lambda: "Sauna" in "".join(call.transcripts("assistant")), timeout=10
+        )
+    finally:
+        await call.close()
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_is_said_once_after_what_was_said_meanwhile(call, fakes):
+    request = await _delegated(call, fakes, "Was haben wir für Zimmer 12 vereinbart?")
+    fakes.llm_replies = ["Das dauert noch etwas."]
+    await call.append("instructions", TAKES_LONGER, request)
+    await call.until(lambda: len(call.transcripts("assistant")) == 2, timeout=12)
+    await call.quiet()
+    fakes.stt_texts = ["Gibt es Parkplätze?", "Und wann öffnet die Sauna am Sonntag?"]
+    fakes.llm_replies = ["Ja, hinter dem Haus."]
+    call.port.say(tone(1.0))
+    await call.until(lambda: "hinter" in "".join(call.transcripts("assistant")))
+    await call.quiet()
+    before = len(call.port.voice_starts)
+    # The answer comes while the caller asks the next thing.
+    fakes.llm_replies = ["Sie können bis 14:20 bleiben, die Sauna öffnet um zehn."]
+    call.port.say(tone(2.0))
+    await call.until(lambda: call.engine._caller_speaking)
+    await call.append("commentary", "Abreise 14:20.", request)
+    await call.until(lambda: "14:20" in "".join(call.transcripts("assistant")))
+    await asyncio.sleep(1.5)
+    await call.quiet()
+    said = "".join(call.transcripts("assistant"))
+    assert said.count("14:20") == 1
+    # Not into the caller's words.
+    assert call.port.voice_starts[before] > call.port.clip_ends[-1]
+
+
 @pytest.mark.asyncio
 async def test_an_answer_drops_the_back_offices_line_not_said_yet(fakes):
     call = Call(fakes, fakes.base, hold_after_secs=1.5)
@@ -1217,10 +1392,15 @@ async def test_no_second_holding_sentence_right_after_one(call, fakes):
     # on before its call went out, and the call with the rest of the request
     # came seconds later: the filler then made it two holding sentences.
     fakes.stt_texts = ["Ein Zimmer für fünf Personen", "bis Mittwoch, bitte."]
-    fakes.llm_replies = [FILLER, ("delegate", "Fünf Personen bis Mittwoch")]
+    fakes.call_delay = 5.0
+    fakes.llm_replies = [
+        ("delegate", "Fünf Personen", FILLER + " Ich"),
+        ("delegate", "Fünf Personen bis Mittwoch"),
+    ]
     call.port.say(tone(1.0))
     await call.until(lambda: call.transcripts("assistant"))
     await call.quiet()
+    assert delegation_ids(call) == []
     call.port.say(tone(1.0))
     await call.until(lambda: len(delegation_ids(call)) == 1)
     await call.quiet()
@@ -1290,3 +1470,220 @@ async def test_an_answer_with_an_addition_open_may_stay_unsaid(call, fakes):
     # "say only what it already settles, or nothing yet" (prompt rules).
     assert len(fakes.llm_requests) == 3
     assert "zwei Zimmer" not in "".join(fakes.tts_inputs)
+
+
+# =============================================================================
+# The voice says it is checking and forgets the call (24 requests of a test in
+# text: 5 had none, and more words in the prompt did not help)
+# =============================================================================
+
+PERSON = "Einen Moment, ich frage nach."
+
+
+async def _asked(call, fakes, question: str, reply) -> None:
+    """One turn of the caller, until the voice has said what it had to say."""
+    asked = len(fakes.llm_requests)
+    fakes.stt_texts, fakes.llm_replies = [question], [reply]
+    call.port.say(tone(1.0))
+    await call.until(lambda: len(fakes.llm_requests) == asked + 1)
+    await call.until(lambda: not call.engine._llm.generating)
+    await call.quiet()
+
+
+async def _conversation(fakes, question: str, reply) -> list[dict]:
+    """What the model reads at the answer to a request, after a turn in which
+    it replied ``reply``."""
+    call = Call(fakes, fakes.base)
+    await call.accept()
+    try:
+        await _asked(call, fakes, question, reply)
+        (delegation,) = delegation_ids(call)
+        # Heard once, asked once.
+        said = [t.strip() for t in call.transcripts("assistant")]
+        assert len(said) == 1 and len(fakes.llm_requests) == 1
+        fakes.llm_replies = ["Ja, eines ist frei."]
+        await call.append("commentary", "Zimmer 47 ist frei.", delegation)
+        await call.until(lambda: len(fakes.llm_requests) == 2)
+        await call.quiet()
+        assert "eines ist frei" in "".join(call.transcripts("assistant"))
+        text = json.dumps(fakes.llm_requests[1]["messages"], ensure_ascii=False)
+        (made,) = {
+            c["id"]
+            for m in fakes.llm_requests[1]["messages"]
+            for c in m.get("tool_calls") or ()
+        }
+        fakes.llm_requests.clear()
+        return json.loads(text.replace(made, "the-call"))
+    finally:
+        await call.close()
+
+
+@pytest.mark.asyncio
+async def test_a_forgotten_handover_is_made_as_if_the_model_had_called(fakes):
+    question = "Ist am Freitag ein Doppelzimmer frei?"
+    called = await _conversation(fakes, question, ("delegate", question, FILLER))
+    forgotten = await _conversation(fakes, question, FILLER)
+    assert forgotten == called
+    (made,) = [m for m in forgotten if m.get("tool_calls")]
+    assert json.loads(made["tool_calls"][0]["function"]["arguments"]) == {
+        "request": question
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_forgotten_handover_counts_in_the_log_and_the_timing(
+    call, fakes, caplog
+):
+    caplog.set_level(logging.INFO, "voice_gateway")
+    await _asked(call, fakes, "Ist Zimmer 47 frei?", FILLER)
+    await _asked(call, fakes, "Und Zimmer 48?", ("delegate", "Zimmer 48"))
+    turns = [t.as_dict() for t in call.engine.timings.turns]
+    assert [(t["delegated"], t["repaired"]) for t in turns] == [
+        (True, True),
+        (True, False),
+    ]
+    (told,) = [r.getMessage() for r in caplog.records if "forgot" in r.getMessage()]
+    assert call.session.id in told and "(1 in this call)" in told
+    assert "Zimmer" not in caplog.text and "Moment" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_caller_who_wants_a_person_is_handed_over_as_such(call, fakes):
+    await _asked(call, fakes, "Ja, bitte.", PERSON)
+    assert len(delegation_ids(call)) == 1
+    (pending,) = call.engine._pending.values()
+    (made,) = [m for m in call.engine.context.messages if m.get("tool_calls")]
+    assert made["tool_calls"][0]["id"] == pending.tool_call_id
+    assert json.loads(made["tool_calls"][0]["function"]["arguments"]) == {
+        "request": "Möchte mit einem Menschen sprechen: Ja, bitte."
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        FILLER + " Zimmer 47 ist frei.",
+        FILLER + " Für wie viele Nächte?",
+        "Einen Moment bitte, ich schaue nach.",
+        "Auf welchen Namen?",
+    ],
+)
+async def test_a_reply_that_does_not_end_with_the_promise_stands(call, fakes, reply):
+    await _asked(call, fakes, "Ist Zimmer 47 frei?", reply)
+    assert delegation_ids(call) == []
+    assert not call.engine.timings.turns[0].repaired
+
+
+@pytest.mark.asyncio
+async def test_a_promise_after_other_words_is_handed_on_as_well(call, fakes):
+    # The caller waits all the same. Gemma 4 with a persona of its own wording:
+    # 6 of 12 replies to questions its facts do not answer.
+    reply = "Das weiß ich nicht auswendig. " + FILLER
+    await _asked(call, fakes, "Wie lange kochen Kartoffeln?", reply)
+    assert len(delegation_ids(call)) == 1 and call.engine.timings.turns[0].repaired
+    said = " ".join(t.strip() for t in call.transcripts("assistant"))
+    assert said == reply  # and no filler after it
+
+
+@pytest.mark.asyncio
+async def test_a_holding_sentence_while_a_request_is_open_hands_on_the_addition(
+    call, fakes
+):
+    first = await _delegated(call, fakes, "Ist Zimmer 47 frei?")
+    await _asked(call, fakes, "Mit Balkon, bitte.", FILLER)
+    assert len(delegation_ids(call)) == 2 and delegation_ids(call)[0] == first
+    assert set(call.engine._pending) == set(delegation_ids(call))
+    assert call.engine.timings.turns[1].repaired
+    # What the model said; the engine adds no filler of its own to it.
+    assert [t.strip() for t in call.transcripts("assistant")] == [FILLER] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_used_up_its_tokens_on_a_holding_sentence_counts(
+    call, fakes
+):
+    # Whatever it wanted to say after it: the caller heard only the promise.
+    fakes.finish = "length"
+    await _asked(call, fakes, "Ist Zimmer 47 frei?", FILLER)
+    assert len(delegation_ids(call)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reply_the_caller_cut_off_hands_nothing_on(call, fakes):
+    fakes.word_delay = 0.5  # 2.5 s for the sentence
+    fakes.stt_texts = ["Ist Zimmer 47 frei?", "Ach, vergessen Sie es."]
+    fakes.llm_replies = [FILLER, "Gern."]
+    call.port.say(tone(1.0))
+    await call.until(lambda: len(fakes.llm_requests) == 1)
+    call.port.say(tone(1.0))
+    await call.until(lambda: len(fakes.llm_requests) == 2)
+    await call.until(lambda: "Gern." in "".join(call.transcripts("assistant")))
+    await call.quiet()
+    assert delegation_ids(call) == []
+
+
+@pytest.mark.asyncio
+async def test_a_note_that_gets_a_holding_sentence_hands_nothing_on(call, fakes):
+    # Nobody asked for anything: there are no caller's words to hand on.
+    fakes.llm_replies = [FILLER]
+    await call.append("commentary", "Sag, dass das Restaurant heute zu hat.")
+    await call.until(lambda: call.transcripts("assistant"))
+    await call.quiet()
+    assert delegation_ids(call) == [] and len(fakes.llm_requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_words_that_went_out_already_are_not_handed_on_again(call, fakes):
+    fakes.word_delay = 0.1
+    fakes.stt_texts, fakes.llm_replies = ["Ist Zimmer 47 frei?"], [FILLER]
+    call.port.say(tone(1.0))
+    await call.until(lambda: fakes.llm_requests)
+    call.session.caller_since_delegation = False
+    await call.until(lambda: call.transcripts("assistant"))
+    await call.quiet()
+    # Refused, it would have asked the model again.
+    assert delegation_ids(call) == [] and len(fakes.llm_requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_holding_sentence_in_place_of_an_answer_is_not_the_answer(call, fakes):
+    delegation = await _delegated(call, fakes, "Gibt es Housekeeping?")
+    fakes.llm_replies = [FILLER, "Ja, die Zimmer werden täglich gereinigt."]
+    await call.append("commentary", "Zimmerreinigung täglich.", delegation)
+    await call.until(lambda: "täglich" in "".join(call.transcripts("assistant")))
+    await call.quiet()
+    assert len(fakes.llm_requests) == 3 and len(delegation_ids(call)) == 1
+    again = fakes.llm_requests[2]["messages"][-1]["content"]
+    assert "Zimmerreinigung täglich." in again and "tell the caller this now" in again
+
+
+@pytest.mark.asyncio
+async def test_an_answer_is_not_lost_to_words_that_got_no_reply(call, fakes):
+    # Handing those words on would drop the answer that is due.
+    delegation = await _delegated(call, fakes, "Ist Zimmer 47 frei?")
+    await _asked(call, fakes, "Sind Sie noch da?", THOUGHT)
+    fakes.llm_replies = [FILLER, "Ja, Zimmer 47 ist frei."]
+    await call.append("commentary", "Zimmer 47 ist frei.", delegation)
+    await call.until(lambda: "ist frei" in "".join(call.transcripts("assistant")))
+    await call.quiet()
+    assert delegation_ids(call) == [delegation] and len(fakes.llm_requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_voice_s_own_sentences_for_a_handover(fakes):
+    checking = ["Ich sehe kurz nach.", "Moment. Das kläre ich."]
+    call = Call(fakes, fakes.base, checking_phrases=checking, person_phrases=["Gern."])
+    await call.accept()
+    try:
+        # Ready before they are needed, sentence by sentence as they are said.
+        own = {"Ich sehe kurz nach.", "Moment.", "Das kläre ich.", "Gern."}
+        await call.until(lambda: own <= set(fakes.tts_inputs))
+        await _asked(call, fakes, "Ist Zimmer 47 frei?", "Moment. Das kläre ich.")
+        assert len(delegation_ids(call)) == 1 and call.engine.timings.turns[0].repaired
+        assert sorted(fakes.tts_inputs) == sorted(own)
+        rules = fakes.llm_requests[0]["messages"][0]["content"]
+        assert '"Ich sehe kurz nach.", "Moment. Das kläre ich."' in rules
+        assert "ich schaue nach" not in rules and "ich frage nach" not in rules
+    finally:
+        await call.close()

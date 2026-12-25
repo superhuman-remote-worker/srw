@@ -8,7 +8,8 @@ via envFrom on the referenced Secrets.
 
 With voiceGateway.catalog.seed, the voice gateway's endpoint and one
 live_voice row per profile join systemEndpoints (the only entries when
-llm.seed.enabled is false).
+llm.seed.enabled is false), and with catalog.stages the model servers behind
+those profiles.
 
 The seeder is insert-only — re-applying an unchanged payload on `helm upgrade`
 is a no-op, and admin-UI edits to `system_api_keys` / `llm_endpoints`
@@ -115,6 +116,13 @@ data:
               {{- end }}
             enabled: true
           {{- end }}
+      {{- if $catalog.stages }}
+      {{- /* What those voices are made of, for a voice a user puts together. */}}
+      {{- range (include "srw.voiceStageServers" . | fromYaml).servers }}
+      -
+        {{- omit . "secret" | toYaml | nindent 8 }}
+      {{- end }}
+      {{- end }}
       {{- end }}
     systemModels:
       {{- range (ternary .Values.llm.seed.systemModels list $seed) }}
@@ -165,7 +173,7 @@ data:
     provider_catalog.py) and DEFAULT_PIN_CAPABILITY_BY_KIND (seed/llm_config.py);
     a typo fails the render here instead of a warning buried in the Job log.
     */}}
-    {{- $validKinds := list "auxiliary" "browser" "chat" "citation" "embedding" "fetch" "image_generation" "live_voice" "rerank" "search" "search_fallback" "tts" "vision" "whisper" }}
+    {{- $validKinds := list "auxiliary" "browser" "chat" "citation" "embedding" "fetch" "image_generation" "live_voice" "live_voice_fallback" "rerank" "search" "search_fallback" "tts" "vision" "whisper" }}
     defaults:
       {{- range $kind, $decl := (ternary .Values.llm.seed.defaults dict $seed) }}
       {{- if not (has $kind $validKinds) }}

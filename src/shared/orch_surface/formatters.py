@@ -3198,6 +3198,8 @@ def format_knowledge_search(data: dict[str, Any]) -> str:
         return f"No knowledge notes found matching '{query}'."
 
     lines = [f"Knowledge search results for '{query}' ({total} matches):\n"]
+    if data.get("mode") == "words":
+        lines.append("  Searched by words only: no embedding model answered.\n")
     for i, note in enumerate(notes, 1):
         note_id = note.get("note_id", "?")
         title = note.get("title", "Untitled")

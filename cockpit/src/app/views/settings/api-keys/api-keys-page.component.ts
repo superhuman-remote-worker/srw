@@ -43,6 +43,7 @@ interface ScopeOption {
 const ALL_SCOPES: ScopeOption[] = [
   {value: 'jobs:read', i18nKey: 'jobsRead'},
   {value: 'jobs:write', i18nKey: 'jobsWrite'},
+  {value: 'live:start', i18nKey: 'liveStart'},
   {value: 'chat:read', i18nKey: 'chatRead'},
   {value: 'chat:write', i18nKey: 'chatWrite'},
   {value: 'knowledge:read', i18nKey: 'knowledgeRead'},

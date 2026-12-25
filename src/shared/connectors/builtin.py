@@ -1509,9 +1509,9 @@ GIT_SWAP_SPEC = DriverSpec(
 #
 # A phone line: OpenAI's GPT-Live answers the SIP call; this driver's
 # standing pod accepts it at OpenAI when SRW hands the session over, holds
-# the session's sideband, journals it, applies the no-job fallback and the
-# maximum duration, and serves the job's voice subagent (the agent process,
-# by lease) the session's events and its controls. The pod gets the engine
+# the session's sideband, journals it, speaks for the job until it has joined,
+# applies the maximum duration, and serves the job's voice subagent (the agent
+# process, by lease) the session's events and its controls. The pod gets the engine
 # key from the lease exchange with its own identity; nothing secret reaches
 # the agent.
 # ---------------------------------------------------------------------------
@@ -1519,7 +1519,7 @@ GIT_SWAP_SPEC = DriverSpec(
 GPT_LIVE_SIP_SPEC = DriverSpec(
     name="srw.gpt-live-sip/v1",
     legacy_type="gpt_live_sip",
-    title="Phone line (GPT-Live over SIP)",
+    title="Voice line",
     plane="service",
     delivery_forms=("lease_token",),
     config_schema={
@@ -1540,6 +1540,10 @@ GPT_LIVE_SIP_SPEC = DriverSpec(
                 "maximum": 14400,
                 "default": 900,
             },
+            # A question before the job has joined: after this long the voice
+            # says that the answer takes longer, and the job answers when it
+            # joins. For a job that is over, or not there 90 s after the call
+            # began, it says ``live.texts.fallback`` instead.
             "no_job_fallback_s": {
                 "type": "integer",
                 "minimum": 1,
@@ -1582,6 +1586,15 @@ GPT_LIVE_SIP_SPEC = DriverSpec(
                 "minimum": 0,
                 "maximum": 5,
                 "default": 2,
+            },
+            # After this much quiet the pod hangs up (0: never). A nudge
+            # starts the quiet again, so with the defaults above the voice
+            # asks twice first.
+            "idle_hangup_s": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 600,
+                "default": 0,
             },
             # Server-derived from the model's endpoint: the pod's egress.
             "api_host": _MIRROR,

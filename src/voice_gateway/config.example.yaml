@@ -23,6 +23,14 @@ profiles:
 # Both default to false; remove them for a deployment without test control.
 test_control: true
 allow_remote_test_control: true
+# Talks at once in the whole gateway. Omitted: no limit. A model server's own
+# limit is `max_talks` beside its stage in a cascade profile.
+# max_sessions: 10
+# SRW may push a voice for one talk (docs/voice-gateway.md). The operator's part
+# of it: files and timing of this machine.
+# pipeline_defaults:
+#   turn: {vad_model_file: /opt/srw-voice/models/silero_vad-v6.2.3.onnx}
+#   playout_lead_ms: 200
 # Where calls come from. Omitted = scripted (test control only). Asterisk
 # (the addon, local_voice_gateway.md §4.2) runs over ARI; render its config
 # with python -m voice_gateway.asterisk.render (asterisk/addon.example.yaml)
@@ -37,3 +45,11 @@ allow_remote_test_control: true
 #   media_connection: srw-gateway    # the websocket_client.conf entry
 #   media_timeout_s: 5               # accept fails (502) without audio by then
 #   dial_timeout_s: 30               # fallback transfer: how long the target rings
+# Several ways in at once: `sources`, a list of the same entries, instead of
+# `source`. The audio socket for pages (docs/voice-gateway.md) is one of them;
+# with it `lines` may be empty.
+# sources:
+#   - kind: socket
+#     listen: 127.0.0.1:18442        # its own port, never the API's
+#     public_url: wss://srw.example.com/live-audio  # what a page opens
+#     allowed_origins: []            # further https://host[:port] whose pages may connect

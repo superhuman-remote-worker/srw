@@ -513,72 +513,48 @@ class TestAdmitJob:
         dependencies.enforce_readiness.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 class TestLiveVoiceSeesTheEffectiveValue:
-    """A value from an expert or project default reaches the resolved blob."""
+    """The frozen value decides: a live job cannot run without phases."""
 
-    async def test_a_phased_job_gets_its_voice(self):
-        from orchestrator.services.live.admission import resolve_live_voice
+    @staticmethod
+    def _voice(row, override=None):
+        from orchestrator.services.config_resolver import resolve_config
+        from orchestrator.services.live.admission import frozen_live_voice
 
-        voice = await resolve_live_voice(
-            MagicMock(),
-            config_name="worker_base",
-            expert_id=None,
-            expert_row=_bundled_row("receptionist"),
-            config_override=None,
+        blob = resolve_config(
+            base_config_name="worker_base",
+            expert_row=row,
+            request_override=override,
+            expert_type="worker",
+            db_refs={},
         )
-        assert voice is not None
+        return frozen_live_voice(blob["agent"])
 
-    async def test_an_expert_without_phases_is_refused(self):
-        from orchestrator.services.live.admission import resolve_live_voice
+    def test_a_phased_job_gets_its_voice(self):
+        assert self._voice(_bundled_row("receptionist")).entry == "voice"
+
+    def test_an_expert_without_phases_is_refused(self):
         from orchestrator.services.live.instructions import LiveVoiceError
 
         with pytest.raises(LiveVoiceError, match="without phases"):
-            await resolve_live_voice(
-                MagicMock(),
-                config_name="worker_base",
-                expert_id=None,
-                expert_row=_bundled_row("receptionist", phases=False),
-                config_override=None,
-            )
+            self._voice(_bundled_row("receptionist", phases=False))
 
-    async def test_an_expert_that_does_not_state_it_is_refused(self):
+    def test_an_expert_that_does_not_state_it_is_refused(self):
         # The backstop: admission stamps phases: true on every live-session
-        # job before it asks for the voice.
-        from orchestrator.services.live.admission import resolve_live_voice
+        # job before it is created.
         from orchestrator.services.live.instructions import LiveVoiceError
 
         row = _bundled_row("receptionist")
         row["config"].pop("phases")
         with pytest.raises(LiveVoiceError, match="without phases"):
-            await resolve_live_voice(
-                MagicMock(),
-                config_name="worker_base",
-                expert_id=None,
-                expert_row=row,
-                config_override=None,
-            )
-        voice = await resolve_live_voice(
-            MagicMock(),
-            config_name="worker_base",
-            expert_id=None,
-            expert_row=row,
-            config_override={"phases": True},
-        )
-        assert voice is not None
+            self._voice(row)
+        assert self._voice(row, {"phases": True}).entry == "voice"
 
-    async def test_a_project_default_in_the_override_is_refused(self):
-        from orchestrator.services.live.admission import resolve_live_voice
+    def test_a_project_default_in_the_override_is_refused(self):
         from orchestrator.services.live.instructions import LiveVoiceError
 
         with pytest.raises(LiveVoiceError, match="without phases"):
-            await resolve_live_voice(
-                MagicMock(),
-                config_name="worker_base",
-                expert_id=None,
-                expert_row=_bundled_row("receptionist"),
-                config_override={"phases": False},
-            )
+            self._voice(_bundled_row("receptionist"), {"phases": False})
 
 
 class TestSubJobsNeverInherit:

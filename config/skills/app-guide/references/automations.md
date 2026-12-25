@@ -12,9 +12,20 @@ journey_ids:
 An **automation** saves a job template. A schedule creates a job at each due
 time. **On demand** saves the template without a schedule. Use **Run now**
 or the run-now API to start it. A live automation answers incoming live
-sessions on its selected connector. To enable it, or to save it enabled, that
+sessions on its selected connector: **Voice** chooses who speaks (made under
+**Customize → Voice pipelines**; not chosen, it is the expert's own voice or the
+line's), and **What the voice should know** gives it its facts. To enable it, or to save it enabled, that
 connector must be available in the automation's project. For a mailbox, use a
 scheduled check or let an external service request a run.
+
+**Workspace** decides how soon a live automation can help. The voice speaks at
+once, but the agent behind it can answer questions only after the workspace has
+started: 40 to 60 seconds in our tests, about 10 with **No workspace**. A
+question asked earlier waits, and the agent answers it when it is there. A new
+live automation preselects what its expert recommends, unless the project has a
+workspace default of its own, and the form says so when the chosen workspace has
+to start first. One saved earlier keeps its workspace: open **Edit** and choose
+**No workspace** if its agent needs no files and no shell.
 
 ## Connectors and access
 
@@ -65,11 +76,10 @@ Check which connectors the job actually received before using it as a template.
 
 Each fired job gets the project's default network, or the installation's
 (see **Choosing a network** in the jobs guide), unless the automation names
-one. The editor's **Schedule** form has no **Network** field; through the
-API, an automation can carry `network_tier` (`no-internet`, `internet-only`
-or `home-allowed`). SRW checks it when the automation is saved and again at
-each fire, as the automation's owner, so a fire is refused when the project
-has since been narrowed below it.
+one: **Network** in the editor, or `network_tier` through the API
+(`no-internet`, `internet-only` or `home-allowed`). SRW checks it when the
+automation is saved and again at each fire, as the automation's owner, so a fire
+is refused when the project has since been narrowed below it.
 
 An expert selected from the database-backed roster is pinned by its
 stable ID, so renaming it does not silently repoint the schedule; later edits

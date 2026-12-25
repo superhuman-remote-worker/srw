@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import httpx
 import yaml
@@ -39,6 +40,8 @@ from orchestrator.services.capability_credentials import (
 )
 from orchestrator.services.family_matcher import detect_family
 from orchestrator.services.usage_ledger import UsageEvent, UsageLedger
+from shared.request_fields import with_request_fields
+from shared.runtime.core.model_access import model_allowed
 from shared.tls_pinning import TlsPin, pin_failure_in, pinned_sdk_http_client
 
 logger = logging.getLogger(__name__)
@@ -255,12 +258,18 @@ def _aux_family_extra_body(model: str) -> dict:
     return dict(extra) if isinstance(extra, dict) else {}
 
 
-def _aux_extra_body(model: str, level: Optional[str] = None) -> dict:
+def _aux_extra_body(
+    model: str, level: Optional[str] = None, request_fields: Optional[dict] = None
+) -> dict:
     """Full ``extra_body`` for a TTS aux call: the family's static anti-leak
     ``settings.extra_body`` (e.g. ``reasoning_split``) merged with the reasoning
     on/off toggle. The reasoning toggle wins on any key overlap (they're
-    disjoint in practice: ``reasoning_split`` vs ``chat_template_kwargs``)."""
-    return {**_aux_family_extra_body(model), **_aux_reasoning_body(model, level)}
+    disjoint in practice: ``reasoning_split`` vs ``chat_template_kwargs``). The
+    catalog row's ``request_fields`` come last and win."""
+    return with_request_fields(
+        {**_aux_family_extra_body(model), **_aux_reasoning_body(model, level)},
+        request_fields,
+    )
 
 
 # Belt-and-suspenders think-tag stripping. Even with reasoning_split (above),
@@ -641,13 +650,16 @@ async def _formulate_for_speech(
     ref_id: Optional[str] = None,
     custom_prompt: Optional[str] = None,
     reasoning_level: Optional[str] = None,
+    request_fields: Optional[dict] = None,
+    catalog_model: Optional[str] = None,
 ) -> str:
     """Run the auxiliary LLM to rewrite ``text`` for natural speech.
 
     ``custom_prompt`` (the user's standing read-aloud instructions) and
     ``reasoning_level`` (off by default) come from the user's ``read_aloud``
     settings; both feed the cache key so a preference change doesn't replay a
-    stale rewrite."""
+    stale rewrite. ``catalog_model`` is the id the tokens are metered under when
+    the provider knows the model by another name (``model``)."""
     cache_key = _hash_key(
         model, _rewrite_variant_key(custom_prompt, reasoning_level), text
     )
@@ -687,7 +699,7 @@ async def _formulate_for_speech(
                 {"role": "user", "content": text},
             ],
             temperature=0.3,
-            extra_body=_aux_extra_body(model, reasoning_level),
+            extra_body=_aux_extra_body(model, reasoning_level, request_fields),
         )
         rewritten = _strip_think_tags(response.choices[0].message.content or "")
         if _metering_enabled(ledger):
@@ -695,7 +707,7 @@ async def _formulate_for_speech(
                 ledger,
                 _llm_token_events(
                     response,
-                    model=model,
+                    model=catalog_model or model,
                     stage="formulate",
                     user_id=user_id,
                     ref_id=ref_id,
@@ -821,33 +833,53 @@ _voices_lock = asyncio.Lock()
 
 def _map_elevenlabs_voice(v: dict) -> dict:
     """One ``GET /v2/voices`` entry → the picker's ``{id, name, labels,
-    preview_url}``. ``labels`` (accent / gender / age / description) is
+    preview_url, cloned}``. ``labels`` (accent / gender / age / description) is
     ElevenLabs' own metadata — strictly better than prefix-decoding — and the
     cockpit composes option labels from it. ``preview_url`` is a public CDN mp3
-    the browser can hotlink to audition the voice without spending characters."""
+    the browser can hotlink to audition the voice without spending characters.
+    ``cloned``: it was made from recordings of a person, here or by who shared it."""
     labels = v.get("labels")
     return {
         "id": v.get("voice_id") or "",
         "name": v.get("name") or v.get("voice_id") or "",
         "labels": labels if isinstance(labels, dict) else {},
         "preview_url": v.get("preview_url") or None,
+        "cloned": v.get("category") in ("cloned", "professional"),
     }
 
 
-async def _fetch_elevenlabs_voices(api_key: str, timeout: float = 15.0) -> list[dict]:
-    """Live ``GET /v2/voices`` → mapped picker entries. Raises on HTTP error so
-    the caller can log-and-degrade rather than cache a failure."""
+#: ElevenLabs gives 10 voices a page unless asked for more; 100 is its most.
+_VOICES_PAGE_SIZE = 100
+_VOICES_MAX_PAGES = 50
+
+
+async def _fetch_elevenlabs_voices(
+    api_key: str, timeout: float = 15.0, base: str = _ELEVENLABS_BASE
+) -> list[dict]:
+    """Live ``GET /v2/voices``, every page → mapped picker entries. Raises on HTTP
+    error so the caller can log-and-degrade rather than cache a failure."""
+    found: list[dict] = []
+    params: dict[str, Any] = {"page_size": _VOICES_PAGE_SIZE}
     async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.get(
-            f"{_ELEVENLABS_BASE}/v2/voices",
-            headers={"xi-api-key": api_key, "accept": "application/json"},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    voices = data.get("voices") if isinstance(data, dict) else None
-    if not isinstance(voices, list):
-        return []
-    return [_map_elevenlabs_voice(v) for v in voices if isinstance(v, dict)]
+        for _ in range(_VOICES_MAX_PAGES):
+            resp = await client.get(
+                f"{base}/v2/voices",
+                params=params,
+                headers={"xi-api-key": api_key, "accept": "application/json"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            data = data if isinstance(data, dict) else {}
+            voices = data.get("voices")
+            if isinstance(voices, list):
+                found += [
+                    _map_elevenlabs_voice(v) for v in voices if isinstance(v, dict)
+                ]
+            token = data.get("next_page_token")
+            if not data.get("has_more") or not token:
+                break
+            params = {**params, "next_page_token": token}
+    return found
 
 
 async def invalidate_account_voices_cache() -> None:
@@ -894,7 +926,7 @@ async def list_account_voices(*, user_id: str, postgres_db) -> dict:
     """Voices the user's configured TTS backend offers, for the Settings picker.
 
     Returns ``{"backend": <str|None>, "voices": [{id, name, labels,
-    preview_url}]}``. Only ElevenLabs returns a populated list (fetched live
+    preview_url, cloned}]}``. Only ElevenLabs returns a populated list (fetched live
     from the one-per-deployment account, cached ~5 min); Kokoro/OpenAI return
     ``voices: []`` because the cockpit holds their static catalogs locally. No
     TTS model configured → ``backend: None``. A listing failure degrades to an
@@ -910,25 +942,56 @@ async def list_account_voices(*, user_id: str, postgres_db) -> dict:
     if not key:
         logger.warning("ElevenLabs voice list: no ELEVENLABS_API_KEY resolved")
         return {"backend": backend, "voices": []}
+    return {"backend": backend, "voices": await _account_voices(key)}
 
-    cache_key = _hash_key("el-voices", key)
+
+async def list_model_voices(model: str, *, grants: Any, postgres_db) -> dict:
+    """The voices of one speaking model of the catalog, in the shape of
+    :func:`list_account_voices`: those of the account its row has the key of. A
+    model that does not exist, that the caller may not use, or that no voice can
+    be made of has none, like one whose account does not answer."""
+    from orchestrator.services.live.voice_models import stage_server
+
+    row = None
+    if model_allowed(model, grants):
+        row = await postgres_db.resolve_catalog_model(model, capability="tts")
+    try:
+        server = stage_server("tts", row) if row else None
+    except ValueError as exc:
+        logger.info("No voices of %r to list: it %s", model, exc)
+        server = None
+    if server is None:
+        return {"backend": None, "voices": []}
+    if server["api"] != "elevenlabs":
+        return {"backend": "openai", "voices": []}
+    account = urlsplit(server["base_url"])
+    voices = await _account_voices(
+        server["api_key"], f"{account.scheme}://{account.netloc}"
+    )
+    return {"backend": "elevenlabs", "voices": voices}
+
+
+async def _account_voices(key: str, base: str = _ELEVENLABS_BASE) -> list[dict]:
+    """The voices of one ElevenLabs account, cached ~5 min; none when they cannot
+    be read."""
+    cache_key = _hash_key("el-voices", base, key)
     async with _voices_lock:
         hit = _voices_cache.get(cache_key)
         if (
             hit is not None
             and (_now() - hit[0]).total_seconds() < _VOICES_CACHE_TTL_SECONDS
         ):
-            return {"backend": backend, "voices": hit[1]}
+            return hit[1]
 
     try:
-        voices = await _fetch_elevenlabs_voices(key)
+        voices = await _fetch_elevenlabs_voices(key, base=base)
     except Exception:
         logger.exception("ElevenLabs voice list fetch failed")
-        return {"backend": backend, "voices": []}
+        return []
 
     async with _voices_lock:
         _voices_cache[cache_key] = (_now(), voices)
-    return {"backend": backend, "voices": voices}
+    return voices
 
 
 # ElevenLabs Voice Library (Phase 6 — browse the 10k+ community library and add
@@ -1268,6 +1331,8 @@ async def generate_message_tts(
                 base_url=aux_creds.base_url,
                 api_key=aux_creds.api_key,
                 tls_pin=aux_creds.tls_pin,
+                request_fields=aux_creds.request_fields,
+                catalog_model=aux_creds.model,
                 ledger=ledger,
                 user_id=user_id,
                 ref_id=ref_id,
@@ -1672,6 +1737,7 @@ async def _resplit_oversized(
     api_key: Optional[str],
     tls_pin: Optional[TlsPin],
     timeout: float = 60.0,
+    request_fields: Optional[dict] = None,
 ) -> list[str]:
     """Re-prompt the LLM to split any chunk that exceeds the limit at a natural
     break (one pass, in order). Anything still over is left for the code gate."""
@@ -1700,7 +1766,7 @@ async def _resplit_oversized(
                         {"role": "user", "content": chunk},
                     ],
                     temperature=0.3,
-                    extra_body=_aux_extra_body(model),
+                    extra_body=_aux_extra_body(model, request_fields=request_fields),
                 )
                 sub = _parse_chunk_array(response.choices[0].message.content or "")
                 result.extend(sub if sub else [chunk])
@@ -1725,6 +1791,8 @@ async def _llm_clean_and_chunk(
     ref_id: Optional[str] = None,
     custom_prompt: Optional[str] = None,
     reasoning_level: Optional[str] = None,
+    request_fields: Optional[dict] = None,
+    catalog_model: Optional[str] = None,
 ) -> Optional[list[str]]:
     """LLM cleanup + natural chunking → ordered chunk list, or ``None`` to signal
     the caller should fall back to deterministic splitting.
@@ -1756,7 +1824,7 @@ async def _llm_clean_and_chunk(
                 {"role": "user", "content": text},
             ],
             temperature=0.3,
-            extra_body=_aux_extra_body(model, reasoning_level),
+            extra_body=_aux_extra_body(model, reasoning_level, request_fields),
         )
         if _metering_enabled(ledger):
             # Meter tokens even when the plan is truncated/unparseable below —
@@ -1765,7 +1833,7 @@ async def _llm_clean_and_chunk(
                 ledger,
                 _llm_token_events(
                     response,
-                    model=model,
+                    model=catalog_model or model,
                     stage="chunk-plan",
                     user_id=user_id,
                     ref_id=ref_id,
@@ -1803,6 +1871,7 @@ async def _llm_clean_and_chunk(
             base_url=base_url,
             api_key=api_key,
             tls_pin=tls_pin,
+            request_fields=request_fields,
         )
     return chunks
 
@@ -1887,6 +1956,8 @@ async def plan_tts_chunks(
                 base_url=aux_creds.base_url,
                 api_key=aux_creds.api_key,
                 tls_pin=aux_creds.tls_pin,
+                request_fields=aux_creds.request_fields,
+                catalog_model=aux_creds.model,
                 ledger=ledger,
                 user_id=user_id,
                 ref_id=ref_id,
@@ -2045,7 +2116,9 @@ async def stream_tts_chunks(
             temperature=0.3,
             stream=True,
             stream_options={"include_usage": True},
-            extra_body=_aux_extra_body(aux_model, reasoning_level),
+            extra_body=_aux_extra_body(
+                aux_model, reasoning_level, aux_creds.request_fields
+            ),
         )
         stream_iter = stream.__aiter__()
         while True:
@@ -2160,7 +2233,7 @@ async def stream_tts_chunks(
                 ledger,
                 _token_events_from_usage(
                     usage_obj,
-                    model=aux_model,
+                    model=aux_creds.model,
                     stage="chunk-stream",
                     user_id=user_id,
                     ref_id=ref_id,

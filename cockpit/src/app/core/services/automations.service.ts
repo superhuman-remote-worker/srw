@@ -5,6 +5,7 @@ import {Observable, catchError, of, tap} from 'rxjs';
 import {WorkspaceBinding} from '../models/workspace-template.model';
 import {NetworkTier} from '../models/api.model';
 import {environment} from '../environment';
+import type {LiveTalkTransport} from '../audio/live-talk-client';
 
 /**
  * An automation row as returned by `GET /api/automations` and friends.
@@ -58,6 +59,39 @@ export interface Automation {
    *  half this row is. Absent or null for an ordinary automation. */
   officer?: string | null;
   officer_role?: 'wake' | 'worker' | null;
+
+  /** Whether a page can call this automation, computed by the server for a
+   *  live one. Absent (an older server) = it cannot. */
+  live_start?: LiveStartAccess | null;
+  /** The voice a live automation has while its shape names none, as it is
+   *  stored. Only when one automation is read or written, not in a list. */
+  voice_if_none?: VoiceIfNone | null;
+  /** Why its next talk could not be held: texts too long for the model that
+   *  speaks. Only when one automation is read or written, and only with one. */
+  voice_warnings?: string[];
+}
+
+/** Either a name and a model, or the problem: why the expert's voice cannot speak.
+ *  `default` is the installation's primary voice (Admin → Defaults). */
+export interface VoiceIfNone {
+  from: 'expert' | 'default' | 'line';
+  name: string | null;
+  model: string | null;
+  problem: string | null;
+}
+
+export interface LiveStartAccess {
+  /** A page can start a talk on the line as this Cockpit does. */
+  available: boolean;
+  /** The line's voice is GPT-Live: the start needs the page's WebRTC offer. */
+  offer_required: boolean;
+}
+
+/** Answer of `POST /api/automations/{id}/live-sessions`. */
+export interface LiveSessionStart {
+  job_id: string;
+  session_id: string;
+  transport: LiveTalkTransport;
 }
 
 export interface AutomationJobShape {
@@ -69,6 +103,11 @@ export interface AutomationJobShape {
    *  default at each fire. Read only: it is set through the request's
    *  top-level `network_tier`, and a request's `job_shape` may not carry it. */
   network_tier?: NetworkTier;
+  /** Who speaks in the talks of a live automation: a stored voice by its id,
+   *  or one written here. Absent = the expert's own voice, else the line's. */
+  voice?: string | {inline: unknown};
+  /** What that voice should know. */
+  voice_prompt?: string;
 }
 
 /** Request shape for `POST /api/automations`. */
@@ -244,6 +283,18 @@ export class AutomationsService {
       `${this.baseUrl}/automations/${id}/run-now`,
       {},
     );
+  }
+
+  /**
+   * Start a talk with a live automation from this page. The answer's ticket
+   * works once and for seconds, so the microphone is opened first. The same
+   * `key` again answers with the same talk. `offer` is this page's WebRTC offer,
+   * for a line whose voice is reached directly (`live_start.offer_required`).
+   */
+  startLiveSession(id: string, body: {place?: string; offer?: string}, key: string): Observable<LiveSessionStart> {
+    return this.http.post<LiveSessionStart>(`${this.baseUrl}/automations/${id}/live-sessions`, body, {
+      headers: {'Idempotency-Key': key},
+    });
   }
 
   pause(id: string): Observable<Automation> {

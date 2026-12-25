@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -19,6 +20,10 @@ from fastapi import HTTPException
 
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from orchestrator.services.config_overrides import NETWORK_CONFIG_KEY as NETWORK_KEY
+from orchestrator.services.expert_unavailable import (
+    ExpertUnavailable,
+    unknown_expert,
+)
 from orchestrator.services.manifest_store import (
     RENDERED_BY_ANNOTATION,
     ManifestStore,
@@ -380,6 +385,12 @@ def validate_srw_authored_fragment(value: Any) -> dict:
     return validated
 
 
+def _has_config_file(config_name: str) -> bool:
+    from shared.runtime.core.loader import resolve_config_path
+
+    return Path(resolve_config_path(config_name)[0]).is_file()
+
+
 async def prepare_srw_snapshot(
     db: Any,
     *,
@@ -398,6 +409,8 @@ async def prepare_srw_snapshot(
     workspace_selection: dict | None = None,
     harness_image: str | None = None,
     network_tier: str | None = None,
+    voice: Any = None,
+    voice_prompt: str = "",
 ) -> dict:
     """Render the complete SRW configuration while the insertion is locked.
 
@@ -417,6 +430,11 @@ async def prepare_srw_snapshot(
     operator does not allow it refuses the work (``NetworkTierRefused``).
     ``None`` renders ahead of that decision (a Job manifest, a dry run):
     ``capture_execution`` then checks and stamps the rendered snapshot.
+
+    ``voice`` (``services.live.voices.NamedVoice``, already found and checked
+    for the job's user) and ``voice_prompt`` are a live job's own fields; the
+    resolver puts them into the live entry of the Expert's roster. A stored
+    voice that speaks is recorded among the dependencies, as a roster reference is.
     """
     from orchestrator.services import session_config_resolution as session_config
     from orchestrator.services.config_resolver import resolve_config
@@ -469,7 +487,12 @@ async def prepare_srw_snapshot(
 
         expert = await bundled_expert_for_execution(db, config_name)
     if expert_id and expert is None:
-        raise HTTPException(409, "The selected Expert is no longer available.")
+        raise ExpertUnavailable(409, "The selected Expert is no longer available.")
+    from orchestrator.services.live.voices import refuse_voice_as_expert
+
+    # Every way to make a job or a session ends here, so a voice is refused
+    # even where no form or default check asked before.
+    refuse_voice_as_expert(expert)
     from orchestrator.services.manifest_runtime_ownership import (
         custom_srw_image,
         require_srw_expert_configuration,
@@ -515,6 +538,9 @@ async def prepare_srw_snapshot(
     config_name = validated_config_name(config_name) or (
         "session_base" if role == "session" else "worker_base"
     )
+    if not _has_config_file(config_name):
+        # In a project any name comes back as an expert, so only this can tell.
+        raise unknown_expert(config_name)
     from orchestrator.services.model_grants import resolve_model_grants
 
     async def _model_grants(user_id, scope_ids):
@@ -623,6 +649,8 @@ async def prepare_srw_snapshot(
             model_limits=await catalog_model_limits(
                 defaults, project_override, expert_row=expert
             ),
+            voice=voice.voice if voice is not None else None,
+            voice_prompt=voice_prompt,
         )
     except RosterResolutionError as exc:
         # The fragments above passed one layer at a time; a merged roster
@@ -636,6 +664,9 @@ async def prepare_srw_snapshot(
     filter_bound_skills(blob)
     policy = capture["merged_fragment"]
     if work_kind == "Job":
+        from orchestrator.services.live.own_voices import freeze_own_voice
+
+        await freeze_own_voice(db, blob["agent"])
         # Save even an explicitly empty request list. The resolved list
         # already includes any narrower Expert limit.
         if "email" in ((requested or {}).get("tools") or {}):
@@ -690,6 +721,9 @@ async def prepare_srw_snapshot(
             }
             if dependency not in dependencies:
                 dependencies.append(dependency)
+    if voice is not None and voice.dependency is not None:
+        if voice.dependency not in dependencies and voice.speaks_in(blob["agent"]):
+            dependencies.append(deepcopy(voice.dependency))
     prepared = rendered_srw_snapshot(
         blob,
         policy,

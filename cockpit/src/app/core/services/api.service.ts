@@ -149,9 +149,10 @@ import {
   TtsLibrarySetting,
 } from '../models/tts-voices';
 import {
-  ManifestApplyResult, WorkspaceBinding, WorkspaceTemplateDocument, WorkspaceTemplateItem,
+  ManifestApplyResult, ResourceDocument, ResourceItem, WorkspaceBinding, WorkspaceTemplateItem,
   WorkspaceTemplateItems, WorkspaceTemplateSpec,
 } from '../models/workspace-template.model';
+import {Voice, VoiceChoices, VoiceDetails, VoiceLive, VoiceTalkStart, VoiceUse} from '../models/voice.model';
 import {
   ConnectorDriverMatrix,
   RegisterConnectorDriverRequest,
@@ -1788,10 +1789,13 @@ export class ApiService {
    * previews); Kokoro/OpenAI return `[]` (the cockpit holds their static
    * catalogs locally). Never rejects — a failure degrades to
    * `{backend: null, voices: []}` so Settings still renders.
+   * With `model`, the voices of that model of the catalog instead, asked with
+   * the grants of these projects.
    */
-  listTtsVoices(): Observable<TtsVoicesResponse> {
+  listTtsVoices(model?: string, projectIds: readonly string[] = []): Observable<TtsVoicesResponse> {
+    const params = model ? new HttpParams({fromObject: {model, project_id: projectIds}}) : undefined;
     return this.http
-      .get<TtsVoicesResponse>(`${this.baseUrl}/settings/tts/voices`)
+      .get<TtsVoicesResponse>(`${this.baseUrl}/settings/tts/voices`, {params})
       .pipe(
         catchError((error) => {
           console.error('Failed to list TTS voices:', error);
@@ -3013,14 +3017,14 @@ export class ApiService {
     return this.http.get<WorkspaceTemplateItems>(`${this.baseUrl}/resources`, {params});
   }
 
-  getResource(uid: string): Observable<WorkspaceTemplateItem> {
-    return this.http.get<WorkspaceTemplateItem>(`${this.baseUrl}/resources/${uid}`);
+  getResource<Item extends ResourceItem = WorkspaceTemplateItem>(uid: string): Observable<Item> {
+    return this.http.get<Item>(`${this.baseUrl}/resources/${uid}`);
   }
 
   /** Creates or replaces a resource. An update must send the version it read,
    *  keyed `Kind/ScopeKind/ScopeName/name`; a stale one gets 409. */
   applyManifest(
-    document: WorkspaceTemplateDocument,
+    document: ResourceDocument,
     expectedVersions?: Record<string, number>,
   ): Observable<ManifestApplyResult> {
     const body: Record<string, unknown> = {source: JSON.stringify(document), format: 'json'};
@@ -3031,6 +3035,50 @@ export class ApiService {
   deleteResource(uid: string, expectedVersion: number): Observable<{deleted: boolean; uid: string}> {
     const params = new HttpParams().set('expected_version', String(expectedVersion));
     return this.http.delete<{deleted: boolean; uid: string}>(`${this.baseUrl}/resources/${uid}`, {params});
+  }
+
+  /** The voices the caller may use: the experts a live job speaks with and
+   *  nothing else, which every other expert list leaves out. */
+  listVoices(): Observable<Voice[]> {
+    return this.http.get<Voice[]>(`${this.baseUrl}/experts`, {params: new HttpParams().set('driver', 'live')});
+  }
+
+  /** What a voice pipeline can be made of: the models of each stage the caller
+   *  may use (with the grants of these projects), their settings, and the voice
+   *  gateways that could speak with them. */
+  getVoiceChoices(projectIds: readonly string[] = []): Observable<VoiceChoices> {
+    const params = new HttpParams({fromObject: {project_id: projectIds}});
+    return this.http.get<VoiceChoices>(`${this.baseUrl}/live/voice-models`, {params});
+  }
+
+  /**
+   * Starts a talk with a voice as it stands in its form. `offer` is this page's
+   * WebRTC offer, for GPT-Live. A refusal names the `field` it is about.
+   */
+  startVoiceTalk(live: VoiceLive, offer?: string): Observable<VoiceTalkStart> {
+    return this.http.post<VoiceTalkStart>(`${this.baseUrl}/experts/voice-tests/talk`, {live, ...(offer ? {offer} : {})});
+  }
+
+  /** The automations and experts that name a voice; null from a server that
+   *  does not say. */
+  getVoiceUses(id: string): Observable<VoiceUse[] | null> {
+    return this.getVoiceDetails(id).pipe(map(({uses}) => uses));
+  }
+
+  getVoiceDetails(id: string): Observable<VoiceDetails> {
+    return this.http
+      .get<{uses?: VoiceUse[]; voice_warnings?: string[]; is_global?: boolean; owner_id?: string | null; config?: {live?: VoiceLive}}>(`${this.baseUrl}/experts/${id}`)
+      .pipe(map((voice) => ({
+        uses: voice.uses ?? null, warnings: voice.voice_warnings ?? [], shared: voice.is_global === true, owner: voice.owner_id ?? null,
+        live: voice.config?.live ?? null,
+      })));
+  }
+
+  /** Lets everybody use a voice, or takes that back; the answer is its
+   *  resource's version. A 409 says in `blockers` who else speaks with it. */
+  shareVoice(id: string, shared: boolean): Observable<number | null> {
+    return this.http.put<{manifest_resource_version?: number}>(`${this.baseUrl}/experts/${id}`, {is_global: shared})
+      .pipe(map((voice) => voice.manifest_resource_version ?? null));
   }
 
   /** Runs a recipe through the same selection admission uses (A1/A2b), so the

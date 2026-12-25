@@ -44,6 +44,11 @@ from shared.runtime.core.tool_policy import (
     assert_tool_policy_canonical,
     normalize_tool_policy,
 )
+from shared.request_fields import (
+    read_request_fields,
+    request_fields_route_problem,
+    with_request_fields,
+)
 from shared.runtime.llm.reasoning_chat import ReasoningChatOpenAI
 from shared.tls_pinning import TlsPin, pin_applies
 from shared.tool_catalog.names import SKILL_TOOL_NAME
@@ -571,6 +576,7 @@ LLM_INHERITED_KEYS = (
     "max_request_image_bytes",
     "max_request_images",
     "served_model",
+    "request_fields",
     "tls_pinned_cert",
 )
 
@@ -2129,6 +2135,8 @@ class PhaseLLMOverride:
     extra_headers: Optional[Dict[str, str]] = None
     # The string this phase's catalog row sends upstream (LLMConfig.served_model).
     served_model: Optional[str] = None
+    # The request fields of this phase's catalog row (LLMConfig.request_fields).
+    request_fields: Optional[Dict[str, Any]] = None
     # The endpoint's pinned certificate (LLMConfig.tls_pinned_cert).
     tls_pinned_cert: Optional[str] = None
 
@@ -2197,6 +2205,13 @@ class LLMConfig:
     # None = send ``model`` (minus a routing prefix), and a dispatch writes
     # None to clear it on a session model switch. See ``wire_model_name``.
     served_model: Optional[str] = None
+    # The catalog row's own request fields (``params_json.request_fields``,
+    # shared.request_fields): ``{"service_tier": "ultrafast"}`` for OpenAI,
+    # ``{"speed": "fast"}`` for Anthropic. Injected at DISPATCH from that row,
+    # like ``served_model``, never set from YAML and never put in
+    # ``extra_body``. The factories send them last, so the row wins over the
+    # family, the expert and the job; a factory that can't send them refuses.
+    request_fields: Optional[Dict[str, Any]] = None
     # The endpoint's pinned certificate as ``TlsPin.wire`` (one-line base64
     # DER), injected at DISPATCH next to ``base_url`` from the endpoint row —
     # never set from YAML. Kept opaque here; the chat factories parse it and
@@ -2293,6 +2308,20 @@ class LLMConfig:
         else:
             served_model = self.served_model
 
+        # The request fields belong to the catalog row of the model: another
+        # model brings its own (dispatch wrote them) or none. On the same
+        # model an overlay's value was not written by dispatch and is ignored,
+        # and the parent's do not follow the model to another address.
+        if override.model is not None and override.model != self.model:
+            request_fields = override.request_fields
+        elif (
+            override.base_url is not None
+            and not same_endpoint(override.base_url, self.base_url)
+        ) or (override.provider is not None and override.provider != self.provider):
+            request_fields = None
+        else:
+            request_fields = self.request_fields
+
         # A pin belongs to its endpoint, like the key: it follows the base URL.
         if override.tls_pinned_cert is not None:
             tls_pinned_cert = override.tls_pinned_cert
@@ -2347,6 +2376,7 @@ class LLMConfig:
             if override.extra_headers is not None
             else self.extra_headers,
             served_model=served_model,
+            request_fields=request_fields,
             tls_pinned_cert=tls_pinned_cert,
             replay_reasoning_content=self.replay_reasoning_content,
             compaction=self.compaction,
@@ -2931,6 +2961,8 @@ class AuxiliaryConfig:
     # The aux row's upstream model string (LLMConfig.served_model), injected
     # at dispatch; threaded for the same reason as ``extra_headers``.
     served_model: Optional[str] = None
+    # The aux row's request fields (LLMConfig.request_fields), likewise.
+    request_fields: Optional[Dict[str, Any]] = None
     # The aux row's endpoint pin (LLMConfig.tls_pinned_cert), injected at dispatch.
     tls_pinned_cert: Optional[str] = None
     temperature: float = 0.0
@@ -3209,6 +3241,7 @@ def _parse_phase_override(data: Optional[Dict[str, Any]]) -> Optional[PhaseLLMOv
         extra_body=data.get("extra_body"),
         extra_headers=data.get("extra_headers"),
         served_model=data.get("served_model"),
+        request_fields=read_request_fields(data.get("request_fields")),
         tls_pinned_cert=data.get("tls_pinned_cert"),
     )
 
@@ -3250,6 +3283,7 @@ def _parse_llm_config(llm_data: Dict[str, Any]) -> LLMConfig:
         extra_body=llm_data.get("extra_body"),
         extra_headers=llm_data.get("extra_headers"),
         served_model=llm_data.get("served_model"),
+        request_fields=read_request_fields(llm_data.get("request_fields")),
         tls_pinned_cert=llm_data.get("tls_pinned_cert"),
         replay_reasoning_content=llm_data.get("replay_reasoning_content"),
         compaction=llm_data.get("compaction"),
@@ -3585,6 +3619,7 @@ def _parse_auxiliary_config(data: Dict[str, Any]) -> AuxiliaryConfig:
         provider=data.get("provider"),
         extra_headers=data.get("extra_headers"),
         served_model=data.get("served_model"),
+        request_fields=read_request_fields(data.get("request_fields")),
         tls_pinned_cert=data.get("tls_pinned_cert"),
         temperature=data.get("temperature", 0.0),
         max_iterations=data.get("max_iterations", 15),
@@ -4590,6 +4625,138 @@ def resolve_reasoning_plan(config: "LLMConfig") -> Dict[str, Any]:
     return {"method": method, "value": None, "delivery": None, "cap": cap}
 
 
+@dataclass
+class ChatParameters:
+    """What a request to an OpenAI-shaped server says beside its model, messages
+    and tools. The model factories and a voice's talking model
+    (``shared.runtime.live.talking_model``) both build theirs here."""
+
+    #: Sampling by its named fields; ``None`` is not sent.
+    sampling: Dict[str, Any]
+    #: ``reasoning_effort`` as the family calls the asked level, ``None`` for no
+    #: field of that name.
+    effort: Optional[str]
+    #: Fields the OpenAI SDK has no parameter for.
+    extra_body: Dict[str, Any]
+    #: How the thinking was asked for, for the factory's log.
+    reasoning_mode: str = "none"
+
+
+def openai_chat_parameters(
+    config: "LLMConfig", *, responses_api: bool = False, thinking: bool = True
+) -> ChatParameters:
+    """The parameters for OpenAI and any OpenAI-compatible endpoint.
+
+    ``responses_api``: the request goes out in OpenAI's Responses format, whose
+    models reject custom sampling values (the matrix value for these families is
+    1.0, the provider default, so omitting it changes nothing for a family
+    default). ``thinking`` False: nothing is said about it.
+    """
+    # top_k is non-standard for the OpenAI Chat Completions API. Route it
+    # via extra_body so OpenAI-compatible endpoints (vLLM, Ollama, etc.)
+    # receive it in the request body; skip it for native api.openai.com
+    # since the SDK rejects unknown kwargs.
+    extra_body: Dict[str, Any] = {}
+    if config.top_k is not None and config.base_url and not responses_api:
+        extra_body["top_k"] = config.top_k
+    sampling = {
+        "temperature": None if responses_api else config.temperature,
+        "top_p": None if responses_api else config.top_p,
+    }
+
+    # Reasoning delivery is driven by the family's `reasoning` capability
+    # (model_config_matrix.yaml): effort_enum→reasoning_effort, binary_toggle→
+    # chat_template_kwargs (e.g. gemma's enable_thinking). Effort delivered by
+    # system prompt (gpt-oss), token_budget, always_on and none inject nothing
+    # here. See knowledge-base/knowledge/features/family_centered_reasoning.md.
+    effort = None
+    reasoning_mode = "none"
+    _rplan = resolve_reasoning_plan(config) if thinking else {"method": "none"}
+    if (
+        _rplan["method"] == "effort_enum"
+        and _rplan.get("delivery") == "native"
+        and _rplan.get("value")
+    ):
+        effort = _clamp_reasoning_level(
+            _rplan["value"], _supported_efforts(_rplan["cap"])
+        )
+        api = "responses_api" if responses_api else "chat_completions"
+        reasoning_mode = f"{api}(effort={effort})"
+    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
+        _cap = _rplan["cap"]
+        _param = _cap.get("toggle_param", "chat_template_kwargs.enable_thinking")
+        _tmap = _cap.get("toggle_map") or {"on": True, "off": False}
+        _tval = _tmap.get(_rplan["value"], _rplan["value"] == "on")
+        _set_nested(extra_body, _param, _tval)
+        reasoning_mode = f"chat_template({_param}={_tval})"
+
+    # Declared provider params (family settings-matrix `extra_body`, e.g.
+    # MiniMax `reasoning_split: true` so thinking arrives in reasoning_content/
+    # reasoning_details instead of `<think>` tags inside content). Merged last:
+    # declared values win over factory-computed entries.
+    if config.extra_body:
+        extra_body = deep_merge(extra_body, config.extra_body)
+    return ChatParameters(sampling, effort, extra_body, reasoning_mode)
+
+
+def openrouter_chat_parameters(
+    config: "LLMConfig", *, thinking: bool = True
+) -> ChatParameters:
+    """The parameters for OpenRouter, which has a thinking field of its own."""
+    # OpenRouter uses a nested reasoning object in the request body.
+    # Its gateway accepts a broad effort enum, but each model may accept only
+    # a subset (e.g. GLM-5.3: low/high/max). Apply the family ladder below.
+    # It must travel via extra_body: langchain-openai >= 1.x forwards a
+    # first-class ``reasoning`` field into the Chat Completions payload, and
+    # the OpenAI SDK's typed create() rejects it (TypeError: unexpected
+    # keyword argument 'reasoning'). extra_body merges into the JSON body
+    # without going through the typed signature.
+    extra_body: Dict[str, Any] = {}
+    _rplan = resolve_reasoning_plan(config) if thinking else {"method": "none"}
+    if _rplan["method"] == "effort_enum" and _rplan.get("value"):
+        level = _clamp_reasoning_level(
+            _rplan["value"], _supported_efforts(_rplan["cap"])
+        )
+        extra_body["reasoning"] = {"effort": level}
+    elif (
+        _rplan["method"] == "effort_enum"
+        and isinstance(config.reasoning_level, str)
+        and config.reasoning_level.lower() == "none"
+        and "none" in _supported_efforts(_rplan["cap"])
+    ):
+        # `none` sends nothing, and the provider's default effort applies. A
+        # family whose own ladder has a level of that name (DeepSeek, GLM-5.2)
+        # means OpenRouter's thinking-off by it. Measured 2026-12-06 on
+        # deepseek-v4.1-flash: 41 reasoning tokens with no field, 0 with
+        # effort `none`.
+        extra_body["reasoning"] = {"effort": "none"}
+    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
+        # A family's own toggle (gemma's vLLM chat-template kwarg, M3's
+        # `thinking.type`) does not reach an OpenRouter provider. A family
+        # whose OpenRouter providers take OpenRouter's switch names it in
+        # `openrouter_toggle_param`; without it nothing is sent.
+        _toggle = _rplan["cap"].get("openrouter_toggle_param")
+        if _toggle:
+            _set_nested(extra_body, _toggle, _rplan["value"] == "on")
+
+    # top_k is likewise non-standard for the typed Chat Completions signature.
+    responses_only = _is_responses_only(config.model)
+    if config.top_k is not None and not responses_only:
+        extra_body["top_k"] = config.top_k
+
+    # Declared provider params (family settings-matrix `extra_body`) — same
+    # merge as the openai factory. OpenRouter passes unknown params through to
+    # the underlying provider (verified harmless for e.g. MiniMax
+    # `reasoning_split`; OpenRouter normalizes reasoning either way).
+    if config.extra_body:
+        extra_body = deep_merge(extra_body, config.extra_body)
+    sampling = {
+        "temperature": None if responses_only else config.temperature,
+        "top_p": None if responses_only else config.top_p,
+    }
+    return ChatParameters(sampling, None, extra_body)
+
+
 def supports_parallel_tool_calls(provider: Optional[str], model: Optional[str]) -> bool:
     """Whether the bind-time ``parallel_tool_calls`` kwarg may be passed.
 
@@ -4694,6 +4861,8 @@ def create_llm(
     else:
         provider = "openai"
 
+    _refuse_unsent_request_fields(config, provider)
+
     if provider == "anthropic" or _claude_native_via_proxy(config, provider):
         llm = _create_anthropic_llm(config, limits)
     elif provider == "google":
@@ -4739,6 +4908,8 @@ def build_auxiliary_llm_config(
         provider=aux.provider,
         extra_headers=aux.extra_headers,
         served_model=aux.served_model,
+        # Read again: job naming builds its section straight from the dispatch.
+        request_fields=read_request_fields(aux.request_fields),
         tls_pinned_cert=aux.tls_pinned_cert,
         temperature=aux.temperature,
         reasoning_level=aux.reasoning_level,
@@ -4997,6 +5168,34 @@ def _refuse_tls_pin(config: LLMConfig, provider: str) -> None:
         )
 
 
+def _refuse_unsent_request_fields(config: LLMConfig, provider: str) -> None:
+    """Refuse a row's request fields on a route whose client drops them.
+
+    Saving such a catalog row is refused already. One that got there another
+    way must not run without its fields, at another price and without a word.
+    """
+    if not config.request_fields:
+        return
+    problem = request_fields_route_problem(
+        provider,
+        via_subscription_proxy=bool(
+            config.base_url and _is_codex_proxy_url(config.base_url)
+        ),
+    )
+    if problem is not None:
+        raise ValueError(
+            f"Model {config.model!r} has request fields "
+            f"({', '.join(sorted(config.request_fields))}). {problem}"
+        )
+
+
+def _request_fields_note(config: LLMConfig) -> str:
+    """The factory log's request fields, by name: empty without any."""
+    if not config.request_fields:
+        return ""
+    return f", request_fields={sorted(config.request_fields)}"
+
+
 def _tls_pin_note(pin: Optional[TlsPin]) -> str:
     """The factory log's pin field: empty without a pin."""
     return f", tls_pin={pin.sha256}" if pin is not None else ""
@@ -5075,11 +5274,6 @@ def _create_openai_llm(
 
     # Build model kwargs
     model_kwargs = {}
-    # top_k is non-standard for the OpenAI Chat Completions API. Route it
-    # via extra_body so OpenAI-compatible endpoints (vLLM, Ollama, etc.)
-    # receive it in the request body; skip it for native api.openai.com
-    # since the SDK rejects unknown kwargs.
-    extra_body: dict = {}
     wire_model = wire_model_name(config)
     # Which wire API this client speaks. Chat Completions everywhere except:
     #  - GPT-6.1 Sol, 6.2 and 6.3 (_RESPONSES_ONLY_FAMILIES), on any endpoint:
@@ -5106,59 +5300,24 @@ def _create_openai_llm(
         is_openai_default_endpoint(base_url)
         and _should_use_reasoning_summary(wire_model)
     )
-    if config.top_k is not None and base_url and not responses_api:
-        extra_body["top_k"] = config.top_k
+    parameters = openai_chat_parameters(config, responses_api=responses_api)
+    extra_body, reasoning_mode = parameters.extra_body, parameters.reasoning_mode
 
     # Build kwargs for ChatOpenAI. `use_responses_api` is always explicit:
     # LangChain would otherwise pick the API itself per request.
     llm_kwargs = {
         "model": wire_model,
-        # The Responses reasoning models reject custom sampling values. The
-        # matrix value for these families is 1.0, the provider default, so
-        # omitting it changes nothing for a family default.
-        "temperature": None if responses_api else config.temperature,
+        "temperature": parameters.sampling["temperature"],
         "api_key": api_key,
         "max_retries": config.max_retries,
         "use_responses_api": responses_api,
     }
-    if config.top_p is not None and not responses_api:
-        llm_kwargs["top_p"] = config.top_p
-
-    # Reasoning delivery is driven by the family's `reasoning` capability
-    # (model_config_matrix.yaml): effort_enum→reasoning_effort, binary_toggle→
-    # chat_template_kwargs (e.g. gemma's enable_thinking). Effort delivered by
-    # system prompt (gpt-oss), token_budget, always_on and none inject nothing
-    # here. See knowledge-base/knowledge/features/family_centered_reasoning.md.
-    reasoning_mode = "none"
-    _rplan = resolve_reasoning_plan(config)
-    if (
-        _rplan["method"] == "effort_enum"
-        and _rplan.get("delivery") == "native"
-        and _rplan.get("value")
-    ):
-        level = _clamp_reasoning_level(
-            _rplan["value"], _supported_efforts(_rplan["cap"])
-        )
-        if responses_api:
-            llm_kwargs["reasoning"] = {"effort": level, "summary": "auto"}
-            reasoning_mode = f"responses_api(effort={level})"
-        else:
-            model_kwargs["reasoning_effort"] = level
-            reasoning_mode = f"chat_completions(effort={level})"
-    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
-        _cap = _rplan["cap"]
-        _param = _cap.get("toggle_param", "chat_template_kwargs.enable_thinking")
-        _tmap = _cap.get("toggle_map") or {"on": True, "off": False}
-        _tval = _tmap.get(_rplan["value"], _rplan["value"] == "on")
-        _set_nested(extra_body, _param, _tval)
-        reasoning_mode = f"chat_template({_param}={_tval})"
-
-    # Declared provider params (family settings-matrix `extra_body`, e.g.
-    # MiniMax `reasoning_split: true` so thinking arrives in reasoning_content/
-    # reasoning_details instead of `<think>` tags inside content). Merged last:
-    # declared values win over factory-computed entries.
-    if config.extra_body:
-        extra_body = deep_merge(extra_body, config.extra_body)
+    if parameters.sampling["top_p"] is not None:
+        llm_kwargs["top_p"] = parameters.sampling["top_p"]
+    if parameters.effort and responses_api:
+        llm_kwargs["reasoning"] = {"effort": parameters.effort, "summary": "auto"}
+    elif parameters.effort:
+        model_kwargs["reasoning_effort"] = parameters.effort
 
     # Runtime cache-routing hint (see LLMConfig.prompt_cache_key). First-party
     # OpenAI only: an explicit base_url means an OpenAI-compatible endpoint,
@@ -5185,6 +5344,9 @@ def _create_openai_llm(
     # setdefault so a declared value keeps winning.
     if claude_via_proxy and "reasoning_effort" in model_kwargs:
         extra_body.setdefault("include_reasoning", True)
+
+    # The catalog row's own fields last: its price hangs on them.
+    extra_body = with_request_fields(extra_body, config.request_fields)
 
     # Add timeout if specified
     if config.timeout is not None:
@@ -5288,7 +5450,7 @@ def _create_openai_llm(
         f"max_retries={config.max_retries}, max_context_tokens={max_context_tokens or 'default'}, "
         f"max_tokens={max_tokens}, reasoning={reasoning_mode}, keys={key_info}, "
         f"headers={sorted(config.extra_headers) if config.extra_headers else 'none'}"
-        f"{_tls_pin_note(tls_pin)}"
+        f"{_request_fields_note(config)}{_tls_pin_note(tls_pin)}"
     )
 
     return llm
@@ -5306,6 +5468,16 @@ _CLAUDE_MODEL_RE = re.compile(
 )
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 _CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27"
+# Fast mode (``speed: "fast"``) is a plain field on the models that have it,
+# except on Claude Opus 5, where it is a research preview behind this header
+# (platform.claude.com/docs/en/build-with-claude/fast-mode, 2026-12-24).
+_FAST_MODE_BETA = "fast-mode-2026-02-01"
+
+
+def _is_claude_opus_5(model: str) -> bool:
+    """Claude Opus 5 itself, dated ids included, not 5.5 or 5.6."""
+    match = _CLAUDE_MODEL_RE.match(model.lower())
+    return bool(match and match.group(1, 2) == ("opus", "5") and not match.group(3))
 
 
 def _claude_native_via_proxy(config: LLMConfig, provider: str) -> bool:
@@ -5436,6 +5608,10 @@ def _create_anthropic_llm(
         for beta in headers.pop(key).split(","):
             if beta.strip() and beta.strip() not in betas:
                 betas.append(beta.strip())
+    if (config.request_fields or {}).get("speed") == "fast" and _is_claude_opus_5(
+        wire_model_name(config)
+    ):
+        betas.append(_FAST_MODE_BETA)
     llm_kwargs["betas"] = betas
     if headers:
         llm_kwargs["default_headers"] = headers
@@ -5452,6 +5628,14 @@ def _create_anthropic_llm(
     if not via_proxy and family_of(config.model).startswith("claude"):
         llm_kwargs["model_kwargs"] = {"cache_control": {"type": "ephemeral"}}
         prompt_cache = "requested"
+
+    # The catalog row's own fields. As the SDK's `extra_body` they reach the
+    # request whatever the SDK's typed signature knows, and replace a field
+    # of the same name: the row wins, because its price hangs on them.
+    if config.request_fields:
+        llm_kwargs.setdefault("model_kwargs", {})["extra_body"] = with_request_fields(
+            None, config.request_fields
+        )
 
     if tls_pin is not None:
         # langchain-anthropic takes no http_client and shares one per base URL
@@ -5470,7 +5654,7 @@ def _create_anthropic_llm(
         f"max_tokens={llm_kwargs['max_tokens']}, reasoning={reasoning_mode}, "
         f"betas={betas}, headers={sorted(headers) if headers else 'none'}, "
         f"prompt_cache={prompt_cache}"
-        f"{_tls_pin_note(tls_pin)}"
+        f"{_request_fields_note(config)}{_tls_pin_note(tls_pin)}"
     )
 
     return llm
@@ -5739,53 +5923,8 @@ def _create_openrouter_llm(
     # Build model kwargs
     model_kwargs = {}
 
-    # OpenRouter uses a nested reasoning object in the request body.
-    # Its gateway accepts a broad effort enum, but each model may accept only
-    # a subset (e.g. GLM-5.3: low/high/max). Apply the family ladder below.
-    # It must travel via extra_body: langchain-openai >= 1.x forwards a
-    # first-class ``reasoning`` field into the Chat Completions payload, and
-    # the OpenAI SDK's typed create() rejects it (TypeError: unexpected
-    # keyword argument 'reasoning'). extra_body merges into the JSON body
-    # without going through the typed signature.
-    extra_body = {}
-    _rplan = resolve_reasoning_plan(config)
-    if _rplan["method"] == "effort_enum" and _rplan.get("value"):
-        level = _clamp_reasoning_level(
-            _rplan["value"], _supported_efforts(_rplan["cap"])
-        )
-        extra_body["reasoning"] = {"effort": level}
-    elif (
-        _rplan["method"] == "effort_enum"
-        and isinstance(config.reasoning_level, str)
-        and config.reasoning_level.lower() == "none"
-        and "none" in _supported_efforts(_rplan["cap"])
-    ):
-        # `none` sends nothing, and the provider's default effort applies. A
-        # family whose own ladder has a level of that name (DeepSeek, GLM-5.2)
-        # means OpenRouter's thinking-off by it. Measured 2026-12-06 on
-        # deepseek-v4.1-flash: 41 reasoning tokens with no field, 0 with
-        # effort `none`.
-        extra_body["reasoning"] = {"effort": "none"}
-    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
-        # A family's own toggle (gemma's vLLM chat-template kwarg, M3's
-        # `thinking.type`) does not reach an OpenRouter provider. A family
-        # whose OpenRouter providers take OpenRouter's switch names it in
-        # `openrouter_toggle_param`; without it nothing is sent.
-        _toggle = _rplan["cap"].get("openrouter_toggle_param")
-        if _toggle:
-            _set_nested(extra_body, _toggle, _rplan["value"] == "on")
-
-    # top_k is likewise non-standard for the typed Chat Completions signature.
-    responses_only = _is_responses_only(config.model)
-    if config.top_k is not None and not responses_only:
-        extra_body["top_k"] = config.top_k
-
-    # Declared provider params (family settings-matrix `extra_body`) — same
-    # merge as the openai factory. OpenRouter passes unknown params through to
-    # the underlying provider (verified harmless for e.g. MiniMax
-    # `reasoning_split`; OpenRouter normalizes reasoning either way).
-    if config.extra_body:
-        extra_body = deep_merge(extra_body, config.extra_body)
+    parameters = openrouter_chat_parameters(config)
+    extra_body = parameters.extra_body
 
     # OpenRouter caches Claude only when the request asks; its other models
     # (OpenAI, DeepSeek, Kimi, Gemini, ...) are cached without a field. The
@@ -5801,10 +5940,13 @@ def _create_openrouter_llm(
         if config.prompt_cache_key:
             extra_body.setdefault("session_id", config.prompt_cache_key)
 
+    # The catalog row's own fields last: its price hangs on them.
+    extra_body = with_request_fields(extra_body, config.request_fields)
+
     # Build kwargs for ReasoningChatOpenAI
     llm_kwargs = {
         "model": model,
-        "temperature": None if responses_only else config.temperature,
+        "temperature": parameters.sampling["temperature"],
         "api_key": api_key,
         "base_url": base_url,
         "max_retries": config.max_retries,
@@ -5813,8 +5955,8 @@ def _create_openrouter_llm(
         # which is not compatible with all OpenRouter-routed models.
         "use_responses_api": False,
     }
-    if config.top_p is not None and not responses_only:
-        llm_kwargs["top_p"] = config.top_p
+    if parameters.sampling["top_p"] is not None:
+        llm_kwargs["top_p"] = parameters.sampling["top_p"]
 
     # Add optional OpenRouter headers for leaderboard identification
     default_headers = {}
@@ -5899,7 +6041,7 @@ def _create_openrouter_llm(
         f"max_retries={config.max_retries}, max_context_tokens={max_context_tokens or 'default'}, "
         f"max_tokens={max_tokens}, reasoning={reasoning_mode}, keys={key_info}, "
         f"prompt_cache={'requested' if 'cache_control' in extra_body else 'provider'}"
-        f"{_tls_pin_note(tls_pin)}"
+        f"{_request_fields_note(config)}{_tls_pin_note(tls_pin)}"
     )
 
     return llm

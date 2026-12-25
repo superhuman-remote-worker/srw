@@ -218,15 +218,17 @@ type fixture struct {
 	expires                                                time.Time
 	introspects, credentials, adoptions, accepts, attaches int
 	owned                                                  bool
+	jobOver                                                bool
 	engineStatus, attachStatus, credentialStatus           int
 	credentialTTL                                          int
 	ackMode                                                string
 	adoptSessions                                          []map[string]any
 	journalFailures                                        int
 	hangupFailures                                         int
-	closeOnHangup                                          bool
+	closeOnHangup, ignoreClose                             bool
 	attachTimes                                            []time.Time
-	replay                                                 []map[string]any // sent on every attach
+	replay                                                 []map[string]any       // sent on every attach
+	refusals                                               map[string]engineError // of an accept, by its model
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -292,7 +294,7 @@ func (f *fixture) exchangeHandler(w http.ResponseWriter, r *http.Request) {
 		f.adoptions++
 		reply(w, 200, map[string]any{"sessions": f.adoptSessions})
 	case strings.HasSuffix(r.URL.Path, "/lease"):
-		reply(w, 200, map[string]any{"owned": f.owned, "lease_until": f.clock.Now().Add(30 * time.Second)})
+		reply(w, 200, map[string]any{"owned": f.owned, "lease_until": f.clock.Now().Add(30 * time.Second), "job_over": f.jobOver})
 	case strings.HasSuffix(r.URL.Path, "/events"):
 		if f.journalFailures > 0 {
 			f.journalFailures--
@@ -352,8 +354,14 @@ func (f *fixture) engine(w http.ResponseWriter, r *http.Request) {
 			_ = json.Unmarshal(p, &cmd)
 			f.mu.Lock()
 			f.commands = append(f.commands, cmd)
-			mode := f.ackMode
+			mode, ignoreClose := f.ackMode, f.ignoreClose
 			f.mu.Unlock()
+			if cmd["type"] == "session.close" {
+				if !ignoreClose {
+					_ = sock.send(map[string]any{"type": "session.closed", "event_id": "closed_by_request", "reason": "close_requested", "usage": map[string]any{"seconds": 51.0}, "session": map[string]any{"instructions": "Persona 7741"}})
+				}
+				continue
+			}
 			kind := strings.Split(str(cmd["type"]), ".")[1]
 			id := str(cmd["event_id"])
 			if mode == "ack" {
@@ -370,9 +378,12 @@ func (f *fixture) engine(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.records = append(f.records, recordedRequest{r.URL.Path, b})
-	status := f.engineStatus
+	status, code := f.engineStatus, "decision_already_made"
 	if strings.HasSuffix(r.URL.Path, "/accept") {
 		f.accepts++
+		if refused, ok := f.refusals[str(object(b["session"])["model"])]; ok {
+			status, code = refused.Status, refused.Code
+		}
 	}
 	if strings.HasSuffix(r.URL.Path, "/hangup") && f.hangupFailures > 0 {
 		f.hangupFailures--
@@ -381,7 +392,7 @@ func (f *fixture) engine(w http.ResponseWriter, r *http.Request) {
 	closeCall := strings.HasSuffix(r.URL.Path, "/hangup") && f.closeOnHangup && status == 0
 	f.mu.Unlock()
 	if status != 0 {
-		reply(w, status, map[string]any{"error": map[string]any{"code": "decision_already_made", "message": "secret-key header-secret Instructions"}})
+		reply(w, status, map[string]any{"error": map[string]any{"code": code, "message": "secret-key header-secret Instructions"}})
 		return
 	}
 	if closeCall {

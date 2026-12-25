@@ -417,6 +417,15 @@ class TestJobFromAutomation:
         assert job.execution.session.id == "rtc_9"
         assert job.config_override is None
 
+    def test_the_place_is_one_more_line_of_the_description(self):
+        plain = job_from_automation(_automation(), "rtc_1")
+        placed = job_from_automation(_automation(), "rtc_1", place="Lobby 7Q")
+        assert placed.description == (
+            f"{plain.description}\n\nThe talk was started at: Lobby 7Q"
+        )
+        silent = job_from_automation(_automation(prompt=""), "rtc_1", place="Lobby 7Q")
+        assert silent.description == "The talk was started at: Lobby 7Q"
+
     def test_the_db_expert_wins_over_the_name(self):
         job = job_from_automation(
             _automation(expert="developer", expert_id=UUID(EXPERT_ID)), "rtc"

@@ -23,6 +23,8 @@
     "test:e2e:job-result": "npm run build && npm run test:e2e:job-result:no-build",
     "test:e2e:job-result:no-build": "playwright test --config=e2e/job-result/playwright.config.ts",
     "demo:job-result": "node e2e/job-result/fixture-server.mjs",
+    "test:e2e:live-talk": "npm run build && npm run test:e2e:live-talk:no-build",
+    "test:e2e:live-talk:no-build": "playwright test --config=e2e/live-talk/playwright.config.ts",
     "test:e2e:visual-walk": "playwright test --config=e2e/visual-walk/playwright.config.ts",
     "test:e2e:upload-progress": "npm run build && npm run test:e2e:upload-progress:no-build",
     "test:e2e:upload-progress:no-build": "playwright test --config=e2e/upload-progress/playwright.config.ts",

@@ -22,6 +22,7 @@ import logging
 
 import httpx
 
+from shared.request_fields import request_fields_from_params, with_request_fields
 from shared.runtime.llm.structured_recovery import extract_json_candidate
 from shared.tls_pinning import (
     TlsPin,
@@ -89,11 +90,13 @@ def _infer_provider(model: str) -> str:
 
 async def _resolve_triage_config(
     db,
-) -> tuple[str, str, str, TlsPin | None] | None:
+) -> tuple[str, str, str, TlsPin | None, dict | None] | None:
     """Pull model, base_url, and api_key from the DB-backed config.
 
     The fourth value is the endpoint row's pinned certificate (``None`` when it
-    stores none, or for the default OpenAI route).
+    stores none, or for the default OpenAI route), the fifth the catalog row's
+    own request fields. The model is the name the provider knows: the row's
+    served model id when it names one.
 
     Returns None when the DB has no default configured or no usable key —
     the caller treats that as ``triage unavailable`` and queues the message.
@@ -113,12 +116,20 @@ async def _resolve_triage_config(
 
     base_url: str | None = None
     tls_pin: TlsPin | None = None
+    wire_model = str(model)
+    request_fields: dict | None = None
     try:
         if hasattr(db, "list_models") and hasattr(db, "get_system_llm_endpoint"):
             rows = await db.list_models(capabilities=["chat"], enabled_only=True)
             for row in rows or []:
                 if not isinstance(row, dict) or row.get("model_id") != model:
                     continue
+                wire_model = row.get("served_model_id") or wire_model
+                try:
+                    request_fields = request_fields_from_params(row.get("params_json"))
+                except ValueError as e:
+                    logger.error("triage: model %s can't be used: %s", model, e)
+                    return None
                 provider_kind = row.get("provider_kind")
                 provider_ref = row.get("provider_ref")
                 if provider_kind == "endpoint" and provider_ref:
@@ -164,7 +175,7 @@ async def _resolve_triage_config(
     if not api_key:
         return None
 
-    return model, base_url, api_key, tls_pin
+    return wire_model, base_url, api_key, tls_pin, request_fields
 
 
 async def triage_message(
@@ -196,7 +207,7 @@ async def triage_message(
         logger.debug("No LLM config available for message triage — defaulting to queue")
         return fallback
 
-    model, base_url, api_key, tls_pin = resolved
+    model, base_url, api_key, tls_pin, request_fields = resolved
 
     phase_str = f"Phase {phase_number}" if phase_number is not None else "unknown phase"
     context = (
@@ -212,16 +223,19 @@ async def triage_message(
             resp = await client.post(
                 f"{base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": TRIAGE_SYSTEM_PROMPT},
-                        {"role": "user", "content": context},
-                    ],
-                    "temperature": 0,
-                    "max_tokens": 100,
-                    "response_format": {"type": "json_object"},
-                },
+                json=with_request_fields(
+                    {
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": TRIAGE_SYSTEM_PROMPT},
+                            {"role": "user", "content": context},
+                        ],
+                        "temperature": 0,
+                        "max_tokens": 100,
+                        "response_format": {"type": "json_object"},
+                    },
+                    request_fields,
+                ),
             )
             resp.raise_for_status()
 

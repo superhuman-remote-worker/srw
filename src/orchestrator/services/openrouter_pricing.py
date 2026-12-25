@@ -22,6 +22,13 @@ mis-priced against the wrong provider.
 ``pricing_id = ""`` marks a model explicitly unpriced (self-hosted / free) → no
 rate → ``cost_usd`` stays NULL.
 
+A row's own price: ``params_json.rate_usd_per_million_tokens`` (``input`` and
+``output``, optional ``cached_input`` and ``cache_write``) wins over the list and
+needs no network. A row with request fields (``shared.request_fields``) is priced
+only by that or by a ``pricing_id`` an admin set: such a field changes what a call
+costs, so the plain model's price would be wrong for it
+(knowledge-base/knowledge/features/browser_live_talk.md §4.12).
+
 Effective-dated + change-only: a sync inserts a NEW ``usage_rates`` row only when
 the upstream price differs from the current newest rate for that (resource, unit),
 so re-running every N minutes never bloats the effective-dated table and never
@@ -56,12 +63,15 @@ from typing import (
     Awaitable,
     Callable,
     Iterable,
+    Iterator,
     Mapping,
     Optional,
 )
 
 import asyncpg
 import httpx
+
+from shared.request_fields import REQUEST_FIELDS_KEY
 
 if TYPE_CHECKING:
     from orchestrator.services.usage_ledger import UsageRates
@@ -99,6 +109,80 @@ class LlmTokenPrices:
                 else self.prompt
             ),
         }
+
+
+#: ``params_json`` key of a row's own token prices, beside a live voice's
+#: ``rate_usd_per_minute``.
+ROW_PRICES_KEY = "rate_usd_per_million_tokens"
+_ROW_PRICE_NAMES = {
+    "input": "prompt",
+    "output": "completion",
+    "cached_input": "cached_prompt",
+    "cache_write": "cache_write_prompt",
+}
+_REQUIRED_ROW_PRICES = ("input", "output")
+_MILLION = Decimal(1_000_000)
+
+
+def row_prices_problem(value: Any) -> Optional[str]:
+    """Why ``value`` can't be a row's own token prices, or ``None``."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        return (
+            f"{ROW_PRICES_KEY} must be an object in USD per million tokens, for "
+            'example {"input": 6, "cached_input": 0.3, "output": 30}.'
+        )
+    for name in value:
+        if name not in _ROW_PRICE_NAMES:
+            return (
+                f"{ROW_PRICES_KEY}: '{name}' is no price. Prices: "
+                f"{', '.join(_ROW_PRICE_NAMES)}."
+            )
+    for name in _REQUIRED_ROW_PRICES:
+        if name not in value:
+            return f"{ROW_PRICES_KEY} needs '{name}'."
+    for name, price in value.items():
+        if (
+            isinstance(price, bool)
+            or not isinstance(price, (int, float))
+            or not 0 <= price < float("inf")
+        ):
+            return f"{ROW_PRICES_KEY}: '{name}' must be a number, 0 or more."
+    return None
+
+
+def row_prices(params_json: Any) -> Optional[LlmTokenPrices]:
+    """The catalog row's own token prices, or ``None`` without readable ones."""
+    value = (
+        params_json.get(ROW_PRICES_KEY) if isinstance(params_json, Mapping) else None
+    )
+    if value is None:
+        return None
+    if (problem := row_prices_problem(value)) is not None:
+        # Written past the catalog's check: no price rather than a guessed one.
+        logger.warning("a catalog row's own price is not used: %s", problem)
+        return None
+    return LlmTokenPrices(
+        **{
+            _ROW_PRICE_NAMES[name]: Decimal(str(price)) / _MILLION
+            for name, price in value.items()
+        }
+    )
+
+
+def has_own_price(params_json: Any) -> bool:
+    """Whether an admin gave the row a price: its own, or a list entry's."""
+    if not isinstance(params_json, Mapping):
+        return False
+    return (
+        bool(str(params_json.get("pricing_id") or "").strip())
+        or row_prices(params_json) is not None
+    )
+
+
+def _has_request_fields(params_json: Mapping[str, Any]) -> bool:
+    return params_json.get(REQUEST_FIELDS_KEY) not in (None, "", {})
 
 
 def _price(v: Any) -> Optional[Decimal]:
@@ -296,6 +380,60 @@ def _first_rate_effective_from(
     return sync_time
 
 
+async def _insert_changed_rates(
+    conn: asyncpg.Connection,
+    resource: str,
+    price: LlmTokenPrices,
+    ts: datetime,
+    created_at: Optional[datetime],
+) -> int:
+    """Write the units of ``price`` that differ from the resource's newest rates."""
+    inserted = 0
+    for unit, rate in price.rates().items():
+        current = await _newest_rate(conn, resource, unit)
+        if current == rate:
+            continue
+        effective_from = (
+            _first_rate_effective_from(created_at, ts) if current is None else ts
+        )
+        await conn.execute(
+            "INSERT INTO usage_rates "
+            "(category, resource, unit, rate_usd, effective_from) "
+            "VALUES ('llm', $1, $2, $3, $4) "
+            "ON CONFLICT (category, resource, unit, effective_from) "
+            "DO NOTHING",
+            resource,
+            unit,
+            rate,
+            effective_from,
+        )
+        inserted += 1
+    return inserted
+
+
+async def sync_row_rates(
+    app_pool: asyncpg.Pool,
+    prices: Mapping[str, LlmTokenPrices],
+    *,
+    now: Optional[datetime] = None,
+    created_at: Optional[Mapping[str, datetime]] = None,
+) -> int:
+    """Seed ``usage_rates`` from the rows' own prices, by the same rules as
+    :func:`sync_llm_rates`. No network. Returns the rate rows inserted."""
+    if not prices:
+        return 0
+    ts = now or datetime.now(timezone.utc)
+    inserted = 0
+    async with app_pool.acquire() as conn:
+        for resource, price in prices.items():
+            inserted += await _insert_changed_rates(
+                conn, resource, price, ts, (created_at or {}).get(resource)
+            )
+    if inserted:
+        logger.info("model catalog prices: inserted %d usage_rates row(s)", inserted)
+    return inserted
+
+
 async def sync_llm_rates(
     app_pool: Optional[asyncpg.Pool],
     models: Iterable[tuple[str, Optional[str]]],
@@ -337,27 +475,9 @@ async def sync_llm_rates(
                 unpriced += 1
                 continue  # unmatched / self-hosted → leave unpriced (cost = NULL)
             priced += 1
-            for unit, rate in price.rates().items():
-                current = await _newest_rate(conn, resource, unit)
-                if current == rate:
-                    continue
-                effective_from = (
-                    _first_rate_effective_from((created_at or {}).get(resource), ts)
-                    if current is None
-                    else ts
-                )
-                await conn.execute(
-                    "INSERT INTO usage_rates "
-                    "(category, resource, unit, rate_usd, effective_from) "
-                    "VALUES ('llm', $1, $2, $3, $4) "
-                    "ON CONFLICT (category, resource, unit, effective_from) "
-                    "DO NOTHING",
-                    resource,
-                    unit,
-                    rate,
-                    effective_from,
-                )
-                inserted += 1
+            inserted += await _insert_changed_rates(
+                conn, resource, price, ts, (created_at or {}).get(resource)
+            )
     # Surface how many catalog resources matched a price vs. were left unpriced, so
     # a regression (e.g. a future suffix collision silently dropping a model to
     # unpriced) is visible in logs rather than invisible.
@@ -383,11 +503,35 @@ def _catalog_pricing_pairs(
     is what ``record_events`` matches. ``pricing_id`` (admin-set in ``params_json``,
     Admin → Models) names the OpenRouter id to price against; absent → heuristic
     (see :func:`_pricing_id_for`), ``""`` → explicitly unpriced (self-hosted).
+
+    A row with a price of its own (:func:`_catalog_row_prices`) is ``""`` here, and
+    so is a row with request fields that has neither.
     """
     pairs: list[tuple[str, Optional[str]]] = []
+    for m in _token_priced(models):
+        params = m.get("params_json") or {}
+        pricing_id = params.get("pricing_id")
+        if row_prices(params) is not None or (
+            _has_request_fields(params) and not has_own_price(params)
+        ):
+            pricing_id = ""
+        pairs.append((str(m["model_id"]), pricing_id))
+    return pairs
+
+
+def _catalog_row_prices(models: Iterable[dict]) -> dict[str, LlmTokenPrices]:
+    """``{model_id: prices}`` for the catalog rows with a price of their own."""
+    return {
+        str(m["model_id"]): prices
+        for m in _token_priced(models)
+        if (prices := row_prices(m.get("params_json"))) is not None
+    }
+
+
+def _token_priced(models: Iterable[dict]) -> Iterator[dict]:
+    """The catalog rows whose calls are billed per token."""
     for m in models:
-        mid = m.get("model_id")
-        if not mid:
+        if not m.get("model_id"):
             continue
         caps = m.get("capabilities") or ()
         if "live_voice" in caps:
@@ -399,9 +543,7 @@ def _catalog_pricing_pairs(
             # priced from the row's params or the built-in list prices;
             # OpenRouter's chat token prices would misprice image tokens.
             continue
-        params = m.get("params_json") or {}
-        pairs.append((str(mid), params.get("pricing_id")))
-    return pairs
+        yield m
 
 
 def _catalog_created_at(models: Iterable[dict]) -> dict[str, datetime]:
@@ -434,12 +576,16 @@ async def sync_catalog_llm_rates(
     except Exception:
         logger.warning("catalog list for pricing failed (non-fatal)", exc_info=True)
         return 0
-    return await sync_llm_rates(
+    created_at = _catalog_created_at(models)
+    own = await sync_row_rates(
+        app_pool, _catalog_row_prices(models), now=now, created_at=created_at
+    )
+    return own + await sync_llm_rates(
         app_pool,
         _catalog_pricing_pairs(models),
         prices=prices,
         now=now,
-        created_at=_catalog_created_at(models),
+        created_at=created_at,
     )
 
 
@@ -578,9 +724,19 @@ async def llm_pricing_sync_loop(
                 )
             else:
                 pairs = _catalog_pricing_pairs(models)
-                current = frozenset(pairs)
+                own = _catalog_row_prices(models)
+                current = frozenset(pairs) | frozenset(own.items())
                 if schedule.due(clock(), current):
                     try:
+                        # First and by itself: a row's own price must not wait
+                        # for an OpenRouter that cannot be reached.
+                        if (
+                            await sync_row_rates(
+                                app_pool, own, created_at=_catalog_created_at(models)
+                            )
+                            and usage_rates is not None
+                        ):
+                            usage_rates.invalidate()
                         inserted = await _sync_pairs(
                             app_pool,
                             pairs,
@@ -610,7 +766,12 @@ async def llm_pricing_sync_loop(
 
 __all__ = [
     "LlmTokenPrices",
+    "ROW_PRICES_KEY",
     "fetch_openrouter_prices",
+    "has_own_price",
+    "row_prices",
+    "row_prices_problem",
+    "sync_row_rates",
     "sync_llm_rates",
     "sync_catalog_llm_rates",
     "llm_pricing_sync_loop",

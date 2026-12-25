@@ -136,7 +136,10 @@ async def get_repo_file(
     if raw is None:
         raise HTTPException(
             status_code=404,
-            detail=f"File '{path}' not found in repo for job '{job_id}'",
+            detail=(
+                f"File '{path}' not found in repo for job '{job_id}', "
+                "or too large to read"
+            ),
         )
 
     try:

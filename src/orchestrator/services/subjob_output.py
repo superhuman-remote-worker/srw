@@ -20,12 +20,13 @@ from orchestrator.services.completion_effect_reconciliation import (
     graft_commit_message,
     probe_graft_commit,
 )
+from orchestrator.services.gitea import MAX_FILE_READ_BYTES
 
 logger = logging.getLogger(__name__)
 
 #: How much one graft copies. Every file is in memory at once, as base64 in one
 #: request. What does not fit is left on the subjob's branch and named in a note.
-GRAFT_LIMIT_BYTES = 50 * 1024 * 1024
+GRAFT_LIMIT_BYTES = MAX_FILE_READ_BYTES
 
 
 class SubjobOutputStore(Protocol):
@@ -220,6 +221,7 @@ async def graft_subjob_output(
     for path, size in output_blobs:
         if copied + size > GRAFT_LIMIT_BYTES:
             # Not a failed read: it would never fit, however often it is retried.
+            # Decided by size alone, so a repeat of the command decides the same.
             left_out.append((path, size))
             continue
         data = await forge.get_file_bytes(
@@ -232,7 +234,7 @@ async def graft_subjob_output(
             await store.update_job_merge_status(job_id, merge_status="graft-failed")
             return {"status": "error", "reason": "read-failed", "path": path}
         rel = path[len("output/") :]
-        copied += len(data)
+        copied += size
         files.append(
             {
                 "path": f"{dest}/{rel}",

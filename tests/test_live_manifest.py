@@ -19,9 +19,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import HTTPException
 
-from orchestrator.services.live import admission as live_admission
 from orchestrator.services.live.admission import LiveAdmission
-from orchestrator.services.live.instructions import LiveVoice, LiveVoiceError
 from orchestrator.services.manifest_execution import ManifestExecutionService
 from shared.manifests import (
     API_VERSION,
@@ -29,6 +27,9 @@ from shared.manifests import (
     preview_documents,
     validate_documents,
 )
+
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
 
 ACCOUNT = {"kind": "Account", "name": "personal"}
 LINE = "00000000-0000-4000-8000-00000000a1e1"
@@ -153,20 +154,13 @@ class _Conn:
 class _DB:
     def __init__(self, connector: Any, rows: list[Any] | None = None) -> None:
         self.get_datasource = AsyncMock(return_value=connector)
+        # No default voices.
+        self.get_system_setting = AsyncMock(return_value=None)
         self.conn = _Conn(rows or [])
 
     @contextlib.asynccontextmanager
     async def acquire(self):
         yield self.conn
-
-
-VOICE = LiveVoice(
-    entry="voice",
-    instructions="persona",
-    greeting_instruction="Greet",
-    voice="marin",
-    fallback="Tell the caller",
-)
 
 
 def _session(**over: Any) -> dict[str, Any]:
@@ -193,50 +187,37 @@ EXECUTION = {
 }
 
 
-@pytest.fixture
-def voice(monkeypatch):
-    resolve = AsyncMock(return_value=VOICE)
-    monkeypatch.setattr(live_admission, "resolve_live_voice", resolve)
-    return resolve
-
-
 async def _live_session(db, connector_id=LINE, datasource_ids=(LINE,)):
     return await ManifestExecutionService._live_session(
         SimpleNamespace(db=db),
         EXECUTION,
         connector_id,
         list(datasource_ids),
-        config_name="receptionist",
-        expert_row={"config": {"agent": {}}},
-        config_override={"autonomy": "full"},
+        user_id="user-1",
+        project_id=None,
     )
 
 
 class TestLiveSessionOfAManifestJob:
     @pytest.mark.asyncio
-    async def test_a_new_session_is_created_for_the_manifest(self, voice):
+    async def test_a_new_session_is_created_for_the_manifest(self):
         session = _session()
         db = _DB(_line(), [session])
         live = await _live_session(db)
         assert isinstance(live, LiveAdmission)
-        assert live.session == session and live.voice is VOICE
+        assert live.session == session
         assert live.connector == _line()
         assert live.context_value == {
             "session_id": str(session["id"]),
             "connector_id": LINE,
             "provider_session_id": "rtc_123",
         }
-        _sql, connector, provider_id, origin = db.conn.fetchrow.await_args.args
-        assert (connector, provider_id, origin) == (UUID(LINE), "rtc_123", "manifest")
-        assert voice.await_args.kwargs == {
-            "config_name": "receptionist",
-            "expert_id": None,
-            "expert_row": {"config": {"agent": {}}},
-            "config_override": {"autonomy": "full"},
-        }
+        _sql, *values = db.conn.fetchrow.await_args.args
+        # A phone call without details, as the table's own defaults say.
+        assert values == [UUID(LINE), "rtc_123", "manifest", "sip", "{}", None]
 
     @pytest.mark.asyncio
-    async def test_an_active_session_named_first_by_the_webhook_is_taken(self, voice):
+    async def test_an_active_session_named_first_by_the_webhook_is_taken(self):
         session = _session(status="active")
         # The insert conflicts; the existing row is read.
         db = _DB(_line(), [None, session])
@@ -254,7 +235,7 @@ class TestLiveSessionOfAManifestJob:
         ],
     )
     async def test_the_session_connector_is_one_of_the_jobs(
-        self, voice, connector_id, datasource_ids
+        self, connector_id, datasource_ids
     ):
         db = _DB(_line())
         with pytest.raises(HTTPException) as error:
@@ -266,40 +247,57 @@ class TestLiveSessionOfAManifestJob:
     @pytest.mark.parametrize(
         "connector", [None, _line(type="generic"), _line(type="x")]
     )
-    async def test_the_session_connector_is_a_live_connector(self, voice, connector):
+    async def test_the_session_connector_is_a_live_connector(self, connector):
         db = _DB(connector)
         with pytest.raises(HTTPException) as error:
             await _live_session(db)
         assert error.value.status_code == 422
         assert "not a live connector" in error.value.detail
-        voice.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_an_expert_without_a_live_voice_is_refused(self, voice):
-        voice.side_effect = LiveVoiceError("This expert has no live voice")
+    async def test_the_lines_model_and_voice_count_as_for_a_rest_job(self, monkeypatch):
+        """One admission for both: a line whose model the job's user may not
+        use refuses the Job, and the line's catalog voice is taken along."""
+        db = _DB(_line(), [_session()])
+        db.resolve_catalog_model = AsyncMock(
+            return_value={"params_json": {"voice": "de-7"}}
+        )
+        live = await _live_session(db)
+        assert live.line_voice == "de-7"
+
+        async def another_model_only(*_args, **_kwargs):
+            return {"models": ["another-model"]}
+
+        monkeypatch.setattr(
+            "orchestrator.services.model_grants.resolve_model_grants",
+            another_model_only,
+        )
+        monkeypatch.setattr(
+            "shared.runtime.core.model_access.model_allowed",
+            lambda model, grants: model in grants["models"],
+        )
         db = _DB(_line())
         with pytest.raises(HTTPException) as error:
             await _live_session(db)
-        assert error.value.status_code == 422
-        assert error.value.detail == "This expert has no live voice"
-        db.conn.fetchrow.assert_not_awaited()
+        assert error.value.status_code == 403
+        assert "gpt-live-1" in error.value.detail["message"]
 
     @pytest.mark.asyncio
-    async def test_a_bound_session_is_409(self, voice):
+    async def test_a_bound_session_is_409(self):
         db = _DB(_line(), [None, _session(job_id=uuid4())])
         with pytest.raises(HTTPException) as error:
             await _live_session(db)
         assert error.value.status_code == 409
-        assert "already bound" in error.value.detail
+        assert error.value.detail["code"] == "live_session_bound"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status", ["ended", "rejected", "failed"])
-    async def test_a_session_that_is_over_is_409(self, voice, status):
+    async def test_a_session_that_is_over_is_409(self, status):
         db = _DB(_line(), [None, _session(status=status)])
         with pytest.raises(HTTPException) as error:
             await _live_session(db)
         assert error.value.status_code == 409
-        assert status in error.value.detail
+        assert status in error.value.detail["message"]
 
 
 GENERIC_IMAGE = "example/x@sha256:" + "d" * 64

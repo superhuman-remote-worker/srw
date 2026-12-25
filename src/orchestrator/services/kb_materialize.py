@@ -24,21 +24,23 @@ success.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
 import logging
-import os
+import random
 import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Optional, Tuple
-
-import yaml
+from typing import Any, Callable, Mapping, Optional, Tuple
 
 from orchestrator.services.kb_forge import kb_client_for_repo
+from shared.backlog_tags import normalize_tags
 from shared.runtime.knowledge.gardener import parse_note_md
+from shared.runtime.knowledge.note_changes import NoteChange, apply_note_change
+from shared.runtime.knowledge.note_header import HeaderError, as_list, header_json
 
 # The vault prefix and the repo resolution are both owned by the reindexer:
 # the writer and the sweep MUST agree on repo and path or they silently
@@ -46,8 +48,10 @@ from shared.runtime.knowledge.gardener import parse_note_md
 from orchestrator.services.kb_reindex import (
     KNOWLEDGE_PREFIX,
     index_single_note,
+    note_fields,
     resolve_kb_repo,
 )
+from shared.runtime.services.knowledge_store import ANY_VERSION
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 
 logger = logging.getLogger(__name__)
@@ -70,49 +74,15 @@ _STATUS_COMMITTED = "committed"
 _STATUS_SKIPPED = "skipped"
 _STATUS_FAILED = "failed"
 
-# Chunks a note may have and still be indexed inside the write request.
-# 64 = DEFAULT_MAX_EMBED_BATCH (src/tools/knowledge/chunker.py): at or under
-# it, embed_note_chunks sends exactly one embedding request, so the cap means
-# "index inline costs one round-trip" — the real boundary this guard exists
-# to hold. Measured against this repo's own 665-note OKF vault with the real
-# chunker: median 11 chunks, mean 16.2, p75 21, p90 36, p95 47, p99 80, max
-# 227 — so cap=64 defers only the pathological tail (17/665 notes, 2.6%; the
-# 127 KB curator dump that chunks to ~95) rather than the majority of writes
-# a lower cap deferred. Over it the note commits and the sweep indexes it.
-_INLINE_MAX_CHUNKS_DEFAULT = 64
+# How often one call offers its commit to the forge. Gitea answers a commit that
+# lost the race for the branch with 500 even when the two touched different
+# files, so a refusal alone says nothing about this note.
+_COMMIT_ATTEMPTS = 5
 
 
-def _inline_max_chunks() -> int:
-    """The chunk cap from the environment, never a boot failure.
-
-    This runs at import. A typo in the Helm value (``"64 "``, ``"sixty-four"``,
-    an accidental quote) would otherwise raise ``ValueError`` during module
-    import and crash-loop the orchestrator — in the one module whose entire
-    premise is that an index failure never fails a write. A bad value costs
-    the deployment a tuned cap, which is a log line; it must not cost it a
-    boot.
-
-    Only an unparseable value falls back. A parseable but odd one (0, a
-    negative) is left alone on purpose: it is expressible, its effect is
-    "defer every write to the sweep", and overriding it here would take away
-    an operator's kill switch on inline indexing.
-    """
-    raw = os.getenv("KB_INLINE_INDEX_MAX_CHUNKS")
-    if raw is None or not str(raw).strip():
-        return _INLINE_MAX_CHUNKS_DEFAULT
-    try:
-        return int(str(raw).strip())
-    except (TypeError, ValueError):
-        logger.warning(
-            "kb-materialize: KB_INLINE_INDEX_MAX_CHUNKS=%r is not an integer "
-            "— falling back to %d",
-            raw,
-            _INLINE_MAX_CHUNKS_DEFAULT,
-        )
-        return _INLINE_MAX_CHUNKS_DEFAULT
-
-
-_INLINE_MAX_CHUNKS = _inline_max_chunks()
+async def _pause_before_attempt(attempt: int) -> None:
+    """A short random wait, so that writers who collided do not meet again."""
+    await asyncio.sleep(random.uniform(0.05, 0.25) * attempt)  # noqa: S311
 
 
 def note_repo_path(slug: str) -> str:
@@ -331,6 +301,23 @@ def _ambiguous_result(slug: str, location: _NoteLocation, **fields: Any) -> dict
     return _result(_STATUS_FAILED, reason="ambiguous-note-path", **fields)
 
 
+#: What one write makes of the file it finds: ``(text, path) -> new text``.
+#: Raises ``HeaderError`` when that file's header cannot be changed.
+Plan = Callable[[str, str], str]
+
+
+async def _read_version(
+    repo_client: Any, resolved: Any, path: str, blob_sha: Optional[str]
+) -> Optional[str]:
+    """The file's text, if it still is the version the tree listed."""
+    from orchestrator.services.project_backlog import _read_note_file
+
+    text, _ = await _read_note_file(repo_client, resolved, path)
+    if text is None or (blob_sha and _git_blob_sha(text.encode("utf-8")) != blob_sha):
+        return None
+    return text
+
+
 async def _materialize_knowledge_note_once(
     *,
     postgres_db: Any,
@@ -344,6 +331,8 @@ async def _materialize_knowledge_note_once(
     expected_blob_sha: Optional[str] = None,
     mode: Optional[str] = None,
     path_hint: Optional[str] = None,
+    repeat: bool = False,
+    plan: Optional[Plan] = None,
 ) -> dict[str, Any]:
     """Commit one rendered note to the project's KB repo, at the note's path.
 
@@ -377,6 +366,19 @@ async def _materialize_knowledge_note_once(
             that predate the field.
         path_hint: The note's indexed path, from a server-side caller that read
             its row (see :func:`_resolve_note_path`).
+        repeat: The ledger repeats an earlier call that nobody waits for any
+            more. It never replaces a text that call did not know: without
+            ``expected_blob_sha`` it only creates.
+        plan: Makes the new text out of the file that is there. It is asked
+            again whenever the tree is read again, so a change meets the newest
+            text. Without it ``content`` replaces the file.
+
+    A commit the forge did not take says little by itself: Gitea answers a
+    lost race for the branch with 500, also when the other commit was about
+    another note, and an answer can get lost after the commit landed. So the
+    tree is read again and decides: our bytes are there (done), somebody
+    changed or created the note (refused), or nothing happened to it (offered
+    again, up to ``_COMMIT_ATTEMPTS`` times).
 
     Returns:
         ``{status, reason, repo, branch, path, operation}``. ``status`` is one
@@ -387,15 +389,26 @@ async def _materialize_knowledge_note_once(
           ``unchanged`` (the identical bytes are already committed; writing
           again would add a no-op commit to the very history §3 wants to be
           readable).
-        * ``failed`` — the note is NOT materialised. ``reason`` is one of
-          ``invalid-slug``, ``empty-content``, ``resolve-error``,
-          ``no-repo``, ``commit-refused``, ``commit-error``. ``no-repo`` (the
+        * ``failed`` — the note is NOT materialised. The caller's version or
+          mode does not fit what is there: ``precondition-failed``,
+          ``already-exists``, ``ambiguous-note-path``. Or the write could not
+          be done: ``invalid-slug``, ``empty-content``, ``resolve-error``,
+          ``client-error``, ``tree-unreadable``, ``commit-error`` (the forge
+          stopped answering, or kept refusing although the note is as it was),
+          ``no-repo``. ``no-repo`` (the
           project has no Gitea repo at all) is **permanent** — a repo-less
           project cannot grow one by retrying, so the caller
           (``_materialize_note_canonical``) resolves the repo *before*
           opening a durable intent and returns this outcome unrecorded; this
           branch only fires if that early resolution raised and a same-call
           retry then answers definitively "no repo".
+
+        A write that could not be done also carries ``base_blob_sha`` and
+        ``base_mode``: the version it found, for the ledger.
+
+        A write that was done, or that found its text there, carries
+        ``content``, the file's text, and ``version``, its blob id;
+        ``previous_version`` is the one it replaced.
 
         Never raises. A ``failed`` result means canonical durability was not
         established; callers must not mutate the searchable projection or
@@ -412,7 +425,7 @@ async def _materialize_knowledge_note_once(
     slug = str(slug).strip()
     path = note_repo_path(slug)
 
-    if not str(content or "").strip():
+    if plan is None and not str(content or "").strip():
         logger.error(
             "kb-materialize: refusing empty body for %s (project %s)", path, project_id
         )
@@ -449,7 +462,6 @@ async def _materialize_knowledge_note_once(
 
     repo_name, branch = resolved.repo, resolved.branch
     branch = branch or "main"
-    body = str(content).encode("utf-8")
 
     if repo_client is None:
         try:
@@ -469,114 +481,111 @@ async def _materialize_knowledge_note_once(
                 path=path,
             )
 
-    location = await _resolve_note_path(
-        repo_client,
-        repo_name,
-        branch,
-        slug,
-        expected_blob_sha=expected_blob_sha,
-        path_hint=path_hint,
-    )
-    if location.ambiguous:
-        return _ambiguous_result(
-            slug, location, repo=repo_name, branch=branch, path=path
-        )
-    path, exists, blob_sha = location.path, location.exists, location.blob_sha
     expected = str(expected_blob_sha or "").strip() or None
-    if mode == "create" and exists:
-        logger.info(
-            "kb-materialize: create of %s refused — the note already exists at %s",
+    text = str(content or "")
+    own_blob_sha = _git_blob_sha(text.encode("utf-8")) if text else None
+    common: dict[str, Any] = dict(repo=repo_name, branch=branch, path=path)
+    # The version this call found first. The ledger keeps it, so that a later
+    # repeat only replaces the text this call was about to replace.
+    base: dict[str, Any] = {}
+    operation: Optional[str] = None
+    unread = False
+
+    for attempt in range(_COMMIT_ATTEMPTS):
+        if attempt:
+            await _pause_before_attempt(attempt)
+        location = await _resolve_note_path(
+            repo_client,
+            repo_name,
+            branch,
             slug,
-            path,
+            expected_blob_sha=expected_blob_sha,
+            path_hint=path_hint,
         )
-        return _result(
-            _STATUS_FAILED,
-            reason="already-exists",
-            repo=repo_name,
-            branch=branch,
-            path=path,
-        )
-    if mode == "update" and exists is False and not expected:
-        return _result(
-            _STATUS_FAILED,
-            reason="precondition-failed",
-            repo=repo_name,
-            branch=branch,
-            path=path,
-        )
-    if expected:
+        if location.ambiguous:
+            return _ambiguous_result(slug, location, **common)
+        path, exists, blob_sha = location.path, location.exists, location.blob_sha
+        common["path"] = path
         if exists is None:
-            # A guess is fine for an unconditional write (it costs one retry);
-            # a conditional one must not proceed on a tree it could not read.
-            return _result(
-                _STATUS_FAILED,
-                reason="tree-unreadable",
-                repo=repo_name,
-                branch=branch,
-                path=path,
+            # Without the tree nobody knows whether the note exists or where it
+            # lies, and a guess can put a second file with its id beside it.
+            reason = "commit-error" if attempt else "tree-unreadable"
+            return {**_result(_STATUS_FAILED, reason=reason, **common), **base}
+        if not base:
+            base = {
+                "base_blob_sha": blob_sha if exists else None,
+                "base_mode": "update" if exists else "create",
+            }
+
+        written = {"content": text, "version": own_blob_sha}
+        if exists and blob_sha and blob_sha == own_blob_sha:
+            if attempt:
+                # The commit landed and its answer was lost.
+                return {
+                    **_result(_STATUS_COMMITTED, operation=operation, **common),
+                    **written,
+                    "previous_version": base["base_blob_sha"],
+                }
+            if mode != "create" or repeat:
+                return {
+                    **_result(_STATUS_SKIPPED, reason="unchanged", **common),
+                    **written,
+                }
+        if exists and (mode == "create" or (repeat and not expected)):
+            logger.info(
+                "kb-materialize: create of %s refused — the note already exists at %s",
+                slug,
+                path,
             )
-        if not exists or (blob_sha and blob_sha != expected):
+            return _result(_STATUS_FAILED, reason="already-exists", **common)
+        if mode == "update" and not exists:
+            return _result(_STATUS_FAILED, reason="precondition-failed", **common)
+        if expected and (not exists or (blob_sha and blob_sha != expected)):
             logger.info(
                 "kb-materialize: write of %s refused — caller read %s, tree holds %s",
                 path,
                 expected[:12],
                 (str(blob_sha)[:12] if exists else "nothing"),
             )
-            return _result(
-                _STATUS_FAILED,
-                reason="precondition-failed",
-                repo=repo_name,
-                branch=branch,
-                path=path,
-            )
-    if exists and blob_sha and blob_sha == _git_blob_sha(body):
-        logger.debug(
-            "kb-materialize: %s@%s already holds %s byte-for-byte — no commit",
-            repo_name,
-            branch,
-            path,
-        )
-        return _result(
-            _STATUS_SKIPPED,
-            reason="unchanged",
-            repo=repo_name,
-            branch=branch,
-            path=path,
-        )
+            return _result(_STATUS_FAILED, reason="precondition-failed", **common)
 
-    # ``create`` on an existing path is a 422 and ``update`` on a missing one
-    # is refused too, so the operation is chosen per file against the target
-    # tree — the curated merge's rule (services.project_loops). Two cases the
-    # tree cannot settle: it was unreadable (exists is None), or a concurrent
-    # writer changed the path between the probe and the commit. Both surface
-    # identically as a refusal, so a refusal is retried ONCE with the opposite
-    # operation. §10: a missed materialisation leaves the note invisible to
-    # every reader, which is worth one extra call to avoid.
-    operation = "update" if exists else "create"
-    message = _commit_message(slug, job_id)
-    payload = {"path": path, "content_b64": base64.b64encode(body).decode("ascii")}
-    if blob_sha:
-        # GitHub's contents API requires the current blob SHA for an update;
-        # Gitea enforces it too when present (422 on mismatch). With an
-        # ``expected_blob_sha`` this is what makes the check atomic: the tree
-        # probe above catches a writer that read long ago, the forge catches
-        # two writers whose probes both preceded either commit (E4, S2).
-        payload["sha"] = blob_sha
+        if exists and plan is not None:
+            current = await _read_version(repo_client, resolved, path, blob_sha)
+            if current is None:
+                unread = True
+                continue
+            unread = False
+            try:
+                text = plan(current, path)
+            except HeaderError as error:
+                logger.warning("kb-materialize: %s is not changed: %s", path, error)
+                return _result(_STATUS_FAILED, reason="malformed-frontmatter", **common)
+            own_blob_sha = _git_blob_sha(text.encode("utf-8"))
+            written = {"content": text, "version": own_blob_sha}
+            if text == current:
+                return {
+                    **_result(_STATUS_SKIPPED, reason="unchanged", **common),
+                    **written,
+                }
 
-    # A conditional write is never flipped to the opposite operation: the
-    # refusal IS the answer (the file moved), and retrying as ``create`` on an
-    # existing path would only manufacture a second refusal. Neither is an
-    # explicit create or update: flipping a refused create into an update is
-    # exactly how a create overwrites a note it never read.
-    attempts = (
-        (operation,)
-        if expected or mode in ("create", "update")
-        else (operation, "create" if operation == "update" else "update")
-    )
-    for attempt, op in enumerate(attempts):
+        # ``create`` on an existing path is a 422 and ``update`` on a missing
+        # one is refused too, so the operation follows the tree just read.
+        operation = "update" if exists else "create"
+        payload = {
+            "path": path,
+            "content_b64": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+            "operation": operation,
+        }
+        if blob_sha:
+            # GitHub's contents API requires the current blob SHA for an
+            # update; Gitea enforces it too when present (422 on mismatch).
+            # This is what makes the check atomic: the tree catches a writer
+            # that read long ago, the forge catches two writers whose probes
+            # both preceded either commit (E4, S2).
+            payload["sha"] = blob_sha
         try:
             committed = await repo_client.change_files(
-                repo_name, branch, [{**payload, "operation": op}], message=message
+                repo_name, branch, [payload], message=_commit_message(slug, job_id)
             )
         except Exception as e:  # noqa: BLE001 — non-fatal by contract
             logger.error(
@@ -587,85 +596,67 @@ async def _materialize_knowledge_note_once(
                 e,
                 exc_info=True,
             )
-            return _result(
-                _STATUS_FAILED,
-                reason="commit-error",
-                repo=repo_name,
-                branch=branch,
-                path=path,
-                operation=op,
-            )
+            committed = False
         if committed:
-            if attempt:
-                logger.info(
-                    "kb-materialize: %s landed on the '%s' retry (tree said %s)",
-                    path,
-                    op,
-                    exists,
-                )
             logger.info(
                 "kb-materialize: %s → %s@%s (%s%s)",
                 path,
                 repo_name,
                 branch,
-                op,
+                operation,
                 f", job {str(job_id)[:8]}" if job_id else "",
             )
-            return _result(
-                _STATUS_COMMITTED,
-                repo=repo_name,
-                branch=branch,
-                path=path,
-                operation=op,
-            )
+            return {
+                **_result(_STATUS_COMMITTED, operation=operation, **common),
+                **written,
+                "previous_version": blob_sha,
+            }
+        # Not committed says neither why nor whether: the next round reads the
+        # tree again and decides by what is there.
 
-    if mode == "create" and not expected:
-        return _result(
-            _STATUS_FAILED,
-            reason="already-exists",
-            repo=repo_name,
-            branch=branch,
-            path=path,
-            operation=operation,
-        )
-    if expected or mode == "update":
-        logger.info(
-            "kb-materialize: forge refused conditional write of %s@%s — the "
-            "blob moved between the caller's read and its write",
-            path,
-            branch,
-        )
-        return _result(
-            _STATUS_FAILED,
-            reason="precondition-failed",
-            repo=repo_name,
-            branch=branch,
-            path=path,
-            operation=operation,
-        )
+    if unread:
+        return {
+            **_result(_STATUS_FAILED, reason="canonical-read-error", **common),
+            **base,
+        }
     logger.error(
-        "kb-materialize: Gitea refused %s on %s@%s as both '%s' and its "
-        "opposite — the note is in the index but NOT readable until it is "
-        "rewritten",
+        "kb-materialize: %s on %s@%s was not committed in %d attempts although "
+        "nobody changed the note",
         path,
         repo_name,
         branch,
-        operation,
+        _COMMIT_ATTEMPTS,
     )
-    return _result(
-        _STATUS_FAILED,
-        reason="commit-refused",
-        repo=repo_name,
-        branch=branch,
-        path=path,
-        operation=operation,
-    )
+    return {
+        **_result(_STATUS_FAILED, reason="commit-error", operation=operation, **common),
+        **base,
+    }
 
+
+#: Ledger operations that hold a change (JSON) instead of a whole file.
+METADATA_UPDATE = "metadata-update"
+CHANGE = "change"
 
 #: ``skipped`` reasons that still prove the desired state is on the branch:
 #: the identical bytes are already there (write), or the path is already gone
 #: (delete). Both are "nothing needed to be done", not "nothing was done".
 _CANONICAL_SKIP_REASONS = frozenset({"unchanged", "absent"})
+
+
+#: Refusals that a repeat of the same write cannot change.
+_PERMANENT_REASONS = frozenset(
+    {
+        "invalid-slug",
+        "empty-content",
+        "precondition-failed",
+        "no-repo",
+        "already-exists",
+        "ambiguous-note-path",
+        "malformed-frontmatter",
+        "frontmatter-id-mismatch",
+        "canonical-file-missing",
+    }
+)
 
 
 async def _finish_attempt(
@@ -696,6 +687,8 @@ async def _finish_attempt(
             path=outcome.get("path"),
             operation=outcome.get("operation"),
             attempt_token=str(token) if token else None,
+            expected_blob_sha=outcome.pop("base_blob_sha", None),
+            write_mode=outcome.pop("base_mode", None),
         )
     except Exception as exc:
         logger.error(
@@ -734,6 +727,48 @@ async def _finish_attempt(
     }
 
 
+def _change_from_rendered(current: str, rendered: str, path: str) -> NoteChange:
+    """What an agent wanted that sends the whole file, rendered from the index.
+
+    Agent images from before 2026-12-25 do that. They know a dozen header
+    fields and pass on what the index made of them: ``active`` for a file that
+    says ``proposal``. So both files are read the way the index reads them, and
+    only what differs there was changed by the agent. ``author``, ``job`` and
+    ``branch`` say who created the note and stay.
+    """
+    old_fm, old_body = parse_note_md(current)
+    new_fm, new_body = parse_note_md(rendered)
+    old, new = note_fields(path, old_fm, old_body), note_fields(path, new_fm, new_body)
+    named = new_fm or {}
+    fields: dict[str, Any] = {
+        name: named[name]
+        for name in ("status", "confidence", "keywords", "priority", "ready_at")
+        if named.get(name) and new[name] != old[name]
+    }
+    if named.get("priority") and old["priority"] is None and new["priority"] == 1:
+        fields.pop("priority", None)
+    if new["superseded_by"] != old["superseded_by"]:
+        fields["superseded_by"] = new["superseded_by"]
+    if (
+        old["description"]
+        and new["description"]
+        and new["description"].split() != old["description"].split()
+    ):
+        fields["description"] = new["description"]
+
+    text = new_body.strip()
+    had = old_body.replace("\r\n", "\n").strip()
+    first, _, rest = text.partition("\n")
+    if first == f"# {old['title']}" and not had.startswith("# "):
+        text = rest.strip()  # the renderer put the title there
+    return NoteChange(
+        content=None if text == had else text,
+        fields=fields,
+        tags_add=tuple(tag for tag in new["tags"] if tag not in old["tags"]),
+        tags_remove=tuple(tag for tag in old["tags"] if tag not in new["tags"]),
+    )
+
+
 async def _attempt_content_intent(
     *,
     postgres_db: Any,
@@ -746,6 +781,7 @@ async def _attempt_content_intent(
     expected_blob_sha: Optional[str] = None,
     resolved_repo: Any = None,
     mode: Optional[str] = None,
+    repeat: bool = False,
 ) -> dict[str, Any]:
     permanent_reason: str | None = None
     if slug_error(slug):
@@ -776,6 +812,10 @@ async def _attempt_content_intent(
                 expected_blob_sha=expected_blob_sha,
                 resolved_repo=resolved_repo,
                 mode=mode,
+                repeat=repeat,
+                plan=lambda current, path: apply_note_change(
+                    current, _change_from_rendered(current, content, path)
+                ),
             )
         except Exception as exc:
             logger.error(
@@ -794,14 +834,9 @@ async def _attempt_content_intent(
     # ``_materialize_knowledge_note_once``'s own no-repo branch.
     # ``already-exists`` and ``ambiguous-note-path`` are decisions about the
     # tree, not hiccups: replaying the same bytes cannot change either answer.
-    permanent = permanent_reason is not None or outcome.get("reason") in {
-        "invalid-slug",
-        "empty-content",
-        "precondition-failed",
-        "no-repo",
-        "already-exists",
-        "ambiguous-note-path",
-    }
+    permanent = (
+        permanent_reason is not None or outcome.get("reason") in _PERMANENT_REASONS
+    )
     return await _finish_attempt(
         postgres_db=postgres_db,
         intent=intent,
@@ -835,46 +870,62 @@ def _is_canonical(result: dict[str, Any]) -> bool:
     )
 
 
+async def _read_newest(
+    *, postgres_db: Any, gitea_client: Any, project_id: str, path: str
+) -> Optional[Tuple[str, str]]:
+    """``(text, blob_sha)`` of a file on the branch now; None without one."""
+    resolved = await resolve_kb_repo(postgres_db, project_id)
+    if resolved is None:
+        return None
+    repo_client = await kb_client_for_repo(postgres_db, gitea_client, resolved)
+    exists, blob_sha = await _path_exists(
+        repo_client, resolved.repo, resolved.branch or "main", path
+    )
+    if not exists or not blob_sha:
+        return None
+    text = await _read_version(repo_client, resolved, path, blob_sha)
+    return None if text is None else (text, blob_sha)
+
+
+# How often a write looks again when somebody else stores the same note.
+_STORE_ATTEMPTS = 4
+
+
 async def _index_note_inline(
     *,
     postgres_db: Any,
+    gitea_client: Any,
     store: Any,
     embedding_service: Any,
     project_id: str,
-    slug: str,
     content: str,
     intent_id: Optional[str],
+    path: str,
+    previous_version: Any = ANY_VERSION,
     retrieval_messages: Optional[list[str]] = None,
     job_id: Optional[str] = None,
-    path: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Index a just-committed note so it is searchable when the write returns.
+    """Store a just-committed note, so it is found when the write returns.
 
-    Slice A. Without this the row is pathless and chunkless until the next
-    sweep, which is post-job or up to 900s away — so an agent could not read
-    back the note it had just written.
+    Its text, words and links, in one transaction; the vectors follow
+    (``kb_embedder``), so no embedding server can hold up a write. The answer's
+    ``embedding`` says where they are: ``ready``, ``pending``, or ``off`` when
+    the installation has no embedding model.
 
-    Deliberately narrow: one note, no deletes, no reconcile, and never a
-    watermark write. The blob SHA stamped here is the one we just committed,
-    so the next sweep's tree diff skips this note instead of re-embedding it.
+    The row may hold another version than the one this write replaced: an
+    outside push nobody has looked at yet, or the text of a writer who was
+    faster to commit and slower to store. Which of the two is newer only the
+    branch knows, so the file is read again and that text is stored.
 
-    ``retrieval_messages`` forwards straight to :func:`index_single_note`;
-    ``None`` leaves whatever is already stored alone (see that function and
-    ``KnowledgeStore.upsert_kb_note``).
-
-    ``job_id`` arrives as the request's string and becomes
-    ``knowledge_index.job_id`` (a UUID column), so it is parsed here, at the
-    boundary where strings stop. An unparseable one costs the note its
-    provenance, not its index: the commit has already happened and a note
-    nobody can find is far worse than one whose author is unknown.
+    ``embedding_service`` is only asked for its version stamp. ``job_id``
+    arrives as the request's string and becomes ``knowledge_index.job_id`` (a
+    UUID column); an unparseable one costs the note its provenance, not its
+    index: the commit has already happened and a note nobody can find is far
+    worse than one whose author is unknown.
 
     Never raises. Every failure degrades to "committed but not yet indexed",
-    which is exactly the state the sweep already knows how to heal.
-
-    ``path`` is where the commit landed (a nested note stays in its folder);
-    omitted, the flat ``knowledge/<slug>.md``.
+    which the next sweep heals.
     """
-    path = str(path or "").strip() or note_repo_path(slug)
     try:
         kb_id = uuid.UUID(str(project_id))
     except (TypeError, ValueError):
@@ -892,37 +943,37 @@ async def _index_note_inline(
                 job_id,
             )
 
-    blob_sha = _git_blob_sha(str(content).encode("utf-8"))
+    text, blob_sha = content, _git_blob_sha(content.encode("utf-8"))
+    expected = previous_version
     try:
-        embedding_stamp = embedding_version_for_service(embedding_service)
-        # Non-blocking: if the sweep owns this KB we defer rather than hold a
-        # request open behind a full-vault rebuild. The sweep will index the
-        # note in the pass that is already running.
-        async with store.try_reindex_lock(kb_id) as claimed:
-            if not claimed:
-                # The reason token is interpolated verbatim so an operator can
-                # grep the logs for the exact string the tool put in the
-                # transcript (`indexed=deferred:reindex-running`).
-                logger.info(
-                    "kb-materialize: %s committed but deferred:%s — KB %s "
-                    "index lock held (sweep or concurrent write)",
-                    path,
-                    "reindex-running",
-                    kb_id,
-                )
-                return {"indexed": False, "index_reason": "reindex-running"}
+        stamp = (
+            embedding_version_for_service(embedding_service)
+            if embedding_service is not None
+            else None
+        )
+        for _attempt in range(_STORE_ATTEMPTS):
             outcome = await index_single_note(
                 store=store,
-                embedding_service=embedding_service,
                 kb_id=kb_id,
                 path=path,
-                text=content,
+                text=text,
                 blob_sha=blob_sha,
-                embedding_stamp=embedding_stamp,
-                max_chunks=_INLINE_MAX_CHUNKS,
+                embedding_stamp=stamp,
+                expected=expected,
                 retrieval_messages=retrieval_messages,
                 job_id=writing_job,
             )
+            if outcome.status != "moved":
+                break
+            newest = await _read_newest(
+                postgres_db=postgres_db,
+                gitea_client=gitea_client,
+                project_id=project_id,
+                path=path,
+            )
+            if newest is None:
+                break
+            (text, blob_sha), expected = newest, outcome.blob_sha
     except Exception as e:  # noqa: BLE001 — non-fatal by contract
         logger.error(
             "kb-materialize: inline index of %s failed — deferred:%s: %r — "
@@ -936,11 +987,9 @@ async def _index_note_inline(
 
     if outcome.status != "indexed":
         logger.warning(
-            "kb-materialize: %s committed but deferred:%s — not indexed "
-            "inline (%d chunks)",
+            "kb-materialize: %s committed but deferred:%s — not indexed inline",
             path,
             outcome.status,
-            outcome.chunks,
         )
         return {"indexed": False, "index_reason": outcome.status}
 
@@ -955,7 +1004,11 @@ async def _index_note_inline(
                 intent_id,
                 e,
             )
-    return {"indexed": True, "index_reason": None}
+    if stamp is None:
+        embedding = "off"
+    else:
+        embedding = "ready" if outcome.embedded else "pending"
+    return {"indexed": True, "index_reason": None, "embedding": embedding}
 
 
 async def _materialize_note_canonical(
@@ -971,10 +1024,11 @@ async def _materialize_note_canonical(
 ) -> dict[str, Any]:
     """Persist intent, cross canonical git, and return both truth legs.
 
-    ``expected_blob_sha`` guards the *first* attempt only. The ledger does
-    not carry it, so a sweep retry of a deferred intent runs unconditionally
-    — the same replay behaviour as before this token existed. A refused first
-    attempt is recorded as permanent, so it is never replayed at all.
+    The ledger keeps ``expected_blob_sha`` and ``mode`` with the text, so a
+    sweep that repeats the write is held to the same version (see
+    :func:`retry_knowledge_materialization_intent`). A refused attempt is
+    recorded as permanent and never repeated by the sweep; a caller who sends
+    the same text again, usually with a newer version, starts a new attempt.
 
     A repo-less project is resolved *before* any intent is opened (WP5.3): it
     can never satisfy the intent by retrying, so nothing should be durably
@@ -1017,6 +1071,8 @@ async def _materialize_note_canonical(
             content=content_text,
             content_hash=content_hash,
             job_id=job_id,
+            expected_blob_sha=str(expected_blob_sha or "").strip() or None,
+            write_mode=mode,
         )
     except Exception as exc:
         logger.error(
@@ -1091,10 +1147,8 @@ async def materialize_knowledge_note(
     canonical, so the searchable projection can never claim something git does
     not have.
 
-    ``store``/``embedding_service`` are optional so the service stays testable
-    without a vector DB, and so a deployment with no resolvable embedding
-    service degrades to the pre-Slice-A behaviour (commit now, sweep indexes
-    later) instead of failing the write.
+    ``store`` is optional so the service stays testable without a vector DB;
+    ``embedding_service`` because an installation may have no embedding model.
 
     ``retrieval_messages`` forwards to the inline index call (``None`` leaves
     any already-stored value alone) — see :func:`_index_note_inline`. So does
@@ -1113,12 +1167,10 @@ async def materialize_knowledge_note(
         expected_blob_sha=expected_blob_sha,
         mode=mode,
     )
-    if not _is_canonical(result):
-        return {**result, "indexed": False, "index_reason": "not-canonical"}
-    if store is None or embedding_service is None:
-        return {**result, "indexed": False, "index_reason": "no-indexer"}
-    index_state = await _index_note_inline(
+    return await _index_result(
+        result,
         postgres_db=postgres_db,
+        gitea_client=gitea_client,
         store=store,
         embedding_service=embedding_service,
         project_id=project_id,
@@ -1126,35 +1178,64 @@ async def materialize_knowledge_note(
         content=str(content or ""),
         retrieval_messages=retrieval_messages,
         job_id=job_id,
+    )
+
+
+async def _index_result(
+    result: dict[str, Any],
+    *,
+    postgres_db: Any,
+    gitea_client: Any,
+    store: Any,
+    embedding_service: Any,
+    project_id: str,
+    slug: str,
+    content: Optional[str] = None,
+    retrieval_messages: Optional[list[str]],
+    job_id: Optional[str],
+) -> dict[str, Any]:
+    """Index what a write left in the file, and say so in its answer.
+
+    ``content`` is the caller's text, for an answer that does not carry the
+    file's own.
+    """
+    text = result.pop("content", None)
+    text = content if text is None else text
+    result = {
+        name: value
+        for name, value in result.items()
+        if not name.startswith("canonical_") or name == "canonical_state"
+    }
+    if not _is_canonical(result):
+        return {**result, "indexed": False, "index_reason": "not-canonical"}
+    if store is None or text is None:
+        return {**result, "indexed": False, "index_reason": "no-indexer"}
+    index_state = await _index_note_inline(
+        postgres_db=postgres_db,
+        gitea_client=gitea_client,
+        store=store,
+        embedding_service=embedding_service,
+        project_id=project_id,
+        content=text,
+        retrieval_messages=retrieval_messages,
+        job_id=job_id,
         intent_id=result.get("intent_id"),
-        path=result.get("path"),
+        path=str(result.get("path") or "") or note_repo_path(slug),
+        # An unchanged file is what the row should hold already.
+        previous_version=result.get("previous_version") or result.get("version"),
     )
     return {**result, **index_state}
 
 
-def metadata_mutation_content(
-    *,
-    status: str | None = None,
-    add_tags: list[str] | None = None,
-    remove_tags: list[str] | None = None,
-    path: str | None = None,
-) -> str:
-    """The ledger payload of a metadata mutation.
-
-    ``path`` (the note's indexed path) is included only when known, so a
-    mutation without one keeps the content hash it always had.
-    """
-    mutation: dict[str, Any] = {
-        "status": status,
-        "add_tags": [str(tag) for tag in (add_tags or [])],
-        "remove_tags": [str(tag) for tag in (remove_tags or [])],
-    }
-    if path:
-        mutation["path"] = str(path)
-    return json.dumps(mutation, sort_keys=True, separators=(",", ":"))
+def _check_note_id(text: str, slug: str, path: str) -> dict[Any, Any]:
+    """The header of the file, if that file is the note ``slug``."""
+    fields, body = parse_note_md(text)
+    if note_fields(path, fields, body)["note_id"] != slug:
+        raise ValueError("canonical note has another id")
+    return fields or {}
 
 
-def _canonical_metadata_fields(content: str, slug: str) -> dict[str, Any]:
+def _canonical_metadata_fields(content: str, slug: str, path: str) -> dict[str, Any]:
     """Return the exact projection metadata encoded in canonical markdown.
 
     Metadata mutation callers must project what Git contains, not reconstruct
@@ -1162,22 +1243,17 @@ def _canonical_metadata_fields(content: str, slug: str) -> dict[str, Any]:
     normalized here so every projection consumer receives one typed contract
     and no database adapter is asked to infer an ISO string's timestamp type.
     """
-    frontmatter, _ = parse_note_md(content)
-    if frontmatter is None or str(frontmatter.get("id") or "") != slug:
-        raise ValueError("canonical note has invalid frontmatter")
-
-    raw_tags = frontmatter.get("tags") or []
-    if not isinstance(raw_tags, list):
-        raise ValueError("canonical note tags must be a list")
-
-    raw_ready_at = frontmatter.get("ready_at")
+    header = _check_note_id(content, slug, path)
+    raw_ready_at = header.get("ready_at")
     if raw_ready_at is None:
         ready_at = None
-    elif isinstance(raw_ready_at, datetime):
-        ready_at = raw_ready_at
-    elif isinstance(raw_ready_at, str):
+    elif isinstance(raw_ready_at, (str, datetime)):
         try:
-            ready_at = datetime.fromisoformat(raw_ready_at.replace("Z", "+00:00"))
+            ready_at = (
+                raw_ready_at
+                if isinstance(raw_ready_at, datetime)
+                else datetime.fromisoformat(raw_ready_at.replace("Z", "+00:00"))
+            )
         except ValueError as exc:
             raise ValueError("canonical ready_at must be an ISO timestamp") from exc
     else:
@@ -1185,11 +1261,12 @@ def _canonical_metadata_fields(content: str, slug: str) -> dict[str, Any]:
     if ready_at is not None and ready_at.tzinfo is None:
         ready_at = ready_at.replace(tzinfo=timezone.utc)
 
-    status = frontmatter.get("status")
+    status = header.get("status")
     return {
         "canonical_status": str(status) if status is not None else None,
-        "canonical_tags": [str(tag) for tag in raw_tags],
+        "canonical_tags": normalize_tags(map(str, as_list(header.get("tags")))),
         "canonical_ready_at": ready_at,
+        "canonical_properties": header_json(header),
         "canonical_metadata_complete": True,
     }
 
@@ -1238,7 +1315,7 @@ async def _read_canonical_metadata(
                 path=location.path,
                 operation="metadata-update",
             )
-        metadata = _canonical_metadata_fields(current, slug)
+        metadata = _canonical_metadata_fields(current, slug, location.path)
         return {
             **_result(
                 _STATUS_SKIPPED,
@@ -1263,199 +1340,112 @@ async def _read_canonical_metadata(
         return _result(_STATUS_FAILED, reason="canonical-read-error")
 
 
-async def _attempt_metadata_intent(
+async def _attempt_change_intent(
     *,
     postgres_db: Any,
     gitea_client: Any,
     intent: dict[str, Any],
     project_id: str,
     slug: str,
-    mutation: dict[str, Any],
+    change: NoteChange,
+    path_hint: Optional[str] = None,
+    job_id: Optional[str] = None,
+    expected_blob_sha: Optional[str] = None,
+    repeat: bool = False,
 ) -> dict[str, Any]:
-    status = mutation.get("status")
-    add_tags = mutation.get("add_tags") or []
-    remove_tags = mutation.get("remove_tags") or []
-    permanent = False
-    rendered: str | None = None
-    try:
-        resolved = await resolve_kb_repo(postgres_db, project_id)
-        if resolved is None:
-            outcome = _result(_STATUS_FAILED, reason="no-repo")
-        else:
-            repo_client = await kb_client_for_repo(postgres_db, gitea_client, resolved)
-            from orchestrator.services.project_backlog import (
-                _ALREADY_SET,
-                _NOT_REWRITABLE,
-                _read_note_file,
-                _rewrite_status,
-            )
+    """Apply one change to the note's file as it is now, and commit it."""
 
-            location = await _resolve_note_path(
-                repo_client,
-                resolved.repo,
-                resolved.branch or "main",
-                slug,
-                path_hint=mutation.get("path"),
-            )
-            current = None
-            if location.exists is not False and not location.ambiguous:
-                current, _ = await _read_note_file(repo_client, resolved, location.path)
-            if location.ambiguous:
-                outcome = _ambiguous_result(slug, location, operation="metadata-update")
-                permanent = True
-            elif current is None:
-                outcome = _result(_STATUS_FAILED, reason="canonical-file-missing")
-                permanent = True
-            else:
-                frontmatter, body = parse_note_md(current)
-                if frontmatter is None or str(frontmatter.get("id") or "") != slug:
-                    outcome = _result(_STATUS_FAILED, reason="malformed-frontmatter")
-                    permanent = True
-                else:
-                    if status is not None and not add_tags and not remove_tags:
-                        rendered, rewrite = _rewrite_status(current, str(status))
-                        if rewrite == _NOT_REWRITABLE:
-                            outcome = _result(
-                                _STATUS_FAILED, reason="malformed-frontmatter"
-                            )
-                            permanent = True
-                            rendered = current
-                        elif rewrite == _ALREADY_SET:
-                            outcome = _result(
-                                _STATUS_SKIPPED,
-                                reason="unchanged",
-                                repo=resolved.repo,
-                                branch=resolved.branch,
-                                path=location.path,
-                                operation="metadata-update",
-                            )
-                            rendered = current
-                        else:
-                            outcome = {}
-                    else:
-                        desired = dict(frontmatter)
-                        if status is not None:
-                            desired["status"] = status
-                        tags = [str(tag) for tag in (desired.get("tags") or [])]
-                        remove = {str(tag).strip().lower() for tag in remove_tags}
-                        tags = [
-                            tag for tag in tags if tag.strip().lower() not in remove
-                        ]
-                        existing = {tag.strip().lower() for tag in tags}
-                        for tag in add_tags:
-                            normalized = str(tag).strip().lower()
-                            if normalized and normalized not in existing:
-                                tags.append(normalized)
-                                existing.add(normalized)
-                        desired["tags"] = tags
-                        prior_tags = {
-                            str(tag).strip().lower()
-                            for tag in (frontmatter.get("tags") or [])
-                        }
-                        if "ready" in existing and "ready" not in prior_tags:
-                            desired["ready_at"] = datetime.now(timezone.utc).isoformat()
-                        elif "ready" not in existing:
-                            desired.pop("ready_at", None)
-                        rendered = (
-                            "---\n"
-                            + yaml.safe_dump(
-                                desired, sort_keys=False, allow_unicode=True
-                            ).rstrip()
-                            + "\n---\n"
-                            + body
-                        )
-                        outcome = {}
-                    if not outcome:
-                        # The blob just read pins the write to the same file
-                        # (a nested note stays where it is) and makes the
-                        # read-modify-write atomic: a concurrent change turns
-                        # into a retryable miss, re-applied to the new text.
-                        outcome = await _materialize_knowledge_note_once(
-                            postgres_db=postgres_db,
-                            gitea_client=gitea_client,
-                            project_id=project_id,
-                            slug=slug,
-                            content=rendered,
-                            resolved_repo=resolved,
-                            repo_client=repo_client,
-                            expected_blob_sha=location.blob_sha,
-                            path_hint=location.path,
-                        )
-                        if outcome.get("status") == _STATUS_COMMITTED and not (
-                            add_tags or remove_tags
-                        ):
-                            # A row indexed from the old blob is as good for
-                            # the new one: only the status line differs. Tags
-                            # are part of the embedded text, so after a tag
-                            # change the row stays due for a reindex.
-                            outcome["replaced_blob_sha"] = location.blob_sha
-                            outcome["blob_sha"] = _git_blob_sha(rendered.encode())
-    except ValueError:
-        outcome = _result(_STATUS_FAILED, reason="malformed-frontmatter")
-        permanent = True
+    def plan(current: str, path: str) -> str:
+        try:
+            _check_note_id(current, slug, path)
+        except HeaderError:
+            raise
+        except ValueError as error:
+            raise HeaderError(str(error)) from error
+        return apply_note_change(current, change)
+
+    try:
+        outcome = await _materialize_knowledge_note_once(
+            postgres_db=postgres_db,
+            gitea_client=gitea_client,
+            project_id=project_id,
+            slug=slug,
+            content="",
+            job_id=job_id,
+            expected_blob_sha=expected_blob_sha,
+            mode="update",
+            path_hint=path_hint,
+            # A status or a tag is right on whatever text the note has now;
+            # text put in twice, or over somebody else's, is not.
+            repeat=repeat and change.touches_text,
+            plan=plan,
+        )
     except Exception as exc:
         logger.error(
-            "kb-materialize: canonical metadata mutation failed for %s/%s: %r",
+            "kb-materialize: canonical change failed for %s/%s: %r",
             project_id,
             slug,
             exc,
             exc_info=True,
         )
         outcome = _result(_STATUS_FAILED, reason="canonical-read-error")
-    if rendered and (
-        outcome.get("status") == _STATUS_COMMITTED
-        or (
-            outcome.get("status") == _STATUS_SKIPPED
-            and outcome.get("reason") == "unchanged"
-        )
-    ):
+    if outcome.get("reason") == "precondition-failed" and not expected_blob_sha:
+        outcome["reason"] = "canonical-file-missing"
+    if outcome.get("content") is not None:
         try:
-            outcome.update(_canonical_metadata_fields(rendered, slug))
+            outcome.update(
+                _canonical_metadata_fields(
+                    outcome["content"], slug, str(outcome["path"])
+                )
+            )
         except ValueError:
             # The Git boundary may already have been crossed.  Preserve that
             # canonical truth in the ledger, but never let a caller project
             # guessed metadata from an incomplete result.
             outcome["canonical_metadata_complete"] = False
+    outcome["operation"] = str(intent.get("operation") or outcome.get("operation"))
     return await _finish_attempt(
         postgres_db=postgres_db,
         intent=intent,
         outcome=outcome,
-        permanent=permanent,
+        permanent=outcome.get("reason") in _PERMANENT_REASONS,
     )
 
 
-async def materialize_knowledge_metadata_update(
+async def _materialize_change(
     *,
     postgres_db: Any,
     gitea_client: Any,
     project_id: str,
     slug: str,
-    status: str | None = None,
-    add_tags: list[str] | None = None,
-    remove_tags: list[str] | None = None,
-    path_hint: str | None = None,
+    change: NoteChange,
+    operation: str,
+    path_hint: Optional[str] = None,
+    job_id: Optional[str] = None,
+    expected_blob_sha: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Apply a status/tag change to the note's canonical file, ledgered.
-
-    ``path_hint`` is the note's indexed path when the caller read its row; it
-    lets a note whose id is not its filename be found (see
-    :func:`_resolve_note_path`).
-    """
-    payload = metadata_mutation_content(
-        status=status, add_tags=add_tags, remove_tags=remove_tags, path=path_hint
-    )
-    content_hash = "metadata:" + hashlib.sha256(payload.encode()).hexdigest()
+    """Persist the change as an intent, then apply it to the canonical file."""
+    asked = change.to_json()
+    if path_hint:
+        asked["path"] = str(path_hint)
+    payload = json.dumps(asked, sort_keys=True, separators=(",", ":"))
+    prefix = "metadata" if operation == METADATA_UPDATE else operation
+    content_hash = f"{prefix}:" + hashlib.sha256(payload.encode()).hexdigest()
+    expected = str(expected_blob_sha or "").strip() or None
     try:
         intent = await postgres_db.begin_knowledge_materialization(
             project_id=project_id,
             note_id=slug,
             content=payload,
             content_hash=content_hash,
-            operation="metadata-update",
+            job_id=job_id,
+            operation=operation,
+            expected_blob_sha=expected,
+            write_mode="update",
         )
     except Exception as exc:
         logger.error(
-            "kb-materialize: metadata retry intent failed for %s/%s: %r",
+            "kb-materialize: retry intent of a change failed for %s/%s: %r",
             project_id,
             slug,
             exc,
@@ -1490,14 +1480,102 @@ async def materialize_knowledge_metadata_update(
             "projection_state": intent.get("projection_state") or "pending",
             "retry_state": intent.get("retry_state") or "retryable",
         }
-    return await _attempt_metadata_intent(
+    return await _attempt_change_intent(
         postgres_db=postgres_db,
         gitea_client=gitea_client,
-        intent=intent,
+        intent={"operation": operation, **intent},
         project_id=project_id,
         slug=slug,
-        mutation=json.loads(payload),
+        change=change,
+        path_hint=path_hint,
+        job_id=job_id,
+        expected_blob_sha=expected,
     )
+
+
+async def materialize_knowledge_change(
+    *,
+    postgres_db: Any,
+    gitea_client: Any,
+    project_id: str,
+    slug: str,
+    change: NoteChange,
+    job_id: Optional[str] = None,
+    expected_blob_sha: Optional[str] = None,
+    path_hint: Optional[str] = None,
+    store: Any = None,
+    embedding_service: Any = None,
+    retrieval_messages: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Change an existing note in place and index the result.
+
+    The change meets the newest text, so nobody has to have read the note to
+    add a line or a tag. ``expected_blob_sha`` is for a new text that replaces
+    the old one: the version its author read. Same answer as
+    :func:`materialize_knowledge_note`.
+    """
+    result = await _materialize_change(
+        postgres_db=postgres_db,
+        gitea_client=gitea_client,
+        project_id=project_id,
+        slug=slug,
+        change=change,
+        operation=CHANGE,
+        path_hint=path_hint,
+        job_id=job_id,
+        expected_blob_sha=expected_blob_sha,
+    )
+    return await _index_result(
+        result,
+        postgres_db=postgres_db,
+        gitea_client=gitea_client,
+        store=store,
+        embedding_service=embedding_service,
+        project_id=project_id,
+        slug=slug,
+        retrieval_messages=retrieval_messages,
+        job_id=job_id,
+    )
+
+
+async def materialize_knowledge_metadata_update(
+    *,
+    postgres_db: Any,
+    gitea_client: Any,
+    project_id: str,
+    slug: str,
+    status: str | None = None,
+    add_tags: list[str] | None = None,
+    remove_tags: list[str] | None = None,
+    path_hint: str | None = None,
+) -> dict[str, Any]:
+    """Apply a status/tag change to the note's canonical file, ledgered.
+
+    ``path_hint`` is the note's indexed path when the caller read its row; it
+    lets a note whose id is not its filename be found (see
+    :func:`_resolve_note_path`).
+    """
+    result = await _materialize_change(
+        postgres_db=postgres_db,
+        gitea_client=gitea_client,
+        project_id=project_id,
+        slug=slug,
+        change=NoteChange(
+            fields={} if status is None else {"status": status},
+            tags_add=tuple(add_tags or ()),
+            tags_remove=tuple(remove_tags or ()),
+        ),
+        operation=METADATA_UPDATE,
+        path_hint=path_hint,
+    )
+    result.pop("content", None)
+    if result.get("status") == _STATUS_COMMITTED and not (add_tags or remove_tags):
+        # A row indexed from the old blob is as good for the new one: only
+        # header fields outside the embedded text differ. Tags are part of
+        # that text, so after a tag change the row stays due for a reindex.
+        result["replaced_blob_sha"] = result.get("previous_version")
+        result["blob_sha"] = result.get("version")
+    return result
 
 
 # =============================================================================
@@ -1531,6 +1609,7 @@ async def _delete_note_once(
     reason: Optional[str],
     expected_blob_sha: Optional[str],
     path_hint: Optional[str] = None,
+    repeat: bool = False,
 ) -> dict[str, Any]:
     """Remove the note's file from the project's KB repo — once.
 
@@ -1552,6 +1631,9 @@ async def _delete_note_once(
       decide again; a blind retry would delete something it never looked at.
     * ``failed`` / ``tree-unreadable`` | ``commit-error`` | ``client-error``
       | ``resolve-error`` — transient; retried by the intent sweep.
+
+    ``repeat`` marks that retry. It removes only the version the first call
+    asked for or found; when that call never saw the tree, it removes nothing.
 
     Never raises.
     """
@@ -1596,87 +1678,83 @@ async def _delete_note_once(
             path=path,
         )
 
-    location = await _resolve_note_path(
-        repo_client,
-        repo_name,
-        branch,
-        slug,
-        expected_blob_sha=expected_blob_sha,
-        path_hint=path_hint,
-    )
-    if location.ambiguous:
-        return _ambiguous_result(
-            slug, location, repo=repo_name, branch=branch, path=path, operation="delete"
-        )
-    path, exists, tree_sha = location.path, location.exists, location.blob_sha
-    if exists is None:
-        # Unlike a write (where a guess degrades to one wasted call), a delete
-        # against an unknown tree could remove a note nobody looked at. Refuse.
-        return _result(
-            _STATUS_FAILED,
-            reason="tree-unreadable",
-            repo=repo_name,
-            branch=branch,
-            path=path,
-            operation="delete",
-        )
-    if not exists:
-        return _result(
-            _STATUS_SKIPPED,
-            reason="absent",
-            repo=repo_name,
-            branch=branch,
-            path=path,
-            operation="delete",
-        )
     expected = str(expected_blob_sha or "").strip() or None
-    if expected and tree_sha and expected != tree_sha:
-        logger.info(
-            "kb-materialize: delete of %s refused — caller read %s, tree holds %s",
-            path,
-            expected[:12],
-            str(tree_sha)[:12],
-        )
-        return _result(
-            _STATUS_FAILED,
-            reason="precondition-failed",
-            repo=repo_name,
-            branch=branch,
-            path=path,
-            operation="delete",
-        )
-
+    common: dict[str, Any] = dict(
+        repo=repo_name, branch=branch, path=path, operation="delete"
+    )
     message = _delete_commit_message(slug, job_id, reason)
-    try:
-        verdict = await repo_client.delete_path(
-            repo_name, branch, path, message, expected_sha=expected or tree_sha
-        )
-    except Exception as e:  # noqa: BLE001 — non-fatal by contract
-        logger.error(
-            "kb-materialize: delete of %s from %s@%s raised: %r",
-            path,
-            repo_name,
-            branch,
-            e,
-            exc_info=True,
-        )
-        verdict = "error"
+    base: dict[str, Any] = {}
 
-    common = dict(repo=repo_name, branch=branch, path=path, operation="delete")
-    if verdict == "deleted":
-        logger.info(
-            "kb-materialize: %s removed from %s@%s%s",
-            path,
+    for attempt in range(_COMMIT_ATTEMPTS):
+        if attempt:
+            await _pause_before_attempt(attempt)
+        location = await _resolve_note_path(
+            repo_client,
             repo_name,
             branch,
-            f", job {str(job_id)[:8]}" if job_id else "",
+            slug,
+            expected_blob_sha=expected_blob_sha,
+            path_hint=path_hint,
         )
-        return _result(_STATUS_COMMITTED, **common)
-    if verdict == "absent":
-        return _result(_STATUS_SKIPPED, reason="absent", **common)
-    if verdict == "conflict":
-        return _result(_STATUS_FAILED, reason="precondition-failed", **common)
-    return _result(_STATUS_FAILED, reason="commit-error", **common)
+        if location.ambiguous:
+            return _ambiguous_result(slug, location, **common)
+        path, tree_sha = location.path, location.blob_sha
+        common["path"] = path
+        if location.exists is None:
+            # A delete against an unknown tree could remove a note nobody
+            # looked at. Refuse.
+            reason = "commit-error" if attempt else "tree-unreadable"
+            return {**_result(_STATUS_FAILED, reason=reason, **common), **base}
+        if not location.exists:
+            if attempt:
+                # The commit landed and its answer was lost.
+                return _result(_STATUS_COMMITTED, **common)
+            return _result(_STATUS_SKIPPED, reason="absent", **common)
+        # Without a caller's version the one found first counts: a text that
+        # arrived since is one the caller never saw.
+        expected = expected or tree_sha
+        if repeat and not expected_blob_sha:
+            return _result(_STATUS_FAILED, reason="precondition-failed", **common)
+        if expected and tree_sha and expected != tree_sha:
+            logger.info(
+                "kb-materialize: delete of %s refused — caller read %s, tree holds %s",
+                path,
+                expected[:12],
+                str(tree_sha)[:12],
+            )
+            return _result(_STATUS_FAILED, reason="precondition-failed", **common)
+        base = {"base_blob_sha": tree_sha}
+
+        try:
+            verdict = await repo_client.delete_path(
+                repo_name, branch, path, message, expected_sha=expected
+            )
+        except Exception as e:  # noqa: BLE001 — non-fatal by contract
+            logger.error(
+                "kb-materialize: delete of %s from %s@%s raised: %r",
+                path,
+                repo_name,
+                branch,
+                e,
+                exc_info=True,
+            )
+            verdict = "error"
+        if verdict == "deleted":
+            logger.info(
+                "kb-materialize: %s removed from %s@%s%s",
+                path,
+                repo_name,
+                branch,
+                f", job {str(job_id)[:8]}" if job_id else "",
+            )
+            return _result(_STATUS_COMMITTED, **common)
+        if verdict == "absent":
+            return _result(_STATUS_SKIPPED, reason="absent", **common)
+        if verdict == "conflict":
+            return _result(_STATUS_FAILED, reason="precondition-failed", **common)
+        # As for a write: read the tree again and decide by what is there.
+
+    return {**_result(_STATUS_FAILED, reason="commit-error", **common), **base}
 
 
 async def _attempt_delete_intent(
@@ -1688,6 +1766,7 @@ async def _attempt_delete_intent(
     slug: str,
     job_id: Optional[str],
     mutation: dict[str, Any],
+    repeat: bool = False,
 ) -> dict[str, Any]:
     try:
         outcome = await _delete_note_once(
@@ -1697,8 +1776,10 @@ async def _attempt_delete_intent(
             slug=slug,
             job_id=job_id,
             reason=mutation.get("reason"),
-            expected_blob_sha=mutation.get("expected_blob_sha"),
+            expected_blob_sha=mutation.get("expected_blob_sha")
+            or (intent.get("expected_blob_sha") if repeat else None),
             path_hint=mutation.get("path"),
+            repeat=repeat,
         )
     except Exception as exc:  # noqa: BLE001 — never let the ledger dangle
         logger.error(
@@ -1837,32 +1918,6 @@ async def materialize_knowledge_note_delete(
             "retry_state": "none",
         }
     elif not intent.get("attempt_claimed"):
-        if str(intent.get("retry_state") or "") == "permanent":
-            # The identical delete (same reason, same token) was already
-            # refused for good — typically `precondition-failed` on a stale
-            # token. Say so, instead of "in progress": the caller must
-            # re-read (the sweep restamps the row's blob_sha) and ask again
-            # with the current token, which is a different intent.
-            prior = str(
-                intent.get("last_error")
-                or intent.get("last_error_class")
-                or "permanent-failure"
-            )
-            return {
-                **_result(
-                    _STATUS_FAILED,
-                    reason=prior,
-                    repo=intent.get("repo"),
-                    branch=intent.get("branch"),
-                    path=intent.get("path"),
-                    operation="delete",
-                ),
-                "intent_id": intent_id,
-                "canonical_state": intent.get("canonical_state") or "failed",
-                "projection_state": intent.get("projection_state") or "pending",
-                "retry_state": "permanent",
-                "row_deleted": False,
-            }
         return {
             **_result(_STATUS_SKIPPED, reason="attempt-in-progress"),
             "intent_id": intent_id,
@@ -1896,6 +1951,14 @@ async def materialize_knowledge_note_delete(
 async def retry_knowledge_materialization_intent(
     *, postgres_db: Any, gitea_client: Any, intent: dict[str, Any]
 ) -> dict[str, Any]:
+    """Repeat one write that could not be done earlier.
+
+    Whoever asked for it is gone, and others may have changed the note since.
+    So a text or a delete only meets the version its first attempt was about;
+    when the note has moved on, or that version was never known, the repeat
+    ends and the note stays as it is. A status or tag change is applied to
+    whatever text the note has now.
+    """
     operation = str(intent.get("operation") or "")
     if operation == "delete":
         try:
@@ -1910,19 +1973,29 @@ async def retry_knowledge_materialization_intent(
             slug=str(intent["note_id"]),
             job_id=str(intent["job_id"]) if intent.get("job_id") else None,
             mutation=mutation if isinstance(mutation, dict) else {},
+            repeat=True,
         )
-    if operation == "metadata-update":
+    if operation in (METADATA_UPDATE, CHANGE):
         try:
-            mutation = json.loads(str(intent.get("content") or "{}"))
+            asked = json.loads(str(intent.get("content") or "{}"))
         except (TypeError, ValueError):
-            mutation = {}
-        return await _attempt_metadata_intent(
+            asked = {}
+        if not isinstance(asked, Mapping):
+            asked = {}
+        change = NoteChange.from_json(asked)
+        return await _attempt_change_intent(
             postgres_db=postgres_db,
             gitea_client=gitea_client,
             intent=intent,
             project_id=str(intent["project_id"]),
             slug=str(intent["note_id"]),
-            mutation=mutation,
+            change=change,
+            path_hint=asked.get("path"),
+            job_id=str(intent["job_id"]) if intent.get("job_id") else None,
+            expected_blob_sha=(
+                intent.get("expected_blob_sha") if change.touches_text else None
+            ),
+            repeat=True,
         )
     return await _attempt_content_intent(
         postgres_db=postgres_db,
@@ -1932,4 +2005,7 @@ async def retry_knowledge_materialization_intent(
         slug=str(intent["note_id"]),
         content=str(intent["content"]),
         job_id=str(intent["job_id"]) if intent.get("job_id") else None,
+        expected_blob_sha=intent.get("expected_blob_sha"),
+        mode=intent.get("write_mode"),
+        repeat=True,
     )

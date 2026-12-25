@@ -123,16 +123,14 @@ describe('AdminDefaultsComponent search providers', () => {
     });
   });
 
-  it('offers an optional live voice default from its helper bucket', () => {
+  it('leaves the two live voices to a part of their own', () => {
     const fixture = TestBed.createComponent(AdminDefaultsComponent);
     fixture.detectChanges();
-    const fields = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('app-form-field'));
-    const live = fields.find((field) => (field as unknown as {label: string}).label === 'Live voice');
-    expect(live).toBeDefined();
-    expect(live?.querySelector('option[value=""]')?.textContent?.trim()).toBe('None');
-    expect(live?.querySelector('option[value="gpt-live-1"]')?.textContent?.trim()).toBe('GPT-Live');
-    fixture.componentInstance.setDefault('live_voice', 'gpt-live-1');
-    expect(setDefault).toHaveBeenCalledWith('live_voice', 'gpt-live-1');
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelectorAll('app-default-voices')).toHaveLength(1);
+    const labels = Array.from(root.querySelectorAll('app-form-field')).map((field) => (field as unknown as {label: string}).label);
+    expect(labels).not.toContain('Live voice');
+    expect(root.querySelector('option[value="gpt-live-1"]')).toBeNull();
   });
 
   it('offers a pin-only image generation default from its helper bucket', () => {

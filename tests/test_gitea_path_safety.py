@@ -181,6 +181,32 @@ class TestReadSinksRefuseTraversal:
         assert seen == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", TRAVERSAL_PATHS)
+    async def test_a_commit_refuses_the_path_in_its_body(self, path):
+        """These two carry the path in the request's body, not in its address."""
+        gc, seen = _client()
+        with pytest.raises(GiteaPathError):
+            await gc.commit_text_file(REPO, "main", path, "x", message="m")
+        good = {"path": "knowledge/a.md", "content_b64": "eA=="}
+        bad = {"path": path, "content_b64": "eA=="}
+        assert await gc.change_files(REPO, "main", [good, bad], "m") is False
+        assert seen == []
+
+    @pytest.mark.asyncio
+    async def test_a_delete_of_a_changed_file_is_a_conflict_not_an_outage(self):
+        """Gitea 1.22.6 answers 400 there, the same status as for a bad request."""
+        gc, _ = _client()
+        answers = iter(["sha does not match [given: a, expected: b]", "bad branch"])
+        gc._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(400, json={"message": next(answers)})
+            )
+        )
+        args = (REPO, "main", "knowledge/a.md", "m", "a")
+        assert await gc.delete_path(*args) == "conflict"
+        assert await gc.delete_path(*args) == "error"
+
+    @pytest.mark.asyncio
     async def test_ref_sinks_raise_before_any_request(self, tmp_path):
         gc, seen = _client()
         bad = "..%2F..%2Fother"

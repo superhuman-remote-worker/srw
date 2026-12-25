@@ -1,0 +1,204 @@
+@use '../../../styles/variables' as v;
+@use '../../../styles/shape-recipes' as shape;
+
+:host {
+  display: block;
+}
+
+p {
+  margin: 0;
+}
+
+.talk {
+  position: relative;
+  z-index: v.$z-sticky;
+  background: var(--surface-0);
+  border-bottom: 1px solid var(--border-color);
+  color: var(--text-primary);
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: v.$space-12;
+  min-height: 52px;
+  padding: v.$space-sm v.$space-md;
+}
+
+// The ring grows with the sound: one sees that one is heard.
+.level {
+  @include shape.circle;
+
+  --level-tone: var(--text-muted);
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  background: color-mix(in srgb, var(--level-tone) 16%, transparent);
+  color: var(--level-tone);
+  box-shadow: 0 0 0 calc(var(--loudness, 0) * 5px) color-mix(in srgb, var(--level-tone) 30%, transparent);
+  transition: box-shadow 0.08s linear;
+
+  [data-phase='talking'] & {
+    --level-tone: var(--success);
+  }
+
+  [data-phase='talking'][data-state='speaking'] & {
+    --level-tone: var(--accent-color);
+  }
+
+  [data-phase='failed'] & {
+    --level-tone: var(--danger);
+  }
+}
+
+.who {
+  flex: 1;
+  min-width: 0;
+}
+
+.name-line {
+  display: flex;
+  align-items: center;
+  gap: v.$space-sm;
+  min-width: 0;
+}
+
+.name {
+  overflow: hidden;
+  font-size: v.$font-size-sm;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assistant {
+  flex-shrink: 0;
+}
+
+.status {
+  display: flex;
+  align-items: baseline;
+  gap: v.$space-sm;
+  color: var(--text-secondary);
+  font-size: v.$font-size-xs;
+  line-height: v.$line-height-base;
+}
+
+.time {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.controls {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: v.$space-sm;
+}
+
+.job-link {
+  color: var(--accent-color);
+  font-size: v.$font-size-control;
+}
+
+.note {
+  display: flex;
+  align-items: flex-start;
+  gap: v.$space-sm;
+  padding: 0 v.$space-md v.$space-sm;
+  color: var(--text-secondary);
+  font-size: v.$font-size-xs;
+  line-height: v.$line-height-base;
+}
+
+.problem {
+  color: var(--danger);
+}
+
+.panel {
+  @include shape.surface;
+
+  position: absolute;
+  top: calc(100% + #{v.$space-sm});
+  right: v.$space-md;
+  width: min(28rem, calc(100% - #{2 * v.$space-md}));
+  border: 1px solid var(--border-color);
+  background: var(--surface-0);
+  box-shadow: var(--shadow-md);
+
+  --live-transcript-height: min(50vh, 420px);
+
+  .note {
+    padding: v.$space-12 v.$space-md;
+    border-bottom: 1px solid var(--border-color);
+  }
+}
+
+.panel-foot {
+  padding: v.$space-sm v.$space-md v.$space-12;
+  border-top: 1px solid var(--border-color);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (width <= 768px) {
+  .bar {
+    flex-wrap: wrap;
+    row-gap: v.$space-xs;
+    padding: v.$space-sm v.$space-12;
+  }
+
+  .who {
+    // The controls get a row of their own, under the thumb.
+    flex-basis: calc(100% - 32px - #{v.$space-12});
+  }
+
+  .controls {
+    flex: 1 0 100%;
+  }
+
+  .label {
+    display: none;
+  }
+
+  // Without its word a button is as wide as its icon, too narrow for a finger.
+  .mute app-icon,
+  .interrupt app-icon {
+    justify-content: center;
+    width: 24px;
+    font-size: 20px;
+  }
+
+  .end,
+  .close {
+    margin-left: auto;
+  }
+
+  .note {
+    padding-inline: v.$space-12;
+  }
+
+  .panel {
+    right: v.$space-sm;
+    left: v.$space-sm;
+    width: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .level {
+    transition: none;
+    box-shadow: none;
+  }
+}

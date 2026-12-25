@@ -204,6 +204,28 @@ class TestValidateConfig:
         assert (schema["minimum"], schema["maximum"]) == (0, high)
 
     @pytest.mark.asyncio
+    async def test_the_end_after_silence_is_offered_and_off(self):
+        """drivers/gpt-live-sip hangs up after this much quiet (config.go)."""
+        for value in (0, 37, 600):
+            normalized = await _validate(
+                {"model": "gpt-live-1", "idle_hangup_s": value}
+            )
+            assert normalized.config["idle_hangup_s"] == value
+        for value in (-1, 601, True, 1.5, "0", None):
+            error = await _refused({"model": "gpt-live-1", "idle_hangup_s": value})
+            assert error.status_code == 400
+            assert error.detail == "idle_hangup_s is 0 to 600 seconds"
+        # A line saved without it stays without it: the pod then never hangs up.
+        assert "idle_hangup_s" not in (await _validate({"model": "gpt-live-1"})).config
+        schema = GPT_LIVE_SIP_SPEC.config_schema["properties"]["idle_hangup_s"]
+        assert schema == {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 600,
+            "default": 0,
+        }
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("target", ["sip:+4969123@pbx.test", "tel:+4969123"])
     async def test_a_sip_or_tel_transfer_target(self, target):
         normalized = await _validate({"model": "gpt-live-1", "transfer_target": target})
@@ -229,7 +251,9 @@ class TestValidateConfig:
     @pytest.mark.asyncio
     async def test_a_create_without_config_is_refused(self):
         error = await _refused(None)
-        assert error.status_code == 400 and "live voice model" in error.detail
+        assert error.status_code == 400
+        # The type's own title: a page can call the line too.
+        assert error.detail == "A voice line needs a live voice model"
 
     @pytest.mark.asyncio
     async def test_an_update_without_config_keeps_the_stored_one(self):
@@ -244,7 +268,8 @@ class TestValidateConfig:
         error = await _refused(
             {"model": "gpt-live-1"}, connection_url="sip:line@example.test"
         )
-        assert error.status_code == 400 and "no URL" in error.detail
+        assert error.status_code == 400
+        assert error.detail == "A voice line connector has no URL"
 
 
 class TestValidateTheEngineHost:

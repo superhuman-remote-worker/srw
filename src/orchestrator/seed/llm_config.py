@@ -117,6 +117,7 @@ import yaml
 
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.security.crypto import credential_fingerprint
+from orchestrator.services.live.line_voices import DEFAULT_KINDS, default_setting
 from orchestrator.services.readiness import try_auto_pin_required_defaults
 from shared.helm_provenance import (
     AUTO_PIN_BREADCRUMB,
@@ -829,13 +830,46 @@ async def _apply_model_row(
     entry is reconciled, in which case a differing row is rewritten to the
     declared fields and stamped ``source='helm'``.
     """
-    from shared.runtime.core.model_registry import served_model_problem
+    from orchestrator.services.openrouter_pricing import (
+        ROW_PRICES_KEY,
+        row_prices_problem,
+    )
+    from shared.live_voice.row import ROW_KEY, row_problem
+    from shared.request_fields import REQUEST_FIELDS_KEY
+    from shared.runtime.core.model_registry import (
+        request_fields_row_problem,
+        served_model_problem,
+    )
 
     problem = served_model_problem(model_id, fields.get("served_model_id"))
     if problem:
         logger.error(
             "catalog row %s under %s skipped: %s", model_id, anchor_desc, problem
         )
+        report.models_skipped.append((report_key, model_id))
+        return
+    params = fields.get("params_json") or {}
+    problem = row_prices_problem(params.get(ROW_PRICES_KEY))
+    if problem is None and params.get(REQUEST_FIELDS_KEY) is not None:
+        problem = request_fields_row_problem(
+            {
+                "provider_kind": provider_kind,
+                "provider_ref": provider_ref,
+                "model_id": model_id,
+                **fields,
+            },
+            await db.get_system_llm_endpoint(provider_ref)
+            if provider_kind == "endpoint"
+            else None,
+        )
+    if problem is None and params.get(ROW_KEY) is not None:
+        problem = row_problem(params[ROW_KEY], fields.get("capabilities"))
+    if problem:
+        # What Admin → Models refuses to save, the values cannot bring in.
+        logger.error(
+            "catalog row %s under %s skipped: %s", model_id, anchor_desc, problem
+        )
+        report.models_refused.append((report_key, model_id, problem))
         report.models_skipped.append((report_key, model_id))
         return
     access = fields.get("access")
@@ -1063,6 +1097,9 @@ async def _seed_defaults(
             continue
         declared_hash = value_hash(model)
         existing = await db.get_default_llm_model(kind)
+        if not existing and kind in DEFAULT_KINDS:
+            # An admin may have chosen a stored voice there instead of a model.
+            existing = (await default_setting(db, kind)).get("expert")
         previous_source: str | None = None
         replaces_auto_pin = False
         if existing:
