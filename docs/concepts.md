@@ -277,6 +277,17 @@ project can read the jobs and the shared memory file. For a private mailbox,
 use a project with only that person as a member. Review the connectors before
 enabling either automation.
 
+The optional "started a job" inbox notice shows the wake check's closing
+summary as short plain text. It names a failed or unanswered check instead,
+or says when a schedule or run request started the job. The summary goes to
+the person only; the worker's kickoff stays the same.
+
+Three wake checks without a valid answer raise one notice per streak. So do
+three scheduled checks that cannot start a job. Busy skips do not count.
+Open the notice to review the wake automation's jobs and settings. A good
+check clears both streaks; a later streak can notify again. Held officers
+produce neither alert. These alerts use the owner's configured channels.
+
 An expert with knowledge access can consult the project's active charter.
 The [charter template](../config/experts/centurion/charter_template.md)
 offers starting questions for the owner. The officer keeps short reminders

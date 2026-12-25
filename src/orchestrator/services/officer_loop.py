@@ -39,6 +39,7 @@ locks the worker row. Job creation takes the catalog lock until commit.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -89,6 +90,9 @@ HUNG_AFTER_SLOTS = 3
 #: failure, so a start that can never succeed does not stall the officer.
 MAX_START_RETRIES = 3
 _start_retries: dict[str, int] = {}
+
+# Three missed answers allow one-off failures without hiding a broken check.
+WAKE_ALERT_THRESHOLD = 3
 
 # Why a due wake check did not fire (the automation's ``last_status``).
 SKIP_WORKER_UNFINISHED = "Skipped: the officer's worker job {job} has not ended."
@@ -181,6 +185,81 @@ def read_wake_job(job: Mapping[str, Any]) -> str | None:
     ):
         return OUTCOME_NO_WAKE
     return OUTCOME_WAKE
+
+
+def valid_wake_answer(job: Mapping[str, Any]) -> bool:
+    """Only a finished check with a declared answer counts as healthy."""
+    return (
+        (
+            job.get("status") == "completed"
+            or (
+                job.get("status") == "pending_review"
+                and is_job_completion_freeze(dict(job))
+            )
+        )
+        and job_outcome(dict(job)) in (OUTCOME_WAKE, OUTCOME_NO_WAKE)
+        and not could_not_do(job.get("freeze_data"))
+    )
+
+
+def wake_start_notice(job: Mapping[str, Any]) -> str:
+    """A check's account for the person, kept apart from job creation."""
+    if not valid_wake_answer(job):
+        reason = {
+            "failed": "failed",
+            "cancelled": "was cancelled",
+        }.get(job.get("status"), "gave no valid answer")
+        return (
+            f"The wake check {reason}. The officer is looking for itself "
+            "because the check did not finish with an answer."
+        )
+    freeze = job.get("freeze_data")
+    if isinstance(freeze, str):
+        freeze = json.loads(freeze)
+    summary = freeze.get("summary") if isinstance(freeze, Mapping) else None
+    if isinstance(summary, str) and summary.strip():
+        return f"The wake check wrote: {summary}"
+    return "The wake check asked the officer to look, but left no closing summary."
+
+
+async def record_wake_fire_failure(conn: Any, wake: Mapping[str, Any]) -> None:
+    """Count a due fire that created no job, under the scheduler's row lock."""
+    if wake.get("officer_role") != ROLE_WAKE:
+        return
+    worker = await store.lock_worker_automation(
+        conn, project_id=wake["project_id"], officer=wake["officer"]
+    )
+    if not wake.get("enabled") or worker is None or not worker.get("enabled"):
+        return
+    health = dict(officer_state(wake).get("wake_health") or {})
+    health["fires"] = min(int(health.get("fires", 0)) + 1, WAKE_ALERT_THRESHOLD)
+    if health["fires"] == WAKE_ALERT_THRESHOLD:
+        health.setdefault("fire_slot", wake["next_run_at"].isoformat())
+    await store.set_wake_health(conn, wake["id"], health)
+
+
+async def _refresh_wake_health(db: Any, conn: Any, wake: Mapping[str, Any]) -> None:
+    """Judge the newest checks from job history, so a streak from before an
+    upgrade counts too. ``check_job`` names the streak: it is set once, when
+    the streak reaches the threshold, and stays until a good answer."""
+    health = dict(officer_state(wake).get("wake_health") or {})
+    bad: list[str] = []
+    for job_id in await store.last_ended_wake_jobs(
+        conn, wake["id"], WAKE_ALERT_THRESHOLD
+    ):
+        async with db.using_connection(conn):
+            job = await db.get_job(job_id)
+        if job is not None and valid_wake_answer(job):
+            if not bad:
+                health = {}
+            break
+        bad.append(job_id)
+    health["checks"] = len(bad)
+    if len(bad) < WAKE_ALERT_THRESHOLD:
+        health.pop("check_job", None)
+    else:
+        health.setdefault("check_job", bad[0])
+    await store.set_wake_health(conn, wake["id"], health)
 
 
 def slot_after(cron_expr: str, tz_name: str, start: datetime, slots: int) -> datetime:
@@ -379,6 +458,7 @@ class _AfterCommit:
     started: dict[str, Any] | None = None
     cancel: dict[str, Any] | None = None
     switched_off: dict[str, str] | None = None
+    start_notice: str | None = None
 
 
 async def _notify_worker(
@@ -401,14 +481,25 @@ async def _notify_worker(
 
 
 async def notify_worker_started(
-    worker: Mapping[str, Any], job: Mapping[str, Any]
+    worker: Mapping[str, Any], job: Mapping[str, Any], text: str | None = None
 ) -> None:
     """Called after commit on all three paths. Opt out before writing the inbox."""
     if not notification_service.is_available or not (
         worker.get("officer_settings") or {}
     ).get("woken", True):
         return
-    await _notify_worker(notification_service.record_officer_woken, worker, job["id"])
+    if text is None:
+        context = job.get("context") or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+        text = (
+            "Started by the officer's own schedule."
+            if context.get("automation_trigger") == "cron"
+            else "Started by a run request, by hand or from outside."
+        )
+    await _notify_worker(
+        notification_service.record_officer_woken, worker, job["id"], body=text
+    )
 
 
 async def officer_pass(
@@ -455,6 +546,7 @@ async def _pass_for_officer(
 ) -> int:
     after = _AfterCommit()
     overdue = failing = None
+    wake_alerts: list[tuple[str, str]] = []
     retried_job: str | None = None
     try:
         async with db.acquire() as conn:
@@ -465,6 +557,18 @@ async def _pass_for_officer(
                 worker = await store.lock_worker_automation(
                     conn, project_id=wake["project_id"], officer=wake["officer"]
                 )
+                last = wake.get("last_job_id")
+                unread = last is not None and str(last) != officer_state(wake).get(
+                    STATE_LAST_READ_WAKE_JOB
+                )
+                if (
+                    wake.get("enabled")
+                    and worker is not None
+                    and worker.get("enabled")
+                    and "wake_health" not in officer_state(wake)
+                    and not unread
+                ):
+                    await _refresh_wake_health(db, conn, wake)
                 if worker is not None and notification_service.is_available:
                     hours = (worker.get("officer_settings") or {}).get(
                         "still_running_hours", 24
@@ -472,15 +576,18 @@ async def _pass_for_officer(
                     overdue, failing = await store.worker_alerts(
                         conn, worker, now, hours
                     )
-                last = wake.get("last_job_id")
-                unread = last is not None and str(last) != officer_state(wake).get(
-                    STATE_LAST_READ_WAKE_JOB
-                )
                 if unread:
                     retried_job = str(last)
                     await _read_last_wake_job(db, conn, wake, worker, now, after)
                 if after.started is None and worker is not None:
                     await _start_waiting_trigger(db, conn, worker, after)
+                if (
+                    wake.get("enabled")
+                    and worker is not None
+                    and worker.get("enabled")
+                    and notification_service.is_available
+                ):
+                    wake_alerts = await store.pending_wake_alerts(conn, wake)
     except Exception as exc:
         kind, _ = classify_fire_error(exc)
         if kind != "retry":
@@ -513,7 +620,18 @@ async def _pass_for_officer(
                 notification_service.record_officer_failing, worker, failing
             )
         if after.started is not None:
-            await notify_worker_started(worker, after.started)
+            await notify_worker_started(worker, after.started, after.start_notice)
+    for problem, streak in wake_alerts:
+        try:
+            await notification_service.record_officer_wake_failing(
+                user_id=str(wake["owner_id"]),
+                officer=wake["officer"],
+                automation_id=str(wake["id"]),
+                problem=problem,
+                streak=streak,
+            )
+        except Exception:
+            logger.exception("officer: could not record wake notice for %s", wake_id)
     if after.switched_off is not None:
         await _tell_owner_worker_switched_off(after.switched_off)
     if after.cancel is not None and cancel_job is not None:
@@ -563,6 +681,8 @@ async def _read_last_wake_job(
         if wake_job_is_hung(job, wake, now):
             after.cancel = job
         return
+    if wake.get("enabled") and worker is not None and worker.get("enabled"):
+        await _refresh_wake_health(db, conn, wake)
     if verdict == OUTCOME_NO_WAKE:
         await store.mark_wake_job_read(conn, wake["id"], last)
         return
@@ -584,6 +704,7 @@ async def _read_last_wake_job(
         )
         if result.started:
             after.started = result.job
+            after.start_notice = wake_start_notice(job)
         elif result.refusal == REFUSED_AT_CAP:
             # As the scheduler does at an automation's limit: switched off,
             # and the owner is told. A person switches it on again.

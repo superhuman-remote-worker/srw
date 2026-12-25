@@ -125,6 +125,19 @@ access.
 - A high automation count produces a warning at 20. It is a recommendation,
   not a hard creation limit.
 
+## Officer notices
+
+An officer's optional start notice shows the wake check's closing summary as
+short plain text, or says that the check failed or gave no answer. A schedule
+or run request is named instead when it started the job. This text is for
+the person; it is not passed to the worker.
+
+Three wake checks without a valid answer, or three scheduled checks that
+cannot start a job, raise one alert per streak. Busy skips do not count.
+The alert opens the wake automation: review its recent jobs, expert, model,
+connectors and owner's project access. A good check resets both streaks.
+Held officers produce neither alert.
+
 ## What a session agent can do
 
 If this session actually has the **Automations & Loops** tool group, it can

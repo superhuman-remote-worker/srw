@@ -1,16 +1,56 @@
 import {TestBed} from '@angular/core/testing';
+import {NO_ERRORS_SCHEMA, Pipe} from '@angular/core';
 import {HttpErrorResponse} from '@angular/common/http';
 import {Router} from '@angular/router';
 import {TranslocoService} from '@jsverse/transloco';
 import {of, throwError} from 'rxjs';
 import {describe, expect, it, vi} from 'vitest';
 
-import {NotificationDetailComponent, sudoCommandLine} from './notification-detail.component';
+import {NotificationDetailComponent, categoryIcon, sudoCommandLine} from './notification-detail.component';
 import {SudoRequestRow} from '../../core/models/notification.model';
 import {ActionCenterService} from '../../core/services/action-center.service';
 import {NotificationService} from '../../core/services/notification.service';
 import {SudoService} from '../../core/services/sudo.service';
 import de from '../../../assets/i18n/de-DE.json';
+
+@Pipe({name: 'transloco', standalone: true})
+class TestTranslatePipe {
+  transform(key: string): string { return key; }
+}
+
+describe('officer notices', () => {
+  it('renders the start body literally without links, images, HTML or Markdown effects', () => {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      {provide: ActionCenterService, useValue: {}},
+      {provide: NotificationService, useValue: {getNotification: () => of(null)}},
+      {provide: SudoService, useValue: {loadRules: vi.fn()}},
+      {provide: Router, useValue: {navigateByUrl: vi.fn()}},
+      {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+    ]});
+    TestBed.overrideComponent(NotificationDetailComponent, {
+      set: {imports: [TestTranslatePipe], schemas: [NO_ERRORS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(NotificationDetailComponent);
+    const body = 'The wake check wrote: **Urgent** [open](https://example.org) '
+      + '<a href="https://example.org">click</a> ![image](https://example.org/x) '
+      + '<img src="https://example.org/y"> @everyone';
+    Object.assign(fixture.componentInstance, {
+      item: () => ({notification: {
+        id: 'n1', category: 'officer_woken', body, subject: 'Officer started a job',
+        actions: [], source_ref: null, severity: 'low',
+      }}),
+    });
+    fixture.detectChanges();
+    const element = fixture.nativeElement.querySelector('.notification-body');
+    expect(element.textContent.trim()).toBe(body);
+    expect(element.querySelector('markdown, a, img, strong, em, iframe, script')).toBeNull();
+  });
+
+  it('gives a broken wake check an error icon', () => {
+    expect(categoryIcon('officer_wake_failing')).toBe('error');
+  });
+});
 
 /**
  * The sudo card must show the command line the gate evaluated.

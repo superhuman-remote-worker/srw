@@ -42,6 +42,7 @@ const CATEGORY_ICON: Record<string, string> = {
   officer_woken: 'alarm_on',
   officer_still_running: 'hourglass_top',
   officer_failing: 'error',
+  officer_wake_failing: 'error',
   agent_message: 'mail',
   session_wake: 'smart_toy',
   loop_event: 'all_inclusive',
@@ -151,7 +152,11 @@ export function sudoSecondsLeft(req: SudoRequestRow, now = Date.now()): number {
 
       @if (n().body) {
         <div class="notification-body">
-          <markdown [data]="n().body"></markdown>
+          @if (n().category === 'officer_woken') {
+            <p class="plain-body">{{ n().body }}</p>
+          } @else {
+            <markdown [data]="n().body"></markdown>
+          }
         </div>
       }
 
