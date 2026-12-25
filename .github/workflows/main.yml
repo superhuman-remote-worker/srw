@@ -2317,6 +2317,11 @@ jobs:
   test-voice-gateway:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # These tests wait in real time: 20 minutes in a row, about 7 in each part.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     permissions:
       contents: read
     steps:
@@ -2342,20 +2347,23 @@ jobs:
         env:
           PYTHONPATH: src
           SRW_REQUIRE_PIPECAT: "1"
-        run: >-
-          .voice-venv/bin/python -m pytest --noconftest -q
-          tests/test_voice_gateway_cascade.py tests/test_voice_gateway_cascade_settings.py
-          tests/test_voice_gateway_cascade_display.py tests/test_voice_gateway_stages.py
-          tests/test_voice_gateway_written.py tests/test_voice_gateway_tryouts.py
-          tests/test_voice_gateway_quick.py
-          tests/test_voice_gateway_pipeline.py tests/test_voice_gateway_push.py
-          tests/test_voice_gateway_backup.py
-          tests/test_voice_gateway_window.py
-          tests/test_voice_gateway_channels.py tests/test_voice_gateway_audio_socket.py
-          tests/test_voice_gateway_places.py tests/test_voice_gateway_meeting.py
-          tests/test_voice_gateway_config.py tests/test_voice_gateway_asterisk_render.py
-          tests/test_voice_gateway_asterisk_media.py tests/test_voice_gateway_asterisk_source.py
-          tests/test_voice_gateway_browser_talk_gate.py
+          PART: ${{ matrix.part }}
+        run: |
+          case "$PART" in
+            1) files="tests/test_voice_gateway_cascade.py tests/test_voice_gateway_cascade_settings.py
+                 tests/test_voice_gateway_cascade_display.py tests/test_voice_gateway_written.py
+                 tests/test_voice_gateway_push.py tests/test_voice_gateway_window.py
+                 tests/test_voice_gateway_config.py" ;;
+            2) files="tests/test_voice_gateway_backup.py tests/test_voice_gateway_pipeline.py
+                 tests/test_voice_gateway_channels.py tests/test_voice_gateway_audio_socket.py
+                 tests/test_voice_gateway_places.py tests/test_voice_gateway_meeting.py" ;;
+            3) files="tests/test_voice_gateway_stages.py tests/test_voice_gateway_browser_talk_gate.py
+                 tests/test_voice_gateway_tryouts.py tests/test_voice_gateway_quick.py
+                 tests/test_voice_gateway_asterisk_render.py tests/test_voice_gateway_asterisk_media.py
+                 tests/test_voice_gateway_asterisk_source.py" ;;
+            *) echo "::error::no test files for part $PART"; exit 1 ;;
+          esac
+          .voice-venv/bin/python -m pytest --noconftest -q $files
 
   # SRW's voice gateway (local phone lines): its pipeline tests first, then
   # the image; the release chart pins its digest.

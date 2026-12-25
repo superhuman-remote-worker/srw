@@ -40,7 +40,9 @@ Both components are off by default (`voiceGateway.enabled`, `asterisk.enabled`
 in the Helm values).
 
 A web page or a device can talk to the same voices without a phone: see
-[Talk from a page: the audio socket](#talk-from-a-page-the-audio-socket).
+[Talk from a page: the audio socket](#talk-from-a-page-the-audio-socket). How
+people set up such a talk and put a voice together in the Cockpit is in
+[Talk to an agent](live-talks.md).
 
 ## Before you start
 

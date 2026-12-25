@@ -109,12 +109,16 @@ class _Talk:
                         async with asyncio.timeout(CLOSED_WAIT_SECONDS):
                             seconds = await self._listen(events)
         except BaseException as exc:  # SRW stops, or it could not be followed
-            await self.hang_up()
-            if not self.followed.done():
-                if isinstance(exc, Exception):
+            waited_for, failed = not self.followed.done(), isinstance(exc, Exception)
+            try:
+                await self.hang_up()
+            finally:  # whoever waits for the start hears of it in any case
+                if waited_for and failed:
                     self.followed.set_exception(exc)
-                    return
-                self.followed.cancel()
+                elif waited_for:
+                    self.followed.cancel()
+            if waited_for and failed:
+                return
             raise
         finally:
             if self.followed.done() and not self.followed.cancelled():
@@ -201,8 +205,8 @@ async def _made(
     """The talk's id at its engine, and how the page gets to it."""
     if is_gpt_live(voice.model):
         talk = direct.DirectTalk(offer=offer, engine=voice.engine)
-        session_id = await talk.create(voice.handoff)
-        return session_id, {"type": direct.TRANSPORT, "sdp": talk.answer}
+        made = await talk.create(voice.handoff)
+        return made.session_id, {"type": direct.TRANSPORT, "sdp": made.answer}
     opened = await dependencies.gateway.open_session(
         voice.engine, model=None, test={**voice.voice, "script": dict(script)}
     )
