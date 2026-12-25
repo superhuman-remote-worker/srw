@@ -67,6 +67,7 @@ __all__ = [
     "held_as",
     "held_end",
     "how_it_may_stop",
+    "its_disk_still_goes",
     "its_guest_did_not_stop",
     "save_before_the_end",
     "say_what_was_lost",
@@ -85,6 +86,8 @@ FILES_GIVEN_UP_KEY = "files_given_up"
 BY_A_PERSON_KEY = "by_a_person"
 #: Since when the guest was silent at every look of this End.
 SILENT_KEY = "silent"
+#: Since when the VM is gone and the disk that goes with it is not.
+DISK_GOES_KEY = "disk_goes"
 #: Two looks that are further apart say nothing about the time between them.
 SILENT_GAP_S = STOP_WITHOUT_GUEST_SETTLE_S / 2
 
@@ -682,6 +685,38 @@ async def say_what_was_lost(
         thread_id,
         thread_id,
     )
+
+
+async def its_disk_still_goes(
+    store: Any,
+    provisioner: Any,
+    thread_id: str,
+    identity: Any,
+    retirement: Mapping[str, Any],
+) -> bool:
+    """The VM is gone, and Kubernetes has not deleted its disk yet. The next VM of the
+    Session needs the name of that disk, so the End is not done before.
+
+    It waits some minutes at most: a disk that somebody has taken off its VM never
+    goes. A Delete of the Session needs no name, and does not wait."""
+    if not await provisioner.rootdisk_went_with_vm(
+        "thread", thread_id
+    ) or await provisioner.captured_vm_and_disk_are_gone(thread_id, identity):
+        return False
+    token = str(retirement["token"])
+    noted = _of_this_end(await store.get_thread(thread_id), DISK_GOES_KEY, token)
+    if not noted:
+        noted = {"since": time.time()}
+        await _note(store, thread_id, token, DISK_GOES_KEY, noted)
+    if time.time() - noted["since"] < STOP_WITHOUT_GUEST_SETTLE_S:
+        return True
+    logger.warning(
+        "Session %s ends, and the disk of its VM agent-vm-%s is still there. It was to "
+        "be deleted with that VM. Look at it before the session gets its next VM",
+        thread_id,
+        thread_id,
+    )
+    return False
 
 
 #: How long the Delete of a Session waits for the store. One that has gone down since

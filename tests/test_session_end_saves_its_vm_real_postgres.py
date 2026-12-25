@@ -791,6 +791,46 @@ async def test_what_the_page_shows_of_a_held_end(db, monkeypatch):
     assert after["runtime_retirement_pending"] and after["retirement_permanent"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guest", ["answers", "silent"])
+@pytest.mark.parametrize("disk", ["goes", "stays"])
+async def test_the_end_is_not_done_before_the_disk_is_gone(
+    db, monkeypatch, caplog, disk, guest
+):
+    """Kubernetes deletes it a little after its VM, and a Resume would meet it.
+    ``stays``: somebody has taken it off its VM, so it never goes."""
+    session = await _ending(db, monkeypatch)
+    claim = ("pvc", session.claim)
+    going = session.cluster.objects[claim]
+    if guest == "silent":
+        session.has_a_store(None)
+        session.the_guest(answers=False)
+        # Silent for long enough, deleted, and proven to have stopped.
+        for _ in range(3):
+            assert await session.ends_once() == STILL_GOING
+            await session.time_passes()
+    else:
+        assert await session.ends_once() == STILL_GOING
+        session.cluster.machines_stop()
+    session.cluster.objects[claim] = going
+    caplog.clear()
+
+    for _ in range(2):
+        assert await session.ends_once() == STILL_GOING
+        assert not session.vm_there and await session.open_clean_ups()
+    assert not await db.resume_thread(session.owner)
+    assert "is still there" not in caplog.text
+
+    if disk == "goes":
+        del session.cluster.objects[claim]
+    else:
+        since = time.time() - SETTLE_S - 1
+        await session.writes_into("disk_goes", since=since)
+    assert await session.ends_once() == ENDED
+    assert await session.open_clean_ups() == []
+    assert ("is still there" in caplog.text) is (disk == "stays")
+
+
 # --- a VM that is silent, or gone (F80) --------------------------------------
 
 

@@ -35,6 +35,7 @@ from orchestrator.services.session_vm_disk_delete import (
 )
 from orchestrator.services.session_vm_final_save import (
     how_it_may_stop,
+    its_disk_still_goes,
     its_guest_did_not_stop,
     save_before_the_end,
     say_what_was_lost,
@@ -352,15 +353,24 @@ class PinnedRetirementOperations:
         }
 
     async def _after_the_release(
-        self, thread_id: str, retirement: Mapping[str, Any], outcome: str
-    ) -> None:
-        """Raises :class:`SessionVMSaveDue` while an End waits for a silent guest."""
+        self, thread_id: str, identity: Any, retirement: Mapping[str, Any], outcome: str
+    ) -> str:
+        """The outcome, once the disk that goes with the VM is gone too. Raises
+        :class:`SessionVMSaveDue` while an End waits for a silent guest."""
         if retirement.get("permanent"):
-            return
+            return outcome
         if outcome != "completed":
             await its_guest_did_not_stop(
                 self.dependencies.store, thread_id, retirement, outcome
             )
+        elif await its_disk_still_goes(
+            self.dependencies.store,
+            self.dependencies.vm_provisioner,
+            thread_id,
+            identity,
+            retirement,
+        ):
+            return "disk_still_goes"
         else:
             await say_what_was_lost(
                 self.dependencies.store,
@@ -368,6 +378,7 @@ class PinnedRetirementOperations:
                 thread_id,
                 retirement,
             )
+        return outcome
 
     async def _record_kept_disk(
         self,
@@ -2315,8 +2326,9 @@ class PinnedRetirementOperations:
                             **vm_cleanup_kwargs(cleanup),
                         )
                     )
-                    disposition = stopped.disposition
-                    await self._after_the_release(thread_id, retirement, disposition)
+                    disposition = await self._after_the_release(
+                        thread_id, captured, retirement, stopped.disposition
+                    )
                 await self._complete_vm_cleanup(cleanup, disposition)
                 if disposition != "completed":
                     return False
@@ -2712,8 +2724,12 @@ class PinnedRetirementOperations:
                             **vm_cleanup_kwargs(cleanup),
                         )
                     )
-                    disposition = vm_result.disposition
-                    await self._after_the_release(thread_id, retirement, disposition)
+                    disposition = await self._after_the_release(
+                        thread_id,
+                        captured_vm_identity,
+                        retirement,
+                        vm_result.disposition,
+                    )
                 await self._record_kept_disk(
                     thread_id, context.get("vm"), disposition, permanent, purge_disk
                 )
@@ -3160,8 +3176,9 @@ class PinnedRetirementOperations:
                     ),
                     **vm_cleanup_kwargs(cleanup),
                 )
-                disposition = vm_result.disposition
-                await self._after_the_release(thread_id, retirement, disposition)
+                disposition = await self._after_the_release(
+                    thread_id, vm_identity, retirement, vm_result.disposition
+                )
             await self._record_kept_disk(
                 thread_id, vm, disposition, permanent, purge_disk
             )
