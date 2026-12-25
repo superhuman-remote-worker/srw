@@ -1818,12 +1818,45 @@ class TestControlFinalization:
 
 
 class TestVoluntaryRelease:
-    async def test_attempts_not_reset(self, conn):
+    @pytest.mark.parametrize("kind,counted", [(SESSION, 2), (WORKER, 3)])
+    async def test_only_a_sessions_release_takes_its_own_claim_back(
+        self, conn, kind, counted
+    ):
+        u = uuid4()
+        await enqueue_unit(conn, unit_id=u, unit_kind=kind)
+        await conn.execute(
+            "UPDATE run_queue SET attempts_since_completion = 2 WHERE unit_id = $1", u
+        )
+        claimed = await claim_unit(conn, unit_kind=kind, pod_name="p1")
+        assert claimed.attempts_since_completion == 3
+        await release_unit(conn, unit_id=u, lease_token=claimed.lease_token)
+        assert (await _row(conn, u))["attempts_since_completion"] == counted
+
+    async def test_release_after_a_settled_turn_keeps_the_count_at_zero(self, conn):
         u = uuid4()
         await enqueue_unit(conn, unit_id=u, unit_kind=SESSION)
         claimed = await claim_unit(conn, unit_kind=SESSION, pod_name="p1")
+        await conn.execute(
+            "UPDATE run_queue SET attempts_since_completion = 0 WHERE unit_id = $1", u
+        )
         await release_unit(conn, unit_id=u, lease_token=claimed.lease_token)
-        assert (await _row(conn, u))["attempts_since_completion"] == 1
+        assert (await _row(conn, u))["attempts_since_completion"] == 0
+
+    async def test_the_claim_says_how_long_the_unit_last_waited(self, conn):
+        u = uuid4()
+        await enqueue_unit(conn, unit_id=u, unit_kind=SESSION)
+        claimed = await claim_unit(conn, unit_kind=SESSION, pod_name="p1")
+        assert claimed.last_wait_seconds == pytest.approx(0.0, abs=0.5)
+        await release_unit(
+            conn, unit_id=u, lease_token=claimed.lease_token, backoff_seconds=20
+        )
+        await conn.execute(
+            "UPDATE run_queue SET queued_at = queued_at - interval '30 seconds', "
+            "run_after = run_after - interval '30 seconds' WHERE unit_id = $1",
+            u,
+        )
+        again = await claim_unit(conn, unit_kind=SESSION, pod_name="p1")
+        assert again.last_wait_seconds == pytest.approx(20.0)
 
     async def test_backoff_blocks_claim_until_cleared(self, conn):
         u = uuid4()
