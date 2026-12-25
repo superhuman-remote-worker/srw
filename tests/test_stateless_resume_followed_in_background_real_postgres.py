@@ -35,6 +35,16 @@ postgres_url = continuation.postgres_url
 metadata = continuation.metadata
 
 
+async def five_hours_pass(case, database):
+    """For the lease of the start; nobody renewed it."""
+    await database.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET created_at = created_at - interval '5 hours', "
+        "expires_at = now() - interval '4 hours' WHERE id = $1",
+        (await last_creation(database, case))["id"],
+    )
+
+
 def pod_condition(kind, *, at=None, status="True"):
     return SimpleNamespace(
         type=kind, status=status, last_transition_time=at or datetime.now(timezone.utc)
@@ -178,16 +188,20 @@ async def ensure_once(case, database):
     )
 
 
-async def ended_and_resumed(case, database, actor, monkeypatch):
-    """End and Resume; the one start that Resume schedules made the Pod, and
-    the Pod still waits for its node."""
-    assert await end_resume.end(case, database) == {"status": "ended"}
-    case.cluster.full = True
+def use_the_real_wait(case, monkeypatch):
     monkeypatch.setattr(
         case.provisioner,
         "_wait_for_ready",
         type(case.provisioner)._wait_for_ready.__get__(case.provisioner),
     )
+
+
+async def ended_and_resumed(case, database, actor, monkeypatch):
+    """End and Resume; the one start that Resume schedules made the Pod, and
+    the Pod still waits for its node."""
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    case.cluster.full = True
+    use_the_real_wait(case, monkeypatch)
     assert await initial.resume_case(database, case, actor)
     started = await ensure_once(case, database)
     assert started.outcome != EnsureOutcome.READY
@@ -217,6 +231,32 @@ async def in_the_background(case, database, *, until, timeout=10):
     finally:
         shutdown.set()
         await runner
+
+
+async def first_start(database, actor, monkeypatch):
+    """The first start of the Session, still open."""
+    with monkeypatch.context() as slow:
+        slow.setattr(
+            continuation,
+            "workspace_attempt",
+            partial(open_attempt, continuation.workspace_attempt),
+        )
+        case = await end_resume.ready_session(
+            database, actor, monkeypatch, pvc_enabled=True
+        )
+    use_the_real_wait(case, monkeypatch)
+    return case
+
+
+async def open_attempt(attempt, *args, first_wait, **kwargs):
+    return await attempt(*args, first_wait="not_ready", **kwargs)
+
+
+async def resumed_start(database, actor, monkeypatch):
+    """The start after an End and a Resume, still open."""
+    case = await second_life(database, actor, monkeypatch)
+    await ended_and_resumed(case, database, actor, monkeypatch)
+    return case
 
 
 def the_pod_became_ready(case):
@@ -277,12 +317,7 @@ async def test_a_start_that_nobody_followed_for_hours_can_be_ended(
     case.provisioner._ssh_auth_ready_timeout = 0.1
     the_pod_became_ready(case)
     await asyncio.sleep(0.2)
-    await database.execute(
-        "UPDATE managed_repository_workspace_creation_reservations "
-        "SET created_at = created_at - interval '5 hours', "
-        "expires_at = now() - interval '4 hours' WHERE id = $1",
-        (await last_creation(database, case))["id"],
-    )
+    await five_hours_pass(case, database)
 
     async def seen():
         return (await last_creation(database, case))["startup_state"] == "attention"
@@ -293,6 +328,39 @@ async def test_a_start_that_nobody_followed_for_hours_can_be_ended(
     assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
     assert await end_resume.delete(case, database) == {"status": "deleted"}
     assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [first_start, resumed_start])
+async def test_a_start_that_missed_its_deadline_waits_for_the_person_alone(
+    database, actor, monkeypatch, startup_tracking, start
+):
+    case = await start(database, actor, monkeypatch)
+    await ssh_deadline_missed(case, database)
+    await five_hours_pass(case, database)
+    before = (
+        await database.get_thread(case.thread_id),
+        await last_creation(database, case),
+    )
+    rounds = []
+    read_page = database.list_current_session_creation_candidates
+
+    async def page_read(**kwargs):
+        rounds.append(await read_page(**kwargs))
+        return rounds[-1]
+
+    async def three_rounds():
+        return len(rounds) >= 3
+
+    monkeypatch.setattr(database, "list_current_session_creation_candidates", page_read)
+    await in_the_background(case, database, until=three_rounds)
+
+    assert all(len(page.candidates) == 1 for page in rounds)
+    assert before == (
+        await database.get_thread(case.thread_id),
+        await last_creation(database, case),
+    )
+    assert await end_resume.end(case, database) == {"status": "ended"}
 
 
 async def without_triggers(database, query, *args):

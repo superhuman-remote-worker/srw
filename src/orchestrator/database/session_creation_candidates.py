@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -39,6 +39,8 @@ class SessionCreationCandidate:
     service_uid: str | None
     owner_fingerprint: str
     source_fingerprint: str
+    # The start missed its deadline. That is final: only the person goes on.
+    attention: bool = field(default=False, compare=False)
 
     @property
     def thread_id(self) -> str:
@@ -513,6 +515,7 @@ def candidate_from_record(row: Any) -> SessionCreationCandidate | None:
                 if retained
                 else {k: source.get(k) for k in source_keys}
             ),
+            attention=source.get("startup_state") == "attention",
         )
     except (KeyError, TypeError, ValueError):
         return None
