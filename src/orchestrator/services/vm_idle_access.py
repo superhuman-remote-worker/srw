@@ -75,18 +75,14 @@ class VMIdleAccessStore:
         self.db = db
 
     @staticmethod
-    async def close_expired_job_access_on_conn(
-        conn: Any,
-        job_id: UUID,
-        *,
-        physical_identities: set[tuple[UUID, UUID]],
-    ) -> bool:
-        """Close the access that was left open to VMs which are proven gone.
+    async def close_expired_job_access_on_conn(conn: Any, job_id: UUID) -> bool:
+        """Close the access whose lease has run out, whoever left it.
 
-        Whoever left it: its lease has run out, and there is nothing to reach. For
-        the last audit of a Job. The caller owns the queue and Job locks and the
-        transaction. False changes no row; any later Delete failure rolls closures
-        back with the terminal audit.
+        For the last audit of a Job, which asks for itself whether its VMs are gone.
+        A VM that was made before its creations were recorded has no proof, and its
+        lease must not hold the row for good. The caller owns the queue and Job locks
+        and the transaction. False changes no row; any later Delete failure rolls
+        closures back with the terminal audit.
         """
         job = await conn.fetchrow(
             "SELECT status,execution_lane,"
@@ -132,11 +128,7 @@ class VMIdleAccessStore:
         for row in rows:
             if row["closed_at"] is not None:
                 continue
-            if (
-                row["expires_at"] > cutoff
-                or (row["provision_generation"], row["vm_uid"])
-                not in physical_identities
-            ):
+            if row["expires_at"] > cutoff:
                 return False
             eligible.append(row)
 

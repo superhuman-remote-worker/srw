@@ -609,9 +609,10 @@ LEFT_OPEN = (
     409,
     {
         "code": "job_disk_delete_left_open",
-        "message": "The job was not resumed: the delete of its VM is not finished, and "
-        "this version of SRW cannot finish it. The job is unchanged. Try again after "
-        "an update of SRW.",
+        "message": "The job was not resumed: the delete of its VM is not finished. The "
+        "job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then resume "
+        "the job. If the VM does not answer, this version of SRW cannot finish that: "
+        "try again after an update of SRW.",
     },
 )
 
@@ -693,7 +694,7 @@ async def test_a_job_of_the_shared_pool_cannot_finish_its_delete_vm(
     await _is_being_deleted(db, owner, tmp_path)
 
     await _delete_vm_was_left(db, owner)
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    await person.is_refused((409, "job_vm_delete_left_open"))
     assert await _resume(db, owner, tmp_path) == LEFT_OPEN
 
 

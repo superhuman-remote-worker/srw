@@ -121,6 +121,35 @@ def vm_needs_an_update() -> JobDeleteRefused:
     )
 
 
+def delete_of_the_vm_was_left() -> JobDeleteRefused:
+    return JobDeleteRefused(
+        "job_vm_delete_left_open",
+        "The job was not deleted: an earlier delete of its VM is not finished. The job "
+        "is unchanged. Delete the VM again with DELETE /api/vms/{id}, then delete the "
+        "job. If the VM does not answer, this version of SRW cannot finish that: "
+        "delete the job again after an update of SRW.",
+    )
+
+
+def recovery_is_paused() -> JobDeleteRefused:
+    return JobDeleteRefused(
+        "vm_recovery_paused",
+        "The job was not deleted: the recovery of its VM is paused and does not go on "
+        "by itself. Retry the recovery or, if the job has not ended, cancel the job. "
+        "Then delete it.",
+    )
+
+
+def first_vm_is_given_up() -> JobDeleteRefused:
+    """The one refusal that comes after the Cancel of the same Delete."""
+    return JobDeleteRefused(
+        "job_cancelled_vm_not_given_up",
+        "The job was cancelled. Its VM was never made and is being given up. Delete "
+        "the job again in a minute.",
+        status=503,
+    )
+
+
 def as_object(value: Any) -> dict[str, Any]:
     if isinstance(value, str):
         value = json.loads(value)
@@ -215,10 +244,10 @@ async def refuse_a_delete_that_cannot_finish(
     ):
         raise job_running()
     if used := await _who_works_in_the_vm(conn, owner, job):
-        raise vm_in_use(used)
+        raise recovery_is_paused() if used == "paused recovery" else vm_in_use(used)
     if charged:
         await _with_a_charge(conn, owner, job, vm_gone=vm_gone)
-    if (vm_gone or not charged) and await _falls_asleep_or_wakes(conn, owner):
+    if await _falls_asleep_or_wakes(conn, owner):
         raise vm_in_use("sleep")
 
 
@@ -232,6 +261,11 @@ async def _who_works_in_the_vm(
         "SELECT CASE WHEN EXISTS(SELECT 1 FROM vm_idle_access_leases "
         "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
         "AND expires_at>clock_timestamp()) THEN 'access' "
+        "WHEN EXISTS(SELECT 1 FROM vm_workspace_recoveries r "
+        "WHERE r.resolved_at IS NULL AND r.phase='paused_attention' "
+        "AND (r.owner_kind='job' AND r.owner_id=$1 OR EXISTS("
+        "SELECT 1 FROM vm_workspace_recovery_jobs j WHERE j.recovery_id=r.id "
+        "AND j.job_id=$1 AND j.resolved_at IS NULL))) THEN 'paused recovery' "
         "WHEN EXISTS(SELECT 1 FROM vm_workspace_recoveries WHERE owner_kind='job' "
         "AND owner_id=$1 AND resolved_at IS NULL) "
         "OR EXISTS(SELECT 1 FROM vm_workspace_recovery_jobs WHERE job_id=$1 "
@@ -326,7 +360,7 @@ async def _with_a_charge(
         }:
             raise vm_in_use("the reaper is at it")
         if job["delete_vm_left"]:
-            raise vm_needs_an_update()
+            raise delete_of_the_vm_was_left()
         if cancelled and not asleep and "public_vm_delete" in cleans_up:
             raise vm_in_use("somebody deletes the VM")
         if "_vm_job_retained_resume" in context:
@@ -400,6 +434,7 @@ __all__ = [
     "as_object",
     "cancel_it_first",
     "disk_needs_an_update",
+    "first_vm_is_given_up",
     "has_no_charge",
     "job_running",
     "refuse_a_delete_that_cannot_finish",

@@ -69,13 +69,14 @@ DISK_IS_BEING_DELETED = {
     "code": "job_disk_being_deleted",
     "message": "The disk of this job is being deleted. Delete the job again to finish.",
 }
-#: The same when no Delete can finish that any more
-#: (``job_delete_check.DELETE_VM_LEFT_SQL``).
+#: The same when no Delete of the Job can finish that any more, only a second one of
+#: the VM (``job_delete_check.DELETE_VM_LEFT_SQL``).
 DISK_DELETE_LEFT_OPEN = {
     "code": "job_disk_delete_left_open",
-    "message": "The job was not resumed: the delete of its VM is not finished, and "
-    "this version of SRW cannot finish it. The job is unchanged. Try again after an "
-    "update of SRW.",
+    "message": "The job was not resumed: the delete of its VM is not finished. The "
+    "job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then resume the "
+    "job. If the VM does not answer, this version of SRW cannot finish that: try again "
+    "after an update of SRW.",
 }
 #: Those of them that no hold comes with. They end when the Job is cancelled.
 WHILE_THE_VM_IS_REPLACED = (

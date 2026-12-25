@@ -5864,7 +5864,6 @@ class PostgresDB:
             job_id,
         )
         packets: list[dict[str, Any]] = []
-        physical_identities: set[tuple[UUID, UUID]] = set()
         for retry in retries:
             raw = await conn.fetchval(
                 "SELECT vm_job_terminal_packet_evidence($1)",
@@ -5894,13 +5893,12 @@ class PostgresDB:
                     raise JobVMAuditNotReady(
                         "VM Job physical packet VM identity changed"
                     )
-                physical_identities.add((retry["provision_generation"], vm_uid))
 
         if without_charge is None and (prepared_stateless or not stateless):
             from orchestrator.services.vm_idle_access import VMIdleAccessStore
 
             if not await VMIdleAccessStore.close_expired_job_access_on_conn(
-                conn, job_id, physical_identities=physical_identities
+                conn, job_id
             ):
                 raise JobVMAuditNotReady("VM Job cleanup or access remains open")
         # This strict predicate remains the final access gate for all callers.

@@ -15,7 +15,9 @@ from uuid import uuid4
 
 import pytest
 
+import tests.test_vm_resource_job_runtime_real_postgres as job_runtime
 from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
+from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 from orchestrator.services.vm_resource_waiter_maintenance import (
     VMResourceWaiterMaintenance,
 )
@@ -45,16 +47,19 @@ from tests.test_refused_vm_job_delete_real_postgres import (
     _resume,
 )
 from tests.test_vm_job_delete_asks_first_real_postgres import (
+    CANCEL_FIRST,
     IN_USE,
     LEFT_OPEN,
     NEEDS_AN_UPDATE,
     VM_NEEDS_AN_UPDATE,
+    ControllerFake,
     Person,
     _agent,
     _delete_vm_was_left,
     _deletes_vm,
     _runs,
     _silent,
+    _start,
 )
 from tests.test_vm_never_issued_job_terminal_real_postgres import (
     actual_archive,
@@ -63,6 +68,9 @@ from tests.test_vm_never_issued_job_terminal_real_postgres import (
 )
 
 VM_NOT_CHECKED = (503, "vm_check_failed")
+RECOVERY_PAUSED = (409, "vm_recovery_paused")
+DELETE_VM_LEFT = (409, "job_vm_delete_left_open")
+IS_GIVEN_UP = (503, "job_cancelled_vm_not_given_up")
 SWITCH = pytest.mark.parametrize("switch", ["false", "true"])
 
 
@@ -97,7 +105,9 @@ async def _marks(db, owner, key, value):
     )
 
 
-async def _access(db, owner, controller, *, minutes, kind="ide", claimant=None):
+async def _access(
+    db, owner, controller, *, minutes, kind="ide", claimant=None, of_another_vm=False
+):
     """Somebody has the VM open, or had it when the lease ran out."""
     await db.execute(
         "INSERT INTO vm_idle_access_leases(owner_kind,owner_id,provision_generation,"
@@ -105,8 +115,8 @@ async def _access(db, owner, controller, *, minutes, kind="ide", claimant=None):
         "VALUES('job',$1,$2::text::uuid,$3::text::uuid,$4,$5,now()-interval '2 hours',"
         "now()+make_interval(mins=>$6),now()+interval '1 day')",
         owner,
-        controller.identity["generation"],
-        controller.identity["vm_uid"],
+        str(uuid4()) if of_another_vm else controller.identity["generation"],
+        str(uuid4()) if of_another_vm else controller.identity["vm_uid"],
         kind,
         claimant or f"{uuid4()}:{uuid4()}",
         minutes,
@@ -196,6 +206,53 @@ async def test_what_somebody_left_behind_does_not_hold_the_delete(
     )
 
 
+async def _recovery(db, owner, phase):
+    """The VM of the Job was lost, and the Job is held until it is back."""
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        recovery = await conn.fetchval(
+            "INSERT INTO vm_workspace_recoveries(owner_kind,owner_id,"
+            "workspace_contract_digest,cluster_name,phase,reason_code,"
+            "provision_generation,namespace,vm_uid,prior_vmi_uid,prior_launcher_uid,"
+            "root_pvc_uid) VALUES('job',$1,'d','c',$2,'workspace_runtime_not_ready',"
+            "gen_random_uuid(),'ns',gen_random_uuid(),gen_random_uuid(),"
+            "gen_random_uuid(),gen_random_uuid()) RETURNING id",
+            owner,
+            phase,
+        )
+        await conn.execute(
+            "INSERT INTO vm_workspace_recovery_jobs(recovery_id,job_id,"
+            "prior_queue_state,prior_job_status,participation) "
+            "VALUES($1,$2,'non_worker','processing',$3)",
+            recovery,
+            owner,
+            "attention" if phase == "paused_attention" else "held",
+        )
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("kind", ["ide", "ssh"])
+async def test_an_old_lease_of_a_vm_without_a_record_does_not_hold_the_delete(
+    charged_db, monkeypatch, kind, lane
+):
+    """That VM was made before its creations were recorded. Nothing closes the lease
+    any more, and nobody can use it."""
+    db = charged_db
+    owner, controller, reconciler, person = await _an_ended_job(
+        db, monkeypatch, "failed", lane
+    )
+    await _access(db, owner, controller, minutes=-5, kind=kind, of_another_vm=True)
+
+    await person.gets_through(reconciler, clicks=1)
+
+    assert not await db.fetchval(
+        "SELECT count(*) FROM vm_idle_access_leases "
+        "WHERE owner_id=$1 AND closed_at IS NULL",
+        owner,
+    )
+
+
 # --- who works in the VM -----------------------------------------------------
 
 
@@ -211,7 +268,7 @@ async def test_what_somebody_left_behind_does_not_hold_the_delete(
         ("stateless", "completed"),
     ],
 )
-@pytest.mark.parametrize("who", ["agent", "editor", "claim", "recovery"])
+@pytest.mark.parametrize("who", ["agent", "editor", "claim", "recovery", "attention"])
 async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
     charged_db, monkeypatch, status, who, lane
 ):
@@ -231,16 +288,12 @@ async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
     elif who == "claim":
         await _claim(db, owner, seconds=600)
     else:
-        async with db.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL session_replication_role=replica")
-            await conn.execute(
-                "INSERT INTO vm_workspace_recoveries(owner_kind,owner_id,"
-                "workspace_contract_digest,cluster_name,phase,reason_code) VALUES("
-                "'job',$1,'d','c','paused_attention','workspace_runtime_not_ready')",
-                owner,
-            )
+        await _recovery(
+            db, owner, "paused_attention" if who == "attention" else "recovering"
+        )
 
-    await person.is_refused(IN_USE)
+    # A recovery that is paused does not end by itself.
+    await person.is_refused(RECOVERY_PAUSED if who == "attention" else IN_USE)
 
     # They are done.
     await db.execute("UPDATE agents SET status='ready',current_job_id=NULL")
@@ -252,8 +305,24 @@ async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
     )
     async with db.acquire() as conn, conn.transaction():
         await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute("DELETE FROM vm_workspace_recovery_jobs")
         await conn.execute("DELETE FROM vm_workspace_recoveries")
     await person.gets_through(reconciler, clicks=1)
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_ends_a_recovery_that_is_paused(charged_db, monkeypatch):
+    """The text names that way out."""
+    db = charged_db
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "true")
+    owner, controller, _reconciler = await _runs(db, monkeypatch, "paused")
+    await _on(db, owner, "stateless")
+    await _recovery(db, owner, "paused_attention")
+    await Person(db, controller, owner).is_refused(RECOVERY_PAUSED)
+
+    assert (await db.cancel_stateless_job(str(owner)))[0]
+
+    await db.refuse_a_delete_that_cannot_finish(str(owner))
 
 
 @pytest.mark.asyncio
@@ -280,6 +349,64 @@ async def test_who_comes_when_the_vm_is_gone_keeps_the_rest(
     person.operations.dependencies.archive_and_cleanup_workspace = archive
     await db.execute("UPDATE agents SET status='ready',current_job_id=NULL")
     await person.gets_through(reconciler, clicks=1)
+
+
+# --- a VM that is being put to sleep -----------------------------------------
+
+
+@pytest.mark.asyncio
+@SWITCH
+@LANES
+@pytest.mark.parametrize(
+    "status", ["waiting_for_reply", "cancelled", "failed", "completed"]
+)
+async def test_a_job_whose_vm_is_being_put_to_sleep_loses_nothing(
+    charged_db, monkeypatch, lane, status, switch
+):
+    """The idle release has begun and the VM is still up. Its record stays open, so
+    the row could not go when VM and disk are gone."""
+    db = charged_db
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", switch)
+    waits = (
+        job_runtime.charged_pinned_idle_wait
+        if lane == "pinned"
+        else job_runtime.charged_idle_wait
+    )
+    policy, retry, _admitted, episode, identity = await waits(db, monkeypatch)
+    monkeypatch.setenv(
+        "VM_RESOURCE_ADMISSION_CONFIG", json.dumps(policy.policy_document)
+    )
+    owner = retry["job_id"]
+    assert await VMIdleLifecycleStore(db).admit_release(
+        str(owner),
+        episode_id=episode.episode_id,
+        revision=episode.revision,
+        identity=identity,
+    )
+    controller = ControllerFake(identity)
+    controller.vmi_uid = identity["vmi_uid"]
+    _start(db, controller)
+    await _has_talked(db, owner)
+    if status == "cancelled" and lane == "pinned":
+        assert await db.linearize_pinned_cancel(
+            str(owner), expected_status="waiting_for_reply"
+        )
+    elif status == "cancelled":
+        assert (await db.cancel_stateless_job(str(owner)))[0]
+    elif status != "waiting_for_reply":
+        await _set_status(db, owner, status)
+
+    person = Person(db, controller, owner, talked=await _conversation(db, owner))
+    told = IN_USE
+    if lane == "stateless" and status in ("waiting_for_reply", "cancelled"):
+        # The Delete would cancel it, or it is cancelled. Only with the switch
+        # somebody gives that VM back then, and only to a Cancel that came first.
+        if switch == "false":
+            told = VM_NEEDS_AN_UPDATE
+        elif status == "waiting_for_reply":
+            told = CANCEL_FIRST
+    await person.is_refused(told)
+    assert controller.vm_present and controller.disk_present
 
 
 # --- a Cancel that leaves the VM running -------------------------------------
@@ -350,8 +477,53 @@ async def test_a_cancel_does_not_finish_a_delete_vm_that_was_left(
     await _delete_vm_was_left(db, owner)
 
     person = Person(db, controller, owner, talked=await _conversation(db, owner))
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    await person.is_refused(DELETE_VM_LEFT)
     assert await _resume(db, owner, tmp_path) == LEFT_OPEN
+
+
+@pytest.mark.asyncio
+@SWITCH
+@pytest.mark.parametrize("status", ["paused", "waiting_for_reply", "cancelled"])
+@pytest.mark.parametrize("then", ["delete", "resume"])
+async def test_a_second_delete_vm_finishes_the_one_that_was_left(
+    charged_db, monkeypatch, tmp_path, switch, status, then
+):
+    """Both texts say so. The controller was away the first time, the guest answers."""
+    db = charged_db
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", switch)
+    owner, controller, reconciler = await _runs(db, monkeypatch, "paused")
+    await _on(db, owner, "stateless")
+    controller.accepts = False
+    await _deletes_vm(db, controller, owner)
+    controller.accepts = True
+    if status == "cancelled":
+        assert (await db.cancel_stateless_job(str(owner)))[0]
+    else:
+        await _set_status(db, owner, status)
+    await _delete_vm_was_left(db, owner)
+    talked = await _conversation(db, owner)
+    person = Person(db, controller, owner, talked=talked)
+    await person.is_refused(DELETE_VM_LEFT)
+    assert await _resume(db, owner, tmp_path) == LEFT_OPEN
+
+    await _deletes_vm(db, controller, owner)
+
+    if then == "resume":
+        if status == "cancelled":
+            # The Cancel waited for that VM too. It ends in the background.
+            assert await person.operations.wait_for_stateless_cancel_settle(
+                str(owner), timeout_seconds=5
+            )
+        assert await _resume(db, owner, tmp_path) == "queued"
+        return
+    answer = await person.click()
+    if answer != "deleted":
+        assert answer[0] == 503
+        await _background(db, controller, owner, reconciler)
+        answer = await person.click()
+    assert answer == "deleted"
+    assert await db.get_job(str(owner)) is None
+    assert not controller.vm_present and not controller.disk_present
 
 
 # --- a Job that waits for its first VM ---------------------------------------
@@ -435,7 +607,10 @@ async def test_a_job_of_the_shared_pool_that_never_started_is_deleted(
     else:
         await _set_status(db, owner, status)
 
-    assert await person.click() == IN_USE
+    # It is cancelled now, and the answer says so.
+    assert await person.click() == IS_GIVEN_UP
+    assert (await db.get_job(str(owner)))["status"] == "cancelled"
+    assert await person.click() == IS_GIVEN_UP
     assert person.took == [] and await _conversation(db, owner) == 1
     assert (await maintenance())["action"] == "cancelled"
 
