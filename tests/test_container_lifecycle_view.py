@@ -450,6 +450,23 @@ def test_a_job_that_waits_for_its_last_volume_says_so_until_it_has_a_workspace()
     assert view(job(status="cancelled", workspace_restore=waits)) is None
 
 
+@pytest.mark.parametrize(
+    "hold",
+    [
+        {"_operator_pause_hold": {"source": "public_pause", "hold_id": "h"}},
+        {"_operator_pause_hold": {"source": "workspace_disk_full"}},
+        {"_operator_pause_hold": True},
+        {"_worker_execution_hold": {"reason": "unknown"}},
+    ],
+)
+def test_a_job_that_waits_for_a_resume_does_not_wait_for_its_last_volume(hold):
+    """The dispatcher leaves it alone, so the free volume does not start it."""
+    waits = {"attempts": 0, "last_error": RESTORE_WAITS_FOR_LAST_VOLUME, "held": False}
+
+    for ws in (None, workspace("deleted")):
+        assert view(job(ws=ws, workspace_restore=waits, **hold)) is None
+
+
 def test_a_workspace_put_to_sleep_without_a_time_has_no_since():
     ws = asleep()
     del ws["suspended_at"]

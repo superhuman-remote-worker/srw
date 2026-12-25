@@ -48,6 +48,7 @@ from orchestrator.services.job_workspace_runtime import (
     job_needs_vm,
     stateless_worker_workspace_owner,
 )
+from shared.operator_pause_hold import explicit_resume_hold_source
 
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Workspace statuses the wake restores from or continues, besides suspended:
@@ -88,8 +89,8 @@ def container_job_lifecycle_view(
        its ``last_error`` gives.
     3. No Kubernetes ``workspace_container``, or a ``deleted`` one:
        ``waking``, with the reason ``last_volume_busy``, while a resumed job's
-       new workspace waits until the volume of its last run is free.
-       Otherwise None without one.
+       new workspace waits until the volume of its last run is free. Not while
+       a hold leaves the job to a Resume. Otherwise None without one.
     4. ``retiring_process_zero``, whatever the marker and with or without a
        release record: ``releasing``, since the ``recorded_at`` of an open
        release record of the current Pod
@@ -146,6 +147,7 @@ def container_job_lifecycle_view(
     waits_for_volume = (
         isinstance(restore, dict)
         and restore.get("last_error") == RESTORE_WAITS_FOR_LAST_VOLUME
+        and explicit_resume_hold_source(context) is None
     )
     if not held and not kubernetes and not waits_for_volume:
         return None

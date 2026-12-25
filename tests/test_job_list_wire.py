@@ -27,6 +27,9 @@ from orchestrator.database import postgres as postgres_module
 from orchestrator.security import access as access_module
 from orchestrator.security import auth as auth_module
 from orchestrator.services import job_queries as job_queries_module
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_WAITS_FOR_LAST_VOLUME,
+)
 import functools
 
 
@@ -712,6 +715,33 @@ async def test_the_list_shows_what_a_container_workspace_is_doing(wire, list_sto
         RUNNING_JOB: None,
     }
     list_store.fetch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_held_job_is_not_listed_as_one_that_starts_by_itself(wire, list_store):
+    """Its last volume can still be busy, but only a Resume goes on with it."""
+    waits = {"workspace_restore": {"last_error": RESTORE_WAITS_FOR_LAST_VOLUME}}
+    hold = {"_operator_pause_hold": {"source": "public_pause", "hold_id": "h"}}
+
+    async def listed(context):
+        list_store.fetch.return_value = [
+            sql_row(ASLEEP_JOB, status="paused", context=context)
+        ]
+        response = await get(wire, {"as_of": WATERMARK})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    waiting, held = await listed(waits), await listed({**waits, **hold})
+
+    assert waiting["jobs"][0].pop("workspace_lifecycle") == {
+        "state": "waking",
+        "since": None,
+        "reason_code": "last_volume_busy",
+        "idle_expires_at": None,
+        "next_retry_at": None,
+    }
+    assert held["jobs"][0].pop("workspace_lifecycle") is None
+    assert held == waiting
 
 
 @pytest.mark.asyncio

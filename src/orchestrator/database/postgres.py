@@ -40251,6 +40251,9 @@ class PostgresDB:
         way feedback behind a hold is appended, and gives the joined text this
         reason. A job queued for its workspace's wake passes it: it may wait
         long, and nothing a person wrote may be overwritten while it waits.
+
+        The error a run ended with goes away here, so a text on a ``paused`` job
+        says why it waits now. One that was written while it waited stays.
         """
         context_merge = dict(context_merge or {})
         context_merge.pop(WORKER_EXECUTION_HOLD_KEY, None)
@@ -40349,12 +40352,13 @@ class PostgresDB:
             " #- '{vm,stop_without_guest,deleted_by_person}'"
         )
         context_base = "COALESCE(context, '{}'::jsonb)"
-        hold_text = ""
+        waited = "status::text IN ('created','paused')"
+        waits_for = "error_message"
         hold_guard = ""
         if lift_operator_pause_hold is not None:
             args += (str(lift_operator_pause_hold),)
             context_base = operator_pause_hold_lift_sql("context")
-            hold_text = f"error_message = {error_message_without_hold_sql()},"
+            waits_for = error_message_without_hold_sql()
             hold_guard = " AND " + operator_pause_hold_matches_sql(
                 "context", f"${len(args)}"
             )
@@ -40391,7 +40395,8 @@ class PostgresDB:
                    status = 'paused',
                    assigned_agent_id = NULL,
                    freeze_data = NULL,
-                   {hold_text}
+                   error_message = CASE WHEN {waited} THEN {waits_for} END,
+                   error_details = CASE WHEN {waited} THEN error_details END,
                    {idle_exit}
                    updated_at = CURRENT_TIMESTAMP
              WHERE id = $1{lane_guard}{lifecycle_guard}{status_guard}{route_guard}{completion_guard}{control_guard}{trip_guard}{retirement_guard}{pinned_retention_guard}{hold_guard}

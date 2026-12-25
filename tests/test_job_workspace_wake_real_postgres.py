@@ -2134,6 +2134,10 @@ async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
         w.job_id,
         f"k8s-pod:srw:{last_pod}",
     )
+    # It had failed before somebody cancelled it.
+    await db.execute(
+        "UPDATE jobs SET error_message='no such model' WHERE id=$1", w.job_id
+    )
     cancelled = await job_row(db, w.job_id)
     gone = cancelled["context"]["workspace_container"]
     assert (gone["status"], gone["_runtime_incarnation"]) == ("deleted", last_pod)
@@ -2151,6 +2155,7 @@ async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
     assert row["status"] == "cancelled"
     assert row["assigned_agent_id"] is None
     assert row["context"] == cancelled["context"]
+    assert row["error_message"] == "no such model"
     assert w.restore.created == ([] if state != "held-pod-given-back" else [last_pod])
     if lane == "stateless":
         assert await worker_unit(db, w) is None
@@ -2165,7 +2170,7 @@ async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
         "job_id": str(w.job_id),
     }
     row = await job_row(db, w.job_id)
-    assert row["status"] == "paused"
+    assert (row["status"], row["error_message"]) == ("paused", None)
     assert row["assigned_agent_id"] is None
     assert row["context"]["workspace_container"] == gone
     # The hold is reset, and the Git rebuild notice is armed as for the job

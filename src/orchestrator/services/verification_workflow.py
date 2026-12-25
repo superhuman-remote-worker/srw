@@ -379,6 +379,7 @@ async def materialize_critic_verdict_transactional(
                         "CASE WHEN freeze_data IS NULL THEN '{}'::jsonb "
                         "ELSE jsonb_build_object('last_freeze_data', freeze_data) END, "
                         "status='paused', assigned_agent_id=NULL, freeze_data=NULL, "
+                        "error_message=NULL, error_details=NULL, "
                         "updated_at=CURRENT_TIMESTAMP "
                         "WHERE id=$1::uuid AND status='reviewing' "
                         "AND execution_lane=$3::text",

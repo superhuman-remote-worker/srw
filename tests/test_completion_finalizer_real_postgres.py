@@ -411,7 +411,9 @@ async def test_s27_reviewing_cas_and_effect_marker_commit_together(
     )
     async with pg.acquire() as conn:
         await conn.execute(
-            "UPDATE jobs SET context=context||$2::jsonb WHERE id=$1",
+            "UPDATE jobs SET context=context||$2::jsonb, "
+            "error_message='Delivery unproven: no commit', "
+            "error_details='{}'::jsonb WHERE id=$1",
             target_id,
             json.dumps({"approved_phase_boundary": {"phase_number": 1}}),
         )
@@ -431,7 +433,8 @@ async def test_s27_reviewing_cas_and_effect_marker_commit_together(
     assert plan["outcome"] == "returned"
     async with pg.acquire() as conn:
         target = await conn.fetchrow(
-            "SELECT status::text, context, freeze_data FROM jobs WHERE id=$1",
+            "SELECT status::text, context, freeze_data, error_message, "
+            "error_details FROM jobs WHERE id=$1",
             target_id,
         )
         effect = await conn.fetchrow(
@@ -446,6 +449,8 @@ async def test_s27_reviewing_cas_and_effect_marker_commit_together(
         )
     assert target["status"] == "paused"
     assert target["freeze_data"] is None
+    # What was said of the last round is not why it waits now.
+    assert (target["error_message"], target["error_details"]) == (None, None)
     target_context = json.loads(target["context"])
     assert "F1" in target_context["queued_feedback"]
     # Feedback takes an older approval of a phase back.
