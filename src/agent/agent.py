@@ -4286,7 +4286,14 @@ class UniversalAgent:
             except Exception as e:
                 logger.warning(f"Reattach probe failed for job {job_id}: {e}")
                 _reattached = False
-        if _reattached:
+        # A clone from an earlier try whose setup was cut off is finished with
+        # the clone below, not taken for a tree the job has worked in.
+        _clone_unfinished = bool(
+            _reattached
+            and metadata.get("git_remote_url")
+            and self._workspace_manager.setup_unfinished
+        )
+        if _reattached and not _clone_unfinished:
             logger.info(
                 f"Reattached workspace detected for job {job_id} — preserving "
                 f"existing files (no clone, no re-init)"
@@ -4361,7 +4368,11 @@ class UniversalAgent:
         # The clone comes before the phase snapshot this agent may hold: git
         # refuses a root that already has files, and what the job pushed wins
         # over the agent's own copy.
-        if resume and metadata.get("git_remote_url") and not _backend_has(".git"):
+        if (
+            resume
+            and metadata.get("git_remote_url")
+            and (_clone_unfinished or not _backend_has(".git"))
+        ):
             from agent.core.workspace import _CLONE_ATTEMPTS, _clone_repo_with_retry
 
             logger.info(f"Pod handoff: cloning workspace for job {job_id}")
@@ -4371,12 +4382,17 @@ class UniversalAgent:
             _root_is_empty = _shell_workspace and not workspace_is_seeded(
                 self._workspace_manager.backend
             )
-            git_mgr = _clone_repo_with_retry(
-                metadata["git_remote_url"],
-                self._workspace_manager.path,
-                backend=self._workspace_manager.backend,
-                attempts=_CLONE_ATTEMPTS if _root_is_empty else 1,
-            )
+            git_mgr = None
+            if _clone_unfinished:
+                git_mgr = self._workspace_manager.attach_job_repository()
+            if git_mgr is None:
+                git_mgr = _clone_repo_with_retry(
+                    metadata["git_remote_url"],
+                    self._workspace_manager.path,
+                    backend=self._workspace_manager.backend,
+                    branch=metadata.get("branch_name"),
+                    attempts=_CLONE_ATTEMPTS if _root_is_empty else 1,
+                )
             if git_mgr:
                 # Land on the branch this job owns. `create=True` because the
                 # clone has the remote: provisioning logs a failed branch
@@ -4390,7 +4406,6 @@ class UniversalAgent:
                 ensure_job_branch(git_mgr, metadata, job_id, create=True)
 
                 self._workspace_manager._git_manager = git_mgr
-                self._workspace_manager._initialized = True
 
                 # Clone source/reference repos if project workspace
                 if metadata.get("repositories"):
@@ -4399,6 +4414,7 @@ class UniversalAgent:
                 if _shell_workspace:
                     self._workspace_cloned_on_resume = True
                     self._add_snapshot_files_the_clone_lacks(job_id, workspace_backend)
+                self._workspace_manager.finish_setup()
 
                 self._todo_manager = TodoManager(
                     workspace=self._workspace_manager,

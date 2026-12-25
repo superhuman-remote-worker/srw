@@ -40,6 +40,12 @@ _CLONE_SHELL_TIMEOUT_SECONDS = 600
 _CLONE_WAIT_DEADLINE_SECONDS = 1800
 _CLONE_POLL_INTERVAL_SECONDS = 10.0
 
+# Left in the ``.git`` of a workspace root that was cloned on a backend, from
+# the moment the ``.git`` is there until the caller has set the workspace up
+# (``WorkspaceManager.finish_setup``). A workspace that still has it was cut
+# off in between: its files may be missing, and the steps after the clone too.
+SETUP_UNFINISHED = ".git/srw-setup-unfinished"
+
 # Fixed markers from shell_manager's STILL_RUNNING_*/COLLIDING_COMMAND
 # templates. Neither matches the blocked-on-interactive-prompt template,
 # which is a genuine failure (a credential prompt means bad auth).
@@ -1654,8 +1660,14 @@ class GitManager:
         remote_cwd=None,
         config: Sequence[str] = (),
         shell_tab: str = "git",
+        branch: Optional[str] = None,
     ) -> Optional["GitManager"]:
         """Clone a repository to a target path.
+
+        On a backend, a clone into the root goes through a folder beside it
+        (:meth:`_root_clone_command`): a clone that is killed leaves the root
+        empty, and the ``.git`` that arrives carries :data:`SETUP_UNFINISHED`
+        until the caller has finished with it.
 
         Args:
             url: Repository URL (may contain credentials)
@@ -1670,6 +1682,8 @@ class GitManager:
                 Backend clones only.
             shell_tab: The backend shell tab the clone (and the returned
                 manager's git) runs on; ``git`` by default.
+            branch: The branch a clone into the backend's root checks out; the
+                repository's default one when it has no such branch.
 
         Returns:
             GitManager instance for the cloned repo, or None on failure
@@ -1685,10 +1699,15 @@ class GitManager:
                     remote_target = backend.root
 
                 options = "".join(f"-c {shlex.quote(item)} " for item in config)
-                cmd = (
-                    f"git {options}clone {shlex.quote(url)} "
-                    f"{shlex.quote(remote_target)}"
-                )
+                if remote_cwd:
+                    cmd = (
+                        f"git {options}clone {shlex.quote(url)} "
+                        f"{shlex.quote(remote_target)}"
+                    )
+                else:
+                    cmd = cls._root_clone_command(
+                        url, remote_target, options=options, branch=branch
+                    )
                 output = backend.shell_run(
                     cmd, timeout=_CLONE_SHELL_TIMEOUT_SECONDS, tab_name=shell_tab
                 )
@@ -1723,6 +1742,72 @@ class GitManager:
         # --- Local subprocess path (no backend) ---
 
         return cls._clone_local(url, target_path, masked)
+
+    @classmethod
+    def _root_clone_command(
+        cls, url: str, root: str, *, options: str = "", branch: Optional[str] = None
+    ) -> str:
+        """The shell command that clones ``url`` into the empty folder ``root``.
+
+        ``git clone`` straight into the root leaves half a ``.git`` there when
+        it is killed, and the next start takes that for the job's repository.
+        So everything that takes time happens in a folder beside the root, and
+        one rename brings the ``.git`` in. The files are checked out last;
+        :meth:`complete_checkout` repeats that if it was cut off. The root
+        itself stays the same folder: open shells and the IDE stand in it.
+        """
+        root = root.rstrip("/")
+        parent, name = posixpath.split(root)
+        beside = shlex.quote(posixpath.join(parent, f".{name}.srw-clone"))
+        target = shlex.quote(root)
+        clone = f"git {options}clone --no-checkout {shlex.quote(url)} {beside}"
+        if branch:
+            # Git refuses a branch that the repository does not have.
+            wanted = f"git {options}clone --no-checkout --branch {shlex.quote(branch)} "
+            clone = f"{{ {wanted}{shlex.quote(url)} {beside} || {clone}; }}"
+        return (
+            f'if [ -n "$(ls -A {target} 2>/dev/null)" ]; then '
+            f"echo fatal: destination path {target} already exists "
+            "and is not an empty directory. >&2; false; "
+            f"else rm -rf -- {beside} "
+            f"&& {clone} "
+            f"&& : > {beside}/{SETUP_UNFINISHED} "
+            f"&& mkdir -p -- {target} "
+            f"&& mv -T -- {beside}/.git {target}/.git "
+            f"&& rm -rf -- {beside} "
+            f"&& {cls._checkout_command(root)}; fi"
+        )
+
+    @staticmethod
+    def _checkout_command(root: str) -> str:
+        """The shell command that writes every file of HEAD into ``root``.
+
+        Git writes the index after the last file, so with an index the files
+        are there. A repository without a commit has none to write.
+        """
+        target = shlex.quote(root)
+        return (
+            f"{{ rm -f -- {target}/.git/index.lock; [ -e {target}/.git/index ] "
+            f"|| ! git -C {target} rev-parse -q --verify HEAD >/dev/null "
+            f"|| git -C {target} reset -q --hard; }}"
+        )
+
+    def complete_checkout(self) -> bool:
+        """Check the files out if the root clone's checkout was cut off.
+
+        Only for a workspace that still has :data:`SETUP_UNFINISHED`: the last
+        file of such a checkout may be cut short, so it writes over what is
+        there. Returns whether the files are there now.
+        """
+        output = self._backend.shell_run(
+            self._checkout_command(self._backend.root.rstrip("/")),
+            timeout=_CLONE_SHELL_TIMEOUT_SECONDS,
+            tab_name=self.shell_tab,
+        )
+        if output.startswith("Exit code: 0"):
+            return True
+        logger.warning(f"Could not check the workspace's files out: {output}")
+        return False
 
     @staticmethod
     def _clone_in_flight(output: str) -> bool:

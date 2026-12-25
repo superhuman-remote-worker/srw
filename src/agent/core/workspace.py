@@ -54,6 +54,7 @@ def _clone_repo_with_retry(
     *,
     backend=None,
     remote_cwd=None,
+    branch: Optional[str] = None,
     attempts: int = _CLONE_ATTEMPTS,
 ) -> Optional["GitManager"]:
     """Clone with a bounded retry + backoff; returns the GitManager or None.
@@ -65,7 +66,9 @@ def _clone_repo_with_retry(
 
     mgr = None
     for attempt in range(1, attempts + 1):
-        mgr = GitManager.clone(url, target_path, backend=backend, remote_cwd=remote_cwd)
+        mgr = GitManager.clone(
+            url, target_path, backend=backend, remote_cwd=remote_cwd, branch=branch
+        )
         if mgr is not None:
             if attempt > 1:
                 logger.info("Clone succeeded on attempt %d/%d", attempt, attempts)
@@ -557,7 +560,7 @@ class WorkspaceManager:
             # Create any subdirectories the clone didn't provide
             for subdir in self.config.structure:
                 self._backend.mkdir(subdir)
-            self._initialized = True
+            self.finish_setup()
             return
 
         # No remote — standard path: create dirs, then git init
@@ -607,6 +610,7 @@ class WorkspaceManager:
                 self.config.git_remote_url,
                 self._workspace_path,
                 backend=self._backend,
+                branch=self.config.branch_name,
             )
             if git_mgr:
                 self._git_manager = git_mgr
@@ -683,7 +687,10 @@ class WorkspaceManager:
         # miss; knowledge-history/done/coincident_infra_error_overrides_reported_job_outcome.md)
         if git_mgr is None:
             git_mgr = _clone_repo_with_retry(
-                repo_url, self._workspace_path, backend=self._backend
+                repo_url,
+                self._workspace_path,
+                backend=self._backend,
+                branch=self.config.branch_name,
             )
         if not git_mgr:
             # Do not silently git-init here. A job whose delivery repo will not
@@ -717,8 +724,36 @@ class WorkspaceManager:
         # 4. Clone source/reference repos
         self._clone_auxiliary_repos()
 
-        self._initialized = True
+        self.finish_setup()
         logger.info("Project workspace initialized successfully")
+
+    @property
+    def setup_unfinished(self) -> bool:
+        """Whether this root was cloned and its setup is not done yet: still at
+        work, or cut off by a crash."""
+        from agent.managers.git_manager import SETUP_UNFINISHED
+
+        return self._backend_has_shell and self._backend.exists(SETUP_UNFINISHED)
+
+    def finish_setup(self) -> None:
+        """The workspace is ready: every step after the clone is done."""
+        from agent.managers.git_manager import SETUP_UNFINISHED
+
+        if self.setup_unfinished:
+            self._backend.delete_file(SETUP_UNFINISHED)
+        self._initialized = True
+
+    def attach_job_repository(self) -> Optional["GitManager"]:
+        """The job's own repository at the root, with its files checked out.
+
+        None when the root is empty. Raises RuntimeError, and writes nothing,
+        when the root holds something else.
+        """
+        repo_url = str(self.config.git_remote_url)
+        name = repo_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+        return self._attach_existing_workspace_repo(
+            {"name": name or "job-workspace", "repo_url": repo_url}
+        )
 
     def _attach_existing_workspace_repo(
         self, workspace_repo: dict
@@ -754,6 +789,11 @@ class WorkspaceManager:
             return None
 
         git_mgr = GitManager(self._workspace_path, backend=self._backend)
+        if self.setup_unfinished and not git_mgr.complete_checkout():
+            raise RuntimeError(
+                f"The clone of job repo '{repo_name}' was cut off and its files "
+                "could not be checked out."
+            )
         origin = git_mgr.remote_url("origin")
         same_origin = bool(
             origin and _normalize_repo_url(origin) == _normalize_repo_url(expected_url)
@@ -832,6 +872,16 @@ class WorkspaceManager:
             target = repos_dir / repo_name
             remote_cwd = f"repos/{repo_name}"
             repo_url = repo.get("repo_url")
+
+            if (
+                self.setup_unfinished
+                and self._backend.exists(f"{remote_cwd}/.git")
+                and not self._backend.exists(f"{remote_cwd}/.git/index")
+            ):
+                # The setup was cut off in the middle of this clone, and no
+                # job has worked here since.
+                logger.info(f"Repo {repo_name} was cloned in part, cloning again")
+                self._backend.delete_directory(remote_cwd)
 
             if self._backend.exists(remote_cwd):
                 if repo.get("is_managed"):

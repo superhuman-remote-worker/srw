@@ -1,0 +1,515 @@
+"""A job that is resumed on an empty home goes on from Git.
+
+The real agent functions (``UniversalAgent._setup_job_workspace``,
+``WorkspaceManager``, ``GitManager``, ``PhaseSnapshotManager``) and real Git
+repositories in a temporary directory. Only the SSH transport is replaced: the
+backend runs the same shell commands in a local folder, and a clone that is cut
+off is a real ``git`` that gets SIGKILL.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from agent.agent import UniversalAgent
+from agent.core.phase_snapshot import PhaseSnapshotManager
+from tests._fs_backend import FilesystemTestBackend
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("git") is None, reason="git is not installed"
+)
+
+JOB_ID = "a22e03da-0000-4000-8000-000000000001"
+BRANCH = "job/a22e03da"
+MARKER = ".git/srw-setup-unfinished"
+
+CONTAINER_AND_VM = pytest.mark.parametrize("kind", ["sandbox", "vm"])
+LANES = pytest.mark.parametrize("lane", ["pinned", "stateless"])
+IN_A_PROJECT = pytest.mark.parametrize(
+    "project", [False, True], ids=["alone", "project"]
+)
+
+
+def git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+class AgentDied(BaseException):
+    """The agent went together with the command it was running."""
+
+
+class HomeBackend(FilesystemTestBackend):
+    """The workspace's home as a local folder, with a real shell in it."""
+
+    supports_shell = True
+
+    def __init__(self, root: Path):
+        super().__init__(root)
+        self.kill_at: tuple[Path, dict[str, str]] | None = None
+        self.crash_on_write: str | None = None
+
+    def connect(self) -> None:
+        pass
+
+    def set_shell_owner_token(self, token) -> None:
+        pass
+
+    def claim_shell_owner(self) -> None:
+        pass
+
+    def write_file(self, path, content) -> None:
+        if path == self.crash_on_write:
+            raise AgentDied(path)
+        super().write_file(path, content)
+
+    def shell_run(self, command, timeout=None, tab_name="default", working_dir=None):
+        cwd = Path(self.root, working_dir) if working_dir else Path(self.root)
+        env = dict(os.environ)
+        if self.kill_at is not None:
+            env.update(self.kill_at[1])
+        shell = subprocess.Popen(
+            ["bash", "-c", command],
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        while self.kill_at is not None and shell.poll() is None:
+            if self.kill_at[0].exists():
+                os.killpg(shell.pid, signal.SIGKILL)
+                shell.communicate()
+                raise AgentDied(command)
+            time.sleep(0.02)
+        output, _ = shell.communicate(timeout=60)
+        return f"Exit code: {shell.returncode}\n--- stdout ---\n{output}"
+
+
+@pytest.fixture(autouse=True)
+def git_of_its_own(tmp_path, monkeypatch):
+    """Git without the configuration of this machine."""
+    for key in [key for key in os.environ if key.startswith("GIT_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+
+
+@pytest.fixture
+def work(tmp_path):
+    """A clone that pushes to the job's repository, as an earlier run did."""
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    (work / "README.md").write_text("job\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "init")
+    git(work, "checkout", "-q", "-b", BRANCH)
+    (work / ".srw_seeded").write_text("seeded\n")
+    (work / "plan.md").write_text("plan, first\n")
+    (work / "result.txt").write_text("work\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "phase 1")
+    (work / "plan.md").write_text("plan, second\n")
+    git(work, "commit", "-q", "-a", "-m", "phase 2")
+    bare = tmp_path / "job-a22e03da.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    git(work, "remote", "add", "origin", f"file://{bare}")
+    git(work, "push", "-q", "origin", "main", BRANCH)
+    return work
+
+
+@pytest.fixture
+def remote(work):
+    return git(work, "remote", "get-url", "origin").strip()
+
+
+@pytest.fixture
+def library(tmp_path):
+    """A source repository of the project."""
+    source = tmp_path / "library"
+    source.mkdir()
+    git(source, "init", "-q", "-b", "main")
+    (source / "lib.py").write_text("lib\n")
+    git(source, "add", "-A")
+    git(source, "commit", "-q", "-m", "lib")
+    return f"file://{source}"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path / "agent-pod"))
+    root = tmp_path / "agent-host" / "workspace"
+    root.mkdir(parents=True)
+    return root
+
+
+def hold_snapshot(tmp_path, files, *, phase=0):
+    """The agent Pod ran the job before: its own disk has the phase snapshot."""
+    folder = tmp_path / "agent-pod" / "phase_snapshots" / f"job_{JOB_ID}"
+    folder = folder / f"phase_{phase}"
+    for name, content in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(content)
+    (folder / "metadata.json").write_text(
+        json.dumps(
+            {
+                "phase_number": phase,
+                "is_strategic_phase": True,
+                "iteration": 3,
+                "message_count": 1,
+                "timestamp": "2026-12-08T21:20:00+00:00",
+            }
+        )
+    )
+    return folder
+
+
+def files_in(folder: Path) -> dict[str, str]:
+    return {
+        path.relative_to(folder).as_posix(): path.read_text()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file() and ".git" not in path.relative_to(folder).parts
+    }
+
+
+class Setup:
+    """One try to set the job's workspace up, by a new agent process."""
+
+    def __init__(self, monkeypatch, home, remote, *, library=None):
+        self._monkeypatch = monkeypatch
+        self.home = home
+        self.backend = HomeBackend(home)
+        self.metadata = {"description": "x", "branch_name": BRANCH}
+        if remote:
+            self.metadata["git_remote_url"] = remote
+        if library:
+            self.metadata["repositories"] = [
+                {"name": "lib", "role": "source", "repo_url": library}
+            ]
+
+    async def run(self, *, resume=True, kind="sandbox", lane="pinned"):
+        patch = self._monkeypatch.setattr
+        patch(
+            "shared.runtime.core.backends.remote.RemoteBackend",
+            lambda **_: self.backend,
+        )
+        patch("agent.agent._remote_workspace_authority", lambda *_, **__: {})
+        patch("agent.core.workspace._CLONE_BACKOFF_SECONDS", (0.0, 0.0))
+        self._monkeypatch.setenv("VM_MODE", "same-cluster")
+        agent = UniversalAgent.__new__(UniversalAgent)
+        agent._agent_seed_files = {}
+        agent._job_metadata = self.metadata
+        agent._resolved_instructions_md = None
+        agent._worker_lease_token = 7 if lane == "stateless" else None
+        agent.postgres_conn = None
+        agent._workspace_manager = None
+        agent._create_phase_llms = lambda: None
+        agent._resolve_uploaded_instructions = AsyncMock(return_value=None)
+        agent._hydrate_dispatched_config = AsyncMock(return_value=True)
+        agent.config = SimpleNamespace(
+            agent_id="a",
+            llm=SimpleNamespace(model="test-model"),
+            extra={},
+            phase_settings=SimpleNamespace(min_todos=1, max_todos=20),
+            workspace=SimpleNamespace(
+                backend=kind,
+                remote={"host": "workspace"},
+                structure=["archive", "output"],
+                git_versioning=True,
+                initial_files={},
+            ),
+        )
+        await agent._setup_job_workspace(JOB_ID, dict(self.metadata), resume=resume)
+        return agent
+
+
+def assert_goes_on_from_git(home):
+    assert git(home, "rev-parse", "--abbrev-ref", "HEAD").strip() == BRANCH
+    assert (home / "result.txt").read_text() == "work\n"
+    assert (home / "plan.md").read_text() == "plan, second\n"
+    assert not (home / MARKER).exists()
+    assert not (home / ".git" / "index.lock").exists()
+    assert [entry.name for entry in home.parent.iterdir()] == ["workspace"]
+
+
+# --- A resume ---
+
+
+@pytest.mark.asyncio
+@CONTAINER_AND_VM
+@LANES
+@IN_A_PROJECT
+@pytest.mark.parametrize("held", [False, True], ids=["new-pod", "same-pod"])
+async def test_a_resume_on_an_empty_home_goes_on_from_git(
+    tmp_path, monkeypatch, remote, library, home, kind, lane, project, held, caplog
+):
+    if held:
+        hold_snapshot(
+            tmp_path,
+            {
+                "plan.md": "plan, first\n",
+                "todos.yaml": "todos: []\n",
+                "archive/todos_phase_0.md": "done\n",
+            },
+        )
+    folder = home.stat().st_ino
+    setup = Setup(monkeypatch, home, remote, library=library if project else None)
+    with caplog.at_level(logging.INFO):
+        agent = await setup.run(kind=kind, lane=lane)
+
+    assert_goes_on_from_git(home)
+    # Shells and the IDE stand in this folder; it is the same one.
+    assert home.stat().st_ino == folder
+    assert agent._workspace_manager.git_manager is not None
+    assert (home / "repos/lib/lib.py").exists() is project
+    assert "workspace_init_path=clone" in caplog.text
+    # The snapshot brings what Git does not have, and only that.
+    assert (home / "todos.yaml").exists() is held
+    assert (home / "archive/todos_phase_0.md").exists() is held
+    # Its older plan is a commit of the repository: nothing is lost.
+    assert "in no pushed commit" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_seeded_home_without_git_is_kept(tmp_path, monkeypatch, remote, home):
+    (home / ".srw_seeded").write_text("seeded\n")
+    (home / "plan.md").write_text("the job's own plan\n")
+    hold_snapshot(tmp_path, {"plan.md": "plan, first\n"})
+
+    await Setup(monkeypatch, home, remote).run()
+
+    assert (home / "plan.md").read_text() == "the job's own plan\n"
+
+
+@pytest.mark.asyncio
+@CONTAINER_AND_VM
+@LANES
+async def test_an_empty_disk_without_a_repository_takes_the_snapshot(
+    tmp_path, monkeypatch, home, kind, lane
+):
+    hold_snapshot(tmp_path, {"plan.md": "plan, first\n", "todos.yaml": "todos: []\n"})
+
+    await Setup(monkeypatch, home, None).run(kind=kind, lane=lane)
+
+    assert (home / "plan.md").read_text() == "plan, first\n"
+    assert (home / "todos.yaml").read_text() == "todos: []\n"
+
+
+@pytest.mark.asyncio
+async def test_a_kept_home_is_not_written_over_by_a_snapshot(
+    tmp_path, monkeypatch, remote, home
+):
+    """The volume is still there. Its files are the job's latest, also when the
+    repository came without the seeded marker."""
+    git(home.parent, "clone", "-q", "--branch", BRANCH, remote, str(home))
+    (home / ".srw_seeded").unlink()
+    (home / "plan.md").write_text("plan, not committed yet\n")
+    hold_snapshot(tmp_path, {"plan.md": "plan, first\n", "todos.yaml": "todos: []\n"})
+
+    await Setup(monkeypatch, home, remote).run()
+
+    assert (home / "plan.md").read_text() == "plan, not committed yet\n"
+    assert not (home / "todos.yaml").exists()
+
+
+# --- A crash in between ---
+
+
+def kill_in_the_clone(tmp_path) -> tuple[Path, dict[str, str]]:
+    """SIGKILL while the objects are still coming."""
+    flag = tmp_path / "in-the-clone"
+    hook = tmp_path / "hang-pack"
+    hook.write_text(f"#!/bin/sh\n: > {flag}\nsleep 60\n")
+    hook.chmod(0o755)
+    config = tmp_path / "gitconfig-clone"
+    config.write_text(f"[uploadpack]\n\tpackObjectsHook = {hook}\n")
+    return flag, {"GIT_CONFIG_GLOBAL": str(config)}
+
+
+def kill_in_the_checkout(tmp_path) -> tuple[Path, dict[str, str]]:
+    """SIGKILL while the files are written: some are there, one in part."""
+    flag = tmp_path / "in-the-checkout"
+    smudge = tmp_path / "hang-smudge"
+    smudge.write_text(f"#!/bin/sh\nhead -c 2\n: > {flag}\nsleep 60\n")
+    smudge.chmod(0o755)
+    attributes = tmp_path / "attributes"
+    attributes.write_text("result.txt filter=hang\n")
+    config = tmp_path / "gitconfig-checkout"
+    config.write_text(
+        f"[core]\n\tattributesFile = {attributes}\n"
+        f'[filter "hang"]\n\tsmudge = {smudge}\n'
+    )
+    return flag, {"GIT_CONFIG_GLOBAL": str(config)}
+
+
+KILLED = pytest.mark.parametrize("kill", [kill_in_the_clone, kill_in_the_checkout])
+
+
+@pytest.mark.asyncio
+@KILLED
+@IN_A_PROJECT
+@pytest.mark.parametrize("resume", [True, False], ids=["resume", "first-start"])
+async def test_a_clone_that_was_killed_is_finished_by_the_next_try(
+    tmp_path, monkeypatch, remote, library, home, kill, project, resume
+):
+    library = library if project else None
+    hold_snapshot(tmp_path, {"todos.yaml": "todos: []\n"})
+    first = Setup(monkeypatch, home, remote, library=library)
+    first.backend.kill_at = kill(tmp_path)
+    with pytest.raises(AgentDied):
+        await first.run(resume=resume)
+    assert first.backend.kill_at[0].exists()
+
+    await Setup(monkeypatch, home, remote, library=library).run(resume=resume)
+
+    assert_goes_on_from_git(home)
+    assert (home / "repos/lib/lib.py").exists() is project
+    assert (home / "todos.yaml").exists() is resume
+
+
+@pytest.mark.asyncio
+async def test_a_crash_between_the_clone_and_the_snapshot_is_finished(
+    tmp_path, monkeypatch, remote, home
+):
+    hold_snapshot(
+        tmp_path,
+        {"plan.md": "plan, first\n", "todos.yaml": "t\n", "archive/a.md": "a\n"},
+    )
+    first = Setup(monkeypatch, home, remote)
+    first.backend.crash_on_write = "archive/a.md"
+    with pytest.raises(AgentDied):
+        await first.run()
+    assert not (home / "archive/a.md").exists()
+
+    await Setup(monkeypatch, home, remote).run()
+
+    assert_goes_on_from_git(home)
+    assert (home / "todos.yaml").read_text() == "t\n"
+    assert (home / "archive/a.md").read_text() == "a\n"
+
+
+@pytest.mark.asyncio
+async def test_a_source_repository_that_was_cloned_in_part_is_cloned_again(
+    tmp_path, monkeypatch, remote, library, home
+):
+    first = Setup(monkeypatch, home, remote, library=library)
+    kill = kill_in_the_clone(tmp_path)
+    run = first.backend.shell_run
+
+    def die_in_the_second_clone(command, *args, **kwargs):
+        if "repos/lib" in command:
+            first.backend.kill_at = kill
+        return run(command, *args, **kwargs)
+
+    first.backend.shell_run = die_in_the_second_clone
+    with pytest.raises(AgentDied):
+        await first.run()
+    assert (home / "repos/lib/.git").exists()
+
+    await Setup(monkeypatch, home, remote, library=library).run()
+
+    assert_goes_on_from_git(home)
+    assert (home / "repos/lib/lib.py").read_text() == "lib\n"
+
+
+# --- A first start ---
+
+
+@pytest.mark.asyncio
+@CONTAINER_AND_VM
+@LANES
+@IN_A_PROJECT
+async def test_a_first_start_clones_and_takes_no_snapshot(
+    tmp_path, monkeypatch, remote, library, home, kind, lane, project, caplog
+):
+    hold_snapshot(tmp_path, {"todos.yaml": "todos: []\n"})
+    setup = Setup(monkeypatch, home, remote, library=library if project else None)
+
+    await setup.run(resume=False, kind=kind, lane=lane)
+
+    assert_goes_on_from_git(home)
+    assert not (home / "todos.yaml").exists()
+    assert "git_restore_used" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_branch_may_be_missing_in_the_repository(monkeypatch, remote, home):
+    """Provisioning can fail to create the branch and still name it."""
+    setup = Setup(monkeypatch, home, remote)
+    setup.metadata["branch_name"] = "job/never-made"
+    await setup.run()
+    assert git(home, "rev-parse", "--abbrev-ref", "HEAD").strip() == "job/never-made"
+    assert (home / "README.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_repository_without_a_commit(tmp_path, monkeypatch, home):
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(tmp_path / "new.git"))
+    setup = Setup(monkeypatch, home, f"file://{tmp_path / 'new.git'}")
+    await setup.run()
+    assert (home / ".git").is_dir()
+    assert not (home / MARKER).exists()
+
+
+# --- The later recovery of a failed job (pinned lane) ---
+
+
+async def resume_from_snapshot(agent):
+    agent._graph = SimpleNamespace(
+        aget_state=AsyncMock(return_value=SimpleNamespace(values={"a": 1}))
+    )
+    config = {"configurable": {"thread_id": JOB_ID}}
+    snapshots = PhaseSnapshotManager(
+        JOB_ID, workspace_backend=agent._workspace_manager.backend
+    )
+    return await agent._resume_from_snapshot(
+        JOB_ID, snapshots, JOB_ID, config, None, {}
+    )
+
+
+@pytest.mark.asyncio
+async def test_after_a_clone_the_recovery_restores_the_checkpoint_only(
+    tmp_path, monkeypatch, remote, home
+):
+    hold_snapshot(tmp_path, {"plan.md": "plan, first\n", "checkpoint.db": "cp"})
+    agent = await Setup(monkeypatch, home, remote).run()
+
+    graph_input, _, _ = await resume_from_snapshot(agent)
+
+    assert graph_input is None
+    checkpoint = tmp_path / "agent-pod" / "checkpoints" / f"job_{JOB_ID}.db"
+    assert checkpoint.read_text() == "cp"
+    assert_goes_on_from_git(home)
+
+
+@pytest.mark.asyncio
+async def test_on_a_kept_home_the_recovery_goes_back_to_the_phase(
+    tmp_path, monkeypatch, remote, home
+):
+    git(home.parent, "clone", "-q", "--branch", BRANCH, remote, str(home))
+    hold_snapshot(tmp_path, {"plan.md": "plan, first\n"})
+    agent = await Setup(monkeypatch, home, remote).run()
+
+    await resume_from_snapshot(agent)
+
+    assert (home / "plan.md").read_text() == "plan, first\n"
