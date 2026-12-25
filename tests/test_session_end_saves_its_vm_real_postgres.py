@@ -27,7 +27,7 @@ from fastapi import HTTPException
 
 from orchestrator import main
 from orchestrator.application import controls
-from orchestrator.services import stale_agent_detector
+from orchestrator.services import stale_agent_detector, thread_retirement
 from orchestrator.services import snapshot_service as snapshot_module
 from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services.managed_repository_process_retirement import WorkspaceSilent
@@ -746,6 +746,160 @@ async def test_a_delete_of_an_earlier_life_does_not_reach_the_end_of_the_next(
     assert (await db.get_thread(session.owner))["status"] == "ended"
 
 
+async def _is_resumed(session):
+    """Its End has finished, and the next VM runs."""
+    if (await session.db.get_thread(session.owner))["status"] != "ended":
+        session.store.works = True
+        await session.ends_at_last()
+    assert await session.db.resume_thread(session.owner)
+    await session.gets_a_vm()
+    await session.its_vm_boots()
+    return dict(await session.db.get_thread(session.owner))
+
+
+async def _clicks_until_it_is_gone(session):
+    for _ in range(4):
+        try:
+            if await session.flow() == DELETED:
+                break
+        except HTTPException as exc:
+            assert (exc.status_code, exc.detail["code"]) == STILL_GOING
+        await session.time_passes()
+    assert await session.db.get_thread(session.owner) is None
+    assert not session.vm_there and session.disk_uid is None
+
+
+async def _was_not_deleted(session, resumed, answer):
+    """It runs as before, with its disk. Another click deletes it."""
+    assert answer.value.status_code == 409
+    assert answer.value.detail["code"] == "session_was_resumed"
+    assert dict(await session.db.get_thread(session.owner)) == resumed
+    assert session.vm_there and session.disk_uid is not None
+    await _clicks_until_it_is_gone(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "met,when",
+    [
+        ("an_open_end", "it_asks_for_the_disk"),
+        ("an_ended_session", "it_asks_for_the_disk"),
+        ("an_ended_session", "it_begins"),
+    ],
+)
+async def test_a_delete_does_not_reach_a_session_that_was_resumed(
+    db, monkeypatch, met, when
+):
+    """The End that it met has finished since, or was done. The next life is not
+    ending, it just runs."""
+    if met == "an_open_end":
+        session = await _held(db, monkeypatch, "says_no")
+        await session.the_pause_is_over()
+    else:
+        session = await _ending(db, monkeypatch)
+        await session.ends_at_last()
+    where, name = (
+        (thread_retirement, "refuse_over_a_found_disk")
+        if when == "it_asks_for_the_disk"
+        else (db, "begin_pinned_thread_retirement")
+    )
+    goes_on, resumed = getattr(where, name), []
+
+    async def meanwhile(*args, **kwargs):
+        if not resumed and kwargs.get("permanent", True):
+            resumed.append({})
+            resumed[0] = await _is_resumed(session)
+        return await goes_on(*args, **kwargs)
+
+    monkeypatch.setattr(where, name, meanwhile)
+    with pytest.raises(HTTPException) as answer:
+        await session.flow()
+
+    await _was_not_deleted(session, resumed[0], answer)
+
+
+@pytest.mark.asyncio
+async def test_a_delete_over_a_held_end_does_not_end_the_next_life(db, monkeypatch):
+    """It has noted itself with that End. Somebody else finishes it first."""
+    session = await _held(db, monkeypatch, "says_no")
+    begins, resumed = db.begin_pinned_thread_retirement, []
+
+    async def meanwhile(*args, **kwargs):
+        if not resumed:
+            resumed.append({})
+            await session.time_passes()
+            resumed[0] = await _is_resumed(session)
+        return await begins(*args, **kwargs)
+
+    monkeypatch.setattr(db, "begin_pinned_thread_retirement", meanwhile)
+    with pytest.raises(HTTPException) as answer:
+        await session.flow()
+
+    await _was_not_deleted(session, resumed[0], answer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("done", [False, True], ids=["begun", "done"])
+async def test_a_delete_that_somebody_else_goes_on_with_is_no_resume(
+    db, monkeypatch, done
+):
+    """Two clicks, or a click and the detector. Both are for the same Session."""
+    session = await _held(db, monkeypatch, "says_no")
+    assert await session.flow() == ENDING
+    await session.time_passes()
+    looks, others = thread_retirement.accepted_deletes, []
+
+    async def after_another(*args, **kwargs):
+        if not others:
+            others.append(None)
+            if done:
+                others[0] = await session.flow()
+            else:
+                begun = await db.begin_pinned_thread_retirement(
+                    session.owner, permanent=True
+                )
+                others[0] = begun["state"]
+        return await looks(*args, **kwargs)
+
+    monkeypatch.setattr(thread_retirement, "accepted_deletes", after_another)
+    answer = await session.flow()
+
+    if done:
+        assert (others, answer) == ([DELETED], DELETED)
+    else:
+        assert (others, answer) == (["pending"], ENDING)
+        await _clicks_until_it_is_gone(session)
+    assert await db.get_thread(session.owner) is None
+
+
+@pytest.mark.asyncio
+async def test_a_delete_goes_on_when_the_sleep_that_it_met_has_come(db, monkeypatch):
+    """A sleep that settles makes a new life too. Nobody has resumed that one."""
+    session = await _held_sleep(db, monkeypatch)
+    before = dict(await db.get_thread(session.owner))
+    asks, lives = thread_retirement.refuse_over_a_found_disk, []
+
+    async def meanwhile(*args, **kwargs):
+        if not lives:
+            session.store.works = True
+            await session.the_pause_is_over()
+            for _ in range(4):
+                if await session.ends_once(**SLEEP) == ASLEEP:
+                    break
+                await session.time_passes()
+            asleep = await db.get_thread(session.owner)
+            assert asleep["status"] == "suspended"
+            lives.append(asleep["runtime_generation"])
+        return await asks(*args, **kwargs)
+
+    monkeypatch.setattr(thread_retirement, "refuse_over_a_found_disk", meanwhile)
+
+    assert await session.flow() == DELETED
+    assert lives[0] != before["runtime_generation"]
+    assert await db.get_thread(session.owner) is None
+    assert not session.vm_there and session.disk_uid is None
+
+
 @pytest.mark.asyncio
 async def test_a_session_that_was_woken_is_not_deleted_afterwards(db, monkeypatch):
     """It slept, its accepted Delete never began, and it is ended later on."""
@@ -938,6 +1092,55 @@ async def test_a_delete_over_a_held_end_does_not_wait_for_the_disk(db, monkeypat
 
     assert await session.ends_once(by_a_person=False) == ENDED
     assert session.cluster.objects[claim] is going
+
+
+async def _deleted_and_its_disk_goes(db, monkeypatch):
+    """Its End is done, its Delete begins in a moment, and Kubernetes still deletes the
+    disk. Returns that too."""
+    session = await _held(db, monkeypatch, "says_no")
+    disk = [("datavolumes", session.claim), ("pvc", session.claim)]
+    going = {key: session.cluster.objects[key] for key in disk}
+    assert await session.flow() == ENDING
+    session.cluster.machines_stop()
+    for item in going.values():
+        item["metadata"]["deletionTimestamp"] = "2026-12-25T14:00:00Z"
+    session.cluster.objects |= going
+    assert await session.ends_once(by_a_person=False) == ENDED
+    return session, going
+
+
+@pytest.mark.asyncio
+async def test_no_resume_before_the_disk_of_a_deleted_session_is_gone(db, monkeypatch):
+    """A Resume before that Delete wins, but nothing holds back the next VM, and it
+    would come up on a disk that goes."""
+    session, going = await _deleted_and_its_disk_goes(db, monkeypatch)
+    resume = controls.thread_resume_operations(main.app.state.resources)
+
+    async def resumes():
+        thread = await db.get_thread(session.owner)
+        return await resume.resume_thread(session.owner, {}, dict(thread))
+
+    for controller in ("answers", "is_silent"):
+        with monkeypatch.context() as patched, pytest.raises(HTTPException) as answer:
+            if controller == "is_silent":
+                nothing = AsyncMock(return_value=None)
+                patched.setattr(session.provisioner, "_query_http", nothing)
+            await resumes()
+        assert (answer.value.status_code, answer.value.detail["code"]) == (
+            409,
+            "session_disk_being_deleted",
+        )
+        assert (await db.get_thread(session.owner))["status"] == "ended"
+
+    for key in going:
+        del session.cluster.objects[key]
+    await resumes()
+    assert (await db.get_thread(session.owner))["status"] != "ended"
+    await session.gets_a_vm()
+    assert session.vm_there and session.disk_uid not in (
+        None,
+        going["pvc", session.claim]["metadata"]["uid"],
+    )
 
 
 # --- a VM that is silent, or gone (F80) --------------------------------------

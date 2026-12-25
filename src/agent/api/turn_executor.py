@@ -1235,8 +1235,8 @@ async def _settle_session_release(
             "lease_token": token,
         }
         if queue is not None:
-            # The budget counts failures, not claims (hand-backs and
-            # transient releases bump attempts too), so name both.
+            # ``retry_exhausted`` counts one kind of failure, ``attempts``
+            # every failed claim, so name both.
             payload["failures"] = int(queue["attach_failures"])
             payload["max_attempts"] = int(queue["max_attempts"])
         if error:
@@ -6175,7 +6175,8 @@ class StatelessTurnExecutor:
         ``max_attempts`` parks as ``retry_exhausted`` — owner-retryable — and
         journals ``turn.parked`` in the same commit, instead of re-queueing
         forever. A transient reason never parks and backs off exponentially
-        (capped), so an orchestrator or DB outage heals by itself.
+        (capped), and its claim is not counted, so an orchestrator or DB
+        outage heals by itself and leaves the row's tries as they were.
 
         ``retry_after`` is the wait the orchestrator named with a 425 ("not
         yet": a workspace upgrade still creating its container). It can only
@@ -6207,9 +6208,7 @@ class StatelessTurnExecutor:
             return
 
         deterministic = _release_is_deterministic(reason)
-        transient_backoff = transient_release_backoff_seconds(
-            claim.attempts_since_completion
-        )
+        transient_backoff = transient_release_backoff_seconds(claim.last_wait_seconds)
         if retry_after is not None and not deterministic:
             # Never zero: ``release_unit`` reads a zero error backoff as "use
             # the default linear one".

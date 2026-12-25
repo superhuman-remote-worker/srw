@@ -61,7 +61,7 @@ import {
 import { choiceBackend, choiceRequestFields } from '../../views/workspaces/workspace-template-utils';
 import { ApiService } from './api.service';
 import type { SessionQueueState, SessionUnknownToolResultDecision } from '../models/api.model';
-import { waitingMessageQuestionKey } from '../util/vm-lifecycle';
+import { vmCheckFailedMessage, waitingMessageQuestionKey } from '../util/vm-lifecycle';
 import { ErrorMessageService } from './error-message.service';
 import { SessionSubmissions } from './session-submissions';
 import { projectSubmissions, restoredPrompt } from './submission-history';
@@ -696,6 +696,18 @@ const TURN_BOUNDARY_FRAMES = new Set([
  *  edit back and says so. The agent applies a live update in well under a
  *  second; a swap that compacts first can take longer, hence the slack. */
 const CONFIG_UPDATE_ACK_TIMEOUT_MS = 30_000;
+
+/** Refusals of an End that has not begun: the session runs on. After any other
+ *  error it may be ending. Follows `_END_REFUSED_BEFORE_START` in
+ *  `routers/thread_lifecycle.py`, without the two "busy" codes, which
+ *  `endSession` asks about: a new code goes into both lists. */
+const END_NOT_BEGUN: ReadonlySet<unknown> = new Set([
+  'vm_check_failed',
+  'session_vm_is_starting',
+  'session_vm_did_not_start',
+  'session_vm_start_needs_help',
+  'vm_stop_needs_help',
+]);
 
 /**
  * How an `endSession` request finished, for the caller that owns navigation.
@@ -5115,7 +5127,8 @@ export class PersistentChatService {
   /** `/done`: the owner End path the End button uses, on every session
    *  (socket or not, both lanes; it asks before stopping a turn in flight).
    *  Stays on the page. "Ending session..." is said at once and taken back
-   *  when the user declines to stop the turn: the session then runs on. */
+   *  when the user declines to stop the turn, or the server refused before the
+   *  End began: the session then runs on. */
   private async _endFromSlashCommand(): Promise<void> {
     const line = this._systemMessage('Ending session...');
     try {
@@ -5126,11 +5139,10 @@ export class PersistentChatService {
         this.error.set(this.transloco.translate('errors.sessions.endRetryable'));
       }
     } catch (err: unknown) {
-      const detail = (err as { error?: { detail?: unknown } })?.error?.detail;
+      const code = (err as { error?: { detail?: { code?: unknown } } } | null)?.error?.detail?.code;
+      if (END_NOT_BEGUN.has(code)) this.dispatch({ type: 'remove_turn', id: line });
       this.error.set(
-        typeof detail === 'string'
-          ? this.sanitizeError(detail)
-          : this.transloco.translate('errors.sessions.endFailed'),
+        vmCheckFailedMessage(err) ?? this.errors.translate(err, 'errors.sessions.endFailed'),
       );
     }
   }

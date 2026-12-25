@@ -316,6 +316,7 @@ async def wait_for_the_vm_of_a_wake(
         from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 
         idle = VMIdleLifecycleStore(store)
+        # The page has one text for each code. It names both, End and Delete.
         code = "session_vm_is_starting"
         done, again = ("deleted", "Delete") if deleting else ("ended", "End")
         if wake["ends"]:
@@ -340,12 +341,14 @@ async def wait_for_the_vm_of_a_wake(
                 f"{done}. Nothing was changed. "
             )
             if await idle.starts_again_when_asked(wake["id"]):
+                code = "session_vm_did_not_start"
                 why += (
                     "Open the session, so that SRW tries the start once more. "
                     f"{again} it when its VM is running. If the VM does not start "
                     "again, an administrator has to look at it."
                 )
             else:
+                code = "session_vm_start_needs_help"
                 why += "An administrator has to look at it."
         else:
             why = (

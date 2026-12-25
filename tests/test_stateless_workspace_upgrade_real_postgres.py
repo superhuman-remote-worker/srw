@@ -844,8 +844,11 @@ class PastTheUpgradeGate(Exception):
 async def claim_now(database, thread_id):
     """The next claim of this Session's unit, as an executor makes it."""
     async with database.acquire() as conn:
+        # The wait passes: the whole row moves back, as if the clock had run.
         await conn.execute(
-            "UPDATE run_queue SET run_after = now() WHERE unit_id = $1::uuid",
+            "UPDATE run_queue SET run_after = LEAST(run_after, now()), "
+            "queued_at = queued_at - GREATEST(run_after - now(), interval '0') "
+            "WHERE unit_id = $1::uuid",
             thread_id,
         )
         claim = await claim_unit(
@@ -1006,7 +1009,7 @@ async def test_claims_before_ready_back_off_without_parking_the_upgrade(
             "Workspace upgrade is still creating the container",
         )
         assert float(queue["backoff"]) == pytest.approx(
-            transient_release_backoff_seconds(claim.attempts_since_completion),
+            transient_release_backoff_seconds(claim.last_wait_seconds),
             abs=1.0,
         )
     claimant.inject.assert_not_awaited()

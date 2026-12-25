@@ -136,6 +136,16 @@ async def test_shed_is_repeatable(db):
 
 
 @pytest.mark.asyncio
+async def test_a_job_that_changed_since_it_was_read_keeps_its_record(db):
+    """The clean-up of a job that was cancelled meanwhile still needs it."""
+    assert not await db.shed_workspace_context(JOB, "vm", expected_status="paused")
+    assert (await _context(db))["vm"] == PARKED_VM
+
+    assert await db.shed_workspace_context(JOB, "vm", expected_status="failed")
+    assert (await _context(db))["last_vm"] == PARKED_VM
+
+
+@pytest.mark.asyncio
 async def test_unknown_job_returns_false(db):
     assert not await db.shed_workspace_context(
         "00000000-0000-0000-0000-000000000000", "vm"

@@ -73,7 +73,7 @@ import {toolCardViewFromEvent} from '../../core/tools/tool-card-adapters';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
 import {lostUploadsMessage} from '../../core/util/cloud-uploads';
 import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
-import {workspaceLifecycleReasonKey, workspaceLifecycleSince, workspaceStorageLost} from '../../core/util/vm-lifecycle';
+import {vmCheckFailedMessage, workspaceLifecycleReasonKey, workspaceLifecycleSince, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {I18nService} from '../../core/services/i18n.service';
 import {FileHandlingService} from '../../core/services/file-handling.service';
@@ -5243,7 +5243,9 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         try {
             outcome = await this.chat.endSession();
         } catch (e: any) {
-            this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
+            const notBegun = vmCheckFailedMessage(e);
+            if (notBegun) this.toast.warning(notBegun);
+            else this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
             this.isDisconnecting.set(false);
             return;
         }

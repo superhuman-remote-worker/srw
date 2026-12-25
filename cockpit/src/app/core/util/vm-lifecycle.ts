@@ -77,9 +77,10 @@ export function waitingMessageQuestionKey(
 }
 
 /**
- * The API's own sentence for a Delete that has not begun, because nobody could say
- * what is left of the session's VM (`503 vm_check_failed`); null for any other
- * answer. Nothing is shutting down then, and it says when to try again.
+ * The API's own sentence for an End or a Delete that has not begun, because nobody
+ * could say what is left of the session's VM (`503 vm_check_failed`); null for any
+ * other answer. Nothing is shutting down then, and it says when to try again. The
+ * code's text in the app is about a job, so ask this first.
  */
 export function vmCheckFailedMessage(err: unknown): string | null {
   const detail = (err as {error?: {detail?: {code?: unknown; message?: unknown}}} | null)?.error?.detail;

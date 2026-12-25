@@ -163,6 +163,8 @@ def test_shared_surface_imports_only_stdlib_httpx_and_shared_contracts() -> None
         "shared.job_outcome",
         "shared.expert_reference",
         "shared.worker_execution_hold",
+        # Why a job is held; only the stdlib and the module above.
+        "shared.operator_pause_hold",
         "shared.permission_modes",
         "shared.workspace_disk",
         # The three network names and their order; stdlib only.

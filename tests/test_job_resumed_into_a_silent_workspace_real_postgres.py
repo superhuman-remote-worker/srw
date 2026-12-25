@@ -41,6 +41,7 @@ from orchestrator.services import (
     unit_claim_bundle,
 )
 from orchestrator.services.job_completion_commands import accept_completion_command
+from orchestrator.services.job_controls import JOB_STATE_CONFLICT_DETAIL
 from shared.worker_queue import claim_worker_batch, release_worker_batch
 from tests import test_job_end_during_wake_real_postgres as end_cases
 from tests import test_silent_job_workspace_is_kept_real_postgres as silent
@@ -398,7 +399,7 @@ async def resume_leaves_the_clean_up_open(db, monkeypatch, tmp_path, w, why):
         with pytest.raises(HTTPException) as refused:
             await silent.resume(db, tmp_path, w)
         assert refused.value.status_code == 409
-        assert refused.value.detail["code"] == "workspace_cleanup_pending"
+        assert refused.value.detail["code"] == "workspace_cleanup_in_progress"
     else:
         # The orchestrator dies before the Pod goes, or before it is recorded.
         silent.ended(w.pod)
@@ -550,6 +551,59 @@ async def test_a_job_with_an_open_clean_up_is_cancelled_and_deleted(
     assert w.cluster.objects == {}
 
 
+@pytest.mark.asyncio
+@silent.LANES
+@pytest.mark.parametrize("commands_on", [False, True])
+@pytest.mark.parametrize("meanwhile", ["cancelled", "queued", "starting", "resumed"])
+async def test_what_a_person_does_while_a_resume_cleans_up_stays(
+    db, monkeypatch, tmp_path, lane, commands_on, meanwhile
+):
+    """The Resume reads the Job again right after that. It leaves a cancelled
+    Job alone, and joins an earlier Resume, whose Job waits, gets its new
+    workspace or is at work already."""
+    w = await held_job(db, monkeypatch, lane=lane)
+    w.provisioner._workspace_cleanup_reconciliation_enabled = False
+    silent.ended(w.pod)
+    controls = await end_cases.end_controls(db, w, commands_on=commands_on)
+    resume = functools.partial(silent.resume, commands_on=commands_on)
+    clean_up = w.provisioner.reconcile_workspace_cleanup_intent
+    held = await current_job(db, w.job_id)
+
+    async def then_a_person_acts(*args, **terms):
+        outcome = await clean_up(*args, **terms)
+        w.provisioner.reconcile_workspace_cleanup_intent = clean_up
+        if meanwhile == "cancelled":
+            answer = await end_cases.cancel(db, w, controls)
+            assert answer == {"status": "cancelled"}
+            return outcome
+        await resume(db, tmp_path, w, job=held)
+        if meanwhile == "starting":
+            with monkeypatch.context() as its_pod:
+                its_pod.setattr(silent, "started", AsyncMock())
+                await silent.dispatcher_pass(db, w, monkeypatch)
+        elif meanwhile == "resumed":
+            await silent.dispatched(db, w, monkeypatch)
+        return outcome
+
+    w.provisioner.reconcile_workspace_cleanup_intent = then_a_person_acts
+    if meanwhile == "cancelled":
+        with pytest.raises(HTTPException) as refused:
+            await resume(db, tmp_path, w, job=held)
+        assert refused.value.status_code == 409
+        assert refused.value.detail == JOB_STATE_CONFLICT_DETAIL
+    else:
+        answer = await resume(db, tmp_path, w, job=held)
+        assert "already lifted by a concurrent resume" in answer["message"]
+
+    job = await current_job(db, w.job_id)
+    assert (job["status"], w.cluster.pods_created) == {
+        "cancelled": ("cancelled", 1),
+        "queued": ("paused", 1),
+        "starting": ("paused", 2),
+        "resumed": ("processing", 2),
+    }[meanwhile]
+
+
 def on_another_replica(db, w, monkeypatch):
     other = creator_cases._provisioner(monkeypatch, db, w.cluster)
     for name in (
@@ -617,10 +671,11 @@ async def test_two_resumes_on_two_replicas_start_one_workspace(
     assert not words or len(refused) == 1, answers
     for answer in refused:
         assert answer.status_code == 409
-        assert answer.detail in {
+        assert answer.detail in (
+            JOB_STATE_CONFLICT_DETAIL,
             "Job changed while it was being queued for resume",
             "job control is already in progress",
-        }
+        )
     if open_already:
         await pass_of_the_lifecycle_loop(db, w)
     (intent,) = await report_cases._intents(db, w.job_id)

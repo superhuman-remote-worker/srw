@@ -106,14 +106,16 @@ def _said(caplog, owner):
 
 
 async def _waiting(db, monkeypatch, lane="pinned"):
-    """A Job that starts again. Its VM is gone, and its disk was kept."""
+    """A Job that starts again. An agent worked in its VM, which is gone, and its disk
+    was kept."""
     job = await _job(db, monkeypatch, "a_disk", lane)
     await _unchecked(
         db,
         "UPDATE jobs SET context=jsonb_set(context,'{last_vm,namespace}',"
-        "to_jsonb($2::text)) WHERE id=$1",
+        "to_jsonb($2::text))||$3::jsonb WHERE id=$1",
         UUID(job.owner),
         controller_module.VM_NAMESPACE,
+        json.dumps({WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY: {"version": 1}}),
     )
     # With a second Job in the test it would ask somebody else.
     job.provisioner._http_client = CLIENT(
@@ -470,6 +472,51 @@ async def test_a_person_does_not_wait_for_a_slow_store(
     for _ in range(4):
         await store.save(job, b"new files")
     assert store.kept(job, disk) == b"files"
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("commands", [False, True])
+@pytest.mark.parametrize("copy", ["quick", "slow"])
+async def test_a_cancel_while_the_resume_waits_for_the_copy_stays(
+    db, monkeypatch, tmp_path, lane, commands, copy
+):
+    """The Resume reads the Job again after that. It does not start a Job that
+    somebody has cancelled in the meantime."""
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    job.commands = commands
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files", whole=True)
+    disk = job.disk_uid
+    _goes(job)
+    answers = store.is_silent(monkeypatch, "copy")
+    if copy == "quick":
+        answers.set()
+    monkeypatch.setattr(job_controls, "PERSON_WAITS_S", 2)
+    keep = job_controls.keep_saved_copy
+
+    async def and_a_person_cancels(*args, **how):
+        kept, said = await asyncio.gather(keep(*args, **how), job.cancel())
+        assert (kept, said) == ("whole" if copy == "quick" else None, "cancelled")
+        return kept
+
+    monkeypatch.setattr(job_controls, "keep_saved_copy", and_a_person_cancels)
+    try:
+        await dispatcher.passes(2)
+        assert await _held(job)
+        assert await _click(job, tmp_path) == (
+            409,
+            job_controls.JOB_STATE_CONFLICT_DETAIL,
+        )
+    finally:
+        answers.set()
+    await _copies_end()
+
+    await dispatcher.passes(3)
+    assert await job.status() == "cancelled"
+    assert _made(job) == 0
+    # Nobody has accepted that its files are gone.
+    assert ("job_kept_disk_missing", "missing", disk) not in await _rows(job)
 
 
 @pytest.mark.asyncio

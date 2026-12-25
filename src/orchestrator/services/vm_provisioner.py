@@ -4,6 +4,7 @@ import base64
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 import ipaddress
 import json
 import logging
@@ -123,6 +124,7 @@ class VMTeardownResult:
     bring it back ("node_back"), or "settle" a VM that is gone and whose node
     nobody knows. "node_unread": the controller could not ask about the node,
     which can be over at the next try. ``not_asked``: why nobody could ask the guest.
+    ``disk_is_gone``: the controller looked for the disk and did not find it.
     """
 
     disposition: str
@@ -131,6 +133,7 @@ class VMTeardownResult:
     by_hand: str | None = field(default=None, compare=False)
     node: str | None = field(default=None, compare=False)
     not_asked: str | None = field(default=None, compare=False)
+    disk_is_gone: bool = field(default=False, compare=False)
 
 
 class VMTeardownUnproven(RuntimeError):
@@ -386,6 +389,15 @@ def _outside_stop_settle_s(marker: Mapping[str, Any]) -> int:
     return STOP_WITHOUT_GUEST_SETTLE_S + max(0, longer)
 
 
+def _disk_is_gone(probe: _VMTeardownProbe) -> bool:
+    """Only its signed answer says so. No answer is none."""
+    return (
+        probe.identity is not None
+        and probe.rootdisk_identity_known
+        and probe.identity.rootdisk_pvc_uid is None
+    )
+
+
 def _outside_stop_wait(
     marker: Mapping[str, Any],
     note: Mapping[str, Any] | None,
@@ -399,6 +411,9 @@ def _outside_stop_wait(
     nothing when the node answers and the machine is still there.
     ``for_good``: see ``_outside_stop_is_proven``.
     """
+    pending = partial(
+        VMTeardownResult, "retry_pending", False, disk_is_gone=_disk_is_gone(probe)
+    )
     settle_s = _outside_stop_settle_s(marker)
     now = time.time()
     sent_for_s = now - float(marker["sent_at"])
@@ -408,7 +423,7 @@ def _outside_stop_wait(
         and probe.disposition == "absent"
         and probe.machine_absent
     ):
-        return VMTeardownResult("retry_pending", False, by_hand="settle")
+        return pending(by_hand="settle")
     if for_good and marker.get("removed_at") is not None:
         left = settle_s - (now - float(marker["removed_at"]))
     elif marker.get("gone_at") is not None:
@@ -420,21 +435,17 @@ def _outside_stop_wait(
             shutdown_s = _whole_seconds(marker.get("shutdown_s")) or _GUEST_SHUTDOWN_S
             left += max(0, shutdown_s + _LAUNCHER_SHUTDOWN_S - sent_for_s)
     elif probe.launcher_node_silent or probe.launcher_node_removed:
-        return VMTeardownResult(
-            "retry_pending",
-            False,
+        return pending(
             by_hand="node" if for_good else "node_back",
             node=marker["node"]["name"],
         )
     elif probe.machine_absent and not probe.launcher_node_ready_for_s:
-        return VMTeardownResult(
-            "retry_pending", False, by_hand="node_unread", node=marker["node"]["name"]
-        )
+        return pending(by_hand="node_unread", node=marker["node"]["name"])
     else:
         left = 0
     # Time does not help a wait that is over and has proven nothing.
     wait_s = math.ceil(left) if left > 0 else None
-    return VMTeardownResult("retry_pending", False, wait_s=wait_s)
+    return pending(wait_s=wait_s)
 
 
 def _safe_ssh_host_key_fingerprint(value: object) -> str | None:
@@ -3646,6 +3657,7 @@ class VMProvisioner:
                         answer,
                         False,
                         not_asked=not_asked if answer == "guest_not_asked" else None,
+                        disk_is_gone=_disk_is_gone(probe),
                     )
                 running_too = True
             if not same_cluster or not (running_too or probe.machine_absent):
@@ -4293,7 +4305,12 @@ class VMProvisioner:
             # A machine that is there and whose node is not named may be anywhere.
             node = last if off or last == marked else None
         if node is None and off and deleted:
-            wait = VMTeardownResult("process_zero_unproven", False, by_hand="settle")
+            wait = VMTeardownResult(
+                "process_zero_unproven",
+                False,
+                by_hand="settle",
+                disk_is_gone=_disk_is_gone(probe),
+            )
             self._report_wait(entity_type, entity_id, generation, wait)
             return wait
         if node is None and off:

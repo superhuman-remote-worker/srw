@@ -22,6 +22,7 @@ from botocore.exceptions import (
     IncompleteReadError,
 )
 
+from orchestrator.services import snapshot_service
 from orchestrator.services.snapshot_service import SnapshotService
 from tests.test_snapshot_service import FakeS3
 
@@ -3869,9 +3870,12 @@ IDE_STORE_AWAY = (
 
 
 class _SavedFiles(FakeS3):
-    """The store with the archive of ``IDE_JOB``; ``refuses`` answers each read."""
+    """The store with the archive of ``IDE_JOB``. ``refuses`` is the answer to a read
+    of ``refused`` (the end of its key), as often as ``times``."""
 
     refuses: Exception | None = None
+    refused = ""
+    times = 99
 
     def __init__(self, *, digest=None):
         super().__init__()
@@ -3885,7 +3889,8 @@ class _SavedFiles(FakeS3):
         self.store[self.prefix + "manifest.json"] = json.dumps(manifest).encode()
 
     def get_object(self, Bucket, Key):
-        if self.refuses is not None:
+        if self.refuses is not None and Key.endswith(self.refused) and self.times:
+            self.times -= 1
             raise self.refuses
         return super().get_object(Bucket, Key)
 
@@ -3930,12 +3935,25 @@ def _ide_with_saved_files(svc, records, monkeypatch, store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("why", ["away", "breaks_off", "refuses", "away_since_start"])
+@pytest.mark.parametrize(
+    "why",
+    [
+        "away",
+        "breaks_off",
+        "refuses",
+        "refuses_once",
+        "refuses_the_archive",
+        "away_since_start",
+        "own_disk_is_full",
+    ],
+)
 async def test_the_ide_waits_for_a_store_that_is_away(
     service_factory,
     ide_restore_records,
     browser_ide_transport_available,
     monkeypatch,
+    caplog,
+    tmp_path,
     why,
 ):
     """From Git it would look as if the files were lost, and it would stay open for
@@ -3945,8 +3963,18 @@ async def test_the_ide_waits_for_a_store_that_is_away(
     ide = _ide_with_saved_files(svc, ide_restore_records, monkeypatch, store)
     if why == "away":
         store.refuses = EndpointConnectionError(endpoint_url="http://store")
-    elif why == "refuses":
+    elif why.startswith("refuses"):
         store.refuses = ClientError({"Error": {"Code": "503"}}, "GetObject")
+        store.times = 1 if why == "refuses_once" else 99
+        store.refused = "env.tar.zst" if why == "refuses_the_archive" else ""
+    elif why == "own_disk_is_full":
+        monkeypatch.setenv("SNAPSHOT_TMPDIR", str(tmp_path))
+        monkeypatch.setattr(
+            snapshot_service,
+            "open",
+            lambda *_: open("/dev/full", "wb", 0),
+            raising=False,
+        )
     elif why == "away_since_start":
         svc._snapshot_service._available = False
         svc._snapshot_service._store_settings = {"endpoint": "http://store"}
@@ -3964,6 +3992,12 @@ async def test_the_ide_waits_for_a_store_that_is_away(
     record = ide_restore_records.of(IDE_JOB)
     assert (record["attempts"], record["held"]) == (1, False)
 
+    if why == "own_disk_is_full":
+        # The log names the disk: the file on it, and what was wrong.
+        [line] = [m for m in caplog.messages if m.startswith("S3 download failed")]
+        assert f"{tmp_path}/restore_" in line
+        assert "No space left on device" in line
+        monkeypatch.delattr(snapshot_service, "open")
     svc._snapshot_service._available = True
     svc._snapshot_service._s3 = _SavedFiles()
     assert (await svc.start_session(IDE_JOB))["status"] == "restoring"
@@ -4138,17 +4172,24 @@ async def test_opening_the_ide_again_retries_after_a_wake_that_cannot_restore(
 
 
 def _git_env(tmp_path):
-    """Git confined to ``tmp_path``: no user or system configuration, and no
-    search above ``tmp_path`` for a repository."""
+    """Git confined to ``tmp_path``: no user or system configuration, no
+    search above ``tmp_path`` for a repository, and nothing in the background.
+
+    A commit starts ``git maintenance run --auto --detach``, and its
+    ``maintenance.lock`` comes and goes in ``.git/objects`` while a test
+    deletes that folder. A file, because a push does not hand
+    ``GIT_CONFIG_COUNT`` on to the repository it writes to."""
     env = {
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
     }
     home = tmp_path / "home"
     home.mkdir()
+    config = tmp_path / "gitconfig"
+    config.write_text("[maintenance]\n\tauto = false\n")
     env.update(
         HOME=str(home),
         GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_GLOBAL=str(config),
         GIT_CEILING_DIRECTORIES=str(tmp_path),
     )
     return env

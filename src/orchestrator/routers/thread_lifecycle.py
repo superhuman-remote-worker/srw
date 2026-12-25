@@ -32,6 +32,8 @@ _END_REFUSED_BEFORE_START = frozenset(
         (409, "turn_in_flight"),
         (409, "stateless_end_busy"),
         (409, "session_vm_is_starting"),
+        (409, "session_vm_did_not_start"),
+        (409, "session_vm_start_needs_help"),
         (409, "vm_stop_needs_help"),
         (503, "vm_check_failed"),
     }

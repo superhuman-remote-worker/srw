@@ -15,6 +15,7 @@ import pytest
 from orchestrator import main
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.services import completion
+from orchestrator.services import container_provisioner as container_provisioner_module
 from tests import test_completion_control_real_postgres as postgres_fixtures
 from tests import test_container_recovery_retention_real_postgres as retention
 from tests.test_job_completion_endpoint_wrapper import (
@@ -196,7 +197,9 @@ async def test_real_postgres_inflight_completion_cannot_overwrite_cancel(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["infra", "memory", "llm", "vm", "pod"])
+@pytest.mark.parametrize(
+    "recovery", ["infra", "memory", "llm", "vm", "pod", "silent_pod"]
+)
 async def test_real_postgres_recovery_pause_loss_stops_completion_tail(
     monkeypatch, pg, recovery
 ):
@@ -206,10 +209,13 @@ async def test_real_postgres_recovery_pause_loss_stops_completion_tail(
             {"vm": {"requested": True, "provision_generation": "generation"}}
             if recovery == "vm"
             else {"workspace_container": {}}
-            if recovery == "pod"
+            if recovery in {"pod", "silent_pod"}
             else {}
         ),
-        race_at="prepare_dead_workspace_recovery" if recovery == "pod" else "pause_job",
+        race_at={
+            "pod": "prepare_dead_workspace_recovery",
+            "silent_pod": "hold_unavailable_workspace_recovery",
+        }.get(recovery, "pause_job"),
     )
     terminal, cleanup = _isolate(monkeypatch, db)
     monkeypatch.setattr(
@@ -230,9 +236,14 @@ async def test_real_postgres_recovery_pause_loss_stops_completion_tail(
         ("release_vm_captured", vm_release),
     ):
         monkeypatch.setattr(vm_provisioner_module.vm_provisioner, name, answer)
+    monkeypatch.setattr(
+        container_provisioner_module.container_provisioner,
+        "workspace_has_ended",
+        AsyncMock(return_value=True if recovery == "pod" else None),
+    )
     error = None
     freeze = None
-    if recovery in {"infra", "vm", "pod"}:
+    if recovery in {"infra", "vm", "pod", "silent_pod"}:
         error = {
             "type": "infra_transient"
             if recovery == "infra"

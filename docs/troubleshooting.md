@@ -1397,16 +1397,18 @@ while the Job still waits for its review, before you approve it.
 files cannot be reached right now. Open the IDE again in a minute to retry.**
 
 **Cause.** The Job's files are in the snapshot store, and the store does not
-answer, broke off while it sent them, or refused the read. SRW does not open the
-IDE from Git then: files that were never pushed would be missing in it, although
+answer, broke off while it sent them, or refused the read. Or the disk is full on
+the node where the orchestrator runs, which downloads them first. SRW does not open
+the IDE from Git then: files that were never pushed would be missing in it, although
 the store still has them.
 
 **Fix.** Open the IDE again. SRW does not try by itself. After five failed tries
 (`CONTAINER_RESTORE_MAX_ATTEMPTS` on the orchestrator) the text is **The IDE could
 not be prepared from the saved workspace. Open it again to retry.**, and opening it
-again still tries. If it stays, check that the store answers from the orchestrator
-and that its key may read. The orchestrator's log names the error after
-`IDE session restore failed for job`.
+again still tries. If it stays, look for `S3 download failed` and
+`IDE session restore failed for job` in the orchestrator's log: they name the error,
+and the first one also the local file. Then check that the store answers from the
+orchestrator and that its key may read, or make room on the disk of the node.
 
 ## A Job says the clone of its repository was cut off
 

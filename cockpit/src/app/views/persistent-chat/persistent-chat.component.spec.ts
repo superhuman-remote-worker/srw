@@ -721,6 +721,20 @@ describe('disconnectAndLeave', () => {
         expect(isDisconnecting()).toBe(false);
     });
 
+    it('says why an End has not begun, in the words of the API', async () => {
+        const message = 'The session was not ended: it could not be checked whose disk its VM runs on.';
+        const {host, isDisconnecting, navigate, danger, warning} = makeHost(() =>
+            Promise.reject({status: 503, error: {detail: {code: 'vm_check_failed', message}}}),
+        );
+
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+
+        expect(warning).toHaveBeenCalledExactlyOnceWith(message);
+        expect(danger).not.toHaveBeenCalled();
+        expect(navigate).not.toHaveBeenCalled();
+        expect(isDisconnecting()).toBe(false);
+    });
+
     it('leaves after an accepted End', async () => {
         const done = makeHost(() => Promise.resolve('done'));
         await PersistentChatComponent.prototype.disconnectAndLeave.call(done.host);

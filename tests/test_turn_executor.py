@@ -345,6 +345,7 @@ def make_claim(
     control_input_seq: int = 0,
     control_consumed_seq: int = 0,
     attempts: int = 1,
+    last_wait_seconds: float = 0.0,
 ) -> ClaimedUnit:
     return ClaimedUnit(
         unit_id=unit_id or uuid4(),
@@ -357,6 +358,7 @@ def make_claim(
         leased_until=datetime.now(timezone.utc),
         control_input_seq=control_input_seq,
         control_consumed_seq=control_consumed_seq,
+        last_wait_seconds=last_wait_seconds,
     )
 
 
@@ -2927,9 +2929,9 @@ class TestShutdownCancellation:
         self, harness
     ):
         # An orchestrator restarting mid-deploy answers 503: never budgeted,
-        # re-queued after 5 s x 2^(attempts-1), capped at 60 s.
+        # re-queued after twice the last wait, from 5 s up to 60 s.
         harness.bundle_error = ClaimBundleError(503, "starting")
-        claim = make_claim(token=4, attempts=4)
+        claim = make_claim(token=4, last_wait_seconds=20.0)
 
         await harness.executor._serve_claim(claim)
         await _finish(harness)

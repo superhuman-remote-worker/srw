@@ -15883,7 +15883,9 @@ class PostgresDB:
 
         return result == "UPDATE 1"
 
-    async def shed_workspace_context(self, job_id: str, key: str) -> bool:
+    async def shed_workspace_context(
+        self, job_id: str, key: str, *, expected_status: str | None = None
+    ) -> bool:
         """Drop ``context.<key>``, stashing the old value as ``context.last_<key>``.
 
         Recovering a job whose workspace never came up: the dispatcher decides
@@ -15906,6 +15908,8 @@ class PostgresDB:
         Args:
             job_id: Job UUID as string
             key: Context key to shed ('vm' or 'workspace_container')
+            expected_status: Shed nothing when the job has another one by now.
+                The clean-up of a cancelled job reads this same record.
 
         Returns:
             True if the row was updated, False if not found or job_id is invalid
@@ -15942,6 +15946,7 @@ class PostgresDB:
             f" AND NOT {worker_execution_held_sql('context')}"
             f" AND ($2::text <> 'vm' OR NOT {_VM_DELETE_COUNTS_REMOVED_NODE_SQL})"
             f" AND ($2::text <> 'vm' OR NOT {_ENDED_JOB_VM_CLEANUP_OPEN_SQL})"
+            " AND ($3::text IS NULL OR status::text = $3::text)"
         )
         async with self.acquire() as conn, conn.transaction():
             # The lock first: a purge that is admitted while this waits is then
@@ -15949,7 +15954,7 @@ class PostgresDB:
             await conn.fetchrow(
                 "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE", uuid_val
             )
-            result = await conn.execute(query, uuid_val, key)
+            result = await conn.execute(query, uuid_val, key, expected_status)
 
         return result == "UPDATE 1"
 

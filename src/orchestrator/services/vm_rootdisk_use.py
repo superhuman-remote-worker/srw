@@ -218,6 +218,22 @@ def last_used_disk(
     return None
 
 
+def ran_on(context: Mapping[str, Any], pvc_uid: str) -> bool:
+    """Whether a VM of this Job ran on this disk, or its records cannot say no.
+
+    A durable creation keeps only the record of the VM right before it. When that one
+    was put on a disk that was there too, nobody knows of the VMs before.
+    """
+    records = [r for r in (context.get("vm"), context.get("last_vm")) if r]
+    if names_the_disk(records, pvc_uid) is False:
+        return False
+    if _used(records, pvc_uid):
+        return True
+    of_it = [r for r in records if r.get("rootdisk_pvc_uid") == pvc_uid]
+    first = (of_it[-1].get("creation_preflight") or {}) if of_it else {}
+    return first.get("expected_pvc_uid") == pvc_uid
+
+
 def of_the_disk_before(*records: Mapping[str, Any] | None) -> dict[str, Any]:
     """What the record of the next VM says about the disk of the ones before."""
     told = [record for record in records if record]

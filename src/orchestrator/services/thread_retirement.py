@@ -2882,18 +2882,22 @@ def _end_was_left_in_its_sleep(thread: Mapping[str, Any] | None) -> bool:
     return (thread or {}).get("status") == "suspended" and _end_is_open(thread)
 
 
+def _was_resumed() -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "session_was_resumed",
+            "message": "The session was not deleted: it was resumed in the "
+            "meantime. Delete it again if it should still go.",
+        },
+    )
+
+
 def _is_of_this_life(thread: Mapping[str, Any], life: str) -> None:
     """A Delete is for the Session as it was when the Delete began. A Resume makes a
     new life. An End of that one still saves its files, and nobody has deleted it."""
     if str(thread.get("runtime_generation")) != life:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "pinned_runtime_identity_mismatch",
-                "message": "The session was not deleted: it was resumed in the "
-                "meantime. Delete it again if it should still go.",
-            },
-        )
+        raise _was_resumed()
 
 
 async def _delete_comes_after_its_end(store: Any, thread_id: str, life: str) -> bool:
@@ -2936,6 +2940,7 @@ async def _end_thread_flow_owned(
     leave_another_claim: bool = False,
     abandon_uploads: bool = False,
     by_a_person: bool = False,
+    only_this_life: str | None = None,
     dependencies: ThreadRetirementDependencies,
     _workspace_lock_held: bool = False,
 ) -> dict[str, Any]:
@@ -2950,7 +2955,9 @@ async def _end_thread_flow_owned(
     transaction's orphan-only branch; the explicit project endpoint requires
     that its expected thread still holds the post. ``include_officer_handoff``
     is an internal response bridge for that endpoint, never a public request
-    field.
+    field. ``only_this_life`` is the generation that a Delete, or an End that goes
+    before it, is for. Unlike ``expected_runtime_generation`` it says nothing about
+    the agent, which an End takes away.
     """
 
     postgres_db = dependencies.store
@@ -3072,11 +3079,17 @@ async def _end_thread_flow_owned(
                 return _officer_jobs_and_files(jobs, thread_metadata_object(thread))
             raise cloud_uploads_pending([], record=not_uploaded)
     if permanent and not stateless:
+        life = expected_runtime_generation or str(thread.get("runtime_generation"))
+        if expected_runtime_generation is None and (
+            thread.get("status") == "ended" or _end_is_open(thread)
+        ):
+            # Only a Resume makes a new life of that one. A sleep that comes to its end
+            # makes one too, so a Delete that met a sleep is not bound to it.
+            only_this_life = life
         held = await postgres_db.get_thread(thread_id)
-        if token := held_end(held):
-            _is_of_this_life(
-                held, expected_runtime_generation or str(thread["runtime_generation"])
-            )
+        token = held_end(held)
+        if token or held is not None and only_this_life is not None:
+            _is_of_this_life(held, life)
         if token and await give_the_files_up(
             postgres_db, held, token, then_delete=True
         ):
@@ -3090,6 +3103,7 @@ async def _end_thread_flow_owned(
                     permanent=False,
                     force=True,
                     settle_status=str(held_as(held)),
+                    only_this_life=life,
                     dependencies=dependencies,
                     _workspace_lock_held=_workspace_lock_held,
                 )
@@ -3109,10 +3123,17 @@ async def _end_thread_flow_owned(
             # The Delete is for that Session. A Resume has made another one.
             accepted = await accepted_deletes(postgres_db, thread_id)
             if not accepted:
-                raise HTTPException(
-                    status_code=409,
-                    detail={"code": "pinned_runtime_identity_mismatch"},
-                )
+                now = await postgres_db.get_thread(thread_id)
+                if now is None:
+                    return {"status": "deleted"}
+                if not now.get("runtime_retirement_permanent"):
+                    raise _was_resumed()
+                # The detector, or another click, has begun the Delete meanwhile.
+                return {
+                    "status": "ending",
+                    "retirement_disposition": "ended",
+                    "retirement_permanent": True,
+                }
             expected_runtime_generation = accepted[0]["expected_runtime_generation"]
             expected_agent_id = accepted[0]["expected_agent_id"]
             expected_attach_token = accepted[0]["expected_attach_token"]
@@ -3183,6 +3204,7 @@ async def _end_thread_flow_owned(
                     await postgres_db.get_thread(thread_id) or thread,
                     permanent=False,
                     force=True,
+                    only_this_life=life,
                     dependencies=dependencies,
                     _workspace_lock_held=_workspace_lock_held,
                 )
@@ -3362,6 +3384,8 @@ async def _end_thread_flow_owned(
                     or str(pending_context.get("settle_status") or "") != settle_status
                 )
             if identity_mismatch:
+                if permanent and pre_begin is not None:
+                    _is_of_this_life(pre_begin, expected_runtime_generation)
                 raise HTTPException(
                     status_code=409,
                     detail={"code": "pinned_runtime_identity_mismatch"},
@@ -3374,6 +3398,8 @@ async def _end_thread_flow_owned(
                 "expected_attach_token": expected_attach_token,
                 "require_agent_offline": require_expected_agent_offline,
             }
+        elif only_this_life is not None:
+            begin_identity = {"expected_runtime_generation": only_this_life}
         # Only an orchestrator that lost the runtime names a cause. It is
         # written once into the immutable context; a person's End writes none
         # and a later End reusing a pending token inherits the first Begin's.
@@ -3429,6 +3455,10 @@ async def _end_thread_flow_owned(
             return {"status": settle_status}
         if retirement.get("reason") == "session_vm_is_starting":
             await wait_for_the_vm_of_a_wake(thread_id, store=postgres_db)
+        if retirement.get("reason") == "generation_changed" and (
+            permanent or only_this_life is not None
+        ):
+            raise _was_resumed()
         if state != "pending":
             raise HTTPException(
                 status_code=409,
