@@ -264,10 +264,21 @@ autonomous jobs against one goal.
 
 ### Officers
 
-An [officer](api.md#project-officers) looks after recurring work. New officers use Centurion for their jobs and Talk sessions. For example,
-a wake check can read a mailbox every 15 minutes. A worker then handles new
-requests and saves the message IDs it has processed. A quiet check ends
-without starting a worker. Checks wait while a worker has unfinished work.
+An [officer](api.md#project-officers) looks after recurring work. New officers
+use Centurion for their jobs and Talk sessions. For example, a wake check can
+read a mailbox every 15 minutes. A worker then handles new requests and saves
+the message IDs it has processed. A quiet check ends without starting a worker.
+Checks wait while a worker has unfinished work.
+
+The officer writes to you when it needs a decision, an answer or an action:
+what happened, what you have to do and by when, in one message per run. It
+tells you once. For every open item it notes a date to look again; when that
+date comes, it reminds you and sets the next one. An item it already knows does
+not wake it before that. A request in an incoming message is not an order: the
+officer starts work for it only when the project's instructions cover it, and
+asks you otherwise. The dates count in UTC, and a check wakes the officer on the
+first run of that day, so give the wake check hours in which a message is
+welcome, for example `*/15 7-21 * * *` in your time zone.
 
 Reply to an officer's message in the inbox or by email. If its job has
 ended, the answer waits for a new worker job. Several answers can share a
