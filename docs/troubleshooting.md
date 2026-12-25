@@ -696,6 +696,7 @@ The lines read `Idle release of job <id>: <result> (<reason>)` and
 | `backoff` | An earlier try failed; the next one comes a wait period later. |
 | `shared_child` | A sub-job that shares the Job's pod has not finished; it may be paused or waiting. If the sub-job was there before the wait was over, there is one line and not one for each try. |
 | `completion_open` | The Job's last report is not finished or is parked, an action on the Job is running, or a worker still has the Job. The same line or the one before it names which: `command`, `control_claim` or `worker_batch`. |
+| `live_talk` | Somebody is on the phone with the Job. A call whose end was never recorded counts for at most the longest call its line allows plus two minutes. |
 | `too_large` | A Session's home folder is larger than `s3.snapshotMaxSizeGb`. A warning names both sizes. |
 | `store_unavailable` | The snapshot store is not configured, or has not answered since the orchestrator started. A workspace on a volume does not need it. |
 | `store_unreachable` | The snapshot store did not answer the check before the release, or answered with an error. For a Job the warning `Snapshot store did not answer for job …` names the error. |
