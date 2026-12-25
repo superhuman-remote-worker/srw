@@ -22,6 +22,7 @@ from orchestrator.services.job_controls import JobControlOperations
 from orchestrator.services.vm_provisioner import STOP_WITHOUT_GUEST_SETTLE_S
 from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
 from shared.pinned_vm_creation_retirement import REPLACED_VM_KEY
+from tests._vm_delete_audit import only_its_own_disk_went
 from tests.test_job_vm_final_save_real_postgres import (
     COMMANDS,
     Killed,
@@ -369,11 +370,11 @@ async def test_a_vm_that_was_never_made_does_not_hide_the_disk(charged_db, monke
 
 
 @pytest.mark.asyncio
-async def test_a_job_that_went_on_after_an_unfinished_delete_loses_nothing(
+async def test_a_job_that_went_on_after_an_unfinished_delete_can_be_deleted(
     charged_db, monkeypatch, tmp_path
 ):
-    """The Delete had purged the disk and died before the row. After the Resume
-    PostgreSQL does not say "no proof" but raises."""
+    """The Delete had purged the disk and died before the row. That purge is no longer
+    the end of the Job, but it still is that of the VM."""
     db = charged_db
     owner, controller, _reconciler = await _kept_by_the_dispatcher(
         db, monkeypatch, "paused", charged=True
@@ -384,11 +385,15 @@ async def test_a_job_that_went_on_after_an_unfinished_delete_loses_nothing(
         with contextlib.suppress(Killed):
             await person.click()
     assert not controller.disk_present
+    disk, purges = controller.identity["pvc_uid"], list(controller.deletes)
     assert await _resume(db, owner, tmp_path) == "queued"
     await _has_talked(db, owner)
     person.took.clear()
 
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    assert await person.click() == "deleted"
+    assert await db.get_job(str(owner)) is None
+    assert controller.deletes == purges
+    await only_its_own_disk_went(db, owner, disk)
 
 
 # --- a Resume during the Delete ----------------------------------------------
@@ -568,7 +573,11 @@ async def test_a_job_that_is_being_put_to_sleep_is_not_cancelled(
     await _ticks(db, owner, reconciler, 1)
     assert await _vm_admissions(db, owner) == [("lifecycle_vm_delete", "completed")]
     await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", owner, lane)
-    await person.is_refused(NEEDS_AN_UPDATE)
+    disk = controller.identity["pvc_uid"]
+    assert controller.disk_present
+    assert await person.click() == "deleted"
+    assert await db.get_job(str(owner)) is None and not controller.disk_present
+    await only_its_own_disk_went(db, owner, disk)
 
 
 @pytest.mark.asyncio
@@ -609,9 +618,10 @@ LEFT_OPEN = (
     409,
     {
         "code": "job_disk_delete_left_open",
-        "message": "The job was not resumed: the delete of its VM is not finished, and "
-        "this version of SRW cannot finish it. The job is unchanged. Try again after "
-        "an update of SRW.",
+        "message": "The job was not resumed: the delete of its VM is not finished. The "
+        "job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then resume "
+        "the job. If the VM does not answer, this version of SRW cannot finish that: "
+        "try again after an update of SRW.",
     },
 )
 
@@ -693,7 +703,7 @@ async def test_a_job_of_the_shared_pool_cannot_finish_its_delete_vm(
     await _is_being_deleted(db, owner, tmp_path)
 
     await _delete_vm_was_left(db, owner)
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    await person.is_refused((409, "job_vm_delete_left_open"))
     assert await _resume(db, owner, tmp_path) == LEFT_OPEN
 
 

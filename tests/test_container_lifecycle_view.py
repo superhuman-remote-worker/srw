@@ -28,6 +28,7 @@ from orchestrator.services.container_lifecycle_view import (
 )
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_WAITS_FOR_LAST_POD,
+    RESTORE_WAITS_FOR_LAST_VOLUME,
 )
 from orchestrator.services import job_final_save
 from orchestrator.services import job_workspace_wake as wake_module
@@ -436,6 +437,17 @@ def test_a_workspace_that_waits_for_its_last_pod_says_so():
     assert view(job(ws=asleep(), workspace_restore=waits)) == shown(
         "suspended", since=SUSPENDED_AT, reason_code="last_pod_stopping"
     )
+
+
+def test_a_job_that_waits_for_its_last_volume_says_so_until_it_has_a_workspace():
+    waits = {"attempts": 0, "last_error": RESTORE_WAITS_FOR_LAST_VOLUME, "held": False}
+
+    for ws in (None, workspace("deleted")):
+        assert view(job(ws=ws, workspace_restore=waits)) == shown(
+            "waking", reason_code="last_volume_busy"
+        )
+    assert view(job(ws=workspace("ready"), workspace_restore=waits)) is None
+    assert view(job(status="cancelled", workspace_restore=waits)) is None
 
 
 def test_a_workspace_put_to_sleep_without_a_time_has_no_since():

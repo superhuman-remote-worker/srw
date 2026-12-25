@@ -500,12 +500,14 @@ class NatsBridge:
         workspace_storage: dict | None = None,
         retained_ready_stop_candidate: Mapping[str, Any] | None = None,
         launcher_node: Mapping[str, str] | None = None,
+        any_generation: bool = False,
     ) -> Optional[dict]:
         """Query live VM status via NATS request/reply.
 
         Args:
             job_id: Job UUID whose VM to query.
             timeout: Seconds to wait for a reply.
+            any_generation: also a signed answer about another VM with this name.
 
         Returns:
             Status dict from the VM controller, or None if unavailable/timeout.
@@ -607,7 +609,8 @@ class NatsBridge:
             if self._lifecycle_hmac_secret is not None:
                 if (
                     result.get("job_id") != job_id
-                    or _provision_generation(result.get("provision_generation"))
+                    or not any_generation
+                    and _provision_generation(result.get("provision_generation"))
                     != generation
                 ):
                     logger.warning(

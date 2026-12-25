@@ -679,6 +679,45 @@ class TestQueryVmStatus:
         assert payload["launcher_node"] == node
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("any_generation", [False, True])
+    @pytest.mark.parametrize("about", ["job-1", "job-2"])
+    async def test_a_signed_answer_about_another_vm_is_only_for_who_asks(
+        self, bridge, mock_nc, any_generation, about
+    ):
+        from orchestrator.services.vm_lifecycle_auth import AUTH_FIELD, sign_payload
+
+        bridge._lifecycle_hmac_secret = secret = b"test-status-secret"
+        theirs = "00000000-0000-4000-8000-000000000325"
+
+        async def reply(_subject, data, timeout):
+            return MagicMock(
+                data=json.dumps(
+                    sign_payload(
+                        {"job_id": about, "provision_generation": theirs},
+                        direction="response",
+                        operation="status",
+                        secret=secret,
+                        correlation_id=json.loads(data)[AUTH_FIELD]["request_id"],
+                    )
+                ).encode()
+            )
+
+        mock_nc.request = reply
+
+        seen = await bridge.query_vm_status(
+            "job-1",
+            provision_generation="00000000-0000-4000-8000-000000000324",
+            exact_absence=True,
+            **({"any_generation": True} if any_generation else {}),
+        )
+
+        if any_generation and about == "job-1":
+            assert seen["provision_generation"] == theirs
+            assert seen["_identity_authenticated"] is True
+        else:
+            assert seen is None
+
+    @pytest.mark.asyncio
     async def test_query_returns_status_dict(self, bridge, mock_nc):
         response_data = {
             "job_id": "test-job-789",

@@ -1785,7 +1785,7 @@ async def test_resume_of_a_job_whose_workspace_is_gone_arms_the_git_notice(
     }
     store.shed_workspace_context.assert_awaited_once_with(JOB_ID, "workspace_container")
     store.queue_job_for_resume.assert_awaited_once()
-    success.assert_awaited_once_with(store, job_id=JOB_ID, source="git")
+    success.assert_awaited_once_with(store, job_id=JOB_ID, source="git", disk=None)
     assert _git_restore_lines(caplog) == [
         f"git_restore_used path=JobControlOperations._resume_job_internal "
         f"owner={JOB_ID}"
@@ -1873,7 +1873,7 @@ async def test_resume_of_a_cancelled_job_whose_volume_went_with_it_arms_the_git_
     assert (
         store.queue_job_for_resume.await_args.kwargs["expected_status"] == "cancelled"
     )
-    success.assert_awaited_once_with(store, job_id=JOB_ID, source="git")
+    success.assert_awaited_once_with(store, job_id=JOB_ID, source="git", disk=None)
 
 
 @pytest.mark.asyncio

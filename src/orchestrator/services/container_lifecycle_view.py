@@ -41,6 +41,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_VOLUME_MISSING,
     RESTORE_VOLUME_REPLACED,
     RESTORE_WAITS_FOR_LAST_POD,
+    RESTORE_WAITS_FOR_LAST_VOLUME,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
 from orchestrator.services.job_workspace_runtime import (
@@ -85,7 +86,10 @@ def container_job_lifecycle_view(
     2. A held restore (``workspace_restore.held``), with or without a
        Kubernetes workspace: ``wake_held`` since ``held_at``, with the reason
        its ``last_error`` gives.
-    3. No Kubernetes ``workspace_container``: None.
+    3. No Kubernetes ``workspace_container``, or a ``deleted`` one:
+       ``waking``, with the reason ``last_volume_busy``, while a resumed job's
+       new workspace waits until the volume of its last run is free.
+       Otherwise None without one.
     4. ``retiring_process_zero``, whatever the marker and with or without a
        release record: ``releasing``, since the ``recorded_at`` of an open
        release record of the current Pod
@@ -139,7 +143,11 @@ def container_job_lifecycle_view(
     held = isinstance(restore, dict) and restore.get("held") is True
     workspace = context.get("workspace_container")
     kubernetes = isinstance(workspace, dict) and workspace.get("provisioner") == "k8s"
-    if not held and not kubernetes:
+    waits_for_volume = (
+        isinstance(restore, dict)
+        and restore.get("last_error") == RESTORE_WAITS_FOR_LAST_VOLUME
+    )
+    if not held and not kubernetes and not waits_for_volume:
         return None
     if job_needs_vm(
         {"config_override": job.get("config_override"), "context": context}
@@ -152,10 +160,12 @@ def container_job_lifecycle_view(
             since=restore.get("held_at"),
             reason_code=_held_reason(restore.get("last_error")),
         )
+    status = _text(workspace.get("status")) if kubernetes else "deleted"
+    if waits_for_volume and status == "deleted":
+        return _view("waking", reason_code="last_volume_busy")
     if not kubernetes:
         return None
 
-    status = _text(workspace.get("status"))
     release = open_release_of_current_pod(context)
     if status == "retiring_process_zero":
         return _view(

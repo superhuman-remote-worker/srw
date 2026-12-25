@@ -64,6 +64,7 @@ from tests.test_container_idle_release_store_real_postgres import (
     INHERITS,
     SNAPSHOT,
     _schema_applied,  # noqa: F401
+    add_talk,
     add_worker_batch,
     advance_to,
     db as _db_fixture,
@@ -1564,6 +1565,37 @@ async def test_a_job_that_went_on_after_its_volume_was_lost_sleeps_on_the_new_on
 
     context = await assert_asleep_on_its_volume(db, w)
     assert context["idle_release"]["pvc_uid"] == w.claim
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "volume, moment",
+    [
+        (False, "before_the_quiesce"),
+        (False, "during_the_capture"),
+        (False, "during_the_verify"),
+        (False, "before_the_admission"),
+        (True, "before_the_admission"),
+    ],
+)
+async def test_a_talk_that_begins_during_a_release_keeps_the_pod(
+    db, monkeypatch, volume, moment
+):
+    w = await waiting_pod_job(db, volume=volume)
+    talks = []
+
+    async def ring():
+        talks.append(await add_talk(db, w.job_id, "ringing"))
+
+    act_during_the_release(w, monkeypatch, moment, ring)
+
+    outcome = await w.service.release_job(str(w.job_id))
+
+    assert len(talks) == 1
+    assert outcome == ReleaseOutcome("abandoned", "live_talk")
+    await assert_nothing_deleted(db, w)
+    last = (await job_row(db, w.job_id))["context"]["last_idle_release"]
+    assert (last["outcome"], last["reason"]) == ("abandoned", "live_talk")
 
 
 @pytest.mark.asyncio

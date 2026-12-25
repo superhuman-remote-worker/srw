@@ -164,6 +164,8 @@ from orchestrator.services.job_workspace_restore_record import (
     arm_git_rebuild_notice,
     claim_restored_from,
     drop_accepted_volume_loss,
+    end_wait_for_last_volume,
+    note_wait_for_last_volume,
 )
 from orchestrator.services.sandbox_workspace_settings import (
     SandboxImagePolicy,
@@ -10813,15 +10815,10 @@ class ContainerProvisioner:
         if save is None:
             return
         if not await self.remove_job_save_pod(owner):
-            logger.warning(
-                "Job %s waits for its workspace: Pod %s, which saved the files on "
-                "its volume, is not gone yet",
-                owner.id,
-                _job_save_pod_name(owner),
-            )
-            raise WorkspaceVolumeInUse(
-                f"Pod {_job_save_pod_name(owner)} still holds the volume of job "
-                f"{owner.id}"
+            raise await self._volume_not_free(
+                owner,
+                f"Pod {_job_save_pod_name(owner)}, which saved the files on its "
+                "volume, is not gone yet",
             )
         name = _pvc_name_for(owner)
         try:
@@ -10831,6 +10828,7 @@ class ContainerProvisioner:
                 namespace=self._namespace,
             )
             if claim.metadata.deletion_timestamp is None:
+                await end_wait_for_last_volume(self._db, job_id=owner.id)
                 return
             why = "is being deleted"
         except Exception as error:
@@ -10838,13 +10836,7 @@ class ContainerProvisioner:
             if getattr(error, "status", None) == 404:
                 why = None
         if why is not None:
-            logger.warning(
-                "Job %s waits for its workspace: volume claim %s %s",
-                owner.id,
-                name,
-                why,
-            )
-            raise WorkspaceVolumeInUse(f"volume claim {name} {why}")
+            raise await self._volume_not_free(owner, f"volume claim {name} {why}")
         logger.warning(
             "Volume claim %s of job %s is gone, its files were %s; the job starts "
             "with an empty home",
@@ -10868,6 +10860,22 @@ class ContainerProvisioner:
             volume_lost=True,
         )
         await drop_final_save(self._db, job_id=owner.id, pvc_uid=save.pvc_uid)
+
+    async def _volume_not_free(
+        self, owner: WorkspaceOwner, why: str
+    ) -> WorkspaceVolumeInUse:
+        """What the job that waits for its volume is answered. Its page shows it,
+        and an administrator is told when the wait begins, and once an hour."""
+
+        told = await note_wait_for_last_volume(self._db, job_id=owner.id)
+        logger.log(
+            logging.WARNING if told else logging.INFO,
+            "Job %s waits for its workspace: %s. It goes on by itself, and can be "
+            "cancelled until then",
+            owner.id,
+            why,
+        )
+        return WorkspaceVolumeInUse(why)
 
     async def _remove_job_save_pod_guarded(self, owner: WorkspaceOwner) -> bool:
         """:meth:`remove_job_save_pod` for who holds the owner's guard."""

@@ -58,6 +58,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     completed_cleanup_outcome,
     vm_cleanup_kwargs,
 )
+from orchestrator.services.workspace_sleep_gate import live_talk_sql
 from shared.workspace_idle_policy import (
     IdlePolicyError,
     RuntimeIdentity,
@@ -1632,8 +1633,8 @@ class VMIdleLifecycleStore:
                     return None
                 return refused(decision.reason)
             held = await conn.fetchval(
-                """
-                SELECT CASE WHEN EXISTS(
+                f"""
+                SELECT CASE WHEN {live_talk_sql("$1")} THEN 'live_talk' WHEN EXISTS(
                     SELECT 1 FROM vm_idle_access_leases a
                     WHERE a.owner_kind='job' AND a.owner_id=$1
                       AND a.closed_at IS NULL AND a.expires_at>clock_timestamp()

@@ -38,7 +38,6 @@ from tests.test_session_delete_leaves_a_found_disk_real_postgres import (
     db,  # noqa: F401
     no_wait,  # noqa: F401
 )
-from tests.test_session_vm_never_made_real_postgres import CREATED_BY
 from tests.test_used_vm_disk_not_replaced_real_postgres import Cluster
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
     _schema_applied,  # noqa: F401
@@ -78,7 +77,7 @@ class KubeVirt(Cluster):
         vm = super().create_namespaced_custom_object(plural=plural, body=body, **kwargs)
         if plural != "virtualmachines":
             return vm
-        name, uid = vm["metadata"]["name"], vm["metadata"]["uid"]
+        name = vm["metadata"]["name"]
         machine = self.put("virtualmachineinstances", name)
         launcher = self.put(
             "pod",
@@ -86,21 +85,19 @@ class KubeVirt(Cluster):
             owned_by=("VirtualMachineInstance", machine["metadata"]["uid"]),
         )
         launcher["spec"]["nodeName"] = "node-a"
-        (template,) = vm["spec"]["dataVolumeTemplates"]
-        disk = template["metadata"]["name"]
-        volume = self.put("datavolumes", disk, owned_by=("VirtualMachine", uid))
-        volume["metadata"]["labels"] = {
-            **template["metadata"]["labels"],
-            CREATED_BY: uid,
-        }
+        return vm
+
+    def make_its_disks(self, vm, spec):
+        disk = f"{vm['name']}-rootdisk"
+        claim = self.objects.get(("pvc", disk))
+        super().make_its_disks(vm, spec)
+        volume = self.objects["datavolumes", disk]
         volume["status"]["phase"] = "Succeeded"
-        if claim := self.objects.get(("pvc", disk)):
+        if claim:
             # CDI gives a claim that it finds to the DataVolume of its name.
             (owner,) = claim["metadata"]["ownerReferences"]
             owner["uid"] = volume["metadata"]["uid"]
-        else:
-            self.make_claim(volume)
-        return vm
+            self.objects["pvc", disk] = claim
 
 
 class Default(Home):

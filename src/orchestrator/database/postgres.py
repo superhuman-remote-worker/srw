@@ -309,6 +309,7 @@ from orchestrator.services.job_workspace_restore_record import (
 )
 from orchestrator.services.workspace_access_leases import live_access_lease_sql
 from orchestrator.services.workspace_sleep_gate import (
+    live_talk_holds_on_conn,
     shared_child_exists_on_conn,
     unfinished_execution_work_on_conn,
 )
@@ -606,7 +607,8 @@ _KEEPS_A_WANTED_VM_SQL = (
 #: ``public_vm_delete``: a person deletes the disk. No other VM can take it, so the
 #: Job cannot go on before that delete is repeated and done, also one that waits.
 #: The others: the Job ended while its VM was replaced. The VM may still run, and
-#: the reaper finishes it by the record that a Resume would drop.
+#: the reaper finishes it by the record that a Resume would drop. Also of a Job that
+#: waits, when an older version has dropped that record: no next VM can start before.
 _RESUME_WAITS_FOR_CLEANUPS = (
     "public_vm_delete",
     "dispatcher_vm_recycle",
@@ -620,7 +622,8 @@ _ENDED_JOB_VM_CLEANUP_OPEN_SQL = (
     "WHERE vm_cleanup.owner_kind='job' AND vm_cleanup.owner_id=jobs.id "
     f"AND vm_cleanup.source IN ({', '.join(map(repr, _RESUME_WAITS_FOR_CLEANUPS))}) "
     "AND (vm_cleanup.source='public_vm_delete' "
-    "OR jobs.status::text IN ('completed', 'failed', 'cancelled')) "
+    "OR jobs.status::text IN ('completed', 'failed', 'cancelled') "
+    "OR jobs.context->'vm'->>'provision_generation' IS NULL) "
     "AND vm_cleanup.parent_admission_id IS NULL "
     "AND vm_cleanup.completed_at IS NULL) "
     f"OR ({WORKS_IN_A_VM_SQL} AND {CANCELLED_AGENT_WORKS_SQL}))"
@@ -6007,7 +6010,6 @@ class PostgresDB:
             job_id,
         )
         packets: list[dict[str, Any]] = []
-        physical_identities: set[tuple[UUID, UUID]] = set()
         for retry in retries:
             raw = await conn.fetchval(
                 "SELECT vm_job_terminal_packet_evidence($1)",
@@ -6037,13 +6039,12 @@ class PostgresDB:
                     raise JobVMAuditNotReady(
                         "VM Job physical packet VM identity changed"
                     )
-                physical_identities.add((retry["provision_generation"], vm_uid))
 
         if without_charge is None and (prepared_stateless or not stateless):
             from orchestrator.services.vm_idle_access import VMIdleAccessStore
 
             if not await VMIdleAccessStore.close_expired_job_access_on_conn(
-                conn, job_id, physical_identities=physical_identities
+                conn, job_id
             ):
                 raise JobVMAuditNotReady("VM Job cleanup or access remains open")
         # This strict predicate remains the final access gate for all callers.
@@ -15768,8 +15769,8 @@ class PostgresDB:
             )
 
     async def ended_job_vm_cleanup_open(self, job_id: str) -> bool:
-        """Whether a clean-up of this ended Job's VM or disk is still open, or a
-        person's delete of the disk of one that waits.
+        """Whether a clean-up of this ended Job's VM or disk is still open, or one of a
+        Job that waits: a person's delete of its disk, or of a VM it has no record of.
 
         Then its Resume is refused, see ``_RESUME_WAITS_FOR_CLEANUPS``.
         """
@@ -24518,8 +24519,9 @@ class PostgresDB:
 
         ``require_idle_owner`` is a cleanup nobody asked for (the reaper's, and
         that settle).  When the job works or will without a person
-        (``automatic_cleanup_refuses``), or a child that is not finished runs
-        on its Pod, it is refused; only an earlier intent of it is replayed.
+        (``automatic_cleanup_refuses``), somebody talks to it, or a child that
+        is not finished runs on its Pod, it is refused; only an earlier intent
+        of it is replayed.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -24849,15 +24851,19 @@ class PostgresDB:
                         return None
 
                 if require_idle_owner and owner is not None and not stale_predecessor:
-                    # The child in a statement of its own after the row lock:
-                    # the reaper asked for one only when it listed the Pods.
-                    if automatic_cleanup_refuses(
-                        status=str(owner["owner_status"]),
-                        assigned_agent_id=owner["assigned_agent_id"],
-                        freeze_data=owner["freeze_data"],
-                        context=state,
-                    ) or await shared_child_exists_on_conn(
-                        conn, job_id=owner_uuid, context=state
+                    # The child and the talk in statements of their own after
+                    # the row lock: the reaper asked only when it listed the Pods.
+                    if (
+                        automatic_cleanup_refuses(
+                            status=str(owner["owner_status"]),
+                            assigned_agent_id=owner["assigned_agent_id"],
+                            freeze_data=owner["freeze_data"],
+                            context=state,
+                        )
+                        or await shared_child_exists_on_conn(
+                            conn, job_id=owner_uuid, context=state
+                        )
+                        or await live_talk_holds_on_conn(conn, job_id=owner_uuid)
                     ):
                         # Only replay an exact committed intent. A stale idle
                         # selection cannot fence restore work, cancel creation,
@@ -31217,10 +31223,20 @@ class PostgresDB:
         (migration 0529). False, changing nothing, unless the row is the same
         open pinned life, its marker is still that legacy shape for that
         generation, the receipt exists, and no VM ledger names the thread: any
-        of those is VM authority this proof does not cover.
+        of those is VM authority this proof does not cover. What the proof itself
+        leaves behind is not: its own finished clean-up, the controller's part of
+        that (before the proof had an admission it stood alone), and the disk that
+        the failed creation had reserved and gave up.
         """
 
-        from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
+        from orchestrator.services.vm_thread_legacy_absence import (
+            LEGACY_VM_ABSENCE_CLEANUP_SOURCE,
+        )
+        from shared.pinned_vm_creation_retirement import (
+            CREATION_SOURCES,
+            RESERVATION_ABANDONED,
+            legacy_failed_vm_generation,
+        )
 
         try:
             parsed_thread = UUID(str(thread_id))
@@ -31285,8 +31301,13 @@ class PostgresDB:
                     "OR EXISTS (SELECT 1 FROM vm_resource_thread_cleanup_authorities a "
                     "    WHERE a.thread_id=$1) "
                     "OR EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions a "
-                    "    WHERE a.owner_kind='thread' AND a.owner_id=$1)",
+                    "    WHERE a.owner_kind='thread' AND a.owner_id=$1 "
+                    "    AND NOT (a.completed_at IS NOT NULL AND (a.source=ANY($2::text[]) "
+                    "        OR a.outcome=$3 AND a.source=ANY($4::text[]))))",
                     parsed_thread,
+                    [LEGACY_VM_ABSENCE_CLEANUP_SOURCE, "controller_rootdisk_delete"],
+                    RESERVATION_ABANDONED,
+                    list(CREATION_SOURCES),
                 ):
                     return False
                 metadata["vm_legacy_absence"] = {

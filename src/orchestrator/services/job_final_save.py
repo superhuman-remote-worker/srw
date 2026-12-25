@@ -50,6 +50,9 @@ from orchestrator.services.job_vm_final_save import (
     writers_digest,
 )
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
+from orchestrator.services.job_workspace_restore_record import (
+    end_wait_for_last_volume_on_conn,
+)
 from orchestrator.services.snapshot_service import (
     STORE_WRITE_PROBE_KEY,
     CaptureReport,
@@ -703,11 +706,15 @@ async def drop_final_save(
     pool: Any, *, job_id: str, pvc_uid: str | None = None, only_ended: bool = False
 ) -> bool:
     """Remove the record, or only one of the claim ``pvc_uid``: that claim is
-    gone. ``only_ended``: not when the Job goes on. False when nothing went."""
-    async with pool.acquire() as conn:
-        return await drop_final_save_on_conn(
+    gone, and no new workspace of the Job waits for it any more. ``only_ended``:
+    not when the Job goes on. False when nothing went."""
+    async with pool.acquire() as conn, conn.transaction():
+        dropped = await drop_final_save_on_conn(
             conn, job_id=job_id, pvc_uid=pvc_uid, only_ended=only_ended
         )
+        if dropped:
+            await end_wait_for_last_volume_on_conn(conn, job_id=job_id)
+        return dropped
 
 
 async def last_pod_on_claim(pool: Any, *, job_id: str, pvc_uid: str) -> str | None:
@@ -1049,6 +1056,9 @@ class JobFinalSaveService:
         )
         if state == "unknown":
             return _NotSaved("its volume could not be read")
+        if (state, there) == ("deleting", save.pvc_uid):
+            # Not gone yet: a job that is resumed now must not start on it.
+            return _NotSaved("its volume is being deleted")
         if state != "present" or there != save.pvc_uid:
             return _VOLUME_IS_GONE
         if (save.over_limit_bytes or 0) >= _snapshot_archive_max_bytes():

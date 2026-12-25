@@ -29,6 +29,7 @@ from orchestrator.services.container_provisioner import (
     STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER,
     ContainerProvisioner,
 )
+from orchestrator.services.job_final_save import final_save_from_context
 from orchestrator.services.sandbox_workspace_settings import SandboxSettings
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from tests import _b09_control_seams as control_seams
@@ -544,13 +545,36 @@ async def test_interrupted_creation_without_terminal_intent_keeps_legacy_handoff
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unsafe", ["kept-volume", "ran-container", "no-finalizer"])
+async def test_cancel_of_an_interrupted_start_on_a_kept_volume_keeps_the_volume(
+    db, monkeypatch
+):
+    """Only the start ends. What is on the volume is not proven to be saved, so it
+    stays, and its save is due."""
+    job, owner, cluster, p, runtime_uid = await _interrupted_pull(
+        db, monkeypatch, kept_volume=True
+    )
+    p._snapshot_service = SimpleNamespace(is_available=True)
+    kept = cluster.objects["pvc"].metadata.uid
+    assert await db.cancel_job(str(job))
+
+    counts = await p.reconcile_pending_workspace_cleanup_intents(limit=25)
+    assert counts == {"settled": 1, "superseded": 0, "retryable": 0}
+    assert await _open_authority(db, job) == {"reservations": 0, "intents": 0}
+    assert set(cluster.objects) == {"pvc"}
+    assert cluster.objects["pvc"].metadata.uid == kept
+    assert cluster.objects["pvc"].metadata.deletion_timestamp is None
+    save = final_save_from_context(
+        await db.fetchval("SELECT context FROM jobs WHERE id=$1", job)
+    )
+    assert (save.state, save.pvc_uid) == ("due", kept)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsafe", ["ran-container", "no-finalizer"])
 async def test_interrupted_pull_reuse_keeps_unproven_data_and_runtime_held(
     db, monkeypatch, unsafe
 ):
-    job, owner, cluster, p, runtime_uid = await _interrupted_pull(
-        db, monkeypatch, kept_volume=unsafe == "kept-volume"
-    )
+    job, owner, cluster, p, runtime_uid = await _interrupted_pull(db, monkeypatch)
     if unsafe == "ran-container":
         cluster.objects["pod"].status.container_statuses[0].restart_count = 1
     elif unsafe == "no-finalizer":

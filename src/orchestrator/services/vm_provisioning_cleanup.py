@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -69,13 +70,14 @@ DISK_IS_BEING_DELETED = {
     "code": "job_disk_being_deleted",
     "message": "The disk of this job is being deleted. Delete the job again to finish.",
 }
-#: The same when no Delete can finish that any more
-#: (``job_delete_check.DELETE_VM_LEFT_SQL``).
+#: The same when no Delete of the Job can finish that any more, only a second one of
+#: the VM (``job_delete_check.DELETE_VM_LEFT_SQL``).
 DISK_DELETE_LEFT_OPEN = {
     "code": "job_disk_delete_left_open",
-    "message": "The job was not resumed: the delete of its VM is not finished, and "
-    "this version of SRW cannot finish it. The job is unchanged. Try again after an "
-    "update of SRW.",
+    "message": "The job was not resumed: the delete of its VM is not finished. The "
+    "job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then resume the "
+    "job. If the VM does not answer, this version of SRW cannot finish that: try again "
+    "after an update of SRW.",
 }
 #: Those of them that no hold comes with. They end when the Job is cancelled.
 WHILE_THE_VM_IS_REPLACED = (
@@ -102,11 +104,59 @@ VM_CLEANUP_IS_OPEN = (
     "SRW is still stopping the VM that this job had. Try again in a few minutes. If "
     "this lasts, an operator has to look at it."
 )
+#: The same when SRW does not stop it any more: an older version put its record aside
+#: before its delete was sent, or after that was refused.
+OLD_VM_IS_LEFT = {
+    "code": "job_old_vm_left",
+    "message": "An operator has to delete the old VM of this job; then Resume works.",
+}
 
 
 def silent_vm_text(provisioner: Any) -> str:
     """What the page says about a VM whose replacement starts now."""
     return VM_IS_REPLACED if provisioner.mode == "same-cluster" else VM_IS_ASKED_AGAIN
+
+
+#: Why a resumed Job gets no next VM.
+VM_DISK_IS_UNPROVEN = (
+    "This job can't start: SRW can't confirm whether the disk of its last VM was kept "
+    "or deleted. An operator has to look at it."
+)
+#: A clean-up that is only late is over by then.
+_UNPROVEN_FOR_S = 600
+
+
+async def tell_disk_is_unproven(db: Any, job: Mapping[str, Any], reason: str) -> None:
+    """The Job's next VM was refused because of its last disk, and every pass is
+    refused the same way. After a while the page and the log say it, once.
+    """
+    job_id, since = str(job["id"]), job.get("updated_at")
+    if (
+        job.get("error_message") != VM_DISK_IS_UNPROVEN
+        and since is not None
+        and time.time() - since.timestamp() >= _UNPROVEN_FOR_S
+        and await db.update_job_status(
+            job_id,
+            error_message=VM_DISK_IS_UNPROVEN,
+            expected_status=str(job.get("status")),
+        )
+    ):
+        logger.warning(
+            "Job %s gets no VM: nothing proves whether the disk of its last one, "
+            "agent-vm-%s-rootdisk, was kept or deleted (%s). An operator has to look "
+            "at it",
+            job_id,
+            job_id,
+            reason,
+        )
+
+
+async def disk_is_proven_now(db: Any, job: Mapping[str, Any]) -> None:
+    """The Job gets its next VM, so the page no longer says that it can't start."""
+    if job.get("error_message") == VM_DISK_IS_UNPROVEN:
+        await db.update_job_status(
+            str(job["id"]), error_message="", expected_status=str(job.get("status"))
+        )
 
 
 async def job_waits_for_its_old_vm(
@@ -152,8 +202,13 @@ async def open_cleanup_text(db: Any, job_id: str) -> str | dict[str, str]:
     context = (await db.get_job(job_id) or {}).get("context") or {}
     if isinstance(context, str):
         context = json.loads(context)
-    vm = context.get("vm") or context.get("last_vm") or {}
-    result = vm.get("retirement_last_result")
+    vm, last_vm = context.get("vm") or {}, context.get("last_vm") or {}
+    if not vm.get("provision_generation") and last_vm.get("status") in {
+        "retiring_process_zero",
+        "delete_failed",
+    }:
+        return OLD_VM_IS_LEFT
+    result = (vm or last_vm).get("retirement_last_result")
     return _TEXT_OF_RESULT.get(result) or (
         VM_DISK_STAYS if result == DISK_STAYS_KEY else VM_CLEANUP_IS_OPEN
     )

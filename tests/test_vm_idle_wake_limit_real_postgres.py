@@ -1917,6 +1917,13 @@ async def test_every_refusal_has_a_reason_before_a_job_falls_asleep(
                 """'{"inherits_parent_workspace": true}')"""
             },
         ),
+        "a live talk": (
+            "live_talk",
+            {
+                "sql": "INSERT INTO live_sessions(provider_session_id,origin,status,"
+                f"job_id) VALUES('call','api','ringing','{owner}')"
+            },
+        ),
         "a finish under way": (
             "completion_pending",
             {

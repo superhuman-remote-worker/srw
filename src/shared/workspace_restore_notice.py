@@ -52,20 +52,29 @@ VOLUME_NOTICE = (
 
 GIT_NOTICE = (
     "Your workspace was rebuilt from the Git repository. Files that were "
-    "committed and pushed are back. Files that were never committed, "
+    "committed and pushed are back. Files that were never pushed, "
     "processes, shell tabs and installed packages are gone. Start again what "
     "you still need."
 )
 
+#: Follows :data:`GIT_NOTICE` when the files of the old workspace were saved.
+SAVED_COPY_NOTICE = (
+    " A saved copy of the old files is in the snapshot store. It was not put "
+    "back, and you cannot read it. Say so if you miss a file."
+)
 
-def workspace_notice(restore: dict | None) -> tuple[str, str] | None:
+
+def workspace_notice(
+    restore: dict | None, *, saved_copy: bool = False
+) -> tuple[str, str] | None:
     """``(notice_id, text)`` of the pending notice, or None.
 
     None unless ``restore["notice_pending"] is True`` and
     ``restore["notice_id"]`` is a non-empty string. The text is
     :data:`KEPT_NOTICE` for ``source == "kept"``, :data:`GIT_NOTICE` for
-    ``source == "git"``, :data:`VOLUME_NOTICE` for ``source == "volume"``,
-    else :data:`RESTORED_NOTICE`.
+    ``source == "git"`` (with ``saved_copy`` followed by
+    :data:`SAVED_COPY_NOTICE`), :data:`VOLUME_NOTICE` for ``source ==
+    "volume"``, else :data:`RESTORED_NOTICE`.
     """
     if not isinstance(restore, dict) or restore.get("notice_pending") is not True:
         return None
@@ -76,7 +85,7 @@ def workspace_notice(restore: dict | None) -> tuple[str, str] | None:
     if source == "kept":
         text = KEPT_NOTICE
     elif source == "git":
-        text = GIT_NOTICE
+        text = GIT_NOTICE + (SAVED_COPY_NOTICE if saved_copy else "")
     elif source == "volume":
         text = VOLUME_NOTICE
     else:
@@ -91,6 +100,7 @@ __all__ = [
     "NOTICE_ID_KEY",
     "NOTICE_TEXT_KEY",
     "RESTORED_NOTICE",
+    "SAVED_COPY_NOTICE",
     "VOLUME_NOTICE",
     "workspace_notice",
 ]

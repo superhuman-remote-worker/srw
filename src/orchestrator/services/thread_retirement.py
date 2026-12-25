@@ -89,8 +89,8 @@ from orchestrator.services.job_vm_final_save import (
     say_that_a_disk_is_left,
 )
 from orchestrator.services.job_delete_check import (
+    first_vm_is_given_up,
     has_no_charge,
-    vm_in_use,
     vm_was_never_sent_for,
 )
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
@@ -4064,7 +4064,7 @@ async def _release_job_vm(
                 postgres_db, entity_id, generation
             ):
                 # The next pass over the waiting creations gives it up.
-                raise vm_in_use("its first VM is not given up yet") from exc
+                raise first_vm_is_given_up() from exc
             raise
         never_issued_terminal = True
         actions.append("never-issued vm generation settled")

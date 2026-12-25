@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from orchestrator.services.vm_creation_retry_store import (
     disk_is_gone,
     ended_without_a_record,
+    LastVMUnproven,
     VMCreationRetryConflict,
     VMCreationRetryStore,
     _json,
@@ -345,7 +346,10 @@ class VMCreationPreflightStore:
                 "predecessor_evidence": evidence,
                 "predecessor_cleanup_admission_id": str(cleanup_id),
             }
-        return await self._own_predecessor(conn, job, old)
+        try:
+            return await self._own_predecessor(conn, job, old)
+        except VMCreationRetryConflict as refused:
+            raise LastVMUnproven(refused.reason) from refused
 
     async def _own_predecessor(self, conn, job, old):
         if not old:

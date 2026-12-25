@@ -21,6 +21,7 @@ from shared.workspace_restore_notice import (
     GIT_NOTICE,
     KEPT_NOTICE,
     RESTORED_NOTICE,
+    SAVED_COPY_NOTICE,
     VOLUME_NOTICE,
     workspace_notice,
 )
@@ -98,7 +99,7 @@ def test_a_notice_without_a_source_is_the_restored_one():
 def test_the_git_notice_text():
     assert GIT_NOTICE == (
         "Your workspace was rebuilt from the Git repository. Files that were "
-        "committed and pushed are back. Files that were never committed, "
+        "committed and pushed are back. Files that were never pushed, "
         "processes, shell tabs and installed packages are gone. Start again "
         "what you still need."
     )
@@ -117,6 +118,48 @@ def test_the_git_notice_text():
         "workspace_notice": GIT_NOTICE,
         "workspace_notice_id": NOTICE_ID,
     }
+
+
+@pytest.mark.parametrize(
+    ("restore", "snapshot", "said"),
+    [
+        ({}, {}, True),
+        # The one that the Job saved since then is of the new workspace.
+        ({}, {"created_at": "2026-12-24T10:00:01+00:00"}, False),
+        ({}, {"status": "failed"}, False),
+        ({}, {"source_type": "container"}, False),
+        ({}, {"created_at": None}, False),
+        ({}, None, False),
+        # A container Job, and a workspace that did not come from Git.
+        ({"disk": None}, {}, False),
+        ({"source": "volume"}, {}, False),
+    ],
+)
+def test_the_git_notice_of_a_vm_names_the_saved_copy(restore, snapshot, said):
+    context = {
+        "workspace_restore": {
+            "source": "git",
+            "disk": "d7a5c0de-0000-4000-8000-000000000001",
+            "restored_at": "2026-12-24T10:00:00+00:00",
+            "notice_pending": True,
+            "notice_id": NOTICE_ID,
+        }
+        | restore,
+        "snapshot": None
+        if snapshot is None
+        else {
+            "status": "available",
+            "source_type": "vm",
+            "created_at": "2026-12-24T09:00:00+00:00",
+        }
+        | snapshot,
+    }
+
+    text = pending_notice_fields(context)["workspace_notice"]
+
+    assert text.endswith(SAVED_COPY_NOTICE) is said
+    if restore.get("source") != "volume":
+        assert text == GIT_NOTICE + SAVED_COPY_NOTICE * said
 
 
 def test_pending_notice_fields_are_the_two_keys_an_agent_reads():

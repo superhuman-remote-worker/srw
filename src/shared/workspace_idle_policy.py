@@ -156,6 +156,7 @@ def evaluate_idle(
     restore_hold=False,
     last_access_at=None,
     completion_hold=False,
+    talk_hold=False,
     dependent_hold=False,
 ):
     """Expiry removes a policy veto; subsequent physical proof is still required.
@@ -163,8 +164,8 @@ def evaluate_idle(
     The wait runs from the episode's start or, when that is later, from
     ``last_access_at``: the last time a person was connected, or the expiry of
     a connection that is still open. ``completion_hold`` is unfinished
-    execution work of the owner itself, ``dependent_hold`` somebody else who
-    needs this runtime.
+    execution work of the owner itself, ``talk_hold`` a live talk with it,
+    ``dependent_hold`` somebody else who needs this runtime.
     """
     try:
         _time(now)
@@ -182,6 +183,7 @@ def evaluate_idle(
                 cleanup_hold,
                 restore_hold,
                 completion_hold,
+                talk_hold,
                 dependent_hold,
             )
         ):
@@ -229,6 +231,7 @@ def evaluate_idle(
             ("cleanup_hold", cleanup_hold),
             ("restore_hold", restore_hold),
             ("completion_hold", completion_hold),
+            ("talk_hold", talk_hold),
             ("dependent_hold", dependent_hold),
         ):
             if held:

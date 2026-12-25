@@ -328,7 +328,7 @@ describe('workspace rebuilt from Git', () => {
   afterEach(() => TestBed.resetTestingModule());
 
   // The panel reads the list row, which says where the workspace came from.
-  function renderRestored(job: Partial<JobSummary>): HTMLElement {
+  function renderRestored(job: Partial<JobSummary>, detail: Partial<Job> | null = null): HTMLElement {
     TestBed.configureTestingModule({
       imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
         langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
@@ -345,7 +345,9 @@ describe('workspace rebuilt from Git', () => {
       workspace_contract: {assigned_backend: 'sandbox', state: 'waiting'},
       ...job,
     } as JobSummary)});
-    Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+    Object.defineProperty(fixture.componentInstance, 'data', {
+      value: signal(detail && {loading: false, detail: {id: 'job-rebuilt', ...job, ...detail}}),
+    });
     fixture.detectChanges();
     return fixture.nativeElement as HTMLElement;
   }
@@ -359,7 +361,7 @@ describe('workspace rebuilt from Git', () => {
       workspace_restored_at: '2026-12-07T10:00:00Z',
     }));
     expect(text).toContain('Workspace rebuilt from Git on');
-    expect(text).toContain('Files that were never committed were not kept.');
+    expect(text).toContain('Files that were never pushed were not kept.');
     const time = formatDate('2026-12-07T10:00:00Z', 'short', 'en-US').replace(/\s+/g, ' ');
     expect(text).toContain(`Workspace rebuilt from Git on ${time}.`);
   });
@@ -370,6 +372,22 @@ describe('workspace rebuilt from Git', () => {
     expect(Array.from(spans).map(textOf)).toEqual(['Files kept until', 'Mar 23, 2027']);
     TestBed.resetTestingModule();
     expect(fact(renderRestored({snapshot_kept_until: null}))).toBeUndefined();
+  it.each([
+    ['the files of the VM before', {}, true],
+    ['a save that came later', {created_at: '2026-12-07T11:00:00Z'}, false],
+    ['a save that failed', {status: 'failed'}, false],
+    ['the files of a container', {source_type: 'container'}, false],
+    ['no time', {created_at: undefined}, false],
+  ])('says whether the old files were saved: %s', (_what, snapshot, said) => {
+    const text = textOf(renderRestored({
+      workspace_restored_from: 'git',
+      workspace_restored_at: '2026-12-07T10:00:00Z',
+    }, {context: {snapshot: {
+      status: 'available', source_type: 'vm', created_at: '2026-12-07T09:00:00Z', ...snapshot,
+    }}} as Partial<Job>));
+    expect(text).toContain('Workspace rebuilt from Git on');
+    expect(text.includes('A saved copy of the old files is in the snapshot store. It was not put back.'))
+      .toBe(said);
   });
 
   it('shows nothing for a snapshot restore', () => {
@@ -378,7 +396,7 @@ describe('workspace rebuilt from Git', () => {
       workspace_restored_at: '2026-12-07T10:00:00Z',
     }));
     expect(text).not.toContain('Workspace rebuilt from Git on');
-    expect(text).not.toContain('Files that were never committed were not kept.');
+    expect(text).not.toContain('Files that were never pushed were not kept.');
   });
 
   it('shows the line beside the lifecycle block, not inside it', () => {

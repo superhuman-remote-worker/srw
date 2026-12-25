@@ -14,7 +14,11 @@ from uuid import uuid4
 
 import pytest
 
-from orchestrator.services.lifecycle import Instance, WorkspaceInstanceManager
+from orchestrator.services.lifecycle import (
+    Instance,
+    VMInstanceManager,
+    WorkspaceInstanceManager,
+)
 from shared.workspace_idle_policy import RuntimeIdentity
 from shared.workspace_idle_store import apply_idle_transition_on_conn
 from tests.test_container_idle_wait_real_postgres import (
@@ -254,6 +258,86 @@ async def test_the_reaper_guard_sees_a_child_that_inherits_the_workspace(db, pod
     for finished in ("completed", "failed", "cancelled"):
         await set_status(db, child, finished)
         assert await guard(str(parent), pod_name) is False
+
+
+@pytest.mark.asyncio
+async def test_the_reaper_guard_sees_a_live_talk(db):
+    from tests.test_container_idle_release_store_real_postgres import (
+        add_talk,
+        end_talks,
+    )
+
+    job_id = await insert_job(db, status="pending_review")
+    guard = manager(db)._live_talk_holds
+    assert await guard(str(job_id)) is False
+
+    await add_talk(db, job_id, "active", accepted=0)
+    assert await guard(str(job_id)) is True
+    await set_status(db, job_id, "cancelled")
+    assert await guard(str(job_id)) is False
+
+    await set_status(db, job_id, "pending_review")
+    await end_talks(db, job_id)
+    assert await guard(str(job_id)) is False
+    # What cannot be read keeps the Pod.
+    assert await guard("no-job-id") is True
+
+
+@pytest.mark.asyncio
+async def test_the_reaper_leaves_a_waiting_job_somebody_talks_to(db):
+    from tests.test_container_idle_release_store_real_postgres import (
+        add_talk,
+        end_talks,
+    )
+
+    job_id = await insert_job(db, status="pending_review")
+    pod = MagicMock()
+    pod.metadata.name = POD_NAME
+    pod.metadata.labels = {"srw/job-id": str(job_id)}
+    pod.metadata.uid = str(uuid4())
+    pod.status.phase = "Running"
+    provisioner = MagicMock(_k8s_available=True)
+    provisioner._core_api.list_namespaced_pod.return_value.items = [pod]
+    containers = WorkspaceInstanceManager(provisioner, None, None, db)
+
+    async def reapable():
+        [inst] = await containers.list_instances()
+        return await containers.is_reapable(inst)
+
+    assert await reapable() is True
+    await add_talk(db, job_id, "active", accepted=0)
+    assert await reapable() is False
+    await end_talks(db, job_id)
+    assert await reapable() is True
+
+
+@pytest.mark.asyncio
+async def test_the_vm_reaper_leaves_a_waiting_job_somebody_talks_to(db):
+    from tests.test_container_idle_release_store_real_postgres import (
+        add_talk,
+        end_talks,
+    )
+
+    job_id = await insert_job(
+        db,
+        status="pending_review",
+        context={"vm": {"vm_name": "vm-of-a-call", "status": "ready"}},
+    )
+    vms = VMInstanceManager(None, None, None, db)
+
+    async def reapable():
+        [inst] = [vms._row_to_instance(row) for row in await vms._fetch_vm_rows()]
+        return await vms.is_reapable(inst)
+
+    assert await reapable() is True
+    await add_talk(db, job_id, "active", accepted=0)
+    assert await reapable() is False
+    # The end of a job does not wait for the end of its talk.
+    await set_status(db, job_id, "completed")
+    assert await reapable() is True
+    await set_status(db, job_id, "pending_review")
+    await end_talks(db, job_id)
+    assert await reapable() is True
 
 
 @pytest.mark.asyncio

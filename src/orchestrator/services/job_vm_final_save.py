@@ -251,22 +251,24 @@ def unsaved_reported(claim: str | None) -> dict[str, Any]:
     return {"unsaved_reported": claim or "none"}
 
 
+def _saved_long_ago(context: Mapping[str, Any]) -> bool:
+    """Whether the save that the mark names is older than :data:`STORE_SILENT_S`."""
+    began_at = _object(_object(context.get("vm")).get(FINAL_SAVE_KEY)).get("began_at")
+    return bool(began_at) and time.time() - began_at >= STORE_SILENT_S
+
+
 async def _report_silent_store(
-    db: Any, job_id: str, generation: str, context: Mapping[str, Any]
+    db: Any, job_id: str, generation: str, context: Mapping[str, Any], why: str
 ) -> None:
-    """One WARNING when the store does not answer for a save of an hour ago."""
-    vm = _object(context.get("vm"))
-    now = time.time()
-    began_at = _object(vm.get(FINAL_SAVE_KEY)).get("began_at") or now
-    if now - began_at < STORE_SILENT_S or _of_this_end(
-        context, vm.get("store_silent_reported")
-    ):
+    """One WARNING when the store does not confirm a save of an hour ago."""
+    reported = _object(context.get("vm")).get("store_silent_reported")
+    if not _saved_long_ago(context) or _of_this_end(context, reported):
         return
     logger.warning(
         "VM or disk of ended job %s stays: its files were saved more than an hour "
-        "ago, and the snapshot store does not say whether it has them. It is asked "
-        "again",
+        "ago, and the snapshot store %s",
         job_id,
+        why,
     )
     await db.merge_vm_context_if_provision_generation(
         job_id, generation, {"store_silent_reported": claim_digest(context) or "none"}
@@ -471,7 +473,9 @@ async def save_is_there(
     goes: the VM is not saved. If so, no try counts any more.
 
     For whoever is about to delete the disk, because afterwards that archive is
-    all there is. Raises when the store gives no clear answer.
+    all there is. Raises when the store gives no clear answer, and when it has the
+    archive but makes no copy of it: a kept disk without a VM can never be saved
+    again. A VM can, so after an hour without a copy that is a failed save.
     """
     job = await db.get_job(job_id)
     context = _object((job or {}).get("context"))
@@ -484,18 +488,25 @@ async def save_is_there(
             job_id, size=snapshot.get("size_compressed_bytes")
         )
     except Exception:
-        await _report_silent_store(db, job_id, generation, context)
+        why = "does not say whether it has them. It is asked again"
+        await _report_silent_store(db, job_id, generation, context, why)
         raise
-    if stored and await snapshots.keep_archive_of_volume(
-        job_id,
-        str(vm.get("rootdisk_pvc_uid") or generation),
-        checksum_sha256=str(snapshot.get("checksum_sha256")),
-    ):
-        if vm.get("snapshot_attempts"):
-            await db.merge_vm_context_if_provision_generation(
-                job_id, generation, SAVE_CONFIRMED
-            )
-        return True
+    if stored:
+        if await snapshots.keep_archive_of_volume(
+            job_id,
+            str(vm.get("rootdisk_pvc_uid") or generation),
+            checksum_sha256=str(snapshot.get("checksum_sha256")),
+        ):
+            if vm.get("snapshot_attempts"):
+                await db.merge_vm_context_if_provision_generation(
+                    job_id, generation, SAVE_CONFIRMED
+                )
+            return True
+        without_vm = vm.get("rootdisk") == "kept" and vm.get("status") != "ready"
+        if without_vm or not _saved_long_ago(context):
+            why = "has not made the copy of them that has to stay. It is tried again"
+            await _report_silent_store(db, job_id, generation, context, why)
+            raise RuntimeError("the store has the save, and no copy that stays")
     logger.info(
         "The store does not have the save of the VM of job %s, or no copy that stays",
         job_id,

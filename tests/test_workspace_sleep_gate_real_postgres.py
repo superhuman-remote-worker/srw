@@ -17,6 +17,7 @@ from orchestrator.services.container_idle_release_store import (
     IdleReleaseRecord,
     record_idle_release,
 )
+from orchestrator.services.live.store import LiveSessionStore
 from orchestrator.services.workspace_access_leases import (
     AccessState,
     acquire_access_lease,
@@ -28,6 +29,7 @@ from tests.test_container_idle_release_store_real_postgres import (
     OPEN_WORK,
     WORK_NAMES,
     add_command,
+    add_talk,
     entered_job,
     insert_job,
     open_lease,
@@ -190,6 +192,12 @@ def _open_work(kind):
     return prepare
 
 
+async def _in_a_live_talk(db):
+    job_id = await long_waiting_job(db)
+    await add_talk(db, job_id, "active", accepted=0)
+    return job_id
+
+
 async def _shared_child(db):
     job_id = await long_waiting_job(db)
     await insert_job(db, parent_id=job_id, context=INHERITS)
@@ -261,6 +269,7 @@ ANSWERS = {
         )
         for kind in OPEN_WORK
     },
+    "in_a_live_talk": (_in_a_live_talk, "live_talk", ("held", "talk_hold")),
     "shared_child": (_shared_child, "shared_child", ("held", "dependent_hold")),
     "connected": (_connected, "access_lease", ("held", "activity_lease")),
     "dropped_just_now": (_dropped_just_now, "backoff", MAY_SLEEP),
@@ -360,11 +369,12 @@ async def test_the_record_keeps_the_order_of_its_answers(db):
         ("claim", "completion_open"),
         ("child", "shared_child"),
         ("lease", "access_lease"),
+        ("talk", "live_talk"),
     ],
 )
 async def test_the_record_waits_for_what_is_just_being_written(db, writer, answer):
     """Two connections overlap: a report is accepted, a control claims the
-    job, a child is created or somebody connects, in a transaction that is
+    job, a child is created, somebody connects or calls, in a transaction that is
     still open when the release is recorded. The record waits for the job's
     row, sees what was committed, and is refused."""
     job_id = await long_waiting_job(db)
@@ -390,6 +400,9 @@ async def test_the_record_waits_for_what_is_just_being_written(db, writer, answe
             )
         elif writer == "child":
             await insert_job(conn, parent_id=job_id, context=INHERITS)
+        elif writer == "talk":
+            talk = await add_talk(conn, None, "ringing")
+            assert await LiveSessionStore(None).bind_job(conn, talk, job_id)
         else:
             await acquire_access_lease(
                 pool,
@@ -437,6 +450,80 @@ async def test_the_facts_of_a_waiting_job(db):
         False,
         False,
     )
+
+
+def _limit(value):
+    return {"limits": {"max_duration_s": value}}
+
+
+#: The row of a live talk, and whether it holds its job. A row whose end nobody
+#: wrote stops to count: 120 seconds after the call came in, or 120 seconds
+#: after the longest talk its line allows (900 seconds when that is not known),
+#: which starts at most 120 seconds after the call came in.
+TALKS = {
+    "ringing": (("ringing", {"began": 110}), True),
+    "ringing for too long": (("ringing", {"began": 121}), False),
+    "active": (("active", {"began": 1015, "accepted": 1010}), True),
+    # The pod of the line writes the start by its own clock, which may be wrong.
+    "start ahead": (("active", {"began": 1130, "accepted": -86400}), True),
+    "start ahead, for too long": (
+        ("active", {"began": 1141, "accepted": -86400}),
+        False,
+    ),
+    "active for too long": (("active", {"accepted": 1021}), False),
+    "no start": (("active", {"began": 1010}), True),
+    "no start, for too long": (("active", {"began": 1021}), False),
+    "long line": (("active", {"accepted": 3710, "handoff": _limit(3600)}), True),
+    "long line, too long": (
+        ("active", {"accepted": 3721, "handoff": _limit(3600)}),
+        False,
+    ),
+    "short line, too long": (
+        ("active", {"accepted": 181, "handoff": _limit(60)}),
+        False,
+    ),
+    "ended": (("ended", {"accepted": 1}), False),
+    "rejected": (("rejected", {}), False),
+    "failed": (("failed", {"accepted": 1}), False),
+    # A limit that is no whole number is not known, and fails nothing.
+    **{
+        f"{handoff}, {seconds} s": (
+            ("active", {"accepted": seconds, "handoff": handoff}),
+            holds,
+        )
+        for handoff in (
+            _limit("soon"),
+            _limit("60 "),
+            _limit(900.5),
+            _limit(-5),
+            _limit(10**12),
+            _limit(None),
+            _limit({}),
+            {"limits": [3600]},
+            [],
+        )
+        for seconds, holds in ((1010, True), (1021, False))
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_a_live_talk_holds_its_job_for_a_limited_time(db):
+    job_id = await long_waiting_job(db)
+    another = await long_waiting_job(db)
+    await add_talk(db, another, "active", accepted=0)
+    await add_talk(db, None, "active", accepted=0)
+    assert (await read_facts(db, job_id)).open_work is None
+
+    held = {}
+    for name, ((status, talk), _) in TALKS.items():
+        talk_id = await add_talk(db, job_id, status, **talk)
+        held[name] = (await read_facts(db, job_id)).open_work
+        await db.execute("DELETE FROM live_sessions WHERE id=$1", talk_id)
+
+    assert held == {
+        name: "live_talk" if holds else None for name, (_, holds) in TALKS.items()
+    }
 
 
 @pytest.mark.asyncio
@@ -528,6 +615,8 @@ def test_the_holds_are_named_in_one_order():
     assert decided(facts) == ("held", "restore_hold")
     facts = replace(facts, restore_open=False)
     assert decided(facts) == ("held", "completion_hold")
+    facts = replace(facts, open_work="live_talk")
+    assert decided(facts) == ("held", "talk_hold")
     facts = replace(facts, open_work=None)
     assert decided(facts) == ("held", "dependent_hold")
     facts = replace(facts, shared_child=False)

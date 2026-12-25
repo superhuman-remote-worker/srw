@@ -1100,17 +1100,22 @@ async def test_prepared_job_delete_closes_expired_ordinary_ide_tab_after_late_pu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("left_by", ["ssh", "sftp", "operation", "unknown"])
-async def test_prepared_job_delete_closes_whatever_expired_on_the_vm_that_is_gone(
-    db, left_by
-):
-    """No matter who opened it: there is nothing to reach any more."""
+@pytest.mark.parametrize(
+    "left_by",
+    ["ssh", "sftp", "operation", "unknown", "another_generation", "another_vm"],
+)
+async def test_prepared_job_delete_closes_whatever_expired(db, left_by):
+    """No matter who opened it, and to which VM: nobody can use it any more."""
     state = await _prepared_retained_job_for_expired_ide_delete(db)
     options = {}
     if left_by in {"ssh", "sftp"}:
         options["kind"] = left_by
     elif left_by == "operation":
         options["claimant"] = f"{state['user_id']}:operation:{uuid4()}:{uuid4()}"
+    elif left_by == "another_generation":
+        options["generation"] = uuid4()
+    elif left_by == "another_vm":
+        options["vm_uid"] = str(uuid4())
     else:
         options["claimant"] = "legacy-tab"
     await _expired_ide_tab(db, state)
@@ -1126,9 +1131,7 @@ async def test_prepared_job_delete_closes_whatever_expired_on_the_vm_that_is_gon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "blocker", ["active_ide", "active_ssh", "wrong_generation", "wrong_vm"]
-)
+@pytest.mark.parametrize("blocker", ["active_ide", "active_ssh"])
 async def test_prepared_delete_leaves_all_access_unchanged_if_any_row_is_held(
     db, blocker
 ):
@@ -1137,18 +1140,13 @@ async def test_prepared_delete_leaves_all_access_unchanged_if_any_row_is_held(
     options = {}
     if blocker == "active_ssh":
         options["kind"] = "ssh"
-    elif blocker == "wrong_generation":
-        options["generation"] = uuid4()
-    elif blocker == "wrong_vm":
-        options["vm_uid"] = str(uuid4())
     held = await _expired_ide_tab(db, state, **options)
-    if blocker in {"active_ide", "active_ssh"}:
-        await db.execute(
-            "UPDATE vm_idle_access_leases SET "
-            "expires_at=clock_timestamp()+interval '2 minutes',"
-            "max_expires_at=clock_timestamp()+interval '3 minutes' WHERE id=$1",
-            held,
-        )
+    await db.execute(
+        "UPDATE vm_idle_access_leases SET "
+        "expires_at=clock_timestamp()+interval '2 minutes',"
+        "max_expires_at=clock_timestamp()+interval '3 minutes' WHERE id=$1",
+        held,
+    )
     before = [
         dict(row)
         for row in await db.fetch(

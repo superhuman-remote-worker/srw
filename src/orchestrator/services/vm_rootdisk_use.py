@@ -160,6 +160,12 @@ def _vm(record: Mapping[str, Any]) -> dict[str, Any] | None:
     return {key: value for key, value in record.items() if key != REPLACED_VM_KEY}
 
 
+def ran_before(context: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The last VM of this Job, before its current one, that ever ran."""
+    records = ((context.get("vm") or {}).get(REPLACED_VM_KEY), context.get("last_vm"))
+    return next((r for r in records if r and r.get("vm_uid") and _ran(r)), None)
+
+
 def of_the_disk_before(*records: Mapping[str, Any] | None) -> dict[str, Any]:
     """What the record of the next VM says about the disk of the ones before."""
     told = [record for record in records if record]

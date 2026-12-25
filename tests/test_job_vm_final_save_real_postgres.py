@@ -48,6 +48,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
 from shared.vm_provisioning_phases import observe_provisioning
 from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 from tests import test_vm_resource_job_runtime_real_postgres as charged_vm
+from tests._vm_delete_audit import only_its_own_disk_went
 from tests.test_vm_job_retained_late_purge_real_postgres import _controller_scope
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
     COMMANDS,
@@ -1537,23 +1538,54 @@ async def test_the_ide_does_not_purge_an_unsaved_disk(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("keeps", [True, False])
-async def test_a_disk_goes_only_when_a_copy_of_its_archive_stays(db, keeps):
+@pytest.mark.parametrize("fails_first", [False, True])
+async def test_a_disk_goes_only_when_a_copy_of_its_archive_stays(db, fails_first):
     """The next VM of the Job starts with an empty disk, and its save replaces
-    the archive that let this disk go."""
+    the archive that let this disk go. A copy that fails once is made later, of
+    the same save."""
     owner, identity, controller = await _ended_job(db)
     _manager, reconciler, store = _start(db, controller)
-    store.keeps = keeps
 
+    if fails_first:
+        store.keeps = False
+        await _ticks(db, owner, reconciler, 3)
+        assert controller.deletes == [] and controller.vm_present
+        store.keeps = True
     await _ticks(db, owner, reconciler, 24)
 
-    if keeps:
-        assert controller.deletes == [{"purge_disk": True}]
-        assert set(store.kept) == {(identity["pvc_uid"], 1)}
-    else:
-        # As a save that fails: the VM goes in the end, and its disk stays.
-        assert controller.deletes == [{"purge_disk": False}]
-        assert controller.disk_present and len(store.saves) > 1
+    assert controller.deletes == [{"purge_disk": True}]
+    assert set(store.kept) == {(identity["pvc_uid"], 1)}
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_a_copy_that_fails_does_not_keep_a_disk_without_a_vm(
+    db, caplog, commands
+):
+    """Nobody can save it again, so the save that there is must go on counting."""
+    owner, _route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+    _manager, reconciler, store = _start(db, controller, commands=commands)
+    await reconciler.tick()
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+    await _set_status(db, owner, "cancelled")
+
+    store.keeps = False
+    with caplog.at_level(logging.WARNING):
+        await _ticks(db, owner, reconciler, 3)
+        assert _warnings(caplog, str(owner)) == []
+        mark = (await _vm(db, owner))["final_save"]
+        await _set_vm(db, owner, final_save=mark | {"began_at": time.time() - 3700})
+        await _ticks(db, owner, reconciler, 3)
+    [named] = _warnings(caplog, str(owner))
+    assert "has not made the copy" in named
+    assert controller.disk_present and store.saves == ["strict"]
+
+    store.keeps = True
+    await _ticks(db, owner, reconciler, 1)
+
+    assert not controller.disk_present and store.saves == ["strict"]
+    assert (await _vm(db, owner))["rootdisk"] is None
 
 
 def _archive(db, controller):
@@ -2626,13 +2658,17 @@ async def test_a_disk_that_a_person_deleted_is_not_called_kept(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "kept_by",
-    ["lifecycle_vm_delete", "job_workspace_suspension", "legacy_vm_recovery_release"],
+    "kept_by,refused",
+    [
+        ("lifecycle_vm_delete", False),
+        ("legacy_vm_recovery_release", False),
+        ("job_workspace_suspension", True),
+    ],
 )
-async def test_nobody_is_told_to_delete_a_job_that_delete_refuses(
-    charged_db, monkeypatch, caplog, kept_by
+async def test_only_a_job_that_delete_accepts_is_told_to_be_deleted(
+    charged_db, monkeypatch, caplog, kept_by, refused
 ):
-    """PostgreSQL does not let a Delete purge a disk that one of these kept."""
+    """PostgreSQL does not let a Delete purge a disk that a suspension kept."""
     db = charged_db
     owner, controller, reconciler, store = await _charged_job(
         db, monkeypatch, status=None
@@ -2655,12 +2691,18 @@ async def test_nobody_is_told_to_delete_a_job_that_delete_refuses(
 
     assert controller.disk_present
     [warning] = _warnings(caplog, str(owner))
-    assert "cannot be freed yet" in warning
-    assert "elete the Job" not in warning
-    with pytest.raises(HTTPException) as refused:
+    assert ("cannot be freed yet" in warning) is refused
+    assert ("elete the Job" in warning) is not refused
+    if not refused:
+        disk = controller.identity["pvc_uid"]
+        assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
+        assert not controller.disk_present
+        await only_its_own_disk_went(db, owner, disk)
+        return
+    with pytest.raises(HTTPException) as answer:
         await _delete_by_person(db, controller, owner)
-    assert refused.value.status_code == 409
-    assert refused.value.detail["code"] == "job_disk_delete_needs_update"
+    assert answer.value.status_code == 409
+    assert answer.value.detail["code"] == "job_disk_delete_needs_update"
     assert controller.disk_present
 
 

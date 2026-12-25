@@ -710,6 +710,7 @@ The lines read `Idle release of job <id>: <result> (<reason>)` and
 | `backoff` | An earlier try failed; the next one comes a wait period later. |
 | `shared_child` | A sub-job that shares the Job's pod has not finished; it may be paused or waiting. If the sub-job was there before the wait was over, there is one line and not one for each try. |
 | `completion_open` | The Job's last report is not finished or is parked, an action on the Job is running, or a worker still has the Job. The same line or the one before it names which: `command`, `control_claim` or `worker_batch`. |
+| `live_talk` | Somebody is on the phone with the Job. A call whose end was never recorded counts for at most the longest call its line allows plus two minutes. |
 | `too_large` | A Session's home folder is larger than `s3.snapshotMaxSizeGb`. A warning names both sizes. |
 | `store_unavailable` | The snapshot store is not configured, or has not answered since the orchestrator started. A workspace on a volume does not need it. |
 | `store_unreachable` | The snapshot store did not answer the check before the release, or answered with an error. For a Job the warning `Snapshot store did not answer for job …` names the error. |
@@ -990,6 +991,32 @@ session.
 Put a claim or a disk back only while no VM of this Job or session is being made, for
 example after **End**. Otherwise the VM can start on it before its files are complete.
 
+## An ended Job keeps the disk of its VM
+
+**Symptom.** A Job on a VM has ended, its VM is gone, and the claim
+`agent-vm-<id of the Job>-rootdisk` is still there. The Job's page does not show
+that. The orchestrator's log names the Job in a warning, once:
+
+- `its files were saved more than an hour ago, and the snapshot store has not made
+  the copy of them that has to stay`, or
+- `Rootdisk of ended job … is kept: it is not proven that its files were saved`, or
+- `force-deleted dirty instance kind=vm … bound=<id of the Job>`.
+
+**Cause.** With a snapshot store, the disk goes only when the store has the files of the
+VM, and a copy of them that no later end of the Job replaces. With the first warning
+only that copy is missing. It is tried again, and the disk goes by itself once it is
+made. The log says why it failed (`The archive jobs/<id>/history/volume-… could not be
+kept`), for example because the store is full or refuses to write there. With the other
+two the VM went before its files were saved or copied. Nothing tries that again, and the
+disk stays.
+
+**Fix.** For the first warning, repair the store. Otherwise delete the Job, which
+deletes the disk without saving it again. The same Delete takes the Job's
+conversation, its saved files in the snapshot store, and its Git repository, or its
+branch in a shared one, so copy out first what is still needed. If Delete answers
+`409` with `job_disk_delete_needs_update`, this version of SRW can't delete that disk,
+and nothing was deleted.
+
 ## A Job or session can't be deleted: its VM was made late
 
 **Symptom.** Resume or Delete of a Job, or End or Delete of a session, answers:
@@ -1182,6 +1209,24 @@ Press **Cancel** and wait a minute: SRW deletes the pod then, and the next
 A Job that was resumed during its clean-up by an older version of SRW stays
 **Paused** and never starts. Press **Resume** once: it takes the status its
 last run ended with, its clean-up starts again, and the next **Resume** works.
+## A resumed Job stays on "Starting workspace…"
+
+**Symptom.** The Job's panel shows **Starting workspace…** with **The storage of the
+last run is still being released.**, and `GET /api/jobs/{id}` reports the
+`reason_code` `last_volume_busy` in `workspace_lifecycle`.
+
+**Cause.** The volume claim of the Job's last run is being deleted and is not gone
+yet, the pod that saved its files has not stopped, or the cluster does not answer.
+The orchestrator's log says which (`waits for its workspace`), once when the wait
+begins and then once an hour.
+
+**Fix.** Usually none: the Job goes on by itself, and it can be cancelled until then.
+A claim that stays in `Terminating` is held by a pod that still mounts it, or by a
+finalizer. This names both:
+
+```bash
+kubectl -n <workspace-namespace> describe pvc <claim>
+```
 
 ## The IDE says it opened from the Git repository
 
@@ -1208,8 +1253,11 @@ what the Job's Git repository holds:
   the date beforehand, as **Files kept until**.
 - The Job's volume was deleted or lost while the Job waited, and its workspace
   got a new, empty one.
+- The Job ran in a VM. The VM's disk is deleted when the Job has ended and its
+  files were saved. A Resume then starts a new VM from Git, and does not put the
+  saved files back.
 
-**Fix.** What was committed is there. Files that were never committed cannot
+**Fix.** What was pushed is there. Files that were never committed cannot
 be brought back from Git. To look at a Job's uncommitted files, open its IDE
 while the Job still waits for its review, before you approve it.
 

@@ -8,7 +8,6 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
-from orchestrator.database.postgres import JobVMAuditNotReady
 from orchestrator.services.vm_idle_access import VMIdleAccessStore
 from tests.test_vm_job_cancel_retention_real_postgres import (
     _base_db,  # noqa: F401
@@ -1311,23 +1310,13 @@ async def test_explicit_delete_purges_physical_disk_and_audits_logical_noeffect_
             uuid4(),
             claimant,
         )
-        with pytest.raises(JobVMAuditNotReady, match="cleanup or access remains open"):
-            await db.delete_job(state["job_id"], prepared_stateless=True)
-        assert (
-            await db.fetchval(
-                "SELECT closed_at IS NULL FROM vm_idle_access_leases WHERE id=$1",
-                no_effect_tab,
-            )
-            is True
-        )
-        assert await VMIdleAccessStore(db).close(
-            str(no_effect_tab),
-            owner_kind="job",
-            owner_id=state["job_id"],
-            kind="ide",
-            claimant=claimant,
-        )
     assert await db.delete_job(state["job_id"], prepared_stateless=True)
+    if tail == "never_issued":
+        # Nothing could be reached with it, so the Delete closed it.
+        assert await db.fetchval(
+            "SELECT closed_at IS NOT NULL FROM vm_idle_access_leases WHERE id=$1",
+            no_effect_tab,
+        )
     assert (
         await db.fetchval(
             "SELECT public.vm_job_retained_disk_purge_chain_digest($1)",

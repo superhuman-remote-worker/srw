@@ -62,6 +62,7 @@ from orchestrator.services.job_workspace_runtime import stateless_worker_workspa
 from orchestrator.services.job_workspace_runtime import (
     scholar_provision_parent_id as _scholar_provision_parent_id,
 )
+from orchestrator.services.job_workspace_restore_record import arm_git_rebuild_notice
 from orchestrator.services.job_workspace_wake import (
     WakeState,
     job_workspace_needs_wake,
@@ -78,8 +79,12 @@ from orchestrator.services.session_runtime_identity import (
     agent_sha_is_current as _agent_sha_is_current,
 )
 from orchestrator.services.vm_creation_dispatch import handle_creation_pending
-from orchestrator.services.vm_creation_retry_store import NoNextVM
-from orchestrator.services.vm_provisioning_cleanup import handle_provisioning_wait
+from orchestrator.services.vm_creation_retry_store import LastVMUnproven, NoNextVM
+from orchestrator.services.vm_provisioning_cleanup import (
+    disk_is_proven_now,
+    handle_provisioning_wait,
+    tell_disk_is_unproven,
+)
 from orchestrator.services.vm_workspace_config import vm_provisioning_options
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
@@ -1009,6 +1014,11 @@ async def _preflight_job(
                 error_message=str(permission_error.detail),
             )
             return None
+        if await arm_git_rebuild_notice(
+            dependencies.store, job=job, path="_preflight_job"
+        ):
+            # The next pass reads the notice with the job.
+            return None
         vm_ctx = _get_vm_context(job)
         # Bounded provisioning retries. A VM that never reaches 'ready'
         # (real infra failure) must park after N attempts instead of
@@ -1098,14 +1108,19 @@ async def _preflight_job(
             vm_options = await vm_provisioning_options(
                 dependencies.store, "Job", job, fallback=config_override
             )
-            ok = await dependencies.vm_provisioner.create_vm(
-                job_id=job_id,
-                agent_config=canonical_config_name(
-                    job.get("config_name", "worker_base")
-                ),
-                **vm_options,
-                description=job.get("description", ""),
-            )
+            try:
+                ok = await dependencies.vm_provisioner.create_vm(
+                    job_id=job_id,
+                    agent_config=canonical_config_name(
+                        job.get("config_name", "worker_base")
+                    ),
+                    **vm_options,
+                    description=job.get("description", ""),
+                )
+            except LastVMUnproven as refused:
+                await tell_disk_is_unproven(dependencies.store, job, refused.reason)
+                return None
+            await disk_is_proven_now(dependencies.store, job)
             protocol_pending = (
                 isinstance(ok, dict)
                 and type(ok.get("creation_retry_protocol")) is int

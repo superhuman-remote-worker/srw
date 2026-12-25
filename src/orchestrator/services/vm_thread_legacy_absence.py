@@ -52,7 +52,7 @@ from types import SimpleNamespace
 from typing import Any, Literal
 from uuid import UUID
 
-from orchestrator.services.job_delete_check import vm_records
+from orchestrator.services.job_delete_check import has_no_charge, vm_records
 from orchestrator.services.vm_creation_retry_store import (
     BEGUN_BEFORE_ADMISSION,
     DISK_OF_AN_UNKNOWN_VM,
@@ -611,11 +611,20 @@ async def goes_on_without_a_record(
     if disk_without_a_vm(last):
         async with db.acquire() as conn:
             if await ended_without_a_record(conn, UUID(job_id), last):
-                return DISK_OF_AN_UNKNOWN_VM + (
-                    ITS_DELETE_NEEDS_HELP
-                    if last.get(ROOTDISK_FOUND_KEY)
-                    else ITS_DELETE_TAKES_THE_DISK
+                if not await has_no_charge(conn, job_id):
+                    # What a Delete does then depends on more than this disk.
+                    return DISK_OF_AN_UNKNOWN_VM
+                # As the Delete asks. Such a disk has no mark of its creation.
+                proven = await is_the_owners_disk(
+                    conn,
+                    "job",
+                    job_id,
+                    {"context": context},
+                    rootdisk_pvc_uid=last["rootdisk_pvc_uid"],
+                    made_by=DISK_UNMARKED,
                 )
+                delete = ITS_DELETE_TAKES_THE_DISK if proven else ITS_DELETE_NEEDS_HELP
+                return f"{DISK_OF_AN_UNKNOWN_VM} {delete}"
     return None
 
 

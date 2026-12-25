@@ -1513,7 +1513,8 @@ BEGIN
             AND r.provision_generation::text=j.context->'vm'->>'provision_generation'
            WHERE j.id=NEW.owner_id AND j.status='cancelled'
              AND ((j.execution_lane='stateless'
-                 AND j.context->'_stateless_cancel_cleanup_pending'='true'::jsonb)
+                 AND j.context->'_stateless_cancel_cleanup_pending'='true'::jsonb
+                 AND j.context->'_stateless_delete_pending' IS DISTINCT FROM 'true'::jsonb)
                OR (j.execution_lane='pinned'
                  AND j.context->'_job_terminal_vm_cleanup'->>'retention_policy'='4'))
              AND r.ready_at IS NOT NULL AND r.job_retained_resume_id IS NULL
@@ -11948,6 +11949,12 @@ BEGIN
         END IF;
         RETURN NEW;
     END IF;
+    IF proof->>'kind'='exact_cleanup_unbound_absent' THEN
+        IF NOT public.valid_vm_job_unbound_release(OLD,NEW) THEN
+            RAISE EXCEPTION 'VM resource unbound release unproven' USING ERRCODE='23514';
+        END IF;
+        RETURN NEW;
+    END IF;
     IF proof->>'kind'='exact_cleanup_compute_absent' THEN
         SELECT * INTO cleanup_stop FROM public.vm_resource_cleanup_stop_receipts
          WHERE cleanup_admission_id=(proof->>'cleanup_admission_id')::uuid;
@@ -12080,10 +12087,13 @@ BEGIN
     IF NEW.state='released' AND (
         (NEW.release_evidence->>'kind') IS NULL OR
         NEW.release_evidence->>'kind' NOT IN (
-            'never_vm_issued','exact_compute_absent','exact_cleanup_compute_absent'
+            'never_vm_issued','exact_compute_absent','exact_cleanup_compute_absent',
+            'exact_cleanup_unbound_absent'
         ) OR
         (NEW.release_evidence->>'kind'='never_vm_issued' AND NEW.vm_uid IS NOT NULL) OR
-        (OLD.state='reserved' AND NEW.release_evidence->>'kind'<>'never_vm_issued')
+        (OLD.state='reserved' AND NEW.release_evidence->>'kind'<>'never_vm_issued') OR
+        (NEW.release_evidence->>'kind'='exact_cleanup_unbound_absent'
+         AND (NEW.resource_version<>2 OR NEW.vm_uid IS NOT NULL))
     ) THEN
         RAISE EXCEPTION 'VM resource release evidence is required' USING ERRCODE='23514';
     END IF;
@@ -12884,13 +12894,16 @@ CREATE FUNCTION public.job_vm_creation_never_issued_source(requested_job uuid, r
         SELECT 1 FROM public.jobs j
         JOIN public.vm_creation_retries r ON r.job_id=j.id
             AND r.owner_kind='job' AND r.provision_generation::text=requested_generation
-        WHERE j.id=requested_job AND j.status::text='cancelled'
-          AND j.execution_lane='stateless' AND j.parent_job_id IS NULL
+        WHERE j.id=requested_job AND j.parent_job_id IS NULL
           AND j.assigned_agent_id IS NULL
-          AND j.context->'_stateless_cancel_cleanup_pending'='true'::jsonb
+          AND ((j.execution_lane='stateless' AND j.status::text='cancelled'
+                AND j.context->'_stateless_cancel_cleanup_pending'='true'::jsonb)
+            OR (j.execution_lane='stateless' AND j.status::text IN ('failed','cancelled')
+                AND j.context->'_stateless_delete_pending'='true'::jsonb)
+            OR (j.execution_lane='pinned' AND j.status::text IN ('failed','cancelled')))
           AND j.context->>'_vm_creation_pending'=r.request_id::text
           AND j.context->'vm'->>'provision_generation'=requested_generation
-          AND j.context->'vm'->>'status'='waiting_creation_configuration'
+          AND j.context->'vm'->>'status' IN ('waiting_creation_configuration','failed')
           AND j.context->'vm'->'provision_attempts'='0'::jsonb
           AND j.context->'vm'->'identity_authenticated'='false'::jsonb
           AND j.context->'vm'->>'identity_provision_generation' IS NULL
@@ -12974,7 +12987,8 @@ CREATE FUNCTION public.job_vm_creation_never_issued_terminal_source(requested_jo
           JOIN public.vm_job_retained_resume_terminals t ON t.resume_id=op.id
           WHERE op.job_id=requested_job AND op.provision_generation::text=requested_generation
             AND t.terminal_kind IN ('source_absent','never_issued','creation_disposed')
-            AND public.vm_job_retained_terminal_valid(t.id));
+            AND public.vm_job_retained_terminal_valid(t.id))
+      OR public.vm_job_wake_made_no_vm(requested_job,requested_generation);
 $$;
 
 
@@ -15693,7 +15707,11 @@ CREATE FUNCTION public.pinned_vm_bound_no_vm_obligations_absent(p_thread uuid, p
        AND NOT EXISTS (SELECT 1 FROM public.vm_resource_thread_cleanup_authorities a
                         WHERE a.thread_id=p_thread)
        AND NOT EXISTS (SELECT 1 FROM public.vm_workspace_cleanup_admissions a
-                        WHERE a.owner_kind='thread' AND a.owner_id=p_thread)
+                        WHERE a.owner_kind='thread' AND a.owner_id=p_thread
+                          AND NOT (a.completed_at IS NOT NULL AND (a.source IN
+                                ('legacy_thread_vm_absence','controller_rootdisk_delete')
+                              OR a.outcome='abandoned' AND a.source IN
+                                ('controller_rootdisk_adopt','controller_failed_dv_recreate'))))
        AND NOT EXISTS (SELECT 1 FROM public.thread_workspace_provision_intents i
                         WHERE i.thread_id=p_thread AND
                               (i.runtime_generation=p_runtime OR i.status IN ('planned','revoking')))
@@ -22571,6 +22589,51 @@ CREATE TABLE public.vm_resource_reservations (
 
 
 --
+-- Name: valid_vm_job_unbound_release(public.vm_resource_reservations, public.vm_resource_reservations); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.valid_vm_job_unbound_release(old_row public.vm_resource_reservations, new_row public.vm_resource_reservations) RETURNS boolean
+    LANGUAGE plpgsql STABLE
+    AS $$
+DECLARE proof jsonb := new_row.release_evidence;
+        r public.vm_creation_retries%ROWTYPE;
+        a public.vm_workspace_cleanup_admissions%ROWTYPE;
+        disk text := new_row.release_evidence->'stop_evidence'->>'pvc_disposition';
+BEGIN
+    SELECT * INTO r FROM public.vm_creation_retries WHERE request_id=new_row.request_id;
+    SELECT * INTO a FROM public.vm_workspace_cleanup_admissions
+     WHERE id::text=proof->>'cleanup_admission_id';
+    RETURN COALESCE(new_row.resource_version=2 AND old_row.state='teardown'
+        AND old_row.vm_uid IS NULL AND old_row.vmi_uid IS NULL AND old_row.launcher_uid IS NULL
+        AND new_row.vm_uid IS NULL AND new_row.vmi_uid IS NULL AND new_row.launcher_uid IS NULL
+        AND r.owner_kind='job' AND r.state='succeeded' AND r.ready_at IS NULL
+        AND r.observed_vm_uid IS NOT NULL AND r.observed_pvc_uid IS NOT NULL
+        AND a.owner_kind='job' AND a.owner_id=r.job_id AND a.pvc_uid=r.observed_pvc_uid
+        AND a.parent_admission_id IS NULL
+        AND a.completed_at IS NOT NULL AND a.outcome='completed'
+        AND a.source=ANY(CASE disk WHEN 'purged' THEN public.vm_job_disk_purge_sources()
+            WHEN 'retained' THEN public.vm_job_disk_keep_sources() END)
+        AND a.intent_digest=public.vm_job_cleanup_intent_digest(r.job_id,
+            r.provision_generation,r.observed_vm_uid,r.observed_pvc_uid,a.source,disk='purged')
+        AND proof=jsonb_build_object('kind','exact_cleanup_unbound_absent',
+            'cleanup_admission_id',a.id,
+            'stop_evidence',jsonb_build_object('version',1,'kind','vm_cleanup_physical_stop',
+                'job_id',r.job_id,'provision_generation',r.provision_generation,
+                'vm_uid',r.observed_vm_uid,'vmi_uid',NULL,'launcher_uid',NULL,
+                'pvc_uid',r.observed_pvc_uid,
+                'vm_absent',true,'vmi_absent',true,'launcher_absent',true,
+                'same_generation_replacement',false,'controller_authenticated',true,
+                'pvc_disposition',disk))
+        AND EXISTS (SELECT 1 FROM public.managed_repository_process_zero_receipts p
+            WHERE p.owner_kind='job' AND p.owner_id=r.job_id AND p.scope='vm'
+              AND p.provisioner='vm' AND p.runtime_incarnation=r.provision_generation::text)
+        AND NOT EXISTS (SELECT 1 FROM public.vm_resource_recovery_successors s
+            WHERE s.reservation_id=new_row.id),false);
+END;
+$$;
+
+
+--
 -- Name: valid_vm_thread_cleanup_release(public.vm_resource_reservations, public.vm_resource_reservations); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -22874,7 +22937,7 @@ CREATE FUNCTION public.valid_vm_thread_wake_cleanup_source(a public.vm_resource_
        AND source.provision_generation=a.provision_generation
        AND source.expected_pvc_uid=source.observed_pvc_uid
        AND source.observed_vm_uid=a.vm_uid AND source.observed_pvc_uid=a.pvc_uid
-       AND EXISTS (SELECT 1 FROM public.vm_idle_operations op
+       AND (EXISTS (SELECT 1 FROM public.vm_idle_operations op
            WHERE op.id=source.thread_wake_operation_id
              AND op.owner_kind='thread' AND op.owner_id=a.thread_id
              AND op.release_kind='pinned_thread' AND op.retained_kind='rootdisk'
@@ -22896,6 +22959,17 @@ CREATE FUNCTION public.valid_vm_thread_wake_cleanup_source(a public.vm_resource_
                       AND a.retirement_context->'agent_pod'->>'pod_uid'=a.retirement_context->'agent'->>'pod_uid'
                       AND a.retirement_context->'agent_pod'->>'pod_uid'
                           IS DISTINCT FROM op.thread_agent_pod_identity->>'pod_uid')))
+            OR EXISTS (SELECT 1 FROM public.vm_idle_operations op
+           WHERE op.id=source.thread_wake_operation_id
+             AND op.owner_kind='thread' AND op.owner_id=a.thread_id
+             AND op.release_kind='pinned_thread' AND op.retained_kind='rootdisk'
+             AND op.wake_generation=source.provision_generation
+             AND op.wake_request_id=source.request_id
+             AND op.pvc_uid=source.expected_pvc_uid
+             AND op.phase IN ('waking','wake_held','superseded')
+             AND op.stop_verified_at IS NOT NULL
+             AND op.thread_wake_ready_identity IS NULL AND source.ready_at IS NULL
+             AND a.agent_id IS NULL AND a.attach_token IS NULL))
     ) IS TRUE;
 $$;
 
@@ -23837,9 +23911,7 @@ BEGIN
            OR old_parent.pvc_uid IS DISTINCT FROM d.pvc_uid
            OR old_parent.parent_admission_id IS NOT NULL
            OR old_parent.completed_at IS NULL OR old_parent.outcome IS DISTINCT FROM 'completed'
-           OR old_parent.source NOT IN (
-               'dispatcher_vm_recycle','lifecycle_vm_reap',
-               'job_terminal_vm_release','public_vm_delete')
+           OR old_parent.source<>ALL(public.vm_job_disk_keep_sources())
            OR charge.id IS NULL OR charge.request_id IS DISTINCT FROM old_retry.request_id
            OR charge.revision IS DISTINCT FROM link.reservation_revision
            OR charge.state IS DISTINCT FROM 'released'
@@ -23930,7 +24002,10 @@ BEGIN
        OR EXISTS (SELECT 1 FROM public.vm_resource_cleanup_stop_receipts s
            WHERE s.job_id=d.job_id AND s.stop_evidence->>'pvc_disposition'='retained'
              AND NOT EXISTS (SELECT 1 FROM public.vm_job_retained_disk_purge_predecessors p
-                 WHERE p.cleanup_admission_id=parent_id AND p.source_request_id=s.request_id)) THEN
+                 WHERE p.cleanup_admission_id=parent_id AND p.source_request_id=s.request_id)
+             -- Nor one of another disk that was purged since.
+             AND NOT (s.pvc_uid<>d.pvc_uid AND
+                 public.vm_job_idle_generation_packet_evidence(s.request_id) IS NOT NULL)) THEN
         RAISE EXCEPTION 'Job retained disk predecessor chain incomplete'
             USING ERRCODE='23514',CONSTRAINT='vm_job_retained_purge_chain';
     END IF;
@@ -23950,8 +24025,15 @@ BEGIN
             CONTINUE;
         END IF;
         IF (old_retry.created_at,old_retry.request_id)>=(retry.created_at,retry.request_id)
-           OR COALESCE(public.vm_job_terminal_prior_packet_evidence(old_retry.request_id)->>'kind','')
-              NOT IN ('never_issued','physical_stop') THEN
+           OR (COALESCE(public.vm_job_terminal_prior_packet_evidence(old_retry.request_id)->>'kind','')
+              NOT IN ('never_issued','physical_stop')
+              -- A VM that slept on this disk has no stop receipt, and a creation
+              -- that was withdrawn made no VM. The last one is of another disk.
+              AND public.vm_job_creation_stop_evidence(old_retry.request_id)->>'pvc_uid'
+                  IS DISTINCT FROM d.pvc_uid::text
+              AND public.vm_job_withdrawn_creation_disk(old_retry.request_id)
+                  IS DISTINCT FROM d.pvc_uid
+              AND public.vm_job_idle_generation_packet_evidence(old_retry.request_id) IS NULL) THEN
             RAISE EXCEPTION 'Job retained disk has unclassified retry history'
                 USING ERRCODE='23514',CONSTRAINT='vm_job_retained_purge_chain';
         END IF;
@@ -25273,6 +25355,163 @@ $$;
 
 
 --
+-- Name: vm_job_cleanup_intent_digest(uuid, uuid, uuid, uuid, text, boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_cleanup_intent_digest(owner uuid, generation uuid, vm uuid, pvc uuid, source text, purge boolean) RETURNS text
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT 'sha256:' || encode(sha256(convert_to(format(
+        '{"owner_id":"%s","owner_kind":"job","provision_generation":"%s","purge_disk":%s,"pvc_uid":"%s","resource":"vm_workspace","source":"%s","vm_uid":"%s"}',
+        owner,generation,CASE WHEN purge THEN 'true' ELSE 'false' END,pvc,source,vm
+    ),'UTF8')),'hex');
+$$;
+
+
+--
+-- Name: vm_job_creation_stop_evidence(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_creation_stop_evidence(source_request uuid) RETURNS jsonb
+    LANGUAGE plpgsql STABLE
+    AS $$
+DECLARE r public.vm_creation_retries%ROWTYPE;
+        v public.vm_resource_reservations%ROWTYPE;
+        o public.vm_idle_operations%ROWTYPE;
+        s public.vm_resource_cleanup_stop_receipts%ROWTYPE;
+        a public.vm_workspace_cleanup_admissions%ROWTYPE;
+        charges bigint;
+        proof jsonb;
+        disk text;
+BEGIN
+    SELECT * INTO r FROM public.vm_creation_retries WHERE request_id=source_request;
+    IF NOT FOUND OR r.owner_kind<>'job' OR r.job_id IS NULL
+       OR r.state<>'succeeded' OR r.resolved_at IS NULL
+       OR r.observed_vm_uid IS NULL OR r.observed_pvc_uid IS NULL
+       OR r.creation_admission_id IS NULL
+       OR NOT EXISTS (SELECT 1 FROM public.managed_repository_process_zero_receipts p
+           WHERE p.owner_kind='job' AND p.owner_id=r.job_id AND p.scope='vm'
+             AND p.provisioner='vm'
+             AND p.runtime_incarnation=r.provision_generation::text)
+       OR EXISTS (SELECT 1 FROM public.vm_creation_effects e
+           WHERE e.request_id=r.request_id AND e.state='issued')
+       OR EXISTS (SELECT 1 FROM public.vm_resource_waiters w
+           WHERE w.request_id=r.request_id AND w.state<>'released')
+       OR EXISTS (SELECT 1 FROM public.vm_resource_reservations held
+           WHERE held.request_id=r.request_id AND held.state<>'released') THEN
+        RETURN NULL;
+    END IF;
+    SELECT count(*) INTO charges FROM public.vm_resource_reservations held
+        WHERE held.request_id=r.request_id;
+    IF charges=1 THEN
+        SELECT * INTO v FROM public.vm_resource_reservations WHERE request_id=r.request_id;
+        proof := v.release_evidence;
+        IF proof->>'kind'='exact_compute_absent' THEN
+            -- It fell asleep. guard_vm_resource_release_v2 has compared the stop.
+            SELECT * INTO o FROM public.vm_idle_operations
+             WHERE id::text=proof->>'operation_id' AND owner_kind='job' AND owner_id=r.job_id
+               AND provision_generation=r.provision_generation
+               AND vm_uid=r.observed_vm_uid AND pvc_uid=r.observed_pvc_uid
+               AND closed_at IS NOT NULL AND stop_verified_at IS NOT NULL
+               AND proof->>'stop_evidence_digest'='sha256:'||encode(sha256(
+                   convert_to(stop_evidence::text,'UTF8')),'hex');
+            IF NOT FOUND THEN RETURN NULL; END IF;
+            RETURN jsonb_build_object('kind','idle_operation','operation_id',o.id,
+                'vm_uid',r.observed_vm_uid,'pvc_uid',r.observed_pvc_uid,'disk','retained',
+                'reservation_id',v.id,'stopped_at',o.stop_verified_at);
+        ELSIF proof->>'kind'='exact_cleanup_compute_absent' THEN
+            SELECT * INTO s FROM public.vm_resource_cleanup_stop_receipts
+             WHERE cleanup_admission_id::text=proof->>'cleanup_admission_id'
+               AND reservation_id=v.id AND request_id=r.request_id AND job_id=r.job_id
+               AND provision_generation=r.provision_generation
+               AND vm_uid=r.observed_vm_uid AND pvc_uid=r.observed_pvc_uid
+               AND proof->>'stop_evidence_digest'='sha256:'||encode(sha256(
+                   convert_to(stop_evidence::text,'UTF8')),'hex');
+            IF NOT FOUND THEN RETURN NULL; END IF;
+            disk := s.stop_evidence->>'pvc_disposition';
+        ELSIF proof->>'kind'='exact_cleanup_unbound_absent' THEN
+            disk := proof->'stop_evidence'->>'pvc_disposition';
+        ELSE
+            RETURN NULL;
+        END IF;
+        IF disk IS NULL OR disk NOT IN ('retained','purged') THEN RETURN NULL; END IF;
+        SELECT * INTO a FROM public.vm_workspace_cleanup_admissions c
+         WHERE c.id::text=proof->>'cleanup_admission_id'
+           AND c.owner_kind='job' AND c.owner_id=r.job_id AND c.pvc_uid=r.observed_pvc_uid
+           AND c.parent_admission_id IS NULL
+           AND c.completed_at IS NOT NULL AND c.outcome='completed'
+           AND c.source=ANY(CASE WHEN disk='purged'
+               THEN public.vm_job_disk_purge_sources() ELSE public.vm_job_disk_keep_sources() END)
+           AND c.intent_digest=public.vm_job_cleanup_intent_digest(r.job_id,
+               r.provision_generation,r.observed_vm_uid,r.observed_pvc_uid,c.source,disk='purged');
+        IF NOT FOUND THEN RETURN NULL; END IF;
+        RETURN jsonb_build_object('kind',CASE WHEN proof->>'kind'='exact_cleanup_unbound_absent'
+                THEN 'never_had_a_machine' ELSE 'cleanup_stop' END,
+            'cleanup_admission_id',a.id,'source',a.source,
+            'vm_uid',r.observed_vm_uid,'pvc_uid',r.observed_pvc_uid,'disk',disk,
+            'reservation_id',v.id,'stopped_at',a.completed_at);
+    END IF;
+    -- Recorded while quotas were off. A missing charge proves nothing: only a
+    -- sleep whose stop was verified does, or the finished clean-up that gave
+    -- exactly this VM back and kept its disk.
+    IF charges<>0
+       OR r.controller_configuration->>'version' IS DISTINCT FROM '1'
+       OR COALESCE(r.controller_configuration->'resource_admission','null'::jsonb)<>'null'::jsonb
+       OR EXISTS (SELECT 1 FROM public.vm_resource_waiters w
+           WHERE w.request_id=r.request_id) THEN
+        RETURN NULL;
+    END IF;
+    SELECT * INTO o FROM public.vm_idle_operations
+     WHERE owner_kind='job' AND owner_id=r.job_id
+       AND provision_generation=r.provision_generation
+       AND vm_uid=r.observed_vm_uid AND pvc_uid=r.observed_pvc_uid
+       AND closed_at IS NOT NULL AND stop_verified_at IS NOT NULL
+     ORDER BY stop_verified_at,id LIMIT 1;
+    IF FOUND THEN
+        RETURN jsonb_build_object('kind','idle_operation','operation_id',o.id,
+            'vm_uid',r.observed_vm_uid,'pvc_uid',r.observed_pvc_uid,'disk','retained',
+            'reservation_id',NULL,'stopped_at',o.stop_verified_at);
+    END IF;
+    SELECT * INTO a FROM public.vm_workspace_cleanup_admissions c
+     WHERE c.owner_kind='job' AND c.owner_id=r.job_id AND c.pvc_uid=r.observed_pvc_uid
+       AND c.parent_admission_id IS NULL
+       AND c.completed_at IS NOT NULL AND c.outcome='completed'
+       AND c.source=ANY(public.vm_job_disk_keep_sources())
+       AND c.intent_digest=public.vm_job_cleanup_intent_digest(r.job_id,
+           r.provision_generation,r.observed_vm_uid,r.observed_pvc_uid,c.source,false)
+     ORDER BY c.completed_at,c.id LIMIT 1;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    RETURN jsonb_build_object('kind','cleanup_stop','cleanup_admission_id',a.id,'source',a.source,
+        'vm_uid',r.observed_vm_uid,'pvc_uid',r.observed_pvc_uid,'disk','retained',
+        'reservation_id',NULL,'stopped_at',a.completed_at);
+END;
+$$;
+
+
+--
+-- Name: vm_job_creation_was_withdrawn(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_creation_was_withdrawn(source_request uuid) RETURNS boolean
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT EXISTS (SELECT 1 FROM public.vm_creation_retries r
+     WHERE r.request_id=source_request AND r.owner_kind='job'
+       AND r.state='settled' AND r.resolved_at IS NOT NULL
+       AND (r.reason='creation_never_issued' OR (r.reason='creation_disposed'
+            AND public.valid_vm_creation_disposition_evidence(r)))
+       AND r.observed_vm_uid IS NULL AND r.ready_at IS NULL AND r.boot_counted IS FALSE
+       AND NOT EXISTS (SELECT 1 FROM public.vm_creation_effects e
+           WHERE e.request_id=r.request_id
+             AND (e.state='issued' OR (e.effect_kind='vm' AND e.state<>'rejected')))
+       AND NOT EXISTS (SELECT 1 FROM public.vm_resource_reservations v
+           WHERE v.request_id=r.request_id AND v.state<>'released')
+       AND NOT EXISTS (SELECT 1 FROM public.vm_resource_waiters w
+           WHERE w.request_id=r.request_id AND w.state NOT IN ('released','cancelled')));
+$$;
+
+
+--
 -- Name: vm_job_deleted_retention_replay_allowed(integer, uuid, uuid, uuid, uuid, uuid, boolean, uuid, uuid, bigint, uuid, uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -25309,6 +25548,30 @@ $$;
 
 
 --
+-- Name: vm_job_disk_keep_sources(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_disk_keep_sources() RETURNS text[]
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT ARRAY['dispatcher_vm_recycle','legacy_vm_recovery_release','lifecycle_vm_reap',
+        'lifecycle_vm_delete','job_terminal_vm_release','public_vm_delete'];
+$$;
+
+
+--
+-- Name: vm_job_disk_purge_sources(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_disk_purge_sources() RETURNS text[]
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT ARRAY['job_terminal_vm_release','public_vm_delete','lifecycle_vm_delete',
+        'lifecycle_vm_kept_disk','completion_workspace_teardown'];
+$$;
+
+
+--
 -- Name: vm_job_execution_chain_evidence(uuid); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -25330,6 +25593,74 @@ CREATE FUNCTION public.vm_job_execution_chain_evidence(source_execution uuid) RE
             FROM public.srw_execution_workspace_bindings
             WHERE execution_id=source_execution), '[]'::jsonb)
     );
+$$;
+
+
+--
+-- Name: vm_job_idle_generation_packet_evidence(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_idle_generation_packet_evidence(source_request uuid) RETURNS jsonb
+    LANGUAGE plpgsql STABLE
+    AS $$
+DECLARE r public.vm_creation_retries%ROWTYPE;
+        purge public.vm_workspace_cleanup_admissions%ROWTYPE;
+        stop jsonb;
+        disk uuid;
+BEGIN
+    SELECT * INTO r FROM public.vm_creation_retries WHERE request_id=source_request;
+    IF NOT FOUND OR r.owner_kind<>'job' OR r.job_id IS NULL
+       OR EXISTS (SELECT 1 FROM public.vm_idle_operations o
+           WHERE o.owner_kind='job' AND o.owner_id=r.job_id AND o.closed_at IS NULL) THEN
+        RETURN NULL;
+    END IF;
+    IF r.state='succeeded' THEN
+        stop := public.vm_job_creation_stop_evidence(r.request_id);
+        disk := (stop->>'pvc_uid')::uuid;
+    ELSE
+        disk := public.vm_job_withdrawn_creation_disk(r.request_id);
+    END IF;
+    IF disk IS NULL THEN RETURN NULL; END IF;
+    IF stop->>'disk'='purged' THEN
+        SELECT * INTO purge FROM public.vm_workspace_cleanup_admissions
+         WHERE id=(stop->>'cleanup_admission_id')::uuid;
+    ELSE
+        -- The first one, so that a later clean-up does not change the answer.
+        SELECT c.* INTO purge FROM public.vm_workspace_cleanup_admissions c
+         WHERE c.owner_kind='job' AND c.owner_id=r.job_id AND c.pvc_uid=disk
+           AND c.parent_admission_id IS NULL
+           AND c.completed_at IS NOT NULL AND c.outcome='completed'
+           AND c.completed_at>=COALESCE((stop->>'stopped_at')::timestamptz,r.resolved_at)
+           AND c.source=ANY(public.vm_job_disk_purge_sources())
+           AND EXISTS (SELECT 1 FROM public.vm_creation_retries g
+               WHERE g.owner_kind='job' AND g.job_id=r.job_id AND g.observed_pvc_uid=disk
+                 AND c.intent_digest=public.vm_job_cleanup_intent_digest(r.job_id,
+                     g.provision_generation,g.observed_vm_uid,disk,c.source,true))
+         ORDER BY c.completed_at,c.id LIMIT 1;
+    END IF;
+    IF purge.id IS NULL THEN RETURN NULL; END IF;
+    RETURN jsonb_build_object(
+        'kind',CASE WHEN stop IS NULL THEN 'never_issued' ELSE 'physical_stop' END,
+        'job_id',r.job_id,'request_id',r.request_id,
+        'provision_generation',r.provision_generation,
+        'vm_uid',r.observed_vm_uid,'pvc_uid',disk,
+        'execution_id',r.execution_id,'execution_revision',r.execution_revision,
+        'execution_generation',r.execution_generation,
+        'execution_chain',public.vm_job_execution_chain_evidence(r.execution_id),
+        'stop',stop,
+        'cleanup_admission_id',purge.id,'cleanup_source',purge.source,
+        'cleanup_intent_digest',purge.intent_digest,
+        'effect_nonces',COALESCE((SELECT jsonb_agg(e.effect_nonce ORDER BY e.effect_nonce)
+            FROM public.vm_creation_effects e WHERE e.request_id=r.request_id),'[]'::jsonb),
+        'reservation_ids',COALESCE((SELECT jsonb_agg(v.id ORDER BY v.id)
+            FROM public.vm_resource_reservations v WHERE v.request_id=r.request_id),'[]'::jsonb),
+        'process_zero_receipt_ids',COALESCE((SELECT jsonb_agg(p.id ORDER BY p.id)
+            FROM public.managed_repository_process_zero_receipts p
+            WHERE p.owner_kind='job' AND p.owner_id=r.job_id
+              AND p.scope='vm' AND p.provisioner='vm'
+              AND p.runtime_incarnation=r.provision_generation::text),'[]'::jsonb),
+        'retry_reason',r.reason,'resolved_at',r.resolved_at);
+END;
 $$;
 
 
@@ -26405,7 +26736,17 @@ BEGIN
     SELECT * INTO r FROM public.vm_creation_retries WHERE request_id=source_request;
     SELECT * INTO t FROM public.vm_job_retained_resume_terminals WHERE source_request_id=source_request
         AND terminal_kind IN ('never_issued','creation_disposed');
-    IF t.id IS NULL THEN RETURN public.vm_job_terminal_packet_without_retained_noeffect(source_request); END IF;
+    IF t.id IS NULL THEN
+        BEGIN
+            tail := public.vm_job_terminal_packet_without_retained_noeffect(source_request);
+        EXCEPTION WHEN check_violation THEN
+            -- Its disk was purged, and then the Job went on with another VM. That
+            -- purge is no longer the end of the Job, but still that of this disk.
+            tail := public.vm_job_idle_generation_packet_evidence(source_request);
+            IF tail IS NULL THEN RAISE; END IF;
+        END;
+        RETURN COALESCE(tail,public.vm_job_idle_generation_packet_evidence(source_request));
+    END IF;
     SELECT authority.* INTO d FROM public.vm_job_retained_disk_purge_authorities authority
         JOIN public.vm_workspace_cleanup_admissions c ON c.id=authority.cleanup_admission_id
         WHERE authority.job_id=r.job_id AND authority.pvc_uid=r.expected_pvc_uid
@@ -26633,6 +26974,42 @@ $$;
 
 
 --
+-- Name: vm_job_wake_made_no_vm(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_wake_made_no_vm(requested_job uuid, requested_generation text) RETURNS boolean
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT EXISTS (SELECT 1 FROM public.jobs j
+        JOIN public.vm_idle_operations o ON o.owner_kind='job' AND o.owner_id=j.id
+        WHERE j.id=requested_job AND j.status::text IN ('completed','failed','cancelled')
+          AND o.wake_generation::text=requested_generation AND o.stop_verified_at IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM public.vm_creation_retries r
+              WHERE r.provision_generation=o.wake_generation
+                AND (r.owner_kind<>'job' OR r.job_id IS DISTINCT FROM j.id
+                     OR r.expected_pvc_uid IS DISTINCT FROM o.pvc_uid
+                     OR NOT public.vm_job_creation_was_withdrawn(r.request_id))));
+$$;
+
+
+--
+-- Name: vm_job_withdrawn_creation_disk(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_job_withdrawn_creation_disk(source_request uuid) RETURNS uuid
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT r.expected_pvc_uid FROM public.vm_creation_retries r
+     WHERE r.request_id=source_request AND r.expected_pvc_uid IS NOT NULL
+       AND public.vm_job_creation_was_withdrawn(r.request_id)
+       AND EXISTS (SELECT 1 FROM public.vm_creation_retries before
+           WHERE before.owner_kind='job' AND before.job_id=r.job_id
+             AND before.request_id<>r.request_id AND before.observed_pvc_uid=r.expected_pvc_uid
+             AND public.vm_job_creation_stop_evidence(before.request_id) IS NOT NULL);
+$$;
+
+
+--
 -- Name: vm_never_app_ready_stop_authorized(public.vm_pre_ssh_stop_intents); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -26846,7 +27223,9 @@ DECLARE evidence jsonb;
 BEGIN
     evidence := public.vm_thread_creation_quota_delete_evidence(owner_row);
     IF evidence IS NOT NULL THEN RETURN evidence; END IF;
-    RETURN public.vm_thread_creation_nonquota_delete_evidence(owner_row);
+    evidence := public.vm_thread_creation_nonquota_delete_evidence(owner_row);
+    IF evidence IS NOT NULL THEN RETURN evidence; END IF;
+    RETURN public.vm_thread_creation_idle_delete_evidence(owner_row);
 END;
 $$;
 
@@ -26908,6 +27287,159 @@ BEGIN
         'source_retirement_token',settled.retirement_token,
         'runtime_generation',owner_row.runtime_generation,
         'retirement_token',owner_row.runtime_retirement_token,
+        'local_quiescence',owner_row.runtime_retirement_local_quiescence,
+        'external_cleanup',owner_row.runtime_retirement_external_cleanup);
+END;
+$$;
+
+
+--
+-- Name: vm_thread_creation_idle_delete_evidence(public.threads); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.vm_thread_creation_idle_delete_evidence(owner_row public.threads) RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    context jsonb := owner_row.runtime_retirement_context;
+    vm jsonb := context->'vm';
+    source public.vm_creation_retries%ROWTYPE;
+    op public.vm_idle_operations%ROWTYPE;
+    purge public.vm_workspace_cleanup_admissions%ROWTYPE;
+    request_id uuid;
+    digest text;
+BEGIN
+    IF owner_row.execution_lane IS DISTINCT FROM 'pinned'
+       OR owner_row.runtime_retirement_token IS NULL
+       OR owner_row.runtime_retirement_authorized_at IS NULL
+       OR owner_row.runtime_retirement_permanent IS DISTINCT FROM true
+       OR context->>'thread_id' IS DISTINCT FROM owner_row.id::text
+       OR context->>'generation' IS DISTINCT FROM owner_row.runtime_generation::text
+       OR context->>'settle_status' IS DISTINCT FROM 'ended'
+       OR context->>'workspace_backend' IS DISTINCT FROM 'vm'
+       OR jsonb_typeof(vm) IS DISTINCT FROM 'object'
+       OR vm->'identity_authenticated' IS DISTINCT FROM 'true'::jsonb
+       OR vm->>'identity_provision_generation' IS DISTINCT FROM vm->>'provision_generation'
+       OR NULLIF(vm->>'vm_uid','') IS NULL
+       OR NULLIF(vm->>'rootdisk_pvc_uid','') IS NULL
+       OR owner_row.runtime_retirement_external_cleanup IS NULL
+       OR owner_row.runtime_retirement_external_cleanup IS DISTINCT FROM
+           public.pinned_retirement_external_cleanup_expected(context,
+               owner_row.runtime_generation,owner_row.runtime_retirement_token)
+       OR NOT public.pinned_retirement_external_resources_absent(owner_row.id,owner_row.metadata)
+       OR NOT EXISTS (SELECT 1 FROM public.thread_runtime_retirement_outcomes o
+           WHERE o.thread_id=owner_row.id AND o.runtime_generation=owner_row.runtime_generation
+             AND o.retirement_token=owner_row.runtime_retirement_token
+             AND o.permanent AND o.disposition='ended' AND o.outcome='deleted'
+             AND o.agent_id IS NOT DISTINCT FROM owner_row.agent_id
+             AND o.runtime_attach_token IS NOT DISTINCT FROM owner_row.runtime_attach_token) THEN
+        RETURN NULL;
+    END IF;
+
+    PERFORM 1 FROM public.vm_thread_creation_owners
+        WHERE thread_id=owner_row.id AND live_thread_id=owner_row.id FOR UPDATE;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    PERFORM r.request_id FROM public.vm_creation_retries r
+        WHERE r.owner_kind='thread' AND r.thread_id=owner_row.id
+        ORDER BY r.request_id FOR UPDATE;
+    FOR request_id IN SELECT r.request_id FROM public.vm_creation_retries r
+        WHERE r.owner_kind='thread' AND r.thread_id=owner_row.id ORDER BY r.request_id
+    LOOP
+        PERFORM public.lock_vm_thread_creation_terminal_ledger(owner_row.id,request_id);
+    END LOOP;
+    SELECT * INTO source FROM public.vm_creation_retries r
+        WHERE r.owner_kind='thread' AND r.thread_id=owner_row.id
+          AND r.provision_generation::text=vm->>'provision_generation';
+    IF NOT FOUND
+       OR source.state IS DISTINCT FROM 'succeeded'
+       OR source.reason IS DISTINCT FROM 'creation_adopted'
+       OR source.observed_vm_uid::text IS DISTINCT FROM vm->>'vm_uid'
+       OR source.observed_pvc_uid::text IS DISTINCT FROM vm->>'rootdisk_pvc_uid'
+       -- Recorded without a charge, or with one that is closed (all are, below).
+       OR (EXISTS (SELECT 1 FROM public.vm_resource_reservations v WHERE v.request_id=source.request_id))
+           IS DISTINCT FROM (source.controller_configuration->>'version'='3')
+       OR (source.controller_configuration->>'version' IS DISTINCT FROM '3' AND (
+           source.controller_configuration->>'version' IS DISTINCT FROM '1'
+           OR COALESCE(source.controller_configuration->'resource_admission','null'::jsonb)<>'null'::jsonb))
+       OR NOT EXISTS (SELECT 1 FROM public.vm_workspace_cleanup_admissions c
+           WHERE c.id=source.creation_admission_id AND c.owner_kind='thread'
+             AND c.owner_id=owner_row.id AND c.source='controller_vm_create'
+             AND c.completed_at IS NOT NULL AND c.outcome='adopted') THEN
+        RETURN NULL;
+    END IF;
+    -- Asleep: this very VM stopped, and the End was noted on its sleep.
+    SELECT * INTO op FROM public.vm_idle_operations o
+     WHERE o.owner_kind='thread' AND o.owner_id=owner_row.id AND o.release_kind='pinned_thread'
+       AND o.closed_at IS NULL FOR UPDATE;
+    IF FOUND THEN
+        IF op.phase NOT IN ('suspended','waking','wake_held')
+           OR op.stop_verified_at IS NULL OR op.thread_agent_stop_verified_at IS NULL
+           OR op.thread_terminal_intent_at IS NULL
+           OR op.thread_terminal_intent_generation IS DISTINCT FROM owner_row.runtime_generation
+           OR op.provision_generation IS DISTINCT FROM source.provision_generation
+           OR op.vm_uid IS DISTINCT FROM source.observed_vm_uid
+           OR op.pvc_uid IS DISTINCT FROM source.observed_pvc_uid
+           -- A wake that has begun made no VM.
+           OR EXISTS (SELECT 1 FROM public.vm_creation_retries r
+               WHERE r.owner_kind='thread' AND r.thread_id=owner_row.id
+                 AND r.provision_generation=op.wake_generation AND r.state<>'settled') THEN
+            RETURN NULL;
+        END IF;
+    ELSE
+        -- Awake: the captured VM is the one that this sleep's wake made.
+        SELECT * INTO op FROM public.vm_idle_operations o
+         WHERE o.id=source.thread_wake_operation_id
+           AND o.owner_kind='thread' AND o.owner_id=owner_row.id AND o.release_kind='pinned_thread'
+           AND o.phase='ready' AND o.closed_at IS NOT NULL AND o.wake_ready_at IS NOT NULL
+           AND o.stop_verified_at IS NOT NULL AND o.thread_agent_stop_verified_at IS NOT NULL
+           AND o.wake_generation=source.provision_generation
+           AND o.wake_request_id=source.request_id
+           AND o.pvc_uid=source.observed_pvc_uid AND source.expected_pvc_uid=o.pvc_uid
+           AND o.thread_wake_ready_identity->>'vm_uid'=source.observed_vm_uid::text;
+        IF NOT FOUND THEN RETURN NULL; END IF;
+    END IF;
+
+    digest := 'sha256:' || encode(sha256(convert_to(format(
+        '{"owner_id":"%s","owner_kind":"thread","provision_generation":"%s","purge_disk":true,"pvc_uid":"%s","resource":"vm_workspace","source":"pinned_thread_retirement","vm_uid":"%s"}',
+        owner_row.id,source.provision_generation,source.observed_pvc_uid,source.observed_vm_uid
+    ),'UTF8')),'hex');
+    SELECT * INTO purge FROM public.vm_workspace_cleanup_admissions c
+        WHERE c.owner_kind='thread' AND c.owner_id=owner_row.id
+          AND c.pvc_uid=source.observed_pvc_uid AND c.source='pinned_thread_retirement'
+          AND c.intent_digest=digest AND c.completed_at IS NOT NULL AND c.outcome='completed';
+    IF NOT FOUND
+       OR EXISTS (SELECT 1 FROM public.vm_creation_retries r
+           WHERE r.owner_kind='thread' AND r.thread_id=owner_row.id AND r.state<>'succeeded'
+             -- A wake that was withdrawn before it made a VM.
+             AND NOT (r.state='settled' AND r.thread_wake_operation_id IS NOT NULL
+                 AND r.reason IN ('creation_never_issued','creation_disposed')
+                 AND r.observed_vm_uid IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM public.vm_creation_effects e
+                     WHERE e.request_id=r.request_id AND e.effect_kind='vm' AND e.state<>'rejected'))
+             AND NOT EXISTS (SELECT 1 FROM public.vm_thread_retained_resume_terminals t
+                 WHERE t.operation_id=r.thread_retained_resume_id AND t.source_request_id=r.request_id
+                   AND t.source_terminal_evidence=public.vm_thread_retained_source_snapshot(r)))
+       OR EXISTS (SELECT 1 FROM public.vm_creation_effects e
+           JOIN public.vm_creation_retries r USING(request_id)
+           WHERE r.owner_kind='thread' AND r.thread_id=owner_row.id AND e.state='issued')
+       OR EXISTS (SELECT 1 FROM public.vm_resource_reservations v
+           JOIN public.vm_creation_retries r USING(request_id)
+           WHERE r.owner_kind='thread' AND r.thread_id=owner_row.id AND v.state<>'released')
+       OR EXISTS (SELECT 1 FROM public.vm_resource_waiters w
+           WHERE w.owner_kind='thread' AND w.thread_id=owner_row.id AND w.state NOT IN ('released','cancelled'))
+       OR EXISTS (SELECT 1 FROM public.vm_workspace_cleanup_admissions c
+           WHERE c.owner_kind='thread' AND c.owner_id=owner_row.id AND c.completed_at IS NULL) THEN
+        RETURN NULL;
+    END IF;
+    RETURN jsonb_build_object('version',5,'kind','idle_vm_cleanup',
+        'request_id',source.request_id,'cleanup_admission_id',purge.id,
+        'idle_operation_id',op.id,
+        'idle_stop',jsonb_build_object('provision_generation',op.provision_generation,
+            'vm_uid',op.vm_uid,'pvc_uid',op.pvc_uid,'stop_evidence',op.stop_evidence,
+            'agent_stop_evidence',op.thread_agent_stop_evidence),
+        'runtime_generation',owner_row.runtime_generation,'retirement_token',owner_row.runtime_retirement_token,
+        'source_evidence',public.vm_thread_retained_source_snapshot(source),
+        'purge_admission',to_jsonb(purge),
         'local_quiescence',owner_row.runtime_retirement_local_quiescence,
         'external_cleanup',owner_row.runtime_retirement_external_cleanup);
 END;
