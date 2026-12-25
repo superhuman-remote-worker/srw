@@ -1698,6 +1698,7 @@ class GitManager:
         shell_tab: str = "git",
         branch: Optional[str] = None,
         keep_files: bool = False,
+        beside: bool = False,
     ) -> Optional["GitManager"]:
         """Clone a repository to a target path.
 
@@ -1723,6 +1724,9 @@ class GitManager:
                 repository's default one when it has no such branch.
             keep_files: The backend's root may hold files. The clone goes in
                 beside them, unless it would write over one.
+            beside: Clone ``remote_cwd`` in a folder beside it and rename that
+                when it is done: a clone that is killed leaves no part of it.
+                The root always goes that way.
 
         Returns:
             GitManager instance for the cloned repo, or None on failure
@@ -1743,10 +1747,14 @@ class GitManager:
 
                 options = "".join(f"-c {shlex.quote(item)} " for item in config)
                 if remote_cwd:
-                    cmd = (
-                        f"git {options}clone {shlex.quote(url)} "
-                        f"{shlex.quote(remote_target)}"
-                    )
+                    folder = cls._folder_beside(remote_target)
+                    into = folder if beside else shlex.quote(remote_target)
+                    cmd = f"git {options}clone {shlex.quote(url)} {into}"
+                    if beside:
+                        cmd = (
+                            f"{{ rm -rf -- {folder} && {cmd} "
+                            f"&& mv -T -- {folder} {shlex.quote(remote_target)}; }}"
+                        )
                 else:
                     cmd = cls._root_clone_command(
                         url,
@@ -1812,6 +1820,12 @@ class GitManager:
 
         return cls._clone_local(url, target_path, masked)
 
+    @staticmethod
+    def _folder_beside(target: str) -> str:
+        """The quoted path of the folder a clone for ``target`` arrives in."""
+        parent, name = posixpath.split(target)
+        return shlex.quote(posixpath.join(parent, f".{name}.srw-clone"))
+
     @classmethod
     def _root_clone_command(
         cls,
@@ -1835,8 +1849,7 @@ class GitManager:
         none is in the way, and the checkout writes over none.
         """
         root = root.rstrip("/")
-        parent, name = posixpath.split(root)
-        beside = shlex.quote(posixpath.join(parent, f".{name}.srw-clone"))
+        beside = cls._folder_beside(root)
         target = shlex.quote(root)
         clone = f"git {options}clone --no-checkout {shlex.quote(url)} {beside}"
         if branch:

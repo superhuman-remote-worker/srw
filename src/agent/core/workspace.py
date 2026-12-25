@@ -912,16 +912,6 @@ class WorkspaceManager:
             remote_cwd = f"repos/{repo_name}"
             repo_url = repo.get("repo_url")
 
-            if (
-                self.setup_unfinished
-                and self._backend.exists(f"{remote_cwd}/.git")
-                and not self._backend.exists(f"{remote_cwd}/.git/index")
-            ):
-                # The setup was cut off in the middle of this clone, and no
-                # job has worked here since.
-                logger.info(f"Repo {repo_name} was cloned in part, cloning again")
-                self._backend.delete_directory(remote_cwd)
-
             if self._backend.exists(remote_cwd):
                 if repo.get("is_managed"):
                     # A workspace created by the previous release can already
@@ -971,6 +961,7 @@ class WorkspaceManager:
                     target,
                     backend=self._backend,
                     remote_cwd=remote_cwd,
+                    beside=True,
                 )
                 if git_mgr:
                     branch = repo.get("branch", "main")

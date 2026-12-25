@@ -825,12 +825,54 @@ async def test_a_source_repository_that_was_cloned_in_part_is_cloned_again(
     first.backend.shell_run = die_in_the_second_clone
     with pytest.raises(AgentDied):
         await first.run()
-    assert (home / "repos/lib/.git").exists()
+    assert not (home / "repos/lib").exists()
 
     await Setup(monkeypatch, home, remote, library=library).run()
 
     assert_goes_on_from_git(home)
     assert (home / "repos/lib/lib.py").read_text() == "lib\n"
+    assert os.listdir(home / "repos") == ["lib"]
+
+
+@pytest.mark.asyncio
+async def test_files_in_an_empty_source_repository_are_kept(
+    tmp_path, monkeypatch, remote, library, home
+):
+    """Its clone has no index either, and somebody put files into it before the
+    setup was finished."""
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(tmp_path / "empty.git"))
+    empty = {
+        "name": "empty",
+        "role": "source",
+        "repo_url": f"file://{tmp_path / 'empty.git'}",
+    }
+
+    def setup():
+        one = Setup(monkeypatch, home, remote, library=library)
+        one.metadata["repositories"].insert(0, empty)
+        return one
+
+    first = setup()
+    run = first.backend.shell_run
+
+    def die_in_the_library(command, *args, **kwargs):
+        if "repos/lib" in command or ".lib." in command:
+            raise AgentDied(command)
+        return run(command, *args, **kwargs)
+
+    first.backend.shell_run = die_in_the_library
+    with pytest.raises(AgentDied):
+        await first.run()
+    (home / "repos/empty/notes.txt").write_text("somebody's notes\n")
+
+    await setup().run()
+
+    assert_goes_on_from_git(home)
+    assert (home / "repos/empty/notes.txt").read_text() == "somebody's notes\n"
+    assert (home / "repos/lib/lib.py").read_text() == "lib\n"
+
+
+# --- A first start ---
 
 
 @pytest.mark.asyncio
