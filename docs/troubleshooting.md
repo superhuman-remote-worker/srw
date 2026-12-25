@@ -720,6 +720,71 @@ not even that directory could be renamed. Nothing was removed, and End answers
 Delete the directory when nobody needs it any more. A permanent Delete of the
 session removes it with everything else.
 
+## A file from a session is missing in the cloud, and nothing says why
+
+**Symptom.** A file was written to an attached cloud folder, the session sleeps
+or has ended, and the file is not in the cloud. No log mentions it, and the
+session has no `unsent-cloud-files/`.
+
+**Cause.** The folder's client runs in the workspace (an OpenCloud folder, or
+any folder with `connectors.inPodPlane.enabled: false`), and its cloud did not
+answer when the session got a message. The client can stop then. SRW waits only
+for clients that run, so the session could sleep or end without the upload.
+
+**Fix.** The file is still in the session's home folder, in the client's cache:
+`.cache/srw/rclone/<session>/<folder>/vfs-cache/vfs/`. When the cloud answers
+again, resume the session if it has ended, and send it a message; the client
+then uploads the file by itself. A message sent before the cloud answers uploads
+nothing. Do this before you delete the session: a permanent Delete removes the
+file without a question.
+
+The client does not look whether somebody else has changed the file in the cloud
+in the meantime: the session's version goes over it. Nextcloud keeps the other
+one in the versions of the file. To keep both, copy the file in the cloud under
+another name before you send the message.
+
+## A session cannot be ended or deleted: its cloud folder is still uploading
+
+**Symptom.** End and Delete answer 503 `Files of the cloud folder are still
+uploading. Try again when they are done.`, or, when the folders run in
+containers beside the workspace (`connectors.inPodPlane.enabled`, the default),
+`Workspace resident retirement is not yet acknowledged`. After such an End,
+messages, Resume and changes of the folders answer 409.
+
+**Cause.** A cloud folder of the session has files that have not reached the
+cloud yet. End and Delete wait for them, up to about a minute each time, and
+SRW does not try again on its own.
+
+**Fix.** End or delete the session again once the uploads are done. If they
+make no progress, check that the cloud server answers from the workspace.
+
+If the cloud does not come back and nobody has clicked End or Delete yet, a
+folder whose client runs in the workspace (an OpenCloud folder, or any folder
+with `connectors.inPodPlane.enabled: false`) can be given up: detach it, send
+the session a message, and end it then. The message stops the uploads and moves
+their files to `unsent-cloud-files/` in the home folder.
+
+With containers beside the workspace a message does not stop the uploads. There,
+copy the waiting files from the cloud folder to the home folder and compare the
+copies. Then remove the files that have never been in the cloud from the cloud
+folder: that cancels their uploads, and the session can be ended. **Do not remove
+a file that the cloud already has in an older version.** The removal can still
+reach the cloud when it comes back and delete that version. With such a file
+waiting, end the session once the cloud answers again.
+
+If neither helps and nobody needs the session any more, an administrator can
+delete it with these steps. **They remove the session's
+home folder and everything that was not uploaded:**
+
+1. Delete the session. It is refused as above.
+2. Delete its pod, `ws-thread-<first 12 characters of the session's id>`:
+   `kubectl delete pod <pod> -n <namespace>`. It stops within about two minutes.
+3. Delete the session again. Until the pod has stopped, the answer is 503
+   `Workspace resident runtime authority changed or is ambiguous`.
+
+Do not delete the pod of a session that is only to be ended: without a volume
+(`workspace.pvcEnabled: false`) it holds the only copy of the home folder.
+
 ## The workspace pod of an ended session stays
 
 **Symptom.** A session was ended, but its workspace pod is still there. End
@@ -747,7 +812,7 @@ can be sent again after it.
 
 If nobody needs the files, delete the session: that needs no snapshot. Delete
 removes the pod first and then the session's old snapshots. While the store is
-down it therefore answers 503 although the pod is gone; the orchestrator
+down it therefore answers 500 or 503 although the pod is gone; the orchestrator
 finishes it when the store answers again.
 
 A pod that has stopped (an eviction, a node drain) has lost its home folder at
