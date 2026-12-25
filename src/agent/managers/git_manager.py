@@ -44,30 +44,38 @@ _CLONE_POLL_INTERVAL_SECONDS = 10.0
 # Left in the ``.git`` of a workspace root that was cloned on a backend, from
 # the moment the ``.git`` is there until the caller has set the workspace up
 # (``WorkspaceManager.finish_setup``). A workspace that still has it was cut
-# off in between: its files may be missing, and the steps after the clone too.
+# off in between: the steps after the clone may be missing. While it is empty,
+# files are missing too; the command that has checked them all out writes a word
+# into it. An index is no sign of that: a person makes one by staging a file.
 SETUP_UNFINISHED = ".git/srw-setup-unfinished"
 
 # How many files in the way of a clone the refusal names.
 _FILES_NAMED = 10
 _IN_THE_WAY = re.compile(r"^srw-in-the-way: (.+)$", re.MULTILINE)
+_REPLACED = re.compile(r"^srw-replaced: (.+)$", re.MULTILINE)
+
+
+def _named(files: Sequence[str]) -> str:
+    names = ", ".join(sorted(files)[:_FILES_NAMED])
+    return names + (" and more" if len(files) > _FILES_NAMED else "")
+
 
 # See ``GitManager._checkout_command``. Git itself names what is in the way,
 # ignored files too, and then writes nothing. The ``.git`` goes out of the root
 # before anything else, so that the next try cannot take the refusal for a
 # checkout that was cut off. A file (a link by its target) whose content the
-# repository has is deleted, because nothing is lost with it, and Git tries
-# again. An empty file has no content to lose.
-# ``git checkout`` ends with 0 also when it could not write a file, on a full
-# disk for example. So one with an error does not count, and it has an index of
-# its own: without ``.git/index``, ``complete_checkout`` finishes it.
+# repository has is deleted and named, because no content is lost with it, and
+# Git tries again. So is an empty one, and the beginning of HEAD's version: a
+# full disk cuts files short.
+# ``git checkout`` ends with 0 also when it could not write a file, so one with
+# an error does not count as done.
 _CHECKOUT = r"""
-( @NO_COMMIT && exit 0;
-cd @TARGET || exit 1; b=@CLONE; i="$PWD/.git/srw-index";
+( cd @TARGET || exit 1; b=@CLONE;
+@NO_COMMIT && echo done > @MARK && exit 0;
 while :; do
-  out=$(LC_ALL=C GIT_INDEX_FILE="$i" git checkout -q --no-overwrite-ignore 2>&1)
+  out=$(LC_ALL=C git checkout -q --no-overwrite-ignore 2>&1)
     && case "$out" in *"error: "*) false;; esac
-    && mv -- "$i" .git/index && exit 0;
-  rm -f -- "$i" "$i.lock";
+    && echo done > @MARK && exit 0;
   case "$out" in
     *"would be overwritten"*|*"would lose untracked"*) ;;
     *) printf "%s\n" "$out"; exit 1;;
@@ -85,15 +93,27 @@ while :; do
          done < "$b/links" >> "$b/blobs"
       && cat "$b/links" >> "$b/files"
       && git cat-file --batch-check < "$b/blobs" | paste -d " " - "$b/files"
-         | sed "/^[0-9a-f]* blob [0-9]* /d; s|^[^/]*/||" > "$b/left"
-    ) && [ -s "$b/files" ] && [ ! -s "$b/left" ]
-    && tr "\n" "\0" < "$b/files" | xargs -0 -r rm -f --;
-  then mv -T -- "$b/.git" .git && rm -rf -- "$b" || exit 1;
-  else
-    rm -rf -- "$b/.git"; [ -s "$b/left" ] || cp -- "$b/names" "$b/left";
-    sed "s/^/srw-in-the-way: /" "$b/left" | head -n @NAMED > "$b/refused";
-    cat "$b/refused"; exit 1;
+         | sed "/^[0-9a-f]* blob [0-9]* /d; s|^[^/]*/||" > "$b/unknown"
+      && while IFS= read -r f; do
+           [ -f "./$f" ] && [ ! -L "./$f" ]
+             && git cat-file blob "HEAD:$f" 2>/dev/null
+                | head -c "$(stat -c %s -- "./$f")" | cmp -s - "./$f"
+             || printf "%s\n" "$f";
+         done < "$b/unknown" > "$b/left"
+    ) && [ -s "$b/files" ] && [ ! -s "$b/left" ];
+  then
+    tr "\n" "\0" < "$b/files" | xargs -0 -r rm -f --;
+    while IFS= read -r f; do
+      if [ -e "$f" ] || [ -L "$f" ]; then printf "%s\n" "${f#*/}" >&3;
+      else printf "srw-replaced: %s\n" "${f#*/}"; fi;
+    done < "$b/files" > "$b/replaced" 3> "$b/left";
+    head -n @NAMED "$b/replaced";
+    [ -s "$b/left" ]
+      || { mv -T -- "$b/.git" .git && rm -rf -- "$b" || exit 1; continue; };
   fi;
+  rm -rf -- "$b/.git"; [ -s "$b/left" ] || cp -- "$b/names" "$b/left";
+  sed "s/^/srw-in-the-way: /" "$b/left" | head -n @NAMED > "$b/refused";
+  cat "$b/refused"; exit 1;
 done )
 """
 
@@ -123,11 +143,9 @@ class FilesInTheWay(RuntimeError):
     """The workspace holds files that ``writer`` would write over."""
 
     def __init__(self, files: Sequence[str], writer: str):
-        names = ", ".join(sorted(files)[:_FILES_NAMED])
-        more = " and more" if len(files) > _FILES_NAMED else ""
         super().__init__(
             f"{writer} would write over files that are in the workspace: "
-            f"{names}{more}. Nothing was changed. Move them away in the IDE or a "
+            f"{_named(files)}. No file was lost. Move them away in the IDE or a "
             "shell, then resume the job."
         )
 
@@ -1779,7 +1797,8 @@ class GitManager:
 
         Raises:
             FilesInTheWay: With ``keep_files``, when the clone would write over
-                a file that the repository does not have. Nothing was changed.
+                a file that the repository does not have. The ones it has may
+                be gone.
         """
         masked = cls._mask_url_static(url)
         use_backend = backend is not None and getattr(backend, "supports_shell", False)
@@ -1823,10 +1842,17 @@ class GitManager:
                     if not cloned and keep_files:
                         # What it would have answered.
                         output = backend.shell_run(
-                            f"cat -- {folder}/refused", timeout=60, tab_name=shell_tab
+                            f"cat -- {folder}/replaced {folder}/refused",
+                            timeout=60,
+                            tab_name=shell_tab,
                         )
                 elif not cloned:
                     logger.warning(f"git clone failed for {masked}: {output}")
+                if replaced := _REPLACED.findall(output):
+                    logger.info(
+                        f"Files in the workspace were replaced by the clone of "
+                        f"{masked}, which has their content: {_named(replaced)}"
+                    )
                 if not cloned:
                     files = [] if remote_cwd else _IN_THE_WAY.findall(output)
                     if files:
@@ -1931,6 +1957,7 @@ class GitManager:
         script = _CHECKOUT.replace("@TARGET", target).replace("@CLONE", clone)
         script = script.replace("@NO_COMMIT", cls._no_commit_command(target))
         script = script.replace("@NAMED", str(_FILES_NAMED + 1))
+        script = script.replace("@MARK", SETUP_UNFINISHED)
         # On one line, or the shell tab runs it as a script it cannot watch.
         return " ".join(line.strip() for line in script.strip().splitlines())
 
@@ -1953,17 +1980,19 @@ class GitManager:
 
         Only for a workspace that still has :data:`SETUP_UNFINISHED`: the last
         file of such a checkout may be cut short, so it writes over what is
-        there. Git writes the index after the last file, so with an index the
-        files are there. Waits for a command that an earlier agent left running
-        in the tab. Returns whether the files are there now.
+        there. Waits for a command that an earlier agent left running in the
+        tab. Returns whether the files are there now.
         """
         root = shlex.quote(self._backend.root.rstrip("/"))
-        # ``reset`` alone takes a HEAD it cannot read for an empty tree.
+        mark = f"{root}/{SETUP_UNFINISHED}"
+        # Without the index, ``reset`` keeps a file that only a person staged.
+        # Alone it takes a HEAD it cannot read for an empty tree.
         command = (
-            f"{{ rm -f -- {root}/.git/index.lock; [ -e {root}/.git/index ] "
-            f"|| {self._no_commit_command(root)} "
+            f"{{ [ -s {mark} ] "
+            f"|| {{ rm -f -- {root}/.git/index.lock {root}/.git/index; "
+            f"{{ {self._no_commit_command(root)} "
             f"|| {{ git -C {root} rev-parse -q --verify HEAD >/dev/null "
-            f"&& git -C {root} reset -q --hard; }}; }}"
+            f"&& git -C {root} reset -q --hard; }}; }} && echo done > {mark}; }}; }}"
         )
         deadline = time.monotonic() + _CLONE_WAIT_DEADLINE_SECONDS
         while True:

@@ -408,6 +408,60 @@ async def test_a_file_that_the_repository_has_is_not_in_the_way(
 
 
 @pytest.mark.asyncio
+async def test_the_log_names_a_file_that_was_replaced(
+    monkeypatch, remote, home, caplog
+):
+    """Somebody may have put an older version back on purpose."""
+    as_in_an_older_commit(home)
+    (home / "beside.txt").write_text("somebody's\n")
+
+    with caplog.at_level(logging.INFO):
+        await Setup(monkeypatch, home, remote).run()
+
+    assert_goes_on_from_git(home)
+    (line,) = [
+        r
+        for r in map(logging.LogRecord.getMessage, caplog.records)
+        if "were replaced" in r
+    ]
+    assert "plan.md" in line and "beside.txt" not in line
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write everywhere")
+async def test_a_refusal_after_some_files_were_replaced_claims_no_more_than_is_true(
+    monkeypatch, work, remote, home, caplog
+):
+    (work / "docs").mkdir()
+    (work / "docs/a.md").write_text("a\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "docs")
+    git(work, "push", "-q", "origin", BRANCH)
+    as_in_the_repository(home)
+    (home / "docs").mkdir()
+    (home / "docs/a.md").write_text("a\n")
+    (home / "docs").chmod(0o555)
+    try:
+        with caplog.at_level(logging.INFO), pytest.raises(RuntimeError) as refused:
+            await Setup(monkeypatch, home, remote).run()
+    finally:
+        (home / "docs").chmod(0o755)
+
+    assert files_in(home) == {"docs/a.md": "a\n"}
+    assert "Nothing was changed" not in str(refused.value)
+    assert "workspace: docs/a.md. No file was lost" in str(refused.value)
+    (line,) = [
+        r
+        for r in map(logging.LogRecord.getMessage, caplog.records)
+        if "were replaced" in r
+    ]
+    assert "result.txt" in line and "docs/a.md" not in line
+
+    await Setup(monkeypatch, home, remote).run()
+    assert_goes_on_from_git(home)
+
+
+@pytest.mark.asyncio
 async def test_one_file_in_the_way_keeps_the_known_ones_too(monkeypatch, remote, home):
     (home / "result.txt").write_text("work\n")
     (home / "plan.md").write_text("somebody's plan\n")
@@ -435,7 +489,7 @@ async def test_a_folder_that_cannot_be_written_does_not_count_as_checked_out(
     try:
         with pytest.raises(RuntimeError, match="could not be checked out"):
             await Setup(monkeypatch, home, remote).run()
-        assert (home / MARKER).exists() and not (home / ".git/index").exists()
+        assert (home / MARKER).read_text() == ""
     finally:
         (home / "docs").chmod(0o755)
 
@@ -967,8 +1021,27 @@ async def test_a_damaged_clone_is_no_repository_without_a_commit(
     assert "delete the folder .git and the file .srw_seeded" in str(refused.value)
     shutil.rmtree(home / ".git")
     (home / ".srw_seeded").unlink()
+    # Git may have cut this one short, on a full disk for example.
+    (home / "result.txt").write_text("wo")
     await Setup(monkeypatch, home, remote).run()
     assert_goes_on_from_git(home)
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_is_staged_in_half_a_checkout_does_not_finish_it(
+    tmp_path, monkeypatch, remote, home
+):
+    """The next commit would delete every file that is still missing."""
+    await die_in_the_checkout(tmp_path, monkeypatch, home, remote)
+    (home / ".git/index.lock").unlink(missing_ok=True)
+    (home / "notes.txt").write_text("somebody's\n")
+    git(home, "add", "notes.txt")
+    assert (home / ".git/index").exists() and not (home / "result.txt").exists()
+
+    await Setup(monkeypatch, home, remote).run()
+
+    assert_goes_on_from_git(home)
+    assert (home / "notes.txt").read_text() == "somebody's\n"
 
 
 def full_disk(tmp_path) -> dict[str, str]:

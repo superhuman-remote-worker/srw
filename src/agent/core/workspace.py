@@ -840,8 +840,9 @@ class WorkspaceManager:
             raise RuntimeError(
                 f"The clone of job repo '{repo_name}' was cut off and its files "
                 "could not be checked out. Look at the free space and the "
-                f"permissions in the workspace. If this stays, delete {leftovers} "
-                "there in the IDE or a shell, then resume the job: it is cloned again."
+                "permissions in the workspace, then resume the job. If this stays, "
+                f"delete {leftovers} there in the IDE or a shell and resume again: "
+                "the repository is cloned again."
             )
         origin = git_mgr.remote_url("origin")
         same_origin = bool(
