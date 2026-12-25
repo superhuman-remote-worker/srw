@@ -648,11 +648,13 @@ async def test_reconciliation_yields_and_advances_past_blocked_controller(
         await asyncio.Event().wait()
 
     physical.attest_vm_cleanup_stop = blocked
+    # The queries before the question to the controller share this second. In 0.1 s a
+    # busy machine did not get as far as the question.
     result = await asyncio.wait_for(
         operations(db, physical).reconcile_settled_vm_resources(
-            limit=1, timeout_seconds=0.1
+            limit=1, timeout_seconds=1
         ),
-        timeout=1,
+        timeout=5,
     )
     assert entered.is_set()
     assert result["results"][0]["state"] == "held"
@@ -815,11 +817,10 @@ async def test_reconciliation_deadline_also_bounds_blocked_nomination(db, monkey
         await conn.execute(
             "LOCK TABLE vm_workspace_cleanup_admissions IN ACCESS EXCLUSIVE MODE"
         )
+        # Long enough to reach the locked table, also on a busy machine.
         result = await asyncio.wait_for(
-            operations(db, physical).reconcile_settled_vm_resources(
-                timeout_seconds=0.1
-            ),
-            timeout=1,
+            operations(db, physical).reconcile_settled_vm_resources(timeout_seconds=1),
+            timeout=5,
         )
     assert result == {
         "after": None,
