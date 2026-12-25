@@ -44,6 +44,7 @@ from orchestrator.services.completion_effect_reconciliation import (
     probe_completion_pull_request,
 )
 from orchestrator.services.datasource_policy import default_datasource_selection
+from shared.content_redaction import sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -732,7 +733,9 @@ def render_loop_job_history(records: list[dict[str, Any]]) -> str:
         if summary and summary != "(none recorded)":
             line += f" — {summary[:240]}"
         if record.get("error"):
-            line += f" — error: {' '.join(str(record['error']).split())[:160]}"
+            # Redacted before the cut: half a credential matches no pattern.
+            error = sanitize_text(str(record["error"]))
+            line += f" — error: {' '.join(error.split())[:160]}"
         lines.append(line)
     return "\n".join(lines)
 

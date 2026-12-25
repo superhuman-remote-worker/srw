@@ -119,6 +119,8 @@ async def get_job_subjobs(
     *, job_id: str, dependencies: JobInspectionDependencies
 ) -> dict[str, Any]:
     """Run the existing read after its transport authorization has completed."""
+    from orchestrator.services.job_projection import shown_error
+
     try:
         rows = await dependencies.store.get_job_subjob_roster(job_id)
     except Exception as e:
@@ -143,7 +145,7 @@ async def get_job_subjobs(
                 # value the list's own child rows badge themselves with.
                 "config_name": row["config_name"],
                 "origin": row["origin"],
-                "error_message": row["error_message"],
+                "error_message": shown_error(row["error_message"]),
                 "created_at": row["created_at"],
                 "completed_at": row["completed_at"],
                 "updated_at": row["updated_at"],

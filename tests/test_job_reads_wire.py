@@ -295,6 +295,36 @@ async def test_project_array_publishes_no_workspace_binding_or_ide_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", [DETAIL, PROJECT_JOBS])
+async def test_the_error_of_a_job_carries_no_credential(reads_wire, path):
+    """Only the credential is gone: the rest of the answer is the same."""
+    raw = "push to https://oauth2:9f86d081884c7d659a2feaa0c55ad015@git.local/r failed"
+    shown = "push to https://[REDACTED]@git.local/r failed"
+
+    async def answer(text):
+        fields = {
+            "status": "failed",
+            "error_message": text,
+            "error_details": json.dumps({"type": "push", "message": text}),
+        }
+        reads_wire.state.job.update(fields)
+        for row in reads_wire.state.rows:
+            row.update(fields)
+        response = await get(reads_wire, path)
+        assert response.status_code == 200, response.text
+        return response
+
+    expected = await answer(shown)
+    response = await answer(raw)
+
+    assert response.json() == expected.json()
+    body = response.json()
+    for job in body if isinstance(body, list) else [body]:
+        assert job["error_message"] == shown
+        assert json.loads(job["error_details"]) == {"type": "push", "message": shown}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("as_text", [False, True])
 async def test_detail_leaves_the_frozen_configuration_out_unless_asked(
     reads_wire, as_text

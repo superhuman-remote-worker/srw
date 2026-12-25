@@ -65,6 +65,7 @@ from orchestrator.services.config_overrides import (
     refuse_hidden_values,
     validated_config_name as _validated_config_name,
 )
+from orchestrator.services.job_projection import shown_error
 from orchestrator.services.managed_repository_authority import (
     ManagedRepositoryAuthorityError,
     create_managed_repository,
@@ -1495,13 +1496,21 @@ async def unlink_datasource_from_project(
 # =============================================================================
 
 
+def _shown_job_record(record: dict[str, Any]) -> dict[str, Any]:
+    """The record keeps the job's error text; it is shown like the job's."""
+    if not record.get("error"):
+        return record
+    return {**record, "error": shown_error(record["error"])}
+
+
 async def list_project_job_records(
     project_id: str, *, limit: int, dependencies: ProjectDependencies
 ) -> list[dict[str, Any]]:
     """Return orchestrator-owned terminal history for a project."""
-    return await dependencies.store.list_project_job_change_records(
+    records = await dependencies.store.list_project_job_change_records(
         project_id, limit=limit
     )
+    return [_shown_job_record(record) for record in records]
 
 
 async def get_job_change_record(
@@ -1511,7 +1520,7 @@ async def get_job_change_record(
     record = await dependencies.store.get_job_change_record(job_id)
     if not record:
         raise HTTPException(status_code=404, detail="Job change record not found")
-    return record
+    return _shown_job_record(record)
 
 
 async def promote_job(

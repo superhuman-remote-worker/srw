@@ -323,6 +323,65 @@ def test_job_projection_preserves_shape_extensions_and_input(as_text):
     }
 
 
+# Synthetic, never real.
+ERROR_TOKEN = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+RAW_ERROR = (
+    f"fatal: unable to access 'https://oauth2:{ERROR_TOKEN}@gitea.local/o/r.git/': 403"
+)
+SHOWN_ERROR = "fatal: unable to access 'https://[REDACTED]@gitea.local/o/r.git/': 403"
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_error_of_a_job_comes_back_without_a_credential_in_it(as_text):
+    """The same text stands in the structured error and in the records the
+    server keeps of a pause, a hold and a trip: one answer, one rule."""
+    details = {"type": "delivery_failed", "message": RAW_ERROR, "resume": False}
+    records = {
+        "infra_transient": {"attempts": 2, "last_error": RAW_ERROR},
+        "_operator_pause_hold": {
+            "source": "workspace_recovery_unavailable",
+            "attention": {"detail": RAW_ERROR, "recovery_attempts": 3},
+        },
+        "_lease_recovery_last_trip": {
+            "error_message": RAW_ERROR,
+            "error_details": details,
+        },
+    }
+    context = {"instructions": "Use password: hunter2 in the demo", **records}
+    source = {
+        "status": "failed",
+        "error_message": RAW_ERROR,
+        "error_details": json.dumps(details) if as_text else details,
+        "context": json.dumps(context) if as_text else context,
+        "workspace_contract": {"state": "ready"},
+    }
+    before = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == before, "the stored value stays as it is"
+    assert ERROR_TOKEN not in repr(result)
+    assert result["error_message"] == SHOWN_ERROR
+    assert isinstance(result["error_details"], str if as_text else dict)
+    shown = result["error_details"]
+    assert (json.loads(shown) if as_text else shown) == {
+        **details,
+        "message": SHOWN_ERROR,
+    }
+    public = json.loads(result["context"]) if as_text else result["context"]
+    assert public == json.loads(json.dumps(context).replace(RAW_ERROR, SHOWN_ERROR))
+
+
+@pytest.mark.parametrize("error", [None, "", "Workspace ran out of memory (4 GiB)."])
+def test_an_error_without_a_credential_comes_back_as_it_is(error):
+    source = {"status": "failed", "error_message": error, "error_details": None}
+
+    result = redact(source)
+
+    assert result["error_message"] == error
+    assert result["error_details"] is None
+
+
 @pytest.mark.parametrize("config", [None, {"llm": {"model": "m"}}])
 @pytest.mark.parametrize("as_text", [False, True])
 def test_a_legacy_git_remote_comes_back_without_its_password(as_text, config):

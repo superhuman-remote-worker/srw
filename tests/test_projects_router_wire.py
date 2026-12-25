@@ -172,6 +172,48 @@ def _wire(
 
 
 # =============================================================================
+# The history record of a job
+# =============================================================================
+
+
+@pytest.mark.parametrize("error", [None, "Push refused by the server (403)."])
+def test_a_history_record_without_a_credential_is_served_unchanged(error):
+    record = {"job_id": JOB_ID, "status": "failed", "error": error}
+    wired = _wire(
+        store=_store(
+            list_project_job_change_records=AsyncMock(return_value=[dict(record)]),
+            get_job_change_record=AsyncMock(return_value=dict(record)),
+        )
+    )
+    one = wired.client.get(f"/api/jobs/{JOB_ID}/change-record")
+    several = wired.client.get(f"/api/projects/{PROJECT_ID}/job-records")
+    assert one.json() == record
+    assert several.json() == [record]
+
+
+def test_the_error_of_a_history_record_carries_no_credential():
+    """The record keeps the job's error text: it is shown like the job's."""
+    record = {
+        "job_id": JOB_ID,
+        "record_type": "job_record",
+        "status": "failed",
+        "changes": [{"kind": "file", "path": "out/report.md"}],
+        "error": "push to https://oauth2:9f86d081884c7d659a2feaa0c55ad015@git.local/r failed",
+    }
+    wired = _wire(
+        store=_store(
+            list_project_job_change_records=AsyncMock(return_value=[dict(record)]),
+            get_job_change_record=AsyncMock(return_value=dict(record)),
+        )
+    )
+    shown = {**record, "error": "push to https://[REDACTED]@git.local/r failed"}
+    one = wired.client.get(f"/api/jobs/{JOB_ID}/change-record")
+    several = wired.client.get(f"/api/projects/{PROJECT_ID}/job-records")
+    assert one.json() == shown
+    assert several.json() == [shown]
+
+
+# =============================================================================
 # One refusal per gate tier
 # =============================================================================
 

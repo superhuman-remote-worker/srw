@@ -47,6 +47,7 @@ from orchestrator.security.access import (
     mcp_scope_project_id,
     require_personal_scope,
 )
+from orchestrator.services.job_projection import shown_error
 from orchestrator.services.notification_api import notification_jsonable
 from orchestrator.services.notification_catalog import (
     ActionContext,
@@ -343,12 +344,14 @@ def register_notification_actions(
             "created_at",
             "updated_at",
             "completed_at",
-            "error_message",
         )
         return notification_jsonable(
             {
                 "kind": "job",
-                "job": {k: job.get(k) for k in keep},
+                "job": {
+                    **{k: job.get(k) for k in keep},
+                    "error_message": shown_error(job.get("error_message")),
+                },
                 "freeze_data": freeze_data,
             }
         )

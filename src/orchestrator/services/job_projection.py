@@ -39,6 +39,7 @@ from orchestrator.services.snapshot_retention import (
     snapshot_kept_until,
 )
 from orchestrator.services.vm_creation_progress import vm_creation_projection
+from shared.content_redaction import sanitize_data, sanitize_text
 from shared.hidden_credentials import hide_transport_credentials
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
@@ -66,6 +67,35 @@ def public_snapshot_record(snapshot: Any) -> Any:
         for key, value in snapshot.items()
         if key not in SNAPSHOT_CAPTURE_KEYS
     }
+
+
+#: The ``context`` records in which the server keeps the text of a failure it
+#: also wrote to ``error_message``: the retried infrastructure failure, the
+#: hold of a pause and the last tripped recovery.
+_FAILURE_RECORD_KEYS = (
+    "infra_transient",
+    "_operator_pause_hold",
+    "_lease_recovery_last_trip",
+)
+
+
+def shown_error(error: Any) -> Any:
+    """The error of a job as people and agents see it: a failed push or a
+    provider's answer can quote a credential. The row keeps the text as it is;
+    ``None`` stays ``None``."""
+    return sanitize_text(error) if isinstance(error, str) else error
+
+
+def _shown_error_record(record: Any) -> Any:
+    """:func:`shown_error` for a structured record, in its JSONB form."""
+    if not isinstance(record, str):
+        return sanitize_data(record).value
+    try:
+        parsed = json.loads(record)
+    except (json.JSONDecodeError, TypeError):
+        return sanitize_text(record)
+    clean = sanitize_data(parsed)
+    return json.dumps(clean.value) if clean.redacted else record
 
 
 class JobCloudBackend(Protocol):
@@ -254,6 +284,10 @@ def redact_job_config_override(
     """Strip credentials and private workspace lease identity from a job."""
 
     job = dict(job)
+    if "error_message" in job:
+        job["error_message"] = shown_error(job["error_message"])
+    if job.get("error_details"):
+        job["error_details"] = _shown_error_record(job["error_details"])
     # Read before anything is stripped: the view compares the Pod a release
     # record names with the workspace's, both of which go below. It holds
     # only its state, a time and a fixed reason code. A list row carries no
@@ -357,6 +391,9 @@ def redact_job_config_override(
             public_context["snapshot"] = public_snapshot_record(
                 public_context["snapshot"]
             )
+        for key in _FAILURE_RECORD_KEYS:
+            if key in public_context:
+                public_context[key] = _shown_error_record(public_context[key])
         # A row from before managed repositories had credential-free URLs
         # holds the Git server's password in ``git_remote_url``.
         public_context = strip_url_userinfo(public_context)

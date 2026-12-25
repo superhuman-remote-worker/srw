@@ -634,6 +634,50 @@ async def test_both_rosters_publish_one_sanitized_spawn_shape(inspection_wire, a
 
 
 @pytest.mark.asyncio
+async def test_the_error_of_a_subjob_carries_no_credential(inspection_wire):
+    """The panel lists the subjobs with their errors."""
+    raw = "clone of https://oauth2:9f86d081884c7d659a2feaa0c55ad015@git.local/r failed"
+    child = {
+        "id": UUID(THREAD),
+        "parent_job_id": UUID(JOB),
+        "depth": 0,
+        "description": "Research",
+        "status": "failed",
+        "config_name": "scholar",
+        "origin": "subjob",
+        "error_message": raw,
+        "created_at": STAMP,
+        "completed_at": STAMP,
+        "updated_at": STAMP,
+    }
+    inspection_wire.db.get_job_subjob_roster.side_effect = None
+    inspection_wire.db.get_job_subjob_roster.return_value = [
+        child,
+        {**child, "error_message": None},
+    ]
+
+    response = await get(inspection_wire, f"{JOB_PATH}/subjobs")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    stamp = body["subjobs"][0]["created_at"]
+    shown = {
+        **child,
+        "id": THREAD,
+        "parent_job_id": JOB,
+        "error_message": "clone of https://[REDACTED]@git.local/r failed",
+        "created_at": stamp,
+        "completed_at": stamp,
+        "updated_at": stamp,
+    }
+    assert body == {
+        "job_id": JOB,
+        "count": 2,
+        "subjobs": [shown, {**shown, "error_message": None}],
+    }
+
+
+@pytest.mark.asyncio
 async def test_evidence_exception_never_discloses_private_coordinates(
     inspection_wire, monkeypatch
 ):

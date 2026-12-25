@@ -195,6 +195,23 @@ async def test_list_item_carries_the_phases_column_as_json(wire, phases):
 
 
 @pytest.mark.asyncio
+async def test_the_error_of_a_listed_job_carries_no_credential(wire):
+    """Only the credential is gone: the rest of the page is byte-identical."""
+    raw = "clone of https://oauth2:9f86d081884c7d659a2feaa0c55ad015@git.local/r failed"
+    shown = "clone of https://[REDACTED]@git.local/r failed"
+    params = {"as_of": WATERMARK}
+    wire.result.jobs = [row(status="failed", error_message=shown)]
+    expected = await get(wire, params)
+    wire.result.jobs = [row(status="failed", error_message=raw)]
+
+    response = await get(wire, params)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["jobs"][0]["error_message"] == shown
+    assert response.json() == expected.json()
+
+
+@pytest.mark.asyncio
 async def test_job_list_reads_one_authorized_startup_batch(wire):
     view = {
         "stage": "scheduling",
@@ -655,6 +672,7 @@ def list_store(wire, monkeypatch):
 
     store.acquire = acquire
     store.container_workspace_creation_views = AsyncMock(return_value={})
+    store.get_system_setting = AsyncMock(return_value=None)
 
     async def read_vm_idle_states(_store, *, owner_kind, owner_ids):
         assert owner_kind == "job"
