@@ -162,6 +162,106 @@ async def test_standing_sessions_keep_prior_tools_and_their_own_overrides():
     )
 
 
+@pytest.mark.parametrize("encoded", [False, True])
+@pytest.mark.asyncio
+async def test_preservation_leaves_project_paths_at_their_original_priority(encoded):
+    import json
+
+    from orchestrator.services.config_resolver import resolve_config
+    from orchestrator.services.manifest_experts import project_expert_resource
+
+    row = old_row()
+    db, store = mocks(row)
+    project_override = {
+        "tools": {"job_control": []},
+        "officer": {"max_actions_per_wake": 23},
+    }
+    own = {
+        "officer": {"enabled": True},
+        "llm": {"model": "owner-model", "temperature": None},
+    }
+    db.fetch.return_value = [
+        {
+            "id": uuid4(),
+            "project_id": uuid4(),
+            "metadata": {"expert_id": str(row["linked_id"]), "config_override": own},
+        }
+    ]
+    db.get_project_expert_link.return_value = {
+        "config_override": json.dumps(project_override) if encoded else project_override
+    }
+    before = resolve_config(
+        base_config_name="session_base",
+        expert_row=project_expert_resource({}, row),
+        project_overrides=project_override,
+        request_override=own,
+    )
+    await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    saved = json.loads(db.execute.call_args_list[0].args[2])
+    assert "job_control" not in saved["tools"]
+    assert "max_actions_per_wake" not in saved["officer"]
+    assert saved["llm"]["temperature"] is None
+    assert (
+        saved["tools"]["orchestrator"]
+        == srw_private_config(row["document"])["config"]["tools"]["orchestrator"]
+    )
+    after = resolve_config(
+        base_config_name="session_base",
+        expert_row=project_expert_resource({}, {**row, "document": shipped()}),
+        project_overrides=project_override,
+        request_override=saved,
+    )
+    for group in ("job_control", "orchestrator"):
+        assert after["agent"]["tools"][group] == before["agent"]["tools"][group]
+    assert after["agent"]["officer"] == before["agent"]["officer"]
+    assert after["agent"]["llm"] == before["agent"]["llm"]
+
+
+@pytest.mark.parametrize(
+    "layer", ["project_overrides", "db_overrides", "user_settings", "request_override"]
+)
+def test_omitting_upper_paths_preserves_each_resolver_layer(layer):
+    from orchestrator.services.bundled_expert_upgrades import _without_overrides
+    from orchestrator.services.config_resolver import resolve_config
+    from orchestrator.services.manifest_experts import project_expert_resource
+    from shared.runtime.core.loader import deep_merge
+
+    row = old_row()
+    upper = {"tools": {"job_control": []}, "llm": {"temperature": 0.17}}
+    preserved = srw_private_config(row["document"])["config"]
+    preserved = _without_overrides(preserved, upper)
+    assert "job_control" not in preserved["tools"]
+    overrides = {layer: upper}
+    before = resolve_config(
+        base_config_name="session_base",
+        expert_row=project_expert_resource({}, row),
+        **overrides,
+    )
+    overrides["request_override"] = (
+        preserved if layer != "request_override" else deep_merge(upper, preserved)
+    )
+    after = resolve_config(
+        base_config_name="session_base",
+        expert_row=project_expert_resource({}, {**row, "document": shipped()}),
+        **overrides,
+    )
+    for group in ("job_control", "orchestrator"):
+        assert after["agent"]["tools"][group] == before["agent"]["tools"][group]
+    assert after["agent"]["llm"] == before["agent"]["llm"]
+
+
+def test_omitting_paths_keeps_siblings_and_honours_parent_clears_and_lists():
+    from orchestrator.services.bundled_expert_upgrades import _without_overrides
+
+    assert _without_overrides(
+        {
+            "tools": {"job_control": ["old"], "research": ["web_search"]},
+            "llm": {"model": "old"},
+        },
+        {"tools": {"job_control": []}, "llm": None},
+    ) == {"tools": {"research": ["web_search"]}}
+
+
 @pytest.mark.asyncio
 async def test_preserved_standing_session_keeps_its_legacy_persona_and_routed_tools():
     import json

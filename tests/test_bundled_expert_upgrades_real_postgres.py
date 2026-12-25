@@ -26,7 +26,7 @@ SCOPE = {"kind": "Catalog", "name": "shared"}
 MARKER = "experts.centurion.seed.1"
 
 
-async def _old(db, *, edited=False, backfilled=False):
+async def _old(db, *, edited=False, backfilled=False, linked_id=None):
     document = next(shipped_predecessors(CONFIG, "centurion", 1))
     private = document["spec"]["runtime"]["config"]
     if edited:
@@ -39,7 +39,12 @@ async def _old(db, *, edited=False, backfilled=False):
         await store.lock_catalog()
         await store.lock_identity(document)
         row, _ = await store.save(
-            document, resolved, content_revision(resolved["spec"]), [], owner_id=None
+            document,
+            resolved,
+            content_revision(resolved["spec"]),
+            [],
+            owner_id=None,
+            linked_id=linked_id,
         )
         await sync_expert_identity(db, row)
         return await store.by_name("Expert", SCOPE, "centurion")
@@ -159,6 +164,76 @@ async def test_standing_officer_keeps_the_old_tools(database):
     assert "reply_to_job_message" in override["tools"]["job_control"]
     assert override["llm"]["model"] == "owner-model"
     assert override["officer"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_standing_upgrade_preserves_project_and_thread_override_paths(database):
+    from orchestrator.services.config_resolver import resolve_config
+    from orchestrator.services.manifest_experts import project_expert_resource
+
+    db = database
+    expert_id = await db.fetchval(
+        "INSERT INTO experts(name,display_name,expert_type,managed_key,is_global) "
+        "VALUES('centurion','Centurion','session','test-centurion-seed',TRUE) RETURNING id"
+    )
+    old = await _old(db, linked_id=expert_id)
+    owner = await db.create_user("Project officer owner")
+    project_id = await db.fetchval(
+        "INSERT INTO projects(name) VALUES('Officer') RETURNING id"
+    )
+    project_override = {
+        "tools": {"job_control": []},
+        "officer": {"max_actions_per_wake": 23},
+    }
+    await db.execute(
+        "INSERT INTO project_experts(project_id,expert_id,config_override) VALUES($1,$2,$3::jsonb)",
+        project_id,
+        expert_id,
+        json.dumps(project_override),
+    )
+    own = {
+        "officer": {"enabled": True},
+        "llm": {"model": "owner-model", "temperature": None},
+    }
+    thread_id = uuid4()
+    await db.execute(
+        "INSERT INTO threads(id,user_id,project_id,config_name,metadata) VALUES($1,$2,$3,'centurion',$4::jsonb)",
+        thread_id,
+        owner["id"],
+        project_id,
+        json.dumps({"expert_id": str(expert_id), "config_override": own}),
+    )
+    before = resolve_config(
+        base_config_name="session_base",
+        expert_row=project_expert_resource({}, old),
+        project_overrides=project_override,
+        request_override=own,
+    )
+    await seed_bundled_expert_manifests(db, CONFIG)
+    raw = await db.fetchval("SELECT metadata FROM threads WHERE id=$1", thread_id)
+    metadata = json.loads(raw) if isinstance(raw, str) else raw
+    saved = metadata["config_override"]
+    assert "job_control" not in saved["tools"]
+    assert "max_actions_per_wake" not in saved["officer"]
+    assert saved["llm"]["temperature"] is None
+    new = await ManifestStore(db).by_id(old["id"])
+    after = resolve_config(
+        base_config_name="session_base",
+        expert_row=project_expert_resource({}, new),
+        project_overrides=project_override,
+        request_override=saved,
+    )
+    assert (
+        after["agent"]["tools"]["job_control"]
+        == before["agent"]["tools"]["job_control"]
+        == []
+    )
+    assert (
+        after["agent"]["tools"]["orchestrator"]
+        == before["agent"]["tools"]["orchestrator"]
+    )
+    assert after["agent"]["officer"] == before["agent"]["officer"]
+    assert after["agent"]["llm"] == before["agent"]["llm"]
 
 
 @pytest.mark.asyncio

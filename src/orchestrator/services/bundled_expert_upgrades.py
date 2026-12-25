@@ -97,6 +97,43 @@ def shipped_predecessors(config_dir: Path, name: str, version: int):
                     yield _comparison(candidate)
 
 
+def _without_overrides(config, override):
+    """Keep only paths an upper layer leaves unset; lists are single values."""
+    result = deepcopy(config)
+    for key, value in override.items():
+        if key not in result:
+            continue
+        if isinstance(value, dict) and isinstance(result[key], dict):
+            remaining = _without_overrides(result[key], value)
+            if remaining:
+                result[key] = remaining
+            else:
+                del result[key]
+        else:
+            del result[key]
+    return result
+
+
+def is_shipped_centurion(row, config_dir, *, version=1):
+    """Both stored views must match recognised, unedited shipped content."""
+    history = json.loads(
+        (
+            config_dir / "experts" / "centurion" / "upgrades" / f"{version}.json"
+        ).read_text()
+    )
+    digests = history["persona_digests"]
+    expected = [
+        _comparison(candidate, digests)
+        for candidate in shipped_predecessors(config_dir, "centurion", version)
+    ]
+    return (
+        content_revision(row["resolved"]["spec"]) == row["revision"]
+        and _comparison(row["document"], digests) in expected
+        and _comparison(row["resolved"], digests)
+        == _comparison(row["document"], digests)
+    )
+
+
 async def _preserve_standing_sessions(db, row, replacement):
     """Keep existing standing sessions' behavior in their ordinary overrides."""
     private = srw_private_config(row["document"])
@@ -106,7 +143,7 @@ async def _preserve_standing_sessions(db, row, replacement):
     preserved = {**old, **{k: effective[k] for k in changed_keys if k in effective}}
     preserved.pop("$extends", None)
     sessions = await db.fetch(
-        """SELECT id,metadata FROM threads
+        """SELECT id,project_id,metadata FROM threads
         WHERE (metadata->>'expert_id'=$1 OR config_name IN ('centurion','experts/centurion'))
         AND (metadata->'config_override'->'officer'->>'enabled'='true'
           OR metadata->'config_override'->'officer'->>'conference'='true')
@@ -117,7 +154,23 @@ async def _preserve_standing_sessions(db, row, replacement):
         metadata = session["metadata"]
         if isinstance(metadata, str):
             metadata = json.loads(metadata)
-        override = deep_merge(preserved, metadata.get("config_override") or {})
+        session_preserved = preserved
+        expert_id = metadata.get("expert_id")
+        if session.get("project_id") and expert_id:
+            link = await db.get_project_expert_link(
+                project_id=str(session["project_id"]), expert_id=str(expert_id)
+            )
+            if link:
+                project_override = link.get("config_override") or {}
+                if isinstance(project_override, str):
+                    project_override = json.loads(project_override)
+                session_preserved = _without_overrides(
+                    session_preserved, project_override
+                )
+        own_override = metadata.get("config_override") or {}
+        override = deep_merge(
+            own_override, _without_overrides(session_preserved, own_override)
+        )
         await db.execute(
             """UPDATE threads SET metadata=jsonb_set(metadata,'{config_override}',$2::jsonb)
             WHERE id=$1""",
@@ -146,22 +199,8 @@ async def upgrade_bundled_expert(db, store, config_dir, document, *, version=1):
     )
     changed = False
     if row:
-        history = json.loads(
-            (
-                config_dir / "experts" / "centurion" / "upgrades" / f"{version}.json"
-            ).read_text()
-        )
-        digests = history["persona_digests"]
-        expected = [
-            _comparison(candidate, digests)
-            for candidate in shipped_predecessors(config_dir, "centurion", version)
-        ]
-        if (
-            not row.get("managed_by")
-            and content_revision(row["resolved"]["spec"]) == row["revision"]
-            and _comparison(row["document"], digests) in expected
-            and _comparison(row["resolved"], digests)
-            == _comparison(row["document"], digests)
+        if not row.get("managed_by") and is_shipped_centurion(
+            row, config_dir, version=version
         ):
             await _preserve_standing_sessions(db, row, document)
             resolved = preview_documents([document])["resolved"][0]
