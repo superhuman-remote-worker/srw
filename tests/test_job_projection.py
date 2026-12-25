@@ -586,10 +586,10 @@ def _restore(source):
     ids=["git", "git_saved", "snapshot", "kept", "no_record"],
 )
 def test_public_job_says_where_its_workspace_came_from(as_text, record, expected):
-    source = (
-        released_job(as_text=as_text, workspace_restore=record)
-        if record is not None
-        else released_job(as_text=as_text)
+    source = released_job(
+        as_text=as_text,
+        snapshot={"status": "available"},
+        **({"workspace_restore": record} if record is not None else {}),
     )
 
     result = redact(source)

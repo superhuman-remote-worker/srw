@@ -30,6 +30,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from orchestrator.services.ssh_helpers import orchestrator_can_reach
+from orchestrator.services.vm_provisioning_cleanup import (
+    DISK_STAYS_KEY,
+    note_that_a_disk_stays,
+)
 from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
     _REAPABLE_JOB_STATUSES,
@@ -1011,7 +1015,8 @@ async def _release_admitted_vm(
             ):
                 # That was noted before the delete was sent. The clean-up stays open
                 # until then: after a Resume the next VM needs the name of the disk.
-                return FreedJobVM("retry_pending", outcome)
+                await end.note(note_that_a_disk_stays(end.job_id, vm, now=time.time()))
+                return FreedJobVM(DISK_STAYS_KEY, outcome)
             claim = claim_digest(context)
             if not await end.note(
                 {

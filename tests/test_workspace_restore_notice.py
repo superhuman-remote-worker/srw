@@ -121,19 +121,26 @@ def test_the_git_notice_text():
 
 
 @pytest.mark.parametrize(
-    ("restore", "said"),
+    ("restore", "store", "said"),
     [
-        ({"source": "git", "saved_copy": True}, GIT_NOTICE + SAVED_COPY_NOTICE),
-        ({"source": "git", "saved_copy": False}, GIT_NOTICE),
-        ({"source": "git"}, GIT_NOTICE),
-        ({"source": "volume", "saved_copy": True}, VOLUME_NOTICE),
+        ({"saved_copy": True}, "available", GIT_NOTICE + SAVED_COPY_NOTICE),
+        # The next save leaves it where it is.
+        ({"saved_copy": True}, "capturing", GIT_NOTICE + SAVED_COPY_NOTICE),
+        # The retention sweep deleted it.
+        ({"saved_copy": True}, "gc_deleted", GIT_NOTICE),
+        ({"saved_copy": True}, None, GIT_NOTICE),
+        ({"saved_copy": False}, "available", GIT_NOTICE),
+        ({}, "available", GIT_NOTICE),
+        ({"saved_copy": True, "source": "volume"}, "available", VOLUME_NOTICE),
     ],
 )
-def test_the_git_notice_of_a_vm_names_the_saved_copy(restore, said):
-    pending = {"notice_pending": True, "notice_id": NOTICE_ID}
-    # Whatever the Job has saved since then is of the new workspace.
-    snapshot = {"status": "available", "source_type": "vm", "created_at": "later"}
-    context = {"workspace_restore": restore | pending, "snapshot": snapshot}
+def test_the_git_notice_of_a_vm_names_the_saved_copy_while_it_is_there(
+    restore, store, said
+):
+    record = {"source": "git", "notice_pending": True, "notice_id": NOTICE_ID}
+    context = {"workspace_restore": record | restore}
+    if store is not None:
+        context["snapshot"] = {"status": store}
 
     assert pending_notice_fields(context)["workspace_notice"] == said
 

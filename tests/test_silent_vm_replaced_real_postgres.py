@@ -993,7 +993,7 @@ async def test_a_disk_that_does_not_go_is_named_after_an_hour(
             assert REPLACED in await _page(db, owner)
 
         if ended:
-            await _is_an_hour_old(db, owner)
+            await _set_vm(db, owner, disk_stays={"since": 0, "reported": False})
         await _for(3 * 3600, dispatcher, reaper)
 
     [line] = named()

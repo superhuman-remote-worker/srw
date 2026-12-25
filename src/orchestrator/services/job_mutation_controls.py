@@ -38,6 +38,7 @@ from orchestrator.services.vm_idle_lifecycle import (
     retained_terminal_rootdisk,
 )
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
+from orchestrator.services.vm_provisioning_cleanup import DISK_STAYS_KEY
 from orchestrator.services.vm_thread_legacy_absence import (
     VM_TAKES_DISK_ALONG_MESSAGE,
     FailedVMNotSettled,
@@ -533,6 +534,12 @@ class JobControlOperations:
                 pause // 60,
             )
         except Exception as exc:
+            if (
+                isinstance(exc, VMTeardownUnproven)
+                and exc.disposition == DISK_STAYS_KEY
+            ):
+                # The VM is gone. The log names its disk once (note_that_a_disk_stays).
+                return 0
             if not isinstance(exc, VMTeardownUnproven) or (
                 exc.wait_s is None and exc.by_hand is None
             ):

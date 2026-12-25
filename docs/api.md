@@ -193,7 +193,8 @@ also said of a job in a VM whose disk was deleted when the job ended, or was los
 whose workspace was never brought back, or was kept as it was.
 `GET /api/jobs/{id}` also has `workspace_saved_copy`. It is `true` when the job
 ran in a VM and its files were saved before the old disk was deleted. That copy is
-in the snapshot store and was not put back.
+in the snapshot store and was not put back. It goes with the job's snapshots when
+their period is over, and the field is `false` then.
 
 `GET /api/jobs/{id}/ide`, the status of a job's Web IDE, carries
 `"git_fallback": true` when the IDE was opened from the Git repository and

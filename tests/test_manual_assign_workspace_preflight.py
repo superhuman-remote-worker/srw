@@ -713,7 +713,9 @@ async def test_manual_assignment_and_the_resume_dispatch_arm_the_same_notice(
             JOB_ID, lift_operator_pause_hold=""
         )
     job_dispatcher_module.trigger_dispatch.assert_called_once_with(dependencies=ANY)
-    success.assert_awaited_once_with(db, job_id=JOB_ID, source="git")
+    success.assert_awaited_once_with(
+        db, job_id=JOB_ID, source="git", disk=None, saved_copy=False
+    )
     assert _git_restore_lines(caplog) == [
         f"git_restore_used path=JobAssignmentOperations.assign owner={JOB_ID}"
     ]

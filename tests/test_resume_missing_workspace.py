@@ -281,7 +281,11 @@ class TestResumeJobOnAgentRefusesWorkspacelessJob:
         else:
             shed.assert_awaited_once_with(job["id"], "workspace_container")
         success.assert_awaited_once_with(
-            om.app.state.resources.postgres_db, job_id=job["id"], source="git"
+            om.app.state.resources.postgres_db,
+            job_id=job["id"],
+            source="git",
+            disk=None,
+            saved_copy=False,
         )
         assert [
             record.getMessage()

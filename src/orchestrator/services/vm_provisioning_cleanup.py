@@ -667,12 +667,10 @@ async def _tell(
             )
         return {NOT_ASKED_KEY: noted | {"reported": lasts}}
     if result == DISK_STAYS_KEY:
-        noted, lasts = _since(vm.get(DISK_STAYS_KEY), now)
-        if lasts:
+        note = note_that_a_disk_stays(job_id, vm, now=now)
+        if note[DISK_STAYS_KEY]["reported"]:
             await _say(db, job_id, VM_DISK_STAYS)
-            if not noted["reported"]:
-                warn_that_a_disk_stays(job_id)
-        return {DISK_STAYS_KEY: noted | {"reported": lasts}}
+        return note
     if result in {"cleanup_unavailable", "disk_goes_with_vm"}:
         return {}
     await _say(db, job_id, silent_vm_text(provisioner))
@@ -684,14 +682,24 @@ def _since(noted: Any, now: float) -> tuple[dict[str, Any], bool]:
     return noted, now - noted["since"] >= NOT_ASKED_WARNING_S
 
 
-def warn_that_a_disk_stays(job_id: str) -> None:
-    logger.warning(
-        "The VM of job %s is gone and its disk was deleted with it, but the volume "
-        "claim agent-vm-%s-rootdisk is still there. The job cannot go on before it is "
-        "gone. An operator has to look at it",
-        job_id,
-        job_id,
-    )
+def note_that_a_disk_stays(
+    job_id: str, vm: Mapping[str, Any], *, now: float
+) -> dict[str, Any]:
+    """For the record of a VM that is gone while its disk is not: a Resume says it.
+    After an hour the log names the disk, once."""
+    noted, lasts = _since(vm.get(DISK_STAYS_KEY), now)
+    if lasts and not noted["reported"]:
+        logger.warning(
+            "The VM of job %s is gone and its disk was deleted with it, but the volume "
+            "claim agent-vm-%s-rootdisk is still there. The job cannot go on before it "
+            "is gone. An operator has to look at it",
+            job_id,
+            job_id,
+        )
+    return {
+        "retirement_last_result": DISK_STAYS_KEY,
+        DISK_STAYS_KEY: noted | {"reported": lasts},
+    }
 
 
 async def _recorded_silence(db: Any, job_id: str) -> dict[str, Any] | None:

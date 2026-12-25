@@ -138,6 +138,7 @@ class VMTeardownUnproven(RuntimeError):
 
     def __init__(self, disposition: str, outcome: object = None) -> None:
         super().__init__("VM exact teardown remains " + disposition)
+        self.disposition = disposition
         known = outcome if isinstance(outcome, VMTeardownResult) else None
         self.wait_s = known and known.wait_s
         self.by_hand = known and known.by_hand

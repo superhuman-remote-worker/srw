@@ -74,8 +74,8 @@ from orchestrator.services.vm_provisioning_cleanup import (
     NOT_ASKED_KEY,
     names_its_vm,
     names_of,
+    note_that_a_disk_stays,
     take_over_unnamed_recycle,
-    warn_that_a_disk_stays,
 )
 from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -1473,14 +1473,19 @@ class VMInstanceManager:
         That was noted before the delete was sent. The next VM needs the name of
         the disk, so the clean-up stays open, and the next pass asks again.
         """
-        return (
-            owner_kind == "job"
-            and await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
-            is True
-            and not await self._provisioner.captured_vm_and_disk_are_gone(
-                owner_id, identity
-            )
-        )
+        if (
+            owner_kind != "job"
+            or await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
+            is not True
+            or await self._provisioner.captured_vm_and_disk_are_gone(owner_id, identity)
+        ):
+            return False
+        job = await self._db.get_job(owner_id) or {}
+        vm = as_object(as_object(job.get("context")).get("vm"))
+        note = note_that_a_disk_stays(owner_id, vm, now=time.time())
+        if any(vm.get(key) != value for key, value in note.items()):
+            await self._merge_vm_record(owner_kind, owner_id, identity, note)
+        return True
 
     async def _record_kept_disk(
         self,
@@ -1826,13 +1831,6 @@ class VMInstanceManager:
             await self._merge_vm_record(
                 "job", row["owner_id"], identity, {"retirement_last_result": result}
             )
-        if (
-            result == DISK_STAYS_KEY
-            and row["lasts"]
-            and row["id"] not in self._reported_admissions
-        ):
-            self._reported_admissions.add(row["id"])
-            warn_that_a_disk_stays(row["owner_id"])
 
     async def _finish_open_delete(
         self,
@@ -1871,7 +1869,6 @@ class VMInstanceManager:
             if not purge_disk and await self._its_disk_stays(
                 owner_kind, owner_id, identity
             ):
-                await self._recycle_is_open(row, identity, DISK_STAYS_KEY)
                 return False
             disk_is_gone = (
                 disk_may_be_gone

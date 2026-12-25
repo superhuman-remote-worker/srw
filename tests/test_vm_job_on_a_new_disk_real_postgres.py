@@ -30,6 +30,7 @@ from orchestrator.services.job_workspace_restore_record import (
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
 )
+from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 from shared.workspace_restore_notice import GIT_NOTICE, SAVED_COPY_NOTICE
 from tests import test_job_gets_its_next_vm_real_postgres as next_vm
 from tests.test_job_end_saves_first_real_postgres import _unchecked
@@ -41,6 +42,7 @@ from tests.test_job_gets_its_next_vm_real_postgres import (
 from tests.test_job_vm_final_save_real_postgres import (
     _context,
     _ended_job,
+    _lease,
     _save,
     _start,
     _ticks,
@@ -160,6 +162,12 @@ def _told(context):
     return said
 
 
+def _named(caplog):
+    """What the log says of a disk that does not go."""
+    said = [record.getMessage() for record in caplog.records]
+    return [line for line in said if "is still there" in line]
+
+
 async def _was_saved_once(db, owner):
     """The Job ended, was resumed before its VM was deleted, and worked on in it."""
     at = "2026-12-01T08:00:00+00:00"
@@ -171,6 +179,30 @@ async def _was_saved_once(db, owner):
         "WHERE id=$1",
         owner,
         json.dumps(snapshot),
+    )
+
+
+async def _is_claimed(db, owner):
+    """An executor of either lane has taken it."""
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=context||jsonb_build_object($2::text,"
+        "jsonb_build_object('version',1)) WHERE id=$1",
+        owner,
+        WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
+    )
+
+
+async def _child_in_its_vm(db, owner, status):
+    return await db.fetchval(
+        "INSERT INTO jobs(description,status,execution_lane,parent_job_id,context,"
+        "config_override,repo_name) SELECT 'child',$2,execution_lane,id,"
+        "context - ARRAY(SELECT key FROM jsonb_object_keys(context) key "
+        "WHERE key<>'_workspace_contract') || "
+        "'{\"inherits_parent_workspace\":true}',config_override,repo_name FROM jobs "
+        "WHERE id=$1 RETURNING id",
+        owner,
+        status,
     )
 
 
@@ -200,6 +232,20 @@ async def test_after_the_end_it_starts_on_a_new_disk_and_says_so(
     context = await start.passes(3)
     assert pending_notice_fields(context) == {} and old_files_are_saved(context)
     assert context["workspace_restore"] == restore | {"notice_pending": False}
+    # The next save leaves the copy of that disk where it is.
+    await _set_vm(db, job.owner, ssh_host="10.42.0.92", ssh_port=22)
+    assert await _save(db, job.owner, job.controller, job.store)
+    context = await _context(db, job.owner)
+    assert context["snapshot"]["created_at"] > restore["restored_at"]
+    assert old_files_are_saved(context) and set(job.store.kept) == {(old, 1)}
+    # It goes when the period of the Job's snapshots is over.
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,'{snapshot,status}',"
+        "'\"gc_deleted\"') WHERE id=$1",
+        job.owner,
+    )
+    assert not old_files_are_saved(await _context(db, job.owner))
 
 
 @pytest.mark.asyncio
@@ -354,14 +400,7 @@ async def test_a_child_is_told_only_of_a_disk_that_it_worked_on(
         db, job.owner, status="ready", ssh_verified_at="2026-12-25T08:00:00+00:00"
     )
     await _unchecked(db, "UPDATE jobs SET status='waiting' WHERE id=$1", job.owner)
-    child = await db.fetchval(
-        "INSERT INTO jobs(description,status,execution_lane,parent_job_id,context,"
-        "config_override,repo_name) SELECT 'child','created',execution_lane,id,"
-        "jsonb_build_object('inherits_parent_workspace',true,'_workspace_contract',"
-        "context->'_workspace_contract'),config_override,repo_name FROM jobs "
-        "WHERE id=$1 RETURNING id",
-        job.owner,
-    )
+    child = await _child_in_its_vm(db, job.owner, "created")
 
     async def prepares(row):
         return await job_workspace_authority.prepare_job_workspace_runtime(
@@ -394,6 +433,7 @@ async def test_a_child_is_told_only_of_a_disk_that_it_worked_on(
     assert await hears() is None
 
     # The VM of its parent is replaced meanwhile, and the disk is lost.
+    await _is_claimed(db, child)
     before = (await _context(db, job.owner))["vm"]
     await _set_vm(
         db,
@@ -408,26 +448,36 @@ async def test_a_child_is_told_only_of_a_disk_that_it_worked_on(
 @pytest.mark.asyncio
 @LANES
 @pytest.mark.parametrize("then", ["waits", "failed"])
-@pytest.mark.parametrize("ran", [True, False], ids=["ran", "never_ran"])
+@pytest.mark.parametrize("who", ["no_vm", "nobody", "agent", "scholar", "person"])
 async def test_a_disk_that_went_with_its_vm_before_durable_creations_were_on(
-    db, monkeypatch, tmp_path, lane, then, ran
+    db, monkeypatch, tmp_path, lane, then, who
 ):
     """On a default installation the VM was replaced, and its disk went with it.
-    Then the administrator turned on persistent disks and durable creations."""
+    Then the administrator turned on persistent disks and durable creations. Files are
+    lost only when somebody worked in that VM: ``who``. On the pinned lane a Job
+    ``waits`` as ``created`` again after its scholar."""
     job = await next_vm._job(db, monkeypatch, next_vm.GOES, lane)
     owner = UUID(job.owner)
     await _unchecked(db, "UPDATE jobs SET repo_name='a-repo' WHERE id=$1", owner)
     await _has_an_execution(db, owner)
     Guest(monkeypatch).says = "silent"
     dispatcher = next_vm.Dispatcher(monkeypatch, job)
-    seen = {"ssh_verified_at": "2026-12-24T08:00:00+00:00"} if ran else {}
-    first = await next_vm._does_not_boot(job, dispatcher, None, **seen)
+    ran = {"ssh_verified_at": "2026-12-24T08:00:00+00:00"} if who != "no_vm" else {}
+    first = await next_vm._does_not_boot(job, dispatcher, None, **ran)
     old, record = first["rootdisk_pvc_uid"], await job.record()
     assert (record["rootdisk"], record["rootdisk_goes_with_vm"]) == (None, old)
     monkeypatch.setattr(controller_module, "VM_PERSISTENT_ROOTDISK", True)
     monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
     monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
-    if then == "failed":
+    if who == "agent":
+        await _is_claimed(db, owner)
+    if who == "scholar":
+        child = await _child_in_its_vm(db, owner, "completed")
+        await _is_claimed(db, child)
+    if who == "person":
+        vm = {"generation": first["provision_generation"], "vm_uid": first["vm_uid"]}
+        await _lease(db, owner, vm)
+    if then != "waits":
         await db.update_job_status(job.owner, status="failed", error_message="lost")
         assert await job.resume(tmp_path) == (200, "queued")
 
@@ -437,8 +487,7 @@ async def test_a_disk_that_went_with_its_vm_before_durable_creations_were_on(
     vm = await _the_next_vm_is_made(db, monkeypatch, owner)
     assert vm["rootdisk_pvc_uid"] not in {None, old}
     await dispatcher.passes()
-    # A Job that waits here was never started.
-    told = GIT_NOTICE if ran and then == "failed" else None
+    told = None if who in {"no_vm", "nobody"} else GIT_NOTICE
     assert _told(await job.context()) == told
     await dispatcher.passes(2)
     assert _told(await job.context()) == told
@@ -473,8 +522,7 @@ async def test_the_next_vm_waits_until_the_disk_of_the_last_one_is_gone(
         assert vm["vm_uid"] == first["vm_uid"]
         assert vm["retirement_cleanup_pending"] is True and vm["disk_stays"]
     assert job.requests.count("POST") == 1
-    named = [r for r in caplog.records if "is still there" in r.getMessage()]
-    assert len(named) == (lasts_s > 3600)
+    assert len(_named(caplog)) == (lasts_s > 3600)
 
     del job.cluster.objects[disk]
     freed = await dispatcher.passes(after_s=60)
@@ -490,7 +538,9 @@ async def test_the_next_vm_waits_until_the_disk_of_the_last_one_is_gone(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terminating", [0, 1])
-async def test_the_vm_of_a_waiting_job_is_not_done_before_its_disk(db, terminating):
+async def test_the_vm_of_a_waiting_job_is_not_done_before_its_disk(
+    db, caplog, terminating
+):
     owner, _route, identity = await _waiting_job(db)
     controller = ControllerFake(identity, terminating=terminating)
     controller.owns_disk, controller.disk_lingers = True, 10**6
@@ -504,6 +554,12 @@ async def test_the_vm_of_a_waiting_job_is_not_done_before_its_disk(db, terminati
     vm = (await _context(db, owner))["vm"]
     assert vm["status"] == "retiring_process_zero" and vm.get("rootdisk") is None
     assert await _open_admissions(db, owner)
+    assert not _named(caplog)
+    await _set_vm(db, owner, disk_stays=vm["disk_stays"] | {"since": 0})
+    for _ in range(2):
+        await reconciler.tick()
+    [line] = _named(caplog)
+    assert f"agent-vm-{owner}-rootdisk" in line
 
     controller.disk_lingers = 0
     await reconciler.tick()
@@ -515,7 +571,9 @@ async def test_the_vm_of_a_waiting_job_is_not_done_before_its_disk(db, terminati
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("by_person", [False, True], ids=["background", "delete"])
-async def test_the_vm_of_an_ended_job_is_not_done_before_its_disk(db, by_person):
+async def test_the_vm_of_an_ended_job_is_not_done_before_its_disk(
+    db, caplog, by_person
+):
     """Only a Resume needs the name of the disk, so a Delete of the Job goes on."""
     owner, _identity, controller = await _ended_job(db)
     controller.owns_disk, controller.disk_lingers = True, 10**6
@@ -537,8 +595,16 @@ async def test_the_vm_of_an_ended_job_is_not_done_before_its_disk(db, by_person)
 
     freed = await frees()
     if not by_person:
-        assert freed.disposition == "retry_pending"
+        assert freed.disposition == "disk_stays"
         assert await _open_admissions(db, owner)
+        text = await vm_provisioning_cleanup.open_cleanup_text(db, str(owner))
+        assert text == vm_provisioning_cleanup.VM_DISK_STAYS
+        noted = (await _context(db, owner))["vm"]["disk_stays"]
+        assert not _named(caplog)
+        await _set_vm(db, owner, disk_stays=noted | {"since": 0})
+        assert {(await frees()).disposition for _ in range(2)} == {"disk_stays"}
+        [line] = _named(caplog)
+        assert f"agent-vm-{owner}-rootdisk" in line
         controller.disk_lingers = 0
         freed = await frees()
 

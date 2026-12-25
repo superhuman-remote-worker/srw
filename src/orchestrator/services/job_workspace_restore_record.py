@@ -36,8 +36,9 @@ container workspace and carries a one-time notice for the job's agent:
   rebuilt from the Git repository (``source="git"``,
   :func:`arm_git_rebuild_notice`, or a restore after an accepted volume loss).
   ``disk`` is the UID of the new disk when that workspace is a VM: the notice
-  is given once for each. The disk of a job's first start is only written down.
-  ``saved_copy``: the files of the old disk were saved, as the job left them.
+  is given once for each. As long as nobody has worked in the VM, its disk is only
+  written down. ``saved_copy``: the files of the old disk were saved, as the job left
+  them (:func:`old_files_are_saved`).
   ``restored_at`` is the last successful restore; the public job carries it
   with its source (:func:`workspace_restored_from`).
 
@@ -780,9 +781,9 @@ async def arm_git_rebuild_notice(
     workspace, or the provisioner calls it with ``volume_lost=True`` after it
     made a new, empty volume claim for the job's lost one. For a VM the
     dispatcher calls it at every pass; the record names the disk, so each new one
-    is told once. A VM job that is ``created`` starts for the first time, or is a
-    child in its parent's VM: the other disk was never its own, so this one is
-    only written down. When :func:`vm_rebuilt_from_git` names a disk, or
+    is told once. A VM job that nobody worked for yet has lost nothing, whatever its
+    status and its VMs before (:func:`_nobody_worked_there`): the disk is only
+    written down. When :func:`vm_rebuilt_from_git` names a disk, or
     :func:`git_rebuild_expected` (with ``volume_lost``) holds and the row's
     record is not already a pending Git notice (``source == "git"`` and
     ``notice_pending is True``), logs the use of ``path``
@@ -794,12 +795,12 @@ async def arm_git_rebuild_notice(
     job_id = str(job.get("id"))
     try:
         disk = vm_rebuilt_from_git(job)
-        if disk is not None and _job_status(job) == "created":
+        context = _context_mapping(job.get("context"))
+        if disk is not None and await _nobody_worked_there(pool, job_id, context):
             await _record_first_disk(pool, job_id=job_id, disk=disk)
             return False
         if disk is None and not git_rebuild_expected(job, volume_lost=volume_lost):
             return False
-        context = _context_mapping(job.get("context"))
         stored = context.get(RESTORE_KEY)
         if (
             disk is None
@@ -832,6 +833,26 @@ async def arm_git_rebuild_notice(
         return False
 
 
+async def _nobody_worked_there(pool, job_id: str, context: Mapping[str, Any]) -> bool:
+    """Whether nobody can have left files on the disks that the job had so far.
+
+    The job was never claimed, nor was a child that works in its VM, and no person
+    had access to it. A child in its parent's VM is not told of its parent's files.
+    The status does not say it: a job that waits for its first agent can be
+    ``paused``, and one is ``created`` again after its scholar has worked.
+    """
+    from orchestrator.services.job_vm_final_save import OTHER_WRITERS_SQL, claim_digest
+
+    if claim_digest(context) is not None:
+        return False
+    async with pool.acquire() as conn:
+        others = await conn.fetchval(
+            f"SELECT {OTHER_WRITERS_SQL} FROM jobs WHERE id=$1", _job_uuid(job_id)
+        )
+    others = _stored(others) or {}
+    return not others.get("claims") and others.get("access_until") is None
+
+
 async def _old_disk_is_saved(pool, job_id: str, context: Mapping[str, Any]) -> bool:
     """Whether the job's snapshot was made after the last thing that it did on that
     disk, and stays: the saves of the new disk replace it, but not its copy. An older
@@ -846,10 +867,21 @@ async def _old_disk_is_saved(pool, job_id: str, context: Mapping[str, Any]) -> b
 
 
 def old_files_are_saved(context: Mapping[str, Any] | str | None) -> bool:
-    """Whether a copy of the files from before the rebuild exists, for the public
-    job: what the agent is told too."""
-    restore = _context_mapping(context).get(RESTORE_KEY)
-    return isinstance(restore, Mapping) and restore.get("saved_copy") is True
+    """Whether a copy of the files from before the rebuild is in the store, for the
+    public job and for the agent.
+
+    The job's next save does not replace it: a deleted disk has a copy of its own
+    (``SnapshotService.keep_archive_of_volume``). It goes with the job's snapshots,
+    when their period is over.
+    """
+    context = _context_mapping(context)
+    restore, snapshot = context.get(RESTORE_KEY), context.get("snapshot")
+    return (
+        isinstance(restore, Mapping)
+        and restore.get("saved_copy") is True
+        and isinstance(snapshot, Mapping)
+        and snapshot.get("status") != "gc_deleted"
+    )
 
 
 def workspace_restored_from(
@@ -887,7 +919,9 @@ def pending_notice_fields(context: Any) -> dict[str, str]:
             return {}
     if not isinstance(context, Mapping):
         return {}
-    notice = workspace_notice(context.get(RESTORE_KEY))
+    notice = workspace_notice(
+        context.get(RESTORE_KEY), saved_copy=old_files_are_saved(context)
+    )
     if notice is None:
         return {}
     notice_id, text = notice
