@@ -5719,7 +5719,7 @@
       "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuche das Löschen in einer Minute noch einmal.",
       "job_running": "Der Job wurde nicht gelöscht: Ein Agent arbeitet noch daran. Brich den Job zuerst ab und lösche ihn dann.",
       "job_not_cancelled": "Der Job wurde nicht gelöscht: Seine VM läuft noch. Brich den Job zuerst ab und lösche ihn dann.",
-      "vm_in_use": "Der Job wurde nicht gelöscht: Seine VM wird gerade angelegt, noch benutzt oder aufgeräumt. Schließe den Editor und andere Zugriffe darauf und lösche den Job in einer Minute noch einmal.",
+      "vm_in_use": "Der Job wurde nicht gelöscht: Seine VM wird gerade angelegt, noch benutzt oder aufgeräumt. Lösche den Job in einer Minute noch einmal.",
       "job_cancelled_vm_not_given_up": "Der Job wurde abgebrochen. Seine VM wurde nie angelegt und wird gerade aufgegeben. Löschen Sie den Job in einer Minute noch einmal.",
       "vm_recovery_paused": "Der Job wurde nicht gelöscht: Die Wiederherstellung seiner VM ist pausiert und geht nicht von selbst weiter. Versuchen Sie die Wiederherstellung erneut, oder brechen Sie den Job ab, wenn er noch nicht beendet ist. Löschen Sie ihn dann.",
       "job_vm_delete_left_open": "Der Job wurde nicht gelöscht: Ein früheres Löschen seiner VM ist nicht abgeschlossen. Der Job ist unverändert. Löschen Sie die VM noch einmal mit DELETE /api/vms/{id} und dann den Job. Wenn die VM nicht antwortet, kann diese Version von SRW das nicht abschließen: Löschen Sie den Job dann nach einem Update von SRW noch einmal.",

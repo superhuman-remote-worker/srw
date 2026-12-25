@@ -152,8 +152,7 @@ def vm_in_use(why: str) -> JobDeleteRefused:
     return JobDeleteRefused(
         "vm_in_use",
         "The job was not deleted: its VM is being made, is still in use, or is being "
-        "cleaned up. Close the editor and other access to it, then delete the job "
-        "again in a minute.",
+        "cleaned up. Delete the job again in a minute.",
         status=503,
     )
 
@@ -257,7 +256,11 @@ async def has_no_charge(conn: Any, job_id: str | UUID) -> bool:
 
 
 async def refuse_a_delete_that_cannot_finish(
-    conn: Any, job_id: str | UUID, *, vm_gone: bool = False
+    conn: Any,
+    job_id: str | UUID,
+    *,
+    vm_gone: bool = False,
+    ends_its_sleep: bool = False,
 ) -> None:
     """Raises :class:`JobDeleteRefused`. It reads the row itself, also when the
     caller has it: in a transaction this is what the row says under its lock.
@@ -265,6 +268,9 @@ async def refuse_a_delete_that_cannot_finish(
     ``vm_gone``: the workspace step is done, so the Job has ended and nothing is
     still to be proven. A Job without a charge has a question of its own for the
     proof (``JobVMWithoutCharge.proof``).
+
+    ``ends_its_sleep``: the caller ends the sleep of the Job before it goes on
+    (``free_job_vm_for_delete``). For everybody else an open one is in the way.
     """
     owner = UUID(str(job_id))
     job = await conn.fetchrow(
@@ -302,24 +308,31 @@ async def refuse_a_delete_that_cannot_finish(
     if used and used != "paused recovery":
         raise vm_in_use(used)
     if charged:
-        await _with_a_charge(conn, owner, job, vm_gone=vm_gone)
+        await _with_a_charge(
+            conn, owner, job, vm_gone=vm_gone, ends_its_sleep=ends_its_sleep
+        )
     if used:
         # Last, so that the way out it names does not end in one of those above.
         raise recovery_is_paused()
-    if await _falls_asleep_or_wakes(conn, owner):
+    if not ends_its_sleep and await _falls_asleep_or_wakes(conn, owner):
         raise vm_in_use("sleep")
 
 
 async def _who_works_in_the_vm(
     conn: Any, owner: UUID, job: Mapping[str, Any]
 ) -> str | None:
-    """What the audit of the row does not accept either, however the VM ended."""
+    """What the audit of the row does not accept either, however the VM ended.
+
+    Of the connections only one that writes a file right now: a Delete closes the
+    others.
+    """
     from orchestrator.database.postgres import _completion_control_active_sql
 
     return await conn.fetchval(
         "SELECT CASE WHEN EXISTS(SELECT 1 FROM vm_idle_access_leases "
         "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-        "AND expires_at>clock_timestamp()) THEN 'access' "
+        "AND expires_at>clock_timestamp() "
+        "AND claimed_by LIKE '%:operation:%') THEN 'access' "
         "WHEN EXISTS(SELECT 1 FROM vm_workspace_recoveries r "
         "WHERE r.resolved_at IS NULL AND r.phase='paused_attention' "
         "AND (r.owner_kind='job' AND r.owner_id=$1 OR EXISTS("
@@ -345,7 +358,12 @@ async def _falls_asleep_or_wakes(conn: Any, owner: UUID) -> bool:
 
 
 async def _with_a_charge(
-    conn: Any, owner: UUID, job: Mapping[str, Any], *, vm_gone: bool
+    conn: Any,
+    owner: UUID,
+    job: Mapping[str, Any],
+    *,
+    vm_gone: bool,
+    ends_its_sleep: bool,
 ) -> None:
     """PostgreSQL lets the row go when it has a proof for every VM of the Job.
 
@@ -360,6 +378,11 @@ async def _with_a_charge(
                       that had it.
     ``goes_on_with``  The open clean-ups that a Delete finishes itself. The keep
                       of the disk may be one of them.
+    ``disk``          The disk that this Delete purges, with the VM that has it or
+                      later. PostgreSQL then has the proof for each VM of the Job
+                      that stopped before and had this disk (``proven_with``).
+    ``sleep``         The open sleep that this Delete ends first. ``held``: its VM
+                      is not one that its wake has brought up.
     ``cancels``       This Delete cancels the Job. Only on the shared pool: on the
                       other lane its VM goes first.
     ``cancelled``     The Job is cancelled when its VM goes, by this Delete or
@@ -395,6 +418,10 @@ async def _with_a_charge(
         "r.observed_vm_uid IS NOT NULL AND NOT EXISTS("
         "SELECT 1 FROM vm_resource_reservations v WHERE v.request_id=r.request_id) "
         "AS without_charge,"
+        "COALESCE(vm_job_creation_stop_evidence(r.request_id)->>'pvc_uid',"
+        "vm_job_withdrawn_creation_disk(r.request_id)::text) AS proven_with,"
+        "vm_job_creation_stop_evidence(r.request_id)->>'kind'='idle_operation' "
+        "AS slept,"
         "r.resolved_at IS NULL AND EXISTS(SELECT 1 FROM vm_resource_reservations v "
         "WHERE v.request_id=r.request_id AND v.state<>'released') AS has_room,"
         # No pass goes on with such a creation.
@@ -422,6 +449,19 @@ async def _with_a_charge(
     goes_on_with = {*KEEPS_THAT_DELETE_ACCEPTS, *VM_RECYCLE_SOURCES} - {
         "lifecycle_vm_delete"
     }
+    sleep = (
+        await conn.fetchrow(
+            "SELECT provision_generation::text AS slept,wake_generation::text AS wakes,"
+            "pvc_uid::text AS disk FROM vm_idle_operations WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL",
+            owner,
+        )
+        if ends_its_sleep
+        else None
+    )
+    held = sleep is not None and not (
+        now == sleep["wakes"] and vm.get("status") == "ready"
+    )
     asleep = vm.get("status") in ("deleted", "suspended")
     kept = asleep and vm.get("rootdisk") == "kept"
     ended = status in _ENDED_JOB_STATUSES
@@ -438,7 +478,12 @@ async def _with_a_charge(
         if cancelled and not asleep and "public_vm_delete" in cleans_up:
             raise vm_in_use("somebody deletes the VM")
         if "_vm_job_retained_resume" in context:
-            # Its proofs come with its own purge (vm_job_retained_resume).
+            # Its proofs come with its own purge (vm_job_retained_resume). That knows
+            # the stop by a Cancel, and not the one by a sleep.
+            if sleep is not None or any(
+                row["slept"] for row in made if row["generation"] == now
+            ):
+                raise vm_needs_an_update()
             return
         if "controller_vm_create" in cleans_up:
             if any(row["has_stopped"] for row in made):
@@ -450,10 +495,16 @@ async def _with_a_charge(
         and any(
             row["keep_accepted"]
             or (kept and not row["without_charge"] and cleans_up & goes_on_with)
+            or (kept and row["proven_with"] == vm.get("rootdisk_pvc_uid"))
             for row in made
             if row["generation"] == now
         )
     )
+    disk = None
+    if held:
+        disk = sleep["disk"]
+    elif not vm_gone and (purge_comes or not asleep):
+        disk = vm.get("rootdisk_pvc_uid")
     first_vm = vm_was_never_sent_for(vm)
     for row in made:
         current = row["generation"] == now
@@ -463,6 +514,10 @@ async def _with_a_charge(
         # A cancelled Job of the shared pool can say that it never asked for its VM.
         held_first_vm = first_vm and not (cancelled and row["can_be_given_up"])
         if purge_comes and (current or row["keep_accepted"]):
+            continue
+        if disk is not None and row["proven_with"] == disk:
+            continue
+        if sleep is not None and row["generation"] in (sleep["slept"], sleep["wakes"]):
             continue
         if current and not (kept or vm_gone or row["without_charge"] or held_first_vm):
             continue
@@ -491,7 +546,7 @@ async def _with_a_charge(
         and vm.get("workspace_storage") is None
         and job["parent_job_id"] is None
     )
-    if not vm_gone and runs and cancelled and not cleans_up & goes_on_with:
+    if not vm_gone and not held and runs and cancelled and not cleans_up & goes_on_with:
         if not cancel_retention_admission_enabled():
             # It runs on after the Cancel, and no Delete would end.
             raise vm_needs_an_update()

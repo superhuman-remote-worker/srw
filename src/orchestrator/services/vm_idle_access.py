@@ -75,6 +75,29 @@ class VMIdleAccessStore:
         self.db = db
 
     @staticmethod
+    async def close_owner_access_on_conn(
+        conn: Any, *, owner_kind: str, owner_id: UUID
+    ) -> int:
+        """Close every connection to the VM of an owner that a person ends.
+
+        The caller holds the owner's locks and ends it in this transaction: the
+        next renew of each connection is refused, and that closes it. While a file
+        of the VM is being written (an operation of the IDE that has not run out)
+        nothing is closed, and the caller refuses as before.
+        """
+        closed = await conn.fetch(
+            "UPDATE vm_idle_access_leases SET closed_at=clock_timestamp() "
+            "WHERE owner_kind=$1 AND owner_id=$2 AND closed_at IS NULL "
+            "AND NOT EXISTS(SELECT 1 FROM vm_idle_access_leases w "
+            "WHERE w.owner_kind=$1 AND w.owner_id=$2 AND w.closed_at IS NULL "
+            "AND w.expires_at>clock_timestamp() "
+            "AND w.claimed_by LIKE '%:operation:%') RETURNING id",
+            owner_kind,
+            owner_id,
+        )
+        return len(closed)
+
+    @staticmethod
     async def close_expired_job_access_on_conn(conn: Any, job_id: UUID) -> bool:
         """Close the access whose lease has run out, whoever left it.
 

@@ -124,6 +124,14 @@ async def _access(
     )
 
 
+async def _open_connections(db, owner):
+    return await db.fetchval(
+        "SELECT count(*) FROM vm_idle_access_leases "
+        "WHERE owner_id=$1 AND closed_at IS NULL",
+        owner,
+    )
+
+
 async def _claim(db, owner, *, seconds):
     """An approval, or a report of the Job's end, is being worked on."""
     now = await db.fetchval("SELECT extract(epoch FROM clock_timestamp())::float8")
@@ -285,7 +293,15 @@ async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
         await db.execute("DELETE FROM agents")
         await _agent(db, works_on=owner)
     elif who == "editor":
+        # It is writing a file. A connection beside that stays open too.
         await _access(db, owner, controller, minutes=5)
+        await _access(
+            db,
+            owner,
+            controller,
+            minutes=5,
+            claimant=f"{uuid4()}:operation:{uuid4()}:{uuid4()}",
+        )
     elif who == "claim":
         await _claim(db, owner, seconds=600)
     else:
@@ -295,6 +311,7 @@ async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
 
     # A recovery that is paused does not end by itself.
     await person.is_refused(RECOVERY_PAUSED if who == "attention" else IN_USE)
+    assert await _open_connections(db, owner) == (2 if who == "editor" else 0)
 
     # They are done.
     await db.execute("UPDATE agents SET status='ready',current_job_id=NULL")
@@ -309,6 +326,31 @@ async def test_who_works_in_the_vm_holds_the_delete_before_it_takes_anything(
         await conn.execute("DELETE FROM vm_workspace_recovery_jobs")
         await conn.execute("DELETE FROM vm_workspace_recoveries")
     await person.gets_through(reconciler, clicks=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["ide", "ssh"])
+@pytest.mark.parametrize(
+    "lane,status",
+    [("pinned", "failed"), ("pinned", "paused"), ("stateless", "completed")],
+)
+async def test_an_open_connection_is_closed_by_the_delete(
+    charged_db, monkeypatch, status, lane, kind
+):
+    """Whoever deletes a Job has decided about its files too."""
+    db = charged_db
+    if status == "paused":
+        owner, controller, reconciler = await _runs(db, monkeypatch, status)
+        person = Person(db, controller, owner)
+    else:
+        owner, controller, reconciler, person = await _an_ended_job(
+            db, monkeypatch, status, lane
+        )
+    await _access(db, owner, controller, minutes=5, kind=kind)
+
+    await person.gets_through(reconciler, clicks=1)
+
+    assert await _open_connections(db, owner) == 0
 
 
 @pytest.mark.asyncio
@@ -371,8 +413,8 @@ async def test_who_comes_when_the_vm_is_gone_keeps_the_rest(
 async def test_a_job_whose_vm_is_being_put_to_sleep_loses_nothing(
     charged_db, monkeypatch, lane, status, switch
 ):
-    """The idle release has begun and the VM is still up. Its record stays open, so
-    the row could not go when VM and disk are gone."""
+    """The idle release has begun and the VM is still up. The Delete cancels a Job
+    that waits and lets the release finish. Until then it takes nothing."""
     db = charged_db
     monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", switch)
     waits = (
@@ -404,16 +446,15 @@ async def test_a_job_whose_vm_is_being_put_to_sleep_loses_nothing(
     elif status != "waiting_for_reply":
         await _set_status(db, owner, status)
 
-    person = Person(db, controller, owner, talked=await _conversation(db, owner))
-    told = IN_USE
-    if lane == "stateless" and status in ("waiting_for_reply", "cancelled"):
-        # The Delete would cancel it, or it is cancelled. Only with the switch
-        # somebody gives that VM back then, and only to a Cancel that came first.
-        if switch == "false":
-            told = VM_NEEDS_AN_UPDATE
-        elif status == "waiting_for_reply":
-            told = CANCEL_FIRST
-    await person.is_refused(told)
+    talked = await _conversation(db, owner)
+    person = Person(db, controller, owner, talked=talked)
+    for _ in range(2):
+        assert await person.click() == IN_USE
+
+    ended = "cancelled" if status == "waiting_for_reply" else status
+    assert (await db.get_job(str(owner)))["status"] == ended
+    assert person.took == [] and await _conversation(db, owner) == talked
+    assert controller.deletes == []
     assert controller.vm_present and controller.disk_present
 
 

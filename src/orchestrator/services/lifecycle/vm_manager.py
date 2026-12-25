@@ -2060,7 +2060,10 @@ class VMInstanceManager:
                           WHERE retained.owner_kind='job' AND retained.owner_id=jobs.id
                             AND retained.provision_generation::text=jobs.context->'vm'->>'provision_generation'
                             AND retained.pvc_uid::text=jobs.context->'vm'->>'rootdisk_pvc_uid'
-                            AND retained.storage_disposition='retention_unknown'
+                            -- A final review was approved, or the Job ended in
+                            -- its sleep: a person deletes that disk.
+                            AND (retained.storage_disposition='retention_unknown'
+                                OR retained.phase='superseded')
                             -- Not one that gave its VM back to the ordinary end.
                             AND NOT (retained.phase='superseded' AND retained.reason
                                 IS NOT DISTINCT FROM 'disk_goes_with_vm'))

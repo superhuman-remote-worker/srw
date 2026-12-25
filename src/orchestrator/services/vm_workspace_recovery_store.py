@@ -1028,7 +1028,15 @@ async def complete_vm_cleanup_permit(
                 "public.valid_vm_thread_nonquota_cleanup_source(a,source))) "
                 "OR EXISTS(SELECT 1 FROM vm_resource_cleanup_stop_receipts s "
                 "JOIN vm_resource_reservations r ON r.id=s.reservation_id "
-                "WHERE s.cleanup_admission_id=$1 AND r.state='released')",
+                "WHERE s.cleanup_admission_id=$1 AND r.state='released') "
+                # The charge of a VM that never had a machine has no receipt.
+                "OR EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions c "
+                "JOIN vm_creation_retries n ON n.owner_kind='job' "
+                "AND n.job_id=c.owner_id "
+                "JOIN vm_resource_reservations r USING(request_id) "
+                "WHERE c.id=$1 AND c.owner_kind='job' AND r.state='released' "
+                "AND r.release_evidence->>'kind'='exact_cleanup_unbound_absent' "
+                "AND r.release_evidence->>'cleanup_admission_id'=c.id::text)",
                 admission_id,
             ):
                 return
@@ -3183,7 +3191,11 @@ class VMWorkspaceRecoveryStore:
             and await conn.fetchval(
                 "SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' "
                 "AND owner_id=$1 AND ($2::uuid IS NULL OR pvc_uid=$2) "
-                "AND storage_disposition='retention_unknown' LIMIT 1",
+                "AND (storage_disposition='retention_unknown' "
+                # The Job ended in its sleep, and has had no VM since.
+                "OR phase='superseded' AND reason IS DISTINCT FROM 'disk_goes_with_vm' "
+                "AND provision_generation::text=(SELECT context #>> "
+                "'{vm,provision_generation}' FROM jobs WHERE id=$1)) LIMIT 1",
                 owner_id,
                 pvc_uid,
             )

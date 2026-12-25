@@ -33,6 +33,10 @@ from orchestrator.services.manifest_runtime_ownership import (
 from orchestrator.services.job_delete_check import JobDeleteRefused
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
 from orchestrator.services.job_vm_final_save import JobVMCleanupStuck, JobVMSaveDue
+from orchestrator.services.vm_idle_lifecycle import (
+    JobVMStillStopping,
+    retained_terminal_rootdisk,
+)
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_thread_legacy_absence import (
     VM_TAKES_DISK_ALONG_MESSAGE,
@@ -450,8 +454,12 @@ class JobControlOperations:
                     # A completed exact parent may have survived a crash just
                     # before marker finalization. Never restart its teardown.
                     return 1
+                ended_asleep = marker is not None and await self._ended_asleep(
+                    job_id, fresh_context.get("vm")
+                )
                 if (
                     marker is not None
+                    and not ended_asleep
                     and fresh["status"] == "completed"
                     and fresh.get("execution_lane") == "pinned"
                     and isinstance(fresh_context.get("vm"), dict)
@@ -481,8 +489,11 @@ class JobControlOperations:
                         # Checkpoint pruning precedes workspace retirement.
                         await d.store.delete_checkpoint_thread(job_id)
                 await d.archive_and_cleanup_workspace(job_id)
-                if marker is not None and vm_was_only_wanted(fresh_context.get("vm")):
-                    # No clean-up of a VM will ever finish it: there was none.
+                if marker is not None and (
+                    ended_asleep or vm_was_only_wanted(fresh_context.get("vm"))
+                ):
+                    # No clean-up of a VM will ever finish it: there was none, or it
+                    # had stopped before the job ended.
                     return int(
                         await d.store.delete_job_context_keys(
                             job_id, ["_job_terminal_vm_cleanup"]
@@ -499,7 +510,7 @@ class JobControlOperations:
                 self._waiting_vm_cleanups.discard(job_id)
                 self._stuck_vm_cleanups.pop(job_id, None)
                 return 1
-        except (JobVMSaveDue, FailedVMNotSettled) as due:
+        except (JobVMSaveDue, FailedVMNotSettled, JobVMStillStopping) as due:
             d.logger.info("VM of ended job %s is kept: %s", job_id, due)
         except JobVMCleanupStuck as stuck:
             tries, _ = self._stuck_vm_cleanups.get(job_id, (0, 0.0))
@@ -535,6 +546,20 @@ class JobControlOperations:
                 job_id,
             )
         return 0
+
+    async def _ended_asleep(self, job_id: str, vm: Any) -> bool:
+        """Whether the job ended in its sleep: no VM, and its disk is kept."""
+        store = self.dependencies.store
+        if not isinstance(vm, dict) or vm.get("status") != "deleted":
+            return False
+        if vm.get("rootdisk") != "kept" or not hasattr(store, "acquire"):
+            return False
+        return await retained_terminal_rootdisk(
+            store,
+            job_id=job_id,
+            generation=vm.get("provision_generation"),
+            pvc_uid=vm.get("rootdisk_pvc_uid"),
+        )
 
     async def authorize_delete(
         self, caller: dict[str, Any], job: dict[str, Any]
@@ -605,6 +630,9 @@ class JobControlOperations:
             ask = getattr(store, "refuse_a_delete_that_cannot_finish", None)
             if ask is not None:
                 await ask(job_id)
+            free_vm = getattr(store, "free_job_vm_for_delete", None)
+            if free_vm is not None and await free_vm(job_id) is True:
+                job = dict(await store.get_job(job_id) or job)
             without_charge = getattr(d, "job_vm_without_charge", None)
             if without_charge is not None:
                 job = dict(await without_charge.begin(job) or job)
@@ -1303,7 +1331,7 @@ class JobControlOperations:
                                     and not prior_completion_cleanup
                                 ):
                                     await self._archive_cancelled(job_id)
-                            except JobVMCleanupStuck:
+                            except (JobVMCleanupStuck, JobVMStillStopping):
                                 raise
                             except Exception as exc:
                                 d.logger.warning(
@@ -1318,7 +1346,7 @@ class JobControlOperations:
                                 ):
                                     return True
                                 settled = False
-            except FailedVMNotSettled as due:
+            except (FailedVMNotSettled, JobVMStillStopping) as due:
                 d.logger.info("Cancel of job %s is not settled: %s", job_id, due)
             except JobVMCleanupStuck:
                 raise
@@ -1341,18 +1369,10 @@ class JobControlOperations:
                 status_code=400,
                 detail="Job cannot be cancelled (already completed or cancelled)",
             )
-        # A CAS refusal may be a live access fence, or that access may already
-        # have closed. Neither makes this still-live Job a terminal owner.
-        active_access = await self.dependencies.store.has_active_job_workspace_access(
-            job_id
-        )
+        # A file of its VM was being written, or the Job changed meanwhile.
         raise HTTPException(
             status_code=409,
-            detail=(
-                "Close active workspace access, then retry cancellation"
-                if active_access
-                else "Job cancellation blocked because workspace state changed"
-            ),
+            detail="Job cancellation blocked because workspace state changed",
         )
 
     async def cancel(

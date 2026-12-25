@@ -2613,6 +2613,16 @@ class JobControlOperations:
             return None
         return identity if takes is False else None
 
+    async def _end_its_sleep_on_conn(self, conn: Any, job: Mapping[str, Any]) -> None:
+        """An approved Job does not sleep on. The caller has just written its end."""
+        if not _job_context(job).get("vm"):
+            return
+        from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+
+        await VMIdleLifecycleStore(self.dependencies.store).close_ended_job_on_conn(
+            conn, str(job["id"])
+        )
+
     @asynccontextmanager
     async def _final_review_transaction(self, job_id: str, control_claim: Any | None):
         """The transaction of a final approval, with the locks of queue and Job."""
@@ -3005,11 +3015,6 @@ class JobControlOperations:
                 disk_stays_of = await self._reviewed_vm_without_its_disk(
                     job_id, job, review_snapshot
                 )
-                if control_claim is None and disk_stays_of is not None:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Terminal review requires durable control authority",
-                    )
                 from orchestrator.services.completion_control import (
                     CompletionControlClaimConflict,
                 )
@@ -3033,14 +3038,19 @@ class JobControlOperations:
                     async with self._final_review_transaction(
                         job_id, control_claim
                     ) as conn:
-                        ends_awake = (
-                            await idle_store.review_may_end_awake_on_conn(
-                                conn, job_id=job_id, expected_source=review_snapshot
-                            )
-                            if disk_stays_of is None
-                            else None
+                        ends_awake = await idle_store.review_may_end_awake_on_conn(
+                            conn,
+                            job_id=job_id,
+                            expected_source=review_snapshot,
+                            disk_stays=disk_stays_of is not None,
+                            may_join=control_claim is not None,
                         )
-                        if ends_awake is None and control_claim is not None:
+                        if ends_awake is None and control_claim is None:
+                            raise HTTPException(
+                                status_code=409,
+                                detail="Terminal review requires durable control authority",
+                            )
+                        if ends_awake is None:
                             operation = await idle_store.approve_terminal_review_on_conn(
                                 conn,
                                 job_id=job_id,
@@ -3074,6 +3084,16 @@ class JobControlOperations:
                             raise CompletionControlClaimConflict(
                                 "job changed while terminal review was committed"
                             )
+                        await idle_store.close_ended_job_on_conn(conn, job_id)
+                        if operation is not None:
+                            operation = {
+                                **operation,
+                                "closed_at": await conn.fetchval(
+                                    "SELECT closed_at FROM vm_idle_operations "
+                                    "WHERE id=$1",
+                                    operation["id"],
+                                ),
+                            }
                 except CompletionControlClaimConflict as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 control_claim_finished = control_claim is not None
@@ -3177,6 +3197,7 @@ class JobControlOperations:
                                 status_code=409,
                                 detail="Job changed while approval was being committed",
                             )
+                        await self._end_its_sleep_on_conn(conn, job)
                 approval_committed = True
 
             # 4. Write job_completion.json and remove job_frozen.json
@@ -3234,11 +3255,12 @@ class JobControlOperations:
                             raise CompletionControlClaimConflict(
                                 "job changed while approval was being committed"
                             )
+                        await self._end_its_sleep_on_conn(conn, job)
                 except CompletionControlClaimConflict as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 control_claim_finished = True
             elif not approval_committed:
-                async with self.dependencies.store.acquire() as conn:
+                async with self._final_review_transaction(job_id, None) as conn:
                     await conn.execute(
                         "UPDATE jobs SET status = 'completed', freeze_data = NULL, "
                         f"context={_TERMINAL_VM_APPROVAL_CONTEXT_SQL}, "
@@ -3246,6 +3268,7 @@ class JobControlOperations:
                         "updated_at = CURRENT_TIMESTAMP WHERE id = $1::uuid",
                         job_id,
                     )
+                    await self._end_its_sleep_on_conn(conn, job)
 
             self.dependencies.logger.info(
                 f"Job {job_id} approved (gitea={wrote_to_gitea})"

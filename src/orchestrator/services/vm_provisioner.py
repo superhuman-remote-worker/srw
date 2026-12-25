@@ -2101,7 +2101,11 @@ class VMProvisioner:
             for key in ("vmi_uid", "launcher_uid"):
                 fields[key] = (
                     None
-                    if owner_kind == "thread" and candidate.get(key) is None
+                    if candidate.get(key) is None
+                    and (
+                        owner_kind == "thread"
+                        or candidate.get("never_had_a_machine") is True
+                    )
                     else str(UUID(str(candidate[key])))
                 )
             if (fields["vmi_uid"] is None) != (fields["launcher_uid"] is None):

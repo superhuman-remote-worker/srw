@@ -80,6 +80,7 @@ from orchestrator.services.job_vm_final_save import (
 from orchestrator.services.job_delete_check import (
     first_vm_is_given_up,
     has_no_charge,
+    vm_in_use,
     vm_was_never_sent_for,
 )
 from orchestrator.services.session_vm_final_save import (
@@ -3849,6 +3850,20 @@ async def _release_job_vm(
     _get_vm_context = dependencies.get_vm_context
     _vm_needs_release = dependencies.vm_needs_release
     actions: list[str] = []
+
+    sleeps = getattr(postgres_db, "job_vm_sleep_is_open", None)
+    if (
+        isinstance(raw_context, dict)
+        and raw_context.get("vm")
+        and sleeps is not None
+        and await sleeps(entity_id) is True
+    ):
+        # Its sleep has the VM: it still stops, or its start is given back.
+        if by_person:
+            raise vm_in_use("sleep")
+        from orchestrator.services.vm_idle_lifecycle import JobVMStillStopping
+
+        raise JobVMStillStopping("it still stops or starts for the sleep of the job")
 
     settled = await job_without_failed_vm(
         job, store=postgres_db, vm_provisioner=vm_provisioner

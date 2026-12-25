@@ -82,6 +82,8 @@ DISK_MISSING = "disk_missing"
 # Why a VM is not stopped: its disk would go with it, or nobody says it stays.
 DISK_GOES_WITH_VM = "disk_goes_with_vm"
 DISK_UNCONFIRMED = "disk_unconfirmed"
+# What is left of a sleep whose Job has ended is being finished.
+OWNER_ENDED = "owner_ended"
 # Refusals of a start that asking again cannot change, and their public names.
 _FINAL_REFUSALS = {
     RETAINED_DISK_GONE: DISK_MISSING,
@@ -370,7 +372,11 @@ async def _pinned_stop_valid_on_conn(conn: Any, operation: Mapping[str, Any]) ->
 async def retained_terminal_rootdisk(
     db: Any, *, job_id: str, generation: str | None, pvc_uid: str | None
 ) -> bool:
-    """Read a permanent exact-disk hold, independent of idle feature flags."""
+    """Whether this disk stays until its Job is deleted, whatever the flags say.
+
+    That of a final review that was released, and that of any Job that ended while
+    its VM slept: a Job never loses its disk by ending while its VM is off.
+    """
     owner, generation_id, pvc_id = (_uuid(job_id), _uuid(generation), _uuid(pvc_uid))
     if None in (owner, generation_id, pvc_id):
         return False
@@ -383,7 +389,7 @@ async def retained_terminal_rootdisk(
             await conn.fetchval(
                 "SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' AND owner_id=$1 "
                 "AND provision_generation=$2 AND pvc_uid=$3 "
-                "AND storage_disposition='retention_unknown' "
+                "AND (storage_disposition='retention_unknown' OR phase='superseded') "
                 # This VM was never stopped by the sleep: its disk was not kept.
                 "AND NOT (phase='superseded' AND reason IS NOT DISTINCT FROM $4) "
                 "LIMIT 1",
@@ -395,19 +401,25 @@ async def retained_terminal_rootdisk(
         )
 
 
-async def _reviewed_vm_in_use_on_conn(conn: Any, owner_id: UUID) -> bool:
-    """Whether somebody or something still works in the VM of a final review."""
+async def _reviewed_vm_in_use_on_conn(
+    conn: Any, owner_id: UUID, *, sleeps: bool = False
+) -> bool:
+    """Whether somebody or something still works in the VM of a final review.
+
+    ``sleeps``: its sleep has the VM. What stops it, or makes the next one, is not
+    in the way of an approval.
+    """
     return bool(
         await conn.fetchval(
             "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_kind='job' "
             "AND owner_id=$1 AND closed_at IS NULL AND expires_at>clock_timestamp()) "
-            "OR EXISTS(SELECT 1 FROM vm_remote_operation_leases WHERE owner_kind='job' "
+            "OR NOT $2 AND EXISTS(SELECT 1 FROM vm_remote_operation_leases WHERE owner_kind='job' "
             "AND owner_id=$1 AND settled_at IS NULL) "
             "OR EXISTS(SELECT 1 FROM vm_workspace_recoveries WHERE owner_kind='job' "
             "AND owner_id=$1 AND resolved_at IS NULL) "
             "OR EXISTS(SELECT 1 FROM vm_workspace_recovery_jobs WHERE job_id=$1 "
             "AND resolved_at IS NULL) "
-            "OR EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions WHERE owner_kind='job' "
+            "OR NOT $2 AND EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions WHERE owner_kind='job' "
             "AND owner_id=$1 AND completed_at IS NULL) "
             "OR EXISTS(SELECT 1 FROM jobs WHERE parent_job_id=$1 "
             "AND status NOT IN ('completed','failed','cancelled') "
@@ -416,7 +428,53 @@ async def _reviewed_vm_in_use_on_conn(conn: Any, owner_id: UUID) -> bool:
             "AND state IN ('pending','finalizing','parked')) "
             "OR EXISTS(SELECT 1 FROM job_completion_sweep_exclusions WHERE job_id=$1)",
             owner_id,
+            sleeps,
         )
+    )
+
+
+class JobVMStillStopping(RuntimeError):
+    """The VM of an ended Job still stops for its sleep, or its start goes back.
+
+    Nothing went wrong: the sweeper finishes that, and the end of the Job goes on.
+    """
+
+
+async def ask_for_no_vm_on_conn(conn: Any, job_id: UUID) -> None:
+    """An ended Job gets no VM of which only the settings were asked for.
+
+    The preflight itself gives up only that of a cancelled or a completed Job
+    (``VMCreationPreflightStore.settle_cancelled``), and a failed one may still get
+    its VM. The caller holds the lock of the Job.
+    """
+    context = _object(
+        await conn.fetchval("SELECT context FROM jobs WHERE id=$1", job_id)
+    )
+    vm = _object(context.get("vm"))
+    preflight = _object(vm.get("creation_preflight"))
+    if preflight.get("state") not in {
+        "queued",
+        "resolving",
+        "attention",
+    } or await conn.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_creation_retries "
+        "WHERE owner_kind='job' AND job_id=$1 AND provision_generation::text=$2)",
+        job_id,
+        vm.get("provision_generation"),
+    ):
+        return
+    preflight.update(
+        state="settled",
+        revision=preflight["revision"] + 1,
+        claim_token=None,
+        claim_expires_at=None,
+        reason="creation_cancelled_before_issuance",
+    )
+    vm["creation_preflight"] = preflight
+    context["vm"] = vm
+    context.pop("_vm_creation_pending", None)
+    await conn.execute(
+        "UPDATE jobs SET context=$2::jsonb WHERE id=$1", job_id, json.dumps(context)
     )
 
 
@@ -825,8 +883,12 @@ class VMIdleLifecycleStore:
                 or _uuid(vm.get("active_pod_uid")) != operation["launcher_uid"]
                 or _uuid(vm.get("rootdisk_pvc_uid")) != operation["pvc_uid"]
                 or vm.get("status") not in {"suspending", "suspended"}
-                or operation["wake_requested"]
-                or operation["wake_execution_requested"]
+                # One whose last start was given up still wants to run. The
+                # approval ends that wish.
+                or operation["phase"] != "suspended"
+                and (
+                    operation["wake_requested"] or operation["wake_execution_requested"]
+                )
                 or any(
                     operation[key] is not None
                     for key in (
@@ -1051,7 +1113,8 @@ class VMIdleLifecycleStore:
         operation = await conn.fetchrow(
             "UPDATE vm_idle_operations SET terminal_source_command_id=$2,"
             "terminal_decided_at=clock_timestamp(),storage_disposition='retention_unknown',"
-            "terminal_publication=$3::jsonb,reason=NULL,retry_after=NULL "
+            "terminal_publication=$3::jsonb,reason=NULL,retry_after=NULL,"
+            "wake_requested=FALSE,wake_execution_requested=FALSE "
             "WHERE id=$1 RETURNING *",
             operation["id"],
             UUID(source["command_id"]),
@@ -1063,6 +1126,8 @@ class VMIdleLifecycleStore:
                 self.db,
                 retry=retry,
                 operation=operation,
+                # One that sleeps has given its charge back.
+                released_replay=not new_operation,
             )
             if resource is not None:
                 changed = await resource.mark_idle_teardown_on_conn(
@@ -1075,13 +1140,22 @@ class VMIdleLifecycleStore:
         return dict(operation)
 
     async def review_may_end_awake_on_conn(
-        self, conn: Any, *, job_id: str, expected_source: Mapping[str, Any]
+        self,
+        conn: Any,
+        *,
+        job_id: str,
+        expected_source: Mapping[str, Any],
+        disk_stays: bool,
+        may_join: bool,
     ) -> bool | None:
         """Whether a final review may be approved without a release of its VM.
 
-        The VM then goes by the ordinary end of a Job. None: a release is open,
-        and the approval joins that. The caller holds the locks of queue and
-        Job. What refuses a release because the VM is in use refuses this too.
+        The VM then goes by the ordinary end of a Job, and an open sleep ends with
+        it (``close_ended_job_on_conn``). None: the approval releases the VM with its
+        disk kept (``disk_stays``), or joins the release that is open. Without a
+        durable claim it cannot join (``may_join``), and a wake is no release. The
+        caller holds the locks of queue and Job. What refuses a release because the
+        VM is in use refuses this too.
         """
         from orchestrator.services.vm_idle_phase_approval import (
             review_source_snapshot,
@@ -1091,23 +1165,141 @@ class VMIdleLifecycleStore:
         job = await conn.fetchrow("SELECT * FROM jobs WHERE id=$1 FOR UPDATE", owner_id)
         if job is None or review_source_snapshot(dict(job)) != expected_source:
             return False
-        if await conn.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' "
-            "AND owner_id=$1 AND closed_at IS NULL)",
+        phase = await conn.fetchval(
+            "SELECT phase FROM vm_idle_operations WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL",
             owner_id,
-        ):
+        )
+        if phase is None:
+            if disk_stays:
+                return None
+        elif may_join and phase in {"releasing", "release_held", "suspended"}:
             return None
         ide = _object(_object(job["context"]).get("ide_session"))
         return ide.get("status") not in {
             "active",
             "idle",
             "restoring",
-        } and not await _reviewed_vm_in_use_on_conn(conn, owner_id)
+        } and not await _reviewed_vm_in_use_on_conn(
+            conn, owner_id, sleeps=phase is not None
+        )
+
+    async def close_ended_job_on_conn(
+        self, conn: Any, job_id: str
+    ) -> Literal["none", "closed", "stopping", "waking"]:
+        """End the sleep of a Job that has ended. Its disk stays until its Delete.
+
+        The caller holds the locks of queue and Job, and has made the Job terminal
+        in this transaction. ``stopping`` and ``waking``: something of it is still
+        at work outside, a stop that was begun or a wake whose VM is not given back.
+        The sweeper finishes that and asks again. ``none``: there is no sleep, or no
+        more: the VM of its wake is up, and ends like that of any other Job.
+        """
+        owner_id = _uuid(job_id)
+        if owner_id is None or not conn.is_in_transaction():
+            raise ValueError("An ended Job is closed in the transaction of its end")
+        job = await conn.fetchrow(
+            "SELECT status,context FROM jobs WHERE id=$1 FOR UPDATE", owner_id
+        )
+        if job is None or job["status"] not in _TERMINAL_JOB:
+            return "none"
+        open_one = (
+            "SELECT * FROM vm_idle_operations WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL FOR UPDATE"
+        )
+        operation = await conn.fetchrow(open_one, owner_id)
+        if operation is None:
+            return "none"
+        if operation["phase"] in {"releasing", "release_held"}:
+            return "stopping"
+        vm = _object(_object(job["context"]).get("vm"))
+        if operation["wake_generation"] is not None and vm.get(
+            "provision_generation"
+        ) == str(operation["wake_generation"]):
+            if operation["wake_ready_at"] is not None or (
+                vm.get("status") == "ready"
+                and vm.get("retirement_cleanup_pending") is not True
+            ):
+                await conn.execute(
+                    "UPDATE jobs SET context=context #- '{vm,idle_wake_operation_id}' "
+                    "WHERE id=$1",
+                    owner_id,
+                )
+                await self._close_on_conn(conn, operation["id"], phase="ready")
+                return "none"
+            if job["status"] == "failed":
+                await ask_for_no_vm_on_conn(conn, owner_id)
+            if not await self.return_to_sleep_on_conn(
+                conn, operation, try_again=False, reason=None
+            ):
+                return "waking"
+            context = await conn.fetchval(
+                "SELECT context FROM jobs WHERE id=$1", owner_id
+            )
+            operation = await conn.fetchrow(open_one, owner_id)
+        elif operation["wake_request_id"] is not None and (
+            await conn.fetchval(
+                "SELECT state FROM vm_creation_retries WHERE request_id=$1",
+                operation["wake_request_id"],
+            )
+            not in _WITHDRAWN
+        ):
+            return "waking"
+        else:
+            context = job["context"]
+        context = _object(context)
+        vm = _object(context.get("vm"))
+        if vm.get("provision_generation") == str(
+            operation["provision_generation"]
+        ) and vm.get("vm_uid") == str(operation["vm_uid"]):
+            vm.update(status="deleted", rootdisk="kept")
+            for key in ("_suspend_remote_io_closed", "idle_wake_operation_id"):
+                vm.pop(key, None)
+            context["vm"] = vm
+            marker = context.get("_job_terminal_vm_cleanup")
+            if isinstance(marker, dict) and marker.get("admission_id") is None:
+                # It may name the VM of the wake. What is left of the end of the Job
+                # needs no VM (``reconcile_terminal_vm_cleanups``).
+                marker["provision_generation"] = vm["provision_generation"]
+            await conn.execute(
+                "UPDATE jobs SET context=$2::jsonb WHERE id=$1",
+                owner_id,
+                json.dumps(context),
+            )
+        elif operation["phase"] != "suspended":
+            return "waking"
+        await self._close_on_conn(conn, operation["id"], phase="superseded")
+        logger.info("The sleep of ended job %s is over, its disk is kept", owner_id)
+        return "closed"
+
+    @staticmethod
+    async def _close_on_conn(conn: Any, operation_id: UUID, *, phase: str) -> None:
+        await conn.execute(
+            "UPDATE vm_idle_operations SET phase=$2,closed_at=clock_timestamp(),"
+            "last_progress_at=clock_timestamp(),reason=NULL,retry_after=NULL,"
+            "wake_requested=FALSE,wake_execution_requested=FALSE,"
+            "wake_ready_at=CASE WHEN $2='ready' "
+            "THEN COALESCE(wake_ready_at,clock_timestamp()) ELSE wake_ready_at END,"
+            "claimed_by=NULL,claim_expires_at=NULL WHERE id=$1",
+            operation_id,
+            phase,
+        )
+
+    async def close_ended_job(
+        self, job_id: str
+    ) -> Literal["none", "closed", "stopping", "waking"]:
+        """The same for a Job that ended before, in a transaction of its own."""
+        owner_id = UUID(job_id)
+        async with self.db.acquire() as conn, conn.transaction():
+            await conn.fetchrow(
+                "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", owner_id
+            )
+            return await self.close_ended_job_on_conn(conn, job_id)
 
     async def leave_release_to_job_end(
         self, operation_id: str, *, token: int, claimant: str
     ) -> bool:
-        """Close the release of an approved Job whose VM takes its disk with it.
+        """Close the release of an ended Job whose VM takes its disk with it.
 
         An ended Job does not sleep. Its VM gets the ordinary end: the files are
         saved, then VM and disk go. Not once the stop of the VM was admitted.
@@ -1141,9 +1333,8 @@ class VMIdleLifecycleStore:
             context = _object(job["context"])
             vm = _object(context.get("vm"))
             if (
-                job["status"] != "completed"
+                job["status"] not in _TERMINAL_JOB
                 or operation["phase"] not in {"releasing", "release_held"}
-                or operation["terminal_source_command_id"] is None
                 or vm.get("status") != "suspending"
                 or vm.get("_suspend_remote_io_closed") != operation_id
                 or _uuid(vm.get("provision_generation"))
@@ -1162,7 +1353,7 @@ class VMIdleLifecycleStore:
             context["vm"] = vm
             context["_job_terminal_vm_cleanup"] = {
                 "version": 1,
-                "source": "approve",
+                "source": "cancel" if job["status"] == "cancelled" else "approve",
                 "provision_generation": vm["provision_generation"],
             }
             await conn.execute(
@@ -1178,7 +1369,7 @@ class VMIdleLifecycleStore:
                 DISK_GOES_WITH_VM,
             )
         logger.info(
-            "VM of approved job %s does not fall asleep, its disk would go with it: "
+            "VM of ended job %s does not fall asleep, its disk would go with it: "
             "its files are saved, then it is deleted",
             owner_id,
         )
@@ -2124,6 +2315,8 @@ class VMIdleLifecycleStore:
                         retry=retry,
                         operation=suspended,
                     )
+            # Not before: the charge is given back for a VM that sleeps.
+            await self.close_ended_job_on_conn(conn, str(owner_id))
             return True
 
     async def _complete_thread_release_on_conn(
@@ -4065,7 +4258,10 @@ class VMIdleLifecycleStore:
                   AND (claim_expires_at IS NULL OR claim_expires_at<=clock_timestamp())
                   AND (phase<>'suspended' OR wake_requested OR
                        to_jsonb(vm_idle_operations)->>'thread_terminal_intent_at'
-                       IS NOT NULL)
+                       IS NOT NULL
+                       OR owner_kind='job' AND EXISTS(
+                         SELECT 1 FROM jobs j WHERE j.id=owner_id
+                         AND j.status IN ('completed','failed','cancelled')))
                   AND ($2::uuid IS NULL OR id>$2)
                 ORDER BY id LIMIT $1
                 """
@@ -4693,7 +4889,7 @@ class VMIdleLifecycleService:
     async def _held_for_disk(self, operation: Mapping[str, Any], risk: str) -> bool:
         if (
             risk == DISK_GOES_WITH_VM
-            and operation.get("terminal_source_command_id") is not None
+            and operation["owner_kind"] == "job"
             and await self.store.leave_release_to_job_end(
                 str(operation["id"]),
                 token=operation["claim_token"],
@@ -5000,8 +5196,7 @@ class VMIdleLifecycleService:
         )
         terminal_detached = bool(
             job is not None
-            and operation["terminal_source_command_id"] is not None
-            and job["status"] == "completed"
+            and job["status"] in _TERMINAL_JOB
             and job["assigned_agent_id"] is None
         )
         if (
@@ -5627,10 +5822,16 @@ class VMIdleLifecycleService:
     async def _wake(self, operation: Mapping[str, Any], *, current: Any) -> bool:
         if _release_kind(operation) == "pinned_thread":
             return await self._wake_thread(operation, current=current)
-        if operation["terminal_source_command_id"] is not None:
-            return await self._held(operation, "owner_ended", attention=False)
         operation_id = str(operation["id"])
         owner_id = str(operation["owner_id"])
+        state = await self.store.close_ended_job(owner_id)
+        if state == "closed":
+            return True
+        if state == "waking":
+            return await self._end_wake(operation, current=current)
+        if await self.store.get_open_for_owner(owner_id) is None:
+            # Its VM is up, and ends like that of any other Job.
+            return True
         if operation["phase"] == "suspended":
             if not operation["wake_requested"]:
                 # Asleep after its last start: the reason of that stays.
@@ -5667,10 +5868,6 @@ class VMIdleLifecycleService:
                         operation, job, vm, progress, current=current
                     )
                 if progress.state in {"blocked", "no_controller"}:
-                    if job.get("status") in _TERMINAL_JOB:
-                        return await self._held(
-                            operation, "owner_ended", attention=False
-                        )
                     return await self._creation_stopped(operation, progress)
                 # The existing durable creation retry and readiness prober own
                 # boot/replay; this adapter never issues another start request.
@@ -5718,6 +5915,26 @@ class VMIdleLifecycleService:
             return await self._start_refused(operation, exc.reason)
         return await self._held(operation, "wake_creation_refused")
 
+    async def _end_wake(self, operation: Mapping[str, Any], *, current: Any) -> bool:
+        """The Job ended while its VM was being started: that start goes back.
+
+        Without a VM the creation is withdrawn, and the creation service settles
+        it. A VM that was made is given back at once. Its disk is kept.
+        """
+        owner_id = str(operation["owner_id"])
+        progress = await self.store.wake_progress(operation)
+        job = await self.db.get_job(owner_id) or {}
+        vm = _object(_object(job.get("context")).get("vm"))
+        if vm.get("provision_generation") == str(operation["wake_generation"]) and (
+            vm.get("vm_uid") is not None
+        ):
+            return await self._give_back(operation, job, vm, progress, current=current)
+        # Cancel and approval ask for this themselves. A failure does not.
+        await self.db.execute(
+            "SELECT request_vm_creation_retry_cancel($1)", operation["owner_id"]
+        )
+        return await self._held(operation, OWNER_ENDED, seconds=15, attention=False)
+
     async def _give_back(
         self,
         operation: Mapping[str, Any],
@@ -5732,19 +5949,23 @@ class VMIdleLifecycleService:
         The machine is stopped by the ordinary recycle, which keeps the disk.
         That can take several passes; the Job returns to sleep, and the start
         counts, only when it is done. A process that dies in between finds the
-        deleted VM and goes on from there.
+        deleted VM and goes on from there. That of a Job that has ended goes at
+        once, also one without a running machine, and there is no other start.
         """
         owner_id = str(operation["owner_id"])
-        if job.get("status") in _TERMINAL_JOB:
-            # The end of the Job owns its machine.
-            return await self._held(operation, "owner_ended", attention=False)
+        ended = job.get("status") in _TERMINAL_JOB
         if not current():
             return await self._held(operation, "claim_lost", attention=False)
-        waiting = partial(self._held, operation, START_TIMED_OUT, attention=False)
+        waiting = partial(
+            self._held,
+            operation,
+            OWNER_ENDED if ended else START_TIMED_OUT,
+            attention=False,
+        )
         cleaning = vm.get("retirement_cleanup_pending") is True
         if vm.get("status") != "deleted" or cleaning:
             if not cleaning:
-                if not progress.bound:
+                if not progress.bound and not ended:
                     # It has no running machine. Its charge could not be closed
                     # and a mark would only throw a late Ready away.
                     return await self._held(
@@ -5773,6 +5994,8 @@ class VMIdleLifecycleService:
                 return await self._held(operation, "wake_identity_changed")
             if disposition != "completed":
                 return await waiting()
+        if await self.store.close_ended_job(owner_id) == "closed":
+            return True
         again = operation["wake_attempt"] + 1 < container_restore_max_attempts()
         async with self.db.acquire() as conn, conn.transaction():
             returned = await self.store.return_to_sleep_on_conn(
