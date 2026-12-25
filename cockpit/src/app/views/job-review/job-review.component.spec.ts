@@ -1240,7 +1240,7 @@ describe('JobReviewComponent delivery section', () => {
         expect(opened).toHaveBeenCalledWith('u', '_blank');
         expect(fixture.componentInstance.resultMessage()).toBe(en.jobs.ide.fromGit);
         expect(fixture.componentInstance.resultMessage())
-          .toBe('Opened from the Git repository. Files that were never committed are missing.');
+          .toBe('Opened from the Git repository. Files that were never pushed are missing.');
         expect(fixture.componentInstance.resultIsError()).toBe(false);
       } finally {
         opened.mockRestore();

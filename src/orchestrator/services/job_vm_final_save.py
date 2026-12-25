@@ -175,6 +175,16 @@ def job_vm_is_saved(context: Mapping[str, Any], others: Any = None) -> bool:
     )
 
 
+def archive_has_all_of(context: Mapping[str, Any], vm: Mapping[str, Any]) -> bool:
+    """Whether the Job's archive holds what it did up to its last claim, in this VM."""
+    mark, snapshot = _object(vm.get(FINAL_SAVE_KEY)), _object(context.get("snapshot"))
+    return (
+        _is_whole_vm_save(snapshot)
+        and mark.get("saved_at") == snapshot["created_at"]
+        and mark.get("claim") == claim_digest(context)
+    )
+
+
 def only_the_archive_has_the_vm(job: Mapping[str, Any] | None) -> bool:
     """Whether the work of this Job's VM is in its archive and nowhere else.
 
@@ -183,13 +193,10 @@ def only_the_archive_has_the_vm(job: Mapping[str, Any] | None) -> bool:
     """
     context = _object((job or {}).get("context"))
     vm = _object(context.get("vm"))
-    mark, snapshot = _object(vm.get(FINAL_SAVE_KEY)), _object(context.get("snapshot"))
     return (
         vm.get("status") == "deleted"
         and vm.get("rootdisk") != "kept"
-        and _is_whole_vm_save(snapshot)
-        and mark.get("saved_at") == snapshot["created_at"]
-        and mark.get("claim") == claim_digest(context)
+        and archive_has_all_of(context, vm)
     )
 
 

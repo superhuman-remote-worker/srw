@@ -952,7 +952,7 @@ with exit code 69, connect again. A message that was set aside in the meantime
 
 A Job goes on itself, so step 3 is not needed. After steps 1 and 2 press **Resume**
 in the app: the Job goes on from its Git repository, without the files that were
-never committed. Only a signed-in person can accept that loss. Any other resume is
+never pushed. Only a signed-in person can accept that loss. Any other resume is
 refused with `409`, and the Job keeps waiting. Resume is also refused with `409`
 while another claim has the name of the Job's own, and with `503` while the claim
 is still being deleted. If the Job's own claim is there again, Resume brings the
@@ -1160,7 +1160,7 @@ kubectl -n <workspace-namespace> describe pvc <claim>
 ## The IDE says it opened from the Git repository
 
 **Symptom.** The IDE of a Job that has ended shows **Opened from the Git
-repository. Files that were never committed are missing.**, or a resumed Job's
+repository. Files that were never pushed are missing.**, or a resumed Job's
 panel shows **Workspace rebuilt from Git on …**.
 
 **Cause.** The workspace was not brought back from saved files, so it holds
@@ -1183,7 +1183,7 @@ what the Job's Git repository holds:
   files were saved. A Resume then starts a new VM from Git, and does not put the
   saved files back.
 
-**Fix.** What was pushed is there. Files that were never committed cannot
+**Fix.** What was pushed is there. Files that were never pushed cannot
 be brought back from Git. To look at a Job's uncommitted files, open its IDE
 while the Job still waits for its review, before you approve it.
 
@@ -1240,7 +1240,7 @@ Volumes that stay count against `workspace.resourceQuota`. When it is used up, n
 workspaces cannot start.
 
 Do not delete the claim of a Job whose files are not saved: it can hold the only copy of
-files that were never committed. If nobody needs them, delete the Job; that deletes the
+files that were never pushed. If nobody needs them, delete the Job; that deletes the
 volume without a save.
 
 ## Still stuck

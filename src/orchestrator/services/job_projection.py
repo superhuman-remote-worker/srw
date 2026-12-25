@@ -25,6 +25,7 @@ from orchestrator.services.job_final_save import CONTAINER_SNAPSHOT_KEY, FINAL_S
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
     RESTORE_KEY,
+    old_files_are_saved,
     workspace_restored_from,
 )
 from orchestrator.services.vm_creation_progress import vm_creation_projection
@@ -269,6 +270,9 @@ def redact_job_config_override(
     job["workspace_lifecycle"] = lifecycle
     job["workspace_restored_from"] = restored_from
     job["workspace_restored_at"] = restored_at
+    if "context" in job:
+        # Not in a list row, which has no context.
+        job["workspace_saved_copy"] = old_files_are_saved(job["context"])
     job = redact_nested_workspace_state(
         job, field="context", runtime_incarnation_key=runtime_incarnation_key
     )

@@ -1208,7 +1208,7 @@
       "rebuiltSavedCopy": "A saved copy of the old files is in the snapshot store. It was not put back."
     },
     "ide": {
-      "fromGit": "Opened from the Git repository. Files that were never committed are missing."
+      "fromGit": "Opened from the Git repository. Files that were never pushed are missing."
     },
     "delegationChildren": "{{count}} children",
     "promote": {

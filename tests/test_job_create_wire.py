@@ -1057,6 +1057,7 @@ async def test_actual_create_json_keeps_row_nulls_extensions_and_serialization(
         # repository) and when; a new job has not been restored.
         "workspace_restored_from": None,
         "workspace_restored_at": None,
+        "workspace_saved_copy": False,
     }
     wire.db.create_job.assert_awaited_once()
     wire.provision.assert_awaited_once()

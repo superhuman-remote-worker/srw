@@ -64,15 +64,13 @@ SAVED_COPY_NOTICE = (
 )
 
 
-def workspace_notice(
-    restore: dict | None, *, saved_copy: bool = False
-) -> tuple[str, str] | None:
+def workspace_notice(restore: dict | None) -> tuple[str, str] | None:
     """``(notice_id, text)`` of the pending notice, or None.
 
     None unless ``restore["notice_pending"] is True`` and
     ``restore["notice_id"]`` is a non-empty string. The text is
     :data:`KEPT_NOTICE` for ``source == "kept"``, :data:`GIT_NOTICE` for
-    ``source == "git"`` (with ``saved_copy`` followed by
+    ``source == "git"`` (with ``saved_copy`` in the record followed by
     :data:`SAVED_COPY_NOTICE`), :data:`VOLUME_NOTICE` for ``source ==
     "volume"``, else :data:`RESTORED_NOTICE`.
     """
@@ -85,6 +83,7 @@ def workspace_notice(
     if source == "kept":
         text = KEPT_NOTICE
     elif source == "git":
+        saved_copy = restore.get("saved_copy") is True
         text = GIT_NOTICE + (SAVED_COPY_NOTICE if saved_copy else "")
     elif source == "volume":
         text = VOLUME_NOTICE

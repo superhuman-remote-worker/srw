@@ -171,7 +171,7 @@ on, a container workspace reports `{"state": …, "since": …, "reason_code": �
 
 With `volume_missing` the volume the job's files are on is gone. When a person
 resumes the job, it goes on from its Git repository, without the files that were
-never committed. With `volume_replaced` another volume claim has the name of the
+never pushed. With `volume_replaced` another volume claim has the name of the
 job's own, as after a restore from a backup. The files may be in it, so an
 administrator should look before the job is deleted; a resume answers `409`.
 
@@ -185,6 +185,9 @@ job's Git repository; files that were never pushed are missing then. That is
 also said of a job in a VM whose disk was deleted when the job ended, or was lost.
 `workspace_restored_at` is the UTC time of that. Both are `null` for a job
 whose workspace was never brought back, or was kept as it was.
+`GET /api/jobs/{id}` also has `workspace_saved_copy`. It is `true` when the job
+ran in a VM and its files were saved before the old disk was deleted. That copy is
+in the snapshot store and was not put back.
 
 `GET /api/jobs/{id}/ide`, the status of a job's Web IDE, carries
 `"git_fallback": true` when the IDE was opened from the Git repository and

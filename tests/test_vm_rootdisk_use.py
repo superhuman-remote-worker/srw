@@ -6,6 +6,7 @@ import pytest
 
 from orchestrator.services.vm_rootdisk_use import (
     ROOTDISK_FOUND_KEY,
+    last_used_disk,
     names_the_disk,
     of_its_maker,
     of_the_vm_before,
@@ -107,3 +108,39 @@ def test_the_record_of_an_older_version_is_not_marked():
     """It does not say which disks there were before."""
     vm = {"provision_generation": "g", "rootdisk_pvc_uid": X, **NOT_YET}
     assert of_its_maker(vm, X, "unmarked") == {}
+
+
+def _durable(disk, put_on):
+    """The record of a durable creation. It says nothing of the VM before."""
+    return NOT_YET | {
+        "rootdisk_pvc_uid": disk,
+        "creation_preflight": {"expected_pvc_uid": put_on},
+    }
+
+
+@pytest.mark.parametrize(
+    ("before", "disk"),
+    [
+        (_kept(X), X),
+        # The last VM never ran, and the one before it did.
+        (_next(_kept(X)), X),
+        (_next(_kept(X, **NOT_YET)), None),
+        (_next(_kept(Y), made_by="g"), None),
+        (_next(FOUND), None),
+        (_durable(X, X), X),
+        (_durable(X, None), None),
+        (_kept(None), None),
+        (None, None),
+    ],
+)
+def test_the_disk_that_the_job_worked_on_before(before, disk):
+    vm = NOT_YET | {"rootdisk_pvc_uid": "new"}
+    expected = disk and (disk, before)
+
+    assert last_used_disk({"vm": vm, "last_vm": before}) == expected
+    replaced = {"vm": vm | {"replaced_vm": before}}
+    assert last_used_disk(replaced) == expected
+    # The newest one that worked counts.
+    assert last_used_disk(replaced | {"last_vm": _kept("old")}) == (
+        expected or ("old", _kept("old"))
+    )

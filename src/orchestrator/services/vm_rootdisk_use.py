@@ -160,10 +160,24 @@ def _vm(record: Mapping[str, Any]) -> dict[str, Any] | None:
     return {key: value for key, value in record.items() if key != REPLACED_VM_KEY}
 
 
-def ran_before(context: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """The last VM of this Job, before its current one, that ever ran."""
+def last_used_disk(
+    context: Mapping[str, Any],
+) -> tuple[str, Mapping[str, Any]] | None:
+    """The disk that this Job worked on before its current VM, and the last VM on it.
+
+    That VM need not have run itself, when one before it did on the same disk. A
+    durable creation notes only that it was put on a disk that was there. A disk
+    that was only found holds nothing of this Job.
+    """
     records = ((context.get("vm") or {}).get(REPLACED_VM_KEY), context.get("last_vm"))
-    return next((r for r in records if r and r.get("vm_uid") and _ran(r)), None)
+    for record in records:
+        known = _known(record) if record else None
+        if not known or not known["pvc_uid"] or known.get("found"):
+            continue
+        put_on = (record.get("creation_preflight") or {}).get("expected_pvc_uid")
+        if known["used"] or known["pvc_uid"] == put_on:
+            return known["pvc_uid"], record
+    return None
 
 
 def of_the_disk_before(*records: Mapping[str, Any] | None) -> dict[str, Any]:
