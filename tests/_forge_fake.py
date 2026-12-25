@@ -309,6 +309,8 @@ class ForgeFake:
         status = self._judge(repo_name, branch, message, changes)
         if status == 201:
             return FilesCommit("committed", self.repos[repo_name].commits[-1].sha)
+        if status == 0:
+            return FilesCommit("unanswered")
         refused = status in (400, 404, 409, 422)
         return FilesCommit("refused" if refused else "unknown", detail=str(status))
 

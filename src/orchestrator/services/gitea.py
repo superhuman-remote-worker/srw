@@ -1138,7 +1138,7 @@ class GiteaClient:
                     json={"branch": branch, "message": message, "files": entries},
                 )
         except httpx.HTTPError as e:
-            return FilesCommit("unknown", detail=type(e).__name__)
+            return FilesCommit("unanswered", detail=type(e).__name__)
         if resp.status_code in (200, 201):
             try:
                 commit = (resp.json() or {}).get("commit") or {}

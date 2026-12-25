@@ -1170,11 +1170,13 @@ and the answer is `412 version_changed` with the current note in
 `detail.note`: apply your change to it and send it again. `"*"` replaces
 whatever is there. You can name a version with any other change too.
 
-**The answer** is the note as it is afterwards, with `commit`,
-`previous_version`, `repeated` and `already_applied`. It comes when the change
+**The answer** is the note as it is afterwards, also for a token that has only
+`knowledge:write`, with `commit`, `previous_version`, `repeated` and
+`already_applied`. It comes when the change
 is in Git and can be found by its words, never after waiting for an embedding.
 When the repository does not answer, it is `503 storage_unavailable` with
-`Retry-After`; nothing is written later behind your back.
+`Retry-After`, and the message says whether the change may have been made. SRW
+does not try it again later on its own.
 
 `DELETE …/notes/{note}` deletes a note, with `If-Match` only if it still has
 that version. Its text stays in the history of the repository, and members of

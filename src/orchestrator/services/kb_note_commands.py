@@ -649,20 +649,36 @@ async def _commit(
     request: WriteRequest,
     message: Optional[str],
 ) -> tuple[Plan, Optional[str]]:
-    """Plan and commit until it is done; the plan that landed and its commit."""
+    """Plan and commit until it is done; the plan that landed and its commit.
+
+    An answer that says no, or none at all, does not say what happened: the
+    commit may have landed, or land a moment later. Its own line in the history
+    does. It is looked for right after each commit, and once more after the
+    branch was read for the next plan: a plan made on a text that holds the
+    change already would do it twice.
+    """
 
     async def read(path: str) -> Optional[str]:
         return await kb_materialize.read_file(client, ref, path)
 
+    def landed_plan(files: Mapping[str, str]) -> Plan:
+        """Of those that were sent, the one whose text is there."""
+        return next((p for p in sent if files.get(p.path) == p.version), sent[-1])
+
     store = desk.dependencies.store
+    sent: list[Plan] = []
+    answered = True
     for attempt in range(_ATTEMPTS):
         if attempt:
             await kb_materialize.pause_before_attempt(attempt)
         tree = await client.list_tree(ref.repo, ref.branch)
         if tree is None:
             break
+        branch = Branch(tree, read)
+        if sent and (landed := await _find_commit(client, ref, request)):
+            return landed_plan(branch.files), landed
         try:
-            plan = await command.plan(Branch(tree, read), desk)
+            plan = await command.plan(branch, desk)
         except _Moved:
             continue
         check_result(desk.kb, plan)
@@ -682,6 +698,7 @@ async def _commit(
             file["content_b64"] = encoded.decode("ascii")
         if plan.before is not None:
             file["sha"] = plan.before.version
+        sent.append(plan)
         done = await client.commit_files(
             ref.repo,
             ref.branch,
@@ -690,10 +707,8 @@ async def _commit(
         )
         if done.status == "committed":
             return plan, done.commit_sha
-        # An answer that says no, or none at all, does not say what happened:
-        # the commit may have landed. Its own line does.
-        landed = await _find_commit(client, ref, request)
-        if landed is not None:
+        answered = done.status != "unanswered"
+        if landed := await _find_commit(client, ref, request):
             return plan, landed
         logger.info(
             "kb-write: commit of %s in %s not taken (%s), attempt %d",
@@ -702,6 +717,8 @@ async def _commit(
             done.detail,
             attempt + 1,
         )
+    if not answered:
+        raise _Unsure
     raise reads.storage_unavailable(
         "The repository of this knowledge base did not take the change. Nothing was "
         "written; try again"

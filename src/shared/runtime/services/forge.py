@@ -166,9 +166,10 @@ class FilesCommit:
     """The outcome of one commit of one or more files.
 
     ``committed`` (with the forge's commit id), ``refused`` (a version is not
-    the current one any more, or a new file exists already; nothing landed) or
-    ``unknown`` (a 5xx, a timeout or no answer: it may or may not have landed,
-    so the caller reads again).
+    the current one any more, or a new file exists already; nothing landed),
+    ``unknown`` (a 5xx: it may or may not have landed, so the caller reads
+    again) or ``unanswered`` (a timeout or a broken connection: it may even
+    land later).
     """
 
     status: str
@@ -375,7 +376,7 @@ class GitHubClient:
                 )
             answer = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            return FilesCommit("unknown", detail=type(exc).__name__)
+            return FilesCommit("unanswered", detail=type(exc).__name__)
         if response.status_code in (200, 201):
             commit = answer.get("commit") if isinstance(answer, dict) else None
             return FilesCommit("committed", commit_sha=(commit or {}).get("sha"))

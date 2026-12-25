@@ -24,6 +24,7 @@ from orchestrator.services.kb_note_commands import (
     run,
 )
 from orchestrator.security.knowledge_access import KnowledgeBase
+from shared.runtime.services.forge import FilesCommit
 from tests._kb_api import (  # noqa: F401 - postgres and stage are fixtures
     ANNA,
     BASE,
@@ -380,6 +381,51 @@ async def test_a_lost_answer_of_the_forge_is_no_second_change(api):
     text = api.forge.text(REPO, "knowledge/shopping.md")
     assert (text.count("Soap"), text.count("Eggs")) == (1, 1)
     assert done["version"] == _version(text)
+
+
+@pytest.mark.asyncio
+async def test_a_commit_that_lands_late_is_not_made_twice(api):
+    """No answer, and no trace of the commit either; it lands before the next
+    attempt reads the branch."""
+    commit, late = api.forge.commit_files, []
+
+    async def no_answer(*what):
+        late.append(what)
+        return FilesCommit("unanswered")
+
+    async def the_branch(*args):
+        if late:
+            await commit(*late.pop())
+        return await tree(*args)
+
+    tree = api.forge.list_tree
+    with (
+        patch.object(
+            api.forge, "commit_files", AsyncMock(side_effect=no_answer)
+        ) as sent,
+        patch.object(api.forge, "list_tree", the_branch),
+    ):
+        done = await _send(api, "PATCH", NOTE, append="- [ ] Soap")
+        assert sent.await_count == 1
+    text = api.forge.text(REPO, "knowledge/shopping.md")
+    assert text.count("Soap") == 1
+    assert (done["version"], done["commit"]) == (
+        _version(text),
+        api.forge.repos[REPO].commits[-1].sha,
+    )
+
+
+@pytest.mark.asyncio
+async def test_without_any_answer_nobody_claims_that_nothing_happened(api):
+    never = AsyncMock(return_value=FilesCommit("unanswered"))
+    body = {"append": "- [ ] Soap", "idempotency_key": "k"}
+    with patch.object(api.forge, "commit_files", never):
+        refused = await _send(api, "PATCH", NOTE, expect=503, **body)
+    assert "may have been written" in refused["detail"]["message"]
+    # The repeat finds that it was not, and need not wait to say so.
+    done = await _send(api, "PATCH", NOTE, **body)
+    assert done["repeated"] is False
+    assert api.forge.text(REPO, "knowledge/shopping.md").count("Soap") == 1
 
 
 @pytest.mark.asyncio
