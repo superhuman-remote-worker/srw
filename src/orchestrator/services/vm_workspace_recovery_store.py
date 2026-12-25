@@ -422,11 +422,13 @@ KEEPS_THAT_DELETE_ACCEPTS = (
     "job_terminal_vm_release",
     "public_vm_delete",
 )
-# The dispatcher does not repeat a recycle any more: its Job has ended, or the
-# VM's record says that it is done.
+# The dispatcher does not repeat a recycle any more: its Job has ended, the VM's
+# record says that it is done, or an older version put that record aside.
 _RECYCLE_LEFT_OPEN_SQL = (
     "({0}.status::text=ANY({1}::text[]) OR ({0}.context->'vm'->>'status'='deleted' "
-    "AND {0}.context->'vm'->>'retirement_cleanup_pending' IS DISTINCT FROM 'true'))"
+    "AND {0}.context->'vm'->>'retirement_cleanup_pending' IS DISTINCT FROM 'true') "
+    "OR ({0}.id IS NOT NULL "
+    "AND {0}.context->'vm'->>'provision_generation' IS NULL))"
 )
 
 
@@ -2024,7 +2026,8 @@ class VMWorkspaceRecoveryStore:
         """Every unfinished lifecycle delete with its owner's present state.
 
         And every unfinished recycle that the dispatcher does not repeat: of a Job
-        that has ended, or of a VM whose record says already that it is gone.
+        that has ended or has no record of a VM, or of a VM whose record says already
+        that it is gone.
 
         Without an owner row nothing can be proven any more; the orphan sweep
         takes such a VM.

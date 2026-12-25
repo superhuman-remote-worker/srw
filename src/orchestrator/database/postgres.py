@@ -583,7 +583,8 @@ _KEEPS_A_WANTED_VM_SQL = (
 #: ``public_vm_delete``: a person deletes the disk. No other VM can take it, so the
 #: Job cannot go on before that delete is repeated and done, also one that waits.
 #: The others: the Job ended while its VM was replaced. The VM may still run, and
-#: the reaper finishes it by the record that a Resume would drop.
+#: the reaper finishes it by the record that a Resume would drop. Also of a Job that
+#: waits, when an older version has dropped that record: no next VM can start before.
 _RESUME_WAITS_FOR_CLEANUPS = (
     "public_vm_delete",
     "dispatcher_vm_recycle",
@@ -597,7 +598,8 @@ _ENDED_JOB_VM_CLEANUP_OPEN_SQL = (
     "WHERE vm_cleanup.owner_kind='job' AND vm_cleanup.owner_id=jobs.id "
     f"AND vm_cleanup.source IN ({', '.join(map(repr, _RESUME_WAITS_FOR_CLEANUPS))}) "
     "AND (vm_cleanup.source='public_vm_delete' "
-    "OR jobs.status::text IN ('completed', 'failed', 'cancelled')) "
+    "OR jobs.status::text IN ('completed', 'failed', 'cancelled') "
+    "OR jobs.context->'vm'->>'provision_generation' IS NULL) "
     "AND vm_cleanup.parent_admission_id IS NULL "
     "AND vm_cleanup.completed_at IS NULL) "
     f"OR ({WORKS_IN_A_VM_SQL} AND {CANCELLED_AGENT_WORKS_SQL}))"
@@ -15592,8 +15594,8 @@ class PostgresDB:
             )
 
     async def ended_job_vm_cleanup_open(self, job_id: str) -> bool:
-        """Whether a clean-up of this ended Job's VM or disk is still open, or a
-        person's delete of the disk of one that waits.
+        """Whether a clean-up of this ended Job's VM or disk is still open, or one of a
+        Job that waits: a person's delete of its disk, or of a VM it has no record of.
 
         Then its Resume is refused, see ``_RESUME_WAITS_FOR_CLEANUPS``.
         """

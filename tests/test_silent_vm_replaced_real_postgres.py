@@ -39,7 +39,10 @@ from orchestrator.services.vm_creation_retry_store import (
     VMCreationRetryConflict,
     VMCreationRetryStore,
 )
-from orchestrator.services.vm_provisioner import STOP_WITHOUT_GUEST_SETTLE_S
+from orchestrator.services.vm_provisioner import (
+    STOP_WITHOUT_GUEST_SETTLE_S,
+    VMTeardownIdentity,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
     CleanupPermit,
     VMWorkspaceRecoveryStore,
@@ -70,6 +73,7 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     _marker,
     _pinned_claim,
     _receipt,
+    _session,
     _set_vm,
     _vm,
     _warnings,
@@ -1176,7 +1180,11 @@ async def test_a_recycle_stays_open_while_the_earlier_vm_is_still_there(
 
     assert await _open_admissions(db, owner) == [(RECYCLE, None)]
     [line] = _warnings(caplog, str(owner))
-    assert "is not proven gone" in line
+    if why == "no answer":
+        assert "did not say whether its VM is gone" in line
+    else:
+        uid = controller.identity["vm_uid"]
+        assert f"VM agent-vm-{owner} (UID {uid})" in line and "by hand" in line
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     with pytest.raises(HTTPException) as refused:
         await _click_resume(db, tmp_path, owner)
@@ -1196,10 +1204,105 @@ async def test_a_recycle_stays_open_while_the_earlier_vm_is_still_there(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disk", ["stays", "goes", "unread"])
+async def test_the_operator_is_told_when_the_disk_can_go_with_the_vm(
+    db, monkeypatch, caplog, disk
+):
+    owner, controller, reaper = await _is_still_there(
+        db, monkeypatch, "pinned", "never sent"
+    )
+    controller.owns_disk = disk == "goes"
+    if disk == "unread":
+        controller.hides = {"rootdisk_outlives_vm"}
+    await _is_an_hour_old(db, owner)
+    caplog.clear()
+
+    await reaper.tick()
+
+    [line] = _warnings(caplog, str(owner))
+    assert ("copy its files out first" in line) == (disk != "stays")
+
+
+@pytest.mark.asyncio
+async def test_a_missing_answer_does_not_use_up_the_report(db, monkeypatch, caplog):
+    owner, controller, reaper = await _is_still_there(
+        db, monkeypatch, "pinned", "no answer"
+    )
+    controller.vm_present = True
+    await _is_an_hour_old(db, owner)
+    caplog.clear()
+
+    async def says(answers):
+        controller.hides = set() if answers else {"_identity_authenticated"}
+        before = len(_warnings(caplog, str(owner)))
+        await reaper.tick()
+        return ["by hand" in line for line in _warnings(caplog, str(owner))[before:]]
+
+    assert await says(False) == []
+    assert await says(True) == [True]
+    assert await says(False) == []
+    assert await says(False) == [False]
+    assert await says(False) == [] and await says(True) == []
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_a_waiting_job_does_not_go_on_while_the_earlier_vm_is_still_there(
+    db, monkeypatch, tmp_path, lane
+):
+    """An older version resumed it, and somebody held it before it had its next VM."""
+    owner, controller, reaper = await _is_still_there(
+        db, monkeypatch, lane, "never sent"
+    )
+    await _unchecked(db, "UPDATE jobs SET status='paused' WHERE id=$1", owner)
+    assert await db.hold_paused_job(str(owner), paused_by=None, reason="p")
+    before = await db.get_job(str(owner))
+
+    async def refused():
+        with pytest.raises(HTTPException) as error:
+            await _click_resume(db, tmp_path, owner)
+        said = vm_provisioning_cleanup.VM_CLEANUP_IS_OPEN
+        assert (error.value.status_code, error.value.detail) == (409, said)
+        assert not await db.queue_job_for_resume(str(owner), {})
+        assert await db.get_job(str(owner)) == before
+
+    await refused()
+    await reaper.tick()
+    assert await _open_admissions(db, owner) == [(RECYCLE, None)]
+    await refused()
+
+    controller.vm_present = False
+    await reaper.tick()
+
+    assert await _admissions(db, owner) == [(RECYCLE, "completed")]
+    assert controller.deletes == [] and controller.disk_present
+    assert (await _click_resume(db, tmp_path, owner))["status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_the_clean_up_of_a_session_is_not_taken_for_one_of_a_job(db):
+    session, identity = await _session(db)
+    store = VMWorkspaceRecoveryStore(db)
+    permit = await acquire_vm_cleanup_permit(
+        store,
+        owner_kind="thread",
+        owner_id=str(session),
+        identity=VMTeardownIdentity(
+            identity["generation"], identity["vm_uid"], identity["pvc_uid"]
+        ),
+        source=OLD_RECOVERY,
+        purge_disk=False,
+    )
+
+    assert permit.allowed and await store.open_lifecycle_vm_deletes() == []
+
+
+@pytest.mark.asyncio
 @BOTH
 @pytest.mark.parametrize("same", [False, True], ids=["next", "same"])
+@pytest.mark.parametrize("external", [False, True], ids=["", "external"])
 async def test_the_next_vm_under_the_name_proves_that_the_earlier_is_gone(
-    db, monkeypatch, lane, same
+    db, monkeypatch, lane, same, external
 ):
     owner, controller, clock, old = await _put_aside(db, monkeypatch, lane, "failed")
     uid = old["vm_uid"] if same else str(uuid4())
@@ -1216,6 +1319,8 @@ async def test_the_next_vm_under_the_name_proves_that_the_earlier_is_gone(
         status="ready",
         provision_generation=controller.identity["generation"],
     )
+    if external:
+        _external(monkeypatch, controller)
 
     await Reaper(db, clock, controller).tick()
 

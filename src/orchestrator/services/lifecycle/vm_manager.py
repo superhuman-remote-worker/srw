@@ -104,6 +104,14 @@ from orchestrator.services.lifecycle.workspace_manager import (
 
 logger = logging.getLogger(__name__)
 
+# Why the recycle of a VM is not done, for the log.
+_ASK_AN_OPERATOR = "An operator has to look at it"
+_NOT_OF_THIS_VM = (
+    "its VM is not the one in the job's record and is not proven gone. "
+    + _ASK_AN_OPERATOR
+)
+_NO_ANSWER = "the VM controller did not say whether its VM is gone. " + _ASK_AN_OPERATOR
+
 
 # 'reviewing' is the verification-enabled twin of 'pending_review'. By *status*
 # it is as quiescent as 'pending_review', but a critic subjob SSHes into the
@@ -254,6 +262,10 @@ class VMInstanceManager:
         self._clock = time.monotonic
         # Open clean-ups that need a person, each named once in the log.
         self._reported_admissions: set[UUID] = set()
+        # The same for a recycle, once for each reason. And those whose VM the
+        # controller said nothing about at the last tick.
+        self._reported_recycles: set[tuple[UUID, str]] = set()
+        self._unanswered_recycles: set[UUID] = set()
         # Ended Jobs whose VM or disk stays because it is not saved, likewise,
         # each with its last claim: another end is named again. And the VMs of
         # ended Sessions that stay for their disk, with their generation.
@@ -1611,9 +1623,9 @@ class VMInstanceManager:
 
     async def _settle_open_recycle(self, row: Any) -> bool:
         job_id, cleanup = row["owner_id"], None
-        why = "its VM is not the one in the job's record and is not proven gone"
         try:
-            if await self._close_recycle_of_an_earlier_vm(row):
+            stuck = await self._close_recycle_of_an_earlier_vm(row)
+            if stuck is None:
                 return True
             if row["job_vm_generation"] is not None:
                 try:
@@ -1621,23 +1633,24 @@ class VMInstanceManager:
                         identity = await self._provisioner.capture_vm_teardown_identity(
                             job_id
                         )
-                except RuntimeError as exc:
+                except RuntimeError:
                     # Also when an earlier VM has the name that the next one needs.
-                    self._report_stuck_recycle(
-                        row, f"its VM is not proven gone ({exc})"
+                    if stuck == _NOT_OF_THIS_VM:
+                        stuck = _NO_ANSWER
+                else:
+                    store = self._workspace_recovery_store
+                    cleanup = await store.take_over_job_vm_recycle(
+                        row["id"], job_id, identity
                     )
-                    return False
-                cleanup = await self._workspace_recovery_store.take_over_job_vm_recycle(
-                    row["id"], job_id, identity
-                )
         except WorkspaceRecoveryControlConflict as refused:
-            why = refused.message
-            if why == "active_workspace_access":
+            stuck = f"it is refused ({refused.message}). {_ASK_AN_OPERATOR}"
+            if refused.message == "active_workspace_access":
                 # A person has the editor open. It goes on when they are done.
-                return False
+                stuck = None
         if cleanup is None:
-            self._report_stuck_recycle(row, why)
+            self._report_stuck_recycle(row, stuck)
             return False
+        self._unanswered_recycles.discard(row["id"])
         return await self._finish_open_delete(
             row,
             identity,
@@ -1658,15 +1671,17 @@ class VMInstanceManager:
             disk_may_be_gone=row["owner_status"] in _TERMINAL_JOB_STATUSES,
         )
 
-    async def _close_recycle_of_an_earlier_vm(self, row: Any) -> bool:
+    async def _close_recycle_of_an_earlier_vm(self, row: Any) -> str | None:
         """Close a recycle whose VM is not the Job's current one, and is proven gone.
 
         The receipt says that its processes stopped, and it is written before the
         delete is sent. So the controller has to say that the VM is not there. Its
         disk needs no word: the Job's next VM took it, or will.
+
+        None: it is closed. Otherwise why it is not, and what a person can do.
         """
         job_id, store = row["owner_id"], self._workspace_recovery_store
-        job = await self._db.get_job(job_id) or {}
+        job, stuck = await self._db.get_job(job_id) or {}, _NOT_OF_THIS_VM
         for record in vm_records(as_object(job.get("context"))):
             generation = record.get("provision_generation")
             if (
@@ -1681,11 +1696,22 @@ class VMInstanceManager:
                 left = await self._provisioner.what_is_left_of_job_vm(
                     job_id, generation
                 )
-                if (
-                    left is None
-                    or left["machine"]
-                    or (left["stranger"] or {}).get("uid") == record["vm_uid"]
-                ):
+                if left is None:
+                    stuck = _NO_ANSWER
+                    continue
+                same = (left["stranger"] or {}).get("uid") == record["vm_uid"]
+                if left["machine"] or same:
+                    # A person has to delete it: no release takes a VM that is not
+                    # the current one.
+                    stuck = (
+                        f"its VM agent-vm-{job_id} (UID {record['vm_uid']}) or the "
+                        "machine of that VM is still there, and SRW does not delete it "
+                        "any more. Delete this VM by hand"
+                    )
+                    if same or left["takes_disk"] is not False:
+                        stuck += (
+                            ", but copy its files out first: its disk can go with it"
+                        )
                     continue
                 identity = await self._provisioner.capture_vm_teardown_identity(
                     job_id, record=record
@@ -1693,16 +1719,26 @@ class VMInstanceManager:
             cleanup = await store.take_over_job_vm_recycle(row["id"], job_id, identity)
             if cleanup is not None:
                 await self._complete_destructive_cleanup(cleanup, outcome="completed")
-                return True
-        return False
+                return None
+        return stuck
 
-    def _report_stuck_recycle(self, row: Any, why: str) -> None:
-        if not row["lasts"] or row["id"] in self._reported_admissions:
+    def _report_stuck_recycle(self, row: Any, why: str | None) -> None:
+        """Name it once for each reason. One answer that is missing is no reason."""
+        asked_twice = row["id"] in self._unanswered_recycles
+        self._unanswered_recycles.discard(row["id"])
+        if why == _NO_ANSWER:
+            self._unanswered_recycles.add(row["id"])
+            why = why if asked_twice else None
+        if (
+            why is None
+            or not row["lasts"]
+            or (row["id"], why) in self._reported_recycles
+        ):
             return
-        self._reported_admissions.add(row["id"])
+        self._reported_recycles.add((row["id"], why))
         logger.warning(
-            "VM clean-up %s of job %s does not go on: %s. The job cannot be resumed. An "
-            "operator has to look at it",
+            "VM clean-up %s of job %s does not go on, and the job gets no other VM "
+            "before it is done: %s",
             row["id"],
             row["owner_id"],
             why,

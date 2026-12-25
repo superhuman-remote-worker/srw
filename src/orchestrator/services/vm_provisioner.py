@@ -1798,6 +1798,7 @@ class VMProvisioner:
                 exact_absence=True,
                 **({"workspace_storage": binding} if binding is not None else {}),
                 **({"launcher_node": launcher_node} if launcher_node else {}),
+                **({"any_generation": True} if any_generation else {}),
             )
         elif self._http_available:
             result = await self._query_http(
