@@ -12,12 +12,15 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from kubernetes.client.exceptions import ApiException
 
+from orchestrator.routers import sessions
 from orchestrator.services import session_provisioner
 from orchestrator.services import vm_thread_legacy_absence as legacy
 from orchestrator.services.session_provisioner import ensure_session_workspace
@@ -27,6 +30,7 @@ from tests.test_session_vm_disk_goes_only_by_delete_real_postgres import (
     _retire,
     _ticks,
 )
+from tests.test_sessions_router_prepare import _install_fake_auth, _Ports
 from tests.test_used_vm_disk_not_replaced_real_postgres import Hosting
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
     ControllerFake,
@@ -41,6 +45,9 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
 )
 
 db = _db_fixture
+
+#: Taken before a test points ``httpx.AsyncClient`` at its VM controller.
+BrowserClient = httpx.AsyncClient
 
 REFUSED = ["template", "vm", "answer_lost", "never_sent", "disk"]
 IDENTITY = ("provision_generation", "vm_uid", "rootdisk_pvc_uid")
@@ -225,6 +232,68 @@ async def test_it_can_be_resumed(db, monkeypatch, how):
     # controller's own notes.
     assert all(done for _s, done, _c in await session.clean_ups(session.owner))
     assert not await session.controller._list_workspace_cleanup_carriers()
+
+
+async def _prepared(session, monkeypatch):
+    """What the browser does when the Session is opened: the real route and its
+    work, which starts an agent (faked) and asks for the workspace."""
+    thread = await session.db.get_thread(session.owner)
+    _install_fake_auth(monkeypatch, user_id=str(thread["user_id"]))
+    works, agents = [], AsyncMock()
+    monkeypatch.setattr(sessions, "_schedule_prepare_task", works.append)
+    monkeypatch.setattr(sessions, "_provision_agent_for_thread", agents)
+    monkeypatch.setattr(sessions, "wait_for_binding", AsyncMock(return_value=False))
+    asked = asyncio.Event()
+
+    async def ensure(thread_id, *, db, expected_runtime_generation, **_):
+        await ensure_session_workspace(
+            thread_id,
+            db=db,
+            provisioner=SimpleNamespace(),
+            suspension=session.suspension(),
+            expected_runtime_generation=expected_runtime_generation,
+        )
+        asked.set()
+
+    ports = _Ports(session.db)
+    ports.ensure_session_workspace = ensure
+    app = FastAPI()
+    app.state.sessions_dependencies_factory = lambda: ports.dependencies
+    app.include_router(sessions.router)
+    async with BrowserClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        answer = await client.post(
+            f"/api/sessions/{session.owner}/prepare", json={"config_override": {}}
+        )
+    for work in works:
+        await work
+        await asyncio.wait_for(asked.wait(), 10)
+        agents.assert_awaited_once()
+    return answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", REFUSED)
+async def test_opening_it_in_the_browser_asks_for_the_next_vm(db, monkeypatch, how):
+    """One failed start is no reason to end it. A disk that the controller
+    refused is not asked for again by that; the Session says that it is held."""
+    session, _before = await _kept_by_the_reaper(db, monkeypatch)
+    disk = session.disk_uid
+    repaired = session.breaks(how)
+    await session.opens()
+    failed, asked = await _failed(session, disk), session.requests.count("POST")
+    repaired()
+
+    answer = await _prepared(session, monkeypatch)
+
+    assert (answer.status_code, answer.json()["state"]) == (202, "provisioning")
+    if how == "disk":
+        assert failed["error_code"] == "disk_unusable"
+        assert session.requests.count("POST") == asked
+        assert await _failed(session, disk) == failed
+        return
+    session.runs(await session.record(), disk)
 
 
 @pytest.mark.asyncio
