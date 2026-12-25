@@ -110,6 +110,7 @@ _GIVEN_UP = [
 # A creation stops for the first by itself after 15 minutes of an outage; the
 # others are asked again when a person asks for the workspace again.
 _CONTROLLER_UNAVAILABLE = "controller_unavailable"
+_TRIED_AGAIN = {RESTORE_FAILED, DISK_UNUSABLE}
 _ASKED_AGAIN_BY_A_PERSON = [
     # Once an operator has brought the disk back.
     DISK_UNUSABLE,
@@ -4660,6 +4661,22 @@ class VMIdleLifecycleStore:
             str(operation["owner_id"]), str(request_id), reasons=reasons
         )
 
+    async def starts_again_when_asked(self, operation_id: Any) -> bool:
+        """Whether a person who asks for the workspace of this held wake gets another
+        start of its VM (``_creation_stopped``). For a Session."""
+        return (
+            await self.db.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_idle_operations o "
+                "JOIN vm_creation_retries r ON r.request_id=o.wake_request_id "
+                "WHERE o.id=$1 AND o.phase='wake_held' AND o.reason=ANY($2::text[]) "
+                "AND r.state='attention' AND r.reason=ANY($3::text[]))",
+                operation_id,
+                list(_TRIED_AGAIN),
+                _ASKED_AGAIN_BY_A_PERSON,
+            )
+            is True
+        )
+
     async def return_to_sleep_on_conn(
         self,
         conn: Any,
@@ -5736,7 +5753,7 @@ class VMIdleLifecycleService:
             # Asking for the workspace tries again: a wish that came after it
             # was given up does so, once.
             if (
-                progress.reason in {RESTORE_FAILED, DISK_UNUSABLE}
+                progress.reason in _TRIED_AGAIN
                 and operation["reason"] == progress.reason
                 and operation["phase"] == "wake_held"
                 and operation["wake_requested"]

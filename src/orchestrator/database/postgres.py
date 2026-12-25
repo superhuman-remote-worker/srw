@@ -48194,6 +48194,19 @@ class PostgresDB:
                         return {"state": "malformed"}
                 if not isinstance(metadata, dict):
                     return {"state": "malformed"}
+                if metadata.get("vm") and settle_status == "ended" and not permanent:
+                    from orchestrator.services.session_vm_disk_delete import (
+                        WAKE_WITHOUT_ITS_VM_SQL,
+                    )
+
+                    # Asked before too (``wait_for_the_vm_of_a_wake``). A wake can
+                    # have written its record since then.
+                    if await conn.fetchrow(WAKE_WITHOUT_ITS_VM_SQL, parsed_thread_id):
+                        return {
+                            "state": "conflict",
+                            "reason": "session_vm_is_starting",
+                            "generation": generation,
+                        }
                 # A published emptyDir Pod has no workspace-claim row, and
                 # therefore would otherwise let Begin freeze an 0185 marker
                 # whose namespace is unknowable.  Refuse before installing T;

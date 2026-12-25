@@ -291,6 +291,16 @@ async def wait_for_the_vm_of_a_found_disk(
         raise _refusal(thread_id, found, ending=ending)
 
 
+#: The wake of the Session ``$1`` whose VM was asked for and is not there yet.
+WAKE_WITHOUT_ITS_VM_SQL = (
+    "SELECT o.id,o.phase,t.runtime_retirement_authorized_at IS NOT NULL AS ends "
+    "FROM vm_idle_operations o JOIN threads t ON t.id=o.owner_id "
+    "WHERE o.owner_kind='thread' AND o.owner_id=$1 AND o.closed_at IS NULL "
+    "AND t.metadata->'vm'->>'provision_generation'=o.wake_generation::text "
+    "AND t.metadata->'vm'->>'vm_uid' IS NULL"
+)
+
+
 async def wait_for_the_vm_of_a_wake(
     thread_id: str, *, store: Any, deleting: bool = False
 ) -> None:
@@ -301,24 +311,35 @@ async def wait_for_the_vm_of_a_wake(
     the VM is there, and changes nothing. A person asks again; an account that goes
     does so by itself."""
     async with store.acquire() as conn:
-        phase = await conn.fetchval(
-            "SELECT o.phase FROM vm_idle_operations o "
-            "JOIN threads t ON t.id=o.owner_id WHERE o.owner_kind='thread' "
-            "AND o.owner_id=$1 AND o.closed_at IS NULL "
-            "AND t.metadata->'vm'->>'provision_generation'=o.wake_generation::text "
-            "AND t.metadata->'vm'->>'vm_uid' IS NULL",
-            UUID(thread_id),
-        )
-    if phase is not None:
+        wake = await conn.fetchrow(WAKE_WITHOUT_ITS_VM_SQL, UUID(thread_id))
+    if wake is not None:
+        from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+
+        code = "session_vm_is_starting"
         done, again = ("deleted", "Delete") if deleting else ("ended", "End")
-        if phase == "wake_held":
-            # Its creation has stopped. Only a person's next wish asks for it again.
+        if wake["ends"]:
+            # That End has given the VM up, and it stays open while nothing else names
+            # the disk (``leaves_a_kept_disk_unnamed``).
+            code = "session_end_left_open"
+            why = (
+                "it is already ending, and that began before its VM was there. Nothing "
+                "was changed, and its disk is kept. If the session has not ended in a "
+                "few minutes, an administrator has to look at it."
+            )
+        elif wake["phase"] == "wake_held":
+            # Its creation has stopped.
             why = (
                 f"its VM did not start, and it has to run before the session can be "
-                f"{done}. Nothing was changed. Open the session, so that SRW tries the "
-                f"start once more. {again} it when its VM is running. If the VM does "
-                "not start again, an operator has to look at it."
+                f"{done}. Nothing was changed. "
             )
+            if await VMIdleLifecycleStore(store).starts_again_when_asked(wake["id"]):
+                why += (
+                    "Open the session, so that SRW tries the start once more. "
+                    f"{again} it when its VM is running. If the VM does not start "
+                    "again, an administrator has to look at it."
+                )
+            else:
+                why += "An administrator has to look at it."
         else:
             why = (
                 f"it is waking up, and its VM has to run before it can be {done}. That "
@@ -327,10 +348,7 @@ async def wait_for_the_vm_of_a_wake(
             )
         raise HTTPException(
             status_code=409,
-            detail={
-                "code": "session_vm_is_starting",
-                "message": f"The session was not {done}: {why}",
-            },
+            detail={"code": code, "message": f"The session was not {done}: {why}"},
         )
 
 
