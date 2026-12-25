@@ -313,6 +313,7 @@ def _db_with_execute(job: dict):
     db = MagicMock()
     db.get_job = AsyncMock(return_value=job)
     conn = AsyncMock()
+    conn.execute.return_value = "UPDATE 1"
     ctx = AsyncMock()
     ctx.__aenter__ = AsyncMock(return_value=conn)
     ctx.__aexit__ = AsyncMock(return_value=False)
@@ -361,11 +362,11 @@ class TestResumeWithoutVm:
             result = await control_seams.resume_job_without_vm_internal(
                 JOB_ID, decided_by="alice", reason="not needed", denied=True
             )
-        sql, payload, job_id = conn.execute.await_args.args
+        sql, payload, job_id, expected = conn.execute.await_args.args
         assert "freeze_data = NULL" in sql
         assert "status = 'paused'" in sql
         assert "assigned_agent_id = NULL" in sql
-        assert job_id == JOB_ID
+        assert (job_id, expected) == (JOB_ID, db.get_job.return_value["status"])
         merged = json.loads(payload)
         assert merged["sudo_denial"]["denied"] is True
         assert merged["sudo_denial"]["decided_by"] == "alice"

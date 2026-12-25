@@ -4092,14 +4092,23 @@ class JobControlOperations:
                                     ),
                                 )
                     else:
-                        await conn.execute(
+                        updated = await conn.execute(
                             "UPDATE jobs SET context = COALESCE(context, '{}'::jsonb) || $1::jsonb, "
                             "status = 'paused', freeze_data = NULL, "
                             "assigned_agent_id = NULL, updated_at = CURRENT_TIMESTAMP "
-                            "WHERE id = $2::uuid",
+                            "WHERE id = $2::uuid AND status::text = $3::text",
                             json.dumps(resume_context),
                             job_id,
+                            str(job["status"]),
                         )
+                        if updated != "UPDATE 1":
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    "Job changed while it was being resumed "
+                                    "without a VM"
+                                ),
+                            )
             except Exception:
                 await self.dependencies.completion_control.abort(control_claim)
                 raise

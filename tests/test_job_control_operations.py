@@ -230,6 +230,7 @@ async def test_resume_without_vm_records_sticky_denial_and_dispatches(
     tmp_path: Path,
 ) -> None:
     connection = AsyncMock()
+    connection.execute.return_value = "UPDATE 1"
 
     @asynccontextmanager
     async def acquire():
@@ -247,10 +248,10 @@ async def test_resume_without_vm_records_sticky_denial_and_dispatches(
         denied=True,
     )
 
-    sql, payload, observed_job_id = connection.execute.await_args.args
+    sql, payload, observed_job_id, expected = connection.execute.await_args.args
     assert "freeze_data = NULL" in sql
     assert "status = 'paused'" in sql
-    assert observed_job_id == JOB_ID
+    assert (observed_job_id, expected) == (JOB_ID, "paused")
     merged = json.loads(payload)
     assert merged["sudo_denial"]["denied"] is True
     assert merged["sudo_denial"]["decided_by"] == "alice"
