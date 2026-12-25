@@ -315,6 +315,11 @@ async def _with_a_charge(
         # It was never made. The Delete puts the one before back first.
         vm = as_object(vm.get(REPLACED_VM_KEY))
     now = vm.get("provision_generation")
+    keeps = set(KEEPS_THAT_DELETE_ACCEPTS)
+    if "_vm_job_retained_resume" in context:
+        # Its proof is one of its own and knows no such keep. The Delete would
+        # cancel the Job and then never end.
+        keeps -= {"legacy_vm_recovery_release", "lifecycle_vm_delete"}
     made = await conn.fetch(
         "SELECT r.request_id,r.provision_generation::text AS generation,"
         # NULL: its disk was not kept, or nothing says by whom.
@@ -334,7 +339,7 @@ async def _with_a_charge(
         "FROM vm_creation_retries r WHERE r.owner_kind='job' AND r.job_id=$1 "
         "ORDER BY r.created_at,r.request_id",
         owner,
-        list(KEEPS_THAT_DELETE_ACCEPTS),
+        list(keeps),
     )
     if any(row["keep_accepted"] is False for row in made):
         # Also of a retained Resume, whose proofs are not asked for below.
@@ -348,7 +353,10 @@ async def _with_a_charge(
             owner,
         )
     }
-    goes_on_with = {*KEEPS_THAT_DELETE_ACCEPTS, *VM_RECYCLE_SOURCES}
+    # An open one of the reaper is finished by the reaper.
+    goes_on_with = {*KEEPS_THAT_DELETE_ACCEPTS, *VM_RECYCLE_SOURCES} - {
+        "lifecycle_vm_delete"
+    }
     asleep = vm.get("status") in ("deleted", "suspended")
     kept = asleep and vm.get("rootdisk") == "kept"
     cancels = shared_pool and status not in _ENDED_JOB_STATUSES

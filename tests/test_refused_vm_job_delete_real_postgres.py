@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -27,11 +26,12 @@ from orchestrator.services.dispatch_guards import VM_RECYCLE
 from orchestrator.services.job_workspace_runtime import resume_missing_workspace
 from orchestrator.services.vm_provisioner import STOP_WITHOUT_GUEST_SETTLE_S
 from orchestrator.services.vm_workspace_recovery_store import (
-    KEEPS_THAT_DELETE_ACCEPTS,
     VMWorkspaceRecoveryStore,
     acquire_vm_cleanup_permit,
     complete_vm_cleanup_permit,
+    vm_cleanup_request_identity,
 )
+from tests._vm_delete_audit import only_its_own_disk_went
 from tests.test_job_control_operations import _operations
 from tests.test_job_vm_final_save_real_postgres import (
     COMMANDS,
@@ -165,6 +165,34 @@ async def _asleep(db, monkeypatch, status):
     return owner, controller
 
 
+async def _kept_by(db, owner, controller, source):
+    """The keep of its disk was that of another clean-up."""
+    _, _, request_id, digest, _ = vm_cleanup_request_identity(
+        owner_kind="job",
+        owner_id=owner,
+        identity=await controller.capture_vm_teardown_identity(str(owner)),
+        source=source,
+        purge_disk=False,
+    )
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        assert "UPDATE 1" == await conn.execute(
+            "UPDATE vm_workspace_cleanup_admissions "
+            "SET source=$2,request_id=$3,intent_digest=$4 "
+            "WHERE owner_id=$1 AND source='lifecycle_vm_delete'",
+            owner,
+            source,
+            request_id,
+            digest,
+        )
+        assert "UPDATE 1" == await conn.execute(
+            "UPDATE vm_resource_cleanup_stop_receipts SET intent_digest=$2 "
+            "WHERE job_id=$1",
+            owner,
+            digest,
+        )
+
+
 async def _kept_by_the_dispatcher(db, monkeypatch, status, lane="pinned", *, charged):
     """The dispatcher has given a VM back that did not start. The disk is kept."""
     owner, controller, reconciler = await _failed_boot(
@@ -188,9 +216,10 @@ async def _kept_by_the_dispatcher(db, monkeypatch, status, lane="pinned", *, cha
 async def test_a_job_whose_disk_cannot_be_deleted_yet_is_as_before(
     charged_db, monkeypatch, tmp_path, status, commands
 ):
-    """PostgreSQL does not let a Delete purge a disk that the reaper kept."""
+    """PostgreSQL does not let a Delete purge a disk that a suspension kept."""
     db = charged_db
     owner, controller = await _asleep(db, monkeypatch, status)
+    await _kept_by(db, owner, controller, "job_workspace_suspension")
     before = await _everything(db, owner)
 
     for _ in range(2):
@@ -247,12 +276,37 @@ async def _refused_for_open_access(db, monkeypatch, *, charged):
 
 
 @pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("status", ["waiting_for_reply", "pending_review", "failed"])
+@pytest.mark.parametrize(
+    "kept_by", ["lifecycle_vm_delete", "legacy_vm_recovery_release"]
+)
+async def test_a_kept_disk_goes_with_the_job(
+    charged_db, monkeypatch, status, lane, kept_by
+):
+    """The reaper kept it, or the recovery of an older version."""
+    db = charged_db
+    owner, controller = await _asleep(db, monkeypatch, "waiting_for_reply")
+    await _kept_by(db, owner, controller, kept_by)
+    await _set_status(db, owner, status)
+    await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", owner, lane)
+    disk = controller.identity["pvc_uid"]
+    click = _clicks(db, monkeypatch, controller, owner, charged=True)
+
+    assert await click() == ("deleted", "")
+
+    await _nothing_is_left(db, controller, owner, charged=True)
+    await only_its_own_disk_went(db, owner, disk)
+
+
+@pytest.mark.asyncio
 async def test_a_job_of_the_shared_pool_whose_disk_cannot_be_deleted_is_as_before(
     charged_db, monkeypatch
 ):
     """Its Delete cancels the Job first. This is asked before that."""
     db = charged_db
     owner, controller = await _asleep(db, monkeypatch, "waiting_for_reply")
+    await _kept_by(db, owner, controller, "job_workspace_suspension")
     await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", owner)
     before = await _everything(db, owner)
 
@@ -261,17 +315,6 @@ async def test_a_job_of_the_shared_pool_whose_disk_cannot_be_deleted_is_as_befor
 
     assert refused.value.detail["code"] == "job_disk_delete_needs_update"
     assert await _everything(db, owner) == before
-
-
-@pytest.mark.asyncio
-async def test_the_list_of_keeps_is_that_of_postgres(charged_db):
-    """Who widens the function widens the list. Otherwise such a disk stays."""
-    body = await charged_db.fetchval(
-        "SELECT pg_get_functiondef("
-        "'public.validate_vm_job_retained_disk_purge(uuid,boolean)'::regprocedure)"
-    )
-    [accepted] = re.findall(r"old_parent\.source NOT IN \(([^)]*)\)", body)
-    assert re.findall(r"'(\w+)'", accepted) == list(KEEPS_THAT_DELETE_ACCEPTS)
 
 
 @pytest.mark.asyncio

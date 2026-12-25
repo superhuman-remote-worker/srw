@@ -35,6 +35,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
 )
 from tests.test_persistent_recycler_real_postgres import _install_vm_upgrade
+from tests.test_pinned_vm_bound_no_source_end_real_postgres import _source_free_receipt
 from tests.test_pinned_vm_legacy_failed_end_real_postgres import (
     _base_db,  # noqa: F401
     _begin_authorized,
@@ -545,20 +546,120 @@ async def test_a_lost_answer_is_asked_for_again(db, monkeypatch):
     await _end(db, installation, thread_id, permanent=False)
 
 
-@pytest.mark.asyncio
-async def test_a_first_creation_is_refused_before_its_end_begins(db, monkeypatch):
-    """PostgreSQL ends a Session that never had a VM only while no clean-up is
-    on record for it (migration 0529). So the marker stays, and End answers 409
-    instead of beginning what it could not finish."""
-    installation, thread_id, generation, _agent = await _never_made(
-        db, monkeypatch, "first"
+async def _end_without_vm(db, thread_id, agent, *, permanent):
+    """The same for a Session that never had one: only its agent is stopped."""
+    thread = await db.get_thread(thread_id)
+    assert "vm" not in _metadata(thread)
+    retirement = await _begin_authorized(db, thread, permanent=permanent)
+    assert await _source_free_receipt(db, thread, agent, retirement)
+    if not permanent:
+        assert await db.settle_pinned_thread_retirement(
+            thread_id,
+            token=retirement["token"],
+            generation=retirement["generation"],
+            final_status="ended",
+        )
+        assert (await db.get_thread(thread_id))["status"] == "ended"
+        return
+    assert await db.clear_pinned_retirement_physical_runtime_endpoint(
+        thread_id,
+        runtime_generation=retirement["generation"],
+        retirement_token=retirement["token"],
+        completed_quiescence_protocol="agent_runtime_zero_v1",
+        expected_stopped_agent_pod_name=agent["hostname"],
+        expected_stopped_agent_pod_uid=agent["pod_uid"],
+    )
+    await db.delete_thread(
+        thread_id,
+        expected_runtime_retirement_token=retirement["token"],
+        expected_runtime_generation=retirement["generation"],
+    )
+    assert await db.get_thread(thread_id) is None
+
+
+async def _another_clean_up(db, thread_id, source, outcome):
+    """One that has no part in the proof. ``outcome`` None: it is still open."""
+    return await db.fetchval(
+        "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,pvc_uid,"
+        "source,request_id,intent_digest,completed_at,outcome) VALUES("
+        "gen_random_uuid(),'thread',$1,gen_random_uuid(),$2,gen_random_uuid(),"
+        "'sha256:x',CASE WHEN $3::text IS NULL THEN NULL ELSE now() END,$3) "
+        "RETURNING id",
+        UUID(thread_id),
+        source,
+        outcome,
     )
 
-    assert await installation.prove(thread_id) == "pending"
-    assert await installation.prove(thread_id) == "pending"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", [False, True], ids=["end", "delete"])
+@pytest.mark.parametrize("disk", ["made", "reserved", "gone_before"])
+async def test_a_session_whose_first_vm_was_never_made_can_go(
+    db, monkeypatch, disk, permanent
+):
+    """``reserved``: the creation was making its disk anew when it failed.
+    ``gone_before``: an older version deleted it without an admission of its own,
+    so only the controller's part is on record."""
+    installation, thread_id, _generation, agent = await _never_made(
+        db, monkeypatch, "first"
+    )
+    expected = [
+        (legacy.LEGACY_VM_ABSENCE_CLEANUP_SOURCE, "completed", False),
+        ("controller_rootdisk_delete", "deleted", True),
+    ]
+    if disk == "reserved":
+        await _another_clean_up(db, thread_id, "controller_failed_dv_recreate", None)
+        expected.insert(0, ("controller_failed_dv_recreate", "abandoned", False))
+    if disk == "gone_before":
+        for kind in ("datavolumes", "pvc"):
+            del installation.cluster.objects[kind, f"agent-vm-{thread_id}-rootdisk"]
+        await _another_clean_up(db, thread_id, "controller_rootdisk_delete", "deleted")
+        expected = [("controller_rootdisk_delete", "deleted", False)]
+
+    assert await installation.prove(thread_id) == "proven"
 
     assert installation.cluster.disk(thread_id) is None
-    assert None not in [row[1] for row in await installation.clean_ups(thread_id)]
+    assert await installation.clean_ups(thread_id) == expected
+    await _end_without_vm(db, thread_id, agent, permanent=permanent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "outcome"),
+    [
+        # Of a VM that was there.
+        ("lifecycle_vm_delete", "completed"),
+        ("controller_rootdisk_adopt", "adopted"),
+        ("controller_failed_dv_recreate", "recreated"),
+        # Still at work.
+        ("controller_rootdisk_delete", None),
+    ],
+)
+async def test_another_clean_up_speaks_against_the_proof(
+    db, monkeypatch, source, outcome
+):
+    """PostgreSQL then does not take the Session for one without a VM, so the
+    marker stays, and End answers 409 instead of beginning what cannot finish."""
+    installation, thread_id, generation, agent = await _never_made(
+        db, monkeypatch, "first"
+    )
+    thread = await db.get_thread(thread_id)
+
+    async def none_absent():
+        return await db.fetchval(
+            "SELECT pinned_vm_bound_no_vm_obligations_absent($1,$2,$3,$4)",
+            UUID(thread_id),
+            thread["runtime_generation"],
+            thread["agent_id"],
+            agent["pod_uid"],
+        )
+
+    before = await none_absent()
+    await _another_clean_up(db, thread_id, source, outcome)
+
+    assert await installation.prove(thread_id) == "pending"
+
+    assert (before, await none_absent()) == (True, False)
     thread = await db.get_thread(thread_id)
     assert _metadata(thread)["vm"]["provision_generation"] == generation
     assert thread["runtime_retirement_token"] is None

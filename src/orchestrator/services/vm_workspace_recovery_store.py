@@ -415,10 +415,12 @@ _RECYCLE_WAS_LEFT_SQL = (
     "OR {0}.admitted_at<clock_timestamp()-interval '15 minutes')"
 )
 # PostgreSQL lets the Delete of a Job purge a disk only when each clean-up that
-# kept it had one of these sources (validate_vm_job_retained_disk_purge).
+# kept it had one of these sources (vm_job_disk_keep_sources).
 KEEPS_THAT_DELETE_ACCEPTS = (
     "dispatcher_vm_recycle",
+    "legacy_vm_recovery_release",
     "lifecycle_vm_reap",
+    "lifecycle_vm_delete",
     "job_terminal_vm_release",
     "public_vm_delete",
 )

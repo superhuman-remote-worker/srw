@@ -31028,10 +31028,20 @@ class PostgresDB:
         (migration 0529). False, changing nothing, unless the row is the same
         open pinned life, its marker is still that legacy shape for that
         generation, the receipt exists, and no VM ledger names the thread: any
-        of those is VM authority this proof does not cover.
+        of those is VM authority this proof does not cover. What the proof itself
+        leaves behind is not: its own finished clean-up, the controller's part of
+        that (before the proof had an admission it stood alone), and the disk that
+        the failed creation had reserved and gave up.
         """
 
-        from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
+        from orchestrator.services.vm_thread_legacy_absence import (
+            LEGACY_VM_ABSENCE_CLEANUP_SOURCE,
+        )
+        from shared.pinned_vm_creation_retirement import (
+            CREATION_SOURCES,
+            RESERVATION_ABANDONED,
+            legacy_failed_vm_generation,
+        )
 
         try:
             parsed_thread = UUID(str(thread_id))
@@ -31096,8 +31106,13 @@ class PostgresDB:
                     "OR EXISTS (SELECT 1 FROM vm_resource_thread_cleanup_authorities a "
                     "    WHERE a.thread_id=$1) "
                     "OR EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions a "
-                    "    WHERE a.owner_kind='thread' AND a.owner_id=$1)",
+                    "    WHERE a.owner_kind='thread' AND a.owner_id=$1 "
+                    "    AND NOT (a.completed_at IS NOT NULL AND (a.source=ANY($2::text[]) "
+                    "        OR a.outcome=$3 AND a.source=ANY($4::text[]))))",
                     parsed_thread,
+                    [LEGACY_VM_ABSENCE_CLEANUP_SOURCE, "controller_rootdisk_delete"],
+                    RESERVATION_ABANDONED,
+                    list(CREATION_SOURCES),
                 ):
                     return False
                 metadata["vm_legacy_absence"] = {

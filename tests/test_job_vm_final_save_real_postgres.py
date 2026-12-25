@@ -48,6 +48,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
 from shared.vm_provisioning_phases import observe_provisioning
 from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 from tests import test_vm_resource_job_runtime_real_postgres as charged_vm
+from tests._vm_delete_audit import only_its_own_disk_went
 from tests.test_vm_job_retained_late_purge_real_postgres import _controller_scope
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
     COMMANDS,
@@ -2657,13 +2658,17 @@ async def test_a_disk_that_a_person_deleted_is_not_called_kept(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "kept_by",
-    ["lifecycle_vm_delete", "job_workspace_suspension", "legacy_vm_recovery_release"],
+    "kept_by,refused",
+    [
+        ("lifecycle_vm_delete", False),
+        ("legacy_vm_recovery_release", False),
+        ("job_workspace_suspension", True),
+    ],
 )
-async def test_nobody_is_told_to_delete_a_job_that_delete_refuses(
-    charged_db, monkeypatch, caplog, kept_by
+async def test_only_a_job_that_delete_accepts_is_told_to_be_deleted(
+    charged_db, monkeypatch, caplog, kept_by, refused
 ):
-    """PostgreSQL does not let a Delete purge a disk that one of these kept."""
+    """PostgreSQL does not let a Delete purge a disk that a suspension kept."""
     db = charged_db
     owner, controller, reconciler, store = await _charged_job(
         db, monkeypatch, status=None
@@ -2686,12 +2691,18 @@ async def test_nobody_is_told_to_delete_a_job_that_delete_refuses(
 
     assert controller.disk_present
     [warning] = _warnings(caplog, str(owner))
-    assert "cannot be freed yet" in warning
-    assert "elete the Job" not in warning
-    with pytest.raises(HTTPException) as refused:
+    assert ("cannot be freed yet" in warning) is refused
+    assert ("elete the Job" in warning) is not refused
+    if not refused:
+        disk = controller.identity["pvc_uid"]
+        assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
+        assert not controller.disk_present
+        await only_its_own_disk_went(db, owner, disk)
+        return
+    with pytest.raises(HTTPException) as answer:
         await _delete_by_person(db, controller, owner)
-    assert refused.value.status_code == 409
-    assert refused.value.detail["code"] == "job_disk_delete_needs_update"
+    assert answer.value.status_code == 409
+    assert answer.value.detail["code"] == "job_disk_delete_needs_update"
     assert controller.disk_present
 
 
