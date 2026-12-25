@@ -1706,11 +1706,17 @@ async def test_person_answer_to_officer_job_is_a_reference_and_skips_standing_of
     db.append_queued_reply = AsyncMock(side_effect=append_reply)
     db.append_pending_guidance = AsyncMock(side_effect=append_guidance)
     conn = MagicMock()
-    conn.fetchval = AsyncMock(side_effect=[True, job["id"], None])
+    conn.fetchval = AsyncMock(side_effect=[True, None])
     conn.fetchrow = AsyncMock(
         side_effect=[
+            None,
+            job,
             {"id": uuid4()},
-            {"id": uuid4(), "created_at": datetime.now(timezone.utc)},
+            {
+                "id": uuid4(),
+                "created_at": datetime.now(timezone.utc),
+                "recorded_at": datetime.now(timezone.utc),
+            },
         ]
     )
 
@@ -1737,7 +1743,10 @@ async def test_person_answer_to_officer_job_is_a_reference_and_skips_standing_of
     )
     if lane == "held_feedback":
         assert strategy == "queued_until_resume"
-        queued.assert_not_awaited()
+        ref = queued.await_args.args[2][0]
+        assert ref["resume_feedback"] is True
+        assert ref["delivery_id"] is None
+        assert ref["job_id"] == job["id"]
         deps.internal_resume_job.assert_awaited_once()
     else:
         expected = {
@@ -1786,3 +1795,36 @@ async def test_reply_api_returns_plain_delivery_text_and_the_authenticated_actor
     assert result["delivery_strategy"] == "officer_on_hold"
     assert "on hold" in result["delivery_message"]
     assert deliver.await_args.kwargs["resolver_id"] == user["id"]
+
+
+@pytest.mark.asyncio
+async def test_triage_guidance_database_error_propagates_before_fallback(monkeypatch):
+    import asyncpg
+    from types import SimpleNamespace
+    from orchestrator.services import message_triage
+
+    job = _job()
+    db = _reply_db(job)
+    db.get_user_settings.return_value = {
+        "communication": {"delivery": {"async_reply": "llm_triage"}}
+    }
+    db.append_pending_guidance = AsyncMock(side_effect=asyncpg.DivisionByZeroError())
+    monkeypatch.setattr(
+        message_triage,
+        "triage_message",
+        AsyncMock(return_value={"action": "interrupt"}),
+    )
+    deps = inbound_reply_svc.InboundReplyDependencies(
+        store=db,
+        notifier=SimpleNamespace(resolve_source=AsyncMock()),
+        guard_completion_control=AsyncMock(),
+        completion_dispatch_guard_kwargs=lambda: {},
+        internal_resume_job=AsyncMock(),
+        kick_officer_event_drain=lambda _: None,
+    )
+    with pytest.raises(asyncpg.DivisionByZeroError):
+        await inbound_reply_svc.route_inbound_reply(
+            job["id"], "paper", "recycled", dependencies=deps
+        )
+    db.append_queued_reply.assert_not_awaited()
+    db.log_message.assert_not_awaited()

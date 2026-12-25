@@ -438,28 +438,29 @@ async def _create_job_from_automation(
                         selection.project_override, config_override
                     )
             else:
-                candidates = await db.list_experts_visible(
-                    user_id=owner_id, project_ids=pids, expert_type="worker"
-                )
-                matches = [c for c in candidates if c["name"] == stored_expert]
-                winner = pick_expert_by_name(matches, owner_id, set(pids))
-                if winner:
-                    selection = await _resolve_worker_selection(
-                        db,
-                        owner_id=owner_id,
-                        project_id=str(project_id) if project_id else None,
-                        explicit_expert_id=str(winner["id"]),
+                async with db.transaction_scope():
+                    candidates = await db.list_experts_visible(
+                        user_id=owner_id, project_ids=pids, expert_type="worker"
                     )
-                    expert_id = str(selection.expert["id"])
-                    config_name = "worker_base"
-                    context["expert_selection"] = {
-                        "source": "legacy_name",
-                        "expert_id": expert_id,
-                    }
-                    if selection.project_override:
-                        config_override = deep_merge(
-                            selection.project_override, config_override
+                    matches = [c for c in candidates if c["name"] == stored_expert]
+                    winner = pick_expert_by_name(matches, owner_id, set(pids))
+                    if winner:
+                        selection = await _resolve_worker_selection(
+                            db,
+                            owner_id=owner_id,
+                            project_id=str(project_id) if project_id else None,
+                            explicit_expert_id=str(winner["id"]),
                         )
+                        expert_id = str(selection.expert["id"])
+                        config_name = "worker_base"
+                        context["expert_selection"] = {
+                            "source": "legacy_name",
+                            "expert_id": expert_id,
+                        }
+                        if selection.project_override:
+                            config_override = deep_merge(
+                                selection.project_override, config_override
+                            )
         except Exception as e:
             # Explicit IDs and the unpinned default contract must fail loud.
             # Only a legacy name may safely fall through to a bundled config.

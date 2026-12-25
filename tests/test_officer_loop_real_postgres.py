@@ -1790,24 +1790,56 @@ async def _reply_home(db, home, *, status="completed", **fields):
     return officer, str(job["id"])
 
 
-async def _person_reply(db, job_id, text="recycled", **kwargs):
+async def _person_reply(db, job_id, text="recycled", *, notifier=None, **kwargs):
     from orchestrator.services.inbound_reply import (
         InboundReplyDependencies,
         route_inbound_reply,
     )
 
+    from tests.test_job_control_operations import _operations
+
+    operations = _operations(Path("/tmp"), store=db)
     deps = InboundReplyDependencies(
         store=db,
-        notifier=SimpleNamespace(resolve_source=AsyncMock()),
+        notifier=notifier or SimpleNamespace(resolve_source=AsyncMock()),
         guard_completion_control=AsyncMock(),
         completion_dispatch_guard_kwargs=lambda: {},
-        internal_resume_job=AsyncMock(return_value=True),
+        internal_resume_job=operations.internal_resume_job,
         kick_officer_event_drain=lambda _: None,
     )
     return await route_inbound_reply(job_id, "paper", text, dependencies=deps, **kwargs)
 
 
 class TestPersonAnswers:
+    @pytest.mark.asyncio
+    async def test_the_triage_model_is_asked_before_the_officer_is_locked(
+        self, db, home, monkeypatch
+    ):
+        from orchestrator.services import message_triage
+
+        officer, job = await _reply_home(db, home, status="processing")
+        await db.update_user_settings(
+            home.owner, {"communication": {"delivery": {"async_reply": "llm_triage"}}}
+        )
+        asked = []
+
+        async def triage(**kwargs):
+            # A model takes seconds; nobody else may wait for the rows meanwhile.
+            async with db.acquire() as conn:
+                await conn.execute(
+                    "SELECT 1 FROM automations a, jobs j WHERE a.id = $1 "
+                    "AND j.id = $2 FOR UPDATE NOWAIT",
+                    UUID(officer.worker),
+                    UUID(job),
+                )
+            asked.append(kwargs["message"])
+            return {"action": "queue", "reason": "can wait"}
+
+        monkeypatch.setattr(message_triage, "triage_message", triage)
+        await _person_reply(db, job)
+        assert asked == ["recycled"]
+        assert len((await _state(db, officer.worker))[store.STATE_PENDING_REPLIES]) == 1
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "status",
@@ -2145,3 +2177,314 @@ class TestPersonAnswers:
         assert await officer_loop.officer_pass(db) == 0
         assert len(await _jobs(db, officer.worker)) == 2
         assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+
+
+class TestReplyReviewRegressions:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["reply", "pass"])
+    async def test_reply_and_pass_wait_for_queue_before_locking_job(
+        self, db, home, path
+    ):
+        from shared.worker_queue import enqueue_worker_batch
+
+        officer, job = await _reply_home(db, home)
+        if path == "pass":
+            await _person_reply(db, job)
+        async with db.acquire() as blocker:
+            await enqueue_worker_batch(blocker, job_id=job)
+            async with blocker.transaction():
+                await blocker.fetchrow(
+                    "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE",
+                    UUID(job),
+                )
+                pid = blocker.get_server_pid()
+                task = asyncio.create_task(
+                    _person_reply(db, job)
+                    if path == "reply"
+                    else officer_loop.officer_pass(db)
+                )
+                try:
+                    async with db.acquire() as observer:
+
+                        async def waiting():
+                            while not await observer.fetchval(
+                                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                                "WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                                pid,
+                            ):
+                                assert not task.done(), "did not take the queue lock"
+                                await asyncio.sleep(0.01)
+
+                        await asyncio.wait_for(waiting(), 5)
+                        # A completion can hold queue and then take job without
+                        # finding the inverse order already held by this task.
+                        async with observer.transaction():
+                            assert await observer.fetchval(
+                                "SELECT id FROM jobs WHERE id=$1 FOR UPDATE NOWAIT",
+                                UUID(job),
+                            ) == UUID(job)
+                except BaseException:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+        result = await asyncio.wait_for(task, 5)
+        assert result[0] == "starts_officer_run" if path == "reply" else result == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lane", ["pinned", "stateless"])
+    @pytest.mark.parametrize("delivery", ["urgent", "preference", "blocking"])
+    @pytest.mark.parametrize("held", [False, True])
+    @pytest.mark.parametrize("terminal", ["failed", "cancelled"])
+    async def test_resume_feedback_survives_failure_before_start(
+        self, db, home, lane, delivery, held, terminal
+    ):
+        officer, job = await _reply_home(
+            db, home, status="waiting_for_reply" if delivery == "blocking" else "paused"
+        )
+        context = {"_operator_pause_hold": {"hold_id": str(uuid4())}} if held else {}
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET execution_lane=$2, context=$3::jsonb, "
+                "freeze_data=$4::jsonb WHERE id=$1",
+                UUID(job),
+                lane,
+                json.dumps(context),
+                json.dumps({"thread_id": "paper"}) if delivery == "blocking" else None,
+            )
+        if delivery == "preference":
+            await db.update_user_settings(
+                home.owner,
+                {"communication": {"delivery": {"async_reply": "immediate_interrupt"}}},
+            )
+        strategy, _ = await _person_reply(db, job, urgent=delivery == "urgent")
+        assert strategy == (
+            "queued_until_resume"
+            if held
+            else "immediate_resume"
+            if delivery == "blocking"
+            else "immediate_interrupt"
+        )
+        saved = await db.get_job(job)
+        saved_context = saved["context"]
+        if isinstance(saved_context, str):
+            saved_context = json.loads(saved_context)
+        assert saved_context["queued_feedback"] == "recycled"
+        (ref,) = (await _state(db, officer.worker))[store.STATE_PENDING_REPLIES]
+        assert ref["resume_feedback"] is True
+        assert ref["delivery_id"] == saved_context.get("queued_feedback_delivery_id")
+        assert await officer_loop.officer_pass(db) == 0
+        await _end(db, job, terminal)
+        assert await officer_loop.officer_pass(db) == 1
+        assert "recycled" in (await _jobs(db, officer.worker))[-1]["description"]
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+        # A later resume of this source job cannot repeat a single feedback delivery.
+        source = await db.get_job(job)
+        source_context = source["context"]
+        if isinstance(source_context, str):
+            source_context = json.loads(source_context)
+        assert "queued_feedback" not in source_context
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lane", ["pinned", "stateless"])
+    @pytest.mark.parametrize("start", ["before", "confirmed", "unconfirmed"])
+    async def test_feedback_acknowledgement_uses_a_later_confirmed_start(
+        self, db, home, lane, start
+    ):
+        from orchestrator.services.run_record_starts import StartRecord, record_start
+
+        officer, job = await _reply_home(db, home, status="paused")
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET execution_lane=$2 WHERE id=$1", UUID(job), lane
+            )
+        record = StartRecord(
+            job_id=job,
+            lane=lane,
+            start_kind="resume" if lane == "pinned" else "batch",
+            start_key=uuid4().hex + uuid4().hex,
+            agent={"ownership_confirmed": start != "unconfirmed"},
+        )
+        if start == "before":
+            assert await record_start(db, record)
+        await _person_reply(db, job, urgent=True)
+        if start != "before":
+            if start == "unconfirmed" and lane == "stateless":
+                # A session delivery is not a worker-batch start.
+                record = StartRecord(
+                    job_id=job,
+                    lane=lane,
+                    start_kind="delivery",
+                    start_key=record.start_key,
+                )
+            assert await record_start(db, record)
+        await _end(db, job, "failed")
+        assert await officer_loop.officer_pass(db) == (0 if start == "confirmed" else 1)
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "operation", ["notification", "route_lookup", "preference", "route_resolution"]
+    )
+    async def test_recoverable_database_errors_do_not_lose_the_answer(
+        self, db, home, monkeypatch, operation
+    ):
+        from orchestrator.services.notification_service import NotificationService
+
+        officer, job = await _reply_home(
+            db,
+            home,
+            status="waiting_for_reply"
+            if operation == "route_resolution"
+            else "processing",
+        )
+        notifier = NotificationService.__new__(NotificationService)
+        notifier._available = True
+        notifier._db = db
+        notifier._notification_feed = None
+        calls = []
+
+        async def broken(*args, **kwargs):
+            calls.append(operation)
+            await db.fetchval("SELECT 1 / 0")
+
+        if operation == "notification":
+            monkeypatch.setattr(db, "resolve_notifications_by_source", broken)
+        elif operation in ("route_lookup", "route_resolution"):
+            monkeypatch.setattr(db, "find_message_route_for_thread", broken)
+        else:
+            settings = db.get_user_settings
+            monkeypatch.setattr(db, "get_user_settings", broken)
+        if operation == "route_resolution":
+            async with db.acquire() as conn:
+                await conn.execute(
+                    "UPDATE jobs SET freeze_data=$2::jsonb WHERE id=$1",
+                    UUID(job),
+                    json.dumps({"thread_id": "paper"}),
+                )
+        mail = f"<savepoint-{uuid4()}@example.test>"
+        await _person_reply(db, job, notifier=notifier, email_message_id=mail)
+        assert set(calls) == {operation}
+        if operation == "preference":
+            monkeypatch.setattr(db, "get_user_settings", settings)
+        assert len((await _state(db, officer.worker))[store.STATE_PENDING_REPLIES]) == 1
+        assert (
+            await db.fetchval(
+                "SELECT count(*) FROM message_log WHERE job_id=$1 "
+                "AND direction='inbound' AND email_message_id=$2",
+                UUID(job),
+                mail,
+            )
+            == 1
+        )
+        assert not await db.claim_inbound_email(mail)
+        await _end(db, job, "failed")
+        assert await officer_loop.officer_pass(db) == 1
+        assert "recycled" in (await _jobs(db, officer.worker))[-1]["description"]
+
+    @pytest.mark.asyncio
+    async def test_legacy_expert_database_failure_falls_back_in_callers_transaction(
+        self, db, home, monkeypatch
+    ):
+        from orchestrator.services import automations
+
+        officer = await _officer(db, home)
+        automation = await db.get_automation(officer.worker)
+        calls = []
+
+        async def broken(**kwargs):
+            calls.append(kwargs)
+            await db.fetchval("SELECT 1 / 0")
+
+        monkeypatch.setattr(automations, "_experts_db_enabled", lambda: True)
+        monkeypatch.setattr(db, "list_experts_visible", broken)
+        async with db.transaction_scope() as conn:
+            created = await automations.create_job_from_automation(
+                db, automation, conn=conn
+            )
+            assert created and calls
+            assert "context" not in created  # the real create_job return shape
+            persisted = await db.get_job(str(created["id"]))
+            assert persisted["config_name"] == automation["expert"]
+            assert str(persisted["automation_id"]) == officer.worker
+            assert await conn.fetchval("SELECT 1") == 1
+        assert await db.get_job(str(created["id"]))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            "get_default_llm_model",
+            "list_models",
+            "get_system_llm_endpoint",
+            "get_system_api_key",
+        ],
+    )
+    async def test_triage_preference_database_fallbacks_leave_transaction_usable(
+        self, db, monkeypatch, operation
+    ):
+        from orchestrator.services.message_triage import _resolve_triage_config
+
+        monkeypatch.setattr(
+            db, "get_default_llm_model", AsyncMock(return_value="test-model")
+        )
+        monkeypatch.setattr(
+            db,
+            "list_models",
+            AsyncMock(
+                return_value=[
+                    {
+                        "model_id": "test-model",
+                        "provider_kind": "endpoint",
+                        "provider_ref": str(uuid4()),
+                    }
+                ]
+            ),
+        )
+        monkeypatch.setattr(db, "get_system_llm_endpoint", AsyncMock(return_value=None))
+        monkeypatch.setattr(db, "get_system_api_key", AsyncMock(return_value=None))
+        calls = []
+
+        async def broken(*args, **kwargs):
+            calls.append(operation)
+            await db.fetchval("SELECT 1 / 0")
+
+        monkeypatch.setattr(db, operation, broken)
+        async with db.transaction_scope() as conn:
+            assert await _resolve_triage_config(db) is None
+            assert set(calls) == {operation}
+            assert await conn.fetchval("SELECT 1") == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("started", [False, True])
+    async def test_feedback_without_delivery_identity_is_retained_until_a_start(
+        self, db, home, monkeypatch, started
+    ):
+        from orchestrator.services import job_controls
+        from orchestrator.services.run_record_starts import StartRecord, record_start
+
+        # Legacy feedback writes have no delivery id. Keep the real resume
+        # write and its return shape, omitting only the identity stamp.
+        monkeypatch.setattr(job_controls, "stamp_pinned_resume_input_ids", dict)
+        officer, job = await _reply_home(db, home, status="paused")
+        assert (await _person_reply(db, job, urgent=True))[0] == "immediate_interrupt"
+        (ref,) = (await _state(db, officer.worker))[store.STATE_PENDING_REPLIES]
+        assert ref["resume_feedback"] and ref["delivery_id"] is None
+        if started:
+            assert await record_start(
+                db,
+                StartRecord(
+                    job_id=job,
+                    lane="pinned",
+                    start_kind="resume",
+                    start_key=uuid4().hex + uuid4().hex,
+                    agent={"ownership_confirmed": True},
+                ),
+            )
+        await _end(db, job, "cancelled")
+        assert await officer_loop.officer_pass(db) == (0 if started else 1)
+        if not started:
+            assert "recycled" in (await _jobs(db, officer.worker))[-1]["description"]
+            context = (await db.get_job(job))["context"]
+            if isinstance(context, str):
+                context = json.loads(context)
+            assert "queued_feedback" not in context

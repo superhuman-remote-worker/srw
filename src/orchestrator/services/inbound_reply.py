@@ -112,7 +112,10 @@ async def find_thread_route(
 ) -> dict[str, Any] | None:
     """Best-effort newest route row for a (job, thread). Never raises."""
     try:
-        return await dependencies.store.find_message_route_for_thread(job_id, thread_id)
+        async with dependencies.store.transaction_scope():
+            return await dependencies.store.find_message_route_for_thread(
+                job_id, thread_id
+            )
     except Exception:
         logger.debug(
             "route lookup failed for job %s thread %s",
@@ -156,6 +159,39 @@ async def record_route_reply_resolution(
             thread_id,
             exc_info=True,
         )
+
+
+async def _delivery_preferences(
+    user_id: Any, *, dependencies: InboundReplyDependencies
+) -> dict[str, Any]:
+    """How the person wants replies delivered. Non-critical: {} on failure."""
+    if not user_id:
+        return {}
+    try:
+        async with dependencies.store.transaction_scope():
+            settings = await dependencies.store.get_user_settings(str(user_id))
+        return (settings or {}).get("communication", {}).get("delivery", {})
+    except Exception:
+        return {}
+
+
+async def _triage_decision(
+    job: dict[str, Any], message: str, *, dependencies: InboundReplyDependencies
+) -> dict[str, Any]:
+    """Ask the auxiliary model: tell the running job now, or queue."""
+    from orchestrator.services.message_triage import triage_message
+
+    try:
+        return await triage_message(
+            message=message,
+            job_status=job.get("status", ""),
+            job_description=job.get("description", ""),
+            phase_number=job.get("phase_number"),
+            db=dependencies.store,
+        )
+    except Exception as e:
+        logger.warning("LLM triage failed, falling through to queue: %s", e)
+        return {}
 
 
 REPLY_DELIVERY_TEXT = {
@@ -208,6 +244,17 @@ async def route_inbound_reply(
     ):
         return await _route_inbound_reply(*args, dependencies=dependencies)
 
+    # Asked before any lock is taken: the model may need several seconds.
+    triage_decision: dict[str, Any] = {}
+    if job.get("status") == "processing":
+        prefs = await _delivery_preferences(
+            job.get("user_id"), dependencies=dependencies
+        )
+        if prefs.get("async_reply") == "llm_triage":
+            triage_decision = await _triage_decision(
+                job, message, dependencies=dependencies
+            )
+
     # The worker row serializes the pass, other replies and manual starts.
     # Bind ordinary store helpers to this transaction, including email dedup.
     async with db.transaction_scope() as conn:
@@ -228,10 +275,10 @@ async def route_inbound_reply(
                 return "reply_already_recorded", await db.get_message_sequence(
                     job_id, thread_id
                 ) - 1
-            return await _route_inbound_reply(*args, dependencies=dependencies)
-        locked = await conn.fetchval(
-            "SELECT id FROM jobs WHERE id = $1 FOR UPDATE", UUID(job_id)
-        )
+            return await _route_inbound_reply(
+                *args, dependencies=dependencies, triage_decision=triage_decision
+            )
+        locked = await officers.lock_reply_job(conn, job_id)
         if not locked:
             raise ValueError(f"Job '{job_id}' not found")
         job = await db.get_job(job_id)
@@ -306,12 +353,11 @@ async def route_inbound_reply(
             dependencies=dependencies,
             officer_worker=worker,
             reply_generation=generation,
+            triage_decision=triage_decision,
         )
         context = (await db.get_job(job_id)).get("context") or {}
         if isinstance(context, str):
             context = json.loads(context)
-        # A pause hold can also report queued_until_resume for resume
-        # feedback. Only queue/guidance entries have the ack contract below.
         delivery_id = next(
             (
                 e["id"]
@@ -321,9 +367,21 @@ async def route_inbound_reply(
             ),
             None,
         )
-        if delivery_id or strategy in ("starts_officer_run", "officer_on_hold"):
+        resume_feedback = (
+            strategy
+            in ("immediate_resume", "immediate_interrupt", "queued_until_resume")
+            and delivery_id is None
+        )
+        if resume_feedback:
+            delivery_id = context.get("queued_feedback_delivery_id")
+        if (
+            delivery_id
+            or resume_feedback
+            or strategy in ("starts_officer_run", "officer_on_hold")
+        ):
             logged = await conn.fetchrow(
-                "SELECT id, created_at FROM message_log WHERE job_id = $1 "
+                "SELECT id, created_at, clock_timestamp() AS recorded_at "
+                "FROM message_log WHERE job_id = $1 "
                 "AND direction = 'inbound' AND routing_generation = $2",
                 UUID(job_id),
                 UUID(generation),
@@ -340,6 +398,14 @@ async def route_inbound_reply(
                     "message_id": str(logged["id"]),
                     "outbound_id": str(original["id"]),
                     "delivery_id": delivery_id,
+                    **(
+                        {
+                            "resume_feedback": True,
+                            "resume_after": logged["recorded_at"].isoformat(),
+                        }
+                        if resume_feedback
+                        else {}
+                    ),
                     "source": source,
                 }
             )
@@ -360,6 +426,7 @@ async def _route_inbound_reply(
     dependencies: InboundReplyDependencies,
     officer_worker: dict | None = None,
     reply_generation: str | None = None,
+    triage_decision: dict[str, Any] | None = None,
 ) -> tuple[str, int]:
     """Route an inbound reply to the correct job/thread.
 
@@ -595,16 +662,7 @@ async def _route_inbound_reply(
                 dependencies=dependencies,
             )
 
-    # Look up user delivery preferences
-    user_prefs = {}
-    if user_id:
-        try:
-            user_settings = await dependencies.store.get_user_settings(user_id)
-            user_prefs = (
-                (user_settings or {}).get("communication", {}).get("delivery", {})
-            )
-        except Exception:
-            pass  # Non-critical — fall back to defaults
+    user_prefs = await _delivery_preferences(user_id, dependencies=dependencies)
 
     # Check urgent flag (explicit from cockpit, or user preference).
     # Urgent ≠ resume anymore (P1-A): a live run gets the message as
@@ -635,30 +693,21 @@ async def _route_inbound_reply(
 
     # LLM triage: let auxiliary model decide guidance-now vs queue
     if async_pref == "llm_triage" and job.get("status") == "processing":
-        try:
-            from orchestrator.services.message_triage import triage_message
-
-            decision = await triage_message(
-                message=message,
-                job_status=job.get("status", ""),
-                job_description=job.get("description", ""),
-                phase_number=job.get("phase_number"),
-                db=dependencies.store,
+        decision = triage_decision
+        if decision is None:
+            decision = await _triage_decision(job, message, dependencies=dependencies)
+        if decision.get("action") == "interrupt":
+            strategy = await queue_supervisor_guidance(
+                job, thread_id, message, dependencies=dependencies
             )
-            if decision.get("action") == "interrupt":
-                strategy = await queue_supervisor_guidance(
-                    job, thread_id, message, dependencies=dependencies
+            if strategy:
+                logger.info(
+                    "LLM triage: next-turn guidance for job %s — %s",
+                    job_id[:8],
+                    decision.get("reason", ""),
                 )
-                if strategy:
-                    logger.info(
-                        "LLM triage: next-turn guidance for job %s — %s",
-                        job_id[:8],
-                        decision.get("reason", ""),
-                    )
-                    return await _delivered("llm_triage_guidance")
-                # No live run after all — fall through to the queued lane.
-        except Exception as e:
-            logger.warning("LLM triage failed, falling through to queue: %s", e)
+                return await _delivered("llm_triage_guidance")
+            # No live run after all — fall through to the queued lane.
 
     if job_status == "completed":
         # A completed job never runs again, so nothing would read the queue.

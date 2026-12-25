@@ -815,13 +815,15 @@ async def _start_pending_replies(
         if len(answers) >= REPLIES_PER_RUN:
             keep.append(ref)
             continue
-        # Same lock order as inbound delivery: worker, then source job.
+        # Same lock order as inbound delivery: worker, queue, source job.
         job = await store.lock_reply_job(conn, ref["job_id"])
         if not job:
             continue
         context = job["context"] or {}
         if isinstance(context, str):
             context = json.loads(context)
+        if ref.get("resume_feedback") and await store.reply_feedback_started(conn, ref):
+            continue
         delivery_id = ref.get("delivery_id")
         if delivery_id and any(
             e.get("id") == delivery_id
@@ -862,7 +864,7 @@ async def _start_pending_replies(
     # from the ended job too, so a later manual resume cannot read them again.
     for answer in answers:
         ref = answer["ref"]
-        if ref.get("delivery_id"):
+        if ref.get("delivery_id") or ref.get("resume_feedback"):
             await store.remove_reply_delivery(conn, ref)
     await store.set_pending_replies(conn, worker["id"], keep)
 
