@@ -51680,18 +51680,21 @@ class PostgresDB:
             "SELECT * FROM run_queue WHERE unit_id=$1::uuid FOR UPDATE", thread["id"]
         )
         if admission:
-            # A container upgrade's create (C1) keeps its lite Session's queue
-            # and presence: a served lite turn and every pre-Ready claim
-            # (released on its 425) took a token, and a served turn left its
-            # claim record and an active/awaiting_user status. Every claim runs
-            # under the queue lease, so on an unleased queue none of them can
-            # still run: the seed marker admits that history there. Any other
-            # create still needs a never-claimed queue.
-            upgrade_history = bool(
-                workspace_upgrade_seed_from(metadata) is not None
-                and queue is not None
+            # Every claim runs under the queue lease, so on an unleased queue
+            # none of them can still run. A message written before Ready is
+            # claimed and given back until its budget is spent: each claim took
+            # a token, and one that was served before the Pod's UID was
+            # published left its claim record.
+            claims_finished = bool(
+                queue is not None
                 and queue["state"] != "leased"
                 and queue["leased_by"] is None
+            )
+            # A container upgrade's create (C1) also keeps its lite Session's
+            # presence: a served lite turn left an active/awaiting_user status.
+            # Any other create has served no turn, so its status is untouched.
+            upgrade_history = (
+                claims_finished and workspace_upgrade_seed_from(metadata) is not None
             )
             if thread["status"] not in (
                 ("created", "active", "awaiting_user")
@@ -51702,7 +51705,7 @@ class PostgresDB:
                 and (
                     queue["unit_kind"] != "session_turn"
                     or queue["state"] == "leased"
-                    or (queue["lease_token"] != 0 and not upgrade_history)
+                    or (queue["lease_token"] != 0 and not claims_finished)
                 )
             ):
                 return False
@@ -51725,7 +51728,7 @@ class PostgresDB:
                 except RuntimeError:
                     return False
                 if (
-                    not upgrade_history
+                    not claims_finished
                     or active is None
                     or active[0] > queue["lease_token"]
                 ):
@@ -52161,15 +52164,15 @@ class PostgresDB:
             # including a container upgrade's (C1) served lite turns. A
             # Resumed Session, and a Session woken from its snapshot, has
             # served turns by definition.
-            upgrade_history = bool(
-                (
-                    retained is not None
-                    or restored is not None
-                    or workspace_upgrade_seed_from(metadata) is not None
-                )
-                and queue is not None
+            claims_finished = bool(
+                queue is not None
                 and queue["state"] != "leased"
                 and queue["leased_by"] is None
+            )
+            upgrade_history = claims_finished and (
+                retained is not None
+                or restored is not None
+                or workspace_upgrade_seed_from(metadata) is not None
             )
             if thread["status"] not in (
                 ("created", "active", "awaiting_user")
@@ -52180,7 +52183,7 @@ class PostgresDB:
                 and (
                     queue["unit_kind"] != "session_turn"
                     or queue["state"] == "leased"
-                    or (queue["lease_token"] != 0 and not upgrade_history)
+                    or (queue["lease_token"] != 0 and not claims_finished)
                 )
             ):
                 return None
@@ -52200,7 +52203,7 @@ class PostgresDB:
                 except RuntimeError:
                     return None
                 if (
-                    not upgrade_history
+                    not claims_finished
                     or active is None
                     or active[0] > queue["lease_token"]
                 ):

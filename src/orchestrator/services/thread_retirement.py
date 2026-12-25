@@ -11,6 +11,7 @@ from functools import partial
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Literal
 from uuid import UUID
@@ -111,6 +112,8 @@ from shared.workspace_disk import (
     volume_from_backing,
     volume_uid_from_backing,
 )
+
+_ROW_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1409,6 +1412,13 @@ async def reconcile_stateless_thread_retirement(
                 [], record=exc.folders, stopped=stopped_for_the_question
             ) from exc
         except RuntimeError as exc:
+            # The answer is the same for every reason. The store's texts are
+            # fixed; the few that name a row lose its id here.
+            logger.warning(
+                "Stateless retirement of thread %s was refused: %s",
+                thread_id,
+                _ROW_ID.sub("<id>", str(exc)),
+            )
             raise HTTPException(
                 status_code=503,
                 detail="Stateless retirement authority is malformed or changed",

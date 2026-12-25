@@ -1406,14 +1406,22 @@ async def test_forced_end_retires_the_upgrade_create_of_a_parked_queue(
 
 
 @pytest.mark.asyncio
-async def test_forced_end_still_refuses_a_claimed_create_without_the_upgrade_marker(
+async def test_forced_end_still_refuses_a_served_create_without_the_upgrade_marker(
     database, actor, monkeypatch
 ):
-    """Without seed_from a claimed create is a native container create with
-    queue history, which End still refuses before any effect."""
-    case = await upgraded_create(database, actor, monkeypatch, first_wait="not_ready")
-    claimant = upgrade_claimant(database, monkeypatch)
-    await back_off_before_ready(database, claimant, case.thread_id, claims=1)
+    """Without seed_from this is a native container create, which cannot have
+    served a turn before Ready: End still refuses it before any effect. One
+    that was only claimed ends (test_stateless_claimed_creation_end)."""
+    claimant = upgrade_claimant(database, monkeypatch, attach=LITE_ATTACH)
+    case = await upgraded_create(
+        database,
+        actor,
+        monkeypatch,
+        first_wait="not_ready",
+        earlier_turn=lambda thread_id: run_a_lite_turn(
+            database, thread_id, claimant=claimant
+        ),
+    )
     await database.execute(
         "UPDATE threads SET metadata = metadata #- '{workspace_container,seed_from}' "
         "WHERE id = $1::uuid",
@@ -1429,7 +1437,7 @@ async def test_forced_end_still_refuses_a_claimed_create_without_the_upgrade_mar
         END_AUTHORITY_CHANGED,
     )
     assert await retirement_state(database, case) == before
-    assert before["status"] == "created" and before["receipts"] == []
+    assert before["status"] == "awaiting_user" and before["receipts"] == []
 
 
 @pytest.mark.asyncio
