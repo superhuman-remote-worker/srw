@@ -1136,7 +1136,7 @@ echo "{_OK}"
                 "rclone residents outside the planned set were not retired: "
                 "thread=%s output=%s",
                 self.thread_id,
-                _compact_rc(output),
+                _why_it_failed(output),
             )
             return False
         return True
@@ -2569,7 +2569,7 @@ echo "{_OK}"
             raise CloudUploadsWaiting(waiting)
         if _OK not in output or _FAILED in output or exited in output:
             raise RcloneMountError(
-                _compact_rc(output) or "terminal rclone cleanup failed"
+                _why_it_failed(output) or "terminal rclone cleanup failed"
             )
         return output
 
@@ -2716,6 +2716,14 @@ def _format_bytes(value: int) -> str:
             return f"{size:.1f} {unit}"
         size /= 1024
     return f"{value} B"
+
+
+def _why_it_failed(output: str) -> str:
+    """What a script said beside the files it named, which are told elsewhere."""
+    named = (_UNSENT, UPLOADS_LOST, UPLOADS_WAITING)
+    return _compact_rc(
+        "\n".join(line for line in output.splitlines() if not line.startswith(named))
+    )
 
 
 def _compact_rc(value: str, max_chars: int = 240) -> str:
