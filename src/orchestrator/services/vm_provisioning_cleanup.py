@@ -132,19 +132,6 @@ def names_its_vm(record: Mapping[str, Any]) -> bool:
     )
 
 
-def names_of(identity: Any) -> dict[str, Any]:
-    """The same for the record, before the VM goes: nobody can say it any more then,
-    and a clean-up goes on only for exactly the VM that it was admitted for."""
-    if identity.vm_uid is None or identity.rootdisk_pvc_uid is None:
-        return {}
-    return {
-        "vm_uid": identity.vm_uid,
-        "rootdisk_pvc_uid": identity.rootdisk_pvc_uid,
-        "identity_authenticated": True,
-        "identity_provision_generation": identity.provision_generation,
-    }
-
-
 def silent_vm_text(provisioner: Any) -> str:
     """What the page says about a VM whose replacement starts now."""
     return VM_IS_REPLACED if provisioner.mode == "same-cluster" else VM_IS_ASKED_AGAIN
@@ -487,10 +474,6 @@ async def recycle_provisioning_vm(
         else:
             replayed = disposition = completed_cleanup_outcome(cleanup)
             if replayed is None:
-                if (named := names_of(identity)) and not names_its_vm(vm):
-                    await db.merge_vm_context_if_provision_generation(
-                        job_id, generation, named
-                    )
                 outcome = await provisioner.release_vm_captured(
                     job_id,
                     identity,
@@ -721,7 +704,7 @@ async def take_over_unnamed_recycle(
     None: the record names it, or something may be left. Otherwise the identity to go
     on with, the permit, and whether an older version had begun it.
     """
-    if names_of(identity):
+    if identity.vm_uid is not None and identity.rootdisk_pvc_uid is not None:
         return None
     generation = identity.provision_generation
     if not await recovery_store.job_vm_processes_stopped(job_id, generation):

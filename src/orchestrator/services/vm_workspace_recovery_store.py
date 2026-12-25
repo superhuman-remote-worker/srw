@@ -926,29 +926,69 @@ async def _vm_cleanup_resource_scope(conn, recovery_store, permit):
     return resource, retry, job, cleanup, proof
 
 
+_NAME_THE_VM_SQL = (
+    "UPDATE {0} SET {1}=jsonb_set({1},'{{vm}}',{1}->'vm'||jsonb_build_object("
+    "'vm_uid',$3::text,'rootdisk_pvc_uid',$4::text,'identity_authenticated',TRUE,"
+    "'identity_provision_generation',$2::text)) "
+    "WHERE id=$1 AND {1}->'vm'->>'provision_generation'=$2 AND ("
+    "{1}->'vm'->>'identity_authenticated' IS DISTINCT FROM 'true' "
+    "OR {1}->'vm'->>'identity_provision_generation' IS DISTINCT FROM $2 "
+    "OR (({1}->'vm'->>'vm_uid' IS NULL OR {1}->'vm'->>'rootdisk_pvc_uid' IS NULL) "
+    "AND COALESCE({1}->'vm'->>'vm_uid',$3)=$3 "
+    "AND COALESCE({1}->'vm'->>'rootdisk_pvc_uid',$4)=$4))"
+)
+
+
+async def _name_the_vm(conn: Any, permit: Any, intent: Mapping[str, Any]) -> None:
+    """Write into the owner's record which VM and disk an admitted clean-up is for.
+
+    The record does not say it when the answer to the create was lost. Once the VM is
+    gone nobody can say it any more, and a clean-up goes on only for exactly the VM
+    that it was admitted for. A record that names them, or is of another creation,
+    stays as it is.
+    """
+    names = (intent.get("vm_uid"), intent.get("pvc_uid"))
+    record = {"job": ("jobs", "context"), "thread": ("threads", "metadata")}.get(
+        intent.get("owner_kind")
+    )
+    if not all(names) or record is None or completed_cleanup_outcome(permit):
+        return
+    await conn.execute(
+        _NAME_THE_VM_SQL.format(*record),
+        UUID(intent["owner_id"]),
+        intent["provision_generation"],
+        *names,
+    )
+
+
 async def prepare_vm_cleanup_resource(recovery_store, permit, *, _conn=None):
-    """Fence a charged ordinary cleanup before its external delete effect."""
+    """What an admitted clean-up needs before its external delete effect: the owner's
+    record names the VM, and a charged one is fenced."""
     proof = getattr(permit, "parent_cleanup", None)
     if not isinstance(proof, Mapping) or not isinstance(proof.get("intent"), Mapping):
         return None
     if _conn is not None:
-        scope = await _vm_cleanup_resource_scope(_conn, recovery_store, permit)
-        if scope is None:
-            return None
-        resource, retry, job, cleanup, intent = scope
-        return await resource.mark_cleanup_teardown_on_conn(
-            _conn,
-            retry=retry,
-            job=job,
-            cleanup=cleanup,
-            intent=intent,
-        )
-    async with recovery_store.db.acquire() as conn, conn.transaction():
-        return await prepare_vm_cleanup_resource(
-            recovery_store,
-            permit,
-            _conn=conn,
-        )
+        await _name_the_vm(_conn, permit, proof["intent"])
+        return await _fence_vm_cleanup_charge(_conn, recovery_store, permit)
+    async with recovery_store.db.acquire() as conn:
+        # Not in one transaction: the fence takes the owner's locks before its row.
+        await _name_the_vm(conn, permit, proof["intent"])
+        async with conn.transaction():
+            return await _fence_vm_cleanup_charge(conn, recovery_store, permit)
+
+
+async def _fence_vm_cleanup_charge(conn, recovery_store, permit):
+    scope = await _vm_cleanup_resource_scope(conn, recovery_store, permit)
+    if scope is None:
+        return None
+    resource, retry, job, cleanup, intent = scope
+    return await resource.mark_cleanup_teardown_on_conn(
+        conn,
+        retry=retry,
+        job=job,
+        cleanup=cleanup,
+        intent=intent,
+    )
 
 
 async def complete_vm_cleanup_permit(

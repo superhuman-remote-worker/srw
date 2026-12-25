@@ -3032,60 +3032,47 @@ class SnapshotService:
 
         try:
             if entity_type == "jobs" and self._db is not None:
-                from orchestrator.services.job_workspace_restore_record import (
-                    forget_saved_copies,
-                )
+                from orchestrator.services.vm_kept_disk import forget_copies
 
                 # First: nobody may be told of a copy that is gone.
-                await forget_saved_copies(self._db, job_id=job_id)
+                await forget_copies(self._db, job_id)
 
-            # List all objects under the job prefix
-            paginator = self._s3.get_paginator("list_objects_v2")
-            pages = paginator.paginate(Bucket=self._bucket, Prefix=prefix)
-
-            objects_to_delete = []
-            for page in await _joined_blocking_call(lambda: list(pages)):
-                for obj in page.get("Contents", []):
-                    objects_to_delete.append({"Key": obj["Key"]})
-
-            if not objects_to_delete:
-                return True
-
-            # Delete in batches of 1000 (S3 limit)
-            for i in range(0, len(objects_to_delete), 1000):
-                batch = objects_to_delete[i : i + 1000]
-                deleted = await _joined_blocking_call(
-                    self._s3.delete_objects,
-                    Bucket=self._bucket,
-                    Delete={"Objects": batch},
-                )
-                if not isinstance(deleted, dict) or deleted.get("Errors"):
+            # S3-compatible stores provide strongly consistent LIST after
+            # DELETE. Prove the terminal prefix is empty before allowing its
+            # ownership row/tombstone to disappear. The second list can find a
+            # copy that was still being made (keep_archive_of_volume): it goes too.
+            deleted = 0
+            for tries_left in (2, 1, 0):
+                keys = list(await self._objects_under(prefix))
+                if not keys:
+                    break
+                if not tries_left:
                     logger.error(
-                        "Snapshot prefix delete reported per-object failures for %s %s",
+                        "Snapshot prefix remained non-empty after delete for %s %s",
                         entity_type.rstrip("s"),
                         job_id,
                     )
                     return False
-
-            # S3-compatible stores provide strongly consistent LIST after
-            # DELETE. Prove the terminal prefix is empty before allowing its
-            # ownership row/tombstone to disappear.
-            verify_pages = self._s3.get_paginator("list_objects_v2").paginate(
-                Bucket=self._bucket,
-                Prefix=prefix,
-            )
-            remaining = [
-                obj
-                for page in await _joined_blocking_call(lambda: list(verify_pages))
-                for obj in page.get("Contents", [])
-            ]
-            if remaining:
-                logger.error(
-                    "Snapshot prefix remained non-empty after delete for %s %s",
-                    entity_type.rstrip("s"),
-                    job_id,
-                )
-                return False
+                # Delete in batches of 1000 (S3 limit)
+                for i in range(0, len(keys), 1000):
+                    answer = await _joined_blocking_call(
+                        self._s3.delete_objects,
+                        Bucket=self._bucket,
+                        Delete={
+                            "Objects": [{"Key": key} for key in keys[i : i + 1000]]
+                        },
+                    )
+                    if not isinstance(answer, dict) or answer.get("Errors"):
+                        logger.error(
+                            "Snapshot prefix delete reported per-object failures "
+                            "for %s %s",
+                            entity_type.rstrip("s"),
+                            job_id,
+                        )
+                        return False
+                deleted += len(keys)
+            if not deleted:
+                return True
 
             # Clear snapshot context
             await self._set_snapshot_context(
@@ -3094,7 +3081,7 @@ class SnapshotService:
 
             logger.info(
                 "Deleted %d snapshot objects for %s %s",
-                len(objects_to_delete),
+                deleted,
                 entity_type.rstrip("s"),
                 job_id,
             )

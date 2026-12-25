@@ -882,7 +882,14 @@ class JobControlOperations:
 
             if d.snapshot_service.is_available:
                 try:
-                    await d.snapshot_service.delete_snapshot(job_id)
+                    if not await d.snapshot_service.delete_snapshot(job_id):
+                        d.logger.warning(
+                            "Not all snapshots of deleted job %s are gone from the "
+                            "store. The rest stays under jobs/%s/ until somebody "
+                            "deletes it there",
+                            job_id,
+                            job_id,
+                        )
                 except Exception as exc:
                     d.logger.warning(
                         "Snapshot cleanup failed for deleted job %s: %s", job_id, exc

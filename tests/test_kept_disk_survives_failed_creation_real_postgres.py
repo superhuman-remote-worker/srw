@@ -667,10 +667,12 @@ async def test_files_put_back_under_the_disk_of_a_failed_creation_stay(
 ):
     """The disk itself names that creation, and no VM has run on them. Whole Deletes:
     ``test_session_delete_leaves_a_found_disk_real_postgres``."""
-    session, _before = await _kept_by_the_reaper(db, monkeypatch)
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
     session.meanwhile = session.the_disk_vanishes
     repaired = session.breaks("vm")
     await session.opens()
+    made = session.disk_uid
+    assert made not in {None, before["rootdisk_pvc_uid"]}
     session.cluster.put_claim_back(session.owner)
     files = session.disk_uid
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -18,11 +18,7 @@ from uuid import uuid4
 
 import pytest
 
-from orchestrator.services import (
-    job_workspace_restore_record,
-    snapshot_service,
-    vm_kept_disk,
-)
+from orchestrator.services import snapshot_service, vm_kept_disk
 from orchestrator.services.job_vm_final_save import writers_digest
 from orchestrator.services.vm_provisioner import VMProvisioner
 from orchestrator.services.vm_rootdisk_use import of_the_vm_before
@@ -59,7 +55,11 @@ class Waiting:
 
     @asynccontextmanager
     async def acquire(self):
-        yield SimpleNamespace(fetchval=AsyncMock(return_value=self.others))
+        yield SimpleNamespace(
+            fetchval=AsyncMock(return_value=self.others),
+            fetchrow=AsyncMock(return_value=None),
+            transaction=nullcontext,
+        )
 
     # What happens.
 
@@ -228,41 +228,97 @@ async def test_half_a_copy_does_not_push_a_whole_one_out(job):
     assert job.kept == {"disk-1", "disk-2", "disk-3"}
 
 
+@pytest.fixture
+def being_made(job, monkeypatch):
+    """A copy of ``disk-0`` whose archive is read, and not yet written."""
+    began, ends, ended = asyncio.Event(), threading.Event(), threading.Event()
+
+    async def start():
+        await job.works_and_waits("disk-0", asks=False)
+        loop = asyncio.get_running_loop()
+
+        def slow(source, _bucket, key, **_how):
+            files = job.s3.store[source["Key"]]
+            loop.call_soon_threadsafe(began.set)
+            ends.wait(30)
+            job.s3._write(key, files)
+
+        monkeypatch.setattr(job.s3, "copy", slow)
+        asked = asyncio.create_task(
+            vm_kept_disk.keep_saved_copy(
+                job, job.id, copy.deepcopy(job.context), "disk-0", wait_s=None
+            )
+        )
+        asked.add_done_callback(lambda _asked: ended.set())
+        await asyncio.wait_for(began.wait(), 10)
+        return asked
+
+    yield SimpleNamespace(start=start, ends=ends, ended=ended)
+    ends.set()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deleted", ["job", "snapshot"])
-async def test_a_copy_that_ends_after_a_delete_does_not_stay(job, monkeypatch, deleted):
+async def test_a_copy_that_ends_after_a_delete_does_not_stay(
+    job, monkeypatch, being_made, deleted
+):
     """The Delete does not wait for it, and later nobody looks there any more."""
-    monkeypatch.setattr(
-        job_workspace_restore_record, "forget_saved_copies", AsyncMock(), raising=False
-    )
-    await job.works_and_waits("disk-0", asks=False)
-    began, ends = asyncio.Event(), threading.Event()
-    loop = asyncio.get_running_loop()
+    asked = await being_made.start()
 
-    def slow(source, _bucket, key, **_how):
-        files = job.s3.store[source["Key"]]
-        loop.call_soon_threadsafe(began.set)
-        ends.wait(30)
-        job.s3._write(key, files)
-
-    monkeypatch.setattr(job.s3, "copy", slow)
-    asked = asyncio.create_task(
-        vm_kept_disk.keep_saved_copy(
-            job, job.id, copy.deepcopy(job.context), "disk-0", wait_s=None
-        )
-    )
-    try:
-        await asyncio.wait_for(began.wait(), 10)
-        assert await asyncio.wait_for(job.service.delete_snapshot(job.id), 10)
-        assert not job.s3.store
-        if deleted == "job":
-            monkeypatch.setattr(job, "get_job", AsyncMock(return_value=None))
-    finally:
-        ends.set()
+    assert await asyncio.wait_for(job.service.delete_snapshot(job.id), 10)
+    assert not job.s3.store
+    if deleted == "job":
+        monkeypatch.setattr(job, "get_job", AsyncMock(return_value=None))
+    being_made.ends.set()
 
     assert await asked is None
     await job.is_tidy()
     assert not job.s3.store
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_ends_during_a_delete_does_not_stay(
+    job, monkeypatch, being_made
+):
+    """After the Delete has listed what there is, before the archive is gone."""
+    asked, works = await being_made.start(), job.s3.delete_objects
+
+    def slow(**how):
+        being_made.ends.set()
+        assert being_made.ended.wait(10)
+        return works(**how)
+
+    monkeypatch.setattr(job.s3, "delete_objects", slow)
+
+    assert await job.service.delete_snapshot(job.id)
+
+    assert asked.done()
+    await job.is_tidy()
+    assert not job.s3.store
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_failed_halfway_leaves_no_copy_named_that_is_gone(
+    job, monkeypatch
+):
+    monkeypatch.setattr(vm_kept_disk, "COPY_PAUSE_S", 300)
+    await job.works_and_waits("disk-0")
+    assert job.kept == {"disk-0"}
+    works = job.s3.delete_objects
+
+    def refuses_the_archive(Bucket, Delete):
+        copies = [o for o in Delete["Objects"] if "/history/" in o["Key"]]
+        works(Bucket=Bucket, Delete={"Objects": copies})
+        return {"Errors": [{"Key": "env.tar.zst", "Code": "AccessDenied"}]}
+
+    monkeypatch.setattr(job.s3, "delete_objects", refuses_the_archive)
+    assert not await job.service.delete_snapshot(job.id)
+    assert job.kept == set()
+
+    context = copy.deepcopy(job.context)
+    assert await vm_kept_disk.keep_saved_copy(job, job.id, context, "disk-0")
+
+    assert job.kept == {"disk-0"}
 
 
 # --- what it holds ------------------------------------------------------------

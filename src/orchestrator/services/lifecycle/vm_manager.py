@@ -73,7 +73,6 @@ from orchestrator.services.vm_provisioning_cleanup import (
     GUEST_SILENCE_KEY,
     NOT_ASKED_KEY,
     names_its_vm,
-    names_of,
     note_that_a_disk_stays,
     take_over_unnamed_recycle,
 )
@@ -1689,8 +1688,6 @@ class VMInstanceManager:
                             )
                         if taken is not None:
                             identity, cleanup, _old = taken
-                    if cleanup is not None and (named := names_of(identity)):
-                        await self._merge_vm_record("job", job_id, identity, named)
             if cleanup is None:
                 stuck = await self._close_recycle_of_an_earlier_vm(row, answered)
                 if stuck is None:
@@ -1844,12 +1841,11 @@ class VMInstanceManager:
     ) -> bool:
         owner_kind, owner_id = row["owner_kind"], row["owner_id"]
         store = self._workspace_recovery_store
-        if owner_kind == "job":
-            from orchestrator.services.vm_workspace_recovery_store import (
-                prepare_vm_cleanup_resource,
-            )
+        from orchestrator.services.vm_workspace_recovery_store import (
+            prepare_vm_cleanup_resource,
+        )
 
-            await prepare_vm_cleanup_resource(store, cleanup)
+        await prepare_vm_cleanup_resource(store, cleanup)
         async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
             outcome = await self._provisioner.release_vm_captured(
                 owner_id,
@@ -2376,15 +2372,11 @@ class VMInstanceManager:
             bound = bind_vm_cleanup_permit(
                 cleanup, request_id=request_id, intent=resource_intent
             )
-            if owner_kind == "job":
-                from orchestrator.services.vm_workspace_recovery_store import (
-                    prepare_vm_cleanup_resource,
-                )
+            from orchestrator.services.vm_workspace_recovery_store import (
+                prepare_vm_cleanup_resource,
+            )
 
-                await prepare_vm_cleanup_resource(
-                    self._workspace_recovery_store,
-                    bound,
-                )
+            await prepare_vm_cleanup_resource(self._workspace_recovery_store, bound)
             return bound
         logger.info(
             "VM cleanup held for %s %s (%s)",

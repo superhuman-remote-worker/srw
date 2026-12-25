@@ -321,6 +321,21 @@ async def test_delete_waits_for_the_completion_teardown_it_raced():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("all_gone", [True, False])
+async def test_delete_goes_on_and_says_where_snapshots_are_left(caplog, all_gone):
+    store = _delete_store(_job_row("completed", "deleted"))
+    snapshots = SimpleNamespace(
+        is_available=True, delete_snapshot=AsyncMock(return_value=all_gone)
+    )
+    operations = _controls(store, snapshot_service=snapshots)
+
+    await operations.delete(_JOB_ID, caller=_OWNER, job=_DELETE_JOB)
+
+    store.delete_job.assert_awaited_once()
+    assert (f"jobs/{_JOB_ID}/" in caplog.text) is not all_gone
+
+
+@pytest.mark.asyncio
 async def test_delete_of_a_job_in_review_does_not_wait():
     # No completion teardown runs for a job waiting for review; its Pod stays.
     store = _delete_store(_job_row("pending_review", "ready"))

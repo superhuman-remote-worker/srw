@@ -1403,6 +1403,7 @@ async def test_snapshot_delete_requires_empty_prefix_after_batch() -> None:
     paginator.paginate.side_effect = [
         [{"Contents": [{"Key": "threads/thread-id/env.tar.zst"}]}],
         [{"Contents": [{"Key": "threads/thread-id/env.tar.zst"}]}],
+        [{"Contents": [{"Key": "threads/thread-id/env.tar.zst"}]}],
     ]
     service._s3.delete_objects.return_value = {"Deleted": []}
     service._set_snapshot_context = AsyncMock()

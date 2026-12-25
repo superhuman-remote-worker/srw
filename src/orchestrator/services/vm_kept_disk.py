@@ -25,6 +25,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     RESTORE_VOLUME_MISSING,
     RESTORE_VOLUME_REPLACED,
+    forget_saved_copies,
     note_kept_copy,
     reset_restore_hold_on_conn,
     vm_disk_hold,
@@ -405,6 +406,15 @@ def _copy_of(
     copy.task.add_done_callback(ended)
     _copies[key] = copy
     return copy
+
+
+async def forget_copies(db: Any, job_id: str) -> None:
+    """The Job's copies are about to be deleted: neither its row nor this process
+    names one any more. One that is still being made looks for itself."""
+    for key, copy in list(_copies.items()):
+        if key[0] == job_id and copy.ended_at is not None:
+            del _copies[key]
+    await forget_saved_copies(db, job_id=job_id)
 
 
 async def keep_saved_copy(

@@ -346,7 +346,13 @@ async def test_retire_predecessor_forwards_charged_stop_attestation(
     async def transaction():
         yield
 
-    conn = SimpleNamespace(transaction=transaction)
+    async def names_the_vm(query, *args):
+        assert query.startswith("UPDATE jobs SET context=")
+        assert tuple(map(str, args)) == (job_id, generation, vm_uid, pvc_uid)
+        assert not state["released"]
+        return "UPDATE 0"
+
+    conn = SimpleNamespace(transaction=transaction, execute=names_the_vm)
 
     @asynccontextmanager
     async def acquire():
@@ -820,6 +826,15 @@ async def test_execute_proves_worker_sentinel_before_terminal_vm_teardown(
                 return None
 
             async def owner_lock(query, *args):
+                if query.startswith("UPDATE jobs SET context="):
+                    # The record names this VM already.
+                    assert tuple(map(str, args)) == (
+                        job_id,
+                        new_gen,
+                        new_vm_uid,
+                        pvc_uid,
+                    )
+                    return "UPDATE 0"
                 assert query == "SELECT pg_advisory_xact_lock(hashtextextended($1,0))"
                 assert args == (f"workspace-recovery:job:{job_id}",)
                 return "SELECT 1"
@@ -880,7 +895,8 @@ async def test_execute_proves_worker_sentinel_before_terminal_vm_teardown(
             cleanup.complete_cleanup_permit.assert_awaited_once()
             assert connection.fetchrow.await_count == 5
             assert connection.fetchval.await_count == 4
-            assert connection.execute.await_count == 2
+            # Two locks, and the names of the VM before its delete and at the end.
+            assert connection.execute.await_count == 4
             state["terminal"] = True
             return {
                 "id": str(uuid4()),

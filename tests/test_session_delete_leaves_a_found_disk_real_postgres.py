@@ -182,9 +182,10 @@ async def _with_a_found_disk(db, monkeypatch, state, retry="false"):
     session.meanwhile = session.the_disk_vanishes
     session.repaired = session.breaks("vm")
     await session.opens()
-    await _failed(session, session.disk_uid)
+    made = session.disk_uid
+    assert made not in {None, before["rootdisk_pvc_uid"]}
+    await _failed(session, made)
     session.cluster.put_claim_back(session.owner)
-    assert session.disk_uid != before["rootdisk_pvc_uid"]
     if state != "failed":
         assert await session.prove(session.owner) == "proven"
     if state == "ended":
@@ -339,11 +340,13 @@ async def test_a_disk_that_comes_after_the_look_is_not_taken(
     db,
     monkeypatch,
 ):
-    session, _before = await _home(db, monkeypatch)
+    session, before = await _home(db, monkeypatch)
     session.meanwhile = session.the_disk_vanishes
     session.breaks("vm")
     await session.opens()
-    await _failed(session, session.disk_uid)
+    made = session.disk_uid
+    assert made not in {None, before["rootdisk_pvc_uid"]}
+    await _failed(session, made)
     session.the_disk_vanishes()
     real = legacy.settle_legacy_failed_vm_absence
 
