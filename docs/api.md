@@ -962,7 +962,8 @@ answers as well as an outside trigger. Answers wait through a hold or daily
 limit. An outside trigger and answers receive separate runs; neither replaces
 the other. The worker's saved prompt stays intact, followed by delimited
 questions and answers. Each run takes up to four answers, with 200 characters
-of subject, 2,000 of the earlier message and 5,000 of each answer. Remaining
+of subject, 2,000 of each of the thread's last three messages before the
+answer, and 5,000 of each answer. Remaining
 answers wait for another job. Deleted source jobs or messages are skipped.
 
 The file at `memory/officers/{worker_automation_id}/MEMORY.md` survives
@@ -1012,7 +1013,8 @@ The response includes `delivery_strategy`, `sequence`, and optional plain
 
 Submitting identical text from the same person for the same outbound message
 is idempotent, including after the follow-up job ends. A new outbound message
-permits that answer again. Email Message-IDs are also deduplicated. The email
+permits that answer again. Another email with the same text is another answer;
+the same Message-ID counts once. The email
 claim, message log and pending reference commit together; the follow-up job
 and removal of its references commit together. The kickoff names the source of
 each answer: a signed-in person, or the user by email. A matching From address
@@ -1172,10 +1174,12 @@ The Cockpit uses this for deliverables and relative summary links such as
 
 Virtual paths must use relative POSIX syntax, without parent segments,
 backslashes, control characters or repeated separators. Framework scratch,
-transport files and files excluded by the standard job commit rules stay
-hidden. Reads are capped at 50 MiB, including when a file grows during the
-read. Missing files return 404, oversized files 413, and unavailable storage
-503. An empty listing means no visible files; it does not mean storage failed.
+transport files, files excluded by the standard job commit rules and the usual
+names of credentials (such as `.env.production`, `*.pem` or `.aws/`) stay
+hidden. A file with a secret under another name is visible to every member
+who can read the job. Reads are capped at 50 MiB, including when a file grows during the
+read. Missing files return 404, oversized files 413, and unavailable or busy
+storage 503. An empty listing means no visible files; it does not mean storage failed.
 
 Virtual files are individual objects at
 `<VIRTUAL_WORKSPACE_RCLONE_ROOT>/jobs/<job-uuid>/<relative-path>`.
@@ -1183,8 +1187,8 @@ The root comes from `virtualWorkspace.rclone.root`, or the bundled
 `garage.buckets.workspaces` bucket (`srw-workspaces` by default).
 Credentials come from deployment configuration, never the job or the request.
 Files remain after job completion, failure or cancellation, with no age-based
-expiry from SRW. External bucket lifecycle rules still apply. They are still available a day or a month later while the job and
-its durable store remain. This follows the Git file lifetime; snapshot
+expiry from SRW. External bucket lifecycle rules still apply. They are still
+available a day or a month later while the job and its durable store remain. This follows the Git file lifetime; snapshot
 retention does not shorten it. Snapshots normally use a separate bucket,
 `srw-snapshots`. Keep those storage roots separate.
 
