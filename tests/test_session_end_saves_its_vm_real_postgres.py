@@ -751,7 +751,7 @@ async def _clicks_until_it_is_gone(session):
 async def _was_not_deleted(session, resumed, answer):
     """It runs as before, with its disk. Another click deletes it."""
     assert answer.value.status_code == 409
-    assert "it was resumed in the meantime" in answer.value.detail["message"]
+    assert answer.value.detail["code"] == "session_was_resumed"
     assert dict(await session.db.get_thread(session.owner)) == resumed
     assert session.vm_there and session.disk_uid is not None
     await _clicks_until_it_is_gone(session)
@@ -815,6 +815,40 @@ async def test_a_delete_over_a_held_end_does_not_end_the_next_life(db, monkeypat
         await session.flow()
 
     await _was_not_deleted(session, resumed[0], answer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("done", [False, True], ids=["begun", "done"])
+async def test_a_delete_that_somebody_else_goes_on_with_is_no_resume(
+    db, monkeypatch, done
+):
+    """Two clicks, or a click and the detector. Both are for the same Session."""
+    session = await _held(db, monkeypatch, "says_no")
+    assert await session.flow() == ENDING
+    await session.time_passes()
+    looks, others = thread_retirement.accepted_deletes, []
+
+    async def after_another(*args, **kwargs):
+        if not others:
+            others.append(None)
+            if done:
+                others[0] = await session.flow()
+            else:
+                begun = await db.begin_pinned_thread_retirement(
+                    session.owner, permanent=True
+                )
+                others[0] = begun["state"]
+        return await looks(*args, **kwargs)
+
+    monkeypatch.setattr(thread_retirement, "accepted_deletes", after_another)
+    answer = await session.flow()
+
+    if done:
+        assert (others, answer) == ([DELETED], DELETED)
+    else:
+        assert (others, answer) == (["pending"], ENDING)
+        await _clicks_until_it_is_gone(session)
+    assert await db.get_thread(session.owner) is None
 
 
 @pytest.mark.asyncio

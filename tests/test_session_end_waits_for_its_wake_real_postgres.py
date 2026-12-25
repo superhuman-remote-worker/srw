@@ -219,7 +219,9 @@ async def test_a_click_on_a_wake_that_is_held_says_what_helps(
 
     assert refused.value.status_code == 409
     detail = refused.value.detail
-    assert detail["code"] == "session_vm_is_starting"
+    assert detail["code"] == (
+        "session_vm_did_not_start" if starts_again else "session_vm_start_needs_help"
+    )
     assert "its VM did not start" in detail["message"]
     assert ("Open the session" in detail["message"]) is starts_again
     assert "administrator has to look at it" in detail["message"]

@@ -2396,7 +2396,7 @@ def _was_resumed() -> HTTPException:
     return HTTPException(
         status_code=409,
         detail={
-            "code": "pinned_runtime_identity_mismatch",
+            "code": "session_was_resumed",
             "message": "The session was not deleted: it was resumed in the "
             "meantime. Delete it again if it should still go.",
         },
@@ -2608,7 +2608,17 @@ async def _end_thread_flow_owned(
             # The Delete is for that Session. A Resume has made another one.
             accepted = await accepted_deletes(postgres_db, thread_id)
             if not accepted:
-                raise _was_resumed()
+                now = await postgres_db.get_thread(thread_id)
+                if now is None:
+                    return {"status": "deleted"}
+                if not now.get("runtime_retirement_permanent"):
+                    raise _was_resumed()
+                # The detector, or another click, has begun the Delete meanwhile.
+                return {
+                    "status": "ending",
+                    "retirement_disposition": "ended",
+                    "retirement_permanent": True,
+                }
             expected_runtime_generation = accepted[0]["expected_runtime_generation"]
             expected_agent_id = accepted[0]["expected_agent_id"]
             expected_attach_token = accepted[0]["expected_attach_token"]

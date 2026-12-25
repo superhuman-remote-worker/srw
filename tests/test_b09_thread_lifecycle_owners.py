@@ -183,6 +183,8 @@ _STATELESS_BUSY = {"code": "stateless_end_busy", "state": "busy", "reason": "lea
         (409, _TURN_IN_FLIGHT),
         (409, _STATELESS_BUSY),
         (409, {"code": "session_vm_is_starting"}),
+        (409, {"code": "session_vm_did_not_start"}),
+        (409, {"code": "session_vm_start_needs_help"}),
         (409, {"code": "vm_stop_needs_help"}),
         (503, {"code": "vm_check_failed"}),
     ],
