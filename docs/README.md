@@ -37,8 +37,10 @@ the site; edit it on GitHub and the site follows.
   register and use a bind-time driver image.
 - [Cloud folders](cloud-folders.md) — the main cloud's project folders, My
   cloud, outboxes and job copies.
-- [Local phone lines](voice-gateway.md) — answer calls on your own phone
-  system with SRW's voice gateway and Asterisk addon.
+- [Talk to an agent](live-talks.md) — voice talks with a job from the Cockpit,
+  a page of your own or a phone, and voices made of any provider's models.
+- [Local phone lines](voice-gateway.md) — run SRW's voice gateway: calls on your
+  own phone system, talks from a page, and the models a voice is made of.
 - [Build your own workspace image](workspace-images.md) — add your tools and
   run jobs and sessions on them.
 - [Build a harness image](harness-images.md) — replace SRW's agent with your
