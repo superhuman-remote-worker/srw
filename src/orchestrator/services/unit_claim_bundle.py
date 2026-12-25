@@ -1370,6 +1370,11 @@ async def _assemble_claim_bundle(
             raise HTTPException(
                 status_code=409, detail=unavailable.detail(where=WHERE_SESSION)
             ) from unavailable
+        except session_attach_payload.SessionAttachUnavailable as away:
+            # Not a refusal: a 409 would use up one of the session's tries.
+            raise HTTPException(
+                status_code=503, detail="Attach assembly unavailable"
+            ) from away
     if attach is None:
         # Generic by design — refusal reasons live in the server log only.
         raise HTTPException(status_code=409, detail="Attach assembly refused")

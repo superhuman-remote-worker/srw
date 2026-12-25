@@ -4062,7 +4062,7 @@ class StatelessTurnExecutor:
         still leaves a call without a result is parked first instead, for
         the owner's Continue/Stop, exactly as at a normal turn end
         (``_park_if_turn_left_tool_debt``). (2) not settled, no tool effect
-        crossed — release with attempts++. (3) not settled, effect crossed,
+        crossed — release, not counted. (3) not settled, effect crossed,
         but every persisted tool call has its durable ToolMessage — release:
         the successor continues from the transcript. (3b) the calls without
         a result are those of a delegation-only batch whose opened children

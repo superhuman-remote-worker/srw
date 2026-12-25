@@ -1417,18 +1417,97 @@ class TestSendSessionAttachPayload:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("owner", "call", "stored", "model"),
+        [
+            (
+                orch_main.app.state.resources.postgres_db,
+                "get_thread",
+                True,
+                "other-model",
+            ),
+            (
+                thread_project_authorization_module,
+                "revalidate_thread_project_ids",
+                True,
+                "other-model",
+            ),
+            (session_config_resolution_module, "read_execution", True, "other-model"),
+            (
+                session_config_resolution_module,
+                "resolve_session_account_defaults",
+                False,
+                "other-model",
+            ),
+            # These two come after the grant check.
+            (runtime_actor_module, "mint_thread_runtime_actor", True, "allowed-model"),
+            (session_attach_payload, "delivered_network", True, "allowed-model"),
+        ],
+        ids=[
+            "session",
+            "access",
+            "stored-configuration",
+            "configuration-of-an-old-session",
+            "agent-credentials",
+            "network",
+        ],
+    )
+    async def test_attach_tells_an_outage_from_a_refusal(
+        self, owner, call, stored, model
+    ):
+        """Whatever a step meets, the session's own settings are never
+        delivered unchecked. An outage is reported as one, so that it does not
+        use up the session's tries; any other error stays a refusal."""
+
+        async def attach(error):
+            return await self._attach_with_own_model(
+                model, fault=(owner, call, error), experts_enabled=stored
+            )
+
+        for outage in (
+            asyncpg.ConnectionDoesNotExistError("connection was closed"),
+            asyncpg.TooManyConnectionsError("too many clients already"),
+            TimeoutError(),
+        ):
+            with pytest.raises(session_attach_payload.SessionAttachUnavailable):
+                await attach(outage)
+        assert await attach(ValueError("broken")) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         "error",
         [
+            session_attach_payload.SessionAttachUnavailable(),
             asyncpg.ConnectionDoesNotExistError("connection was closed"),
-            TimeoutError(),
         ],
-        ids=["connection-lost", "timeout"],
+        ids=["a-reported-outage", "an-error-of-a-later-read"],
     )
-    async def test_attach_is_refused_when_the_configuration_cannot_be_read(self, error):
-        """Without the stored configuration nothing was checked, so the
-        session's own settings must not be delivered in its place."""
-        fault = (session_config_resolution_module, "read_execution", error)
-        assert await self._attach_with_own_model("other-model", fault=fault) is None
+    async def test_a_pinned_attach_treats_a_failed_assembly_as_a_refusal(self, error):
+        """Nothing is sent and the reservation is released, as after a refusal."""
+        with (
+            patch.object(
+                orch_main.app.state.resources.postgres_db,
+                "get_thread",
+                AsyncMock(return_value=self._thread()),
+            ),
+            patch.object(
+                session_attach_payload,
+                "assemble_session_attach_payload",
+                AsyncMock(side_effect=error),
+            ),
+            patch.object(httpx, "AsyncClient", _FakeAsyncClient),
+        ):
+            ok = await session_attach_binding_module.send_session_attach(
+                {"id": self.agent_id, "pod_ip": "10.0.0.1", "pod_port": 8001},
+                self.thread_id,
+                dependencies=sessions_composition.session_attach_binding_dependencies(
+                    orch_main.app.state.resources
+                ),
+            )
+            release = session_attach_binding_module.release_session_attach_binding
+
+        assert ok is False
+        assert _FakeAsyncClient.calls == []
+        release.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_attach_checks_the_model_of_a_configuration_it_can_read(self):

@@ -65,7 +65,8 @@ async def internal_unit_claim_bundle(
 
     Errors: 401 bad internal key; 403 token mismatch / not leased (single
     generic detail); 404 unit row absent; 409 not a session unit, thread not
-    on the stateless lane, or attach assembly refused (generic reason).
+    on the stateless lane, or attach assembly refused (generic reason); 503
+    the database or the network was away during the assembly (try again).
 
     ``capabilities`` lists what the executor can do (comma-separated); a
     Session that still owes its workspace-upgrade copy answers 425 to a

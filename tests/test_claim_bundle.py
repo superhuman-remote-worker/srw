@@ -3050,6 +3050,28 @@ async def test_an_unavailable_model_refusal_names_the_model(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_an_outage_during_the_assembly_is_503_not_a_refusal(monkeypatch):
+    """The agent counts a 409 against the session's tries and a 5xx not."""
+    from orchestrator import main as orch_main
+
+    db = FakeDB(run_queue_row=dict(LEASED_ROW), thread=_thread())
+    _inject, assembly = _patch(monkeypatch, orch_main, db)
+    assembly.side_effect = session_attach_payload.SessionAttachUnavailable
+    with pytest.raises(HTTPException) as exc:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            dependencies=sessions_composition.unit_claim_bundle_dependencies(
+                orch_main.app.state.resources
+            ),
+        )
+    assert exc.value.status_code == 503
+    assert exc.value.detail == "Attach assembly unavailable"
+
+
+@pytest.mark.asyncio
 async def test_internal_auth_failure_is_401_before_any_lookup(monkeypatch):
     """With the REAL require_internal and no/wrong X-Internal-Key the endpoint
     401s before touching the queue or the thread."""

@@ -97,6 +97,7 @@ from orchestrator.services.manifest_execution_snapshot import (
     read_execution,
     srw_snapshot_config,
 )
+from orchestrator.services.transient_errors import is_outage
 from orchestrator.services.workspace_tier_policy import thread_workspace_backend
 from shared.runtime.core.loader import canonical_config_name
 from shared.runtime.core.model_access import model_allowed
@@ -848,10 +849,11 @@ async def resolve_session_config(
                 unavailable_models=[e.as_dict() for e in unavailable.entries],
             )
         raise
-    except Exception:
+    except Exception as exc:
         logger.exception("Session resolve failed for thread %s", thread.get("id"))
         if status is not None:
-            status["state"] = "error"
+            # The error itself ends here: say whether trying again can help.
+            status.update(state="error", outage=is_outage(exc))
         return None
 
 

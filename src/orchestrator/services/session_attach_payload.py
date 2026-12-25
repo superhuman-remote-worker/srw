@@ -63,6 +63,7 @@ from orchestrator.services.stateless_workspace_gate import (
     declared_thread_workspace_backend,
     thread_metadata_object,
 )
+from orchestrator.services.transient_errors import is_outage
 from shared.backend_kinds import LITE_BACKENDS
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,20 @@ def _with_declared_lite_backend(config_override: Any, thread: Any) -> Any:
     }
 
 
+class SessionAttachUnavailable(Exception):
+    """The database or the network was away while the attach was assembled.
+
+    Nothing was decided about the session, so this is not a refusal: the
+    claim is answered with "try again" and does not count against its tries.
+    """
+
+
+def _refusal(exc: Exception) -> None:
+    """The refusal after an unexpected error, unless the error is an outage."""
+    if is_outage(exc):
+        raise SessionAttachUnavailable from exc
+
+
 async def assemble_session_attach_payload(
     thread_id: str,
     *,
@@ -149,8 +164,10 @@ async def assemble_session_attach_payload(
     state, never trusted from callers. Returns the payload dict, or ``None``
     on ANY refusal — callers must treat ``None`` as "do not attach" and must
     not distinguish refusal reasons (no enumeration oracle; details go to the
-    server log only). Call under ``postgres_db.thread_datasource_lock`` to
-    serialize with live connector-selection updates.
+    server log only). An outage is not a refusal and raises
+    ``SessionAttachUnavailable``. Call under
+    ``postgres_db.thread_datasource_lock`` to serialize with live
+    connector-selection updates.
 
     ``run_record``, when given, is filled with what the attach delivers (the
     snapshot generation and its stored blob, the delivered configuration,
@@ -192,12 +209,12 @@ async def assemble_session_attach_payload(
     _sess_status: dict[str, Any] = {"_capture_manifest": True}
     try:
         _thread = await postgres_db.get_thread(thread_id)
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Session attach: failed to load thread %s; refusing (fail closed)",
             thread_id,
         )
-        return None
+        return _refusal(exc)
     if not _thread:
         logger.warning("Session attach: thread %s vanished; refusing", thread_id)
         return None
@@ -301,13 +318,13 @@ async def assemble_session_attach_payload(
             thread_id,
         )
         return None
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Session attach: access revalidation failed for thread %s; "
             "refusing (fail closed)",
             thread_id,
         )
-        return None
+        return _refusal(exc)
 
     try:
         if _thread:
@@ -336,13 +353,13 @@ async def assemble_session_attach_payload(
             "Session attach refused for thread %s: %s", thread_id, unavailable
         )
         raise
-    except Exception:
+    except Exception as exc:
         # Whatever the cause: the grant check never ran, so nothing is delivered.
         logger.exception(
             "Session attach: resolve failed for thread %s; refusing (fail closed)",
             thread_id,
         )
-        return None
+        return _refusal(exc)
     # The resolver can also report an error without raising. With experts off
     # it resolves and checks the base configuration (``_capture_manifest``).
     if _sess_status.get("state") == "error":
@@ -350,6 +367,8 @@ async def assemble_session_attach_payload(
             "Session attach: resolve errored for thread %s; refusing (fail closed)",
             thread_id,
         )
+        if _sess_status.get("outage"):
+            raise SessionAttachUnavailable
         return None
 
     # Control-inbox scalar persistence is first-class on ``threads``. Overlay
@@ -384,13 +403,13 @@ async def assemble_session_attach_payload(
             project_ids=project_ids,
             agent_id=runtime_agent_id,
         )
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Session attach: runtime actor mint failed for thread %s; "
             "refusing (fail closed)",
             thread_id,
         )
-        return None
+        return _refusal(exc)
 
     # The session's personal memory grant: decided from the database at the
     # first attach and stored, read at every later one, so the tool list and
@@ -476,12 +495,12 @@ async def assemble_session_attach_payload(
     # snapshot all deliver it the same. Without it, no attach.
     try:
         network = await delivered_network(postgres_db, thread_id, "thread")
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Session attach: network of thread %s unreadable; refusing (fail closed)",
             thread_id,
         )
-        return None
+        return _refusal(exc)
 
     # Config/datasource/repository assembly crosses several awaits. End may
     # commit during any of them, so the response-side credential boundary owns
@@ -658,5 +677,6 @@ async def assemble_session_attach_payload(
 
 __all__ = [
     "SessionAttachPayloadDependencies",
+    "SessionAttachUnavailable",
     "assemble_session_attach_payload",
 ]
