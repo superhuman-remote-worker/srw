@@ -547,9 +547,11 @@ def _describe_update(
     superseded_by: Optional[str] = None,
     properties: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """The human-readable change list ``kb_update`` reports. The readiness line is called out by name rather than folded into a tag count:
-    arming a ticket is the act that lets a job be spawned, and it should never
-    read as "+1 tag(s)".
+    """The human-readable change list ``kb_update`` reports.
+
+    The readiness line is called out by name rather than folded into a tag
+    count: arming a ticket is the act that lets a job be spawned, and it should
+    never read as "+1 tag(s)".
     """
     changes: List[str] = []
     if content is not None:
@@ -1068,7 +1070,7 @@ def _properties_error(properties: Optional[Dict[str, Any]]) -> Optional[str]:
             "parameter of that name if there is one."
         )
     try:
-        edit_header("", set={k: v for k, v in (properties or {}).items()})
+        edit_header("", set=properties or {})
     except HeaderError as error:
         return f"Error: nothing was written. The properties are not valid: {error}"
     return None
