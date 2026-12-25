@@ -827,10 +827,12 @@ async def test_a_cancelled_job_cannot_go_on_without_its_kept_disk(db, tmp_path):
         )
     )
     before = await authority_rows(db, state)
+    job = await db.get_job(owner)
+    assert job["status"] == "cancelled"
 
     with pytest.raises(HTTPException) as refused:
         await controls._go_on_without_the_vm_disk(
-            owner, await db.get_job(owner), person_resumes=True
+            owner, job, person_resumes=True, expected_status=job["status"]
         )
 
     assert (refused.value.status_code, refused.value.detail) == (
