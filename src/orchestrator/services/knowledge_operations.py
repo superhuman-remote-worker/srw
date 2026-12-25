@@ -14,6 +14,7 @@ not the note.
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -32,6 +33,7 @@ from orchestrator.schemas.knowledge import (
 from orchestrator.services.kb_reindex import derived_note_type
 from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
 from shared.backlog_tags import OFFICER_ONLY_TAGS, normalize_tag
+from shared.runtime.knowledge.note_changes import NoteChange
 from shared.runtime.services.knowledge_store import SHOWN_NOTE_TYPE_SQL
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
@@ -309,7 +311,8 @@ async def materialize_knowledge_note(
     dependencies: KnowledgeOperationDependencies,
 ) -> dict[str, Any]:
     """Commit one rendered note to ``knowledge/<slug>.md`` in the project's KB
-    repo. **Internal** (P4b) — requires ``X-Internal-Key``.
+    repo, or apply a change to an existing one. **Internal** (P4b) — requires
+    ``X-Internal-Key``.
 
     Step 3 of knowledge-base/knowledge/features/knowledge_base_repo_separation.md: the agent used
     to write this file into its workspace checkout, which welded the vault to
@@ -324,6 +327,7 @@ async def materialize_knowledge_note(
     landed and the sweep will finish the job.
     """
     from orchestrator.services.kb_materialize import (
+        materialize_knowledge_change,
         materialize_knowledge_note as _materialize_note,
     )
 
@@ -365,6 +369,20 @@ async def materialize_knowledge_note(
         store = None
         svc = None
 
+    if body.change is not None:
+        return await materialize_knowledge_change(
+            postgres_db=dependencies.store,
+            gitea_client=dependencies.gitea_client,
+            project_id=project_id,
+            slug=body.slug,
+            change=NoteChange.from_json(body.change.model_dump()),
+            job_id=body.job_id,
+            expected_blob_sha=body.expected_blob_sha,
+            path_hint=await _indexed_note_path(dependencies, project_id, body.slug),
+            store=store,
+            embedding_service=svc,
+            retrieval_messages=body.retrieval_messages,
+        )
     return await _materialize_note(
         postgres_db=dependencies.store,
         gitea_client=dependencies.gitea_client,
@@ -694,6 +712,10 @@ async def update_knowledge_note(
                 )
                 idx += 1
 
+            updates.append(f"properties = ${idx}::text::jsonb")
+            properties = materialization.get("canonical_properties")
+            params.append(None if properties is None else json.dumps(properties))
+            idx += 1
             updates.append("modified_at = NOW()")
             set_clause = ", ".join(updates)
             projected = await conn.fetchval(

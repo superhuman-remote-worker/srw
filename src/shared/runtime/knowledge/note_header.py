@@ -503,6 +503,9 @@ def edit_header(
 
     if not wanted and not gone:
         return text
+    if not parts.has_header and _OPENING_RE.match(text):
+        # A second header on top would bury what stands in the broken one.
+        raise HeaderError("the header has no closing '---' line")
     _check(header, parts.header, wanted, gone)
     if parts.has_header:
         return replace(parts, header=header).join()

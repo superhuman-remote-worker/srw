@@ -47,6 +47,7 @@ REPO = "project-1a387b4d-knowledge"
 SLUG = "chose-jwt-over-oauth"
 PATH = "knowledge/chose-jwt-over-oauth.md"
 BODY = "---\nid: chose-jwt-over-oauth\n---\n\n# Chose JWT\n"
+OLD_BODY = "---\nid: chose-jwt-over-oauth\n---\n\n# Chose OAuth\n"
 
 
 def _knowledge_deps(
@@ -122,15 +123,18 @@ def _make_gitea(
     tree_raises: bool = False,
     change_results: list[bool] | None = None,
     change_raises: bool = False,
+    files: dict[str, str] | None = None,
 ) -> MagicMock:
     """Mocked gitea surface.
 
     ``tree_paths`` maps blob path → blob sha on the target branch (drives the
-    create-vs-update choice and the unchanged short-circuit);
+    create-vs-update choice and the unchanged short-circuit); ``files`` maps
+    it to the text instead, for a write that reads the file first;
     ``change_results`` is the per-attempt return of ``change_files`` so the
     flip-retry can be driven.
     """
-    tree_paths = tree_paths if tree_paths is not None else {}
+    files = files or {}
+    tree_paths = {p: _blob_sha(t) for p, t in files.items()} | (tree_paths or {})
     results = list(change_results if change_results is not None else [True])
 
     g = MagicMock()
@@ -149,6 +153,10 @@ def _make_gitea(
             raise RuntimeError("gitea down")
         return results.pop(0) if results else False
 
+    async def _get_file_content(repo, path, ref=None):
+        return files.get(path)
+
+    g.get_file_content = AsyncMock(side_effect=_get_file_content)
     g.list_tree = AsyncMock(side_effect=_list_tree)
     g.change_files = AsyncMock(side_effect=_change_files)
     return g
@@ -332,20 +340,22 @@ class TestMaterializeUpdate:
     async def test_existing_path_commits_as_update(self):
         """``create`` on an existing path is a Gitea 422 — the operation is
         chosen per file against the target tree (the curated-merge rule)."""
-        g = _make_gitea(tree_paths={PATH: "stale" + "0" * 35})
+        g = _make_gitea(files={PATH: OLD_BODY})
 
         result, _, _ = await _run(g)
 
         assert result["status"] == "committed"
         assert result["operation"] == "update"
+        assert result["version"] == _blob_sha(BODY)
+        assert result["previous_version"] == _blob_sha(OLD_BODY)
         file = g.change_files.await_args.args[2][0]
         assert file["operation"] == "update"
-        assert file["sha"] == "stale" + "0" * 35
+        assert file["sha"] == _blob_sha(OLD_BODY)
 
     @pytest.mark.asyncio
     async def test_github_descriptor_selects_external_client_not_gitea(self):
         gitea = _make_gitea()
-        github = _make_gitea(tree_paths={PATH: "stale" + "0" * 35})
+        github = _make_gitea()
         ref = KbRepoRef(
             forge="github",
             repo_url="https://github.com/acme/design-vault.git",
@@ -393,7 +403,7 @@ class TestMaterializeUpdate:
 
     @pytest.mark.asyncio
     async def test_changed_bytes_at_the_same_path_do_commit(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha("something else entirely")})
+        g = _make_gitea(files={PATH: OLD_BODY})
 
         result, _, _ = await _run(g)
 
@@ -526,7 +536,7 @@ class TestCompareAndSwap:
     @pytest.mark.asyncio
     async def test_matching_token_commits_as_update(self):
         current = _blob_sha(BODY)
-        g = _make_gitea(tree_paths={PATH: current})
+        g = _make_gitea(files={PATH: BODY})
         result, _ = await self._write(g, expected=current)
         assert result["status"] == "committed"
         assert result["operation"] == "update"
@@ -566,7 +576,7 @@ class TestCompareAndSwap:
     @pytest.mark.asyncio
     async def test_no_token_keeps_last_writer_wins(self):
         """Unconditional writes are unchanged: a mismatch is not even looked at."""
-        g = _make_gitea(tree_paths={PATH: "0" * 40})
+        g = _make_gitea(files={PATH: OLD_BODY})
         result, _ = await self._write(g, expected=None)
         assert result["status"] == "committed"
 
@@ -937,7 +947,7 @@ class TestFailures:
         assert result["canonical_metadata_complete"] is True
         assert result["canonical_tags"] == ["category:executor", "ready"]
         assert isinstance(result["canonical_ready_at"], datetime)
-        assert f"ready_at: '{result['canonical_ready_at'].isoformat()}'" in committed
+        assert f"ready_at: {result['canonical_ready_at'].isoformat()}\n" in committed
         assert committed.count("ready_at:") == 1
 
     @pytest.mark.asyncio
@@ -1047,6 +1057,13 @@ class TestFailures:
             "canonical_ready_at": datetime(
                 2026, 8, 17, 10, 11, 12, tzinfo=timezone.utc
             ),
+            "canonical_properties": {
+                "id": "chose-jwt-over-oauth",
+                "type": "feature",
+                "status": "active",
+                "tags": ["category:executor", "ready"],
+                "ready_at": ready_at,
+            },
             "canonical_metadata_complete": True,
             "recorded": True,
             "intent_id": str(intent_id),

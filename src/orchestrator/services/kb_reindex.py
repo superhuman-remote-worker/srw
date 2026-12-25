@@ -41,6 +41,7 @@ from shared.runtime.knowledge.chunker import (
     embedding_version_for_service,
     note_centroid,
 )
+from shared.runtime.knowledge.note_header import header_json, split_note
 
 # _internal_link_targets is the same body-markdown link parser the dead-link lint
 # rule uses (external URLs / anchors / images excluded, `.md` basename returned) —
@@ -78,10 +79,10 @@ _PROGRESS_BUMP_EVERY = 25
 # read costs ~130ms. Below the threshold the per-file path is cheaper.
 _ARCHIVE_PREFETCH_THRESHOLD = int(os.getenv("KB_REINDEX_ARCHIVE_THRESHOLD", "25"))
 
-# How many derived note types one statement stores. knowledge_index carries an
+# How many headers one statement stores. knowledge_index carries an
 # HNSW and two GIN indexes, so a whole vault in one UPDATE can pass the pool's
 # command timeout (see KnowledgeStore.clear_note_stamps).
-_DERIVED_TYPE_BATCH = 200
+_HEADER_BATCH = 200
 
 # WEDGE_STREAK_THRESHOLD (consecutive `partial` sweeps carrying the same error
 # fingerprint before the sweep logs a one-shot WEDGED warning, spec WP3/H3) is
@@ -293,11 +294,8 @@ def plan_reindex(
 def _parse_created_at(value: Any) -> Optional[datetime]:
     """Best-effort parse of a frontmatter timestamp (``created``, ``ready_at``).
 
-    ``_render_note_md`` writes ``created:`` unquoted (knowledge_tools.py:449),
-    so YAML's implicit timestamp resolver has usually already turned the
-    common case into a native ``datetime``/``date`` by the time it reaches
-    here — this only has real work to do for a quoted string or a stray
-    type. Never raises: an unparseable ``created:`` line must still let the
+    A date is text in the header, quoted or not; without a time zone it counts
+    as UTC. Never raises: an unparseable ``created:`` line must still let the
     note index, just without a ``created_at`` (the pool query's
     ``NULLS LAST`` ordering already covers that — project_backlog.py).
     """
@@ -312,9 +310,10 @@ def _parse_created_at(value: Any) -> Optional[datetime]:
         if not text:
             return None
         try:
-            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         except ValueError:
             return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
     return None
 
 
@@ -346,7 +345,8 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
     The inverse of ``_render_note_md``'s frontmatter (id/type/description/
     tags/keywords/confidence/status/priority/created/superseded_by), hardened for
     human-authored files: a missing frontmatter block derives the id from the
-    filename stem and the title from the first H1; values outside the
+    filename stem; the title is the ``title:`` line, else the first H1, else
+    the id; values outside the
     CHECK-constraint vocabularies (valid_note_type / valid_note_status) — and
     unrecognised ``priority`` words — fall back to safe defaults rather than
     failing the INSERT.
@@ -385,6 +385,12 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
     itself, so its own ``created:`` line is the only thing standing between a
     new note and a NULL creation time.
 
+    ``updated`` is read as ``modified`` and ``date`` as ``created`` when the
+    file has no line of the usual name. ``properties`` is the whole header as
+    it was written, so what has no column here, or a value this function
+    replaces (``status: proposal``), can still be read and filtered by; None
+    when it is too large.
+
     ``modified`` maps to ``modified_at`` for the same reason and one more: it
     orders the search function's recency arm, which contributes to the RRF
     score, so a NULL there degrades ranking silently rather than failing
@@ -404,8 +410,13 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         stem = stem[: -len(".md")]
     note_id = str(fm.get("id") or stem)[:_NOTE_ID_MAX]
 
-    m = _H1_RE.search(body or "")
-    title = m.group(1).rstrip() if m else note_id
+    named = fm.get("title")
+    title = (
+        "" if isinstance(named, (dict, list)) else " ".join(str(named or "").split())
+    )
+    if not title:
+        m = _H1_RE.search(body or "")
+        title = m.group(1).rstrip() if m else note_id
 
     note_type = str(fm.get("type", "")).strip().lower()
     derived_type: Optional[str] = None
@@ -460,7 +471,7 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         "keywords": _as_list(fm.get("keywords")),
         "confidence": str(confidence)[:_CONFIDENCE_MAX] if confidence else None,
         "superseded_by": str(superseded_by)[:_NOTE_ID_MAX] if superseded_by else None,
-        "created_at": _parse_created_at(fm.get("created")),
+        "created_at": _parse_created_at(fm.get("created") or fm.get("date")),
         # `modified` is the ordering key of the search function's recency arm
         # (a bare ORDER BY ki.modified_at DESC — no NULLS LAST), which carries
         # a real share of the RRF score. Postgres sorts NULLs FIRST under
@@ -468,7 +479,7 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         # row the file path indexed sat at the TOP of that arm's window,
         # crowding out genuinely recent notes. A silent quality loss, never
         # an error.
-        "modified_at": _parse_created_at(fm.get("modified")),
+        "modified_at": _parse_created_at(fm.get("modified") or fm.get("updated")),
         # Absent means "this file carries no opinion, leave the stored value
         # alone" — the same sentinel as priority. A replay is not an
         # authorization event, so this never falls back to now().
@@ -476,6 +487,7 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         # Stored as-is, no sentinel: the file is the only source, so a file
         # without the line has no description (see upsert_kb_note).
         "description": description,
+        "properties": header_json(fm),
     }
 
 
@@ -589,7 +601,7 @@ async def index_single_note(
         # Embed BEFORE writing: a failed embed leaves the stale blob_sha in
         # place, so the next run retries this note. The embedded text carries
         # note_type, not derived_type: a type derived for a note that is
-        # already indexed needs no new embedding (_derive_indexed_types).
+        # already indexed needs no new embedding (_read_indexed_headers).
         chunk_rows, _ = await embed_note_chunks(
             body,
             title=fields["title"],
@@ -628,6 +640,7 @@ async def index_single_note(
             ready_at=fields["ready_at"],
             description=fields["description"],
             derived_type=fields["derived_type"],
+            properties=fields["properties"],
         )
         await store.replace_note_chunks(
             note_row=note_row,
@@ -1060,10 +1073,10 @@ async def reindex_kb(
     longer exists are invisible to the diff and left for the offline frontmatter
     audit (§11 migration-hygiene gate).
 
-    A KB indexed before ``derived_type`` existed gets one extra step on its next
-    run, also when its HEAD is already covered: the files of its learnings are
-    read and the types their tags or folders name are stored
-    (:func:`_derive_indexed_types`). Nothing is embedded for it.
+    A KB indexed before the header had a column of its own gets one extra step
+    on its next run, also when its HEAD is already covered: its files are read
+    once and what their headers say is stored (:func:`_read_indexed_headers`).
+    Nothing is embedded for it.
 
     Runs are serialized per KB (see :func:`kb_index_lock`); distinct KBs proceed
     concurrently.
@@ -1161,12 +1174,12 @@ async def _reindex_kb_unlocked(
 
     embedding_stamp = embedding_version_for_service(embedding_service)
     current_version = reindex_pipeline_version(embedding_stamp, root_path)
-    types_derived = wm is not None and wm.types_derived_at is not None
+    headers_read = wm is not None and wm.headers_read_at is not None
     if (
         wm is not None
         and wm.indexed_commit == head
         and wm.pipeline_version == current_version
-        and types_derived
+        and headers_read
         and not force_full
     ):
         await _set_reindex_status(
@@ -1272,7 +1285,7 @@ async def _reindex_kb_unlocked(
                 full=full,
                 plan_full=plan_full,
                 previous_indexed_commit=previous_indexed_commit,
-                types_derived=types_derived,
+                headers_read=headers_read,
             )
     except Exception as exc:
         detail = str(exc)[-2000:] or "Git snapshot failed"
@@ -1296,28 +1309,32 @@ async def _reindex_kb_unlocked(
         )
 
 
-async def _derive_indexed_types(
+async def _read_indexed_headers(
     *,
     snapshot: Any,
     store: Any,
+    embedding_service: Any,
+    embedding_stamp: str,
     kb_id: uuid.UUID,
     current_map: Dict[str, str],
     indexed_now: Set[str],
 ) -> None:
-    """Give the notes that are already indexed their derived type, once per KB.
+    """Store what the headers of already indexed notes say, once per KB.
 
-    ``knowledge_index.derived_type`` came later than most rows, and a row says
-    ``learning`` both for a file that says so and for one that names no type.
-    Only the file tells them apart, so the files of the learnings are read and
-    parsed; nothing is embedded, and no other column changes. The notes this run
-    has just indexed (``indexed_now``) have their type, and rows whose file
-    changed get it from the diff that indexes them again.
+    ``knowledge_index.properties`` came later than most rows, and only the file
+    has a header in full. So every file is read once and parsed: its
+    properties, title, derived type, and a date the row lacks. Nothing is
+    embedded, except for the rare file whose header earlier versions did not
+    recognise (Windows line ends, a byte order mark): there the header stands
+    in the indexed text, and the note is indexed again. The notes this run has
+    just indexed (``indexed_now``) have everything, and rows whose file changed
+    get it from the diff that indexes them again.
 
     Safe to stop and to repeat: every batch is stored on its own, a row that
-    has its type is no candidate any more, and the KB is only marked as done
-    when every file could be read. Until then the next sweep goes on.
+    has its properties is no candidate any more, and the KB is only marked as
+    done when every file could be read. Until then the next sweep goes on.
     """
-    rows = await store.list_learnings_without_derived_type(kb_id)
+    rows = await store.list_notes_without_properties(kb_id)
     candidates = {
         path: sha
         for path, sha in rows.items()
@@ -1327,21 +1344,21 @@ async def _derive_indexed_types(
     if prefetch is not None and len(candidates) >= _ARCHIVE_PREFETCH_THRESHOLD:
         await prefetch()
 
-    def file_type(path: str, text: str) -> Optional[str]:
+    def read_header(path: str, text: str) -> Optional[Dict[str, Any]]:
         try:
             fm, body = parse_note_md(text)
         except ValueError:
             return None
-        return note_fields(path, fm, body)["derived_type"]
+        return note_fields(path, fm, body)
 
     unread = 0
-    batch: List[Tuple[str, str, str]] = []
-    stored: Counter[str] = Counter()
+    batch: List[Dict[str, Any]] = []
+    derived: Counter[str] = Counter()
 
     async def store_batch() -> None:
         if batch:
-            await store.set_derived_types(kb_id, list(batch))
-            stored.update(derived for _path, _sha, derived in batch)
+            await store.store_headers(kb_id, list(batch))
+            derived.update(h["derived_type"] for h in batch if h["derived_type"])
             batch.clear()
 
     for path, sha in sorted(candidates.items()):
@@ -1349,31 +1366,42 @@ async def _derive_indexed_types(
         if text is None:
             unread += 1
             continue
-        derived = await asyncio.to_thread(file_type, path, text)
-        if derived is not None:
-            batch.append((path, sha, derived))
-        if len(batch) >= _DERIVED_TYPE_BATCH:
+        if split_note(text).has_header and not text.startswith("---\n"):
+            await index_single_note(
+                store=store,
+                embedding_service=embedding_service,
+                kb_id=kb_id,
+                path=path,
+                text=text,
+                blob_sha=sha,
+                embedding_stamp=embedding_stamp,
+            )
+            continue
+        fields = await asyncio.to_thread(read_header, path, text)
+        if fields is not None:
+            batch.append({**fields, "path": path, "blob_sha": sha})
+        if len(batch) >= _HEADER_BATCH:
             await store_batch()
     await store_batch()
 
     if unread:
         logger.warning(
-            "kb_reindex[%s]: %d file(s) could not be read for their type; "
+            "kb_reindex[%s]: %d file(s) could not be read for their header; "
             "the next sweep tries them again",
             kb_id,
             unread,
         )
     else:
-        await store.mark_types_derived(kb_id)
+        await store.mark_headers_read(kb_id)
     if candidates:
         logger.info(
-            "kb_reindex[%s]: %d of %d indexed learning(s) name no type in their "
-            "file and are now shown with the one from their tag or folder (%s); "
-            "the backlog and lifetimes still count them as learnings",
+            "kb_reindex[%s]: read the headers of %d indexed note(s); %d name no "
+            "type and are shown with the one from their tag or folder (%s), "
+            "while the backlog and lifetimes count them as learnings",
             kb_id,
-            sum(stored.values()),
-            len(candidates),
-            ", ".join(f"{name} {n}" for name, n in stored.most_common()) or "none",
+            len(candidates) - unread,
+            sum(derived.values()),
+            ", ".join(f"{name} {n}" for name, n in derived.most_common()) or "none",
         )
 
 
@@ -1392,7 +1420,7 @@ async def _reindex_snapshot(
     full: bool,
     previous_indexed_commit: Optional[str],
     plan_full: Optional[bool] = None,
-    types_derived: bool = True,
+    headers_read: bool = True,
 ) -> Dict[str, Any]:
     """Index one immutable source snapshot, which owns all blob reads.
 
@@ -1591,18 +1619,20 @@ async def _reindex_snapshot(
 
     # Non-fatal like the orphan pass: a label must not fail the reindex. The
     # watermark row this marks exists by now.
-    if not types_derived:
+    if not headers_read:
         try:
-            await _derive_indexed_types(
+            await _read_indexed_headers(
                 snapshot=snapshot,
                 store=store,
+                embedding_service=embedding_service,
+                embedding_stamp=embedding_stamp,
                 kb_id=kb_id,
                 current_map=current_map,
                 indexed_now=indexed_now,
             )
         except Exception as exc:
             logger.warning(
-                "kb_reindex[%s]: deriving note types stopped (%r); the next sweep "
+                "kb_reindex[%s]: reading the headers stopped (%r); the next sweep "
                 "goes on",
                 kb_id,
                 exc,

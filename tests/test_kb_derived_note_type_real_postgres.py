@@ -10,6 +10,7 @@ reindexer and the real readers.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -138,13 +139,15 @@ class Vault:
         assert result["errors"] == 0, result
         return result
 
-    async def forget_types(self):
-        """The index as it was before the column existed."""
+    async def forget_headers(self):
+        """The index as it was before it kept what a header says."""
         await self.pool.execute(
-            "UPDATE knowledge_index SET derived_type = NULL WHERE kb_id = $1", self.kb
+            "UPDATE knowledge_index SET derived_type = NULL, properties = NULL "
+            "WHERE kb_id = $1",
+            self.kb,
         )
         await self.pool.execute(
-            "UPDATE kb_index_watermark SET types_derived_at = NULL WHERE kb_id = $1",
+            "UPDATE kb_index_watermark SET headers_read_at = NULL WHERE kb_id = $1",
             self.kb,
         )
 
@@ -272,7 +275,7 @@ async def test_a_hand_kept_vault_is_no_backlog_and_never_expires(pool):
     assert ticket["note_type"] == "learning"
 
     # And it is exactly what it saw before there were derived types.
-    await vault.forget_types()
+    await vault.forget_headers()
     assert await vault.work_and_lifetimes() == work
 
 
@@ -312,24 +315,24 @@ async def test_notes_indexed_before_get_their_type_once_and_without_embedding(
     expected = await vault.types()
     assert expected["i-0"] == ("learning", "issue")
     assert expected["says-learning"] == ("learning", None)
-    await vault.forget_types()
+    await vault.forget_headers()
     stamps = "SELECT note_id, modified_at, embedding_version, blob_sha FROM "
     stamps += "knowledge_index WHERE kb_id = $1 ORDER BY note_id"
     before = await pool.fetch(stamps, vault.kb)
 
     # The first run stops half-way. It fails nothing, and the next one goes on.
-    store_types = vault.store.set_derived_types
+    store_headers = vault.store.store_headers
     calls = []
 
     async def second_batch_fails(kb_id, batch):
         calls.append(len(batch))
         if len(calls) == 2:
             raise TimeoutError
-        await store_types(kb_id, batch)
+        await store_headers(kb_id, batch)
 
-    with patch.object(vault.store, "set_derived_types", second_batch_fails):
+    with patch.object(vault.store, "store_headers", second_batch_fails):
         assert (await vault.reindex())["status"] == "completed"
-    assert calls == [200, 30]
+    assert calls == [200, 31]
     assert sum(derived == "issue" for _, derived in (await vault.types()).values()) == (
         200
     )
@@ -338,7 +341,7 @@ async def test_notes_indexed_before_get_their_type_once_and_without_embedding(
     assert (await vault.reindex())["status"] == "completed"
     assert await vault.types() == expected
     assert (vault.embedded, vault.reads) == (0, 31)
-    assert "30 of 31 indexed learning(s) name no type" in caplog.text
+    assert "headers of 31 indexed note(s); 30 name no type" in caplog.text
     assert await pool.fetch(stamps, vault.kb) == before
 
     # Done: later sweeps do not open the repository, and a full rebuild agrees.
@@ -346,6 +349,77 @@ async def test_notes_indexed_before_get_their_type_once_and_without_embedding(
     assert vault.reads == 0
     await vault.reindex(force_full=True)
     assert await vault.types() == expected
+
+
+@pytest.mark.asyncio
+async def test_an_indexed_vault_gets_its_headers_once(pool):
+    """Titles, dates and the fields nobody knew, for notes written long ago."""
+    planner = (
+        "---\ntitle: Water the plants\nstatus: proposal\ntime: 18:30\n"
+        "updated: 2026-12-20\ndate: 2026-12-01\nx-planner: {color: red}\n---\n"
+        "# Another heading\n"
+    )
+    windows = "---\r\nid: from-windows\r\ndue: 2027-06-12\r\n---\r\n# W\r\n"
+    vault = Vault(
+        pool,
+        {
+            "knowledge/plants.md": planner,
+            "knowledge/plain.md": "# Plain\n",
+            "knowledge/windows.md": windows,
+            "knowledge/large.md": f"---\nnote: {'x' * 70_000}\n---\n# Large\n",
+        },
+    )
+    await vault.reindex()
+    query = (
+        "SELECT note_id, title, status, created_at, modified_at, "
+        "properties::text AS properties, blob_sha "
+        "FROM knowledge_index WHERE kb_id = $1 ORDER BY note_id"
+    )
+    fresh = await pool.fetch(query, vault.kb)
+    rows = {r["note_id"]: dict(r) for r in fresh}
+    assert set(rows) == {"from-windows", "large", "plain", "plants"}
+    plants = rows["plants"]
+    assert (plants["title"], plants["status"]) == ("Water the plants", "active")
+    assert plants["modified_at"] == datetime(2026, 12, 20, tzinfo=timezone.utc)
+    assert plants["created_at"] == datetime(2026, 12, 1, tzinfo=timezone.utc)
+    assert json.loads(plants["properties"]) == {
+        "title": "Water the plants",
+        "status": "proposal",
+        "time": "18:30",
+        "updated": "2026-12-20",
+        "date": "2026-12-01",
+        "x-planner": {"color": "red"},
+    }
+    assert rows["plain"]["properties"] == "{}"
+    assert rows["large"]["properties"] is None
+
+    # As an older version left it: no fields, the heading as the title, and the
+    # Windows header taken for text.
+    await vault.forget_headers()
+    await pool.execute(
+        "UPDATE knowledge_index SET title = 'Another heading', created_at = NULL, "
+        "modified_at = NULL WHERE kb_id = $1 AND note_id = 'plants'",
+        vault.kb,
+    )
+    await pool.execute(
+        "UPDATE knowledge_index SET note_id = 'windows', content = $2 "
+        "WHERE kb_id = $1 AND note_id = 'from-windows'",
+        vault.kb,
+        windows,
+    )
+    assert (await vault.reindex())["upserted"] == 0
+    assert vault.embedded == 1
+    assert await pool.fetch(query, vault.kb) == fresh
+    assert (await vault.reindex())["status"] == "up-to-date"
+
+    listed = await vault.store.list_notes(vault.kb, properties={"due": "2027-06-12"})
+    assert [n["id"] for n in listed] == ["from-windows"]
+    listed = await vault.store.list_notes(
+        vault.kb, properties={"status": "proposal", "time": "18:30"}
+    )
+    assert [n["id"] for n in listed] == ["plants"]
+    note = await vault.store.get_note_by_slug(vault.kb, "plants")
+    assert note["properties"]["x-planner"] == {"color": "red"}
 
 
 @pytest.mark.asyncio

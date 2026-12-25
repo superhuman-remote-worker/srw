@@ -1224,11 +1224,20 @@ def _repo_db(**roles):
     return db
 
 
-# What the vault holds in the tests below, as the forge lists it.
-_VAULT_TREE = [
-    {"path": f"knowledge/{note}.md", "type": "blob", "sha": f"sha-{note}"}
-    for note in ("feature-x", "decision-verdict-1")
-]
+def _tree_of(gitea):
+    """The vault's file list, with the blob id of what ``gitea`` reads."""
+    import hashlib
+    from unittest.mock import AsyncMock
+
+    async def list_tree(_repo, _branch):
+        data = (gitea.get_file_content.return_value or "").encode()
+        sha = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # noqa: S324
+        return [
+            {"path": f"knowledge/{note}.md", "type": "blob", "sha": sha}
+            for note in ("feature-x", "decision-verdict-1")
+        ]
+
+    return AsyncMock(side_effect=list_tree)
 
 
 class TestCloseBacklogTicket:
@@ -1283,7 +1292,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
+        gitea.list_tree = _tree_of(gitea)
         permits = 0
 
         async def authority_check():
@@ -1334,7 +1343,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
+        gitea.list_tree = _tree_of(gitea)
 
         ok = await close_backlog_ticket(
             vector_db,
@@ -1450,7 +1459,7 @@ class TestCloseBacklogTicket:
         gitea.get_file_content = AsyncMock(return_value=None)
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
+        gitea.list_tree = _tree_of(gitea)
 
         with caplog.at_level(
             logging.INFO, logger="orchestrator.services.project_backlog"
@@ -1469,63 +1478,46 @@ class TestCloseBacklogTicket:
         conn.execute.assert_not_awaited()
         assert any("canonical close refused" in r.message for r in caplog.records)
 
-    def test_no_status_line_gains_one(self):
-        """A note that predates the status field (or never had one) must gain
-        exactly one status line, not be left untouched and not gain a
-        duplicate on a second close."""
-        from orchestrator.services.project_backlog import (
-            _REWRITTEN,
-            _rewrite_status,
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            # A note that never had a status gains exactly one line.
+            (
+                "---\nid: feature-x\ntype: feature\n---\n# T\nbody\n",
+                "---\nid: feature-x\ntype: feature\nstatus: resolved\n---\n# T\nbody\n",
+            ),
+            # A note without a header gains one, and its text stays.
+            ("# T\n\nbody\n", "---\nstatus: resolved\n---\n# T\n\nbody\n"),
+            # Odd spacing, blank lines and the body survive untouched.
+            (
+                "---\nid: feature-x\nstatus:   active   \ntags: [a, b]\n\n"
+                "priority: high\n---\n# T\n\n  - indented,  double  spaces\n",
+                "---\nid: feature-x\nstatus:   resolved   \ntags: [a, b]\n\n"
+                "priority: high\n---\n# T\n\n  - indented,  double  spaces\n",
+            ),
+        ],
+    )
+    async def test_the_file_is_identical_except_for_its_status(self, before, after):
+        import base64
+        from unittest.mock import AsyncMock, MagicMock
+
+        from orchestrator.services.project_backlog import close_backlog_ticket
+
+        gitea = MagicMock()
+        gitea.get_file_content = AsyncMock(return_value=before)
+        gitea.change_files = AsyncMock(return_value=True)
+        gitea.list_tree = _tree_of(gitea)
+        await close_backlog_ticket(
+            MagicMock(),
+            gitea,
+            "68137e29-6b1f-4f1b-a0c1-4e6dc2be3f9a",
+            "feature-x",
+            "resolved",
+            postgres_db=_repo_db(),
         )
-
-        original = "---\nid: feature-x\ntype: feature\n---\n# T\nbody\n"
-        updated, outcome = _rewrite_status(original, "resolved")
-
-        assert outcome == _REWRITTEN  # inserting a line is a real write
-        assert updated.count("status:") == 1
-        assert "status: resolved" in updated
-        assert "id: feature-x" in updated
-        assert "type: feature" in updated
-        assert updated.endswith("# T\nbody\n")
-
-    def test_surrounding_document_is_byte_identical_except_status_line(self):
-        """_rewrite_status is deliberately a line rewrite, not a YAML
-        round-trip (its own docstring) -- reserializing would reformat every
-        note a human ever wrote. Prove every other line, including odd
-        spacing, blank lines, and the body, survives untouched."""
-        from orchestrator.services.project_backlog import (
-            _REWRITTEN,
-            _rewrite_status,
-        )
-
-        original = (
-            "---\n"
-            "id: feature-x\n"
-            "type: feature\n"
-            "status:   active   \n"  # deliberately odd spacing
-            "tags: [a, b]\n"
-            "\n"
-            "priority: high\n"
-            "---\n"
-            "# A Title\n"
-            "\n"
-            "Some body text with  double  spaces and a trailing note.\n"
-            "  - indented bullet\n"
-        )
-        updated, outcome = _rewrite_status(original, "resolved")
-
-        assert outcome == _REWRITTEN
-        orig_lines = original.splitlines()
-        new_lines = updated.splitlines()
-        assert len(orig_lines) == len(new_lines)  # no lines added or removed
-
-        diffs = [
-            (i, o, n) for i, (o, n) in enumerate(zip(orig_lines, new_lines)) if o != n
-        ]
-        assert len(diffs) == 1
-        _, old_line, new_line = diffs[0]
-        assert old_line.startswith("status:")
-        assert new_line == "status: resolved"
+        (written,) = gitea.change_files.await_args.args[2]
+        assert base64.b64decode(written["content_b64"]).decode() == after
 
     @pytest.mark.asyncio
     async def test_index_update_matching_zero_rows_is_logged_not_silent(self, caplog):
@@ -1559,7 +1551,7 @@ class TestCloseBacklogTicket:
             return_value="---\nid: decision-verdict-1\ntype: decision\nstatus: active\n---\n# T\n"
         )
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
+        gitea.list_tree = _tree_of(gitea)
 
         with caplog.at_level(
             logging.WARNING, logger="orchestrator.services.project_backlog"
@@ -1605,7 +1597,7 @@ class TestCloseBacklogTicket:
             return_value="---\nid: issue-real-ticket\ntype: issue\nstatus: active\n---\n# T\n"
         )
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
+        gitea.list_tree = _tree_of(gitea)
 
         with caplog.at_level(
             logging.WARNING, logger="orchestrator.services.project_backlog"
@@ -1623,96 +1615,10 @@ class TestCloseBacklogTicket:
         conn.fetchval.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_frontmatter_less_file_reports_failure_not_success(self):
-        """M5: a byte-identical no-op write (no frontmatter block to carry a
-        status line at all) must not report success -- the pre-fix code
-        called create_or_update_file regardless of whether anything in the
-        file actually changed and trusted its truthy return."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from orchestrator.services.project_backlog import close_backlog_ticket
-
-        conn = MagicMock()
-        conn.execute = AsyncMock(return_value="UPDATE 1")
-
-        class _CM:
-            async def __aenter__(self):
-                return conn
-
-            async def __aexit__(self, *a):
-                return False
-
-        vector_db = MagicMock()
-        vector_db.acquire = MagicMock(return_value=_CM())
-
-        gitea = MagicMock()
-        # No frontmatter block -- _rewrite_status is a byte-identical passthrough.
-        gitea.get_file_content = AsyncMock(return_value="# Just a heading\n\nbody\n")
-        gitea.create_or_update_file = AsyncMock(return_value=True)
-        gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
-
-        ok = await close_backlog_ticket(
-            vector_db,
-            gitea,
-            "68137e29-6b1f-4f1b-a0c1-4e6dc2be3f9a",
-            "feature-x",
-            "resolved",
-            postgres_db=_repo_db(),
-        )
-
-        assert ok is False
-        gitea.create_or_update_file.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_frontmatter_less_no_op_is_logged(self, caplog):
-        """The skip in the test above must be visible, not silent either."""
-        import logging
-        from unittest.mock import AsyncMock, MagicMock
-
-        from orchestrator.services.project_backlog import close_backlog_ticket
-
-        conn = MagicMock()
-        conn.execute = AsyncMock(return_value="UPDATE 1")
-
-        class _CM:
-            async def __aenter__(self):
-                return conn
-
-            async def __aexit__(self, *a):
-                return False
-
-        vector_db = MagicMock()
-        vector_db.acquire = MagicMock(return_value=_CM())
-
-        gitea = MagicMock()
-        gitea.get_file_content = AsyncMock(return_value="# Just a heading\n\nbody\n")
-        gitea.create_or_update_file = AsyncMock(return_value=True)
-        gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
-
-        with caplog.at_level(
-            logging.WARNING, logger="orchestrator.services.project_backlog"
-        ):
-            await close_backlog_ticket(
-                vector_db,
-                gitea,
-                "68137e29-6b1f-4f1b-a0c1-4e6dc2be3f9a",
-                "feature-x",
-                "resolved",
-                postgres_db=_repo_db(),
-            )
-        assert any("malformed-frontmatter" in r.getMessage() for r in caplog.records)
-
-    @pytest.mark.asyncio
     async def test_unterminated_frontmatter_reports_failure_and_warns(self, caplog):
-        """The second of _rewrite_status's three byte-identical returns: a
-        `---` opener with no closing `---`. It has a status line, and that
-        line is NOT at the target -- but there is no parseable frontmatter
-        block to rewrite it inside, so this stays a genuine no-op: warn, no
-        write, False. Only the missing-frontmatter case was covered before,
-        which is how these three came to be conflated
-        (knowledge-history/done/backlog_close_mislabels_idempotent_reclose.md)."""
+        """A `---` opener with no closing `---`: there is no header to change,
+        and a second one on top would bury what stands in the broken one. So:
+        warn, no write, False."""
         import logging
         from unittest.mock import AsyncMock, MagicMock
 
@@ -1737,7 +1643,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
+        gitea.list_tree = _tree_of(gitea)
 
         with caplog.at_level(
             logging.WARNING, logger="orchestrator.services.project_backlog"
@@ -1788,7 +1694,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
+        gitea.list_tree = _tree_of(gitea)
 
         ok = await close_backlog_ticket(
             vector_db,
@@ -1836,13 +1742,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
-        # The metadata write finds the note's file in the tree first.
-        gitea.list_tree = AsyncMock(
-            return_value=[
-                {"path": "knowledge/feature-x.md", "type": "blob", "sha": "abc"}
-            ]
-        )
+        gitea.list_tree = _tree_of(gitea)
 
         with caplog.at_level(
             logging.DEBUG, logger="orchestrator.services.project_backlog"
@@ -1898,7 +1798,7 @@ class TestCloseBacklogTicketRepoResolution:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = AsyncMock(return_value=_VAULT_TREE)
+        gitea.list_tree = _tree_of(gitea)
         return vector_db, gitea, conn
 
     async def _close(self, postgres_db):
@@ -1960,16 +1860,10 @@ class TestCloseBacklogTicketRepoResolution:
         db.get_native_project_kb_datasource_ref = AsyncMock(
             return_value={"id": datasource_id, "config": {"root_path": "knowledge"}}
         )
+        text = "---\nid: feature-x\ntype: feature\nstatus: active\n---\n# T\n"
         github = MagicMock()
-        github.list_tree = AsyncMock(
-            return_value=[
-                {
-                    "path": "knowledge/feature-x.md",
-                    "type": "blob",
-                    "sha": "existing-blob",
-                }
-            ]
-        )
+        github.get_file_content.return_value = text
+        github.list_tree = _tree_of(github)
         github.change_files = AsyncMock(return_value=True)
 
         class Source:
@@ -1980,11 +1874,7 @@ class TestCloseBacklogTicketRepoResolution:
             async def snapshot(self, ref):
                 assert ref == "head-sha"
                 snapshot = MagicMock()
-                snapshot.get_file = AsyncMock(
-                    return_value=(
-                        "---\nid: feature-x\ntype: feature\nstatus: active\n---\n# T\n"
-                    )
-                )
+                snapshot.get_file = AsyncMock(return_value=text)
                 yield snapshot
 
         with (
@@ -2018,7 +1908,7 @@ class TestCloseBacklogTicketRepoResolution:
         assert (repo, branch) == ("design-vault", "vault/main")
         assert files[0]["path"] == "knowledge/feature-x.md"
         assert files[0]["operation"] == "update"
-        assert files[0]["sha"] == "existing-blob"
+        assert files[0]["sha"] == (await github.list_tree("", ""))[0]["sha"]
 
     @pytest.mark.asyncio
     async def test_repo_less_project_fails_closed_before_index_mutation(self, caplog):

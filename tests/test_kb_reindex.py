@@ -99,7 +99,7 @@ def _make_deps(
     store.upsert_kb_note.return_value = uuid.uuid4()
     store.replace_note_chunks.return_value = 1
     store.delete_kb_note.return_value = True
-    store.list_learnings_without_derived_type.return_value = {}
+    store.list_notes_without_properties.return_value = {}
 
     svc = MagicMock()
     svc.model = "qwen3-embedding-8b"
@@ -738,7 +738,7 @@ class TestDerivedNoteType:
         )
 
     def _indexed_before(self, contents):
-        """A KB at HEAD whose rows are older than the derived type."""
+        """A KB at HEAD whose rows are older than the column for the header."""
         shas = {path: f"sha-{n}" for n, path in enumerate(contents)}
         gitea, store, svc = _make_deps(
             watermark=KbWatermark(
@@ -748,7 +748,7 @@ class TestDerivedNoteType:
             indexed=shas,
             contents=contents,
         )
-        store.list_learnings_without_derived_type.return_value = dict(shas)
+        store.list_notes_without_properties.return_value = dict(shas)
         return gitea, store, svc
 
     @pytest.mark.asyncio
@@ -766,13 +766,16 @@ class TestDerivedNoteType:
         assert (result["status"], result["upserted"]) == ("completed", 0)
         svc.embed_batch.assert_not_awaited()
         store.upsert_kb_note.assert_not_awaited()
-        (call,) = store.set_derived_types.await_args_list
-        assert call.args[1] == [
+        (call,) = store.store_headers.await_args_list
+        stored = [(h["path"], h["blob_sha"], h["derived_type"]) for h in call.args[1]]
+        assert stored == [
             ("knowledge/c.md", "sha-2", "plan"),
             ("knowledge/issues/a.md", "sha-0", "issue"),
+            ("knowledge/issues/b.md", "sha-1", None),
         ]
-        store.mark_types_derived.assert_awaited_once()
-        assert "2 of 3 indexed learning(s) name no type" in caplog.text
+        assert call.args[1][0]["properties"] == {"tags": ["plan"]}
+        store.mark_headers_read.assert_awaited_once()
+        assert "headers of 3 indexed note(s); 2 name no type" in caplog.text
         assert "plan 1, issue 1" in caplog.text or "issue 1, plan 1" in caplog.text
 
     @pytest.mark.asyncio
@@ -780,13 +783,13 @@ class TestDerivedNoteType:
         gitea, store, svc = self._indexed_before(
             {"knowledge/issues/a.md": "# A\n\nBody\n"}
         )
-        store.list_learnings_without_derived_type.return_value = {
+        store.list_notes_without_properties.return_value = {
             "knowledge/issues/a.md": "an-older-blob",
             "knowledge/issues/gone.md": "sha-9",
         }
         await self._run(gitea=gitea, store=store, svc=svc)
-        store.set_derived_types.assert_not_awaited()
-        store.mark_types_derived.assert_awaited_once()
+        store.store_headers.assert_not_awaited()
+        store.mark_headers_read.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_an_unreadable_file_keeps_the_kb_open_for_the_next_sweep(self):
@@ -795,16 +798,16 @@ class TestDerivedNoteType:
         )
         result = await self._run(gitea=gitea, store=store, svc=svc)
         assert result["errors"] == 0
-        store.set_derived_types.assert_awaited_once()
-        store.mark_types_derived.assert_not_awaited()
+        store.store_headers.assert_awaited_once()
+        store.mark_headers_read.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_failure_does_not_fail_the_reindex(self):
         gitea, store, svc = self._indexed_before({"knowledge/issues/a.md": "# A\n"})
-        store.set_derived_types.side_effect = TimeoutError()
+        store.store_headers.side_effect = TimeoutError()
         result = await self._run(gitea=gitea, store=store, svc=svc)
         assert (result["status"], result["errors"]) == ("completed", 0)
-        store.mark_types_derived.assert_not_awaited()
+        store.mark_headers_read.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_new_kb_reads_no_file_twice(self):
@@ -813,14 +816,14 @@ class TestDerivedNoteType:
             tree=[{"path": "knowledge/issues/a.md", "type": "blob", "sha": "s"}],
             contents={"knowledge/issues/a.md": "# A\n\nBody\n"},
         )
-        store.list_learnings_without_derived_type.return_value = {
+        store.list_notes_without_properties.return_value = {
             "knowledge/issues/a.md": "s"
         }
         await self._run(gitea=gitea, store=store, svc=svc)
         written = store.upsert_kb_note.await_args.kwargs
         assert (written["note_type"], written["derived_type"]) == ("learning", "issue")
         assert gitea.get_file_content.await_count == 1
-        store.mark_types_derived.assert_awaited_once()
+        store.mark_headers_read.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_the_embedded_text_keeps_the_files_type(self):
@@ -924,7 +927,7 @@ class TestReindexKbShortCircuits:
             kb_id=kb,
             indexed_commit="headsha",
             pipeline_version=CURRENT_VERSION,
-            types_derived_at=datetime.now(timezone.utc),
+            headers_read_at=datetime.now(timezone.utc),
         )
         gitea, store, svc = _make_deps(head="headsha", watermark=wm)
         result = await reindex_kb(

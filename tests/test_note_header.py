@@ -321,6 +321,10 @@ class TestANoteWithoutAHeader:
         marked = edit_header("\ufeff" + text, set={"status": "done"})
         assert marked.startswith("\ufeff---") and marked.count("\ufeff") == 1
 
+    def test_a_header_that_is_not_closed_is_not_buried_under_another(self):
+        with pytest.raises(HeaderError):
+            edit_header("---\nid: a\n# T\n", set={"status": "done"})
+
     def test_nothing_to_say_means_no_header(self):
         assert edit_header("# T\n", remove=["a"], tags_remove=["b"]) == "# T\n"
 
