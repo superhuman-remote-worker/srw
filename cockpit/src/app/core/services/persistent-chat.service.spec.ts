@@ -9941,6 +9941,33 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     expect(ctx.service.threadStatus()).toBe('active');
   });
 
+  it.each([
+    [503, 'vm_check_failed', false],
+    [409, 'session_vm_is_starting', false],
+    [409, 'session_vm_did_not_start', false],
+    [409, 'session_vm_start_needs_help', false],
+    [409, 'vm_stop_needs_help', false],
+    // The session is ending all the same, or may be.
+    [409, 'session_end_left_open', true],
+    [503, undefined, true],
+    [500, undefined, true],
+  ])('/done keeps "Ending session..." only if the End may have begun (%s %s)', async (status, code, stays) => {
+    const ctx = createService();
+    ctx.mockHttp.get.mockImplementation(sessionGetWithMeta(() => ({ execution_lane: 'pinned' })));
+    await ctx.service.connect('thread-pinned-refused');
+    fireSseOpen(ctx.sseInstances[0]);
+    const detail = code ? { code, message: 'Refused.' } : 'The runtime did not answer.';
+    ctx.mockHttp.delete.mockReturnValue(throwError(() => ({ status, error: { detail } })));
+
+    await ctx.service.sendMessage('/done');
+
+    await vi.waitFor(() => expect(ctx.service.error()).not.toBeNull());
+    const said = ctx.service
+      .turns()
+      .filter((t: any) => t.kind === 'system' && t.content === 'Ending session...');
+    expect(said).toHaveLength(stays ? 1 : 0);
+  });
+
   it('keeps a stateless session live when the fenced End had not started', async () => {
     const ctx = createService();
     ctx.mockHttp.get.mockImplementation(
