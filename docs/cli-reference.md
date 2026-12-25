@@ -583,13 +583,90 @@ Examples:
 
 ## srw kb
 
-List, read and search the notes of knowledge bases.
+Read, search and change the notes of knowledge bases.
 
 ```text
 A project keeps its notes in a knowledge base; others can be connected to read
 from. Name one by its name or its id.
 
-The token needs knowledge:read, or knowledge:read:ID for one knowledge base.
+The token needs knowledge:read, and knowledge:write to change notes; or
+knowledge:read:ID or knowledge:write:ID for one knowledge base.
+```
+
+## srw kb create
+
+Create a note.
+
+```text
+srw kb create KB TITLE [flags]
+```
+
+```text
+Create a note. Its id is made from the title. If a note has that id already, srw
+says so and creates nothing.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--description string` | One sentence that says what is in the note |
+| `-f, --file string` | Read the text from this file, or from standard input with - |
+| `--folder string` | Folder for the note, e.g. knowledge/recipes |
+| `--id string` | The note's id, instead of one made from the title |
+| `--message string` | Commit message |
+| `--set stringArray` | A header field of your own, NAME=VALUE; NAME= removes it; can be repeated |
+| `--status string` | active, resolved, superseded or archived |
+| `--tag stringArray` | A tag; can be repeated |
+| `--type string` | What kind of note it is, e.g. plan, decision or issue |
+
+Examples:
+
+```text
+  srw kb create Home 'Summer party' --type plan --set due=2027-06-12 -f party.md
+  echo '- [ ] Milk' | srw kb create Home Shopping --folder knowledge/lists -f -
+```
+
+## srw kb edit
+
+Change the text or the fields of a note.
+
+```text
+srw kb edit KB NOTE [flags]
+```
+
+```text
+Change a note. Everything you do not name stays as it is, and what somebody else
+changed in the meantime stays too.
+
+-f replaces the whole text. Say which version you read with --version (from
+`srw kb get KB NOTE -o json`), or --overwrite to replace whatever is there.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--all` | Replace --old everywhere |
+| `--append string` | Text for the end of the note, on a line of its own |
+| `--description string` | One sentence that says what is in the note |
+| `-f, --file string` | Replace the whole text with this file, or standard input with - |
+| `--line` | --old and --new are complete lines; an empty --new removes the line |
+| `--message string` | Commit message |
+| `--new string` | What to put in its place |
+| `--old string` | Text to replace; it must stand in the note once |
+| `--overwrite` | With -f: replace whatever text is there |
+| `--section string` | A heading: --append goes to the end of its section |
+| `--set stringArray` | A header field of your own, NAME=VALUE; NAME= removes it; can be repeated |
+| `--status string` | active, resolved, superseded or archived |
+| `--tag stringArray` | Add this tag; can be repeated |
+| `--title string` | New title |
+| `--type string` | What kind of note it is, e.g. plan, decision or issue |
+| `--untag stringArray` | Remove this tag; can be repeated |
+| `--version string` | Change it only if it still is this version |
+
+Examples:
+
+```text
+  srw kb edit Home shopping --old '- [ ] Milk' --new '- [x] Milk' --line
+  srw kb edit Home shopping --append '- [ ] Soap' --section Drugstore
+  srw kb edit Home shopping --status resolved --set due=
 ```
 
 ## srw kb get
@@ -640,6 +717,24 @@ Examples:
   srw kb list Home --tag family --sort title
   srw kb list Home --type plan --property 'due<=2027-01-31' --sort property.due
 ```
+
+## srw kb rm
+
+Delete a note.
+
+```text
+srw kb rm KB NOTE [flags]
+```
+
+```text
+Delete a note. On a terminal srw asks first; elsewhere it needs --yes. The text
+stays in the history of the knowledge base's repository.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--version string` | Delete it only if it still is this version |
+| `-y, --yes` | Do not ask |
 
 ## srw kb search
 

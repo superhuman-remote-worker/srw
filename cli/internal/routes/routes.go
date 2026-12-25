@@ -73,6 +73,9 @@ var (
 	KnowledgeNotes  = Route{"GET", "/api/knowledge/bases/{kb_id}/notes", "knowledge:read"}
 	KnowledgeNote   = Route{"GET", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:read"}
 	KnowledgeSearch = Route{"POST", "/api/knowledge/search", "knowledge:read"}
+	KnowledgeCreate = Route{"POST", "/api/knowledge/bases/{kb_id}/notes", "knowledge:write"}
+	KnowledgeChange = Route{"PATCH", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:write"}
+	KnowledgeDelete = Route{"DELETE", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:write"}
 
 	OfficerMemoryGet      = Route{"GET", "/api/projects/{project_id}/officers/{name}/memory", "memory:read"}
 	OfficerMemoryEdits    = Route{"POST", "/api/projects/{project_id}/officers/{name}/memory/edits", "memory:write"}
@@ -103,6 +106,7 @@ var All = []Route{
 	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile, JobRunRecord,
 	SessionList, SessionRunRecord, ProjectRunRecords,
 	KnowledgeBases, KnowledgeNotes, KnowledgeNote, KnowledgeSearch,
+	KnowledgeCreate, KnowledgeChange, KnowledgeDelete,
 	OfficerMemoryGet, OfficerMemoryEdits, MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
 	ProjectPersonalMemory, MemoryReview, MemoryReviewStatus,
 	Legion,

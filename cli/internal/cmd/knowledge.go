@@ -123,12 +123,16 @@ func (a *App) knowledgeCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:     "kb",
 		Aliases: []string{"knowledge"},
-		Short:   "List, read and search the notes of knowledge bases",
+		Short:   "Read, search and change the notes of knowledge bases",
 		Long: "A project keeps its notes in a knowledge base; others can be connected to read\n" +
 			"from. Name one by its name or its id.\n\n" +
-			"The token needs knowledge:read, or knowledge:read:ID for one knowledge base.",
+			"The token needs knowledge:read, and knowledge:write to change notes; or\n" +
+			"knowledge:read:ID or knowledge:write:ID for one knowledge base.",
 	}
-	command.AddCommand(a.knowledgeList(), a.knowledgeGet(), a.knowledgeSearch())
+	command.AddCommand(
+		a.knowledgeList(), a.knowledgeGet(), a.knowledgeSearch(),
+		a.knowledgeCreate(), a.knowledgeEdit(), a.knowledgeRemove(),
+	)
 	return command
 }
 

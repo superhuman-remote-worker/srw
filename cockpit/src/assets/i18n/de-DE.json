@@ -1984,7 +1984,7 @@
         "chatRead": "Sitzungen und ihren Nachrichtenverlauf lesen.",
         "chatWrite": "Sitzungen erstellen, Nachrichten senden, Slash-Befehle ausführen.",
         "knowledgeRead": "Wissensnotizen auflisten, lesen und durchsuchen; Quellen und Zitate lesen.",
-        "knowledgeWrite": "Status und Tags von Wissensnotizen ändern, Notizen löschen, Index neu aufbauen.",
+        "knowledgeWrite": "Wissensnotizen erstellen, ändern und löschen; Index neu aufbauen.",
         "resourcesWrite": "Manifeste anwenden und löschen: die Konfiguration Ihres Kontos und der Projekte ändern, die Sie bearbeiten dürfen. Das ändert, was spätere Jobs ausführen.",
         "projectsWrite": "Zusammen mit dem Scope darüber: Ihre Projekte über Manifeste erstellen, ändern und löschen, einschließlich dessen, was der Officer eines Projekts ausgeben darf.",
         "memoryRead": "Ihre persönliche Gedächtnisnotiz und ihren Verlauf lesen.",

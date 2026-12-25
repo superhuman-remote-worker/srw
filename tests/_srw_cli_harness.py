@@ -31,6 +31,8 @@ from uuid import uuid4
 import asyncpg
 import uvicorn
 
+from tests._forge_fake import ForgeFake
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI_DIR = REPO_ROOT / "cli"
 SCHEMA = REPO_ROOT / "src/orchestrator/database/schema_current.sql"
@@ -75,6 +77,7 @@ class Installation:
         self.db = None
         #: The index of the knowledge bases, in a database of its own.
         self.vector = None
+        self.forge = ForgeFake()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server: uvicorn.Server | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -126,7 +129,7 @@ class Installation:
             port = probe.getsockname()[1]
         server = uvicorn.Server(
             uvicorn.Config(
-                _application(db, vector),
+                _application(db, vector, self.forge),
                 host="127.0.0.1",
                 port=port,
                 log_level="warning",
@@ -190,7 +193,7 @@ class _NoAuditStore:
         raise AuditStoreOff()
 
 
-def _application(db, vector):
+def _application(db, vector, forge):
     from orchestrator.routers import expert_catalog as expert_catalog_routes
     from orchestrator.routers import identity as identity_routes
     from orchestrator.routers import knowledge_bases as knowledge_routes
@@ -201,7 +204,7 @@ def _application(db, vector):
     from orchestrator.security import auth, access
     from orchestrator.routers import project_officers
     from orchestrator.services.personal_memory import PersonalMemoryDependencies
-    from tests._forge_fake import ForgeFake
+    from shared.commit_turns import CommitTurns
     from unittest.mock import AsyncMock
     from orchestrator.services import knowledge_bases, knowledge_index
     from orchestrator.services import legion as legion_service
@@ -237,7 +240,6 @@ def _application(db, vector):
     legion = legion_routes.MeLegionDependencies(
         store=db, legion=legion_service.LegionDependencies(store=db)
     )
-    forge = ForgeFake()
     forge.add_repo("test-vault")
     # Without a system embedding: the search answers by words.
     knowledge = knowledge_routes.KnowledgeBasesDependencies(
@@ -255,6 +257,7 @@ def _application(db, vector):
                 tasks=KbDatasourceTaskRegistry(),
                 inject_system_kb_embedding_profile=AsyncMock(),
             ),
+            turns=CommitTurns(),
         ),
     )
     officers = project_officers.ProjectOfficersDependencies(

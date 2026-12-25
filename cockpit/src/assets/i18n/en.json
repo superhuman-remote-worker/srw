@@ -1984,7 +1984,7 @@
         "chatRead": "Read sessions and their message history.",
         "chatWrite": "Create sessions, send messages, run slash commands.",
         "knowledgeRead": "List, read and search knowledge notes; read sources and citations.",
-        "knowledgeWrite": "Change the status and tags of knowledge notes, delete notes, rebuild the index.",
+        "knowledgeWrite": "Create, change and delete knowledge notes; rebuild the index.",
         "resourcesWrite": "Apply and delete manifests: change the configuration of your account and of projects you can edit. This changes what later jobs run.",
         "projectsWrite": "With the scope above: create, change and delete your projects through manifests, including what a project's officer may spend.",
         "memoryRead": "Read your personal memory note and its history.",

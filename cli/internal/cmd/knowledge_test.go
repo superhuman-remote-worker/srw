@@ -168,3 +168,115 @@ func TestKnowledgeSearch(t *testing.T) {
 		}
 	}
 }
+
+// writingServer answers the writing routes and records method, path and body.
+func writingServer(h *harness) *[]map[string]any {
+	knowledgeServer(h)
+	sent := &[]map[string]any{}
+	answer := func(status int, extra map[string]any) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			body := map[string]any{}
+			data, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(data, &body)
+			if match := r.Header.Get("If-Match"); match != "" {
+				body["If-Match"] = match
+			}
+			*sent = append(*sent, body)
+			note := map[string]any{"id": "shopping", "path": "knowledge/shopping.md", "commit": "c", "already_applied": false}
+			for name, value := range extra {
+				note[name] = value
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			json.NewEncoder(w).Encode(note)
+		}
+	}
+	base := "/api/knowledge/bases/" + homeBase + "/notes"
+	h.routes["POST "+base] = answer(201, nil)
+	h.routes["PATCH "+base+"/shopping"] = answer(200, nil)
+	h.routes["PATCH "+base+"/done"] = answer(200, map[string]any{"already_applied": true})
+	h.routes["PATCH "+base+"/moved"] = answer(412, map[string]any{
+		"detail": map[string]any{"code": "version_changed", "message": "Somebody changed this since you read it."},
+	})
+	h.routes["DELETE "+base+"/shopping"] = answer(200, map[string]any{"deleted": true})
+	return sent
+}
+
+func TestKnowledgeCreate(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	sent := writingServer(h)
+	out, errOut, code := h.run("- [ ] Milk\n", "kb", "create", "Home", "Shopping", "-f", "-", "--type", "plan",
+		"--tag", "family", "--set", "due=2027-06-12", "--folder", "knowledge/lists")
+	if code != 0 || out != "note/shopping created (knowledge/shopping.md)\n" {
+		t.Fatalf("code %d, out %q, err %q", code, out, errOut)
+	}
+	body := (*sent)[0]
+	if key, _ := body["idempotency_key"].(string); !strings.HasPrefix(key, "srw-") {
+		t.Fatalf("a creation carries a key: %v", body)
+	}
+	delete(body, "idempotency_key")
+	want := map[string]any{
+		"title": "Shopping", "body": "- [ ] Milk\n", "type": "plan", "tags": []any{"family"},
+		"folder": "knowledge/lists", "properties": map[string]any{"due": "2027-06-12"},
+	}
+	if !reflect.DeepEqual(body, want) {
+		t.Fatalf("sent %v", body)
+	}
+}
+
+func TestKnowledgeEdit(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	sent := writingServer(h)
+	_, errOut, code := h.run("", "kb", "edit", "Home", "shopping", "--old", "- [ ] Milk", "--new", "- [x] Milk", "--line",
+		"--append", "- [ ] Soap", "--section", "Drugstore", "--untag", "old", "--set", "due=", "--status", "resolved")
+	if code != 0 {
+		t.Fatalf("code %d, err %q", code, errOut)
+	}
+	body := (*sent)[0]
+	delete(body, "idempotency_key")
+	want := map[string]any{
+		"edits":  []any{map[string]any{"old": "- [ ] Milk", "new": "- [x] Milk", "whole_line": true, "all": false}},
+		"append": "- [ ] Soap", "section": "Drugstore", "tags_remove": []any{"old"},
+		"properties": map[string]any{"due": nil}, "status": "resolved",
+	}
+	if !reflect.DeepEqual(body, want) {
+		t.Fatalf("sent %v", body)
+	}
+	if out, _, _ := h.run("", "kb", "edit", "Home", "done", "--title", "x"); !strings.Contains(out, "said so already") {
+		t.Fatalf("out %q", out)
+	}
+	if _, errOut, code := h.run("New", "kb", "edit", "Home", "moved", "-f", "-", "--version", "v1"); code != exit.Conflict || !strings.Contains(errOut, "Somebody changed") {
+		t.Fatalf("code %d, err %q", code, errOut)
+	}
+	if (*sent)[2]["version"] != "v1" || (*sent)[2]["body"] != "New" {
+		t.Fatalf("sent %v", (*sent)[2])
+	}
+	for _, args := range [][]string{
+		{"kb", "edit", "Home", "shopping"},
+		{"kb", "edit", "Home", "shopping", "--message", "only"},
+		{"kb", "edit", "Home", "shopping", "-f", "-"},
+		{"kb", "edit", "Home", "shopping", "--old", "x"},
+		{"kb", "edit", "Home", "shopping", "--line", "--title", "x"},
+		{"kb", "edit", "Home", "shopping", "--set", "due"},
+		{"kb", "edit", "Home", "shopping", "--overwrite", "--title", "x"},
+	} {
+		if _, _, code := h.run("", args...); code != exit.Usage {
+			t.Errorf("%v: code %d", args, code)
+		}
+	}
+}
+
+func TestKnowledgeRemove(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	sent := writingServer(h)
+	if _, errOut, code := h.run("", "kb", "rm", "Home", "shopping"); code != exit.Usage || !strings.Contains(errOut, "--yes") {
+		t.Fatalf("a delete asks first: code %d, err %q", code, errOut)
+	}
+	out, _, code := h.run("", "kb", "rm", "Home", "shopping", "--yes", "--version", "v1")
+	if code != 0 || out != "note/shopping deleted (knowledge/shopping.md)\n" || (*sent)[0]["If-Match"] != `"v1"` {
+		t.Fatalf("code %d, out %q, sent %v", code, out, *sent)
+	}
+}
