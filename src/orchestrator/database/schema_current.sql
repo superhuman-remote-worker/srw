@@ -27609,7 +27609,10 @@ BEGIN
         IF op.phase NOT IN ('suspended','waking','wake_held')
            OR op.stop_verified_at IS NULL OR op.thread_agent_stop_verified_at IS NULL
            OR op.thread_terminal_intent_at IS NULL
-           OR op.thread_terminal_intent_generation IS DISTINCT FROM owner_row.runtime_generation
+           -- A Delete that came before the sleep was complete was noted under the
+           -- generation that this sleep stopped.
+           OR (op.thread_terminal_intent_generation IS DISTINCT FROM owner_row.runtime_generation
+               AND op.thread_terminal_intent_generation IS DISTINCT FROM op.thread_runtime_generation)
            OR op.provision_generation IS DISTINCT FROM source.provision_generation
            OR op.vm_uid IS DISTINCT FROM source.observed_vm_uid
            OR op.pvc_uid IS DISTINCT FROM source.observed_pvc_uid

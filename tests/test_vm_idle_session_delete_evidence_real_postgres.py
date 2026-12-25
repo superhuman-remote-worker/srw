@@ -7,10 +7,12 @@ the cluster is faked. The same for Jobs: test_vm_idle_delete_evidence_real_postg
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
@@ -20,7 +22,10 @@ from orchestrator import main
 from orchestrator.application import controls
 from orchestrator.services import agent_provisioner as agent_module
 from orchestrator.services import vm_resource_thread_cleanup as thread_cleanup
-from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+from orchestrator.services.vm_idle_lifecycle import (
+    VMIdleLifecycleService,
+    VMIdleLifecycleStore,
+)
 from orchestrator.services.vm_provisioner import VMTeardownResult
 from orchestrator.services.vm_thread_network import document
 from tests import test_vm_session_end_after_idle_wake_real_postgres as wakes
@@ -658,3 +663,198 @@ async def test_with_quotas_it_needs_that_the_charge_was_given_back(
         await conn.execute("SET LOCAL session_replication_role=replica")
         await conn.execute(DAMAGE[damage])
         assert await conn.fetchval(proven, source["request_id"]) is False
+
+
+# --- a Delete that came before the sleep was complete --------------------------
+
+
+@contextlib.asynccontextmanager
+async def falling_asleep(db, setup, monkeypatch, step):
+    """The sleep of a Session stands before ``step`` until ``go_on``."""
+    current, source = await adopted_source(db, setup, monkeypatch)
+    await publish_ready(db, current["id"], source)
+    owner = VMIdleLifecycleStore if step == "complete_release" else type(db)
+    real, reached, go = getattr(owner, step), asyncio.Event(), asyncio.Event()
+
+    async def stands(self, *args, **kwargs):
+        if not reached.is_set():
+            reached.set()
+            await go.wait()
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(owner, step, stands)
+    sleep = asyncio.create_task(sleep_session(db, monkeypatch, current["id"]))
+    there = asyncio.create_task(reached.wait())
+    await asyncio.wait({sleep, there}, return_when=asyncio.FIRST_COMPLETED)
+    assert reached.is_set(), await sleep
+
+    async def go_on():
+        go.set()
+        return await sleep
+
+    try:
+        yield await db.get_thread(str(current["id"])), go_on
+    finally:
+        there.cancel()
+        sleep.cancel()
+
+
+async def hold_the_sleep(db, thread):
+    await db.execute(
+        "UPDATE vm_idle_operations SET phase='release_held',"
+        "reason='physical_stop_unproven' WHERE owner_id=$1",
+        thread["id"],
+    )
+
+
+async def deleted_before_its_sleep(db, setup, monkeypatch, *, held=False):
+    """Its VM stops just now, and a person deletes it. Then the sleep is complete."""
+    async with falling_asleep(
+        db, setup, monkeypatch, "settle_pinned_thread_retirement"
+    ) as (thread, go_on):
+        if held:
+            await hold_the_sleep(db, thread)
+        cluster = Cluster(db, monkeypatch, thread)
+        flow = controls.thread_retirement_operations(main.app.state.resources)
+        answer = await flow.end_thread_flow(
+            str(thread["id"]), dict(thread), permanent=True, force=False
+        )
+        assert answer["status"] == "ending" and cluster.disk and cluster.asked == []
+        operation = await go_on()
+    noted = await db.fetchrow(
+        "SELECT * FROM vm_idle_operations WHERE id=$1", operation["id"]
+    )
+    asleep = await db.get_thread(str(thread["id"]))
+    assert noted["phase"] == "suspended"
+    assert noted["thread_terminal_intent_generation"] == thread["runtime_generation"]
+    assert asleep["runtime_generation"] != thread["runtime_generation"]
+    return asleep, noted, cluster, flow
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True], ids=["releasing", "release_held"])
+async def test_a_delete_that_came_before_the_sleep_was_complete_is_finished(
+    db, setup, monkeypatch, held
+):
+    """In the background, also when no Session is put to sleep any more."""
+    thread, operation, cluster, flow = await deleted_before_its_sleep(
+        db, setup, monkeypatch, held=held
+    )
+    monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+    service = VMIdleLifecycleService(db, cluster, None, thread_retirement=flow)
+
+    await service.reconcile_once()
+
+    proof = await proof_of_the_deleted(db, thread)
+    assert proof["kind"] == "idle_vm_cleanup"
+    assert proof["idle_operation_id"] == str(operation["id"])
+    assert cluster.asked == [True] and not cluster.disk
+    assert await db.fetchval(
+        "SELECT closed_at IS NOT NULL FROM vm_idle_operations WHERE id=$1",
+        operation["id"],
+    )
+
+
+async def sleep_proves_the_delete(db, thread, retirement, *damage):
+    """What the row of the Session could be deleted on, with this damage."""
+    async with db.acquire() as conn:
+        looked = conn.transaction()
+        await looked.start()
+        try:
+            await conn.execute("SET LOCAL session_replication_role=replica")
+            await conn.execute(
+                "INSERT INTO thread_runtime_retirement_outcomes(thread_id,"
+                "runtime_generation,retirement_token,agent_id,runtime_attach_token,"
+                "disposition,permanent,outcome) SELECT id,runtime_generation,"
+                "runtime_retirement_token,agent_id,runtime_attach_token,'ended',true,"
+                "'deleted' FROM threads WHERE id=$1 AND runtime_retirement_token=$2",
+                thread["id"],
+                UUID(str(retirement["token"])),
+            )
+            if damage:
+                await conn.execute(*damage)
+            return await conn.fetchval(
+                "SELECT vm_thread_creation_idle_delete_evidence(t) IS NOT NULL "
+                "FROM threads t WHERE id=$1",
+                thread["id"],
+            )
+        finally:
+            await looked.rollback()
+
+
+NOT_THIS_DELETE = {
+    "of_another_generation": (
+        "UPDATE vm_idle_operations SET "
+        "thread_terminal_intent_generation=gen_random_uuid()"
+    ),
+    "not_noted": (
+        "UPDATE vm_idle_operations SET thread_terminal_intent_at=NULL,"
+        "thread_terminal_intent_generation=NULL"
+    ),
+    "an_end": (
+        "UPDATE threads SET runtime_retirement_permanent=FALSE,"
+        "runtime_retirement_external_cleanup=NULL "
+        "WHERE runtime_retirement_token IS NOT NULL"
+    ),
+    "the_sleep_is_not_complete": "UPDATE vm_idle_operations SET phase='release_held'",
+    "its_vm_may_run": (
+        "UPDATE vm_idle_operations SET stop_verified_at=NULL,stop_evidence=NULL"
+    ),
+    "its_agent_may_run": (
+        "UPDATE vm_idle_operations SET thread_agent_stop_verified_at=NULL,"
+        "thread_agent_stop_evidence=NULL"
+    ),
+    "the_sleep_was_given_back": (
+        "UPDATE vm_idle_operations SET phase='superseded',closed_at=now()"
+    ),
+    "it_woke": "UPDATE vm_idle_operations SET phase='ready',closed_at=now()",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", NOT_THIS_DELETE)
+async def test_that_delete_rests_on_exactly_this_sleep(db, setup, monkeypatch, damage):
+    thread, _operation, _cluster, _flow = await deleted_before_its_sleep(
+        db, setup, monkeypatch
+    )
+    retirement = await cleaned_retirement(db, thread, permanent=True)
+    assert await sleep_proves_the_delete(db, thread, retirement) is True
+
+    assert (
+        await sleep_proves_the_delete(db, thread, retirement, NOT_THIS_DELETE[damage])
+        is False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("since", ["woke_and_ran", "slept_again"])
+async def test_a_delete_does_not_rest_on_an_earlier_sleep(
+    db, setup, monkeypatch, since
+):
+    """The files of the time after it would go with no proof that their VM stopped."""
+    if since == "woke_and_ran":
+        thread, slept, _waking, _source, _ = await end_after_wake(
+            db, setup, monkeypatch, mode="awake"
+        )
+        # As if that sleep were still open, with a Delete noted on it.
+        damage = (
+            "UPDATE vm_idle_operations SET phase='suspended',closed_at=NULL,"
+            "thread_terminal_intent_at=now(),"
+            "thread_terminal_intent_generation=thread_runtime_generation WHERE id=$1",
+            slept["id"],
+        )
+    else:
+        thread, second, _source = await in_its_sleep(db, setup, monkeypatch, since)
+        await begin_delete(db, thread)
+        # The Delete was noted under the generation that the first sleep stopped.
+        damage = (
+            "UPDATE vm_idle_operations SET thread_terminal_intent_generation="
+            "(SELECT thread_runtime_generation FROM vm_idle_operations o "
+            "WHERE o.owner_id=$2 AND o.id<>$1) WHERE id=$1",
+            second["id"],
+            thread["id"],
+        )
+    retirement = await cleaned_retirement(db, thread, permanent=True)
+    assert await sleep_proves_the_delete(db, thread, retirement) is True
+
+    assert await sleep_proves_the_delete(db, thread, retirement, *damage) is False

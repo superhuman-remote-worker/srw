@@ -3,7 +3,7 @@
 --                given back, and VMs that were never made. Until now a Job or a
 --                Session that had slept could not be deleted. A charge whose VM
 --                never got a machine can be closed.
--- depends-on:    0615_job_expired_ide_terminal_projection.sql
+-- depends-on:    The migration that projects the end of a Job whose IDE lease expired
 -- expected:      < 5s. Function replacement only; no row backfill.
 -- locks:         Function-catalog lock only; installed row triggers remain.
 -- transactional: yes
@@ -1601,7 +1601,10 @@ BEGIN
         IF op.phase NOT IN ('suspended','waking','wake_held')
            OR op.stop_verified_at IS NULL OR op.thread_agent_stop_verified_at IS NULL
            OR op.thread_terminal_intent_at IS NULL
-           OR op.thread_terminal_intent_generation IS DISTINCT FROM owner_row.runtime_generation
+           -- A Delete that came before the sleep was complete was noted under the
+           -- generation that this sleep stopped.
+           OR (op.thread_terminal_intent_generation IS DISTINCT FROM owner_row.runtime_generation
+               AND op.thread_terminal_intent_generation IS DISTINCT FROM op.thread_runtime_generation)
            OR op.provision_generation IS DISTINCT FROM source.provision_generation
            OR op.vm_uid IS DISTINCT FROM source.observed_vm_uid
            OR op.pvc_uid IS DISTINCT FROM source.observed_pvc_uid
