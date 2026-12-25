@@ -485,6 +485,11 @@ async def test_leased_cancel_publishes_status_without_pruning_checkpoint():
             return None
         if normalized.startswith("SELECT recovery_id FROM vm_workspace_recovery_jobs"):
             return None
+        if normalized.startswith("SELECT status,context FROM jobs"):
+            return {"status": "cancelled", "context": {}}
+        if normalized.startswith("SELECT * FROM vm_idle_operations"):
+            # No VM of this Job is asleep: it has none.
+            return None
         if normalized.startswith("UPDATE jobs"):
             return {"id": UUID(JOB_ID)}
         raise AssertionError(normalized)
@@ -708,6 +713,7 @@ async def test_prepare_delete_fences_queue_before_job_and_strictly_prunes():
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
+    conn.fetchval = AsyncMock(return_value=False)
     conn.execute = AsyncMock()
     conn.fetch = AsyncMock(return_value=[])
     db = _db_with_conn(conn)
@@ -744,6 +750,7 @@ async def test_prepare_delete_prune_failure_retains_fenced_job_for_retry():
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
+    conn.fetchval = AsyncMock(return_value=False)
     conn.execute = AsyncMock()
     conn.fetch = AsyncMock(return_value=[])
     db = _db_with_conn(conn)
@@ -800,6 +807,11 @@ async def test_final_prepared_delete_removes_queue_and_job_atomically():
             # 0206 subagent children are ended before the jobs DELETE so the
             # cascade never trips the pinned delete authority on a live child.
             assert "kind = 'subagent'" in normalized
+            return "UPDATE 0"
+        if normalized.startswith("UPDATE vm_idle_operations"):
+            # Only what the review of a sleeping VM has decided. This Job has no VM.
+            assert "owner_kind='job' AND owner_id=$1" in normalized
+            assert "terminal_source_command_id IS NOT NULL" in normalized
             return "UPDATE 0"
         if normalized.startswith("DELETE FROM run_queue"):
             return "DELETE 1"
@@ -2105,6 +2117,7 @@ async def test_cancel_sql_names_control_marker_only_when_completion_flag_on():
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
     conn.fetchval = AsyncMock(return_value=False)
+    conn.fetch = AsyncMock(return_value=[])
     db = _db_with_conn(conn)
 
     assert not await db.linearize_pinned_cancel(

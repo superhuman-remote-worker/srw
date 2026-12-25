@@ -935,9 +935,14 @@ async def _approve_plain(
         connection = AsyncMock()
 
         @asynccontextmanager
+        async def transaction():
+            yield
+
+        @asynccontextmanager
         async def acquire():
             yield connection
 
+        connection.transaction = transaction
         store = MagicMock()
         store.acquire = acquire
         store.get_job_deliverable_contract = AsyncMock(return_value=None)
