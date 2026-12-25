@@ -421,10 +421,11 @@ async def test_an_answer_that_was_lost_is_made_good_by_the_next_look(
 @pytest.mark.asyncio
 @LANES
 @INSTALLATION
-@pytest.mark.parametrize("vm", ["there", "gone"])
+@pytest.mark.parametrize("vm", ["there", "gone", "gone_and_the_volume_too"])
 async def test_a_disk_that_is_being_deleted_is_waited_for(db, made, lane, lasting, vm):
     """An administrator has deleted somebody's files. While something still uses the
-    claim it stays. If that is the VM, the Delete stops it."""
+    claim it stays. If that is the VM, the Delete stops it. A claim whose DataVolume
+    is gone already gets its own mark a moment later."""
     job = await made(lane, lasting)
     if vm == "there":
         job.files_are_put_there()
@@ -438,14 +439,18 @@ async def test_a_disk_that_is_being_deleted_is_waited_for(db, made, lane, lastin
     claim = job.cluster.objects["pvc", job.claim]
     if vm == "there":
         job.cluster._delete("datavolumes", job.claim)
-    else:
+    elif vm == "gone":
         claim["metadata"]["deletionTimestamp"] = "2026-12-24T09:00:00Z"
-    assert claim["metadata"]["deletionTimestamp"] and job.disk_uid is not None
+    else:
+        job.cluster._is_owned(claim, str(uuid4()))
+    going = bool(claim["metadata"].get("deletionTimestamp"))
+    assert going is (vm != "gone_and_the_volume_too") and job.disk_uid is not None
 
-    if vm == "gone":
+    if vm != "there":
         for _ in range(2):
             assert await job.answer() == NOT_KNOWN
             assert await job.as_it_is() == before
+        claim["metadata"]["deletionTimestamp"] = "2026-12-24T09:00:00Z"
     assert all(status == 503 for status, _code in await job.deletes())
 
 

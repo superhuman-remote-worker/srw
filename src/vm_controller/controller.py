@@ -5790,7 +5790,8 @@ class VMController:
         ``rootdisk_maker_known`` False: it or its DataVolume cannot be read now.
         ``unmarked`` without a time when the claim, and so the files on it, was not
         made for this DataVolume, or has none.
-        ``rootdisk_going``: Kubernetes deletes it already.
+        ``rootdisk_going``: Kubernetes deletes it already, or is about to because its
+        DataVolume is gone.
         KubeVirt makes a disk from the template of ``vm`` without our mark. It is
         of the creation of that VM, unless KubeVirt found it and took it over.
         """
@@ -5810,7 +5811,14 @@ class VMController:
             said["rootdisk_going"] = True
         if volume is None:
             # One that names an owner goes after that. Else somebody put it there.
-            mine = said.get("rootdisk_going") or _owner_references(claim)
+            owners = _owner_references(claim)
+            if owners and all(
+                _object_value(owner, "kind") == "DataVolume"
+                and _object_value(owner, "name") == name
+                for owner in owners
+            ):
+                said["rootdisk_going"] = True
+            mine = said.get("rootdisk_going") or owners
             return said if mine else {**said, "rootdisk_made_by": "unmarked"}
         if not _claim_made_for(claim, volume):
             self._name_foreign_claim(name, claim, volume)
