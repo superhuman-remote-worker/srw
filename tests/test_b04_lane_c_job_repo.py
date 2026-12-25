@@ -31,6 +31,7 @@ from orchestrator.routers.job_repo import (
     router as job_repo_router,
 )
 from orchestrator.services import gitea as gitea_mod, job_repo_reads
+from shared.commit_turns import CommitTurns
 from tests._mounted_router import mount_router
 from tests._route_inventory import mounted_route_objects
 
@@ -246,6 +247,7 @@ class TestGetRepoFile:
             )
 
         client = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)
+        client._turns = CommitTurns()
         client._initialized = True
         client._url = "http://gitea"
         client._user = "srw"

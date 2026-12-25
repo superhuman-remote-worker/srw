@@ -408,9 +408,6 @@ class GitHubClient:
                     "message": commit["commit"]["message"],
                     "author": (commit["commit"].get("author") or {}).get("name", ""),
                     "date": (commit["commit"].get("author") or {}).get("date", ""),
-                    "committed_at": (commit["commit"].get("committer") or {}).get(
-                        "date", ""
-                    ),
                 }
                 for commit in response.json()
             ]

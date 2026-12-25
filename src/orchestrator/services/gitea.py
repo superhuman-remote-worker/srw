@@ -1713,8 +1713,8 @@ class GiteaClient:
             files: Also list the files each commit changed
 
         Returns:
-            List of commit dicts with sha, message, author, date, committed_at
-            (and files), or None on failure.
+            List of commit dicts with sha, message, author, date (with ``files``
+            also committed_at and files), or None on failure.
         """
         if not self._initialized:
             return None
@@ -1755,11 +1755,13 @@ class GiteaClient:
                     "message": c.get("commit", {}).get("message", ""),
                     "author": c.get("commit", {}).get("author", {}).get("name", ""),
                     "date": c.get("commit", {}).get("author", {}).get("date", ""),
-                    "committed_at": c.get("commit", {})
-                    .get("committer", {})
-                    .get("date", ""),
                     **(
-                        {"files": [f["filename"] for f in c.get("files") or []]}
+                        {
+                            "committed_at": c.get("commit", {})
+                            .get("committer", {})
+                            .get("date", ""),
+                            "files": [f["filename"] for f in c.get("files") or []],
+                        }
                         if files
                         else {}
                     ),

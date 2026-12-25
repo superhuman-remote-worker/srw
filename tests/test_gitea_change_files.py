@@ -8,6 +8,7 @@ import pytest
 os.environ.setdefault("VECTOR_DB_URL", "postgresql://test@localhost/test")
 
 from orchestrator.services import gitea as gitea_mod  # noqa: E402
+from shared.commit_turns import CommitTurns
 
 
 @pytest.mark.asyncio
@@ -23,6 +24,7 @@ async def test_probe_pr_merged_uses_status_code_never_body(
     status_code, misleading_body, expected
 ):
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -41,6 +43,7 @@ async def test_probe_pr_merged_uses_status_code_never_body(
 @pytest.mark.asyncio
 async def test_list_pull_requests_requests_all_states_and_normalizes_refs():
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -81,6 +84,7 @@ async def test_list_pull_requests_requests_all_states_and_normalizes_refs():
 @pytest.mark.asyncio
 async def test_change_files_posts_batch_create_payload():
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)  # bypass __init__
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -129,6 +133,7 @@ async def test_get_commits_uses_repo_commits_endpoint():
     every check. The listing endpoint is `/commits`, which accepts branches.
     """
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)  # bypass __init__
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -170,6 +175,7 @@ async def test_get_commits_uses_repo_commits_endpoint():
 def _client_with_history(commits_newest_first, page_limit=50):
     """A GiteaClient whose get_commits pages over the given history."""
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)  # bypass __init__
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -255,6 +261,7 @@ async def test_commits_between_unfound_base_returns_all_truncated():
 @pytest.mark.asyncio
 async def test_commits_between_head_listing_failure_returns_none():
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc.get_commits = AsyncMock(return_value=None)
     gc.get_branch_head_sha = AsyncMock(return_value=None)
