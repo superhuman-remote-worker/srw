@@ -310,9 +310,9 @@ async def _lines_it_helps(
         if not is_gpt_live(backup.voice.engine.get("model")):
             if (other := await gateway_line()) is not None:
                 return "start", (
-                    "Only in a talk from a page. It then begins on a line of the "
-                    "voice gateway that the automation's owner may use, for example "
-                    f"{other!r}."
+                    "Only in a talk from a page, and only if the automation's project "
+                    f"may use a line of the voice gateway too, such as {other!r}: "
+                    "the talk begins there."
                 )
         return "never", page
 

@@ -8,7 +8,7 @@ decided before there is a job (``start.py``), because a job's connectors are par
 of what it freezes. A phone call stays on the line it rang on.
 
 Which line: the first that takes the backup voice, of those the automation's owner
-may use, their own first, then by name. Its settings count for the talk (the
+may use in its project, their own first, then by name. Its settings count for the talk (the
 longest time, the end after silence), and it needs no automation of its own.
 """
 
@@ -60,7 +60,7 @@ async def other_line(
 ) -> tuple[OtherLine | None, str | None]:
     """The line this automation's talk begins on when GPT-Live cannot hold it, and
     otherwise why the first that was looked at cannot take it; ``None`` for both
-    when no backup needs one, or the owner has no line of the gateway."""
+    when no backup needs one, or the automation may use no line of the gateway."""
     if not await backup_needs_a_gateway(db):
         return None, None
     from orchestrator.services.model_grants import resolve_model_grants

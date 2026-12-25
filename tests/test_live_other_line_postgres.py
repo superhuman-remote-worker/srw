@@ -29,7 +29,7 @@ from tests.test_live_direct_postgres import (  # noqa: F401 (fixture)
     _found_in_the_database,
     direct,
 )
-from tests.test_live_sessions_postgres import _identity
+from tests.test_live_sessions_postgres import _identity, _project
 from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
     BRIEFING,
     KEY as GATEWAY_KEY,
@@ -226,6 +226,30 @@ class TestTheTalkGoesOver:
         )
         second = await over.talk(await over.start())
         assert str(second.row["connector_id"]) == rows["1 shared"]
+
+    @pytest.mark.asyncio
+    async def test_the_line_must_be_one_of_the_automations_project(self, over):
+        """A line is often kept to its own projects."""
+        elsewhere = await _project(over.db, over.owner)
+        for project in (elsewhere, over.project):
+            row = await over.db.create_datasource(
+                f"0 kept-{uuid4().hex[:8]}",
+                "gpt_live_sip",
+                config={"model": VOICE},
+                credentials={},
+                created_by=over.owner,
+                scope_mode="projects",
+                project_ids=[project],
+            )
+            await _identity(over.db, str(row["id"]))
+            await over.not_ready(over.gateway_line)
+            over.engine.create_refusal = (401, "invalid_api_key", "no")
+            answer = await over.start()
+            if project == elsewhere:
+                assert (answer.status_code, _code(answer)) == (502, "handoff_failed")
+            else:
+                talk = await over.talk(answer)
+                assert talk.lines == [str(row["id"])]
 
 
 class TestGptLiveHoldsIt:

@@ -184,8 +184,8 @@ class TestWhoMayStandThere:
         assert own["gateway"] == ("always", None)
         # A talk from a page can begin on the other line, a phone call cannot.
         assert own["openai"][0] == "start"
-        assert own["openai"][1].startswith("Only in a talk from a page. It then")
-        assert "may use, for example 'line-" in own["openai"][1]
+        assert own["openai"][1].startswith("Only in a talk from a page, and only if")
+        assert "a line of the voice gateway too, such as 'line-" in own["openai"][1]
         settings = place.app.state.resources.settings
         settings.live_audio_socket_enabled = False
         closed = (await helps(model=SECOND))["openai"]

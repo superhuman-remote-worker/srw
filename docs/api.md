@@ -733,8 +733,8 @@ talk on a line of the gateway. It is the same start and the same job, which then
 other line as its connector. For this you need
 
 - a backup voice that is not GPT-Live,
-- a line of the voice gateway that the automation's owner may use, with its connector
-  running (their own line comes first, then by name; it needs no automation), and
+- a line of the voice gateway that the automation's owner may use in its project, with its
+  connector running (their own line comes first, then by name; it needs no automation), and
 - talks from a page switched on in the gateway (`voiceGateway.audioSocket.enabled`).
 
 The settings of that line count for the talk, for example its longest time. A phone call
