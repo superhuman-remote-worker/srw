@@ -1941,6 +1941,32 @@ async def test_a_resumed_job_waits_while_the_cluster_does_not_name_its_volume(
 
 
 @pytest.mark.asyncio
+async def test_a_wait_that_a_cancel_ended_is_not_shown_after_the_next_resume(
+    db, monkeypatch, tmp_path
+):
+    """The volume was saved and deleted after the Cancel: nothing is left to wait
+    for, also while the Job is only queued. It has no repository, so no notice
+    about one takes the place of the old record."""
+    w = await ended_with_a_repository(db, monkeypatch)
+    await db.execute("UPDATE jobs SET repo_name=NULL WHERE id=$1", w.job_id)
+    await _resume(db, tmp_path, w)
+    read = w.provisioner._core_api.read_namespaced_persistent_volume_claim
+    works, read.side_effect = read.side_effect, ApiException(status=500)
+    with pytest.raises(WorkspaceVolumeInUse):
+        await w.provisioner.create_workspace(w.owner)
+    assert await what_the_page_shows(db, w) == ("waking", "last_volume_busy")
+    read.side_effect = works
+
+    assert await cancel(db, w, await controls_of(db, w)) == {"status": "cancelled"}
+    assert await service_of(db, w).save(str(w.job_id)) == "saved"
+    assert await record_of(db, w) is None and w.cluster.resources == {}
+    await _resume(db, tmp_path, w)
+
+    assert await what_the_page_shows(db, w) is None
+    assert "wait_told_at" not in (await context_of(db, w))["workspace_restore"]
+
+
+@pytest.mark.asyncio
 async def test_a_delete_during_the_save_wins(db, monkeypatch):
     w = await ended_asleep(db, monkeypatch)
     controls = await controls_of(db, w)

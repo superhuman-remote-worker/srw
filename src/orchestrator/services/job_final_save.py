@@ -50,6 +50,9 @@ from orchestrator.services.job_vm_final_save import (
     writers_digest,
 )
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
+from orchestrator.services.job_workspace_restore_record import (
+    end_wait_for_last_volume_on_conn,
+)
 from orchestrator.services.snapshot_service import (
     STORE_WRITE_PROBE_KEY,
     CaptureReport,
@@ -628,11 +631,15 @@ async def drop_final_save(
     pool: Any, *, job_id: str, pvc_uid: str | None = None, only_ended: bool = False
 ) -> bool:
     """Remove the record, or only one of the claim ``pvc_uid``: that claim is
-    gone. ``only_ended``: not when the Job goes on. False when nothing went."""
-    async with pool.acquire() as conn:
-        return await drop_final_save_on_conn(
+    gone, and no new workspace of the Job waits for it any more. ``only_ended``:
+    not when the Job goes on. False when nothing went."""
+    async with pool.acquire() as conn, conn.transaction():
+        dropped = await drop_final_save_on_conn(
             conn, job_id=job_id, pvc_uid=pvc_uid, only_ended=only_ended
         )
+        if dropped:
+            await end_wait_for_last_volume_on_conn(conn, job_id=job_id)
+        return dropped
 
 
 async def last_pod_on_claim(pool: Any, *, job_id: str, pvc_uid: str) -> str | None:

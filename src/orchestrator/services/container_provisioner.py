@@ -10820,7 +10820,6 @@ class ContainerProvisioner:
             path="ContainerProvisioner._wait_for_the_save_of",
             volume_lost=True,
         )
-        await end_wait_for_last_volume(self._db, job_id=owner.id)
         await drop_final_save(self._db, job_id=owner.id, pvc_uid=save.pvc_uid)
 
     async def _volume_not_free(

@@ -293,9 +293,14 @@ async def end_wait_for_last_pod_on_conn(conn, *, job_id: str) -> None:
 
 
 async def end_wait_for_last_volume(pool, *, job_id: str) -> None:
-    """The volume that a new workspace waited for is free, or gone."""
+    """The volume that a new workspace waited for is free."""
     async with pool.acquire() as conn:
-        await _end_wait_on_conn(conn, job_id, RESTORE_WAITS_FOR_LAST_VOLUME)
+        await end_wait_for_last_volume_on_conn(conn, job_id=job_id)
+
+
+async def end_wait_for_last_volume_on_conn(conn, *, job_id: str) -> None:
+    """The same in the caller's transaction, also when that volume is gone."""
+    await _end_wait_on_conn(conn, job_id, RESTORE_WAITS_FOR_LAST_VOLUME)
 
 
 async def _end_wait_on_conn(conn, job_id: str, error: str) -> None:
@@ -847,6 +852,7 @@ __all__ = [
     "drop_accepted_volume_loss",
     "end_wait_for_last_pod_on_conn",
     "end_wait_for_last_volume",
+    "end_wait_for_last_volume_on_conn",
     "git_rebuild_expected",
     "hold_restore_for_volume",
     "note_wait_for_last_pod",
