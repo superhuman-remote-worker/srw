@@ -1228,9 +1228,13 @@ kubectl -n srw delete pod POD
 
 The pod shows `Terminating` until its containers have stopped, which can take
 two minutes. SRW then finishes its clean-up in a few minutes, and **Resume** and
-**Delete** work again. A Job on a volume keeps its files: they are saved from
-the volume later. Without a volume, what was neither copied nor pushed to the
-Job's Git repository is lost.
+**Delete** work again. If the Job shows **Files not saved**, SRW waits for its
+files until the date shown there, also without the pod: press **Resume** and
+choose **Resume without these files** (`srw resume JOB --discard-unsaved-files`),
+or delete the Job.
+
+A Job on a volume keeps its files: they are saved from the volume later. Without
+a volume, what was neither copied nor pushed to the Job's Git repository is lost.
 
 ## A resumed Job stays on "Starting workspace…"
 

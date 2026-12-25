@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from kubernetes import client
 
 from orchestrator.database.unsaved_workspace import (
     UNSAVED_WORKSPACE_KEY,
@@ -487,6 +488,38 @@ async def test_a_kept_workspace_that_does_not_answer_gets_no_second_one_beside_i
 
     monkeypatch.setattr(w.provisioner, "attest_workspace_runtime", attest)
     assert (await resume(ops, db, w))["status"] == "queued"
+    await is_queued_for_a_new_workspace(db, w)
+
+
+@pytest.mark.asyncio
+async def test_a_silent_pod_that_an_administrator_deleted_is_given_up_by_a_person(
+    db, monkeypatch, tmp_path
+):
+    # The way out that docs/troubleshooting.md gives.
+    w = await ended_job(db, monkeypatch, end="failed")
+
+    async def not_ready(owner):
+        raise WorkspaceRuntimeAuthorityError("workspace Pod is not ready")
+
+    monkeypatch.setattr(w.provisioner, "attest_workspace_runtime", not_ready)
+    assert await teardown(db, w) == [KEPT_ACTION]
+    ops = _ops(tmp_path, db, w.provisioner)
+
+    pod = w.cluster.resources["pod"]
+    pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
+    pod.status.phase = "Failed"
+    for container in pod.status.container_statuses:
+        container.ready = False
+        container.state = client.V1ContainerState(
+            terminated=client.V1ContainerStateTerminated(exit_code=137)
+        )
+    await sweep(w)
+    assert is_there(w)
+    with pytest.raises(HTTPException) as refused:
+        await resume(ops, db, w)
+    assert refused.value.detail["code"] == "workspace_files_not_saved"
+
+    assert (await resume(ops, db, w, GIVE_UP))["status"] == "queued"
     await is_queued_for_a_new_workspace(db, w)
 
 
