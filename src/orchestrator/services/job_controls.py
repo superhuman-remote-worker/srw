@@ -543,7 +543,9 @@ class JobControlOperations:
         )
         return result
 
-    async def _resume_refused(self, job_id: str, detail: str) -> HTTPException:
+    async def _resume_refused(
+        self, job_id: str, detail: str | dict[str, str]
+    ) -> HTTPException:
         """The answer when the write of a Resume was refused."""
         if await self.dependencies.store.ended_job_vm_cleanup_open(job_id):
             # Until it is finished the job can get no VM.
@@ -1111,7 +1113,7 @@ class JobControlOperations:
             raise HTTPException(
                 409,
                 {
-                    "code": "workspace_cleanup_pending",
+                    "code": "workspace_cleanup_in_progress",
                     "message": "The job's last workspace has ended and is still "
                     "being cleaned up. Try Resume again in a moment.",
                 },
@@ -1997,6 +1999,8 @@ class JobControlOperations:
                 *,
                 control_claim: Any | None = None,
                 reset_held_restore: bool = False,
+                lost: str
+                | dict[str, str] = "Job changed while it was being queued for resume",
             ) -> dict[str, str]:
                 """Answer a queue write of this Resume: queued, the dispatcher
                 kicked and ``message`` given; or the write lost and the reason
@@ -2049,9 +2053,7 @@ class JobControlOperations:
                             "concurrent resume; job queued for auto-dispatch",
                             "job_id": job_id,
                         }
-                    raise await self._resume_refused(
-                        job_id, "Job changed while it was being queued for resume"
-                    )
+                    raise await self._resume_refused(job_id, lost)
                 if reset_held_restore:
                     # A dispatcher pass that finds the job queued before this
                     # reset answers HELD and leaves it queued; the kick below
@@ -2296,7 +2298,13 @@ class JobControlOperations:
                         "job_id": job_id,
                     }
 
+            held_as = job["status"]
             job = await self._retire_the_workspace_of_a_hold(job_id, job)
+            if job["status"] != held_as:
+                # Meanwhile a person cancelled it, or resumed it first.
+                return await _queued_answer(
+                    "", False, lost=dict(JOB_STATE_CONFLICT_DETAIL)
+                )
             resume_context = _job_context(job)
             (
                 workspace_action,
