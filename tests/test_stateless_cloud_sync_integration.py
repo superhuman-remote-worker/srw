@@ -1003,6 +1003,208 @@ async def test_internal_workspace_unknown_probe_never_returns_cached_endpoint():
     assert response["workspace_ssh_host_key_fingerprint"] is None
 
 
+def _attached_pod(*, deleting: bool, phase: str = "Running") -> SimpleNamespace:
+    """The Session's Pod as the cluster shows it: the start-up check has ended,
+    the cloud sidecar, the workspace and a debug container run. The finalizer
+    keeps the object after its last container ended."""
+
+    def named(name, **state):
+        return SimpleNamespace(
+            name=name,
+            state=SimpleNamespace(
+                running=state.get("running"),
+                terminated=state.get("terminated"),
+                waiting=None,
+            ),
+        )
+
+    def declared(*names):
+        return [SimpleNamespace(name=name) for name in names]
+
+    ended = SimpleNamespace(exit_code=0)
+    owner = WorkspaceOwner.session(THREAD_ID)
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name=owner.pod_name,
+            namespace="agent-workspaces",
+            uid=WORKSPACE_RUNTIME_INCARNATION,
+            labels={
+                "app": "srw-workspace",
+                "srw/component": owner.component_label,
+                "srw.io/component": "agent-workspace",
+                owner.label_key: owner.id,
+            },
+            finalizers=[
+                container_provisioner_module.STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER
+            ],
+            deletion_timestamp="2026-12-25T18:20:21Z" if deleting else None,
+        ),
+        spec=SimpleNamespace(
+            node_name="node-1",
+            restart_policy="Never",
+            containers=declared("workspace"),
+            init_containers=declared("canary-wait", "cloud-mount"),
+            ephemeral_containers=declared("debugger"),
+        ),
+        status=SimpleNamespace(
+            phase=phase,
+            conditions=[],
+            container_statuses=[named("workspace", running=SimpleNamespace())],
+            init_container_statuses=[
+                named("canary-wait", terminated=ended),
+                named("cloud-mount", running=SimpleNamespace()),
+            ],
+            ephemeral_container_statuses=[named("debugger", running=SimpleNamespace())],
+        ),
+    )
+
+
+_POD_STATUS_FIELDS = (
+    "container_statuses",
+    "init_container_statuses",
+    "ephemeral_container_statuses",
+)
+
+
+def _end_containers(pod, *, still_running=None) -> None:
+    pod.status.phase = "Failed"
+    for field in _POD_STATUS_FIELDS:
+        for container in getattr(pod.status, field):
+            if container.name != still_running:
+                container.state = SimpleNamespace(
+                    running=None,
+                    terminated=SimpleNamespace(exit_code=137),
+                    waiting=None,
+                )
+
+
+def _cluster_with(pod):
+    """The production provisioner, reading ``pod`` from its cluster."""
+
+    provisioner = container_provisioner_module.container_provisioner
+
+    def read(**_kwargs):
+        if isinstance(pod, Exception):
+            raise pod
+        return pod
+
+    return patch.multiple(
+        provisioner,
+        _k8s_available=True,
+        _namespace="agent-workspaces",
+        _core_api=SimpleNamespace(read_namespaced_pod=MagicMock(side_effect=read)),
+    )
+
+
+async def _attach_poll(schedule):
+    with patch.object(
+        stateless_workspace_scheduler_module,
+        "schedule_stateless_workspace_ensure",
+        schedule,
+    ):
+        response = await _internal_workspace_response_for_lite_thread(
+            _stateless_sandbox_thread()
+        )
+    # Whatever the Pod is, no poll hands out the endpoint of one that goes.
+    assert response["status"] == "creating"
+    assert response["pod_ip"] is None
+    assert response["workspace_generation"] is None
+    assert response["workspace_runtime_incarnation"] is None
+    assert response["workspace_ssh_host_key_fingerprint"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_waits_on_an_evicted_pod_repairs_once_it_has_ended():
+    """The Pod is being deleted when the message comes, ends while the claimant
+    waits, and stays, held by its finalizer. The waiting attach is the only one
+    that asks again, so it starts the ensure."""
+
+    pod = _attached_pod(deleting=True)
+    schedule = MagicMock()
+    with _cluster_with(pod):
+        # Its containers still stop: a repair could do nothing yet.
+        await _attach_poll(schedule)
+        await _attach_poll(schedule)
+        schedule.assert_not_called()
+
+        _end_containers(pod)
+        await _attach_poll(schedule)
+
+    _assert_reconcile_scheduled(schedule)
+
+
+def _node_gone(pod):
+    """The node does not answer any more: the last status stays, without one
+    container."""
+    for field in _POD_STATUS_FIELDS:
+        setattr(pod.status, field, None)
+
+
+def _node_gone_failed_by_the_pod_gc(pod):
+    """The Pod GC wrote ``Failed``; no kubelet ever said that anything ended."""
+    pod.status.phase = "Failed"
+    pod.status.conditions = [
+        SimpleNamespace(
+            type="DisruptionTarget", status="True", reason="DeletionByPodGC"
+        )
+    ]
+
+
+def _another_pod(pod):
+    pod.metadata.uid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    _end_containers(pod)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "seen",
+    [
+        lambda pod: None,
+        _node_gone,
+        _node_gone_failed_by_the_pod_gc,
+        lambda pod: _end_containers(pod, still_running="cloud-mount"),
+        lambda pod: _end_containers(pod, still_running="debugger"),
+        _another_pod,
+    ],
+    ids=[
+        "still-stopping",
+        "node-gone",
+        "node-gone-failed-by-the-pod-gc",
+        "init-container-runs",
+        "debug-container-runs",
+        "another-pod",
+    ],
+)
+async def test_a_pod_being_deleted_without_proof_of_its_end_starts_no_repair(seen):
+    pod = _attached_pod(deleting=True)
+    seen(pod)
+    schedule = MagicMock()
+    with _cluster_with(pod):
+        await _attach_poll(schedule)
+
+    schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_cluster_that_does_not_answer_starts_no_repair():
+    schedule = MagicMock()
+    with _cluster_with(RuntimeError("the API server timed out")):
+        await _attach_poll(schedule)
+
+    schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_pod_that_ended_without_being_deleted_is_repaired():
+    pod = _attached_pod(deleting=False)
+    _end_containers(pod)
+    schedule = MagicMock()
+    with _cluster_with(pod):
+        await _attach_poll(schedule)
+
+    _assert_reconcile_scheduled(schedule)
+
+
 @pytest.mark.asyncio
 async def test_internal_workspace_rechecks_row_after_delayed_live_probe():
     """A delayed U1 probe cannot publish U1 after durable state moved to U2."""
