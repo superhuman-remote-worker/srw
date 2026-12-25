@@ -30,6 +30,7 @@ from orchestrator.services.job_workspace_restore_record import (
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
 )
+from shared.vm_provisioning_phases import observe_provisioning
 from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 from shared.workspace_restore_notice import GIT_NOTICE, SAVED_COPY_NOTICE
 from tests import test_job_gets_its_next_vm_real_postgres as next_vm
@@ -56,6 +57,7 @@ from tests.test_silent_vm_replaced_real_postgres import (
     _click_resume,
     _dispatch,
     _ends,
+    _for,
     _freed,
     _lost,
     _no_worker_has_it,
@@ -79,6 +81,7 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     postgres_db_fixture,  # noqa: F401
     profiled_idle_image_policy,  # noqa: F401
 )
+from tests.test_vm_provisioning_phases import running
 from vm_controller import controller as controller_module
 
 db = _db_fixture
@@ -191,6 +194,19 @@ async def _is_claimed(db, owner):
         owner,
         WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
     )
+
+
+async def _made_without_a_durable_creation(db, owner):
+    """Its VM is one of an installation that has these turned off."""
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        for table in ("vm_creation_retries", "vm_job_creation_owners"):
+            await conn.execute(f"DELETE FROM {table} WHERE job_id=$1", owner)
+        await conn.execute(
+            "UPDATE jobs SET context=context #- '{vm,creation_request_id}' "
+            "#- '{vm,creation_preflight}' WHERE id=$1",
+            owner,
+        )
 
 
 async def _child_in_its_vm(db, owner, status):
@@ -362,22 +378,45 @@ async def test_a_job_that_waited_when_its_disk_was_lost(
 
 @pytest.mark.asyncio
 @LANES
+@pytest.mark.parametrize("turned_off", [False, True], ids=["once", "turned_off"])
 async def test_the_files_of_an_earlier_vm_on_the_same_disk_are_missing_too(
-    db, monkeypatch, tmp_path, lane
+    db, monkeypatch, tmp_path, lane, turned_off
 ):
-    """The next VM came up on that disk, was never reached, and both were lost."""
+    """The next VM came up on that disk, was never reached, and both were lost. Nobody
+    can say then that the disk was kept, so the Job waits until a person ends it.
+    ``turned_off``: the first VM was a durable creation, and the administrator has
+    turned these off since. Then the next one is made only after a Resume."""
     owner, controller, _guest, dispatcher = await _silent_job(db, monkeypatch, lane)
     await _has_run(db, owner)
     old = controller.identity["pvc_uid"]
+    if not turned_off:
+        await _made_without_a_durable_creation(db, owner)
     await _ticks_until(_freed(db, owner), dispatcher)
+    if turned_off:
+        await _click_resume(db, tmp_path, owner)
     start = Next(db, monkeypatch, owner, controller, retry=False)
     await start.gets_the_disk(old)
+    # Its machine was seen on a node, and then its guest did not answer.
+    await controller.query_status(str(owner))
     second = (await _context(db, owner))["vm"]
     assert not second["ssh_verified_at"]
+    named = {key: second[key] for key in next_vm.NAMED}
+    seen = running(owner_id=str(owner), vmi_uid=controller.vmi_uid, **named)
+    provisioning = observe_provisioning(None, seen, now=100)
+    await _set_vm(
+        db, owner, provisioning=provisioning, provisioning_attention_reason=None
+    )
     controller.vm_present = controller.disk_present = False
     dispatcher = Dispatcher(db, start.clock, owner, controller)
-    await _ticks_until(_freed(db, owner), dispatcher)
+    await _for(1800, dispatcher)
+    assert await _open_admissions(db, owner)
+    await _no_worker_has_it(db, owner)
+    await _ends(db, owner, "failed")
+    await _ticks_until(
+        _settled(db, owner), dispatcher, Reaper(db, start.clock, controller)
+    )
     await _click_resume(db, tmp_path, owner)
+    start = Next(db, monkeypatch, owner, controller, retry=False)
 
     vm = (await start.passes(2))["vm"]
 
