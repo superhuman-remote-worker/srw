@@ -428,7 +428,9 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
           this.toast.warning(this.chat.endRefusal() ?? this.transloco.translate('nav.sessionMenu.endRetryable'));
         }
       } catch (e) {
-        this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
+        const notBegun = vmCheckFailedMessage(e);
+        if (notBegun) this.toast.warning(notBegun);
+        else this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
       }
       await this.sessions.refresh();
       return;
@@ -454,7 +456,11 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       if ((e as {status?: number})?.status === 503) {
         // The retirement fence: End may already have begun, and choosing it
         // again is the retry.
-        this.toast.warning(endRefusedForUploads(e) ?? this.transloco.translate('nav.sessionMenu.endRetryable'));
+        this.toast.warning(
+          vmCheckFailedMessage(e) ??
+            endRefusedForUploads(e) ??
+            this.transloco.translate('nav.sessionMenu.endRetryable'),
+        );
       } else {
         this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
       }

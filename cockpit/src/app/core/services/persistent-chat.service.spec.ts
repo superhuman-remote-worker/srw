@@ -9918,6 +9918,29 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     await vi.waitFor(() => expect(ctx.service.error()).toBe(sentence));
   });
 
+  it.each([
+    // Its text on the page is about a job, so the sentence of the API is shown.
+    [503, 'vm_check_failed', 'The session was not ended: it could not be checked whose disk its VM runs on.'],
+    [409, 'session_vm_is_starting', 'errors.code.session_vm_is_starting, in the words of the app'],
+  ])('/done says why an End was refused (%s %s)', async (status, code, shown) => {
+    const ctx = createService();
+    vi.spyOn((ctx.service as any).transloco, 'translate').mockImplementation((key: any) =>
+      key.startsWith('errors.code.') ? `${key}, in the words of the app` : key,
+    );
+    ctx.mockHttp.get.mockImplementation(sessionGetWithMeta(() => ({ execution_lane: 'pinned' })));
+    await ctx.service.connect('thread-pinned-refused');
+    fireSseOpen(ctx.sseInstances[0]);
+    const message = 'The session was not ended: it could not be checked whose disk its VM runs on.';
+    ctx.mockHttp.delete.mockReturnValue(
+      throwError(() => ({ status, error: { detail: { code, message } } })),
+    );
+
+    await ctx.service.sendMessage('/done');
+
+    await vi.waitFor(() => expect(ctx.service.error()).toBe(shown));
+    expect(ctx.service.threadStatus()).toBe('active');
+  });
+
   it('keeps a stateless session live when the fenced End had not started', async () => {
     const ctx = createService();
     ctx.mockHttp.get.mockImplementation(

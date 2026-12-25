@@ -174,6 +174,18 @@ describe('RailSessionMenuComponent', () => {
       expect(toast.danger).not.toHaveBeenCalled();
     });
 
+    it.each([null, 't1'])('says why an End has not begun (open session: %s)', async (connectedThreadId) => {
+      const message = 'The session was not ended: it could not be checked whose disk its VM runs on.';
+      const refusal = {status: 503, error: {detail: {code: 'vm_check_failed', message}}};
+      const {component, http, chat, toast} = create({connectedThreadId});
+      http.delete.mockReturnValueOnce(throwError(() => refusal));
+      chat.endSession.mockRejectedValue(refusal);
+      component.target.set(thread());
+      await component.end();
+      expect(toast.warning).toHaveBeenCalledExactlyOnceWith(message);
+      expect(toast.danger).not.toHaveBeenCalled();
+    });
+
     it('says that the files of the VM were not saved', async () => {
       const {component, http, toast} = create();
       http.delete.mockReturnValueOnce(of({status: 'ended', vm_files_not_saved: 'no_snapshot_store'}));

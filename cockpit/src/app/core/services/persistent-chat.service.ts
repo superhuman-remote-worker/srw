@@ -61,7 +61,7 @@ import {
 import { choiceBackend, choiceRequestFields } from '../../views/workspaces/workspace-template-utils';
 import { ApiService } from './api.service';
 import type { SessionQueueState, SessionUnknownToolResultDecision } from '../models/api.model';
-import { waitingMessageQuestionKey } from '../util/vm-lifecycle';
+import { vmCheckFailedMessage, waitingMessageQuestionKey } from '../util/vm-lifecycle';
 import { ErrorMessageService } from './error-message.service';
 import { SessionSubmissions } from './session-submissions';
 import { projectSubmissions, restoredPrompt } from './submission-history';
@@ -5053,11 +5053,8 @@ export class PersistentChatService {
         this.error.set(this.endRefusal() ?? this.transloco.translate('errors.sessions.endRetryable'));
       }
     } catch (err: unknown) {
-      const detail = (err as { error?: { detail?: unknown } })?.error?.detail;
       this.error.set(
-        typeof detail === 'string'
-          ? this.sanitizeError(detail)
-          : this.transloco.translate('errors.sessions.endFailed'),
+        vmCheckFailedMessage(err) ?? this.errors.translate(err, 'errors.sessions.endFailed'),
       );
     }
   }
