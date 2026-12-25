@@ -259,8 +259,8 @@ WORKSPACE_AUTHORITY_CONSTRAINTS = frozenset(
 JOB_STATE_CONFLICT_DETAIL = {
     "code": "job_state_conflict",
     "message": (
-        "The Job's workspace changed while this request ran. Reload the Job "
-        "and try again."
+        "The job or its workspace changed while this request ran. Reload the job "
+        "and look at its state before you try again."
     ),
 }
 

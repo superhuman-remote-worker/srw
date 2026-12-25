@@ -2137,8 +2137,8 @@ async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
         {
             "code": "job_state_conflict",
             "message": (
-                "The Job's workspace changed while this request ran. Reload the "
-                "Job and try again."
+                "The job or its workspace changed while this request ran. Reload "
+                "the job and look at its state before you try again."
             ),
         },
     )
