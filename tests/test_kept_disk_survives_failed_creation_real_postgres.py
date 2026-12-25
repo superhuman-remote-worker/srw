@@ -102,6 +102,10 @@ class Session(Hosting):
 
         return repaired
 
+    def the_disk_vanishes(self):
+        for kind in ("datavolumes", "pvc"):
+            self.cluster.objects.pop((kind, f"agent-vm-{self.owner}-rootdisk"), None)
+
     async def swept(self):
         """One pass of the sweep, once a minute."""
         await session_provisioner.reconcile_session_workspaces(
@@ -641,10 +645,10 @@ async def test_such_a_record_without_the_proof_ends_nothing(db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_an_empty_disk_that_the_failed_creation_made_goes(db, monkeypatch):
-    """The kept disk had vanished, and this creation made a new one."""
+    """The kept disk vanished after SRW had seen it, and this creation made a new
+    one. When it is gone before, none is made: ``test_missing_vm_disk_real_postgres``."""
     session, before = await _kept_by_the_reaper(db, monkeypatch)
-    for kind in ("datavolumes", "pvc"):
-        del session.cluster.objects[kind, f"agent-vm-{session.owner}-rootdisk"]
+    session.meanwhile = session.the_disk_vanishes
     session.breaks("vm")
     await session.opens()
     made = session.disk_uid
@@ -664,8 +668,7 @@ async def test_files_put_back_under_the_disk_of_a_failed_creation_stay(
     """The disk itself names that creation, and no VM has run on them. Whole Deletes:
     ``test_session_delete_leaves_a_found_disk_real_postgres``."""
     session, _before = await _kept_by_the_reaper(db, monkeypatch)
-    for kind in ("datavolumes", "pvc"):
-        del session.cluster.objects[kind, f"agent-vm-{session.owner}-rootdisk"]
+    session.meanwhile = session.the_disk_vanishes
     repaired = session.breaks("vm")
     await session.opens()
     session.cluster.put_claim_back(session.owner)

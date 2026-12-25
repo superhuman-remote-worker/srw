@@ -143,10 +143,6 @@ class Home(Session):
         assert thread["runtime_retirement_token"] is None
         assert thread["status"] != "ending"
 
-    def the_disk_vanishes(self):
-        for kind in ("datavolumes", "pvc"):
-            self.cluster.objects.pop((kind, self.claim), None)
-
     async def writes(self, vm):
         await self.db.execute(
             "UPDATE threads SET metadata=jsonb_set(metadata,'{vm}',$2::jsonb) "
@@ -171,20 +167,24 @@ async def _home(db, monkeypatch):
 
 async def _with_a_found_disk(db, monkeypatch, state, retry="false"):
     """Its own disk vanished, a start failed, and there are somebody's files now.
+    The disk went when SRW had just seen it: without it no VM is asked for.
 
     ``failed``: nobody has looked since. ``at_rest``: the sweep has. ``ended``: a
     person has ended it. ``replaced``: no start was tried, so the record still names
     its own disk. ``started``: its next VM is there, on that disk, and has not run
     yet."""
-    session, _before = await _home(db, monkeypatch)
-    session.the_disk_vanishes()
+    session, before = await _home(db, monkeypatch)
     if state == "replaced":
+        session.the_disk_vanishes()
         session.cluster.make_disk(session.owner, str(uuid4()))
         monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", retry)
         return session
+    session.meanwhile = session.the_disk_vanishes
     session.repaired = session.breaks("vm")
     await session.opens()
+    await _failed(session, session.disk_uid)
     session.cluster.put_claim_back(session.owner)
+    assert session.disk_uid != before["rootdisk_pvc_uid"]
     if state != "failed":
         assert await session.prove(session.owner) == "proven"
     if state == "ended":
@@ -340,9 +340,10 @@ async def test_a_disk_that_comes_after_the_look_is_not_taken(
     monkeypatch,
 ):
     session, _before = await _home(db, monkeypatch)
-    session.the_disk_vanishes()
+    session.meanwhile = session.the_disk_vanishes
     session.breaks("vm")
     await session.opens()
+    await _failed(session, session.disk_uid)
     session.the_disk_vanishes()
     real = legacy.settle_legacy_failed_vm_absence
 
@@ -438,13 +439,18 @@ async def test_a_delete_while_its_next_vm_is_made_leaves_the_disk(db, monkeypatc
 async def test_a_vm_that_comes_after_the_last_question_stops_the_delete(
     db, monkeypatch, account
 ):
-    """Nothing was there when it was asked. Begin has seen a VM on somebody's files."""
+    """Its own disk was there when it was asked. Begin has seen a VM on somebody's
+    files. With nothing there before: the test of this name for the installation as
+    the chart makes it."""
     session, _before = await _home(db, monkeypatch)
-    session.the_disk_vanishes()
 
-    async def a_vm_on_files():
+    def files_are_there_instead():
+        session.the_disk_vanishes()
         session.cluster.make_disk(session.owner, str(uuid4()))
         session.cluster.volume_is_back(session.owner)
+
+    async def a_vm_on_files():
+        session.meanwhile = files_are_there_instead
         await session.opens()
 
     session.before_begin(monkeypatch, a_vm_on_files)
