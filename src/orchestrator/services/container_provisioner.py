@@ -9697,9 +9697,9 @@ class ContainerProvisioner:
                     != source["pvc_uid"]
                 ):
                     return None
-                self._require_workspace_creation_reservation_annotation(
-                    pvc, reservation_id=source["predecessor_reservation_id"]
-                )
+                # Its annotation names the creation that made it, which is not
+                # G1 once the Session was resumed before. The UID, recorded at
+                # G1, at its cleanup and at G2, says that it is the Session's.
             except Exception:
                 return None
             if (
@@ -9768,9 +9768,6 @@ class ContainerProvisioner:
                 != retained["pvc_uid"]
             ):
                 return False
-            self._require_workspace_creation_reservation_annotation(
-                pvc, reservation_id=retained["predecessor_reservation_id"]
-            )
         except Exception:
             return False
         return (
@@ -12385,9 +12382,6 @@ class ContainerProvisioner:
                     != retained["pvc_uid"]
                 ):
                     return False
-                self._require_workspace_creation_reservation_annotation(
-                    pvc, reservation_id=retained["predecessor_reservation_id"]
-                )
             except Exception:
                 return False
             return (
