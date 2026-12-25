@@ -196,12 +196,18 @@ def last_used_disk(
     context: Mapping[str, Any],
 ) -> tuple[str, Mapping[str, Any]] | None:
     """The disk that this Job worked on before its current VM, and the last VM on it.
+    A VM that is deleted is not current.
 
     That VM need not have run itself, when one before it did on the same disk. A
     durable creation notes only that it was put on a disk that was there. A disk
     that was only found holds nothing of this Job.
     """
-    records = ((context.get("vm") or {}).get(REPLACED_VM_KEY), context.get("last_vm"))
+    vm = context.get("vm") or {}
+    records = (
+        vm if vm.get("status") == "deleted" else None,
+        vm.get(REPLACED_VM_KEY),
+        context.get("last_vm"),
+    )
     for record in records:
         known = _known(record) if record else None
         if not known or not known["pvc_uid"] or known.get("found"):

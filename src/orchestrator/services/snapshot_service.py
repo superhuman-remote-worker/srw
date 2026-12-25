@@ -1696,6 +1696,18 @@ class SnapshotService:
                 )
             return False
 
+        if (
+            entity_type == "jobs"
+            and source_type == "vm"
+            and not history_only
+            and self._db is not None
+        ):
+            # This archive replaces the one before, which may be all that is left of
+            # another disk.
+            from orchestrator.services.vm_kept_disk import copy_is_being_made
+
+            await copy_is_being_made(self._db, job_id, before_a_save=True)
+
         # Remembered before "capturing" overwrites it: a re-capture that
         # fails or stops hands an existing snapshot back rather than bury it
         # under an error or under a "capturing" nobody finishes.
@@ -2853,16 +2865,23 @@ class SnapshotService:
         replaces its own archive, and only this copy still has the files that
         were on that volume. Each volume has one, and no number of later archives
         pushes it out. It is made once, however often it is asked for. False: it
-        is not there. Never raises."""
+        is not there, or the store does not answer (:meth:`_check_client`). Never
+        raises."""
         if not self._available:
             return False
         prefix = f"jobs/{job_id}"
         generation = f"volume-{pvc_uid}"
         kept = f"{prefix}/history/{generation}"
         try:
-            manifest_bytes = await self.get_blob(
-                f"{prefix}/manifest.json", max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES
-            )
+            manifest_bytes, there = [
+                await self.get_blob(
+                    f"{of}/manifest.json",
+                    max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES,
+                    raise_unreachable=True,
+                    store_check=True,
+                )
+                for of in (prefix, kept)
+            ]
             manifest = json.loads(manifest_bytes or b"null")
             if (
                 not isinstance(manifest, dict)
@@ -2878,9 +2897,6 @@ class SnapshotService:
                 )
 
             # The manifest is written last: with it the archive is complete.
-            there = await self.get_blob(
-                f"{kept}/manifest.json", max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES
-            )
             if there == manifest_bytes and await is_stored():
                 return True
             # As in upload_snapshot: the managed copy, for more than 5 GB.

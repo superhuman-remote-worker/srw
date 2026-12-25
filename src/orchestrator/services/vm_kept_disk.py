@@ -11,10 +11,12 @@ A disk that went on purpose is not this case (``disk_is_gone``).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, NamedTuple
 from uuid import UUID, uuid4
@@ -40,6 +42,7 @@ from orchestrator.services.vm_creation_retry_store import (
 from orchestrator.services.vm_rootdisk_use import (
     KEPT_DISK_NOT_THERE_KEY as _NOT_THERE,
     disk_that_was_kept,
+    last_used_disk,
 )
 from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
 
@@ -58,6 +61,14 @@ ERROR_OF_HOLD = {
 
 #: An outage that is only short is over by then.
 UNCHECKED_FOR_S = 600
+
+#: How long somebody waits for a copy in the snapshot store: a pass of the dispatcher,
+#: which has one of two places for all Jobs that need a workspace, and a person.
+PASS_WAITS_S = 2.0
+PERSON_WAITS_S = 20.0
+#: After a try that failed, and how many copies are made at the same time.
+COPY_PAUSE_S = 300.0
+COPIES_AT_A_TIME = 4
 
 DiskState = Literal["there", "gone", "replaced", "unknown"]
 
@@ -280,6 +291,8 @@ def saved_copy_of(
     it, or less."""
     vm, snapshot = _object(context.get("vm")), _object(context.get("snapshot"))
     record = disk_that_was_kept(vm, _object(context.get("last_vm")), pvc_uid=pvc_uid)
+    if record is None and (before := last_used_disk(context)) is not None:
+        record = before[1] if before[0] == pvc_uid else None
     if not _is_whole_vm_save(snapshot):
         return None
     if record and archive_has_all_of(context, record):
@@ -294,19 +307,97 @@ def saved_copy_of(
     return "older"
 
 
-async def keep_saved_copy(
-    db: Any, job_id: str, context: Any, pvc_uid: str | None = None
-) -> Literal["whole", "older"] | None:
-    """What the snapshot store has of a disk that is missing, and goes on having.
+@dataclass(slots=True)
+class _Copy:
+    task: asyncio.Task[bool]
+    ended_at: float | None = None
 
-    SRW did not delete this disk, so its files are only in the Job's own archive,
-    and the saves of the next disk push that out. A copy is put aside, once. None:
-    there is nothing, or it could not be put aside now.
+    def made(self) -> bool:
+        return (
+            self.ended_at is not None
+            and not self.task.cancelled()
+            and self.task.result()
+        )
+
+
+#: The copies that this process makes, or made a short time ago: by Job, disk and
+#: checksum of the archive.
+_copies: dict[tuple[str, str, str], _Copy] = {}
+
+
+async def _put_aside(
+    db: Any, job_id: str, pvc_uid: str, checksum: str, has: Literal["whole", "older"]
+) -> bool:
+    from orchestrator.services.snapshot_service import snapshot_service
+
+    try:
+        if not await snapshot_service.keep_archive_of_volume(
+            job_id, pvc_uid, checksum_sha256=checksum
+        ):
+            return False
+        await note_kept_copy(db, job_id=job_id, vm_disk=pvc_uid, has=has)
+    except Exception:
+        logger.warning(
+            "The copy of the files of disk %s of job %s was not noted",
+            pvc_uid,
+            job_id,
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+def _copy_of(
+    key: tuple[str, str, str],
+    db: Any,
+    has: Literal["whole", "older"],
+    *,
+    at_once: bool,
+) -> _Copy | None:
+    """The one that runs or was made, else a new one. None: not now."""
+    now = time.monotonic()
+    for old, copy in list(_copies.items()):
+        if copy.ended_at is not None and now - copy.ended_at >= COPY_PAUSE_S:
+            del _copies[old]
+    copy = _copies.get(key)
+    if copy is not None and not (at_once and copy.ended_at and not copy.made()):
+        return copy
+    if not at_once and COPIES_AT_A_TIME <= sum(
+        other.ended_at is None for other in _copies.values()
+    ):
+        return None
+    job_id, pvc_uid, checksum = key
+    copy = _Copy(asyncio.create_task(_put_aside(db, job_id, pvc_uid, checksum, has)))
+
+    def ended(_task: asyncio.Task[bool]) -> None:
+        copy.ended_at = time.monotonic()
+
+    copy.task.add_done_callback(ended)
+    _copies[key] = copy
+    return copy
+
+
+async def keep_saved_copy(
+    db: Any,
+    job_id: str,
+    context: Any,
+    pvc_uid: str | None = None,
+    *,
+    wait_s: float | None = PASS_WAITS_S,
+    at_once: bool = False,
+) -> Literal["whole", "older"] | None:
+    """What the snapshot store has of a disk that is gone, and goes on having.
+
+    The files of that disk may be only in the Job's own archive, and the saves of the
+    next disk push that out. A copy is put aside, once. None: there is nothing, or no
+    copy is there yet.
+
+    The store can take minutes for it, or give no answer. So it is made in the
+    background, and the caller waits ``wait_s`` at most, None: until it has ended.
+    ``at_once``: also right after a try that failed, as when a person asks.
 
     Without ``pvc_uid``: of the disk that the Job is held for, if it is.
     """
-    from orchestrator.services.snapshot_service import snapshot_service
-
     context = _object(context)
     snapshot = _object(context.get("snapshot"))
     held_for = (vm_disk_hold(context) or (None,))[0]
@@ -317,12 +408,52 @@ async def keep_saved_copy(
         # The retention sweep takes it with the archive.
         return None if snapshot.get("status") in {"deleted", "gc_deleted"} else has
     has = saved_copy_of(context, pvc_uid)
-    if has is None or not await snapshot_service.keep_archive_of_volume(
-        job_id, pvc_uid, checksum_sha256=str(snapshot.get("checksum_sha256"))
-    ):
+    if has is None:
         return None
-    await note_kept_copy(db, job_id=job_id, vm_disk=pvc_uid, has=has)
-    return has
+    key = (job_id, pvc_uid, str(snapshot.get("checksum_sha256")))
+    copy = _copy_of(key, db, has, at_once=at_once)
+    if copy is None:
+        return None
+    if copy.ended_at is None:
+        # Not cancelled with the caller, nor when the time is over.
+        await asyncio.wait({copy.task}, timeout=wait_s)
+    return has if copy.made() else None
+
+
+async def copy_is_being_made(
+    db: Any, job_id: str, context: Any = None, *, before_a_save: bool = False
+) -> bool:
+    """Put the Job's archive aside when the disk that it worked on is gone, before the
+    next one is saved over it. Whether that still goes on. Never raises: a Job does
+    not depend on it. Without ``context`` the Job is read.
+
+    ``before_a_save``: this is the last chance, so it is tried in any case and waited
+    for. The store has to answer now for the save too.
+    """
+    try:
+        if context is None:
+            context = (await db.get_job(job_id) or {}).get("context")
+        context = _object(context)
+        if (before := last_used_disk(context)) is None:
+            return False
+        pvc_uid, vm = before[0], _object(context.get("vm"))
+        current = vm.get("rootdisk_pvc_uid") if vm.get("status") != "deleted" else None
+        if current == pvc_uid:
+            return False
+        if current is None and await kept_disk(
+            db, owner_kind="job", owner_id=job_id, document=context, pvc_uid=pvc_uid
+        ):
+            # Its next VM gets it.
+            return False
+        how = {"wait_s": None, "at_once": True} if before_a_save else {}
+        await keep_saved_copy(db, job_id, context, pvc_uid, **how)
+    except Exception:
+        logger.exception("The archive of job %s could not be put aside", job_id)
+        return False
+    return any(
+        key[:2] == (job_id, pvc_uid) and copy.ended_at is None
+        for key, copy in _copies.items()
+    )
 
 
 async def needs_its_disk(db: Any, job_id: str) -> bool:

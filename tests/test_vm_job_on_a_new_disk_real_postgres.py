@@ -17,6 +17,7 @@ import pytest
 from orchestrator.services import (
     job_dispatcher,
     job_workspace_authority,
+    snapshot_service,
     vm_provisioning_cleanup,
 )
 from orchestrator.services import vm_provisioner as vm_provisioner_module
@@ -42,6 +43,7 @@ from tests.test_job_vm_final_save_real_postgres import (
     _ended_job,
     _save,
     _start,
+    _ticks,
 )
 from tests.test_job_vm_never_made_real_postgres import no_wait  # noqa: F401
 from tests.test_silent_vm_replaced_real_postgres import (
@@ -93,6 +95,7 @@ async def _ended(db, monkeypatch, tmp_path, lane, how, *, saved=True):
     await _has_run(db, job.owner)
     await _has_an_execution(db, job.owner)
     job.store.works = saved
+    _is_the_store(monkeypatch, job.store)
     if how == "cancelled":
         await _waits(job, "paused")
         assert await job.cancel() == "cancelled"
@@ -103,6 +106,12 @@ async def _ended(db, monkeypatch, tmp_path, lane, how, *, saved=True):
     assert not job.controller.vm_present
     assert job.controller.disk_present is not saved
     return job
+
+
+def _is_the_store(monkeypatch, store):
+    """Also for the parts that take the one of the application."""
+    service = snapshot_service.snapshot_service
+    monkeypatch.setattr(service, "keep_archive_of_volume", store.keep_archive_of_volume)
 
 
 class Next:
@@ -191,6 +200,37 @@ async def test_after_the_end_it_starts_on_a_new_disk_and_says_so(
     context = await start.passes(3)
     assert pending_notice_fields(context) == {} and old_files_are_saved(context)
     assert context["workspace_restore"] == restore | {"notice_pending": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["waiting_for_reply", "completed"])
+@pytest.mark.parametrize("keeps", [True, False])
+async def test_a_job_whose_disk_goes_with_its_vm_is_promised_only_a_copy_that_stays(
+    db, monkeypatch, tmp_path, status, keeps
+):
+    owner, identity, controller = await _ended_job(db, status)
+    controller.owns_disk = True
+    await _has_run(db, owner)
+    _manager, reconciler, store = _start(db, controller)
+    _is_the_store(monkeypatch, store)
+    await _ticks(db, owner, reconciler, 4)
+    assert not controller.vm_present and not controller.disk_present
+    await _unchecked(
+        db,
+        "UPDATE jobs SET status='paused',freeze_data=NULL,assigned_agent_id=NULL "
+        "WHERE id=$1",
+        owner,
+    )
+    await _click_resume(db, tmp_path, owner)
+    store.keeps, store.kept = keeps, []
+
+    context = await Next(db, monkeypatch, owner, controller, retry=False).passes(3)
+
+    assert context["vm"]["rootdisk_pvc_uid"] not in {None, identity["pvc_uid"]}
+    assert _told(context) == GIT_NOTICE + SAVED_COPY_NOTICE * keeps
+    assert {pvc_uid for pvc_uid, _saves in store.kept} == (
+        {identity["pvc_uid"]} if keeps else set()
+    )
 
 
 @pytest.mark.asyncio

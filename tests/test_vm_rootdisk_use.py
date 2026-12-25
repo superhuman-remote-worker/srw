@@ -144,3 +144,12 @@ def test_the_disk_that_the_job_worked_on_before(before, disk):
     assert last_used_disk(replaced | {"last_vm": _kept("old")}) == (
         expected or ("old", _kept("old"))
     )
+
+
+def test_a_vm_that_is_deleted_was_the_last_one():
+    gone = _kept(X, status="deleted")
+    assert last_used_disk({"vm": gone, "last_vm": _kept(Y)}) == (X, gone)
+    assert last_used_disk({"vm": gone | {"status": "ready"}}) is None
+    # It never ran on its own disk, and the one before it did on another.
+    gone = _next(_kept(Y), made_by="g") | {"status": "deleted"}
+    assert last_used_disk({"vm": gone}) == (Y, _kept(Y))

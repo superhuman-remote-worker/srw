@@ -834,19 +834,15 @@ async def arm_git_rebuild_notice(
 
 async def _old_disk_is_saved(pool, job_id: str, context: Mapping[str, Any]) -> bool:
     """Whether the job's snapshot was made after the last thing that it did on that
-    disk, and stays. An older one does not count."""
-    from orchestrator.services.job_vm_final_save import archive_has_all_of
+    disk, and stays: the saves of the new disk replace it, but not its copy. An older
+    one does not count."""
     from orchestrator.services.vm_kept_disk import keep_saved_copy
     from orchestrator.services.vm_rootdisk_use import last_used_disk
 
     before = last_used_disk(context)
-    if before is None:
-        return False
-    pvc_uid, vm = before
-    if vm.get("rootdisk") == "kept":
-        # A disk that SRW deletes has its copy before. This one may just be missing.
-        return await keep_saved_copy(pool, job_id, context, pvc_uid) == "whole"
-    return archive_has_all_of(context, vm)
+    return before is not None and (
+        await keep_saved_copy(pool, job_id, context, before[0]) == "whole"
+    )
 
 
 def old_files_are_saved(context: Mapping[str, Any] | str | None) -> bool:

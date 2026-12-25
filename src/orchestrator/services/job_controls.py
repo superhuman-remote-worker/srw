@@ -81,6 +81,7 @@ from orchestrator.services.job_vm_final_save import (
     purge_job_vm_disk,
 )
 from orchestrator.services.vm_kept_disk import (
+    PERSON_WAITS_S,
     VOLUME_MISSING,
     KeptDiskNotThere,
     KeptDiskUnchecked,
@@ -89,6 +90,7 @@ from orchestrator.services.vm_kept_disk import (
     kept_disk,
     lost_disk_of_job,
     needs_its_disk,
+    saved_copy_of,
     state_of,
 )
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
@@ -1395,10 +1397,24 @@ class JobControlOperations:
             raise HTTPException(status_code=409, detail=_NEEDS_ITS_STORAGE_MESSAGE)
         if not person_resumes:
             raise HTTPException(status_code=409, detail=_ONLY_A_PERSON_MESSAGE)
-        copy = await keep_saved_copy(store, job_id, context, disk.pvc_uid)
+        copy = await keep_saved_copy(
+            store,
+            job_id,
+            context,
+            disk.pvc_uid,
+            wait_s=PERSON_WAITS_S,
+            at_once=True,
+        )
         if not await go_on_without(store, job_id, disk):
             raise await self._resume_refused(
                 job_id, "Job changed while it was being queued for resume"
+            )
+        if copy is None and saved_copy_of(context, disk.pvc_uid):
+            self.dependencies.logger.warning(
+                "The archive of job %s has files of its missing disk %s, and no copy "
+                "of it is put aside yet. It is tried again before the next VM",
+                job_id,
+                disk.pvc_uid,
             )
         return (
             WORKSPACE_VOLUME_GIVEN_UP_MESSAGE

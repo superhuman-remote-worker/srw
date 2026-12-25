@@ -7,8 +7,10 @@ VM controller. Only Kubernetes and the clock are faked.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -19,7 +21,7 @@ from fastapi import HTTPException
 from kubernetes.client import ApiException
 
 from orchestrator.schemas.job_controls import JobResumeRequest
-from orchestrator.services import job_controls, snapshot_service
+from orchestrator.services import job_controls, snapshot_service, vm_kept_disk
 from orchestrator.services.job_vm_final_save import claim_digest
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_VOLUME_MISSING,
@@ -59,6 +61,7 @@ db = _db_fixture
 MISSING = {"state": "wake_held", "reason_code": "volume_missing"}
 REPLACED = {"state": "wake_held", "reason_code": "volume_replaced"}
 GOES_ON = job_controls.WORKSPACE_VOLUME_GIVEN_UP_MESSAGE
+CLIENT = httpx.AsyncClient
 
 
 def _names(owner):
@@ -107,6 +110,11 @@ async def _waiting(db, monkeypatch, lane="pinned"):
         "to_jsonb($2::text)) WHERE id=$1",
         UUID(job.owner),
         controller_module.VM_NAMESPACE,
+    )
+    # With a second Job in the test it would ask somebody else.
+    job.provisioner._http_client = CLIENT(
+        transport=httpx.MockTransport(job._controller_answers),
+        base_url="http://controller.test",
     )
     return job, Dispatcher(monkeypatch, job)
 
@@ -196,6 +204,19 @@ class Store:
         works = self.s3.copy
         monkeypatch.setattr(self.s3, "copy", down)
         return lambda: monkeypatch.setattr(self.s3, "copy", works)
+
+    def is_silent(self, monkeypatch, at="get_object"):
+        """This request is not answered until the returned event is set, or the test
+        has taken far too long."""
+        works, answers = getattr(self.s3, at), threading.Event()
+
+        def silent(*args, **how):
+            answers.wait(30)
+            return works(*args, **how)
+
+        monkeypatch.setattr(self.s3, at, silent)
+        monkeypatch.setitem(vm_kept_disk.keep_saved_copy.__kwdefaults__, "wait_s", 0.05)
+        return answers
 
 
 async def _rows(job):
@@ -321,6 +342,7 @@ async def test_a_copy_that_cannot_be_kept_is_not_promised(
     await store.save(job, b"files", whole=True)
     disk = job.disk_uid
     _goes(job)
+    monkeypatch.setattr(vm_kept_disk, "COPY_PAUSE_S", 0)
     works_again = store.is_down(monkeypatch)
     await dispatcher.passes(2)
     assert await _held(job) and store.kept(job, disk) is None
@@ -339,6 +361,162 @@ async def test_a_copy_that_cannot_be_kept_is_not_promised(
     kept = answers != "never"
     assert await _told(job, dispatcher) == GIT_NOTICE + SAVED_COPY_NOTICE * kept
     assert store.kept(job, disk) == (b"files" if kept else None)
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_is_silent_stops_no_other_job(db, monkeypatch, tmp_path):
+    """Two Jobs are held, and that many may get a workspace at the same time."""
+    store = Store(db, monkeypatch, tmp_path)
+    held = [await _waiting(db, monkeypatch) for _ in range(2)]
+    for job, _dispatcher in held:
+        await store.save(job, b"files", whole=True)
+        _goes(job)
+    answers = store.is_silent(monkeypatch)
+    try:
+        for job, dispatcher in held:
+            async with asyncio.timeout(10):
+                await dispatcher.passes(2)
+            assert await _held(job)
+        other, dispatcher = await _waiting(db, monkeypatch)
+        # It is newer than both.
+        async with asyncio.timeout(10):
+            await dispatcher.passes(2)
+        assert _made(other) == 1
+        assert not answers.is_set()
+    finally:
+        answers.set()
+    await _copies_end()
+    for job, _dispatcher in held:
+        assert vm_kept_disk.vm_disk_hold(await job.context())[0]
+        assert (await job.context())["workspace_restore"]["kept_copy"] == "whole"
+
+
+async def _copies_end():
+    copies = vm_kept_disk._copies.values()
+    if running := [copy.task for copy in copies if copy.ended_at is None]:
+        await asyncio.wait(running, timeout=20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asks", ["a later pass", "a person"])
+async def test_a_store_that_failed_is_left_alone_for_a_while(
+    db, monkeypatch, tmp_path, asks
+):
+    job, dispatcher = await _waiting(db, monkeypatch)
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files", whole=True)
+    _goes(job)
+    keep, asked = store.service.keep_archive_of_volume, []
+
+    async def fails(job_id, *args, **how):
+        asked.append(job_id)
+        return len(asked) > 1 and await keep(job_id, *args, **how)
+
+    monkeypatch.setattr(store.service, "keep_archive_of_volume", fails)
+
+    await dispatcher.passes(5)
+    assert asked == [job.owner]
+
+    if asks == "a person":
+        status, text = await _click(job, tmp_path)
+        assert text == GOES_ON + job_controls._SAVED_COPY_MESSAGE
+    else:
+        monkeypatch.setattr(vm_kept_disk, "COPY_PAUSE_S", 0)
+        await dispatcher.passes()
+        monkeypatch.setattr(vm_kept_disk, "COPY_PAUSE_S", 300)
+    assert asked == [job.owner] * 2
+    # Once it is made, nobody asks again.
+    await dispatcher.passes(5)
+    assert asked == [job.owner] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silent", ["get_object", "copy"])
+async def test_a_person_does_not_wait_for_a_slow_store(
+    db, monkeypatch, tmp_path, silent
+):
+    """The copy is made all the same, before a VM on a new disk can be saved."""
+    job, dispatcher = await _waiting(db, monkeypatch)
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files", whole=True)
+    disk = job.disk_uid
+    _goes(job)
+    monkeypatch.setattr(job_controls, "PERSON_WAITS_S", 0.2)
+    answers = store.is_silent(monkeypatch, silent)
+    try:
+        async with asyncio.timeout(10):
+            await dispatcher.passes(2)
+            assert await _held(job)
+            assert await _click(job, tmp_path) == ("queued", GOES_ON)
+            assert await dispatcher.passes(2) is None
+        assert _made(job) == 0 and not answers.is_set()
+    finally:
+        answers.set()
+    await _copies_end()
+
+    await dispatcher.passes(3)
+
+    assert _made(job) == 1
+    assert await _told(job, dispatcher) == GIT_NOTICE + SAVED_COPY_NOTICE
+    for _ in range(4):
+        await store.save(job, b"new files")
+    assert store.kept(job, disk) == b"files"
+
+
+@pytest.mark.asyncio
+async def test_the_first_save_of_the_new_disk_makes_the_copy_at_the_latest(
+    db, monkeypatch, tmp_path
+):
+    """The store did not answer while its VM was made. It has to, for a save."""
+    job, dispatcher = await _waiting(db, monkeypatch)
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files", whole=True)
+    disk = job.disk_uid
+    _goes(job)
+    works_again = store.is_down(monkeypatch)
+    await dispatcher.passes(2)
+    assert await _click(job, tmp_path) == ("queued", GOES_ON)
+    await dispatcher.passes(3)
+    assert await _told(job, dispatcher) == GIT_NOTICE
+    assert _made(job) == 1 and store.kept(job, disk) is None
+    works_again()
+
+    # Nobody answers there: what counts is what it does before it reads the files.
+    assert not await store.service.capture_vm_snapshot(
+        job.owner, ssh_host="127.0.0.1", ssh_port=1
+    )
+
+    for _ in range(4):
+        await store.save(job, b"new files")
+    assert store.kept(job, disk) == b"files"
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_disk_that_went_with_its_vm_has_a_copy_too(
+    db, monkeypatch, tmp_path, lane
+):
+    """As on an installation without persistent disks: the Job waited, its VM was
+    saved and deleted, and nobody has to accept anything."""
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    store = Store(db, monkeypatch, tmp_path)
+    await _unchecked(
+        db,
+        "UPDATE jobs SET status='paused',context=context #- '{last_vm,rootdisk}' "
+        "WHERE id=$1",
+        UUID(job.owner),
+    )
+    await store.save(job, b"files", whole=True)
+    disk = job.disk_uid
+    _goes(job)
+
+    await dispatcher.passes(3)
+
+    assert _made(job) == 1 and job.disk_uid not in {None, disk}
+    assert await _told(job, dispatcher) == GIT_NOTICE + SAVED_COPY_NOTICE
+    for _ in range(4):
+        await store.save(job, b"new files")
+    assert store.kept(job, disk) == b"files"
 
 
 @pytest.mark.asyncio
