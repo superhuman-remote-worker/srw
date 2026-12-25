@@ -235,16 +235,6 @@ export function statedReason(
   return EXPLAINED.has(job.status) ? reason : null;
 }
 
-/**
- * How the server begins when it cannot start a resumed job until an operator
- * did something. It writes that after the Resume, so it is not the old reason.
- */
-const CANNOT_START = "This job can't start: ";
-
-export function cannotStart(job: {error_message?: string | null} | null | undefined): boolean {
-  return !!job?.error_message?.trim().startsWith(CANNOT_START);
-}
-
 /** The server's sentence for a task the agent could not do, before its summary. */
 const COULD_NOT_DO = 'The agent could not do the task: ';
 

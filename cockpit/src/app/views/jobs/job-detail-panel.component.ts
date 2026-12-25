@@ -30,7 +30,7 @@ import {AppBadgeComponent, BadgeTone} from '../../ui/badge';
 import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
-import {jobRunsInVm, waitsForLastVolume, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
+import {jobRunsInVm, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
 import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
 import {networkFactOf, networkSourceKey, networkTierKey} from '../../core/util/network-tier';
@@ -414,19 +414,14 @@ export function heldForReviewReason(
 /**
  * Why a Job is paused, when the server said so: a workspace hold records its
  * cause as the row's `error_message` (e.g. the workspace ran out of memory,
- * and what the next Resume does about it). Both lanes clear the message when
- * a job runs again, but a Resume does not: a job that waits for the storage of
- * its last run says that instead, in its lifecycle. VM-creation and workspace
- * recovery messages already render above.
+ * and what the next Resume does about it). A Resume clears the message, and so
+ * do both lanes when a job runs again, so it is never a stale one. VM-creation
+ * and workspace recovery messages already render above.
  */
 export function pausedReason(
-  job: Pick<
-    JobSummary,
-    'status' | 'error_message' | 'vm_creation' | 'workspace_recovery' | 'workspace_lifecycle'
-  > | null,
+  job: Pick<JobSummary, 'status' | 'error_message' | 'vm_creation' | 'workspace_recovery'> | null,
 ): string | null {
   if (!job || job.status !== 'paused' || job.vm_creation || job.workspace_recovery) return null;
-  if (waitsForLastVolume(job)) return null;
   const reason = (job.error_message ?? '').trim();
   return reason || null;
 }

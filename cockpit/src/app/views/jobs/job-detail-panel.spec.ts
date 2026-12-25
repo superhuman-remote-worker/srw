@@ -634,13 +634,6 @@ describe('paused reason', () => {
     expect(pausedReason({status: 'failed', error_message: reason})).toBeNull();
     expect(pausedReason({status: 'processing', error_message: reason})).toBeNull();
     expect(pausedReason(null)).toBeNull();
-    // From before the Resume: the job starts by itself, and its lifecycle says when.
-    expect(pausedReason({
-      status: 'paused', error_message: reason, workspace_lifecycle: {state: 'waking', reason_code: 'last_volume_busy'},
-    })).toBeNull();
-    expect(pausedReason({
-      status: 'paused', error_message: reason, workspace_lifecycle: {state: 'wake_held', reason_code: 'restore_failed'},
-    })).toBe(reason);
   });
 
   it('defers to the VM-creation and workspace recovery blocks', () => {

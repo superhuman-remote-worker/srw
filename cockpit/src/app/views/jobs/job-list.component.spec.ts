@@ -164,25 +164,6 @@ describe('typed workspace creation on job rows', () => {
     expect(text).not.toContain('0/3 nodes');
   });
 
-  it('gives a resumed job that waits for its last storage one reason, not the old one too', async () => {
-    const old = 'The workspace ran out of memory.';
-    const {fixture} = mountLogic({rendered: true, api: {
-      getJobsPage: vi.fn().mockReturnValue(of(page([
-        job('resumed', {
-          status: 'paused', error_message: old, workspace_lifecycle: {state: 'waking', reason_code: 'last_volume_busy'},
-        }),
-        job('held', {status: 'paused', error_message: old}),
-      ]))),
-    }});
-    fixture.detectChanges();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    fixture.detectChanges();
-    const cells = [...(fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row) .prompt-cell')]
-      .map((cell) => cell.textContent ?? '');
-    expect(cells[0]).not.toContain(old);
-    expect(cells[1]).toContain(old);
-  });
-
   it('says what a job that has not started waits for its VM on, and nothing on other new jobs', async () => {
     const reason = 'The VM controller cannot be reached. The job keeps waiting and tries again.';
     const contract = (assigned_backend: string) =>

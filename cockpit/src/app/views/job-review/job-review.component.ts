@@ -41,7 +41,6 @@ import {JobResultContentService} from './job-result-content.service';
 import {JobResultDeskComponent} from './job-result-desk.component';
 import {JobResultTaskComponent} from './job-result-task.component';
 import {
-  cannotStart,
   checkCounts,
   codeSpans,
   DeskItem,
@@ -1074,9 +1073,9 @@ export class JobReviewComponent {
   );
   /** A job nobody named is called by its task text; its first line is the title. */
   readonly title = computed(() => jobHeading(this.job()) || this.job()?.id.slice(0, 8) || '');
-  /** Why it stopped, in parts; old news once the job is on its way again. */
+  /** Why it stopped or does not go on, in parts. A Resume clears the old one. */
   readonly reason = computed(() => {
-    const reason = this.queued() || this.holdUnknown() ? null : statedReason(this.job());
+    const reason = this.holdUnknown() ? null : statedReason(this.job());
     if (!reason || (this.notDone() && repeatsSummary(reason, this.summary()))) return [];
     return codeSpans(reason);
   });
@@ -1088,11 +1087,16 @@ export class JobReviewComponent {
   private readonly held = signal<boolean | null>(null);
   private readonly paused = computed(() => !!this.job() && effectiveJobStatus(this.job()) === 'paused');
   readonly holdUnknown = computed(() => this.paused() && this.held() === null);
-  readonly queued = computed(() => this.paused() && this.held() === false && !cannotStart(this.job()));
+  /** The server goes on with it by itself; a Resume does nothing or is refused.
+   *  Not when the start of its VM has stopped: that is tried again by a Resume. */
+  private readonly unheld = computed(
+    () => this.paused() && this.held() === false && !this.job()?.vm_creation?.resumable,
+  );
+  readonly queued = computed(() => this.unheld() && !statedReason(this.job()));
   /** What a resumed job waits for before an agent can take it. */
-  readonly waitsForStorage = computed(() => this.queued() && waitsForLastVolume(this.job()));
+  readonly waitsForStorage = computed(() => this.unheld() && waitsForLastVolume(this.job()));
   /** A job that stopped can go on, by the rules of the jobs list. */
-  readonly restartable = computed(() => canResumeFromJobsList(this.job()) && !this.queued() && !this.holdUnknown());
+  readonly restartable = computed(() => canResumeFromJobsList(this.job()) && !this.unheld() && !this.holdUnknown());
   readonly takesFeedback = computed(() => canResumeJob(this.job()));
   /** The stop of a phase stays on a job that was cancelled there: the server
    *  then lets it go on only with feedback. */

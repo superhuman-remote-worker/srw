@@ -1287,22 +1287,47 @@ describe('JobReviewComponent delivery section', () => {
     expect(router.navigate).toHaveBeenCalledWith(['/jobs/new'], {queryParams: {project: 'project-1'}});
   });
 
-  it('drops the old reason once the job waits for an agent again', async () => {
-    const stopped = {status: 'paused', error_message: 'The model cannot be used.'} as const;
-    heldBy = 'operator';
-    let root = await render(undefined, OPEN_STATUS, undefined, stopped);
-    expect(root.querySelector('[data-testid="result-reason"]')).not.toBeNull();
+  // A Resume clears the old error, so a text on a paused job is a current one.
+  // Nobody holds these: the server goes on by itself and answers a Resume with 409,
+  // or tries on every pass anyway.
+  it.each([
+    'The VM of this job stopped answering. SRW is replacing it; the files stay on its disk.',
+    "This job can't start: SRW can't confirm whether the disk of its last VM was kept or deleted. An operator has to look at it.",
+  ])('says why a paused job that nobody holds does not go on, and offers no Continue: %s', async (why) => {
+    const root = await render({}, OPEN_STATUS, undefined, {status: 'paused', error_message: why});
+    const badge = root.querySelector('.byline app-badge')!.textContent!;
+    expect(badge).toContain(en.jobs.status.paused);
+    expect(badge).not.toContain(en.jobResult.queued);
+    expect(root.querySelector('[data-testid="result-reason"]')?.textContent).toBe(why);
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+    expect(root.querySelector('[data-testid="review-request-changes"]')).toBeNull();
+  });
+
+  it('offers Continue when the start of the VM has stopped and only a Resume tries again', async () => {
+    const message = 'VM creation paused because its result could not be verified.';
+    const stopped = (resumable: boolean) => ({
+      status: 'paused', error_message: message, vm_creation: {state: 'attention', message, resumable} as Job['vm_creation'],
+    }) as const;
+    let root = await render({}, OPEN_STATUS, undefined, stopped(true));
+    expect(root.querySelector('[data-testid="result-reason"]')?.textContent).toBe(message);
+    expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
+
     TestBed.resetTestingModule();
-    heldBy = null;
-    root = await render(undefined, OPEN_STATUS, undefined, stopped);
-    expect(root.querySelector('[data-testid="result-reason"]')).toBeNull();
+    root = await render({}, OPEN_STATUS, undefined, stopped(false));
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+  });
+
+  it('says why a held job is paused, and lets it go on', async () => {
+    heldBy = 'operator';
+    const root = await render(undefined, OPEN_STATUS, undefined, {status: 'paused', error_message: 'The model cannot be used.'});
+    expect(root.querySelector('[data-testid="result-reason"]')?.textContent).toBe('The model cannot be used.');
+    expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
   });
 
   it('says that a resumed job waits for the storage of its last run, not for an agent', async () => {
     vi.useFakeTimers();
     try {
-      // The old error is still on the row: a Resume does not remove it.
-      const resumed = {status: 'paused', error_message: 'The model cannot be used.'} as const;
+      const resumed = {status: 'paused', error_message: null} as const;
       const root = await render({}, null, undefined, resumed);
       const badge = () => root.querySelector('.byline app-badge')!.textContent!.trim();
       expect(badge()).toBe(en.jobResult.queued);
@@ -1314,18 +1339,10 @@ describe('JobReviewComponent delivery section', () => {
       fixture.detectChanges();
       expect(badge()).toBe(en.jobs.lifecycle.state.waking);
       expect(root.querySelector('[data-testid="result-waits"]')?.textContent).toBe(en.jobs.lifecycle.reason.lastVolumeBusy);
-      expect(root.textContent).not.toContain('The model cannot be used.');
       expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it('shows a resumed job that cannot start as paused, with the reason', async () => {
-    const why = "This job can't start: SRW can't confirm whether the disk of its last VM was kept or deleted. An operator has to look at it.";
-    const root = await render({}, null, undefined, {status: 'paused', error_message: why});
-    expect(root.querySelector('.byline app-badge')!.textContent).not.toContain(en.jobResult.queued);
-    expect(root.querySelector('[data-testid="result-reason"]')?.textContent).toBe(why);
   });
 
   it('offers no way on for a job that cannot be resumed', async () => {

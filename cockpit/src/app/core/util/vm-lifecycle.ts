@@ -28,10 +28,7 @@ export function workspaceLifecycleReasonKey(reason: string): string {
   return 'jobs.lifecycle.reason.attention';
 }
 
-/**
- * Whether a resumed job waits until the storage of its last run is free. It then
- * starts by itself, and its `error_message` is from before the Resume.
- */
+/** Whether a resumed job waits until the storage of its last run is free. It then starts by itself. */
 export function waitsForLastVolume(
   job: {workspace_lifecycle?: WorkspaceLifecycleView | null} | null | undefined,
 ): boolean {
