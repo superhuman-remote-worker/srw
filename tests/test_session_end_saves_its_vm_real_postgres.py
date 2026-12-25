@@ -688,6 +688,44 @@ async def test_a_delete_gets_through_a_held_sleep(db, monkeypatch, who):
 
 
 @pytest.mark.asyncio
+async def test_a_delete_of_an_earlier_life_does_not_reach_the_end_of_the_next(
+    db, monkeypatch
+):
+    """It began before the first End was done, and its turn comes late. Somebody has
+    resumed the Session since, and that life ends just now."""
+    session = await _ending(db, monkeypatch)
+    earlier = dict(await db.get_thread(session.owner))
+    await session.ends_at_last()
+    assert await db.resume_thread(session.owner)
+    await session.gets_a_vm()
+    await session.its_vm_boots()
+    session.the_guest(answers=True)
+    session.has_a_store(Store(db))
+    session.store.works = False
+    vm = await session.record()
+    assert await session.ends_once() == STILL_GOING
+    await session.is_held(vm)
+    before = dict(await db.get_thread(session.owner))
+
+    end = controls.thread_retirement_operations(main.app.state.resources)
+    with pytest.raises(HTTPException) as answer:
+        await end.end_thread_flow(session.owner, earlier, permanent=True, force=True)
+
+    assert answer.value.status_code == 409
+    assert "it was resumed in the meantime" in answer.value.detail["message"]
+    assert dict(await db.get_thread(session.owner)) == before
+
+    # Its files are saved, and it stays.
+    session.store.works = True
+    await session.the_pause_is_over()
+    await session.ends_at_last()
+    await session.detector_passes(2)
+    # The try that failed, and the one that this End has waited for.
+    assert len(session.store.saves) == 2
+    assert (await db.get_thread(session.owner))["status"] == "ended"
+
+
+@pytest.mark.asyncio
 async def test_a_session_that_was_woken_is_not_deleted_afterwards(db, monkeypatch):
     """It slept, its accepted Delete never began, and it is ended later on."""
     session = await _held_sleep(db, monkeypatch)

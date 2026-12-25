@@ -238,6 +238,39 @@ async def test_a_click_on_a_wake_that_is_held_says_what_helps(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [False, True], ids=["end", "delete"])
+async def test_a_wake_that_is_held_for_a_passing_fault_is_waking_up(
+    db, setup, monkeypatch, delete
+):
+    """A pass that failed holds it for a minute. Its creation still waits."""
+    thread, waking, _source = await waking_session(db, setup, monkeypatch)
+    Cluster(db, monkeypatch, await db.get_thread(str(thread["id"])))
+    store = VMIdleLifecycleStore(db)
+    operation = await store.claim(str(waking["id"]), claimant="a-pass")
+    assert await store.hold(
+        str(waking["id"]),
+        token=operation["claim_token"],
+        claimant="a-pass",
+        reason="effect_unavailable",
+    )
+    before = await everything(db, thread)
+    assert before[1][0]["phase"] == "wake_held"
+
+    with pytest.raises(HTTPException) as refused:
+        await click(db, thread, delete=delete)
+
+    detail = refused.value.detail
+    assert detail["code"] == "session_vm_is_starting"
+    assert "it is waking up" in detail["message"]
+    assert "administrator" not in detail["message"]
+    assert await everything(db, thread) == before
+
+    # And so it does, without anybody.
+    await a_pass_looks(db, waking)
+    assert (await everything(db, thread))[1][0]["phase"] == "waking"
+
+
+@pytest.mark.asyncio
 async def test_a_wake_that_writes_its_record_just_before_begin_is_waited_for_too(
     db, setup, monkeypatch
 ):
@@ -371,7 +404,9 @@ async def test_a_delete_over_an_end_that_gave_the_vm_up_writes_nothing(
     assert detail["code"] == "session_end_left_open"
     assert "it is already ending" in detail["message"]
     assert "administrator has to look at it" in detail["message"]
-    assert "Open" not in detail["message"] and "again" not in detail["message"]
+    # This Delete is not noted, and nobody can open the Session.
+    assert detail["message"].endswith("Delete it again when it has ended.")
+    assert "Open" not in detail["message"]
     assert await everything(db, thread) == before
 
 
@@ -410,6 +445,31 @@ async def test_a_delete_during_an_end_is_noted_and_the_detector_finishes_both(
     await detector_passes(db, monkeypatch, 4)
     assert cluster.asked == [False, True] and not cluster.disk
     assert await db.get_thread(str(thread["id"])) is None
+
+
+@pytest.mark.asyncio
+async def test_a_delete_is_not_noted_with_the_end_of_a_later_life(
+    db, setup, monkeypatch
+):
+    """The End that it met was finished, somebody has resumed the Session, and now
+    that one ends. Nobody has given its files up."""
+    thread, _waking, source = await waking_session(db, setup, monkeypatch)
+    await wakes.actuate(db, setup, source["request_id"])
+    await _begin_an_end(db, thread, monkeypatch)
+    cluster = Cluster(db, monkeypatch, await db.get_thread(str(thread["id"])))
+    end = retirement_operations().end_thread_flow
+    earlier = dict(await db.get_thread(str(thread["id"])))
+    earlier["runtime_generation"] = uuid4()
+    before = await everything(db, thread)
+
+    async with db.try_thread_advisory_lock(str(thread["id"])) as owned:
+        assert owned
+        with pytest.raises(HTTPException) as refused:
+            await end(str(thread["id"]), earlier, permanent=True, force=False)
+
+    assert refused.value.status_code == 409
+    assert "it was resumed in the meantime" in refused.value.detail["message"]
+    assert await everything(db, thread) == before and cluster.asked == []
 
 
 @pytest.mark.asyncio

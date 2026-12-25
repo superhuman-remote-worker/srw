@@ -2392,17 +2392,33 @@ def _end_was_left_in_its_sleep(thread: Mapping[str, Any] | None) -> bool:
     return (thread or {}).get("status") == "suspended" and _end_is_open(thread)
 
 
-async def _delete_comes_after_its_end(store: Any, thread_id: str) -> bool:
+def _is_of_this_life(thread: Mapping[str, Any], life: str) -> None:
+    """A Delete is for the Session as it was when the Delete began. A Resume makes a
+    new life. An End of that one still saves its files, and nobody has deleted it."""
+    if str(thread.get("runtime_generation")) != life:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "pinned_runtime_identity_mismatch",
+                "message": "The session was not deleted: it was resumed in the "
+                "meantime. Delete it again if it should still go.",
+            },
+        )
+
+
+async def _delete_comes_after_its_end(store: Any, thread_id: str, life: str) -> bool:
     """That End is authorized, so it is finished first. From now on it saves nothing,
     and the detector goes on with both. False: there is no such End, or no VM."""
     thread = await store.get_thread(thread_id)
-    return (
-        thread is not None
-        and _end_is_open(thread)
-        and thread.get("runtime_retirement_authorized_at") is not None
-        and await give_the_files_up(
-            store, thread, str(thread["runtime_retirement_token"]), then_delete=True
-        )
+    if (
+        thread is None
+        or not _end_is_open(thread)
+        or thread.get("runtime_retirement_authorized_at") is None
+    ):
+        return False
+    _is_of_this_life(thread, life)
+    return await give_the_files_up(
+        store, thread, str(thread["runtime_retirement_token"]), then_delete=True
     )
 
 
@@ -2542,7 +2558,11 @@ async def _end_thread_flow_owned(
         )
     if permanent and not stateless:
         held = await postgres_db.get_thread(thread_id)
-        if (token := held_end(held)) and await give_the_files_up(
+        if token := held_end(held):
+            _is_of_this_life(
+                held, expected_runtime_generation or str(thread["runtime_generation"])
+            )
+        if token and await give_the_files_up(
             postgres_db, held, token, then_delete=True
         ):
             # What an End or a sleep has begun cannot become a Delete. So that is
@@ -2623,6 +2643,7 @@ async def _end_thread_flow_owned(
             ending=not ahead_of_permanent_delete,
         )
     if not stateless and permanent:
+        life = expected_runtime_generation or str(thread.get("runtime_generation"))
         goes_on_later = {
             "status": "ending",
             "retirement_disposition": "ended",
@@ -2652,12 +2673,13 @@ async def _end_thread_flow_owned(
                 )
             except HTTPException:
                 # It waits for a save, for example, that this Delete makes needless.
-                if not await _delete_comes_after_its_end(postgres_db, thread_id):
+                if not await _delete_comes_after_its_end(postgres_db, thread_id, life):
                     raise
                 return goes_on_later
             thread = await postgres_db.get_thread(thread_id)
             if thread is None:
                 return {"status": "deleted"}
+            _is_of_this_life(thread, life)
             if thread.get("status") == "ended":
                 # A Resume from here on makes a Session that nobody deleted.
                 initial_status = "ended"
@@ -2673,7 +2695,7 @@ async def _end_thread_flow_owned(
             return goes_on_later
         if terminal_join in {"wake_won", "held"}:
             # Somebody else can be at that End just now, such as the detector.
-            if await _delete_comes_after_its_end(postgres_db, thread_id):
+            if await _delete_comes_after_its_end(postgres_db, thread_id, life):
                 return goes_on_later
             raise HTTPException(
                 status_code=409,

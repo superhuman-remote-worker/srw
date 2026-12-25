@@ -315,6 +315,7 @@ async def wait_for_the_vm_of_a_wake(
     if wake is not None:
         from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 
+        idle = VMIdleLifecycleStore(store)
         code = "session_vm_is_starting"
         done, again = ("deleted", "Delete") if deleting else ("ended", "End")
         if wake["ends"]:
@@ -326,13 +327,19 @@ async def wait_for_the_vm_of_a_wake(
                 "was changed, and its disk is kept. If the session has not ended in a "
                 "few minutes, an administrator has to look at it."
             )
-        elif wake["phase"] == "wake_held":
+            if deleting:
+                why += " Delete it again when it has ended."
+        elif (
+            wake["phase"] == "wake_held"
+            # One that is held for a passing fault goes on at its next look.
+            and (await idle.wake_progress(wake)).state == "blocked"
+        ):
             # Its creation has stopped.
             why = (
                 f"its VM did not start, and it has to run before the session can be "
                 f"{done}. Nothing was changed. "
             )
-            if await VMIdleLifecycleStore(store).starts_again_when_asked(wake["id"]):
+            if await idle.starts_again_when_asked(wake["id"]):
                 why += (
                     "Open the session, so that SRW tries the start once more. "
                     f"{again} it when its VM is running. If the VM does not start "
