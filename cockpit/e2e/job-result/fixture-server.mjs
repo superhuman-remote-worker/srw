@@ -245,8 +245,10 @@ async function answerJob(req, res, method, entry, rest) {
         return json(res, 422, {detail: {code: 'feedback_required', message: 'fixture: feedback required'}});
       }
       state.resumes.push(body);
-      // As on a real server: queued as `paused` until an agent is free.
+      // As on a real server: queued as `paused` until an agent is free, and the
+      // error it stopped with is gone.
       job.status = 'paused';
+      job.error_message = null;
       setTimeout(() => {
         if (job.status === 'paused') job.status = 'processing';
       }, 4_000).unref();

@@ -578,9 +578,9 @@ test('says which job is open, and when an agent hands in again', async ({page}) 
   await page.locator('.feedback').getByRole('button', {name: 'Send to the agent'}).click();
   await expect(page.getByTestId('review-next').getByRole('button')).toBeFocused();
   await page.request.post('/__e2e/next-round', {data: {job: JOB.report, files: {}}});
-  await expect(said).toContainText('Ready for review', {timeout: 14_000});
-  // The button that had the focus is gone.
-  await expect(page.locator('.title')).toBeFocused();
+  // The button that had the focus is gone, once the page has seen the new round.
+  await expect(page.locator('.title')).toBeFocused({timeout: 14_000});
+  await expect(said).toContainText('Ready for review');
   await page.goto('/jobs');
   await expect(page).toHaveTitle('Cockpit');
 });
