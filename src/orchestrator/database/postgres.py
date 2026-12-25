@@ -41046,6 +41046,7 @@ class PostgresDB:
         expected_status: str,
         completion_control_claim_id: str,
         lift_operator_pause_hold: str | None = None,
+        append_queued_feedback_reason: str | None = None,
     ) -> bool:
         """Atomically shed stale workspace state and consume a control claim.
 
@@ -41124,6 +41125,7 @@ class PostgresDB:
                         completion_commands_enabled=True,
                         completion_control_claim_id=claim_id,
                         lift_operator_pause_hold=lift_operator_pause_hold,
+                        append_queued_feedback_reason=append_queued_feedback_reason,
                     )
                     if queued is None:
                         raise _ResumeCASLostError

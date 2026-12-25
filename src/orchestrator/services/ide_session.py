@@ -62,6 +62,7 @@ from orchestrator.services.job_workspace_restore_record import (
     record_restore_attempt,
     reset_restore_hold,
 )
+from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
     RESTORE_KEY,
     WakeDependencies,
@@ -444,7 +445,7 @@ def ide_workspace_wake_state(
     """
     if job.get("status") in _FINISHED_JOB_STATUSES:
         return None
-    if not job_workspace_needs_wake(job):
+    if job_needs_vm(dict(job)) or not job_workspace_needs_wake(job):
         return None
     context = _job_context(job)
     workspace = context.get("workspace_container")

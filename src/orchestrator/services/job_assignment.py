@@ -299,7 +299,8 @@ class JobAssignmentOperations:
         the workspace record is kept for the wake (moving a restore's live Pod
         out of the context is refused) and no completion-control claim is
         taken, as the Resume control does. The requested agent is not reserved,
-        and a held restore stays held: only Resume restores it again.
+        and a held restore stays held: only Resume restores it again. The same
+        holds for a job whose VM has lost its disk, also when a new VM runs.
         """
         dependencies = self.dependencies
         if dependencies.completion_commands_enabled() or job["status"] != "created":
@@ -319,7 +320,7 @@ class JobAssignmentOperations:
             "status": "queued",
             "job_id": job_id,
             "message": (
-                f"{workspace_wake_message(job, hold_reset=False)}. "
+                f"{workspace_wake_message(job, hold_reset=False).rstrip('.')}. "
                 "The requested agent was not reserved."
             ),
         }

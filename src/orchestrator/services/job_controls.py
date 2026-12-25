@@ -50,6 +50,7 @@ from orchestrator.services.job_workspace_restore_record import (
     claim_of_a_held_job,
     hold_restore_for_volume,
     reset_restore_hold,
+    vm_disk_hold,
 )
 from orchestrator.services.job_workspace_wake import (
     QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
@@ -195,9 +196,11 @@ def _held_restore_of_a_deleted_workspace(job_id: str, job: Mapping[str, Any]) ->
     and waits as such a job does until the cleanup sweep has settled the end
     of its last Pod. The held branch would queue it at once, and the
     dispatcher would then fail it."""
-    if not job_workspace_needs_wake({**job, "id": job_id}):
-        return False
     context = _job_context(job)
+    if vm_disk_hold(context) is not None or not job_workspace_needs_wake(
+        {**job, "id": job_id}
+    ):
+        return False
     restore = context.get(RESTORE_KEY)
     workspace = context.get("workspace_container")
     return (
@@ -1212,6 +1215,8 @@ class JobControlOperations:
         (``person_resumes``) lets the job go on from Git, and the loss of
         exactly that claim is accepted once the write won. Every other answer
         is an error and leaves the job held (:meth:`_volume_the_job_lost`).
+        A job held for the disk of its VM is only queued here:
+        :meth:`_go_on_without_the_vm_disk` has asked for that disk before.
 
         The caller handles a lost write in its own way and triggers the
         dispatcher. ``job`` is updated in place when the row moved to the
@@ -1221,7 +1226,7 @@ class JobControlOperations:
             return None
         store = self.dependencies.store
         lost_volume: str | None = None
-        if resume_control:
+        if resume_control and vm_disk_hold(_job_context(job)) is None:
             restore = _job_context(job).get(RESTORE_KEY)
             if isinstance(restore, dict) and restore.get("held") is True:
                 if restore.get("last_error") in RESTORE_VOLUME_HOLDS:
@@ -1907,6 +1912,8 @@ class JobControlOperations:
                 return context_merge
 
             given_up: str | None = None
+            #: A Job that was held for its disk keeps what came while it waited.
+            keeps_feedback: dict[str, str] = {}
 
             async def _queued_answer(
                 message: str,
@@ -2019,6 +2026,7 @@ class JobControlOperations:
                         context_merge,
                         expected_status=expected_status,
                         lift_operator_pause_hold=operator_pause_lift,
+                        **keeps_feedback,
                         **(
                             {"owner_resume_user_id": user.get("id") if user else None}
                             if workspace_context_key == "vm"
@@ -2047,6 +2055,7 @@ class JobControlOperations:
                             expected_status=expected_status,
                             completion_control_claim_id=str(control_claim.claim_id),
                             lift_operator_pause_hold=operator_pause_lift,
+                            **keeps_feedback,
                         )
                     except Exception:
                         await self.dependencies.completion_control.abort(control_claim)
@@ -2059,6 +2068,7 @@ class JobControlOperations:
                         context_merge,
                         expected_status=expected_status,
                         lift_operator_pause_hold=operator_pause_lift,
+                        **keeps_feedback,
                         **self.dependencies.completion_control.resume_guard_kwargs(),
                     )
                 if not queued and job.get("execution_lane") == "stateless":
@@ -2097,6 +2107,7 @@ class JobControlOperations:
                                         fallback_claim.claim_id
                                     ),
                                     lift_operator_pause_hold=operator_pause_lift,
+                                    **keeps_feedback,
                                 )
                             except Exception:
                                 await self.dependencies.completion_control.abort(
@@ -2124,6 +2135,7 @@ class JobControlOperations:
                                 context_merge,
                                 expected_status=expected_status,
                                 lift_operator_pause_hold=operator_pause_lift,
+                                **keeps_feedback,
                                 **self.dependencies.completion_control.resume_guard_kwargs(),
                             )
                         if queued:
@@ -2138,9 +2150,14 @@ class JobControlOperations:
             given_up = await self._go_on_without_the_vm_disk(
                 job_id, job, person_resumes=user is not None
             )
-            if given_up is not None:
+            if given_up is not None or vm_disk_hold(_job_context(job)) is not None:
+                # It is not held any more: a person accepted, or its disk is there.
                 job = dict(await self.dependencies.store.get_job(job_id) or job)
                 resume_context = _job_context(job)
+                keeps_feedback = {
+                    "append_queued_feedback_reason": QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON
+                }
+            if given_up is not None:
                 if self.dependencies.get_vm_context(job).get("status") not in {
                     None,
                     "deleted",
@@ -2156,6 +2173,7 @@ class JobControlOperations:
                             _resume_context_merge(),
                             expected_status=str(job["status"]),
                             lift_operator_pause_hold=operator_pause_lift,
+                            **keeps_feedback,
                             **self.dependencies.completion_control.resume_guard_kwargs(),
                         ),
                     )

@@ -65,7 +65,6 @@ from orchestrator.services.job_workspace_runtime import (
 from orchestrator.services.job_workspace_restore_record import (
     arm_git_rebuild_notice,
     hold_restore_for_volume,
-    vm_disk_hold,
 )
 from orchestrator.services.job_workspace_wake import (
     WakeState,
@@ -1055,9 +1054,6 @@ async def _preflight_job(
                 status="failed",
                 error_message=str(permission_error.detail),
             )
-            return None
-        if vm_disk_hold(job.get("context")) is not None:
-            # Its files were on a disk that is not there. Only a person goes on.
             return None
         if await arm_git_rebuild_notice(
             dependencies.store, job=job, path="_preflight_job"

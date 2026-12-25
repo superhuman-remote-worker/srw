@@ -2394,12 +2394,13 @@ def _subjob_on_its_parents_workspace():
     return row
 
 
-def _vm_tier_job():
+def _vm_tier_job(**context):
     """A job after its VM upgrade, with the container it ran in before."""
     row = _waiting_job(
         ws=_asleep(),
         _workspace_contract=VM_UPGRADE_CONTRACT,
         vm={"requested": True, "upgrade_from": "container"},
+        **context,
     )
     row["config_override"] = {"workspace": {"backend": "vm"}}
     return row
@@ -2537,6 +2538,18 @@ def _calls(rec, name):
         ),
         pytest.param(_subjob_on_its_parents_workspace(), None, id="subjob"),
         pytest.param(_vm_tier_job(), None, id="vm-tier"),
+        # The predicate holds this one, but not for its old container.
+        pytest.param(
+            _vm_tier_job(
+                workspace_restore={
+                    **_hold(),
+                    "last_error": "workspace volume is gone",
+                    "vm_disk": "disk-1",
+                }
+            ),
+            None,
+            id="vm-tier-without-its-disk",
+        ),
         pytest.param(
             _waiting_job(ws=_ws("ready", pod_ip="10.0.0.9")), None, id="ready"
         ),
@@ -2642,10 +2655,13 @@ def test_the_ide_wake_state_follows_the_view_and_the_predicate(row, expected):
     if "config_override" in row:
         assert job_needs_vm(row) is True
     if expected is None and row["status"] == "pending_review":
-        # None comes from the predicate or the view, never from a guess.
-        assert not job_workspace_needs_wake(row) or (
-            container_job_lifecycle_view(row) or {}
-        ).get("state") in ("releasing", "wake_held")
+        # None comes from the VM tier, the predicate or the view, never from a guess.
+        assert (
+            job_needs_vm(row)
+            or not job_workspace_needs_wake(row)
+            or (container_job_lifecycle_view(row) or {}).get("state")
+            in ("releasing", "wake_held")
+        )
     if expected == "held":
         # Also for a deleted record with the marker: the start path retries it.
         assert container_job_lifecycle_view(row)["state"] == "wake_held"
