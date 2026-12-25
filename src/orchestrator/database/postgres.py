@@ -298,6 +298,7 @@ from orchestrator.services.job_workspace_restore_record import (
 )
 from orchestrator.services.workspace_access_leases import live_access_lease_sql
 from orchestrator.services.workspace_sleep_gate import (
+    live_talk_holds_on_conn,
     shared_child_exists_on_conn,
     unfinished_execution_work_on_conn,
 )
@@ -24332,8 +24333,9 @@ class PostgresDB:
 
         ``require_idle_owner`` is a cleanup nobody asked for (the reaper's, and
         that settle).  When the job works or will without a person
-        (``automatic_cleanup_refuses``), or a child that is not finished runs
-        on its Pod, it is refused; only an earlier intent of it is replayed.
+        (``automatic_cleanup_refuses``), somebody talks to it, or a child that
+        is not finished runs on its Pod, it is refused; only an earlier intent
+        of it is replayed.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -24663,15 +24665,19 @@ class PostgresDB:
                         return None
 
                 if require_idle_owner and owner is not None and not stale_predecessor:
-                    # The child in a statement of its own after the row lock:
-                    # the reaper asked for one only when it listed the Pods.
-                    if automatic_cleanup_refuses(
-                        status=str(owner["owner_status"]),
-                        assigned_agent_id=owner["assigned_agent_id"],
-                        freeze_data=owner["freeze_data"],
-                        context=state,
-                    ) or await shared_child_exists_on_conn(
-                        conn, job_id=owner_uuid, context=state
+                    # The child and the talk in statements of their own after
+                    # the row lock: the reaper asked only when it listed the Pods.
+                    if (
+                        automatic_cleanup_refuses(
+                            status=str(owner["owner_status"]),
+                            assigned_agent_id=owner["assigned_agent_id"],
+                            freeze_data=owner["freeze_data"],
+                            context=state,
+                        )
+                        or await shared_child_exists_on_conn(
+                            conn, job_id=owner_uuid, context=state
+                        )
+                        or await live_talk_holds_on_conn(conn, job_id=owner_uuid)
                     ):
                         # Only replay an exact committed intent. A stale idle
                         # selection cannot fence restore work, cancel creation,

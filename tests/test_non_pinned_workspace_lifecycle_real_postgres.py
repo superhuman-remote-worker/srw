@@ -4222,6 +4222,39 @@ async def test_idle_reap_allows_a_durable_operator_pause(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, talk, allowed",
+    [
+        ("pending_review", "active", False),
+        ("waiting_for_reply", "ringing", False),
+        ("waiting_for_reply", "ended", True),
+    ],
+)
+async def test_idle_reap_leaves_a_job_somebody_talks_to(db, status, talk, allowed):
+    from tests.test_container_idle_release_store_real_postgres import add_talk
+
+    owner, runtime_uid, _, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    await db.execute("UPDATE jobs SET status=$2 WHERE id=$1", owner, status)
+    await add_talk(db, owner, talk, accepted=1)
+
+    prepared = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner),
+        owner_kind="job",
+        scope="workspace_container",
+        runtime_incarnation=runtime_uid,
+        target_disposition="deleted",
+        reclaim_shared_resources=False,
+        admission_source="automatic",
+        automatic_admission_enabled=True,
+        require_idle_owner=True,
+    )
+
+    assert (prepared is not None) is allowed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("hold_kind", ["malformed", "recovery", "worker"])
 async def test_idle_reap_keeps_unknown_holds_ineligible(db, hold_kind):
     owner, runtime_uid, _, _ = await _create_settled_authoritative_runtime(
