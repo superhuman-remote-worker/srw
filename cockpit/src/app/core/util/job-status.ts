@@ -75,7 +75,7 @@ export interface JobOutcomeView {
     status?: string | null;
     completion_outcome_kind?: string | null;
     workspace_recovery?: {state?: string | null} | null;
-    vm_creation?: {resumable?: boolean; state?: string} | null;
+    vm_creation?: {resumable?: boolean} | null;
 }
 
 /** Presentation status for a job whose storage status stays rolling-safe. */
@@ -194,7 +194,7 @@ export function pausedCopy(
         : null;
 }
 
-export interface JobsListResumeView extends JobOutcomeView, Omit<PausedJobView, 'vm_creation'> {}
+export interface JobsListResumeView extends Omit<JobOutcomeView, 'vm_creation'>, PausedJobView {}
 
 /**
  * Whether the Jobs list and the job's page offer Resume: a job that stopped
