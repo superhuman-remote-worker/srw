@@ -5,6 +5,7 @@ Every route uses the existing job access and project scope gate.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -16,6 +17,8 @@ from starlette.responses import JSONResponse
 from orchestrator.security.access import require_job_access
 from orchestrator.services import job_repo_reads
 from orchestrator.services.canvas_files import (
+    MATERIALIZATION_QUEUE_TIMEOUT,
+    MAX_BUFFERED_RESPONSES,
     CanvasFileError,
     CanvasResponseLease,
     acquire_canvas_response_lease,
@@ -24,10 +27,40 @@ from orchestrator.services.canvas_files import (
 router = APIRouter()
 
 
+# Job files share the response buffers with Canvas and session downloads. They
+# may take half, so slow job downloads leave room for the other two.
+_JOB_FILE_SLOTS = asyncio.Semaphore(max(1, MAX_BUFFERED_RESPONSES // 2))
+
+
+class _JobFileLease:
+    """A job file slot and a shared response buffer, released together."""
+
+    def __init__(self, buffer: CanvasResponseLease):
+        self._leases = (buffer, CanvasResponseLease(_JOB_FILE_SLOTS))
+
+    @classmethod
+    async def acquire(cls) -> _JobFileLease:
+        try:
+            await asyncio.wait_for(
+                _JOB_FILE_SLOTS.acquire(), max(0.1, MATERIALIZATION_QUEUE_TIMEOUT)
+            )
+        except TimeoutError:
+            raise HTTPException(503, "Workspace storage is busy") from None
+        try:
+            return cls(await acquire_canvas_response_lease())
+        except BaseException:
+            _JOB_FILE_SLOTS.release()
+            raise
+
+    def release(self) -> None:
+        for lease in self._leases:
+            lease.release()
+
+
 class _LeasedFileResponse(Response):
     """Keep file response capacity until ASGI sends the body or fails."""
 
-    def __init__(self, *args: Any, lease: CanvasResponseLease, **kwargs: Any):
+    def __init__(self, *args: Any, lease: _JobFileLease, **kwargs: Any):
         super().__init__(*args, **kwargs)
         self._lease = lease
 
@@ -102,10 +135,10 @@ async def get_repo_file(
         Dict with path, content (text), and size
     """
     _, job = await dependencies.require_job_access(request, dependencies.store, job_id)
-    lease: CanvasResponseLease | None = None
+    lease: _JobFileLease | None = None
     try:
         if job_repo_reads.uses_virtual_job_files(job):
-            lease = await acquire_canvas_response_lease()
+            lease = await _JobFileLease.acquire()
         if download is True:
             path, raw = await job_repo_reads.download_job_file(
                 job_id=job_id,

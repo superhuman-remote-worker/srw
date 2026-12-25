@@ -114,8 +114,12 @@ def _without_overrides(config, override):
     return result
 
 
-def is_shipped_centurion(row, config_dir, *, version=1):
-    """Both stored views must match recognised, unedited shipped content."""
+def is_shipped_centurion(row, config_dir, *, version=1, phases_marked_at=None):
+    """Both stored views must match recognised, unedited shipped content.
+
+    It never shipped with ``phases: true``. The one-time backfill wrote that at
+    ``phases_marked_at`` at the latest; in a later revision an operator did.
+    """
     history = json.loads(
         (
             config_dir / "experts" / "centurion" / "upgrades" / f"{version}.json"
@@ -126,11 +130,16 @@ def is_shipped_centurion(row, config_dir, *, version=1):
         _comparison(candidate, digests)
         for candidate in shipped_predecessors(config_dir, "centurion", version)
     ]
-    return (
+    if not (
         content_revision(row["resolved"]["spec"]) == row["revision"]
         and _comparison(row["document"], digests) in expected
         and _comparison(row["resolved"], digests)
         == _comparison(row["document"], digests)
+    ):
+        return False
+    phases = srw_private_config(row["document"])["config"].get("phases")
+    return phases is not True or (
+        phases_marked_at is not None and row["updated_at"] <= phases_marked_at
     )
 
 
@@ -199,8 +208,11 @@ async def upgrade_bundled_expert(db, store, config_dir, document, *, version=1):
     )
     changed = False
     if row:
+        marked_at = await db.fetchval(
+            "SELECT updated_at FROM system_settings WHERE key='jobs.phases_backfill'"
+        )
         if not row.get("managed_by") and is_shipped_centurion(
-            row, config_dir, version=version
+            row, config_dir, version=version, phases_marked_at=marked_at
         ):
             await _preserve_standing_sessions(db, row, document)
             resolved = preview_documents([document])["resolved"][0]

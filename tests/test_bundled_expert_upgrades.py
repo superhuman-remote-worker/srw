@@ -1,6 +1,7 @@
 """Bundled repairs leave every operator variation owned by the operator."""
 
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -350,8 +351,26 @@ async def test_imported_unedited_persona_and_automatic_phases_are_repaired():
     row["resolved"] = deepcopy(document)
     row["revision"] = content_revision(document["spec"])
     db, store = mocks(row)
+    # The backfill commits the row, then its marker.
+    row["updated_at"] = datetime.now(timezone.utc)
+    db.fetchval.side_effect = [None, row["updated_at"] + timedelta(milliseconds=150)]
     assert await upgrade_bundled_expert(db, store, CONFIG, shipped())
     assert "phases" not in srw_private_config(store.save.call_args.args[0])["config"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backfill", ["never ran", "ran before the edit"])
+async def test_phases_an_operator_turned_on_are_an_edit(backfill):
+    row = old_row()
+    for view in ("document", "resolved"):
+        row[view]["spec"]["runtime"]["config"]["config"]["phases"] = True
+    row["revision"] = content_revision(row["document"]["spec"])
+    row["updated_at"] = datetime.now(timezone.utc)
+    marked_at = None if backfill == "never ran" else row["updated_at"] - timedelta(1)
+    db, store = mocks(row)
+    db.fetchval.side_effect = [None, marked_at]
+    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    store.save.assert_not_awaited()
 
 
 @pytest.mark.asyncio

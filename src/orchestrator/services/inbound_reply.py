@@ -223,6 +223,9 @@ async def route_inbound_reply(
     from hashlib import sha256
 
     from orchestrator.database.repositories import officers
+    from orchestrator.services.manifest_execution_retirement import (
+        lock_manifest_execution_catalog,
+    )
 
     db = dependencies.store
     args = (
@@ -258,6 +261,9 @@ async def route_inbound_reply(
     # The worker row serializes the pass, other replies and manual starts.
     # Bind ordinary store helpers to this transaction, including email dedup.
     async with db.transaction_scope() as conn:
+        # Lock order everywhere: catalog, automations, run queue, job. Deleting
+        # a project takes the catalog first, then its jobs and automations.
+        await lock_manifest_execution_catalog(conn)
         worker = await officers.lock_automation(conn, job["automation_id"])
         paired = (
             worker
@@ -269,6 +275,9 @@ async def route_inbound_reply(
                 worker["officer"],
             )
         )
+        locked = await officers.lock_reply_job(conn, job_id)
+        if not locked:
+            raise ValueError(f"Job '{job_id}' not found")
         if not paired:
             await dependencies.guard_completion_control(job_id, source="inbound_reply")
             if email_message_id and not await db.claim_inbound_email(email_message_id):
@@ -278,9 +287,6 @@ async def route_inbound_reply(
             return await _route_inbound_reply(
                 *args, dependencies=dependencies, triage_decision=triage_decision
             )
-        locked = await officers.lock_reply_job(conn, job_id)
-        if not locked:
-            raise ValueError(f"Job '{job_id}' not found")
         job = await db.get_job(job_id)
         await dependencies.guard_completion_control(job_id, source="inbound_reply")
         original = await conn.fetchrow(
@@ -292,12 +298,12 @@ async def route_inbound_reply(
         if original is None:
             raise ValueError("The officer's original message was not found")
         # Equal submissions answer the same outbound message once. A new
-        # outbound message permits the same answer again.
+        # outbound message, or another email, permits the same answer again.
         digest = sha256(message.encode()).hexdigest()
         generation = str(
             uuid5(
                 NAMESPACE_URL,
-                f"officer-reply:{job_id}:{original['id']}:{resolver_id or sender_email or job.get('user_id')}:{digest}",
+                f"officer-reply:{job_id}:{original['id']}:{resolver_id or sender_email or job.get('user_id')}:{email_message_id or ''}:{digest}",
             )
         )
         duplicate_sequence = await conn.fetchval(
@@ -317,10 +323,12 @@ async def route_inbound_reply(
         if email_message_id and not await db.claim_inbound_email(email_message_id):
             return "reply_already_recorded", sequence - 1
         source = "session"
-        if sender_email:
+        # An email always names a sender here, "" when it had none.
+        if sender_email is not None:
             owner = await db.get_user(str(job["user_id"]))
             if (
                 not owner
+                or not sender_email.strip()
                 or (owner.get("email") or "").casefold()
                 != sender_email.strip().casefold()
             ):
@@ -389,6 +397,10 @@ async def route_inbound_reply(
             pending = list(
                 officers.officer_state(worker).get(officers.STATE_PENDING_REPLIES) or []
             )
+            if resume_feedback:
+                pending = await officers.settle_earlier_feedback(
+                    conn, pending, job_id, context.get("queued_feedback") or ""
+                )
             pending.append(
                 {
                     "job_id": job_id,

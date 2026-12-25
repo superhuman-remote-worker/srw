@@ -644,6 +644,11 @@ class TestVirtualJobFiles:
             "output/job_completion.json",
             ".srw_seeded",
             "secrets.txt",
+            ".env.production",
+            "app/.npmrc",
+            ".aws/credentials",
+            "output/client.pem",
+            "output/id_ed25519",
             "trace.log",
             "citations.db",
             "repos/a/file",
@@ -657,6 +662,15 @@ class TestVirtualJobFiles:
                 f"/api/jobs/{JOB_ID}/repo/file", params={"path": path}
             )
             assert response.status_code == 404
+
+    @pytest.mark.parametrize("path", ["app/.env.example", "output/environment.md"])
+    def test_ordinary_names_near_credentials_stay_visible(self, virtual, path):
+        virtual.store.put(virtual.prefix + path, b"text")
+        with TestClient(virtual.app) as client:
+            response = client.get(
+                f"/api/jobs/{JOB_ID}/repo/file", params={"path": path}
+            )
+        assert response.json()["content"] == "text"
 
     @pytest.mark.parametrize(
         "path",
@@ -780,6 +794,39 @@ class TestVirtualJobFiles:
             ):
                 await task
         assert slots._value == 1
+
+    @pytest.mark.asyncio
+    async def test_slow_job_downloads_leave_buffers_for_canvas(
+        self, virtual, monkeypatch
+    ):
+        import asyncio
+        from orchestrator.routers import job_repo
+        from orchestrator.services import canvas_files
+
+        monkeypatch.setattr(
+            canvas_files, "_RESPONSE_BUFFER_SEMAPHORE", asyncio.Semaphore(4)
+        )
+        monkeypatch.setattr(job_repo, "_JOB_FILE_SLOTS", asyncio.Semaphore(2))
+        monkeypatch.setattr(job_repo, "MATERIALIZATION_QUEUE_TIMEOUT", 0.1)
+        virtual.store.put(virtual.prefix + "output/report.md", b"report")
+
+        async def download():
+            return await get_repo_file(
+                _request(),
+                JOB_ID,
+                path="output/report.md",
+                ref=None,
+                download=True,
+                dependencies=virtual.deps,
+            )
+
+        unsent = [await download(), await download()]
+        with pytest.raises(HTTPException) as busy:
+            await download()
+        assert busy.value.status_code == 503
+        (await canvas_files.acquire_canvas_response_lease()).release()
+        unsent[0]._lease.release()
+        await download()
 
     @pytest.mark.asyncio
     async def test_response_capacity_is_reserved_before_reading(

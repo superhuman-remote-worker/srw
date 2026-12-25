@@ -32,6 +32,9 @@ from orchestrator.database.repositories import officers as store
 from orchestrator.routers import automations as routes
 from orchestrator.services import cron_dispatcher, officer_loop
 from orchestrator.services.default_experts import ExpertSelectionError
+from orchestrator.services.manifest_execution_retirement import (
+    lock_manifest_execution_catalog,
+)
 from orchestrator.services.manifest_officers import officer_edit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1773,7 +1776,15 @@ class TestOfficerNotices:
         assert notice["body"] == officer_loop.STARTED_BY_ANSWER
 
     @pytest.mark.asyncio
-    async def test_an_archived_project_is_no_broken_check(self, db, home, feed):
+    @pytest.mark.parametrize("vault_pending", [False, True])
+    async def test_an_archived_project_is_no_broken_check(
+        self, db, home, feed, monkeypatch, vault_pending
+    ):
+        monkeypatch.setattr(
+            officer_loop.officer_memory,
+            "vault_pending",
+            AsyncMock(return_value=vault_pending),
+        )
         officer = await _officer(db, home)
         await db.execute(
             "UPDATE projects SET status = 'archived' WHERE id = $1", UUID(home.project)
@@ -2261,7 +2272,7 @@ class TestPersonAnswers:
 
 class TestReplyReviewRegressions:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("path", ["reply", "pass"])
+    @pytest.mark.parametrize("path", ["reply", "pass", "removed officer"])
     async def test_reply_and_pass_wait_for_queue_before_locking_job(
         self, db, home, path
     ):
@@ -2270,6 +2281,10 @@ class TestReplyReviewRegressions:
         officer, job = await _reply_home(db, home)
         if path == "pass":
             await _person_reply(db, job)
+        if path == "removed officer":
+            await db.execute(
+                "DELETE FROM automations WHERE id = $1", UUID(officer.wake)
+            )
         async with db.acquire() as blocker:
             await enqueue_worker_batch(blocker, job_id=job)
             async with blocker.transaction():
@@ -2279,9 +2294,9 @@ class TestReplyReviewRegressions:
                 )
                 pid = blocker.get_server_pid()
                 task = asyncio.create_task(
-                    _person_reply(db, job)
-                    if path == "reply"
-                    else officer_loop.officer_pass(db)
+                    officer_loop.officer_pass(db)
+                    if path == "pass"
+                    else _person_reply(db, job)
                 )
                 try:
                     async with db.acquire() as observer:
@@ -2308,7 +2323,94 @@ class TestReplyReviewRegressions:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
         result = await asyncio.wait_for(task, 5)
-        assert result[0] == "starts_officer_run" if path == "reply" else result == 1
+        if path == "reply":
+            assert result[0] == "starts_officer_run"
+        if path == "pass":
+            assert result == 1
+
+    @pytest.mark.asyncio
+    async def test_a_reply_waits_for_the_catalog_before_the_officer(self, db, home):
+        """Deleting a project holds the catalog, then its jobs and automations."""
+        officer, job = await _reply_home(db, home)
+        async with db.acquire() as deletion, deletion.transaction():
+            await lock_manifest_execution_catalog(deletion)
+            task = asyncio.create_task(_person_reply(db, job))
+            await asyncio.sleep(0.3)
+            await deletion.execute(
+                "SELECT 1 FROM jobs j, automations a WHERE j.id = $1 AND a.id = $2 "
+                "FOR UPDATE NOWAIT",
+                UUID(job),
+                UUID(officer.worker),
+            )
+            assert not task.done()
+        assert (await asyncio.wait_for(task, 5))[0] == "starts_officer_run"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("read_first", [False, True])
+    async def test_a_second_urgent_answer_does_not_lose_the_first(
+        self, db, home, read_first
+    ):
+        from orchestrator.services.run_record_starts import StartRecord, record_start
+
+        async def start():
+            assert await record_start(
+                db,
+                StartRecord(
+                    job_id=job,
+                    lane="pinned",
+                    start_kind="resume",
+                    start_key=uuid4().hex + uuid4().hex,
+                    agent={"ownership_confirmed": True},
+                ),
+            )
+
+        officer, job = await _reply_home(db, home, status="paused")
+        await _person_reply(db, job, "take the recycled one", urgent=True)
+        if read_first:
+            await start()
+        await _end(db, job, "paused")
+        await _person_reply(db, job, "and order ten boxes", urgent=True)
+        await start()
+        await _end(db, job, "failed")
+        assert await officer_loop.officer_pass(db) == (0 if read_first else 1)
+        if not read_first:
+            kickoff = (await _jobs(db, officer.worker))[-1]["description"]
+            assert "take the recycled one" in kickoff
+            assert "ten boxes" not in kickoff
+
+    @pytest.mark.asyncio
+    async def test_an_email_without_a_sender_is_no_signed_in_answer(self, db, home):
+        officer, job = await _reply_home(db, home)
+        answer = await _person_reply(db, job, sender_email="", email_message_id="<x@y>")
+        assert answer[0] == "recorded_unverified_sender"
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+
+    @pytest.mark.asyncio
+    async def test_an_answer_carries_the_messages_it_can_refer_to(self, db, home):
+        """Two emails may both say "yes", each to another message of the thread."""
+        officer, job = await _reply_home(db, home)
+        await db.log_message(
+            job,
+            "paper",
+            "outbound",
+            "Boxes",
+            "Order ten boxes?",
+            "sent",
+            user_id=home.owner,
+        )
+        owner = (await db.get_user(home.owner))["email"]
+        for mail in ("<one@example.test>", "<two@example.test>"):
+            answer = await _person_reply(
+                db, job, "yes", sender_email=owner, email_message_id=mail
+            )
+            assert answer[0] == "starts_officer_run"
+        assert await officer_loop.officer_pass(db) == 1
+        kickoff = (await _jobs(db, officer.worker))[-1]["description"]
+        assert kickoff.count('"answer": "yes"') == 2
+        assert (
+            '"your_messages_newest_first": ["Order ten boxes?", '
+            '"Recycled or standard paper?"]' in kickoff
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("lane", ["pinned", "stateless"])

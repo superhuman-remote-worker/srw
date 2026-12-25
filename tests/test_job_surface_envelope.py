@@ -8,6 +8,7 @@ pre-E1 S1/S2 output — that gate deliberately does not apply here.
 
 from __future__ import annotations
 
+import json
 import inspect
 from datetime import datetime, timedelta, timezone
 from typing import get_args
@@ -630,8 +631,9 @@ class TestProgressAndSummaryHonesty:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("upgraded", [False, True])
 @pytest.mark.parametrize("tool", ["list_job_files", "get_job_file"])
-async def test_virtual_job_files_do_not_claim_a_git_revision(tool):
+async def test_virtual_job_files_do_not_claim_a_git_revision(tool, upgraded):
     paths = []
 
     async def handler(request):
@@ -662,6 +664,10 @@ async def test_virtual_job_files_do_not_claim_a_git_revision(tool):
             200,
             json={
                 "id": JOB_ID,
+                # The API answers the context as JSON text.
+                "context": json.dumps(
+                    {"workspace_container": {"state": "released"}} if upgraded else {}
+                ),
                 "workspace_contract": {
                     "assigned_backend": "virtual",
                     "effective_backend": "virtual",
@@ -677,6 +683,7 @@ async def test_virtual_job_files_do_not_claim_a_git_revision(tool):
         output = await _invoke(tool, client)(**args)
     finally:
         await client.close()
-    assert "current virtual workspace; no Git revision" in output
-    assert not any(path.endswith("/repo/commits") for path in paths)
+    # A job moved to a container keeps its virtual request but reads from Git.
+    assert ("current virtual workspace; no Git revision" in output) is not upgraded
+    assert any(path.endswith("/repo/commits") for path in paths) is upgraded
     assert "[repo head:" not in output

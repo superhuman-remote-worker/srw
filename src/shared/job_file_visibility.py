@@ -32,10 +32,40 @@ LOOP_JOB_IGNORES = [
 ]
 
 
+# Usual names of credentials. A virtual job has no commit in which its agent
+# chooses the files, so a project viewer would see every one of them.
+CREDENTIAL_NAMES = [
+    ".env.*",
+    "*.pem",
+    "*.p12",
+    "*.pfx",
+    "id_rsa",
+    "id_ecdsa",
+    "id_ed25519",
+    ".netrc",
+    ".pgpass",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".aws",
+    ".kube",
+    ".docker",
+]
+_EXAMPLES = {".env.example", ".env.sample", ".env.template"}
+
+
 def virtual_job_file_visible(path: str) -> bool:
-    """Apply the commit floor and hide transport files and directory markers."""
+    """Apply the commit floor and hide credentials, transport files and
+    directory markers."""
     parts = path.split("/")
     if any(part in {".git", ".cache", ".ssh", ".srw", ".keep"} for part in parts):
+        return False
+    if any(
+        fnmatchcase(part, name)
+        for part in parts
+        if part not in _EXAMPLES
+        for name in CREDENTIAL_NAMES
+    ):
         return False
     for pattern in DEFAULT_WORKSPACE_IGNORES + LOOP_JOB_IGNORES:
         pattern = pattern.rstrip("/")

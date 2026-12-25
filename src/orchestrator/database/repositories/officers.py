@@ -416,10 +416,42 @@ async def reply_feedback_started(conn: Any, ref: Mapping[str, Any]) -> bool:
     )
 
 
+async def settle_earlier_feedback(
+    conn: Any, pending: list[dict], job_id: str, queued: str
+) -> list[dict]:
+    """The queue after a new answer became the job's resume feedback.
+
+    Earlier feedback of the same job that a start has read is dropped. What
+    the new feedback replaced is marked: a later start does not deliver it.
+    """
+    settled = []
+    for ref in pending:
+        if ref.get("job_id") == job_id and ref.get("resume_feedback"):
+            if not ref.get("overwritten"):
+                if await reply_feedback_started(conn, ref):
+                    continue
+                text = await conn.fetchval(
+                    "SELECT message FROM message_log WHERE id = $1",
+                    UUID(ref["message_id"]),
+                )
+                if text and text not in queued:
+                    ref = {**ref, "overwritten": True}
+        settled.append(ref)
+    return settled
+
+
 async def reply_messages(conn: Any, ref: Mapping[str, Any]) -> Any:
-    """Read both messages, keeping deletions behind the handoff transaction."""
+    """Read both messages, keeping deletions behind the handoff transaction.
+
+    ``earlier`` holds the thread's last three messages before the answer,
+    newest first: a person can answer an older one.
+    """
     return await conn.fetchrow(
-        "SELECT reply.message, original.subject, original.message AS original "
+        "SELECT reply.message, original.subject, "
+        "ARRAY(SELECT sent.message FROM message_log sent "
+        "WHERE sent.job_id = $3 AND sent.thread_id = $4 "
+        "AND sent.direction = 'outbound' AND sent.created_at <= reply.created_at "
+        "ORDER BY sent.created_at DESC, sent.id DESC LIMIT 3) AS earlier "
         "FROM message_log reply JOIN message_log original ON original.id = $2 "
         "WHERE reply.id = $1 AND reply.job_id = $3 AND original.job_id = $3 "
         "AND reply.thread_id = $4 AND original.thread_id = $4 "
@@ -458,6 +490,15 @@ async def remove_reply_delivery(conn: Any, ref: Mapping[str, Any]) -> None:
             key,
             ref["delivery_id"],
         )
+
+
+async def project_archived(conn: Any, project_id: Any) -> bool:
+    return bool(
+        await conn.fetchval(
+            "SELECT lower(status) = 'archived' FROM projects WHERE id = $1",
+            UUID(str(project_id)),
+        )
+    )
 
 
 async def set_last_status(

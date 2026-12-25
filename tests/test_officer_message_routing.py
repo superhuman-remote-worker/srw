@@ -1706,6 +1706,7 @@ async def test_person_answer_to_officer_job_is_a_reference_and_skips_standing_of
     db.append_queued_reply = AsyncMock(side_effect=append_reply)
     db.append_pending_guidance = AsyncMock(side_effect=append_guidance)
     conn = MagicMock()
+    conn.execute = AsyncMock()
     conn.fetchval = AsyncMock(side_effect=[True, None])
     conn.fetchrow = AsyncMock(
         side_effect=[

@@ -47,7 +47,13 @@ async def _old(db, *, edited=False, backfilled=False, linked_id=None):
             linked_id=linked_id,
         )
         await sync_expert_identity(db, row)
-        return await store.by_name("Expert", SCOPE, "centurion")
+    if backfilled:
+        # In its own transaction, after the row: as the backfill writes it.
+        await db.execute(
+            "INSERT INTO system_settings (key, value, updated_at, updated_by) "
+            "VALUES ('jobs.phases_backfill', '{}'::jsonb, now(), 'test')"
+        )
+    return await ManifestStore(db).by_name("Expert", SCOPE, "centurion")
 
 
 @pytest.mark.asyncio

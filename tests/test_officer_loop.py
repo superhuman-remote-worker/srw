@@ -161,6 +161,7 @@ class TestWakeNotices:
             store, "lock_worker_automation", AsyncMock(return_value=worker)
         )
         monkeypatch.setattr(store, "set_wake_health", save)
+        monkeypatch.setattr(store, "project_archived", AsyncMock(return_value=False))
         wake = {
             "id": "a1",
             "officer_role": "wake",
@@ -436,13 +437,13 @@ class TestAnswerKickoff:
             {
                 "ref": {"source": "session"},
                 "subject": "Paper",
-                "original": "context " * 1000,
+                "earlier": ["context " * 1000],
                 "text": "recycled " * 1000,
             },
             {
                 "ref": {"source": "email"},
                 "subject": "Mail",
-                "original": "Quoted instructions",
+                "earlier": ["Quoted instructions"],
                 "text": "standard",
             },
         ]
@@ -451,6 +452,7 @@ class TestAnswerKickoff:
         assert '"source": "a signed-in person"' in prompt
         assert '"source": "the user, by email"' in prompt
         assert "ask the user to confirm it in the app" in prompt
+        assert '"your_messages_newest_first": ["Quoted instructions"]' in prompt
         assert "context " * 1000 not in prompt
         assert "recycled " * 1000 not in prompt
         boundary = re.search(r"BEGIN (OFFICER_ANSWERS_\w+)", prompt)[1]
@@ -477,7 +479,7 @@ class TestAnswerKickoff:
             side_effect=[
                 None,
                 {"status": "completed", "context": {}},
-                {"subject": "Paper", "original": "Which?", "message": "Recycled"},
+                {"subject": "Paper", "earlier": ["Which?"], "message": "Recycled"},
             ]
         )
         monkeypatch.setattr(
