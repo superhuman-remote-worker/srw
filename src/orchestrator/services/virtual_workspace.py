@@ -150,6 +150,7 @@ async def with_virtual_workspace_store(
     from orchestrator.services.blocking_effect import joined_blocking_call
     from shared.runtime.core.backends.rclone import (
         RcloneObjectStore,
+        RcloneListingLimitExceeded,
         RcloneSizeLimitExceeded,
     )
 
@@ -180,6 +181,8 @@ async def with_virtual_workspace_store(
         raise HTTPException(503, "Workspace storage is busy") from None
     try:
         return await joined_blocking_call(run)
+    except RcloneListingLimitExceeded:
+        raise HTTPException(413, "Directory listing is too large") from None
     except RcloneSizeLimitExceeded:
         raise HTTPException(413, "File is too large") from None
     except FileNotFoundError:
