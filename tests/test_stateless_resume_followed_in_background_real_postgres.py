@@ -35,6 +35,14 @@ postgres_url = continuation.postgres_url
 metadata = continuation.metadata
 
 
+async def changed_by_hand(database, query, *args):
+    """What no code writes: without the guards of the tables."""
+    async with database.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL session_replication_role = replica")
+            assert (await conn.execute(query, *args)).endswith(" 1")
+
+
 async def five_hours_pass(case, database):
     """For the lease of the start; nobody renewed it."""
     await database.execute(
@@ -210,7 +218,8 @@ async def ended_and_resumed(case, database, actor, monkeypatch):
         "runtime_bound",
         1,
     )
-    assert str(creation["pvc_uid"]) == case.pvc_uid
+    volume = creation["pvc_uid"]
+    assert (volume and str(volume)) == case.pvc_uid
 
 
 async def in_the_background(case, database, *, until, timeout=10):
@@ -233,7 +242,7 @@ async def in_the_background(case, database, *, until, timeout=10):
         await runner
 
 
-async def first_start(database, actor, monkeypatch):
+async def first_start(database, actor, monkeypatch, *, pvc_enabled=True):
     """The first start of the Session, still open."""
     with monkeypatch.context() as slow:
         slow.setattr(
@@ -242,7 +251,7 @@ async def first_start(database, actor, monkeypatch):
             partial(open_attempt, continuation.workspace_attempt),
         )
         case = await end_resume.ready_session(
-            database, actor, monkeypatch, pvc_enabled=True
+            database, actor, monkeypatch, pvc_enabled=pvc_enabled
         )
     use_the_real_wait(case, monkeypatch)
     return case
@@ -454,6 +463,14 @@ async def deadline_missed(case, database, reason):
             waiting=None, running=SimpleNamespace(), terminated=None
         )
     await ensure_once(case, database)
+    if case.pvc_uid is None:
+        # A start without a volume has two minutes, which no setting changes.
+        await changed_by_hand(
+            database,
+            "UPDATE managed_repository_workspace_creation_reservations "
+            "SET ready_budget_seconds=0.2 WHERE id=$1",
+            (await last_creation(database, case))["id"],
+        )
     await asyncio.sleep(0.3)
     await ensure_once(case, database)
     creation = await last_creation(database, case)

@@ -51714,6 +51714,41 @@ class PostgresDB:
                     return None
                 return retained
 
+    async def starts_before_were_given_up(
+        self, thread_id: str, *, reservation_id: str, conn: Any = None
+    ) -> bool | None:
+        """Whether an End gave up every start before this one, on its volume.
+
+        A start that got ready is settled and leaves a binding, so nothing of
+        this Session ever ran. ``None``: there is no start before.
+        """
+        if conn is None:
+            async with self.acquire() as own:
+                return await self.starts_before_were_given_up(
+                    thread_id, reservation_id=reservation_id, conn=own
+                )
+        return await conn.fetchval(
+            "SELECT bool_and(COALESCE(r.scope='workspace_container' "
+            "AND r.operation_kind='create' AND r.result_kind='aborted' "
+            "AND r.cancel_requested_at IS NOT NULL "
+            "AND r.pvc_uid IS NOT DISTINCT FROM s.pvc_uid "
+            "AND EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents c "
+            "WHERE c.owner_kind='thread' AND c.owner_id=r.owner_id "
+            "AND c.scope='workspace_container' "
+            "AND c.runtime_incarnation=r.runtime_incarnation "
+            "AND c.resource_policy='preserve' AND c.result_kind='settled' "
+            "AND c.pvc_uid IS NOT DISTINCT FROM r.pvc_uid), FALSE)) "
+            "AND NOT EXISTS(SELECT 1 FROM thread_turn_commits WHERE thread_id=$1::uuid) "
+            "AND NOT EXISTS(SELECT 1 FROM threads WHERE id=$1::uuid AND "
+            "COALESCE(metadata->'_workspace_binding','{}'::jsonb) NOT IN ('{}','null')) "
+            "FROM managed_repository_workspace_creation_reservations s "
+            "JOIN managed_repository_workspace_creation_reservations r "
+            "ON r.owner_kind='thread' AND r.owner_id=s.owner_id AND r.id<>s.id "
+            "WHERE s.id=$2::uuid AND s.owner_kind='thread' AND s.owner_id=$1::uuid",
+            thread_id,
+            reservation_id,
+        )
+
     async def _initial_creation_retirement_is_current_on_conn(
         self,
         conn: Any,
@@ -51848,12 +51883,11 @@ class PostgresDB:
                 str(creation[field]) if creation[field] is not None else None
             ) != initial[field]:
                 return False
-        if await conn.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_creation_reservations "
-            "WHERE owner_kind='thread' AND owner_id=$1::uuid AND id<>$2::uuid) "
-            "OR EXISTS(SELECT 1 FROM thread_turn_commits WHERE thread_id=$1::uuid)",
-            thread["id"],
-            initial["reservation_id"],
+        if (
+            await self.starts_before_were_given_up(
+                str(thread["id"]), reservation_id=initial["reservation_id"], conn=conn
+            )
+            is False
         ):
             return False
         if admission:
@@ -51881,9 +51915,15 @@ class PostgresDB:
                     "SELECT $1::timestamptz > now()", creation["expires_at"]
                 )
                 and not await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents "
-                    "WHERE owner_kind='thread' AND owner_id=$1::uuid)",
+                    "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents c "
+                    "WHERE c.owner_kind='thread' AND c.owner_id=$1::uuid "
+                    "AND (c.settled_at IS NULL OR NOT EXISTS(SELECT 1 "
+                    "FROM managed_repository_workspace_creation_reservations r "
+                    "WHERE r.owner_kind='thread' AND r.owner_id=c.owner_id "
+                    "AND r.id<>$2::uuid "
+                    "AND r.runtime_incarnation=c.runtime_incarnation)))",
                     thread["id"],
+                    initial["reservation_id"],
                 )
             )
         if (

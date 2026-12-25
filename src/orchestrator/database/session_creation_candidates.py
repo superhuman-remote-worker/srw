@@ -200,23 +200,25 @@ def _retained_create_lineage(
     """Admit only the completed End whose exact PVC this v1 create retained."""
     if row["initial_source"] is not False or row["conflicting_authority"] is not False:
         raise ValueError("retained authority is not exclusive")
-    binding = _object(metadata.get("_workspace_binding"))
+    binding = _object(metadata.get("_workspace_binding") or {})
     workspace = _object(metadata["workspace_container"])
     predecessor = _one_object(row["retained_predecessors"])
-    cleanup = _one_object(row["retained_cleanups"])
-    process_zero = _one_object(row["retained_process_zeroes"])
-    thread_id = _uuid(str(row["thread_id"]))
-    binding_generation = _uuid(binding.get("generation"))
-    predecessor_generation = _uuid(predecessor.get("thread_runtime_generation"))
-    predecessor_pod = _uuid(predecessor.get("pod_uid"))
-    pvc_uid = _uuid(source.get("pvc_uid"))
-    namespace = workspace.get("namespace")
     # A start that never got ready and was given up by an End.
     given_up = (
         predecessor.get("phase") == "aborted"
         and predecessor.get("result_kind") == "aborted"
         and predecessor.get("cancel_requested_at") is not None
     )
+    # Only a Ready start leaves a binding.
+    never_ready = given_up and not binding
+    cleanup = _one_object(row["retained_cleanups"])
+    process_zero = _one_object(row["retained_process_zeroes"])
+    thread_id = _uuid(str(row["thread_id"]))
+    binding_generation = _uuid(binding.get("generation"), optional=never_ready)
+    predecessor_generation = _uuid(predecessor.get("thread_runtime_generation"))
+    predecessor_pod = _uuid(predecessor.get("pod_uid"))
+    pvc_uid = _uuid(source.get("pvc_uid"), optional=never_ready)
+    namespace = workspace.get("namespace")
     if (
         source.get("startup_protocol_version") != 1
         or source.get("owner_kind") != "thread"
@@ -224,23 +226,26 @@ def _retained_create_lineage(
         or source.get("scope") != "workspace_container"
         or not isinstance(namespace, str)
         or not namespace
-        or binding.get("kind") != "remote"
-        or binding.get("backing_id") != f"k8s-pvc:{namespace}:{pvc_uid}"
-        or binding_generation == generation
-        or binding.get("runtime_incarnation") is not None
-        or not isinstance(binding.get("ssh_host_key_fingerprint"), str)
-        or not binding["ssh_host_key_fingerprint"]
-        or not {"kind", "backing_id", "generation", "ssh_host_key_fingerprint"}
-        <= set(binding)
-        or bool(
-            set(binding)
-            - {
-                "kind",
-                "backing_id",
-                "generation",
-                "runtime_incarnation",
-                "ssh_host_key_fingerprint",
-            }
+        or not never_ready
+        and (
+            binding.get("kind") != "remote"
+            or binding.get("backing_id") != f"k8s-pvc:{namespace}:{pvc_uid}"
+            or binding_generation == generation
+            or binding.get("runtime_incarnation") is not None
+            or not isinstance(binding.get("ssh_host_key_fingerprint"), str)
+            or not binding["ssh_host_key_fingerprint"]
+            or not {"kind", "backing_id", "generation", "ssh_host_key_fingerprint"}
+            <= set(binding)
+            or bool(
+                set(binding)
+                - {
+                    "kind",
+                    "backing_id",
+                    "generation",
+                    "runtime_incarnation",
+                    "ssh_host_key_fingerprint",
+                }
+            )
         )
         or predecessor_generation == generation
         or predecessor.get("operation_kind") not in {"create", "restore"}
@@ -275,7 +280,7 @@ def _retained_create_lineage(
         or predecessor.get("thread_runtime_generation") != predecessor_generation
         or predecessor.get("runtime_incarnation") != predecessor_pod
         or predecessor.get("pvc_uid") != pvc_uid
-        or predecessor.get("service_uid") is None
+        or (predecessor.get("service_uid") is None) != (pvc_uid is None)
         or cleanup.get("owner_kind") != "thread"
         or cleanup.get("owner_id") != thread_id
         or cleanup.get("scope") != "workspace_container"

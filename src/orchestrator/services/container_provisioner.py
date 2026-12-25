@@ -9341,12 +9341,10 @@ class ContainerProvisioner:
                 pvc_name=_pvc_name_for(owner),
                 allow_any_storage_class=True,
             )
-            self._require_workspace_creation_reservation_annotation(
-                pvc,
-                reservation_id=retained["reservation_id"],
-            )
         except WorkspaceRuntimeAuthorityError:
             return False
+        # The annotation names the start that made it, which may be an earlier
+        # one that was given up as well.
         return observed == retained["pvc_uid"]
 
     async def capture_initial_stateless_creation_retirement(
@@ -12514,6 +12512,11 @@ class ContainerProvisioner:
                 return False
             if owner.kind == "job":
                 return not await self._claim_is_foreign(owner, pvc)
+            if await self._db.starts_before_were_given_up(
+                owner.id, reservation_id=str(reservation["id"])
+            ):
+                # The first of them made the claim.
+                return True
             self._require_workspace_creation_reservation_annotation(
                 pvc, reservation_id=str(reservation["id"])
             )
@@ -21583,9 +21586,10 @@ class ContainerProvisioner:
             or retained_creation.namespace != self._namespace
             or expected_runtime_incarnation != retained_creation.pod_uid
             or expected_creation_generation != retained_creation.runtime_generation
-            or not pvc_name
-            or retained_creation.pvc_uid is None
-            or retained_creation.service_uid is None
+            # Without a volume, and so without a Service, only a Session that
+            # was never ready is here.
+            or (not pvc_name) != (retained_creation.pvc_uid is None)
+            or (not pvc_name) != (retained_creation.service_uid is None)
             or expected_pvc_uid not in (None, retained_creation.pvc_uid)
             or expected_seed_configmap is _UNSPECIFIED_RESOURCE_BINDING
             or (expected_seed_configmap is None)
