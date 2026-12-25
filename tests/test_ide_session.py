@@ -4165,17 +4165,24 @@ async def test_opening_the_ide_again_retries_after_a_wake_that_cannot_restore(
 
 
 def _git_env(tmp_path):
-    """Git confined to ``tmp_path``: no user or system configuration, and no
-    search above ``tmp_path`` for a repository."""
+    """Git confined to ``tmp_path``: no user or system configuration, no
+    search above ``tmp_path`` for a repository, and nothing in the background.
+
+    A commit starts ``git maintenance run --auto --detach``, and its
+    ``maintenance.lock`` comes and goes in ``.git/objects`` while a test
+    deletes that folder. A file, because a push does not hand
+    ``GIT_CONFIG_COUNT`` on to the repository it writes to."""
     env = {
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
     }
     home = tmp_path / "home"
     home.mkdir()
+    config = tmp_path / "gitconfig"
+    config.write_text("[maintenance]\n\tauto = false\n")
     env.update(
         HOME=str(home),
         GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_GLOBAL=str(config),
         GIT_CEILING_DIRECTORIES=str(tmp_path),
     )
     return env
