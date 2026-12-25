@@ -424,8 +424,14 @@ def register_notification_actions(
             )
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
+        from orchestrator.services.inbound_reply import reply_delivery_text
+
         return ActionResult(
-            result={"delivery_strategy": strategy, "sequence": sequence},
+            result={
+                "delivery_strategy": strategy,
+                "sequence": sequence,
+                "delivery_message": reply_delivery_text(strategy),
+            },
             resolve=True,
         )
 

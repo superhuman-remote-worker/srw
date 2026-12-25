@@ -36,7 +36,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
-from uuid import uuid4
+from uuid import UUID, NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import HTTPException
 
@@ -158,6 +158,19 @@ async def record_route_reply_resolution(
         )
 
 
+REPLY_DELIVERY_TEXT = {
+    "starts_officer_run": "Your answer is saved. The officer will start a job when it is free and within its daily limit.",
+    "officer_on_hold": "Your answer is saved. The officer is on hold and will read it after release.",
+    "reply_already_recorded": "This answer was already saved.",
+    "recorded_unverified_sender": "The reply was saved. Its sender does not match the officer's owner, so no job will start.",
+}
+
+
+def reply_delivery_text(strategy: str) -> str | None:
+    """Plain status text shared by the inbox, reply API and email log."""
+    return REPLY_DELIVERY_TEXT.get(strategy)
+
+
 async def route_inbound_reply(
     job_id: str,
     thread_id: str,
@@ -169,6 +182,183 @@ async def route_inbound_reply(
     resolver_id: str | None = None,
     *,
     dependencies: InboundReplyDependencies,
+) -> tuple[str, int]:
+    """Deliver a reply, keeping an officer's unread answers across runs."""
+    from hashlib import sha256
+
+    from orchestrator.database.repositories import officers
+
+    db = dependencies.store
+    args = (
+        job_id,
+        thread_id,
+        message,
+        sender_email,
+        email_message_id,
+        urgent,
+        resolver_kind,
+        resolver_id,
+    )
+    job = await db.get_job(job_id)
+    if (
+        resolver_kind != "user"
+        or not job
+        or job.get("officer_role") != "worker"
+        or not job.get("automation_id")
+    ):
+        return await _route_inbound_reply(*args, dependencies=dependencies)
+
+    # The worker row serializes the pass, other replies and manual starts.
+    # Bind ordinary store helpers to this transaction, including email dedup.
+    async with db.transaction_scope() as conn:
+        worker = await officers.lock_automation(conn, job["automation_id"])
+        paired = (
+            worker
+            and worker.get("officer_role") == "worker"
+            and await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM automations WHERE project_id = $1 "
+                "AND officer = $2 AND officer_role = 'wake')",
+                worker["project_id"],
+                worker["officer"],
+            )
+        )
+        if not paired:
+            await dependencies.guard_completion_control(job_id, source="inbound_reply")
+            if email_message_id and not await db.claim_inbound_email(email_message_id):
+                return "reply_already_recorded", await db.get_message_sequence(
+                    job_id, thread_id
+                ) - 1
+            return await _route_inbound_reply(*args, dependencies=dependencies)
+        locked = await conn.fetchval(
+            "SELECT id FROM jobs WHERE id = $1 FOR UPDATE", UUID(job_id)
+        )
+        if not locked:
+            raise ValueError(f"Job '{job_id}' not found")
+        job = await db.get_job(job_id)
+        await dependencies.guard_completion_control(job_id, source="inbound_reply")
+        original = await conn.fetchrow(
+            "SELECT id FROM message_log WHERE job_id = $1 AND thread_id = $2 "
+            "AND direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1",
+            UUID(job_id),
+            thread_id,
+        )
+        if original is None:
+            raise ValueError("The officer's original message was not found")
+        # Equal submissions answer the same outbound message once. A new
+        # outbound message permits the same answer again.
+        digest = sha256(message.encode()).hexdigest()
+        generation = str(
+            uuid5(
+                NAMESPACE_URL,
+                f"officer-reply:{job_id}:{original['id']}:{resolver_id or sender_email or job.get('user_id')}:{digest}",
+            )
+        )
+        duplicate_sequence = await conn.fetchval(
+            "SELECT (SELECT count(*) FROM message_log history "
+            "WHERE history.job_id = reply.job_id AND history.thread_id = reply.thread_id "
+            "AND (history.created_at, history.id) <= (reply.created_at, reply.id)) "
+            "FROM message_log reply WHERE reply.job_id = $1 "
+            "AND reply.direction = 'inbound' AND (reply.routing_generation = $2 "
+            "OR ($3::text IS NOT NULL AND reply.email_message_id = $3)) LIMIT 1",
+            UUID(job_id),
+            UUID(generation),
+            email_message_id,
+        )
+        sequence = await db.get_message_sequence(job_id, thread_id)
+        if duplicate_sequence is not None:
+            return "reply_already_recorded", int(duplicate_sequence)
+        if email_message_id and not await db.claim_inbound_email(email_message_id):
+            return "reply_already_recorded", sequence - 1
+        source = "session"
+        if sender_email:
+            owner = await db.get_user(str(job["user_id"]))
+            if (
+                not owner
+                or (owner.get("email") or "").casefold()
+                != sender_email.strip().casefold()
+            ):
+                await db.log_message(
+                    job_id,
+                    thread_id,
+                    "inbound",
+                    "(reply)",
+                    message,
+                    "delivered",
+                    email_message_id=email_message_id,
+                    routing_generation=generation,
+                )
+                return "recorded_unverified_sender", sequence
+            # From-address matching is not authentication. Keep mail in the
+            # external-data lane, even when it names the owner's address.
+            source = "email"
+        before = job.get("context") or {}
+        if isinstance(before, str):
+            before = json.loads(before)
+        earlier_ids = {
+            e.get("id")
+            for key in ("queued_replies", "pending_guidance")
+            for e in before.get(key, [])
+            if isinstance(e, dict)
+        }
+        strategy, sequence = await _route_inbound_reply(
+            *args,
+            dependencies=dependencies,
+            officer_worker=worker,
+            reply_generation=generation,
+        )
+        context = (await db.get_job(job_id)).get("context") or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+        # A pause hold can also report queued_until_resume for resume
+        # feedback. Only queue/guidance entries have the ack contract below.
+        delivery_id = next(
+            (
+                e["id"]
+                for key in ("queued_replies", "pending_guidance")
+                for e in context.get(key, [])
+                if isinstance(e, dict) and e.get("id") and e["id"] not in earlier_ids
+            ),
+            None,
+        )
+        if delivery_id or strategy in ("starts_officer_run", "officer_on_hold"):
+            logged = await conn.fetchrow(
+                "SELECT id, created_at FROM message_log WHERE job_id = $1 "
+                "AND direction = 'inbound' AND routing_generation = $2",
+                UUID(job_id),
+                UUID(generation),
+            )
+            pending = list(
+                officers.officer_state(worker).get(officers.STATE_PENDING_REPLIES) or []
+            )
+            pending.append(
+                {
+                    "job_id": job_id,
+                    "thread_id": thread_id,
+                    "sequence": sequence,
+                    "at": logged["created_at"].isoformat(),
+                    "message_id": str(logged["id"]),
+                    "outbound_id": str(original["id"]),
+                    "delivery_id": delivery_id,
+                    "source": source,
+                }
+            )
+            await officers.set_pending_replies(conn, worker["id"], pending)
+        return strategy, sequence
+
+
+async def _route_inbound_reply(
+    job_id: str,
+    thread_id: str,
+    message: str,
+    sender_email: str | None = None,
+    email_message_id: str | None = None,
+    urgent: bool = False,
+    resolver_kind: str = "user",
+    resolver_id: str | None = None,
+    *,
+    dependencies: InboundReplyDependencies,
+    officer_worker: dict | None = None,
+    reply_generation: str | None = None,
 ) -> tuple[str, int]:
     """Route an inbound reply to the correct job/thread.
 
@@ -276,6 +466,7 @@ async def route_inbound_reply(
             message=message,
             status="delivered",
             email_message_id=email_message_id,
+            **({"routing_generation": reply_generation} if reply_generation else {}),
         )
         return strategy, sequence
 
@@ -293,6 +484,17 @@ async def route_inbound_reply(
         and freeze_data
         and freeze_data.get("thread_id") == thread_id
     )
+
+    if officer_worker is not None:
+        from orchestrator.database.repositories.officers import UNFINISHED_STATUSES
+
+        if job_status not in UNFINISHED_STATUSES:
+            strategy = (
+                "officer_on_hold"
+                if not officer_worker.get("enabled")
+                else "starts_officer_run"
+            )
+            return await _delivered(strategy)
 
     if is_blocking_reply:
         await _resume_reply_or_conflict(
@@ -323,7 +525,11 @@ async def route_inbound_reply(
         if job_status in ("completed", "failed", "cancelled"):
             # After disposition: the reply is recorded and wakes the officer
             # rather than pretending a finished job can resume.
-            if resolver_kind == "user" and thread_route.get("project_id"):
+            if (
+                resolver_kind == "user"
+                and thread_route.get("project_id")
+                and job.get("officer_role") != "worker"
+            ):
                 try:
                     from orchestrator.services.session_wake import notify_officer
 

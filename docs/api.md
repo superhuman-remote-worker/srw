@@ -954,6 +954,16 @@ Both automations wait until it is ready. If the project already uses an
 incompatible repository or has older notes awaiting adoption, resolve that
 conflict before setting up the officer.
 
+Replies to messages from an ended worker job queue a new worker run. The
+server identifies these jobs by `jobs.automation_id` and `jobs.officer_role`;
+client context cannot identify an officer. `waiting_run` is true for queued
+answers as well as an outside trigger. Answers wait through a hold or daily
+limit. An outside trigger and answers receive separate runs; neither replaces
+the other. The worker's saved prompt stays intact, followed by delimited
+questions and answers. Each run takes up to four answers, with 200 characters
+of subject, 2,000 of the earlier message and 5,000 of each answer. Remaining
+answers wait for another job. Deleted source jobs or messages are skipped.
+
 The file at `memory/officers/{worker_automation_id}/MEMORY.md` survives
 edits and holds. Removing the officer removes its current file after the
 database change commits. If the forge is unavailable, the service retries.
@@ -977,6 +987,36 @@ the new job running. It needs its own review when configured for review.
 
 See [Project manifests](../examples/manifests/README.md#project-officers)
 for the corresponding `spec.officers` mapping.
+
+## Message reply
+
+`POST /api/jobs/{job_id}/messages/{thread_id}/reply` accepts
+`{"message": "recycled", "urgent": false}`. The job owner, a project editor
+or owner, or an administrator can reply. A running job keeps its existing
+reply delivery: a matching blocking question resumes it, an urgent reply
+uses guidance, and other replies wait for its next break. Queued replies and
+guidance not acknowledged before an officer job ends carry into a new job.
+An acknowledgement means the agent durably received the answer; it does not
+prove the agent completed the requested action.
+
+The response includes `delivery_strategy`, `sequence`, and optional plain
+`delivery_message` text. Officer reply strategies are:
+
+| Strategy | Meaning |
+|---|---|
+| `starts_officer_run` | The answer is saved for a new worker job when it is free and within its daily limit. |
+| `officer_on_hold` | The answer is saved until the officer is released. |
+| `reply_already_recorded` | This answer to this outbound message was already saved. |
+| `recorded_unverified_sender` | An email sender does not match the owner's address; the message is recorded and starts no job. |
+
+Submitting identical text from the same person for the same outbound message
+is idempotent, including after the follow-up job ends. A new outbound message
+permits that answer again. Email Message-IDs are also deduplicated. The email
+claim, message log and pending reference commit together; the follow-up job
+and removal of its references commit together. Inbox answers are instructions
+from an authenticated person. A matching email From address proves no such
+authentication, so email answers stay external data in the kickoff. Other
+jobs and standing officer thread routes retain their existing reply behavior.
 
 ## Your legion
 

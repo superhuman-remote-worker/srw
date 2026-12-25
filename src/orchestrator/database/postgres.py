@@ -5024,7 +5024,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT j.id, j.status, j.completion_outcome_kind, j.origin, j.officer_role, j.creator_job_id,
+                SELECT j.id, j.status, j.completion_outcome_kind, j.origin, j.officer_role, j.automation_id, j.creator_job_id,
                        j.config_name, j.expert_id, j.config_override,
                        execution.harness_adapter AS execution_harness_adapter,
                        workspace_binding.instance_id AS workspace_instance_id,

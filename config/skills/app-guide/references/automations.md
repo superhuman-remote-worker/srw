@@ -65,6 +65,14 @@ The run-now API accepts a one-off prompt. At the limit it returns 409. A held
 project officer refuses manual starts on both automations. A busy officer
 worker can keep one waiting run. A second request returns 409.
 
+An answer to an officer's message can start another worker job after its
+previous job ends. Answers queued during a job carry over if it ends before
+reading them. A hold or daily limit keeps them waiting. Several answers can
+share a job; the Officers tab shows a waiting run. An outside run request
+keeps its own prompt and runs separately. Inbox answers are instructions
+from the signed-in person. Email matches the owner's address but does not
+authenticate the sender, so the officer treats email answers as external data.
+
 ## What the schedule creates
 
 Each fire creates a normal job with the automation's current prompt, expert,

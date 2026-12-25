@@ -269,6 +269,18 @@ a wake check can read a mailbox every 15 minutes. A worker then handles new
 requests and saves the message IDs it has processed. A quiet check ends
 without starting a worker. Checks wait while a worker has unfinished work.
 
+Reply to an officer's message in the inbox or by email. If its job has
+ended, the answer waits for a new worker job. Several answers can share a
+job; extra answers wait for the next one. The new job keeps the officer's
+saved task and includes its earlier question and the answer. A hold or daily
+limit keeps answers waiting. Answers queued during a job carry over if the
+job ends before reading them. The Officers tab shows these as a waiting run.
+An outside request for a run keeps its own place and prompt.
+
+Inbox answers come from the signed-in person. Email checks the owner's From
+address but does not authenticate the sender. The officer receives email
+answers as external data, without the authority of a signed-in instruction.
+
 Open **Officers** in the project to see both automations, hold or release
 them, run the worker as it is set up (**Run now**) or open **Talk**. A one-off
 prompt for a single run goes through the API: a project editor sends it with

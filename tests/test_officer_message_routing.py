@@ -1660,3 +1660,129 @@ class TestRoutedWorkerTextIsSanitized:
         assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in sent
         # The reader is told text was withheld rather than shown a quiet edit.
         assert "redacted" in sent.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("lane", ["ended", "queued", "guidance", "held_feedback"])
+async def test_person_answer_to_officer_job_is_a_reference_and_skips_standing_officer(
+    monkeypatch, held, lane
+):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+    from orchestrator.database.repositories import officers
+
+    job = _job(
+        status="pending_review"
+        if lane == "ended"
+        else "paused"
+        if lane == "held_feedback"
+        else "processing",
+        automation_id=str(uuid4()),
+        officer_role="worker",
+        context={},
+    )
+    worker = {
+        "id": job["automation_id"],
+        "officer_role": "worker",
+        "officer": "assistant",
+        "project_id": PROJECT_ID,
+        "enabled": not held,
+        "officer_state": {"waiting": {"prompt": "Other task"}},
+    }
+    if lane == "held_feedback":
+        job["context"] = {"_operator_pause_hold": {"version": 1, "hold_id": "h1"}}
+    db = _reply_db(job, route=_route())
+
+    async def append_reply(_job_id, entry, **_kwargs):
+        job["context"].setdefault("queued_replies", []).append(entry)
+        return True
+
+    async def append_guidance(_job_id, entry, **_kwargs):
+        job["context"].setdefault("pending_guidance", []).append(entry)
+        return True
+
+    db.append_queued_reply = AsyncMock(side_effect=append_reply)
+    db.append_pending_guidance = AsyncMock(side_effect=append_guidance)
+    conn = MagicMock()
+    conn.fetchval = AsyncMock(side_effect=[True, job["id"], None])
+    conn.fetchrow = AsyncMock(
+        side_effect=[
+            {"id": uuid4()},
+            {"id": uuid4(), "created_at": datetime.now(timezone.utc)},
+        ]
+    )
+
+    @asynccontextmanager
+    async def transaction():
+        yield conn
+
+    db.transaction_scope = transaction
+    monkeypatch.setattr(officers, "lock_automation", AsyncMock(return_value=worker))
+    queued = AsyncMock()
+    monkeypatch.setattr(officers, "set_pending_replies", queued)
+    wake = AsyncMock()
+    monkeypatch.setattr(session_wake_module, "notify_officer", wake)
+    deps = inbound_reply_svc.InboundReplyDependencies(
+        store=db,
+        notifier=SimpleNamespace(resolve_source=AsyncMock()),
+        guard_completion_control=AsyncMock(),
+        completion_dispatch_guard_kwargs=lambda: {},
+        internal_resume_job=AsyncMock(return_value=True),
+        kick_officer_event_drain=MagicMock(),
+    )
+    strategy, _ = await inbound_reply_svc.route_inbound_reply(
+        job["id"], "abc123", "recycled", urgent=lane != "queued", dependencies=deps
+    )
+    if lane == "held_feedback":
+        assert strategy == "queued_until_resume"
+        queued.assert_not_awaited()
+        deps.internal_resume_job.assert_awaited_once()
+    else:
+        expected = {
+            "ended": "officer_on_hold" if held else "starts_officer_run",
+            "queued": "queued_until_next_break",
+            "guidance": "guidance_next_turn",
+        }
+        assert strategy == expected[lane]
+        ref = queued.await_args.args[2][0]
+        assert ref["job_id"] == job["id"] and ref["thread_id"] == "abc123"
+        assert "recycled" not in str(ref)
+        assert bool(ref["delivery_id"]) == (lane != "ended")
+        deps.internal_resume_job.assert_not_awaited()
+    assert worker["officer_state"]["waiting"]["prompt"] == "Other task"
+    wake.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reply_api_returns_plain_delivery_text_and_the_authenticated_actor(
+    monkeypatch,
+):
+    user = {"id": str(uuid4())}
+    db = MagicMock()
+    deps = inbound_reply_svc.InboundReplyDependencies(
+        store=db,
+        notifier=MagicMock(),
+        guard_completion_control=AsyncMock(),
+        completion_dispatch_guard_kwargs=lambda: {},
+        internal_resume_job=AsyncMock(),
+        kick_officer_event_drain=MagicMock(),
+    )
+    monkeypatch.setattr(
+        messaging_routes, "get_inbound_reply_dependencies", lambda _: deps
+    )
+    monkeypatch.setattr(
+        messaging_routes, "require_job_control", AsyncMock(return_value=(user, {}))
+    )
+    deliver = AsyncMock(return_value=("officer_on_hold", 2))
+    monkeypatch.setattr(messaging_routes, "route_inbound_reply", deliver)
+    result = await messaging_routes.reply_to_agent_message(
+        MagicMock(),
+        str(uuid4()),
+        "paper",
+        messaging_module.MessageReplyRequest(message="recycled"),
+    )
+    assert result["delivery_strategy"] == "officer_on_hold"
+    assert "on hold" in result["delivery_message"]
+    assert deliver.await_args.kwargs["resolver_id"] == user["id"]

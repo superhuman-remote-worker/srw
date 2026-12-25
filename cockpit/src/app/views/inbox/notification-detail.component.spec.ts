@@ -113,3 +113,25 @@ describe('a refused notification action', () => {
     expect(errorAfter(undefined)).toBe(translate('notifications.detail.actionFailed'));
   });
 });
+
+it('shows the reply delivery sentence returned by the server', () => {
+  TestBed.resetTestingModule();
+  TestBed.configureTestingModule({providers: [
+    {provide: ActionCenterService, useValue: {act: () => of({result: {
+      delivery_strategy: 'officer_on_hold',
+      delivery_message: 'Your answer is saved. The officer is on hold.',
+    }})}},
+    {provide: NotificationService, useValue: {getNotification: () => of(null)}},
+    {provide: SudoService, useValue: {loadRules: vi.fn()}},
+    {provide: Router, useValue: {navigateByUrl: vi.fn()}},
+    {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+  ]});
+  TestBed.overrideComponent(NotificationDetailComponent, {set: {template: '', imports: []}});
+  const fixture = TestBed.createComponent(NotificationDetailComponent);
+  Object.assign(fixture.componentInstance, {
+    item: () => ({notification: {id: 'n-1', category: 'agent_message', source_ref: null}}),
+  });
+  fixture.detectChanges();
+  fixture.componentInstance.onAct({type: 'reply', params: {message: 'recycled'}});
+  expect(fixture.componentInstance.deliveryMessage()).toBe('Your answer is saved. The officer is on hold.');
+});

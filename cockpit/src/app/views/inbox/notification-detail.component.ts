@@ -155,6 +155,9 @@ export function sudoSecondsLeft(req: SudoRequestRow, now = Date.now()): number {
         </div>
       }
 
+      @if (deliveryMessage()) {
+        <p role="status">{{ deliveryMessage() }}</p>
+      }
       @if (error()) {
         <div class="action-error">{{ error() }}</div>
       }
@@ -667,6 +670,11 @@ export class NotificationDetailComponent {
   readonly sourceMissing = signal(false);
   readonly acting = signal(false);
   readonly error = signal<string | null>(null);
+  private readonly replyDelivery = signal<{id: string; text: string} | null>(null);
+  readonly deliveryMessage = computed(() => {
+    const delivery = this.replyDelivery();
+    return delivery?.id === this.n().id ? delivery.text : null;
+  });
 
   // Sudo auto-approval rule form (the sudo pane only).
   newRulePattern = '';
@@ -744,9 +752,13 @@ export class NotificationDetailComponent {
   onAct(event: NotificationActEvent): void {
     this.acting.set(true);
     this.error.set(null);
-    this.actionCenter.act(this.n().id, event.type, event.params).subscribe({
+    this.replyDelivery.set(null);
+    const notificationId = this.n().id;
+    this.actionCenter.act(notificationId, event.type, event.params).subscribe({
       next: (res) => {
         this.acting.set(false);
+        const delivery = res.result?.['delivery_message'];
+        this.replyDelivery.set(typeof delivery === 'string' ? {id: notificationId, text: delivery} : null);
         const nav = res.result?.['navigate'];
         if (typeof nav === 'string' && nav) this.router.navigateByUrl(nav);
         else if (this.messageThread()) this.loadSource(this.n().id); // a reply extends the thread
