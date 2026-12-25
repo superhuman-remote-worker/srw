@@ -331,49 +331,6 @@ class TestGetIndexedBlobShas:
 # =============================================================================
 
 
-class TestClearNoteStamps:
-    """Batching is the whole point, not an implementation detail.
-
-    ``knowledge_index`` carries an HNSW index plus two GIN indexes, so this
-    UPDATE costs ~9ms/row. Shipped as one statement it ran past the pool's 60s
-    ``command_timeout`` on a large KB and asyncpg cancelled it — with an
-    empty-message ``asyncio.TimeoutError``, so the caller's fallback logged
-    nothing useful and the rebuild silently stayed non-resumable.
-    """
-
-    @pytest.mark.asyncio
-    async def test_keeps_paging_until_a_short_batch(self):
-        store, mock_db, _ = _make_store()
-        kb = uuid.uuid4()
-        mock_db.fetch.side_effect = [
-            [{"id": uuid.uuid4()} for _ in range(200)],
-            [{"id": uuid.uuid4()} for _ in range(200)],
-            [{"id": uuid.uuid4()} for _ in range(37)],
-        ]
-
-        assert await store.clear_note_stamps(kb, batch_size=200) == 437
-        assert mock_db.fetch.await_count == 3
-        query, *params = mock_db.fetch.call_args[0]
-        assert "LIMIT $3" in query
-        assert params == [kb, None, 200]
-
-    @pytest.mark.asyncio
-    async def test_single_short_batch_is_one_statement(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = [{"id": uuid.uuid4()}]
-        assert await store.clear_note_stamps(uuid.uuid4(), batch_size=200) == 1
-        assert mock_db.fetch.await_count == 1
-
-    @pytest.mark.asyncio
-    async def test_embedding_version_narrows_to_other_versions(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-        assert await store.clear_note_stamps(uuid.uuid4(), embedding_version="v2") == 0
-        query, *params = mock_db.fetch.call_args[0]
-        assert "embedding_version IS DISTINCT FROM" in query
-        assert params[1] == "v2"
-
-
 # =============================================================================
 # KnowledgeChunk dataclass
 # =============================================================================
@@ -855,76 +812,6 @@ class TestUpsertKbNoteProvenanceCoalesceSentinel:
 # =============================================================================
 
 
-class TestReplaceNoteChunks:
-    @pytest.mark.asyncio
-    async def test_deletes_then_inserts_each_chunk(self):
-        store, mock_db, _ = _make_store()
-        note_row = uuid.uuid4()
-        kb = uuid.uuid4()
-        chunks = [
-            {
-                "chunk_ix": 0,
-                "heading_path": "Intro",
-                "content": "first",
-                "embedding": [0.1, 0.2],
-            },
-            {
-                "chunk_ix": 1,
-                "heading_path": "Design > Storage",
-                "content": "second",
-                "embedding": [0.3, 0.4],
-            },
-        ]
-        n = await store.replace_note_chunks(
-            note_row=note_row,
-            kb_id=kb,
-            chunks=chunks,
-            embedding_version="v1",
-        )
-        assert n == 2
-        calls = mock_db.execute.call_args_list
-        # first call clears the note's existing chunks
-        assert "DELETE FROM knowledge_chunks" in calls[0][0][0]
-        assert calls[0][0][1] == note_row
-        # then one batched INSERT with a row per chunk
-        rows = _inserted_rows(mock_db, "knowledge_chunks")
-        assert len(rows) == 2
-        insert_sql = mock_db.executemany.call_args[0][0]
-        assert "to_tsvector" in insert_sql  # search_doc populated at write
-        assert note_row in rows[0]
-        assert kb in rows[0]
-        assert "first" in rows[0]
-        assert "v1" in rows[0]
-
-    @pytest.mark.asyncio
-    async def test_empty_chunks_clears_and_returns_zero(self):
-        store, mock_db, _ = _make_store()
-        note_row = uuid.uuid4()
-        n = await store.replace_note_chunks(
-            note_row=note_row,
-            kb_id=uuid.uuid4(),
-            chunks=[],
-            embedding_version="v1",
-        )
-        assert n == 0
-        calls = mock_db.execute.call_args_list
-        assert len(calls) == 1
-        assert "DELETE FROM knowledge_chunks" in calls[0][0][0]
-
-    @pytest.mark.asyncio
-    async def test_embedding_passed_through_prepare(self):
-        # A legacy string embedding must be normalized to a list before the codec.
-        store, mock_db, _ = _make_store()
-        await store.replace_note_chunks(
-            note_row=uuid.uuid4(),
-            kb_id=uuid.uuid4(),
-            chunks=[{"chunk_ix": 0, "content": "c", "embedding": "[0.1,0.2]"}],
-            embedding_version="v1",
-        )
-        [row] = _inserted_rows(mock_db, "knowledge_chunks")
-        assert [0.1, 0.2] in row
-
-
 # =============================================================================
 # adopt_legacy_row — claim a legacy row or move a stable id after a Git rename
 # =============================================================================
@@ -1035,50 +922,6 @@ class TestDeleteKbNote:
 # =============================================================================
 # KnowledgeStore.stamp_note_indexed — the chunks-are-durable stamp (PR3.1)
 # =============================================================================
-
-
-class TestStampNoteIndexed:
-    """blob_sha/embedding_version mean "this note's chunks are fully written".
-    The reindexer upserts the note UNSTAMPED, writes chunks, then stamps — so a
-    chunk-write failure leaves blob_sha NULL and the next diff retries the note
-    (live gap 2026-07-05: notes stamped, zero chunks, self-heal defeated)."""
-
-    @pytest.mark.asyncio
-    async def test_stamps_blob_sha_and_version_by_row_id(self):
-        store, db, _ = _make_store()
-        row_id = uuid.uuid4()
-        await store.stamp_note_indexed(row_id, "abc123", "m:4096:c1")
-        query = db.execute.await_args[0][0]
-        params = db.execute.await_args[0][1:]
-        assert "UPDATE knowledge_index" in query
-        assert "blob_sha" in query
-        assert "embedding_version" in query
-        assert "WHERE id = $1" in query
-        assert params == (row_id, "abc123", "m:4096:c1")
-
-    @pytest.mark.asyncio
-    async def test_no_centroid_leaves_embedding_untouched(self):
-        # Backward-compatible: without a centroid the stamp must not clobber the
-        # note row's embedding column (an empty-body note has no centroid).
-        store, db, _ = _make_store()
-        await store.stamp_note_indexed(uuid.uuid4(), "abc123", "m:4096:c1")
-        query = db.execute.await_args[0][0]
-        assert "embedding =" not in query
-
-    @pytest.mark.asyncio
-    async def test_centroid_written_to_embedding_column(self):
-        # PR4d: the reindexer's whole-note centroid lands on the note row so
-        # find_near_duplicate_pairs (which filters embedding IS NOT NULL) sees
-        # reindexed notes again. Atomic with the stamp — same UPDATE.
-        store, db, _ = _make_store()
-        row_id = uuid.uuid4()
-        centroid = [0.1, 0.2, 0.3]
-        await store.stamp_note_indexed(row_id, "abc123", "m:4096:c1", centroid=centroid)
-        query = db.execute.await_args[0][0]
-        params = db.execute.await_args[0][1:]
-        assert "UPDATE knowledge_index" in query
-        assert "embedding = $4" in query
-        assert params == (row_id, "abc123", "m:4096:c1", centroid)
 
 
 # =============================================================================

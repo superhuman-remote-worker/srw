@@ -1,7 +1,7 @@
 """A reindex that fails while rewriting a note keeps the note's old rows.
 
-``replace_note_links`` and ``replace_note_chunks`` delete a note's rows and
-insert the new set. Whether the delete survives a failing insert is decided by
+``replace_note_links`` and ``store_note_text`` delete a note's rows and insert
+the new set. Whether the delete survives a failing insert is decided by
 PostgreSQL, so both run on a real server here.
 """
 
@@ -20,6 +20,8 @@ import pytest_asyncio  # noqa: E402
 from pgvector.asyncpg import register_vector  # noqa: E402
 
 from orchestrator.database.migrate import run_migrations  # noqa: E402
+from orchestrator.services.kb_reindex import note_fields  # noqa: E402
+from shared.runtime.knowledge.chunker import chunk_note  # noqa: E402
 from shared.runtime.services.knowledge_store import KnowledgeStore  # noqa: E402
 
 PG_IMAGE = "pgvector/pgvector:pg15"
@@ -67,10 +69,6 @@ async def _note(store: KnowledgeStore, kb: uuid.UUID) -> uuid.UUID:
     )
 
 
-def _chunk(ix: int, content: str | None) -> dict:
-    return {"chunk_ix": ix, "content": content, "embedding": [0.5] * 4096}
-
-
 @pytest.mark.asyncio
 async def test_a_failing_link_insert_keeps_the_old_links(pool):
     store, kb = KnowledgeStore(db=pool, embedding_service=None), uuid.uuid4()
@@ -99,28 +97,50 @@ async def test_a_failing_link_insert_keeps_the_old_links(pool):
 
 
 @pytest.mark.asyncio
-async def test_a_failing_chunk_insert_keeps_the_old_chunks(pool):
+async def test_a_note_is_stored_whole_or_not_at_all(pool):
+    """Text, chunks and links are one transaction: a reader never sees a new
+    text with old links, and a failure leaves the old note."""
     store, kb = KnowledgeStore(db=pool, embedding_service=None), uuid.uuid4()
-    row = await _note(store, kb)
 
-    async def contents() -> list[str]:
-        rows = await pool.fetch(
-            "SELECT content FROM knowledge_chunks WHERE note_row = $1 "
-            "ORDER BY chunk_ix",
-            row,
+    async def put(text: str, blob: str, links: list[str]):
+        fields = note_fields("knowledge/a.md", {}, text)
+        return await store.store_note_text(
+            kb_id=kb,
+            path="knowledge/a.md",
+            fields=fields,
+            body=text,
+            blob_sha=blob,
+            chunks=chunk_note(text),
+            links=links,
+            embedding_version="v1",
         )
-        return [r["content"] for r in rows]
 
-    await store.replace_note_chunks(row, kb, [_chunk(0, "one"), _chunk(1, "two")], "v1")
-    assert await contents() == ["one", "two"]
+    async def seen() -> tuple:
+        row = await pool.fetchrow(
+            "SELECT content, blob_sha, id FROM knowledge_index WHERE kb_id = $1", kb
+        )
+        chunks = await pool.fetch(
+            "SELECT content FROM knowledge_chunks WHERE note_row = $1", row["id"]
+        )
+        links = await pool.fetch(
+            "SELECT target_id FROM knowledge_links WHERE source_note_row = $1",
+            row["id"],
+        )
+        return (
+            row["content"],
+            row["blob_sha"],
+            [c["content"] for c in chunks],
+            [x["target_id"] for x in links],
+        )
 
+    await put("# One", "sha-1", ["b"])
+    before = await seen()
+    assert before == ("# One", "sha-1", ["# One"], ["b"])
+    # PostgreSQL text holds no NUL, so the last step is refused.
     with pytest.raises(asyncpg.PostgresError):
-        await store.replace_note_chunks(
-            row, kb, [_chunk(0, "new"), _chunk(1, None)], "v2"
-        )
-    assert await contents() == ["one", "two"]
-
-    assert await store.replace_note_chunks(row, kb, [_chunk(0, "new")], "v2") == 1
-    assert await contents() == ["new"]
-    assert await store.replace_note_chunks(row, kb, [], "v2") == 0
-    assert await contents() == []
+        await put("# Two", "sha-2", ["c", "bad\x00link"])
+    assert await seen() == before
+    await put("# Two", "sha-2", ["c"])
+    assert await seen() == ("# Two", "sha-2", ["# Two"], ["c"])
+    await put("", "sha-3", [])
+    assert await seen() == ("", "sha-3", [], [])

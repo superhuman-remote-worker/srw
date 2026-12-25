@@ -1413,13 +1413,13 @@ def _canonical_materialization_error(
 def _index_state_suffix(result: Dict[str, Any]) -> str:
     """How the tool reports whether the note is searchable yet.
 
-    The orchestrator indexes inline with the commit, but defers a note that is
-    too large or arrives while a rebuild holds the KB lock. Saying "created"
-    without saying which happened is how the old docstring came to promise
-    immediate searchability it could not deliver.
+    The orchestrator stores the text with the commit, so the note is found by
+    its words; ``embedding=pending`` says that the search by meaning finds it
+    a little later. ``deferred`` is a note whose text could not be stored.
     """
     if result.get("indexed"):
-        return "[canonical=canonical, indexed=yes]"
+        waits = ", embedding=pending" if result.get("embedding") == "pending" else ""
+        return f"[canonical=canonical, indexed=yes{waits}]"
     reason = result.get("index_reason") or "pending"
     return f"[canonical=canonical, indexed=deferred:{reason}]"
 
@@ -2160,11 +2160,10 @@ def create_kb_tools(
         project's knowledge repository — committed server-side, so it needs
         neither a workspace nor git.
 
-        The note is committed to the knowledge repository and, in the normal
-        case, indexed before this call returns — so kb_search and kb_read find
-        it immediately. A large note, or one written while the knowledge base
-        is rebuilding, reports ``indexed=deferred:<reason>`` and becomes
-        searchable on the next sweep.
+        The note is committed to the knowledge repository and stored before
+        this call returns: kb_read finds it immediately, kb_search by its
+        words. ``embedding=pending`` means that a search by meaning finds it a
+        little later.
 
         One title names one note. If a note with this title already exists and
         its content differs, nothing is written and the answer names that note:
@@ -2605,11 +2604,9 @@ def create_kb_tools(
         is. The change is committed server-side, so it needs neither a
         workspace nor git.
 
-        The change is committed and, in the normal case, re-indexed before
-        this call returns — so kb_search and kb_read see the edit
-        immediately. A large note, or one updated while the knowledge base is
-        rebuilding, reports ``indexed=deferred:<reason>`` and picks the edit
-        up on the next sweep.
+        The change is committed and stored before this call returns, so
+        kb_read and kb_search see it immediately; ``embedding=pending`` means
+        that a search by meaning follows a little later.
 
         Args:
             note: Note slug ID (e.g. "chose-jwt-over-oauth"), or a qualified
