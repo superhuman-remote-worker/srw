@@ -46,6 +46,8 @@ from orchestrator.services.job_vm_final_save import (
     store_is_configured,
 )
 from orchestrator.services.session_vm_disk_delete import (
+    _say_daily,
+    takes_the_disk,
     wait_for_the_vm_of_a_found_disk,
 )
 from orchestrator.services.snapshot_service import CaptureReport
@@ -78,6 +80,7 @@ __all__ = [
     "its_disk_still_goes",
     "its_guest_did_not_stop",
     "save_before_the_end",
+    "say_that_its_disk_is_left",
     "say_what_was_lost",
     "vm_files_not_saved",
     "why_it_is_held",
@@ -94,7 +97,7 @@ FILES_GIVEN_UP_KEY = "files_given_up"
 BY_A_PERSON_KEY = "by_a_person"
 #: Since when the guest was silent at every look of this End.
 SILENT_KEY = "silent"
-#: Since when the VM is gone and the disk that goes with it is not.
+#: Since when the VM is gone and the disk that goes too is not.
 DISK_GOES_KEY = "disk_goes"
 #: Two looks that are further apart say nothing about the time between them.
 SILENT_GAP_S = STOP_WITHOUT_GUEST_SETTLE_S / 2
@@ -713,6 +716,50 @@ async def say_what_was_lost(
     )
 
 
+async def _is_left_for_long(
+    store: Any, thread: Mapping[str, Any] | None, token: str
+) -> bool:
+    """Whether the disk was there without its VM at a look some minutes ago too."""
+    noted = _of_this_end(thread, DISK_GOES_KEY, token)
+    if thread is not None and not noted:
+        noted = {"since": time.time()}
+        await _note(store, str(thread["id"]), token, DISK_GOES_KEY, noted)
+    return bool(noted) and time.time() - noted["since"] >= STOP_WITHOUT_GUEST_SETTLE_S
+
+
+async def say_that_its_disk_is_left(
+    store: Any,
+    provisioner: Any,
+    thread_id: str,
+    identity: Any,
+    retirement: Mapping[str, Any],
+) -> None:
+    """A Delete goes on until the disk is gone too. One that a finalizer holds, or that
+    has lost its DataVolume, may never go, and then only an operator can help."""
+    thread = await store.get_thread(thread_id)
+    left = await provisioner.what_is_left_of_job_vm(
+        thread_id, str(identity.provision_generation)
+    )
+    if (
+        left
+        and not left["machine"]
+        and left["pvc_uid"]
+        and left["pvc_uid"] == identity.rootdisk_pvc_uid
+        and takes_the_disk(_vm(thread))
+        and await _is_left_for_long(store, thread, str(retirement["token"]))
+    ):
+        _say_daily(
+            thread_id,
+            left["pvc_uid"],
+            "Session %s is not deleted yet: the VM is gone, and the volume claim "
+            "agent-vm-%s-rootdisk (UID %s) with its disk is still there. Look at what "
+            "holds it, or delete it by hand",
+            thread_id,
+            thread_id,
+            left["pvc_uid"],
+        )
+
+
 async def its_disk_still_goes(
     store: Any,
     provisioner: Any,
@@ -733,11 +780,7 @@ async def its_disk_still_goes(
     token, thread = str(retirement["token"]), await store.get_thread(thread_id)
     if files_were_given_up(thread, token):
         return False
-    noted = _of_this_end(thread, DISK_GOES_KEY, token)
-    if not noted:
-        noted = {"since": time.time()}
-        await _note(store, thread_id, token, DISK_GOES_KEY, noted)
-    if time.time() - noted["since"] < STOP_WITHOUT_GUEST_SETTLE_S:
+    if not await _is_left_for_long(store, thread, token):
         return True
     logger.warning(
         "Session %s ends, and the disk of its VM agent-vm-%s is still there. It was to "

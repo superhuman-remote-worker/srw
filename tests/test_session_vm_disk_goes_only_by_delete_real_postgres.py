@@ -189,6 +189,81 @@ async def test_the_background_leaves_a_vm_that_owns_its_disk(db, caplog, disk, v
     assert not controller.vm_present and not controller.disk_present
 
 
+async def _an_operator_deletes_its_vm(
+    db, monkeypatch, *, owns_disk=True, disk_left=False
+):
+    """The background had left that VM alone. The reaper remembers for 30 s that a VM
+    answered (``_reach_ttl_s``). So long it tries to save this one, then it gives up."""
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "false" if owns_disk else "true")
+    thread, identity = await _session(db)
+    controller = ControllerFake(identity)
+    controller.owns_disk = owns_disk
+    manager, reconciler, _saves = _build(db, controller)
+    now = manager._clock()
+    manager._clock = lambda: now
+    await controller.query_status(str(thread), entity_type="thread")
+    if owns_disk:
+        await _ticks(reconciler, 2)
+        assert controller.vm_present and await _admissions(db, thread) == []
+
+    controller.vm_present, controller.disk_present = False, disk_left
+    _goes_silent(monkeypatch, controller, manager)
+
+    async def passes():
+        await _ticks(reconciler, 8)
+        manager._clock = lambda: now + manager._reach_ttl_s
+        await _ticks(reconciler, 6)
+
+    return thread, controller, passes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disk", ["goes_with_the_vm", "is_left"])
+async def test_an_ended_session_goes_on_after_an_operator_deleted_its_vm(
+    db, monkeypatch, disk
+):
+    """Without that VM the clean-up can finish, or the Session would never get its next
+    one."""
+    left = disk == "is_left"
+    thread, controller, passes = await _an_operator_deletes_its_vm(
+        db, monkeypatch, disk_left=left
+    )
+
+    await passes()
+
+    assert await _admissions(db, thread) == [("lifecycle_vm_delete", "completed")]
+    vm = await _thread_vm(db, thread)
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept" if left else "gone")
+    assert await _asks_for_the_kept_disk(db, controller, thread) is left
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["it_was_to_stay", "nobody_can_tell", "asleep"])
+async def test_a_missing_disk_holds_the_clean_up(db, monkeypatch, caplog, why):
+    """Somebody misses the files of a lasting disk, and a sleep needs its disk. A
+    controller that cannot read the disk has not said that it is gone."""
+    lasts = why == "it_was_to_stay"
+    thread, controller, passes = await _an_operator_deletes_its_vm(
+        db, monkeypatch, owns_disk=not lasts
+    )
+    if not lasts:
+        controller.hides.add("rootdisk_identity_known")
+
+    await passes()
+
+    if why == "asleep":
+        # A person has resumed it meanwhile, and nobody came back.
+        assert await db.resume_thread(str(thread))
+        await db.execute("UPDATE threads SET status='suspended' WHERE id=$1", thread)
+        controller.hides.clear()
+        await passes()
+    assert await _admissions(db, thread) == [("lifecycle_vm_delete", None)]
+    vm = await _thread_vm(db, thread)
+    assert vm["status"] == "retiring_process_zero" and vm.get("rootdisk") is None
+    named = f"its disk {controller.identity['pvc_uid']} is missing"
+    assert (named in caplog.text) is (why != "nobody_can_tell")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("vm", ["answers", "silent"])
 async def test_a_keep_that_an_older_version_left_open_does_not_block_delete(db, vm):

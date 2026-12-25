@@ -40,6 +40,7 @@ from orchestrator.services.session_vm_final_save import (
     its_disk_still_goes,
     its_guest_did_not_stop,
     save_before_the_end,
+    say_that_its_disk_is_left,
     say_what_was_lost,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
@@ -360,6 +361,14 @@ class PinnedRetirementOperations:
         """The outcome, once the disk that goes with the VM is gone too. Raises
         :class:`SessionVMSaveDue` while an End waits for a silent guest."""
         if retirement.get("permanent"):
+            if outcome not in {"completed", "identity_superseded"}:
+                await say_that_its_disk_is_left(
+                    self.dependencies.store,
+                    self.dependencies.vm_provisioner,
+                    thread_id,
+                    identity,
+                    retirement,
+                )
             return outcome
         if outcome != "completed":
             await its_guest_did_not_stop(

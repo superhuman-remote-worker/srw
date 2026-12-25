@@ -5867,6 +5867,7 @@
       "workspace_retirement_refused": "Der Arbeitsbereich, der nicht gestartet ist, konnte noch nicht ersetzt werden. Versuchen Sie „Fortsetzen“ in einer Minute noch einmal.",
       "workspace_retirement_unavailable": "Diese Installation kann den Arbeitsbereich des Jobs nicht ersetzen.",
       "session_was_resumed": "Die Sitzung wurde nicht gelöscht: Sie wurde inzwischen fortgesetzt. Löschen Sie sie noch einmal, wenn sie trotzdem gelöscht werden soll.",
+      "session_disk_being_deleted": "Die Sitzung kann noch nicht fortgesetzt werden: Die Festplatte ihrer VM wird gerade noch gelöscht. Versuchen Sie es gleich noch einmal.",
       "session_vm_is_starting": "Die Sitzung wacht gerade auf, und ihre VM muss laufen, bevor die Sitzung beendet oder gelöscht werden kann. Das kann eine Weile dauern, wenn für die VM kein Platz ist. Es wurde nichts geändert. Versuchen Sie es noch einmal, wenn die VM läuft.",
       "session_vm_did_not_start": "Die Sitzung wurde weder beendet noch gelöscht: Ihre VM ist nicht gestartet, und dafür muss sie laufen. Es wurde nichts geändert. Öffnen Sie die Sitzung, damit SRW den Start noch einmal versucht. Versuchen Sie es noch einmal, wenn die VM läuft. Wenn die VM wieder nicht startet, muss sich die Systemadministration das ansehen.",
       "session_vm_start_needs_help": "Die Sitzung wurde weder beendet noch gelöscht: Ihre VM ist nicht gestartet, und dafür muss sie laufen. Es wurde nichts geändert. Die Systemadministration muss sich das ansehen.",

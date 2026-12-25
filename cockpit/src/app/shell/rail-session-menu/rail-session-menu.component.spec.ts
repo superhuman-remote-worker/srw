@@ -13,6 +13,8 @@ import {SessionListService} from '../../core/services/session-list.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {AppToastService} from '../../ui/toast';
 import {environment} from '../../core/environment';
+import en from '../../../assets/i18n/en.json';
+import de from '../../../assets/i18n/de-DE.json';
 import type {Thread} from '../../core/models/api.model';
 
 function thread(overrides: Partial<Thread> = {}): Thread {
@@ -25,8 +27,15 @@ function thread(overrides: Partial<Thread> = {}): Thread {
  * thread; none of them needs the rendered menu.
  */
 function create(
-  opts: {url?: string; connectedThreadId?: string | null; personalMemory?: boolean} = {},
+  opts: {
+    url?: string;
+    connectedThreadId?: string | null;
+    personalMemory?: boolean;
+    catalog?: unknown;
+  } = {},
 ) {
+  const translate = (key: string) =>
+    opts.catalog ? (key.split('.').reduce((at: any, part) => at?.[part], opts.catalog) ?? key) : key;
   const http = {
     delete: vi.fn((_url: string): unknown => of({status: 'ended'})),
     post: vi.fn((_url: string, _body: unknown): unknown => of({})),
@@ -56,8 +65,10 @@ function create(
       {provide: PersistentChatService, useValue: chat},
       {provide: SessionListService, useValue: sessions},
       {provide: AppToastService, useValue: toast},
-      {provide: ErrorMessageService, useValue: {translate: (_e: unknown, key: string) => key}},
-      {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+      opts.catalog
+        ? {provide: ErrorMessageService, useFactory: () => new ErrorMessageService(), deps: []}
+        : {provide: ErrorMessageService, useValue: {translate: (_e: unknown, key: string) => key}},
+      {provide: TranslocoService, useValue: {translate}},
       {
         provide: CapabilitiesService,
         useValue: {personalMemoryAvailable: signal(opts.personalMemory ?? false)},
@@ -381,6 +392,23 @@ describe('RailSessionMenuComponent', () => {
       component.target.set(thread({status: 'ended'}));
       await component.resume();
       expect(toast.danger).toHaveBeenCalledWith('errors.sessions.resumeFailed');
+      expect(router.navigate).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['en', en, 'the disk of its VM is still being deleted'],
+      ['de-DE', de, 'Die Festplatte ihrer VM wird gerade noch gelöscht'],
+    ])('says in %s that the disk of a deleted session still goes', async (_locale, catalog, text) => {
+      const {component, http, router, toast} = create({catalog});
+      http.post.mockReturnValueOnce(
+        throwError(() => ({
+          status: 409,
+          error: {detail: {code: 'session_disk_being_deleted', message: 'the answer of the server'}},
+        })),
+      );
+      component.target.set(thread({status: 'ended'}));
+      await component.resume();
+      expect(toast.danger).toHaveBeenCalledWith(expect.stringContaining(text));
       expect(router.navigate).not.toHaveBeenCalled();
     });
 

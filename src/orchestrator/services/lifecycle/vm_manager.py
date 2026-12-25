@@ -67,6 +67,7 @@ from orchestrator.services.ssh_helpers import orchestrator_can_reach
 from orchestrator.services.vm_provisioner import (
     VMTeardownIdentity,
     VMTeardownResult,
+    vm_persistent_rootdisk_enabled,
 )
 from orchestrator.services.vm_provisioning_cleanup import (
     DISK_STAYS_KEY,
@@ -1658,7 +1659,16 @@ class VMInstanceManager:
                     )
                     return True
         return await self._finish_open_delete(
-            row, identity, cleanup, purge_disk=purge_disk
+            row,
+            identity,
+            cleanup,
+            purge_disk=purge_disk,
+            # An operator deleted the VM of an ended Session, and the disk went with
+            # it. One that was to outlive its VM is missing, and nobody would tell the
+            # person. A sleep needs its disk.
+            disk_may_be_gone=not purge_disk
+            and (owner_kind, row["owner_status"]) == ("thread", "ended")
+            and not vm_persistent_rootdisk_enabled(),
         )
 
     async def _settle_open_recycle(self, row: Any) -> bool:
