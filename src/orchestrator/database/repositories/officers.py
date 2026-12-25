@@ -387,8 +387,32 @@ async def set_pending_replies(conn: Any, worker_id: Any, replies: list[dict]) ->
 
 async def lock_reply_job(conn: Any, job_id: str) -> Any:
     """Serialize carry-over with delivery acknowledgements and job deletion."""
+    # Completion and resume controls also take queue before job, even when
+    # the pinned lane has no queue row.
+    await conn.fetchrow(
+        "SELECT unit_id FROM run_queue WHERE unit_id = $1 FOR UPDATE", UUID(job_id)
+    )
     return await conn.fetchrow(
         "SELECT status, context FROM jobs WHERE id = $1 FOR UPDATE", UUID(job_id)
+    )
+
+
+async def reply_feedback_started(conn: Any, ref: Mapping[str, Any]) -> bool:
+    """Resume feedback counts as read once a later start is confirmed.
+
+    Feedback has no consumed_replies acknowledgement on the pinned lane.
+    Missing start records conservatively leave the answer unread.
+    """
+    return bool(
+        await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM run_record_starts "
+            "WHERE job_id = $1 AND started_at > $2::timestamptz "
+            "AND ((lane = 'pinned' AND start_kind = 'resume' "
+            "AND agent->>'ownership_confirmed' = 'true') "
+            "OR (lane = 'stateless' AND start_kind = 'batch')))",
+            UUID(ref["job_id"]),
+            datetime.fromisoformat(ref["resume_after"]),
+        )
     )
 
 
@@ -410,6 +434,20 @@ async def reply_messages(conn: Any, ref: Mapping[str, Any]) -> Any:
 
 async def remove_reply_delivery(conn: Any, ref: Mapping[str, Any]) -> None:
     """A later resume of the source job must not read a carried answer again."""
+    if ref.get("resume_feedback"):
+        # Do not erase other feedback appended behind a pause hold.
+        await conn.execute(
+            "UPDATE jobs SET context = context - ARRAY['queued_feedback', "
+            "'queued_feedback_reason', 'queued_feedback_delivery_id']::text[] "
+            "WHERE id = $1 AND context->>'queued_feedback_delivery_id' "
+            "IS NOT DISTINCT FROM $2::text "
+            "AND context->>'queued_feedback' = "
+            "(SELECT message FROM message_log WHERE id = $3)",
+            UUID(ref["job_id"]),
+            ref.get("delivery_id"),
+            UUID(ref["message_id"]),
+        )
+        return
     for key in ("queued_replies", "pending_guidance"):
         await conn.execute(
             "UPDATE jobs SET context = jsonb_set(COALESCE(context, '{}'::jsonb), "

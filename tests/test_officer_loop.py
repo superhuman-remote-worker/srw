@@ -475,6 +475,7 @@ class TestAnswerKickoff:
         conn = MagicMock()
         conn.fetchrow = AsyncMock(
             side_effect=[
+                None,
                 {"status": "completed", "context": {}},
                 {"subject": "Paper", "original": "Which?", "message": "Recycled"},
             ]
@@ -545,3 +546,19 @@ class TestAnswerKickoff:
             )
             == officer_loop.SKIP_REPLIES_WAITING
         )
+
+
+@pytest.mark.asyncio
+async def test_reply_lock_takes_queue_before_job():
+    from uuid import uuid4
+
+    job_id = str(uuid4())
+    job = {"status": "paused", "context": {}}
+    conn = MagicMock()
+    conn.fetchrow = AsyncMock(side_effect=[None, job])
+    assert await store.lock_reply_job(conn, job_id) == job
+    queue_call, job_call = conn.fetchrow.await_args_list
+    assert "FROM run_queue" in queue_call.args[0]
+    assert "FOR UPDATE" in queue_call.args[0]
+    assert "FROM jobs" in job_call.args[0]
+    assert "FOR UPDATE" in job_call.args[0]

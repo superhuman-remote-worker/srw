@@ -107,7 +107,8 @@ async def _resolve_triage_config(
         return None
 
     try:
-        model = await db.get_default_llm_model("builder")
+        async with db.transaction_scope():
+            model = await db.get_default_llm_model("builder")
     except Exception as e:
         logger.debug("triage DB default lookup failed: %s", e)
         return None
@@ -120,7 +121,8 @@ async def _resolve_triage_config(
     request_fields: dict | None = None
     try:
         if hasattr(db, "list_models") and hasattr(db, "get_system_llm_endpoint"):
-            rows = await db.list_models(capabilities=["chat"], enabled_only=True)
+            async with db.transaction_scope():
+                rows = await db.list_models(capabilities=["chat"], enabled_only=True)
             for row in rows or []:
                 if not isinstance(row, dict) or row.get("model_id") != model:
                     continue
@@ -134,7 +136,8 @@ async def _resolve_triage_config(
                 provider_ref = row.get("provider_ref")
                 if provider_kind == "endpoint" and provider_ref:
                     try:
-                        endpoint = await db.get_system_llm_endpoint(provider_ref)
+                        async with db.transaction_scope():
+                            endpoint = await db.get_system_llm_endpoint(provider_ref)
                     except Exception as e:  # noqa: BLE001
                         logger.debug(
                             "triage endpoint lookup failed for %s: %s", model, e
@@ -168,7 +171,8 @@ async def _resolve_triage_config(
     provider = _infer_provider(model)
     api_key: str | None = None
     try:
-        api_key = await db.get_system_api_key(provider)
+        async with db.transaction_scope():
+            api_key = await db.get_system_api_key(provider)
     except Exception as e:
         logger.debug("triage system_api_keys lookup failed for %s: %s", provider, e)
 

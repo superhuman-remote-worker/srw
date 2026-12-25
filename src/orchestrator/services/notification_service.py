@@ -415,11 +415,12 @@ class NotificationService:
                 raise RuntimeError("NotificationService not initialized")
             return []
         try:
-            rows = await self._db.resolve_notifications_by_source(
-                source_kind=source_kind,
-                source_id=str(source_id),
-                resolved_by=resolved_by,
-            )
+            async with self._db.transaction_scope():
+                rows = await self._db.resolve_notifications_by_source(
+                    source_kind=source_kind,
+                    source_id=str(source_id),
+                    resolved_by=resolved_by,
+                )
         except Exception as e:
             logger.warning(
                 "resolve_source(%s, %s) failed: %s", source_kind, source_id, e
