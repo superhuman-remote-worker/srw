@@ -20,6 +20,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.database.job_end_snapshot_hold import JOB_END_SNAPSHOT_LEASE_SECONDS
 from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services import job_workspace_runtime
 from orchestrator.services.job_assignment import (
@@ -457,13 +458,19 @@ async def test_the_clean_up_frees_it_when_its_end_is_cut_off_again(
         dataclasses.replace(ops.dependencies, archive_and_cleanup_workspace=None)
     )
     await goes_back_to_its_end(ops, db, w, "failed")
-    await sweep(w)
+    # Under the hold no pass deletes the workspace, and none makes the hold longer.
+    for _ in range(3):
+        await sweep(w)
     assert is_there(w)
 
+    # The hold runs out: both times of the record lie that far back.
     await db.execute(
         "UPDATE managed_repository_workspace_cleanup_intents "
-        "SET eligible_after = now() - interval '1 second' WHERE id=$1",
+        "SET eligible_after = eligible_after - make_interval(secs => $2), "
+        "next_attempt_at = next_attempt_at - make_interval(secs => $2) "
+        "WHERE id=$1",
         w.intent["id"],
+        float(JOB_END_SNAPSHOT_LEASE_SECONDS + 1),
     )
     await sweep(w)
 
