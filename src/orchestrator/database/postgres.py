@@ -51505,6 +51505,11 @@ class PostgresDB:
         )
         if creation is None or predecessor is None or cleanup is None:
             return False
+        # A start that never got ready and was given up by an End.
+        given_up = (
+            predecessor["result_kind"] == "aborted"
+            and predecessor["cancel_requested_at"] is not None
+        )
         if (
             str(creation["thread_runtime_generation"]) != retained["generation"]
             or creation["reservation_generation"] != retained["reservation_generation"]
@@ -51533,24 +51538,30 @@ class PostgresDB:
             != retained["predecessor_runtime_incarnation"]
             or predecessor["reservation_generation"]
             >= creation["reservation_generation"]
-            or predecessor["result_kind"] != "settled"
+            or not (
+                given_up
+                or (
+                    predecessor["result_kind"] == "settled"
+                    and predecessor["cancel_requested_at"] is None
+                )
+            )
             or predecessor["settled_at"] is None
             or predecessor["startup_protocol_version"] not in {None, 1}
             or (
                 predecessor["startup_protocol_version"] == 1
+                and not given_up
                 and (
                     predecessor["startup_stage"] != "readiness"
                     or predecessor["startup_state"] != "starting"
                     or predecessor["startup_reason_code"] != "scheduled"
                     or predecessor["startup_attention_at"] is not None
+                    or predecessor["scheduled_at"] is None
+                    or predecessor["startup_first_ready_at"] is None
+                    or not predecessor["scheduled_at"]
+                    <= predecessor["startup_first_ready_at"]
+                    <= predecessor["settled_at"]
                 )
             )
-            or predecessor["scheduled_at"] is None
-            or predecessor["startup_first_ready_at"] is None
-            or not predecessor["scheduled_at"]
-            <= predecessor["startup_first_ready_at"]
-            <= predecessor["settled_at"]
-            or predecessor["cancel_requested_at"] is not None
             or predecessor["pvc_uid"] != creation["pvc_uid"]
             or cleanup["thread_runtime_generation"]
             != predecessor["thread_runtime_generation"]

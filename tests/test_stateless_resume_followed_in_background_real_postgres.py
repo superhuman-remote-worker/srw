@@ -1,25 +1,33 @@
-"""The start of a resumed Session on a volume, when nobody writes to it.
+"""A resumed Session on a volume starts although nobody writes to it.
 
-A start that nobody looked at in time can be ended, whatever the Session went
-through before.
+After End and Resume only the background follows the new Pod to Ready. It does
+so whatever the Session went through before that End: an earlier End and
+Resume, a Pod that was replaced, a sleep, a start that missed its deadline. A
+start that nobody looked at in time can be ended.
 
 Only the SSH-bearing stages, the snapshot store and the cluster are fakes; End,
-Resume and the start run their production code.
+Resume, the start and its background runner run their production code.
 """
 
 import asyncio
 from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.services.session_creation_continuation import (
+    SessionCreationContinuationRunner,
+)
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_failed_start_end_real_postgres as initial
+from tests import test_stateless_idle_release_real_postgres as idle
 from tests import test_stateless_workspace_continuation_real_postgres as continuation
+from tests.test_workspace_pull_failure_real_postgres import NeverPullingCluster
 
 actor = continuation.actor
 database = continuation.database
@@ -69,7 +77,87 @@ async def second_life(database, actor, monkeypatch):
     return case
 
 
-BEFORE = [second_life]
+async def evicted_and_replaced(case, database, monkeypatch):
+    """The Pod of the awake Session was evicted, and a message got it another."""
+    pods = case.cluster.pod_create_calls
+    idle.pod_died(case, "terminal")
+    # ``pod_died`` made the containers objects already, as the fake's own
+    # delete would.
+    with monkeypatch.context() as evicted:
+        evicted.setattr(
+            case.cluster,
+            "delete_namespaced_pod",
+            partial(NeverPullingCluster.delete_namespaced_pod, case.cluster),
+        )
+        passes = await end_resume.ensure_passes(case, database)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert case.cluster.pod_create_calls == pods + 1
+
+
+async def pod_replaced(database, actor, monkeypatch):
+    """Its Pod was replaced once; it never slept."""
+    case = await end_resume.ready_session(
+        database, actor, monkeypatch, pvc_enabled=True
+    )
+    await evicted_and_replaced(case, database, monkeypatch)
+    return case
+
+
+async def slept(database, actor, monkeypatch):
+    """It fell asleep once, and a message woke it."""
+    case = await idle.asleep_session(database, actor, monkeypatch, pvc_enabled=True)
+    await idle.admit(database, case)
+    passes = await end_resume.ensure_passes(case, database)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    await database.execute(
+        "UPDATE run_queue SET state='done', consumed_seq=input_seq "
+        "WHERE unit_id=$1::uuid",
+        case.thread_id,
+    )
+    assert (await last_creation(database, case))["operation_kind"] == "restore"
+    return case
+
+
+async def slept_and_pod_replaced(database, actor, monkeypatch):
+    """The Pod that woke it was replaced as well."""
+    case = await slept(database, actor, monkeypatch)
+    await evicted_and_replaced(case, database, monkeypatch)
+    return case
+
+
+async def tracking_was_off(database, actor, monkeypatch):
+    """Its first Pod started before the installation tracked starts."""
+    with monkeypatch.context() as before_the_update:
+        before_the_update.setenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", "false")
+        case = await end_resume.ready_session(
+            database, actor, monkeypatch, pvc_enabled=True
+        )
+    assert case.creation["startup_protocol_version"] is None
+    return case
+
+
+async def missed_once(database, actor, monkeypatch):
+    """It was resumed before, and that start missed its SSH deadline."""
+    case = await end_resume.ready_session(
+        database, actor, monkeypatch, pvc_enabled=True
+    )
+    await ended_and_resumed(case, database, actor, monkeypatch)
+    await ssh_deadline_missed(case, database)
+    return case
+
+
+BEFORE = [
+    second_life,
+    pod_replaced,
+    slept,
+    slept_and_pod_replaced,
+    tracking_was_off,
+    missed_once,
+]
+
+
+async def workspace_of(database, case):
+    return metadata(await database.get_thread(case.thread_id))["workspace_container"]
 
 
 async def last_creation(database, case):
@@ -111,6 +199,26 @@ async def ended_and_resumed(case, database, actor, monkeypatch):
     assert str(creation["pvc_uid"]) == case.pvc_uid
 
 
+async def in_the_background(case, database, *, until, timeout=10):
+    """Only the background runner, until ``until`` holds."""
+    shutdown = asyncio.Event()
+    runner = asyncio.create_task(
+        SessionCreationContinuationRunner(
+            db=database,
+            provisioner=case.provisioner,
+            shutdown_event=shutdown,
+            round_delay_s=0.05,
+        ).run()
+    )
+    try:
+        async with asyncio.timeout(timeout):
+            while not await until():
+                await asyncio.sleep(0.05)
+    finally:
+        shutdown.set()
+        await runner
+
+
 def the_pod_became_ready(case):
     case.cluster.full = False
     case.cluster.become_ready()
@@ -135,6 +243,107 @@ async def ssh_deadline_missed(case, database):
         "attention",
         "ssh_deadline",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", BEFORE)
+async def test_a_resumed_session_gets_ready_although_nobody_writes(
+    database, actor, monkeypatch, startup_tracking, before
+):
+    case = await before(database, actor, monkeypatch)
+    await ended_and_resumed(case, database, actor, monkeypatch)
+    pods = case.cluster.pod_create_calls
+    the_pod_became_ready(case)
+
+    async def is_ready():
+        return (await workspace_of(database, case))["status"] == "ready"
+
+    await in_the_background(case, database, until=is_ready)
+
+    assert (await last_creation(database, case))["result_kind"] == "settled"
+    assert case.cluster.pod_create_calls == pods
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    assert await end_resume.end(case, database) == {"status": "ended"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", BEFORE)
+async def test_a_start_that_nobody_followed_for_hours_can_be_ended(
+    database, actor, monkeypatch, startup_tracking, before
+):
+    """The background of an older version did not follow it."""
+    case = await before(database, actor, monkeypatch)
+    await ended_and_resumed(case, database, actor, monkeypatch)
+    case.provisioner._ssh_auth_ready_timeout = 0.1
+    the_pod_became_ready(case)
+    await asyncio.sleep(0.2)
+    await database.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET created_at = created_at - interval '5 hours', "
+        "expires_at = now() - interval '4 hours' WHERE id = $1",
+        (await last_creation(database, case))["id"],
+    )
+
+    async def seen():
+        return (await last_creation(database, case))["startup_state"] == "attention"
+
+    await in_the_background(case, database, until=seen)
+
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    assert await end_resume.delete(case, database) == {"status": "deleted"}
+    assert case.cluster.objects == {}
+
+
+async def without_triggers(database, query, *args):
+    async with database.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role = replica")
+        assert not (await conn.execute(query, *args)).endswith(" 0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conflict", ["open_cleanup", "pinned_history", "claim_of_another"]
+)
+async def test_what_the_background_still_leaves_alone(
+    database, actor, monkeypatch, startup_tracking, conflict
+):
+    case = await pod_replaced(database, actor, monkeypatch)
+    await ended_and_resumed(case, database, actor, monkeypatch)
+    page = await database.list_current_session_creation_candidates()
+    assert [candidate.route for candidate in page.candidates] == ["retained_create"]
+    if conflict == "open_cleanup":
+        await without_triggers(
+            database,
+            "UPDATE managed_repository_workspace_cleanup_intents "
+            "SET settled_at=NULL, phase='captured', result_kind=NULL, "
+            "cleanup_completed_at=NULL, projection_transaction_id=NULL "
+            "WHERE runtime_incarnation=$1::uuid",
+            case.pod_uid,
+        )
+    elif conflict == "pinned_history":
+        await without_triggers(
+            database,
+            "INSERT INTO thread_workspace_provision_intents "
+            "(attempt_id,thread_id,runtime_generation,namespace,pod_name,"
+            "network_tier,manifest_fingerprint) "
+            "VALUES (gen_random_uuid(),$1::uuid,gen_random_uuid(),"
+            "'agent-workspaces','workspace','default',repeat('f',64))",
+            case.thread_id,
+        )
+    else:
+        await without_triggers(
+            database,
+            "UPDATE threads SET metadata=jsonb_set(metadata,"
+            "'{_workspace_binding,backing_id}',"
+            "to_jsonb('k8s-pvc:agent-workspaces:' || gen_random_uuid()::text)) "
+            "WHERE id=$1::uuid",
+            case.thread_id,
+        )
+
+    page = await database.list_current_session_creation_candidates()
+
+    assert page.candidates == ()
 
 
 @pytest.mark.asyncio
