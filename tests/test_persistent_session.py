@@ -1756,7 +1756,10 @@ class TestAttachExistingWorkspaceGuard:
         assert session.workspace_manager._initialized is True
         assert (tmp_path / "upload.pdf").read_text() == "doc"
         assert (tmp_path / "output").is_dir()
-        assert not any("rm -rf" in c for c in backend.shell_calls)
+        # The clone is refused here. All it may delete is its own folder beside
+        # the root, never the root or anything in it.
+        beside = f"rm -rf -- {tmp_path.parent}/.{tmp_path.name}.srw-clone"
+        assert not any("rm -rf" in c.replace(beside, "") for c in backend.shell_calls)
 
     def test_probe_failure_fails_safe_to_preserve(self, tmp_path):
         """A broken probe must NOT fall through to the destructive init."""
