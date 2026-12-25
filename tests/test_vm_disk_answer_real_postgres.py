@@ -188,7 +188,8 @@ async def test_a_failed_read_does_not_send_an_approved_job_to_the_end_that_purge
     assert controller.vm_present and controller.disk_present
 
     works_again()
-    assert (await one_pass())[0] == "suspended"
+    # The Job has ended, so its sleep is over with the release.
+    assert (await one_pass())[0] == "superseded"
     assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
     assert "_job_terminal_vm_cleanup" not in json.loads(
         await db.fetchval("SELECT context FROM jobs WHERE id=$1", owner)
@@ -205,9 +206,7 @@ async def test_the_sweep_sees_the_disk_of_a_release_that_left_its_hold(
     """What an approved Job kept in its sleep stays out of the sweep."""
     owner, controller, one_pass = await _approved(db, monkeypatch, tmp_path)
     controller.owns_disk = left
-    assert await one_pass() == (
-        ("superseded", DISK_GOES_WITH_VM) if left else ("suspended", None)
-    )
+    assert await one_pass() == ("superseded", DISK_GOES_WITH_VM if left else None)
     # The VM went later without its disk, and nothing proves a save.
     await db.execute(
         "INSERT INTO managed_repository_process_zero_receipts "
@@ -223,8 +222,7 @@ async def test_the_sweep_sees_the_disk_of_a_release_that_left_its_hold(
     assert [row["id"] for row in await manager._kept_disks()] == (
         [str(owner)] if left else []
     )
-    operation = await VMIdleLifecycleStore(db).get_open_for_owner(str(owner))
-    assert (operation is None) is left
+    assert await VMIdleLifecycleStore(db).get_open_for_owner(str(owner)) is None
 
 
 @pytest.mark.parametrize(
