@@ -5717,6 +5717,7 @@
       "workspace_retirement_refused": "The workspace that did not start could not be replaced yet. Try Resume again in a minute.",
       "workspace_retirement_unavailable": "This deployment cannot replace the job's workspace.",
       "session_was_resumed": "The session was not deleted: it was resumed in the meantime. Delete it again if it should still go.",
+      "session_disk_being_deleted": "The session cannot be resumed yet: the disk of its VM is still being deleted. Try it again in a moment.",
       "session_vm_is_starting": "The session is waking up, and its VM has to run before the session can be ended or deleted. That can take a while when there is no room for the VM. Nothing was changed. Try again when its VM is running.",
       "session_vm_did_not_start": "The session was neither ended nor deleted: its VM did not start, and it has to run for that. Nothing was changed. Open the session, so that SRW tries the start once more. Try again when its VM is running. If the VM does not start again, an administrator has to look at it.",
       "session_vm_start_needs_help": "The session was neither ended nor deleted: its VM did not start, and it has to run for that. Nothing was changed. An administrator has to look at it.",

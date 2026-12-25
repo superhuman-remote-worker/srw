@@ -1122,6 +1122,33 @@ async def test_no_resume_before_the_disk_of_a_deleted_session_is_gone(db, monkey
     )
 
 
+@pytest.mark.asyncio
+async def test_a_delete_names_a_disk_that_never_goes(db, monkeypatch, caplog):
+    """Something holds it. Only an operator can help, and nothing else names it."""
+    session, going = await _deleted_and_its_disk_goes(db, monkeypatch)
+    # A finalizer: also with nothing left of the machine it stays.
+    monkeypatch.setattr(session.cluster, "machines_stop", lambda: None)
+
+    async def named():
+        await session.detector_passes(2)
+        assert await db.get_thread(session.owner) is not None
+        said = await session.said_now(caplog)
+        return [line for line in said if session.claim in line]
+
+    # Every disk takes a moment.
+    await session.time_passes()
+    assert await named() == []
+    await session.writes_into("disk_goes", since=time.time() - SETTLE_S - 1)
+    (line,) = await named()
+    assert going["pvc", session.claim]["metadata"]["uid"] in line
+    assert await named() == []
+
+    for key in going:
+        del session.cluster.objects[key]
+    await session.detector_passes(2)
+    assert await db.get_thread(session.owner) is None
+
+
 # --- a VM that is silent, or gone (F80) --------------------------------------
 
 
