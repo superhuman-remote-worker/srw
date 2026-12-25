@@ -882,6 +882,37 @@ class _End:
         raise JobVMSaveDue("the files of the VM could not be saved")
 
 
+async def replace_stuck_job_vm_cleanup(
+    db: Any, recovery_store: Any, *, job_id: str, identity: Any, as_it_was: Any = None
+) -> None:
+    """A person's purge takes the place of SRW's clean-up of a VM that is gone.
+
+    That one was to keep the disk and found it gone. With a charge it has no proof for
+    that and never ends; a purge has one. All in one transaction, with the note that
+    it is a Delete (``_End.admit``): a Resume is refused before it and after it.
+    ``as_it_was``: see :func:`free_ended_job_vm`, which goes on with the purge.
+    """
+    async with db.acquire() as conn, conn.transaction():
+        if as_it_was is not None:
+            await as_it_was.check(conn, identity.rootdisk_pvc_uid)
+        if not await recovery_store.take_back_job_vm_cleanup(
+            job_id, identity, _conn=conn
+        ):
+            return
+        purge = await acquire_vm_cleanup_permit(
+            recovery_store,
+            owner_kind="job",
+            owner_id=job_id,
+            identity=identity,
+            source="job_terminal_vm_release",
+            purge_disk=True,
+            _conn=conn,
+        )
+        if not purge.allowed:
+            raise RuntimeError(f"stuck Job VM cleanup stays open: {purge.reason}")
+        await _End(db, recovery_store, None, job_id, identity)._note_the_delete(conn)
+
+
 async def free_ended_job_vm(
     db: Any,
     recovery_store: Any,

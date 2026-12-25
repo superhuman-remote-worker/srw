@@ -2577,7 +2577,9 @@ class VMWorkspaceRecoveryStore:
                     )
             return True
 
-    async def take_back_job_vm_cleanup(self, job_id: str, identity: Any) -> bool:
+    async def take_back_job_vm_cleanup(
+        self, job_id: str, identity: Any, *, _conn: Any = None
+    ) -> bool:
         """Take back what the dispatcher, the reaper, the minute pass or "delete
         VM" has open for this VM.
 
@@ -2597,7 +2599,10 @@ class VMWorkspaceRecoveryStore:
         clean-up there but the one that keeps the disk, so the open one is
         finished first.
         """
-        owner_id = UUID(str(job_id))
+        if _conn is None:
+            async with self.db.acquire() as conn:
+                return await self.take_back_job_vm_cleanup(job_id, identity, _conn=conn)
+        conn, owner_id = _conn, UUID(str(job_id))
         requests = []
         for purge_disk in (False, True):
             _owner, pvc_uid, request_id, intent = lifecycle_vm_cleanup_identity(
@@ -2631,7 +2636,7 @@ class VMWorkspaceRecoveryStore:
             )[2:4]
         )
         try:
-            async with self.db.acquire() as conn, conn.transaction():
+            async with conn.transaction():
                 # The lock order of admission: owner, disk, owner row, admission.
                 for lock_key in (
                     f"workspace-recovery:job:{owner_id}",

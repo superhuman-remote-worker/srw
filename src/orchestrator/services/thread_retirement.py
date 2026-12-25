@@ -89,6 +89,7 @@ from orchestrator.services.job_vm_final_save import (
     free_ended_job_vm,
     only_the_archive_has_the_vm,
     purge_job_vm_disk,
+    replace_stuck_job_vm_cleanup,
     say_that_a_disk_is_left,
 )
 from orchestrator.services.job_delete_check import (
@@ -111,6 +112,7 @@ from orchestrator.services.session_vm_final_save import (
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
+    VM_RECYCLE_SOURCES,
     WAITING_JOB_STATUSES,
     acquire_vm_cleanup_permit,
     vm_cleanup_kwargs,
@@ -4637,17 +4639,27 @@ async def _release_job_vm(
     # before the parent admission/compute charge committed. Replay that
     # same exact terminal admission until authenticated absence settles it.
     pending_terminal_vm_cleanup = False
+    # Its VM is gone and so is the disk that SRW's own clean-up was to keep.
+    disk_is_gone = bool(
+        by_person
+        and vm_ctx
+        and vm_ctx.get("status") == "deleted"
+        and vm_ctx.get("rootdisk", "") in (None, "gone")
+        and vm_ctx.get("workspace_storage") is None
+    )
     if vm_ctx and not never_issued_terminal and not _vm_needs_release(vm_ctx):
         async with postgres_db.acquire() as conn:
             pending_terminal_vm_cleanup = bool(
                 await conn.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
                     "WHERE owner_kind='job' AND owner_id=$1::uuid "
-                    "AND source='job_terminal_vm_release' "
+                    "AND source=ANY($3::text[]) "
                     "AND pvc_uid::text IS NOT DISTINCT FROM $2::text "
                     "AND completed_at IS NULL)",
                     entity_id,
                     vm_ctx.get("rootdisk_pvc_uid"),
+                    ["job_terminal_vm_release"]
+                    + ["lifecycle_vm_delete", *VM_RECYCLE_SOURCES] * disk_is_gone,
                 )
             )
 
@@ -4706,7 +4718,15 @@ async def _release_job_vm(
                     "terminal VM rootdisk belongs to idle review release"
                 )
             if retaining is None and vm_ctx.get("workspace_storage") is None:
-                if by_person:
+                if disk_is_gone:
+                    await replace_stuck_job_vm_cleanup(
+                        postgres_db,
+                        recovery_store,
+                        job_id=entity_id,
+                        identity=teardown_identity,
+                        as_it_was=as_it_was,
+                    )
+                elif by_person:
                     # What the reaper has begun for this VM goes on in this one.
                     await recovery_store.take_back_job_vm_cleanup(
                         entity_id, teardown_identity

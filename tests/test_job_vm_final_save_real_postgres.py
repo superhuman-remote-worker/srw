@@ -2261,6 +2261,154 @@ async def test_a_delete_ends_what_the_dispatcher_began_uncharged(
     await _delete_during_a_recycle(db, monkeypatch, status, lane, node, charged=False)
 
 
+async def _recycled_without_its_disk(db, monkeypatch, status, *, charged):
+    """The VM did not boot, and it is lost together with its disk.
+
+    With a charge that recycle does not end by itself: it was to keep the disk, and
+    PostgreSQL knows no proof for one that is gone.
+    """
+    owner, controller, reconciler = await _failed_boot(db, monkeypatch, charged=charged)
+    await _set_status(db, owner, "paused")
+    await _recycles(db, controller, owner)
+    controller.disk_present = False
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    await _dispatcher(db, controller, owner, after_s=2000)
+    if status != "paused":
+        await _set_status(db, owner, status)
+        await _background(db, controller, owner, reconciler)
+    assert (await _vm(db, owner))["status"] == "deleted"
+    outcome = None if charged else "completed"
+    assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", outcome)]
+    return owner, controller
+
+
+GONE_IN = pytest.mark.parametrize("status", ["paused", "failed", "cancelled"])
+
+
+@pytest.mark.asyncio
+@GONE_IN
+async def test_a_delete_ends_a_recycle_whose_disk_is_gone(
+    charged_db, monkeypatch, status
+):
+    db = charged_db
+    owner, controller = await _recycled_without_its_disk(
+        db, monkeypatch, status, charged=True
+    )
+    click = _clicks(db, monkeypatch, controller, owner, charged=True)
+    assert await click() == ("deleted", "")
+    await _nothing_is_left(db, controller, owner, charged=True)
+
+
+@pytest.mark.asyncio
+@GONE_IN
+async def test_a_delete_after_a_recycle_whose_disk_is_gone_uncharged(
+    db, monkeypatch, status
+):
+    owner, controller = await _recycled_without_its_disk(
+        db, monkeypatch, status, charged=False
+    )
+    click = _clicks(db, monkeypatch, controller, owner, charged=False)
+    assert await click() == ("deleted", "")
+    await _nothing_is_left(db, controller, owner, charged=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["paused", "failed"])
+async def test_no_resume_while_the_delete_of_a_gone_disk_is_open(
+    charged_db, monkeypatch, status
+):
+    """The process dies right after the Delete took the place of the recycle."""
+    db = charged_db
+    owner, controller = await _recycled_without_its_disk(
+        db, monkeypatch, status, charged=True
+    )
+    click = _clicks(db, monkeypatch, controller, owner, charged=True)
+    go_on = {"queued_feedback": "go on"}
+    if status == "failed":
+        # A waiting Job may be queued: its next VM waits for the recycle.
+        assert not await db.queue_job_for_resume(str(owner), go_on)
+
+    with monkeypatch.context() as dies:
+        killed = AsyncMock(side_effect=RuntimeError("killed"))
+        dies.setattr(thread_retirement, "free_ended_job_vm", killed)
+        assert (await click())[0] == 503
+    killed.assert_awaited_once()
+
+    assert await _vm_admissions(db, owner) == [("job_terminal_vm_release", None)]
+    assert not await db.queue_job_for_resume(str(owner), go_on)
+    assert await click() == ("deleted", "")
+    await _nothing_is_left(db, controller, owner, charged=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disk", ["there_after_all", "nobody_says"])
+async def test_a_delete_asks_again_for_a_disk_that_was_gone(
+    charged_db, monkeypatch, disk
+):
+    """The record alone does not end it: the controller has to say it again."""
+    db = charged_db
+    owner, controller = await _recycled_without_its_disk(
+        db, monkeypatch, "paused", charged=True
+    )
+    await _set_vm(db, owner, rootdisk=None)
+    click = _clicks(db, monkeypatch, controller, owner, charged=True)
+    controller.disk_present = True
+    if disk == "nobody_says":
+        controller.hides = {"rootdisk_identity_known"}
+        controller.accepts = False
+        for _ in range(2):
+            assert (await click())[0] == 503
+            assert controller.disk_present
+            # Never both, and never none: a Resume waits for either.
+            assert await _vm_admissions(db, owner) == [
+                ("job_terminal_vm_release", None)
+            ]
+            assert not await db.queue_job_for_resume(
+                str(owner), {"queued_feedback": "x"}
+            )
+        controller.hides, controller.accepts = set(), True
+    assert await click() == ("deleted", "")
+    await _nothing_is_left(db, controller, owner, charged=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["paused", "failed"])
+async def test_a_delete_of_a_gone_disk_leaves_a_job_that_goes_on(
+    charged_db, monkeypatch, status
+):
+    """The Job was resumed, and has another VM, since the Delete looked at it."""
+    db = charged_db
+    owner, controller = await _recycled_without_its_disk(
+        db, monkeypatch, status, charged=True
+    )
+    capture, deletes = controller.capture_vm_teardown_identity, len(controller.deletes)
+    new = {"vm_uid": str(uuid4()), "rootdisk_pvc_uid": str(uuid4())}
+
+    async def resumed_meanwhile(*args, **kwargs):
+        identity = await capture(*args, **kwargs)
+        await _set_vm(
+            db,
+            owner,
+            provision_generation=str(uuid4()),
+            status="ready",
+            rootdisk="kept",
+            **new,
+        )
+        await _set_status(db, owner, "processing")
+        return identity
+
+    controller.capture_vm_teardown_identity = resumed_meanwhile
+    click = _clicks(db, monkeypatch, controller, owner, charged=True)
+    assert (await click())[0] == 409
+
+    assert len(controller.deletes) == deletes
+    now = await _vm(db, owner)
+    assert (now["status"], now["rootdisk"]) == ("ready", "kept")
+    assert {key: now[key] for key in new} == new
+    # What was open for the VM before is as it was.
+    assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", None)]
+
+
 class Killed(BaseException):
     """The process dies: nothing catches it."""
 
