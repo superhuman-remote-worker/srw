@@ -794,7 +794,7 @@ answers 503, Resume answers 409, and the orchestrator warns
 **Cause.** The session has no volume (`workspace.pvcEnabled: false`), so End
 saves its home folder to the snapshot store before it removes the pod. That
 failed. The pod holds the only copy of the files, so it is kept. The
-orchestrator tries again on its own, at first after five minutes and later
+orchestrator tries again on its own, within a few minutes at first and later
 once an hour; the warning names the next attempt.
 
 **Fix.** Read the warnings just before that line. Check that the snapshot
