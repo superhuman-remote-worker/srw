@@ -5,6 +5,7 @@ must be the exact eight characters SRW wrote into the Reply-To address, never
 a pattern the job lookup would match against other jobs.
 """
 
+import time
 from email.message import EmailMessage
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -53,7 +54,9 @@ def poller(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("job_part", NOT_A_SHORT_ID)
 async def test_an_address_without_a_whole_short_id_reaches_no_job(poller, job_part):
-    result = await poller._process_email(_reply(f"agent+{job_part}+t1@example.test"))
+    result = await poller._process_email(
+        _reply(f"agent+{job_part}+t1@example.test"), time.time()
+    )
 
     assert result == "skipped"
     poller._db.get_job_by_short_id.assert_not_awaited()
@@ -64,7 +67,9 @@ async def test_an_address_without_a_whole_short_id_reaches_no_job(poller, job_pa
 @pytest.mark.parametrize("job_part", ["3fa9c1de", "3FA9C1DE"])
 async def test_the_address_srw_wrote_reaches_its_job(poller, job_part):
     """In any letter case: a mail system may change it on the way."""
-    result = await poller._process_email(_reply(f"agent+{job_part}+t1@example.test"))
+    result = await poller._process_email(
+        _reply(f"agent+{job_part}+t1@example.test"), time.time()
+    )
 
     assert result == "routed"
     poller._db.get_job_by_short_id.assert_awaited_once_with("3fa9c1de")

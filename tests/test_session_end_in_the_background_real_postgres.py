@@ -203,10 +203,13 @@ async def test_a_session_whose_pod_vanished_can_be_deleted(
     releases.pod_died(case, "absent")
 
     assert await sessions.end_refused(database, case) == hold.NO_SNAPSHOT
+    monkeypatch.setattr(
+        initial, "retirement_dependencies", lambda *_: case.dependencies
+    )
     with pytest.raises(sessions.HTTPException) as refused:
         await initial.resume_case(database, case, actor)
-    # Nobody has settled the clean-up of this Pod: Resume waits for it.
-    assert refused.value.status_code == 409
+    # Resume finishes the End first, and answers what that says.
+    assert (refused.value.status_code, refused.value.detail) == (503, hold.NO_SNAPSHOT)
 
     await hold.remove(database, case, actor, "delete")
     await hold.assert_nothing_is_left(database, case)

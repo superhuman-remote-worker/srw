@@ -405,6 +405,7 @@ def _job_assignment_deps() -> job_assignment_routes.JobAssignmentDependencies:
                 main.app.state.resources
             ).archive_and_cleanup_workspace
         ),
+        container_provisioner=container_provisioner_module.container_provisioner,
     )
 
 
@@ -4929,6 +4930,13 @@ LATE_BINDING_TABLE = [
         "archive_and_cleanup_workspace",
         _RETIREMENT,
         "archive_and_cleanup_workspace",
+        None,
+    ),
+    (
+        _job_assignment_deps,
+        "container_provisioner",
+        _OWNER,
+        (container_provisioner_module, "container_provisioner"),
         None,
     ),
 ]

@@ -533,7 +533,9 @@ async def test_work_of_a_parked_agent_is_not_covered_by_the_save(db, lands):
     claim = (await _context(db, owner))[WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY]
 
     async def work_on():
-        assert await db.resume_pinned_job_in_process(str(owner))
+        assert await db.resume_pinned_job_in_process(
+            str(owner), expected_status="pending_review"
+        )
         await _set_status(db, owner, "completed")
 
     if lands == "during_the_save":

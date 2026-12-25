@@ -377,9 +377,7 @@ async def test_deleting_the_job_deletes_a_kept_workspace_without_another_try(
     await teardown(db, w)
     tries = len(w.snapshots.captures)
 
-    assert await teardown(db, w, discard_unsaved_files=True) == [
-        "k8s workspace released"
-    ]
+    assert await teardown(db, w, by_person=True) == ["k8s workspace released"]
 
     assert len(w.snapshots.captures) == tries
     assert "pod" not in w.cluster.resources
@@ -390,9 +388,7 @@ async def test_deleting_the_job_deletes_a_kept_workspace_without_another_try(
 async def test_deleting_a_job_never_keeps_its_workspace(db, monkeypatch):
     w = await ended_job(db, monkeypatch)
 
-    assert await teardown(db, w, discard_unsaved_files=True) == [
-        "k8s workspace released"
-    ]
+    assert await teardown(db, w, by_person=True) == ["k8s workspace released"]
 
 
 @pytest.mark.asyncio
