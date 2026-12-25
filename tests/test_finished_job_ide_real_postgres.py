@@ -177,8 +177,10 @@ async def cleanup_rows(db, job_id):
 
 
 async def complete_history(db, job_id):
-    # No Kubernetes is needed for an IDE Pod: any use of it fails here.
-    return await reclaim_job_workspace_history(db, SimpleNamespace(), job_id)
+    # Of Kubernetes only the look at the IDE Pod is needed, and that Pod is gone:
+    # any other use fails here.
+    gone = SimpleNamespace(_ide_pod_authority=AsyncMock(return_value="exact_absent"))
+    return await reclaim_job_workspace_history(db, gone, job_id)
 
 
 def history_warnings(caplog):
@@ -239,11 +241,12 @@ async def test_a_finished_job_whose_ide_was_opened_and_stopped_twice_can_be_dele
 
     assert await complete_history(db, job_id) is True
 
-    assert [
+    # One proof for each Pod; their order says nothing, each is found by its Pod.
+    assert sorted(
         str(row["runtime_incarnation"])
         for row in await cleanup_rows(db, job_id)
         if row["resource_policy"] == "terminal_reclaim"
-    ] == [first, second]
+    ) == sorted([first, second])
     assert await db.job_workspace_delete_blocker(job_id) is None
     assert await db.delete_job(job_id) is True
 
@@ -341,7 +344,7 @@ async def test_an_ide_pod_without_a_settled_stop_is_not_called_gone(db, caplog):
 
     [warning] = history_warnings(caplog)
     assert job_id in warning
-    assert warning.endswith(job_history.NO_PRESERVE_RECORD.format(runtime=runtime))
+    assert warning.endswith(job_history.NO_IDE_PRESERVE_RECORD.format(runtime=runtime))
     assert await cleanup_rows(db, job_id) == []
 
 
