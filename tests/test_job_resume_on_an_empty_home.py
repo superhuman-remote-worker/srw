@@ -339,6 +339,7 @@ async def test_a_home_with_foreign_files_is_refused_untouched(
     tmp_path, monkeypatch, remote, library, home, project, held
 ):
     (home / "plan.md").write_text("somebody's plan\n")
+    (home / "README.md").write_text("somebody's readme\n")
     (home / "notes").mkdir()
     (home / "notes/a.txt").write_text("a\n")
     before = files_in(home)
@@ -346,11 +347,149 @@ async def test_a_home_with_foreign_files_is_refused_untouched(
         hold_snapshot(tmp_path, {"plan.md": "plan, first\n", "todos.yaml": "t\n"})
 
     setup = Setup(monkeypatch, home, remote, library=library if project else None)
-    with pytest.raises(RuntimeError, match="is not empty"):
+    with pytest.raises(RuntimeError) as refused:
         await setup.run()
 
+    assert_refused_untouched(home, before, refused, "README.md, plan.md")
+
+
+def assert_refused_untouched(home, before, refused, names):
     assert files_in(home) == before
     assert not (home / ".git").exists()
+    assert [entry.name for entry in home.parent.iterdir()] == ["workspace"]
+    assert f": {names}. " in str(refused.value)
+    assert "Move them away" in str(refused.value)
+
+
+def ignored_file(home):
+    """Git writes over an ignored file without a word."""
+    (home / ".gitignore").write_text("*.md\n")
+    (home / "plan.md").write_text("somebody's plan\n")
+
+
+def file_for_a_folder(home):
+    (home / "docs").write_text("somebody's notes\n")
+
+
+def folder_for_a_file(home):
+    (home / "plan.md").mkdir()
+    (home / "plan.md/a.txt").write_text("a\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "foreign, name",
+    [
+        (ignored_file, "plan.md"),
+        (file_for_a_folder, "docs"),
+        (folder_for_a_file, "plan.md"),
+    ],
+)
+async def test_every_kind_of_file_in_the_way_is_refused(
+    monkeypatch, work, remote, home, foreign, name
+):
+    (work / "docs").mkdir()
+    (work / "docs/a.md").write_text("a\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "docs")
+    git(work, "push", "-q", "origin", BRANCH)
+    foreign(home)
+    before = files_in(home)
+
+    with pytest.raises(RuntimeError) as refused:
+        await Setup(monkeypatch, home, remote).run()
+
+    assert_refused_untouched(home, before, refused, name)
+
+
+@pytest.mark.asyncio
+@CONTAINER_AND_VM
+@IN_A_PROJECT
+@pytest.mark.parametrize("held", [False, True], ids=["new-pod", "same-pod"])
+async def test_files_that_are_not_in_the_way_stay_beside_the_clone(
+    tmp_path, monkeypatch, remote, library, home, kind, project, held
+):
+    """The ``initialize`` steps of a VM template and the worktree of a sub-job
+    write into the root before the job's agent does."""
+    (home / "data").mkdir()
+    (home / "data/input.csv").write_text("1\n")
+    (home / "worktrees/critic").mkdir(parents=True)
+    (home / "archive").mkdir()
+    (home / "archive/b.md").write_text("b\n")
+    if held:
+        hold_snapshot(tmp_path, {"todos.yaml": "t\n", "archive/a.md": "a\n"})
+
+    setup = Setup(monkeypatch, home, remote, library=library if project else None)
+    await setup.run(kind=kind)
+
+    assert_goes_on_from_git(home)
+    assert (home / "data/input.csv").read_text() == "1\n"
+    assert (home / "worktrees/critic").is_dir()
+    assert (home / "archive/b.md").read_text() == "b\n"
+    assert (home / "archive/a.md").exists() is held
+    assert (home / "repos/lib/lib.py").exists() is project
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_does_not_write_over_foreign_files_either(
+    tmp_path, monkeypatch, remote, home
+):
+    """The repository does not answer, so Git cannot say what is in the way."""
+    (home / "plan.md").write_text("somebody's plan\n")
+    before = files_in(home)
+    hold_snapshot(tmp_path, {"plan.md": "plan, first\n"})
+
+    with pytest.raises(RuntimeError) as refused:
+        await Setup(monkeypatch, home, remote + "-gone").run()
+
+    assert_refused_untouched(home, before, refused, "plan.md")
+
+
+@pytest.mark.asyncio
+@IN_A_PROJECT
+async def test_beside_other_files_an_unreachable_repository_is_as_on_an_empty_home(
+    tmp_path, monkeypatch, remote, library, home, project
+):
+    (home / "data").mkdir()
+    (home / "data/input.csv").write_text("1\n")
+    hold_snapshot(tmp_path, {"plan.md": "plan, first\n"})
+    library = library if project else None
+    setup = Setup(monkeypatch, home, remote + "-gone", library=library)
+
+    if project:
+        with pytest.raises(RuntimeError, match="Failed to clone job workspace repo"):
+            await setup.run()
+    else:
+        await setup.run()
+        assert (home / "plan.md").read_text() == "plan, first\n"
+    assert (home / "data/input.csv").read_text() == "1\n"
+
+
+@pytest.mark.asyncio
+@IN_A_PROJECT
+@pytest.mark.parametrize("resume", [True, False], ids=["resume", "first-start"])
+async def test_a_file_that_is_saved_while_the_clone_runs_is_kept(
+    tmp_path, monkeypatch, remote, library, home, project, resume
+):
+    """The IDE and shells are open in the root while the objects come."""
+    hook = tmp_path / "save-a-file"
+    hook.write_text(f'#!/bin/sh\necho "somebody\'s plan" > {home}/plan.md\nexec "$@"\n')
+    hook.chmod(0o755)
+    config = tmp_path / "gitconfig-save"
+    config.write_text(f"[uploadpack]\n\tpackObjectsHook = {hook}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    setup = Setup(monkeypatch, home, remote, library=library if project else None)
+
+    if resume or project:
+        with pytest.raises(RuntimeError) as refused:
+            await setup.run(resume=resume)
+        assert not (home / ".git").exists()
+        assert resume is ("Move them away" in str(refused.value))
+    else:
+        await setup.run(resume=resume)
+
+    assert (home / "plan.md").read_text() == "somebody's plan\n"
+    assert not (home / "result.txt").exists()
 
 
 @pytest.mark.asyncio
@@ -529,6 +668,27 @@ async def test_a_clone_that_was_killed_is_finished_by_the_next_try(
 
 
 @pytest.mark.asyncio
+async def test_a_file_that_is_saved_right_before_the_checkout_is_kept(
+    monkeypatch, remote, home
+):
+    """Too late for the look before the ``.git`` comes in: Git refuses. The
+    next try must not take that for a checkout that was cut off."""
+    setup = Setup(monkeypatch, home, remote)
+    run = setup.backend.shell_run
+
+    def save_a_file(command, *args, **kwargs):
+        late = command.replace("&& mv -T", "&& echo mine > plan.md && mv -T")
+        assert late != command or "clone" not in command
+        return run(late, *args, **kwargs)
+
+    setup.backend.shell_run = save_a_file
+    for _ in range(2):
+        with pytest.raises(RuntimeError) as refused:
+            await setup.run()
+        assert_refused_untouched(home, {"plan.md": "mine\n"}, refused, "plan.md")
+
+
+@pytest.mark.asyncio
 async def test_a_crash_between_the_clone_and_the_snapshot_is_finished(
     tmp_path, monkeypatch, remote, home
 ):
@@ -571,9 +731,6 @@ async def test_a_source_repository_that_was_cloned_in_part_is_cloned_again(
 
     assert_goes_on_from_git(home)
     assert (home / "repos/lib/lib.py").read_text() == "lib\n"
-
-
-# --- A first start ---
 
 
 @pytest.mark.asyncio

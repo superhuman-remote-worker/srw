@@ -46,6 +46,14 @@ _CLONE_POLL_INTERVAL_SECONDS = 10.0
 # off in between: its files may be missing, and the steps after the clone too.
 SETUP_UNFINISHED = ".git/srw-setup-unfinished"
 
+# How many files in the way of a clone the refusal names.
+_FILES_NAMED = 10
+_IN_THE_WAY = re.compile(
+    r"^(?:srw-in-the-way: (?P<file>.+)"
+    r"|error: (?:Untracked working tree file|Updating) '(?P<path>.+)' would .+)$",
+    re.MULTILINE,
+)
+
 # Fixed markers from shell_manager's STILL_RUNNING_*/COLLIDING_COMMAND
 # templates. Neither matches the blocked-on-interactive-prompt template,
 # which is a genuine failure (a credential prompt means bad auth).
@@ -66,6 +74,19 @@ _GIT_NUL_INTEGRITY_FRAME = "SRW-Git-NUL-Integrity"
 # another uid) is git saying what it skipped, not a change it left behind.
 _PORCELAIN_ENTRY = re.compile(r"^[ MTADRCU?!]{2} (.+)$")
 _PORCELAIN_STRIPPED_FIRST_ENTRY = re.compile(r"^[MTADRCU?!] (.+)$")
+
+
+class FilesInTheWay(RuntimeError):
+    """The workspace holds files that ``writer`` would write over."""
+
+    def __init__(self, files: Sequence[str], writer: str):
+        names = ", ".join(sorted(files)[:_FILES_NAMED])
+        more = " and more" if len(files) > _FILES_NAMED else ""
+        super().__init__(
+            f"{writer} would write over files that are in the workspace: "
+            f"{names}{more}. Nothing was changed. Move them away in the IDE or a "
+            "shell, then resume the job."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1676,13 +1697,14 @@ class GitManager:
         config: Sequence[str] = (),
         shell_tab: str = "git",
         branch: Optional[str] = None,
+        keep_files: bool = False,
     ) -> Optional["GitManager"]:
         """Clone a repository to a target path.
 
         On a backend, a clone into the root goes through a folder beside it
         (:meth:`_root_clone_command`): a clone that is killed leaves the root
-        empty, and the ``.git`` that arrives carries :data:`SETUP_UNFINISHED`
-        until the caller has finished with it.
+        as it was, and the ``.git`` that arrives carries
+        :data:`SETUP_UNFINISHED` until the caller has finished with it.
 
         Args:
             url: Repository URL (may contain credentials)
@@ -1699,9 +1721,15 @@ class GitManager:
                 manager's git) runs on; ``git`` by default.
             branch: The branch a clone into the backend's root checks out; the
                 repository's default one when it has no such branch.
+            keep_files: The backend's root may hold files. The clone goes in
+                beside them, unless it would write over one.
 
         Returns:
             GitManager instance for the cloned repo, or None on failure
+
+        Raises:
+            FilesInTheWay: With ``keep_files``, when the clone would write over
+                a file. Nothing was changed.
         """
         masked = cls._mask_url_static(url)
         use_backend = backend is not None and getattr(backend, "supports_shell", False)
@@ -1721,7 +1749,11 @@ class GitManager:
                     )
                 else:
                     cmd = cls._root_clone_command(
-                        url, remote_target, options=options, branch=branch
+                        url,
+                        remote_target,
+                        options=options,
+                        branch=branch,
+                        keep_files=keep_files,
                     )
                 output = backend.shell_run(
                     cmd, timeout=_CLONE_SHELL_TIMEOUT_SECONDS, tab_name=shell_tab
@@ -1736,6 +1768,16 @@ class GitManager:
                             return None
                     else:
                         logger.warning(f"git clone failed for {masked}: {output}")
+                        files = [
+                            match["file"] or match["path"]
+                            for match in _IN_THE_WAY.finditer(output)
+                        ]
+                        if files and backend.exists(SETUP_UNFINISHED):
+                            # Saved after the look and before the checkout, so
+                            # Git wrote nothing: take the ``.git`` out again.
+                            backend.delete_directory(".git")
+                        if keep_files and files:
+                            raise FilesInTheWay(files, "The job's repository")
                         return None
 
                 mgr = cls(
@@ -1750,6 +1792,8 @@ class GitManager:
                 logger.info(f"Cloned {masked} to {remote_target}")
                 return mgr
 
+            except FilesInTheWay:
+                raise
             except Exception as e:
                 logger.warning(f"Failed to clone {masked}: {e}")
                 return None
@@ -1760,16 +1804,25 @@ class GitManager:
 
     @classmethod
     def _root_clone_command(
-        cls, url: str, root: str, *, options: str = "", branch: Optional[str] = None
+        cls,
+        url: str,
+        root: str,
+        *,
+        options: str = "",
+        branch: Optional[str] = None,
+        keep_files: bool = False,
     ) -> str:
-        """The shell command that clones ``url`` into the empty folder ``root``.
+        """The shell command that clones ``url`` into the folder ``root``, which
+        must be empty or, with ``keep_files``, only hold no repository.
 
         ``git clone`` straight into the root leaves half a ``.git`` there when
         it is killed, and the next start takes that for the job's repository.
         So everything that takes time happens in a folder beside the root, and
         one rename brings the ``.git`` in. The files are checked out last;
         :meth:`complete_checkout` repeats that if it was cut off. The root
-        itself stays the same folder: open shells and the IDE stand in it.
+        itself stays the same folder: open shells and the IDE stand in it, so a
+        file may be saved there while the clone runs. The rename comes only if
+        none is in the way, and the checkout writes over none.
         """
         root = root.rstrip("/")
         parent, name = posixpath.split(root)
@@ -1780,17 +1833,57 @@ class GitManager:
             # Git refuses a branch that the repository does not have.
             wanted = f"git {options}clone --no-checkout --branch {shlex.quote(branch)} "
             clone = f"{{ {wanted}{shlex.quote(url)} {beside} || {clone}; }}"
+        taken = f"-e {target}/.git"
+        if not keep_files:
+            taken = f'-n "$(ls -A {target} 2>/dev/null)"'
         return (
-            f'if [ -n "$(ls -A {target} 2>/dev/null)" ]; then '
+            f"if [ {taken} ]; then "
             f"echo fatal: destination path {target} already exists "
             "and is not an empty directory. >&2; false; "
             f"else rm -rf -- {beside} "
             f"&& {clone} "
             f"&& : > {beside}/{SETUP_UNFINISHED} "
             f"&& mkdir -p -- {target} "
+            f"&& {{ {cls._way_is_free_command(beside, target)} "
+            f"|| {{ rm -rf -- {beside}; false; }}; }} "
             f"&& mv -T -- {beside}/.git {target}/.git "
             f"&& rm -rf -- {beside} "
-            f"&& {cls._checkout_command(root)}; fi"
+            f"&& {{ {cls._no_commit_command(target)} "
+            f"|| git -C {target} read-tree -m -u HEAD; }}; fi"
+        )
+
+    @classmethod
+    def _way_is_free_command(cls, clone: str, target: str) -> str:
+        """The shell command that fails, and names the files, if a checkout of
+        ``clone`` in ``target`` would write over any (both are quoted paths).
+
+        Git answers that itself (``read-tree -n``), but for the first file
+        only, and it writes over an ignored one without a word. So the files of
+        HEAD are looked up in ``target`` first.
+        """
+        return (
+            f"( {cls._no_commit_command(clone)} && exit 0; "
+            f"files=$(git -C {clone} ls-tree -r -z --name-only HEAD "
+            f"| (cd {target} && xargs -0 ls -dp -- 2>/dev/null) "
+            f"| grep -v '/$' | head -n {_FILES_NAMED + 1}); "
+            '[ -z "$files" ] || '
+            "{ printf '%s\\n' \"$files\" | sed 's/^/srw-in-the-way: /'; exit 1; }; "
+            f"LC_ALL=C git -C {target} --git-dir={clone}/.git --work-tree={target} "
+            "read-tree -n -m -u HEAD )"
+        )
+
+    @staticmethod
+    def _no_commit_command(target: str) -> str:
+        """The shell command that succeeds only if the repository in the quoted
+        path ``target`` never had a commit, so that it has no file to check out.
+
+        A damaged one must not count: without its files, the next ``git add -A``
+        would commit that they are all deleted.
+        """
+        return (
+            f"( head=$(git -C {target} symbolic-ref -q HEAD) "
+            f'&& [ ! -e {target}/.git/"$head" ] '
+            f'&& ref=$(git -C {target} for-each-ref "$head") && [ -z "$ref" ] )'
         )
 
     @staticmethod

@@ -55,6 +55,7 @@ def _clone_repo_with_retry(
     backend=None,
     remote_cwd=None,
     branch: Optional[str] = None,
+    keep_files: bool = False,
     attempts: int = _CLONE_ATTEMPTS,
 ) -> Optional["GitManager"]:
     """Clone with a bounded retry + backoff; returns the GitManager or None.
@@ -67,7 +68,12 @@ def _clone_repo_with_retry(
     mgr = None
     for attempt in range(1, attempts + 1):
         mgr = GitManager.clone(
-            url, target_path, backend=backend, remote_cwd=remote_cwd, branch=branch
+            url,
+            target_path,
+            backend=backend,
+            remote_cwd=remote_cwd,
+            branch=branch,
+            keep_files=keep_files,
         )
         if mgr is not None:
             if attempt > 1:
@@ -194,6 +200,10 @@ class WorkspaceManagerConfig:
     # Project repository info
     branch_name: Optional[str] = None
     repositories: Optional[List[dict]] = None
+
+    # The job ran before: its root may hold files that something else put there
+    # (VM template steps, a sub-job's worktree) before the clone comes.
+    resumed: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> "WorkspaceManagerConfig":
@@ -606,12 +616,7 @@ class WorkspaceManager:
                         raise RuntimeError("Could not select the workspace job branch.")
                 return
             # Clone from remote so histories stay connected.
-            git_mgr = GitManager.clone(
-                self.config.git_remote_url,
-                self._workspace_path,
-                backend=self._backend,
-                branch=self.config.branch_name,
-            )
+            git_mgr = self.clone_job_repository()
             if git_mgr:
                 self._git_manager = git_mgr
                 # Checkout job branch if specified
@@ -682,15 +687,12 @@ class WorkspaceManager:
         # produces the misleading reachability error below.
         git_mgr = self._attach_existing_workspace_repo(workspace_repo)
 
-        # Empty root: clone (bounded retry+backoff — a momentary reachability
-        # blip during an image rollout must not hard-fail the job on the first
-        # miss; knowledge-history/done/coincident_infra_error_overrides_reported_job_outcome.md)
+        # No repository there: clone (bounded retry+backoff — a momentary
+        # reachability blip during an image rollout must not hard-fail the job
+        # on the first miss; knowledge-history/done/coincident_infra_error_overrides_reported_job_outcome.md)
         if git_mgr is None:
-            git_mgr = _clone_repo_with_retry(
-                repo_url,
-                self._workspace_path,
-                backend=self._backend,
-                branch=self.config.branch_name,
+            git_mgr = self.clone_job_repository(
+                attempts=_CLONE_ATTEMPTS, keep_files=self.config.resumed
             )
         if not git_mgr:
             # Do not silently git-init here. A job whose delivery repo will not
@@ -743,28 +745,61 @@ class WorkspaceManager:
             self._backend.delete_file(SETUP_UNFINISHED)
         self._initialized = True
 
-    def attach_job_repository(self) -> Optional["GitManager"]:
-        """The job's own repository at the root, with its files checked out.
+    def clone_job_repository(
+        self, *, attempts: int = 1, keep_files: bool = False
+    ) -> Optional["GitManager"]:
+        """The job's own repository at the root, with its files checked out: a
+        new clone, or an earlier one that was cut off and is finished now.
 
-        None when the root is empty. Raises RuntimeError, and writes nothing,
-        when the root holds something else.
+        None when it could not be cloned. Raises RuntimeError when the clone is
+        there and its files could not be checked out, and FilesInTheWay (see
+        :meth:`GitManager.clone`), which writes nothing.
         """
         repo_url = str(self.config.git_remote_url)
+        if not self.setup_unfinished:
+            return _clone_repo_with_retry(
+                repo_url,
+                self._workspace_path,
+                backend=self._backend,
+                branch=self.config.branch_name,
+                keep_files=keep_files,
+                attempts=attempts,
+            )
         name = repo_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
         return self._attach_existing_workspace_repo(
             {"name": name or "job-workspace", "repo_url": repo_url}
         )
+
+    def refuse_files_a_snapshot_would_replace(self) -> None:
+        """Raise FilesInTheWay if a file of the phase snapshot, or of a new
+        repository, would replace one in this root.
+
+        For a resume whose repository did not answer: Git could not say whose
+        files these are.
+        """
+        from agent.core.phase_snapshot import SNAPSHOT_FILES
+        from agent.managers.git_manager import FilesInTheWay
+
+        names = (".gitignore", *SNAPSHOT_FILES, "archive")
+        files = [name for name in names if self._backend.exists(name)]
+        if files:
+            raise FilesInTheWay(
+                files,
+                "The job's repository could not be cloned, and the copy of its "
+                "last phase",
+            )
 
     def _attach_existing_workspace_repo(
         self, workspace_repo: dict
     ) -> Optional["GitManager"]:
         """Attach to a pre-existing job-repo clone at the workspace root.
 
-        Returns None when the root is empty (the normal clone path applies).
-        Raises RuntimeError when the root is populated but cannot be reused:
-        a clone could never succeed there, so fail immediately with an
-        accurate message instead of burning the clone retries and reporting
-        a reachability problem that doesn't exist.
+        Returns None when the root is empty (the normal clone path applies),
+        and on a resume when it has no repository: the clone itself finds out
+        whether a file is in its way. Raises RuntimeError when the root is
+        populated but cannot be reused: a clone could never succeed there, so
+        fail immediately with an accurate message instead of burning the clone
+        retries and reporting a reachability problem that doesn't exist.
         """
         from agent.managers.git_manager import GitManager
 
@@ -772,6 +807,8 @@ class WorkspaceManager:
         expected_url = workspace_repo["repo_url"]
 
         if not self._backend.exists(".git"):
+            if self.config.resumed:
+                return None
             try:
                 entries = self._backend.list_dir("")
             except Exception as e:
