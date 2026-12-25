@@ -311,6 +311,127 @@ async def test_watchdog_renews_across_multiple_idle_ttls_and_access_stays_valid(
     assert accessed.project_id == ids["project_id"]
 
 
+async def _one_hour_left(db: PostgresDB, token: str) -> None:
+    """Put the grant below the threshold at which a heartbeat extends it."""
+
+    async with db.acquire() as conn:
+        await conn.execute(
+            "UPDATE runtime_actor_grants "
+            "SET refresh_expires_at = now() + interval '1 hour' "
+            "WHERE refresh_token_hash = $1",
+            service._digest(token),
+        )
+
+
+async def _runtime_identity(db: PostgresDB, ids: dict[str, str]) -> dict[str, str]:
+    """What a heartbeat of the bound runtime proves."""
+
+    async with db.acquire() as conn:
+        generation = await conn.fetchval(
+            "SELECT runtime_generation FROM threads WHERE id = $1",
+            UUID(ids["thread_id"]),
+        )
+    return {
+        "agent_id": ids["agent_id"],
+        "session_runtime_generation": str(generation),
+        "session_runtime_attach_token": ids["attach_token"],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_kind", ["officer", "human"])
+async def test_heartbeat_extends_a_grant_that_is_about_to_expire(db, caller_kind):
+    ids = await _seed_officer(db)
+    token = ids["refresh_token"]
+    if caller_kind == "human":
+        # The same pinned thread without the post: a person's Session. No
+        # watchdog renews its grant: while it is not used, only the heartbeat.
+        async with db.acquire() as conn:
+            await conn.execute("DELETE FROM project_officers")
+        actor = await service.mint_thread_runtime_actor(
+            db, thread_id=ids["thread_id"], agent_id=ids["agent_id"]
+        )
+        assert actor.caller_kind == "human"
+        token = actor.refresh_credential
+    identity = await _runtime_identity(db, ids)
+
+    # A grant in the first half of its window costs no write.
+    before = await _grant(db, token)
+    assert not await service.slide_thread_grant_on_liveness(
+        db, ids["thread_id"], **identity
+    )
+    assert await _grant(db, token) == before
+
+    await _one_hour_left(db, token)
+    assert await service.slide_thread_grant_on_liveness(
+        db, ids["thread_id"], **identity
+    )
+    after = await _grant(db, token)
+    assert after["caller_kind"] == caller_kind
+    assert after["refresh_expires_at"] > datetime.now(timezone.utc) + timedelta(
+        seconds=service.REFRESH_TTL_SECONDS - 60
+    )
+
+
+_NO_LONGER_EXTENDED = {
+    "revoked": "UPDATE runtime_actor_grants SET revoked_at = now() "
+    "WHERE thread_id = $1",
+    "expired": "UPDATE runtime_actor_grants "
+    "SET refresh_expires_at = now() - interval '1 second' WHERE thread_id = $1",
+    "thread-ended": "UPDATE threads SET status = 'ended' WHERE id = $1",
+    "another-generation": "UPDATE threads "
+    "SET runtime_generation = gen_random_uuid() WHERE id = $1",
+    "another-attachment": "UPDATE threads "
+    "SET runtime_attach_token = gen_random_uuid() WHERE id = $1",
+    "another-agent": "UPDATE runtime_actor_grants "
+    "SET agent_id = gen_random_uuid() WHERE thread_id = $1",
+    "thread-ending": "UPDATE threads SET runtime_retirement_token = gen_random_uuid(), "
+    "runtime_retirement_permanent = false, runtime_retirement_started_at = now(), "
+    "runtime_retirement_context = '{}'::jsonb WHERE id = $1",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["before", "between-read-and-write"])
+@pytest.mark.parametrize("change", _NO_LONGER_EXTENDED)
+async def test_heartbeat_does_not_extend_a_grant_that_is_no_longer_current(
+    db, monkeypatch, change, moment
+):
+    """The write has its own guards: a change may come after the read."""
+
+    ids = await _seed_officer(db)
+    identity = await _runtime_identity(db, ids)
+    await _one_hour_left(db, ids["refresh_token"])
+    changed = []
+
+    async def apply_change():
+        async with db.acquire() as conn, conn.transaction():
+            # The subject is the grant, not the lifecycle that moves a thread.
+            await conn.execute("SET LOCAL session_replication_role = 'replica'")
+            assert (
+                await conn.execute(_NO_LONGER_EXTENDED[change], UUID(ids["thread_id"]))
+                == "UPDATE 1"
+            )
+        changed.append(await _grant(db, ids["refresh_token"]))
+
+    if moment == "before":
+        await apply_change()
+    else:
+        current_actor = service._current_actor
+
+        async def checked_then_changed(*args):
+            current = await current_actor(*args)
+            await apply_change()
+            return current
+
+        monkeypatch.setattr(service, "_current_actor", checked_then_changed)
+
+    assert not await service.slide_thread_grant_on_liveness(
+        db, ids["thread_id"], **identity
+    )
+    assert changed == [await _grant(db, ids["refresh_token"])]
+
+
 @pytest.mark.asyncio
 async def test_watchdog_adopts_exactly_one_valid_legacy_grant(db):
     ids = await _seed_officer(db)
