@@ -1624,6 +1624,15 @@ describe('JobReviewComponent delivery section', () => {
       expect(text).not.toMatch(/\d/);
     });
 
+    it('are not said to be kept while their volume is being deleted', async () => {
+      const root = await render({}, null, undefined, {
+        ...KEPT, workspace_lifecycle: {state: 'unsaved', reason_code: 'volume_being_deleted', kept_until: null},
+      });
+      const text = row(root, 'result-files-unsaved')!;
+      expect(text).toContain(en.jobs.lifecycle.reason.volumeBeingDeleted);
+      expect(text).not.toContain(en.jobs.lifecycle.keptForGood);
+    });
+
     it('show until when saved files are kept, in a finished job', async () => {
       const root = await render({}, null, undefined, {
         status: 'completed', snapshot_kept_until: '2027-01-08T10:00:00Z',

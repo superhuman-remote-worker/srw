@@ -1304,6 +1304,9 @@ func workspaceStartLine(creation map[string]any, id string) string {
 // workspace, and for how long (the server's workspace_lifecycle).
 func unsavedWorkspaceLine(workspace map[string]any) string {
 	reason, _ := workspace["reason_code"].(string)
+	if reason == "volume_being_deleted" {
+		return "being deleted before its files were saved"
+	}
 	line := "kept, its files could not be saved (" + dash(reason) + ")"
 	if until, _ := workspace["kept_until"].(string); until != "" {
 		line += "; deleted at " + until

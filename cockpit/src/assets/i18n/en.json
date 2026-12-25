@@ -1203,7 +1203,8 @@
         "settingsChanged": "The settings of this job changed after it started, so its workspace cannot start again. Cancel the job and create a new one.",
         "timeLimitPassed": "The time limit of this job has passed, so its workspace cannot start again. Cancel the job and create a new one.",
         "snapshotFailed": "The files of the workspace could not be saved. SRW keeps the workspace and tries again by itself.",
-        "workspaceUnreachable": "The workspace does not answer, so its files could not be saved."
+        "workspaceUnreachable": "The workspace does not answer, so its files could not be saved.",
+        "volumeBeingDeleted": "The volume of this job is being deleted before its files were saved."
       },
       "idleAt": "May pause at",
       "nextRetry": "Next retry",

@@ -72,7 +72,7 @@ import {
   workspaceContractWarns as warnsForWorkspaceContract,
 } from '../../core/util/workspace-contract-presentation';
 import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
-import {jobRunsInVm, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
+import {jobRunsInVm, unsavedFilesAreKept, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {jobHeading} from '../../core/util/job-name';
 import {
@@ -739,7 +739,7 @@ export function deliverableFilePath(deliverable: string): string | null {
                           <strong>{{ 'jobs.lifecycle.state.unsaved' | transloco }}</strong>
                           @if (files.reason_code) { · {{ lifecycleReasonKey(files.reason_code) | transloco }} }
                           @if (files.next_retry_at) { · {{ 'jobs.lifecycle.nextRetry' | transloco }}: {{ formatDate(files.next_retry_at) }} }
-                          · {{ (files.kept_until ? 'jobs.lifecycle.keptUntil' : 'jobs.lifecycle.keptForGood') | transloco: {time: files.kept_until ? formatDate(files.kept_until, true) : ''} }}
+                          @if (unsavedFilesAreKept(files)) { · {{ (files.kept_until ? 'jobs.lifecycle.keptUntil' : 'jobs.lifecycle.keptForGood') | transloco: {time: files.kept_until ? formatDate(files.kept_until, true) : ''} }} }
                         </p>
                       } @else if (job()!.snapshot_kept_until; as until) {
                         <p class="quiet" data-testid="result-files-kept">{{ 'jobs.detail.filesKeptUntil' | transloco }}: {{ formatDate(until, true) }}</p>
@@ -2035,6 +2035,7 @@ export class JobReviewComponent {
   }
 
   protected readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
+  protected readonly unsavedFilesAreKept = unsavedFilesAreKept;
   protected readonly effectiveJobStatus = effectiveJobStatus;
 
   formatDate(dateString: string, withYear = false): string {

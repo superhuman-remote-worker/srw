@@ -27,12 +27,16 @@ from botocore.exceptions import ClientError
 from fastapi import HTTPException
 from kubernetes.client.exceptions import ApiException
 
-from orchestrator.database.unsaved_workspace import UNSAVED_WORKSPACE_KEY
+from orchestrator.database.unsaved_workspace import (
+    UNSAVED_WORKSPACE_KEY,
+    UnsavedWorkspaces,
+)
 from orchestrator.schemas.job_create import JobCreate
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import job_final_save, thread_retirement
 from orchestrator.services.container_idle_release import ReleaseOutcome
 from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
+from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
 from orchestrator.services.job_final_save import JobFinalSaveService
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.job_workspace_restore_record import git_rebuild_expected
@@ -42,6 +46,7 @@ from orchestrator.services.snapshot_service import (
     SnapshotService,
     SnapshotStoreUnreachable,
 )
+from orchestrator.services.unsaved_workspace import retry_unsaved_workspaces
 from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     close_access_lease,
@@ -1133,6 +1138,70 @@ async def test_a_second_failure_does_not_free_a_pod_that_was_ready(
 
 
 @pytest.mark.asyncio
+@LANES
+async def test_a_pod_that_was_ready_and_is_silent_at_the_cancel_is_read_later(
+    db, monkeypatch, tmp_path, lane
+):
+    """The Cancel is the second end of this Pod: the clean-up that left it at
+    the first one wrote `retiring_process_zero` over `ready`."""
+    w = await ended_before_a_start(db, monkeypatch, lane=lane, volume=False)
+    pod = await its_start_fails(db, monkeypatch, tmp_path, w, stages="false")
+    await somebody_worked_in_it(db, w, lane, "ready")
+    await _resume(db, tmp_path, w)
+    saved = f"jobs/{w.job_id}/env.tar.zst"
+    w.snapshots.files = b"written in the last run"
+
+    silent = AsyncMock(side_effect=WorkspaceRuntimeAuthorityError("is not ready"))
+    with monkeypatch.context() as patch:
+        patch.setattr(w.provisioner, "attest_workspace_runtime", silent)
+        await cancel(db, w, await controls_of(db, w))
+    assert await what_the_page_shows(db, w) == ("unsaved", "workspace_unreachable")
+    # The ten minutes of the status change are over; the hold is not.
+    await db.execute(
+        "UPDATE managed_repository_workspace_cleanup_intents "
+        "SET next_attempt_at = now() - interval '1 hour' "
+        "WHERE owner_id=$1 AND settled_at IS NULL",
+        w.job_id,
+    )
+    await sweep(w)
+    assert w.cluster.resources["pod"] is pod
+    assert w.snapshots.stored.get(saved) != w.snapshots.files
+
+    assert await UnsavedWorkspaces(db).try_now(str(w.job_id))
+    assert await retry_unsaved_workspaces(w.provisioner, db) == 1
+
+    assert w.snapshots.stored[saved] == w.snapshots.files
+    assert w.cluster.resources == {} and await open_cleanups(db, w) == 0
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_no_clean_up_takes_a_pod_that_was_ready_before_the_cancel_reads_it(
+    db, monkeypatch, tmp_path, lane
+):
+    """A sweep can run between the Cancel's status and its first look at the Pod."""
+    w = await ended_before_a_start(db, monkeypatch, lane=lane, volume=False)
+    await its_start_fails(db, monkeypatch, tmp_path, w, stages="false")
+    await somebody_worked_in_it(db, w, lane, "ready")
+    await _resume(db, tmp_path, w)
+    w.snapshots.files = b"written in the last run"
+    controls = await controls_of(db, w)
+    look = w.provisioner.capture_terminal_workspace_identity
+
+    async def after_a_sweep(*args, **kwargs):
+        monkeypatch.setattr(w.provisioner, "capture_terminal_workspace_identity", look)
+        await sweep(w)
+        return await look(*args, **kwargs)
+
+    monkeypatch.setattr(
+        w.provisioner, "capture_terminal_workspace_identity", after_a_sweep
+    )
+    await cancel(db, w, controls)
+
+    assert w.snapshots.stored.get(f"jobs/{w.job_id}/env.tar.zst") == w.snapshots.files
+
+
+@pytest.mark.asyncio
 @VOLUME
 async def test_a_stateless_job_whose_pod_may_hold_files_can_be_deleted(
     db, monkeypatch, tmp_path, volume
@@ -2149,21 +2218,36 @@ async def test_a_resumed_job_waits_for_its_volume_that_is_going(
 async def test_a_volume_that_is_going_unsaved_is_not_gone_yet(
     db, monkeypatch, tmp_path
 ):
-    """Somebody deleted the claim before its files were saved. The Job that is
-    resumed, cancelled and resumed again meanwhile waits until it is gone."""
+    """Somebody deleted the claim before its files were saved. A Job that is
+    resumed just before, cancelled and resumed again waits until it is gone."""
     w = await ended_with_a_repository(db, monkeypatch)
     w.cluster.resources["pvc"].metadata.deletion_timestamp = datetime.now(timezone.utc)
 
-    for _ in range(2):
-        await _resume(db, tmp_path, w)
+    async def resumed_just_before():
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                w.provisioner,
+                "read_volume_claim",
+                AsyncMock(return_value=("present", w.claim)),
+            )
+            await _resume(db, tmp_path, w)
+
+    for shown_before in (None, ("unsaved", "volume_being_deleted")):
+        with pytest.raises(HTTPException) as refused:
+            await _resume(db, tmp_path, w)
+        assert refused.value.status_code == 409
+        assert refused.value.detail["code"] == "workspace_cleanup_in_progress"
+        await resumed_just_before()
         with pytest.raises(WorkspaceVolumeInUse):
             await w.provisioner.create_workspace(w.owner)
         assert await cancel(db, w, await controls_of(db, w)) == {"status": "cancelled"}
-        assert await what_the_page_shows(db, w) is None
+        assert await what_the_page_shows(db, w) == shown_before
         await the_pause_is_over(db, w)
         assert await service_of(db, w).save(str(w.job_id)) == "failed"
         assert (await record_of(db, w)).last_error == "its volume is being deleted"
-    await _resume(db, tmp_path, w)
+        # The page does not say that they are kept.
+        assert await what_the_page_shows(db, w) == ("unsaved", "volume_being_deleted")
+    await resumed_just_before()
     assert w.save_pods == {} and w.new_claims == []
 
     del w.cluster.resources["pvc"]

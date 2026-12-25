@@ -23,6 +23,7 @@ describe('workspaceLifecycleReasonKey', () => {
     expect(workspaceLifecycleReasonKey('start_timed_out')).toBe('jobs.lifecycle.reason.startTimedOut');
     expect(workspaceLifecycleReasonKey('snapshot_failed')).toBe('jobs.lifecycle.reason.snapshotFailed');
     expect(workspaceLifecycleReasonKey('workspace_unreachable')).toBe('jobs.lifecycle.reason.workspaceUnreachable');
+    expect(workspaceLifecycleReasonKey('volume_being_deleted')).toBe('jobs.lifecycle.reason.volumeBeingDeleted');
     expect(workspaceLifecycleReasonKey('last_volume_busy')).toBe('jobs.lifecycle.reason.lastVolumeBusy');
   });
 

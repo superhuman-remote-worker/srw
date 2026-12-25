@@ -1226,6 +1226,8 @@ func TestDescribeJobSaysThatItsFilesAreNotSaved(t *testing.T) {
 			"kept, its files could not be saved (snapshot_failed); deleted at 2026-12-30T10:00:00+00:00; next try to save them at 2026-12-23T10:05:00+00:00"},
 		{map[string]any{"state": "unsaved", "reason_code": "workspace_unreachable", "kept_until": nil, "next_retry_at": nil},
 			"kept, its files could not be saved (workspace_unreachable); deleted with the job"},
+		{map[string]any{"state": "unsaved", "reason_code": "volume_being_deleted", "kept_until": nil, "next_retry_at": nil},
+			"being deleted before its files were saved"},
 	} {
 		h := newHarness(t)
 		h.login()

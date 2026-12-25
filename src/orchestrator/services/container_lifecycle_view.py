@@ -31,6 +31,7 @@ from orchestrator.services.job_final_save import (
     final_save_from_context,
     kept_volume_until,
     the_store_failed,
+    the_volume_is_going,
 )
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
@@ -56,6 +57,8 @@ _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _WAKING_STATUSES = frozenset({"ready", "restoring", "created", "creating", "pending"})
 # Statuses the wake holds a job for without the marker, and cannot restore.
 _STUCK_WITHOUT_MARKER = frozenset({"suspended", "restoring"})
+#: Somebody deleted the volume before its files were saved.
+VOLUME_BEING_DELETED = "volume_being_deleted"
 _START_FAILED_ERRORS = frozenset(
     {RESTORE_POD_NOT_CREATED, RESTORE_POD_FAILED_TO_START, RESTORE_POD_START_TIMED_OUT}
 )
@@ -204,11 +207,14 @@ def container_job_lifecycle_view(
 def _unsaved_volume(context: dict) -> dict[str, Any] | None:
     """The kept volume whose last save failed, as ``unsaved_workspace_record``
     shows a kept workspace. None before its first try. While the store is down
-    no try is counted, and the reason is on record all the same."""
+    no try is counted, and the reason is on record all the same. A volume that is
+    being deleted is not kept, and no try can save it any more."""
     save = final_save_from_context(context)
     if save is None or save.state != "due" or not save.last_error:
         return None
     since = context[FINAL_SAVE_KEY].get("since")
+    if the_volume_is_going(save):
+        return {"since": since, "reason_code": VOLUME_BEING_DELETED}
     return {
         "since": since,
         "reason_code": (

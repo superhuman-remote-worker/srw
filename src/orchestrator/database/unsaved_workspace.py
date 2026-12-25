@@ -175,7 +175,8 @@ class UnsavedWorkspaces:
         False when there is nothing to keep: the job is not finished, or no
         cleanup of its end waits for this Pod, or it was let go, or the
         workspace cannot be reached and was not ready when the job ended
-        (nothing worked in it), or its files are on a volume.
+        (nothing worked in it, see :meth:`may_hold_files`), or its files are on
+        a volume.
         The first call sets how long it is kept; later ones count the try and
         set the next.
         """
@@ -198,7 +199,8 @@ class UnsavedWorkspaces:
                     return False
                 intent = await conn.fetchrow(
                     "SELECT intent.id, intent.lifecycle_fingerprint "
-                    "->> 'runtime_status' = 'ready' AS was_ready "
+                    "->> 'runtime_status' IN ('ready', 'retiring_process_zero') "
+                    "AS was_ready "
                     "FROM managed_repository_workspace_cleanup_intents AS intent "
                     f"WHERE intent.owner_id = $1 AND {_JOB_END_INTENT} "
                     "AND intent.runtime_incarnation = $2::uuid FOR UPDATE",

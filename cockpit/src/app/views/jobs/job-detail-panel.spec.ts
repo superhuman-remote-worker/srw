@@ -306,6 +306,13 @@ describe('workspace lifecycle detail', () => {
     expect(forGood).not.toContain('Next retry');
   });
 
+  it('does not say that files are kept while their volume is being deleted', () => {
+    const text = renderLifecycle({state: 'unsaved', reason_code: 'volume_being_deleted', kept_until: null});
+    expect(text).toContain('Files not saved');
+    expect(text).toContain('is being deleted before its files were saved');
+    expect(text).not.toContain('is kept');
+  });
+
   it('shows nothing extra without a since time', () => {
     const text = renderLifecycle({state: 'waking'});
     expect(text).toContain('Starting workspace…');

@@ -245,6 +245,16 @@ def test_a_volume_whose_save_did_not_fail_shows_nothing(record):
     assert view(job(status="completed", final_save=record)) is None
 
 
+def test_a_volume_that_is_being_deleted_is_not_shown_as_kept():
+    record = waiting_volume(last_error="its volume is being deleted")
+
+    assert view(job(status="completed", final_save=record)) == {
+        **shown("unsaved", since=RECORDED_AT, reason_code="volume_being_deleted"),
+        "next_retry_at": None,
+        "kept_until": None,
+    }
+
+
 #: The contract ``_upgrade_job_to_vm_internal`` writes.
 VM_UPGRADE_CONTRACT = {
     "version": 1,

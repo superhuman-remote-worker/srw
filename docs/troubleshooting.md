@@ -1165,7 +1165,8 @@ says how often it tries again and for how long. `reason_code` in
 |---|---|
 | `snapshot_store_unavailable` | The snapshot store did not answer, or refused a small test object. |
 | `snapshot_failed` | Reading the files or storing them failed, for example because the home folder is larger than `s3.snapshotMaxSizeGb` or the store is full. `context.snapshot` in `GET /api/jobs/{id}` has the error. |
-| `workspace_unreachable` | The workspace pod does not answer. |
+| `workspace_unreachable` | The workspace pod does not answer. If it stays like that, see [below](#a-pod-that-runs-but-does-not-answer). |
+| `volume_being_deleted` | Somebody deleted the volume of the Job before its files were saved. They are lost. |
 
 **Fix.** Repair the cause. SRW saves the files at its next try, which can be a
 day away; pressing **Resume** on a failed or cancelled Job makes it try at
@@ -1194,11 +1195,14 @@ clean-up takes over about ten minutes later.
 half an hour, look at the pod: `kubectl -n srw get pod -l srw/job-id=JOB_ID -o wide`.
 A pod that runs but does not answer is deleted only once it answers again or
 its containers have ended, because its processes may still use the Job's
-repository credentials; the usual cause is a node that is down. Without a pod,
-look at the Job's volume:
+repository credentials; the usual cause is a node that is down. For a pod that
+does not answer on a node that is fine, see
+[below](#a-pod-that-runs-but-does-not-answer). Without a pod, look at the Job's
+volume:
 `kubectl -n srw get pvc pvc-workspace-<first 12 characters of the Job's id>`.
-Its files are saved, and `Terminating` means that the cluster does not let go
-of it, usually because something still uses it.
+`Terminating` means that the cluster does not let go of it, usually because
+something still uses it. Its files are saved then, unless somebody deleted the
+volume by hand.
 
 A Job can fail while its workspace starts, and its pod runs on. SRW deletes that
 pod like any other, unless the Job may have worked in it: its files are not
@@ -1209,6 +1213,25 @@ Press **Cancel** and wait a minute: SRW deletes the pod then, and the next
 A Job that was resumed during its clean-up by an older version of SRW stays
 **Paused** and never starts. Press **Resume** once: it takes the status its
 last run ended with, its clean-up starts again, and the next **Resume** works.
+
+### A pod that runs but does not answer
+
+SRW does not delete such a pod by itself, also when its node is fine. **Resume**
+and **Delete** are refused, and **Cancel** only changes the Job's status. Look at
+the pod first, and copy the files that you need, if it still lets you in:
+
+```bash
+kubectl -n srw describe pod POD
+kubectl -n srw cp POD:/home/agent-host ./agent-host
+kubectl -n srw delete pod POD
+```
+
+The pod shows `Terminating` until its containers have stopped, which can take
+two minutes. SRW then finishes its clean-up in a few minutes, and **Resume** and
+**Delete** work again. A Job on a volume keeps its files: they are saved from
+the volume later. Without a volume, what was neither copied nor pushed to the
+Job's Git repository is lost.
+
 ## A resumed Job stays on "Starting workspace…"
 
 **Symptom.** The Job's panel shows **Starting workspace…** with **The storage of the
@@ -1231,7 +1254,7 @@ kubectl -n <workspace-namespace> describe pvc <claim>
 ## The IDE says it opened from the Git repository
 
 **Symptom.** The IDE of a Job that has ended shows **Opened from the Git
-repository. Files that were never committed are missing.**, or a resumed Job's
+repository. Files that were never pushed are missing.**, or a resumed Job's
 panel shows **Workspace rebuilt from Git on …**.
 
 **Cause.** The workspace was not brought back from saved files, so it holds
@@ -1257,7 +1280,7 @@ what the Job's Git repository holds:
   files were saved. A Resume then starts a new VM from Git, and does not put the
   saved files back.
 
-**Fix.** What was pushed is there. Files that were never committed cannot
+**Fix.** What was pushed is there. Files that were never pushed cannot
 be brought back from Git. To look at a Job's uncommitted files, open its IDE
 while the Job still waits for its review, before you approve it.
 

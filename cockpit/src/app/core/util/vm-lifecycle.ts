@@ -25,7 +25,13 @@ export function workspaceLifecycleReasonKey(reason: string): string {
   if (reason === 'job_admission_expired') return 'jobs.lifecycle.reason.timeLimitPassed';
   if (reason === 'snapshot_failed') return 'jobs.lifecycle.reason.snapshotFailed';
   if (reason === 'workspace_unreachable') return 'jobs.lifecycle.reason.workspaceUnreachable';
+  if (reason === 'volume_being_deleted') return 'jobs.lifecycle.reason.volumeBeingDeleted';
   return 'jobs.lifecycle.reason.attention';
+}
+
+/** Whether the unsaved files of a finished job are kept; not while their volume is being deleted. */
+export function unsavedFilesAreKept(lifecycle: WorkspaceLifecycleView): boolean {
+  return lifecycle.state === 'unsaved' && lifecycle.reason_code !== 'volume_being_deleted';
 }
 
 /** Whether a resumed job waits until the storage of its last run is free. It then starts by itself. */

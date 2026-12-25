@@ -1203,7 +1203,8 @@
         "settingsChanged": "Die Einstellungen dieses Jobs wurden nach seinem Start geändert, deshalb kann sein Arbeitsbereich nicht wieder starten. Brechen Sie den Job ab und erstellen Sie einen neuen.",
         "timeLimitPassed": "Das Zeitlimit dieses Jobs ist abgelaufen, deshalb kann sein Arbeitsbereich nicht wieder starten. Brechen Sie den Job ab und erstellen Sie einen neuen.",
         "snapshotFailed": "Die Dateien des Arbeitsbereichs konnten nicht gespeichert werden. SRW behält den Arbeitsbereich und versucht es selbst erneut.",
-        "workspaceUnreachable": "Der Arbeitsbereich antwortet nicht, daher konnten seine Dateien nicht gespeichert werden."
+        "workspaceUnreachable": "Der Arbeitsbereich antwortet nicht, daher konnten seine Dateien nicht gespeichert werden.",
+        "volumeBeingDeleted": "Das Volume dieses Jobs wird gelöscht, bevor seine Dateien gespeichert wurden."
       },
       "idleAt": "Kann pausieren um",
       "nextRetry": "Nächster Versuch",

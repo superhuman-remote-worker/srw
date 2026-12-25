@@ -289,6 +289,11 @@ def _without(key):
         ),
         pytest.param(
             "job", "workspace_container", False,
+            {**ADMITTED, "runtime_status": "retiring_process_zero"}, 0.0, 0.0, True,
+            id="second-end-of-a-pod-that-a-clean-up-left",
+        ),
+        pytest.param(
+            "job", "workspace_container", False,
             {**ADMITTED, "runtime_status": "creating"}, 0.0, 0.0, False,
             id="workspace-not-ready",
         ),
@@ -359,7 +364,8 @@ def test_the_hold_predicate_text():
         "AND intent.lifecycle_fingerprint ->> 'admitted_by' = "
         "'terminal_owner_transition' "
         "AND (intent.eligible_after > now() "
-        "OR (intent.lifecycle_fingerprint ->> 'runtime_status' = 'ready' "
+        "OR (intent.lifecycle_fingerprint ->> 'runtime_status' "
+        "IN ('ready', 'retiring_process_zero') "
         "AND intent.eligible_after <= intent.next_attempt_at "
         "AND intent.next_attempt_at > now() - make_interval(secs => 600)))), FALSE)"
     )

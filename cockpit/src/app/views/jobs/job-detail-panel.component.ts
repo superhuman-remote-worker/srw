@@ -30,7 +30,7 @@ import {AppBadgeComponent, BadgeTone} from '../../ui/badge';
 import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
-import {jobRunsInVm, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
+import {jobRunsInVm, unsavedFilesAreKept, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
 import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
 import {networkFactOf, networkSourceKey, networkTierKey} from '../../core/util/network-tier';
@@ -630,7 +630,7 @@ export function failureReason(
           @if (lifecycle.next_retry_at) {
             <span>{{ 'jobs.lifecycle.nextRetry' | transloco }}: {{ lifecycle.next_retry_at | date:(lifecycle.state === 'unsaved' ? 'short' : 'mediumTime') }}</span>
           }
-          @if (lifecycle.state === 'unsaved') {
+          @if (unsavedFilesAreKept(lifecycle)) {
             <span>{{ (lifecycle.kept_until ? 'jobs.lifecycle.keptUntil' : 'jobs.lifecycle.keptForGood') | transloco: {time: (lifecycle.kept_until | date:'short')} }}</span>
           }
         </section>
@@ -1319,6 +1319,7 @@ export function failureReason(
 export class JobDetailPanelComponent {
   private readonly transloco = inject(TranslocoService);
   readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
+  readonly unsavedFilesAreKept = unsavedFilesAreKept;
   readonly lifecycleSince = workspaceLifecycleSince;
   readonly jobName = jobDisplayName;
   readonly workspaceCreationMessageKey = workspaceCreationMessageKey;

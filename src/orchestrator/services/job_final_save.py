@@ -148,6 +148,14 @@ def the_store_failed(save: FinalSave) -> bool:
     return str(save.last_error).startswith((_STORE, _NO_STORE))
 
 
+_VOLUME_IS_GOING = "its volume is being deleted"
+
+
+def the_volume_is_going(save: FinalSave) -> bool:
+    """Whether the last try found its volume being deleted: nothing keeps it."""
+    return save.last_error == _VOLUME_IS_GOING
+
+
 def final_save_from_context(context: Any) -> FinalSave | None:
     """The record in a Job's ``context``. A ``saved`` from before the Job's last
     claim says nothing about its files any more: it reads as ``due``."""
@@ -1058,7 +1066,7 @@ class JobFinalSaveService:
             return _NotSaved("its volume could not be read")
         if (state, there) == ("deleting", save.pvc_uid):
             # Not gone yet: a job that is resumed now must not start on it.
-            return _NotSaved("its volume is being deleted")
+            return _NotSaved(_VOLUME_IS_GOING)
         if state != "present" or there != save.pvc_uid:
             return _VOLUME_IS_GONE
         if (save.over_limit_bytes or 0) >= _snapshot_archive_max_bytes():
