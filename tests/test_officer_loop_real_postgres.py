@@ -2057,7 +2057,8 @@ class TestPersonAnswers:
         assert sum(r[0] == "starts_officer_run" for r in result) == 1
         assert await officer_loop.officer_pass(db) == 1
         assert (
-            '"source": "email"' in (await _jobs(db, officer.worker))[-1]["description"]
+            '"source": "the user, by email"'
+            in (await _jobs(db, officer.worker))[-1]["description"]
         )
         assert (await _person_reply(db, job, **kwargs))[0] == "reply_already_recorded"
         assert (
