@@ -85,10 +85,10 @@ from orchestrator.services.vm_kept_disk import (
     KeptDiskNotThere,
     KeptDiskUnchecked,
     go_on_without,
+    keep_saved_copy,
     kept_disk,
     lost_disk_of_job,
     needs_its_disk,
-    saved_copy_of,
     state_of,
 )
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
@@ -1382,6 +1382,7 @@ class JobControlOperations:
             raise HTTPException(status_code=409, detail=_NEEDS_ITS_STORAGE_MESSAGE)
         if not person_resumes:
             raise HTTPException(status_code=409, detail=_ONLY_A_PERSON_MESSAGE)
+        copy = await keep_saved_copy(store, job_id, context, disk.pvc_uid)
         if not await go_on_without(store, job_id, disk):
             raise await self._resume_refused(
                 job_id, "Job changed while it was being queued for resume"
@@ -1392,7 +1393,7 @@ class JobControlOperations:
                 None: "",
                 "whole": _SAVED_COPY_MESSAGE,
                 "older": _OLDER_COPY_MESSAGE,
-            }[saved_copy_of(context, disk.pvc_uid)]
+            }[copy]
         )
 
     async def _refuse_beside_another_volume(

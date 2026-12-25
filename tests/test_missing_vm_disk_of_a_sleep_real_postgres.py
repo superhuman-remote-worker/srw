@@ -19,7 +19,13 @@ from orchestrator.services import job_controls, manifest_execution_snapshot
 from orchestrator.services.vm_provisioner import VMProvisioner
 from tests.test_job_end_saves_first_real_postgres import _unchecked
 from tests.test_job_vm_never_made_real_postgres import Job
-from tests.test_missing_vm_disk_real_postgres import GOES_ON, MISSING, REPLACED, _rows
+from tests.test_missing_vm_disk_real_postgres import (
+    GOES_ON,
+    MISSING,
+    REPLACED,
+    Store,
+    _rows,
+)
 from tests.test_vm_idle_wake_limit_real_postgres import (
     _base_db,  # noqa: F401
     _db_fixture,  # noqa: F401
@@ -93,6 +99,8 @@ async def test_a_person_ends_a_sleep_whose_disk_is_missing(db, monkeypatch, tmp_
     image = json.loads(
         await db.fetchval("SELECT canonical_request FROM vm_creation_retries LIMIT 1")
     )["vm_image"]
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files")
     ask = _left(monkeypatch, provisioner)
     await job.tick()
     assert (await job.operation())["phase"] == "wake_held"
@@ -124,7 +132,11 @@ async def test_a_person_ends_a_sleep_whose_disk_is_missing(db, monkeypatch, tmp_
 
     answer = await click(person=True)
 
-    assert answer["status"] == "queued" and answer["message"].startswith(GOES_ON)
+    assert answer["status"] == "queued"
+    assert answer["message"] == GOES_ON + job_controls._OLDER_COPY_MESSAGE
+    for _ in range(5):
+        await store.save(job, b"new files")
+    assert store.kept(job, disk) == b"files"
     slept = await job.operation()
     assert (slept["phase"], slept["reason"]) == ("superseded", "volume_missing")
     assert slept["closed_at"] is not None

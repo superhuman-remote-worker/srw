@@ -87,6 +87,7 @@ from orchestrator.services.vm_kept_disk import (
     ERROR_OF_HOLD,
     KeptDiskNotThere,
     KeptDiskUnchecked,
+    keep_saved_copy,
 )
 from orchestrator.services.vm_provisioning_cleanup import (
     disk_is_proven_now,
@@ -1014,6 +1015,8 @@ async def _preflight_job(
     if job_workspace_needs_wake(job):
         wake = await wake_job_workspace(job_id, dependencies=dependencies, inline=True)
         if wake.state is not WakeState.READY:
+            # Held for the missing disk of its VM: before a VM on a new disk is saved.
+            await keep_saved_copy(dependencies.store, job_id, job.get("context"))
             if wake.state is WakeState.UNAVAILABLE:
                 # No status write and no failed job: the job stays queued,
                 # and nothing will wake it without a person.

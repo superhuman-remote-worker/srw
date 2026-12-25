@@ -15,17 +15,21 @@ import json
 import logging
 import time
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Any, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_KEY,
     RESTORE_VOLUME_MISSING,
     RESTORE_VOLUME_REPLACED,
+    note_kept_copy,
     reset_restore_hold_on_conn,
     vm_disk_hold,
 )
 from orchestrator.services.job_vm_final_save import (
     _is_whole_vm_save,
+    _was_made_between,
     archive_has_all_of,
 )
 from orchestrator.services.vm_creation_retry_store import (
@@ -272,14 +276,53 @@ async def lost_disk_of_job(db: Any, job: Mapping[str, Any]) -> str | None:
 def saved_copy_of(
     context: Mapping[str, Any], pvc_uid: str
 ) -> Literal["whole", "older"] | None:
-    """Whether the snapshot store has the files of this disk: all that the Job did on
+    """Whether the Job's archive has the files of this disk: all that the Job did on
     it, or less."""
-    record = disk_that_was_kept(
-        _object(context.get("vm")), _object(context.get("last_vm")), pvc_uid=pvc_uid
-    )
-    if not _is_whole_vm_save(_object(context.get("snapshot"))):
+    vm, snapshot = _object(context.get("vm")), _object(context.get("snapshot"))
+    record = disk_that_was_kept(vm, _object(context.get("last_vm")), pvc_uid=pvc_uid)
+    if not _is_whole_vm_save(snapshot):
         return None
-    return "whole" if record and archive_has_all_of(context, record) else "older"
+    if record and archive_has_all_of(context, record):
+        return "whole"
+    if vm.get("rootdisk_pvc_uid") not in {None, pvc_uid} and not _was_made_between(
+        snapshot["created_at"],
+        datetime.min.replace(tzinfo=timezone.utc),
+        datetime.fromtimestamp(vm.get("provisioned_at") or 0, timezone.utc),
+    ):
+        # It may be of the new disk.
+        return None
+    return "older"
+
+
+async def keep_saved_copy(
+    db: Any, job_id: str, context: Any, pvc_uid: str | None = None
+) -> Literal["whole", "older"] | None:
+    """What the snapshot store has of a disk that is missing, and goes on having.
+
+    SRW did not delete this disk, so its files are only in the Job's own archive,
+    and the saves of the next disk push that out. A copy is put aside, once. None:
+    there is nothing, or it could not be put aside now.
+
+    Without ``pvc_uid``: of the disk that the Job is held for, if it is.
+    """
+    from orchestrator.services.snapshot_service import snapshot_service
+
+    context = _object(context)
+    snapshot = _object(context.get("snapshot"))
+    held_for = (vm_disk_hold(context) or (None,))[0]
+    pvc_uid = pvc_uid or held_for
+    if pvc_uid is None:
+        return None
+    if pvc_uid == held_for and (has := context[RESTORE_KEY].get("kept_copy")):
+        # The retention sweep takes it with the archive.
+        return None if snapshot.get("status") in {"deleted", "gc_deleted"} else has
+    has = saved_copy_of(context, pvc_uid)
+    if has is None or not await snapshot_service.keep_archive_of_volume(
+        job_id, pvc_uid, checksum_sha256=str(snapshot.get("checksum_sha256"))
+    ):
+        return None
+    await note_kept_copy(db, job_id=job_id, vm_disk=pvc_uid, has=has)
+    return has
 
 
 async def needs_its_disk(db: Any, job_id: str) -> bool:

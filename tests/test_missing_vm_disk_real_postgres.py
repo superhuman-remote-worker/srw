@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -18,12 +19,14 @@ from fastapi import HTTPException
 from kubernetes.client import ApiException
 
 from orchestrator.schemas.job_controls import JobResumeRequest
-from orchestrator.services import job_controls, vm_kept_disk
+from orchestrator.services import job_controls, snapshot_service
+from orchestrator.services.job_vm_final_save import claim_digest
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_VOLUME_MISSING,
     RESTORE_VOLUME_REPLACED,
     VOLUME_NOT_CHECKED_MESSAGE,
     VOLUME_REPLACED_MESSAGE,
+    pending_notice_fields,
 )
 from orchestrator.services.vm_creation_retry_store import disk_is_gone
 from orchestrator.services.vm_idle_public import read_vm_idle_states
@@ -39,6 +42,7 @@ from tests.test_job_vm_never_made_real_postgres import (
 from tests.test_kept_disk_survives_failed_creation_real_postgres import (
     _kept_by_the_reaper,
 )
+from tests.test_snapshot_service import FakeS3, _write_tar
 from tests.test_uncharged_vm_job_delete_real_postgres import LANES
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
     _schema_applied,  # noqa: F401
@@ -48,6 +52,7 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     postgres_db_fixture,  # noqa: F401
     profiled_idle_image_policy,  # noqa: F401
 )
+from shared.workspace_restore_notice import GIT_NOTICE, SAVED_COPY_NOTICE
 from vm_controller import controller as controller_module
 
 db = _db_fixture
@@ -144,6 +149,55 @@ async def _click(job, tmp_path, *, person=True, feedback=None):
     return answer["status"], answer["message"]
 
 
+class Store:
+    """The real snapshot service on a bucket of our own."""
+
+    def __init__(self, db, monkeypatch, tmp_path):
+        self.s3, self.tmp_path, self.days = FakeS3(), tmp_path, 0
+        self.service = snapshot_service.SnapshotService()
+        self.service._available, self.service._bucket = True, "bucket"
+        self.service._s3, self.service._db = self.s3, db
+        monkeypatch.setattr(snapshot_service, "snapshot_service", self.service)
+
+    async def save(self, job, files, *, whole=False):
+        """The archive of a VM of this Job, each a day after the last one. ``whole``:
+        after the last thing it did."""
+        at = (datetime.now(timezone.utc) + timedelta(days=self.days)).isoformat()
+        self.days += 1
+        manifest = {
+            "size_compressed_bytes": len(files),
+            "source_type": "vm",
+            "created_at": at,
+        }
+        archive = _write_tar(self.tmp_path, "env.tar.zst", files)
+        assert await self.service.upload_snapshot(job.owner, archive, manifest)
+        if whole:
+            await _unchecked(
+                job.db,
+                "UPDATE jobs SET context=jsonb_set(context,'{last_vm,final_save}',"
+                "$2::jsonb) WHERE id=$1",
+                UUID(job.owner),
+                json.dumps(
+                    {"saved_at": at, "claim": claim_digest(await job.context())}
+                ),
+            )
+
+    def kept(self, job, disk):
+        """What it has of this disk, and no later save can push out."""
+        name = f"jobs/{job.owner}/history/volume-{disk}/env.tar.zst"
+        return self.s3.store.get(name)
+
+    def is_down(self, monkeypatch):
+        """No copy can be made. Returns what ends that."""
+
+        def down(*_args, **_how):
+            raise OSError("no answer")
+
+        works = self.s3.copy
+        monkeypatch.setattr(self.s3, "copy", down)
+        return lambda: monkeypatch.setattr(self.s3, "copy", works)
+
+
 async def _rows(job):
     """The clean-ups of its disks. The controller's note that it takes a disk that is
     there is none."""
@@ -196,24 +250,12 @@ async def test_a_person_lets_it_go_on_without_its_files(
     db, monkeypatch, tmp_path, lane, copy
 ):
     job, dispatcher = await _waiting(db, monkeypatch, lane)
+    store = Store(db, monkeypatch, tmp_path)
+    if copy is not None:
+        await store.save(job, b"files", whole=copy == "whole")
     disk = job.disk_uid
     _goes(job)
-    await dispatcher.passes()
-    if copy is not None:
-        snapshot = {
-            "status": "available",
-            "source_type": "vm",
-            "created_at": "2026-12-01T08:00:00+00:00",
-        }
-        await _unchecked(
-            db,
-            "UPDATE jobs SET context=context||$2::jsonb WHERE id=$1",
-            UUID(job.owner),
-            json.dumps({"snapshot": snapshot}),
-        )
-        monkeypatch.setattr(
-            vm_kept_disk, "archive_has_all_of", lambda *_: copy == "whole"
-        )
+    await dispatcher.passes(2)
 
     status, text = await _click(job, tmp_path)
 
@@ -232,6 +274,113 @@ async def test_a_person_lets_it_go_on_without_its_files(
     assert _made(job) == 1
     assert vm["status"] == "created"
     assert vm["rootdisk_pvc_uid"] == job.disk_uid not in (None, disk)
+    assert await _told(job, dispatcher) == GIT_NOTICE + SAVED_COPY_NOTICE * (
+        copy == "whole"
+    )
+    # The saves of the new disk do not push it out.
+    for _ in range(5):
+        await store.save(job, b"new files")
+    assert store.kept(job, disk) == (copy and b"files")
+
+
+async def _told(job, dispatcher):
+    """What its agent is told, once its VM is there."""
+    await _unchecked(
+        job.db, "UPDATE jobs SET repo_name='a-repo' WHERE id=$1", UUID(job.owner)
+    )
+    await dispatcher.passes(2)
+    return pending_notice_fields(await job.context()).get("workspace_notice")
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_vm_on_a_new_disk_does_not_push_the_copy_out(
+    db, monkeypatch, tmp_path, lane
+):
+    """It can be saved before anybody has accepted."""
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files", whole=True)
+    disk, _new = await _made_on_a_new_disk(job, dispatcher, monkeypatch)
+
+    for _ in range(5):
+        await store.save(job, b"new files")
+
+    status, text = await _click(job, tmp_path)
+    assert (status, text) == ("queued", GOES_ON + job_controls._SAVED_COPY_MESSAGE)
+    assert store.kept(job, disk) == b"files"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", ["while it is held", "after the resume", "never"])
+async def test_a_copy_that_cannot_be_kept_is_not_promised(
+    db, monkeypatch, tmp_path, answers
+):
+    job, dispatcher = await _waiting(db, monkeypatch)
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files", whole=True)
+    disk = job.disk_uid
+    _goes(job)
+    works_again = store.is_down(monkeypatch)
+    await dispatcher.passes(2)
+    assert await _held(job) and store.kept(job, disk) is None
+    if answers == "while it is held":
+        works_again()
+        await dispatcher.passes()
+        assert store.kept(job, disk) == b"files"
+
+    _status, text = await _click(job, tmp_path)
+
+    kept = answers == "while it is held"
+    assert text == GOES_ON + job_controls._SAVED_COPY_MESSAGE * kept
+    if answers == "after the resume":
+        works_again()
+    await dispatcher.passes(3)
+    kept = answers != "never"
+    assert await _told(job, dispatcher) == GIT_NOTICE + SAVED_COPY_NOTICE * kept
+    assert store.kept(job, disk) == (b"files" if kept else None)
+
+
+@pytest.mark.asyncio
+async def test_an_archive_of_the_new_disk_is_not_the_old_ones(
+    db, monkeypatch, tmp_path
+):
+    job, dispatcher = await _waiting(db, monkeypatch)
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files", whole=True)
+    works_again = store.is_down(monkeypatch)
+    disk, _new = await _made_on_a_new_disk(job, dispatcher, monkeypatch)
+    works_again()
+    await store.save(job, b"new files")
+
+    await dispatcher.passes()
+
+    assert await _click(job, tmp_path) == ("queued", GOES_ON)
+    assert store.kept(job, disk) is None
+
+
+@pytest.mark.asyncio
+async def test_a_disk_that_is_lost_later_has_its_later_files_saved(
+    db, monkeypatch, tmp_path
+):
+    """It was back once, and the Job went on in it."""
+    job, dispatcher = await _waiting(db, monkeypatch)
+    store = Store(db, monkeypatch, tmp_path)
+    await store.save(job, b"files", whole=True)
+    disk = job.disk_uid
+    comes_back = _goes(job)
+    await dispatcher.passes(2)
+    assert store.kept(job, disk) == b"files"
+    comes_back()
+    assert (await _click(job, tmp_path))[0] == "queued"
+    await store.save(job, b"more files")
+    _goes(job)
+    await dispatcher.passes(2)
+
+    assert await _held(job) == (RESTORE_VOLUME_MISSING, disk)
+    assert store.kept(job, disk) == b"more files"
+    _status, text = await _click(job, tmp_path)
+    assert text == GOES_ON + job_controls._OLDER_COPY_MESSAGE
 
 
 @pytest.mark.asyncio

@@ -26,6 +26,9 @@ container workspace and carries a one-time notice for the job's agent:
   do a new hold for the volume and a new workspace.
 - ``vm_disk``: the disk that the job's next VM was to get, when the job is held
   because it is not there (:func:`vm_disk_hold`).
+- ``kept_copy``: what the snapshot store has of that disk, ``"whole"`` or
+  ``"older"``, once a copy is put aside that later saves do not push out. It goes
+  with the hold.
 - ``notice_pending``, ``notice_id`` and ``source``: the agent is told once
   that its workspace was restored from a snapshot (``source="snapshot"``) or
   came back on its own volume (``source="volume"``), that its processes were
@@ -353,7 +356,8 @@ async def hold_restore_for_volume(
         if told and record["held"] is True:
             return None
         record.pop("volume_loss_accepted", None)
-        record.pop("vm_disk", None)
+        if record.pop("vm_disk", None) != vm_disk:
+            record.pop("kept_copy", None)
         if vm_disk:
             record["vm_disk"] = vm_disk
         previous = record["attempts"]
@@ -376,6 +380,19 @@ def vm_disk_hold(
         return None
     disk, error = record.get("vm_disk"), record.get("last_error")
     return (disk, error) if disk and error in RESTORE_VOLUME_HOLDS else None
+
+
+async def note_kept_copy(
+    pool, *, job_id: str, vm_disk: str, has: Literal["whole", "older"]
+) -> None:
+    """Write down that a copy of what was on ``vm_disk`` is put aside. Nothing is
+    written when the job is not held for that disk any more."""
+    job_uuid = _job_uuid(job_id)
+    async with pool.acquire() as conn, conn.transaction():
+        row = await _locked_record(conn, job_uuid)
+        record = _stored(row["record"]) if row is not None else None
+        if record and record.get("held") is True and record.get("vm_disk") == vm_disk:
+            await _write_record(conn, job_uuid, {**record, "kept_copy": has})
 
 
 async def record_restore_success(
@@ -513,6 +530,7 @@ async def reset_restore_hold_on_conn(
         return False
     held = stored.get("held") is True
     stored.pop("vm_disk", None)
+    stored.pop("kept_copy", None)
     await _write_record(
         conn,
         job_uuid,
@@ -800,7 +818,8 @@ async def arm_git_rebuild_notice(
             job_id=job_id,
             source="git",
             disk=disk,
-            saved_copy=disk is not None and _old_disk_is_saved(context),
+            saved_copy=disk is not None
+            and await _old_disk_is_saved(pool, job_id, context),
         )
         return True
     except Exception:
@@ -813,14 +832,21 @@ async def arm_git_rebuild_notice(
         return False
 
 
-def _old_disk_is_saved(context: Mapping[str, Any]) -> bool:
+async def _old_disk_is_saved(pool, job_id: str, context: Mapping[str, Any]) -> bool:
     """Whether the job's snapshot was made after the last thing that it did on that
-    disk. An older one does not count."""
+    disk, and stays. An older one does not count."""
     from orchestrator.services.job_vm_final_save import archive_has_all_of
+    from orchestrator.services.vm_kept_disk import keep_saved_copy
     from orchestrator.services.vm_rootdisk_use import last_used_disk
 
     before = last_used_disk(context)
-    return before is not None and archive_has_all_of(context, before[1])
+    if before is None:
+        return False
+    pvc_uid, vm = before
+    if vm.get("rootdisk") == "kept":
+        # A disk that SRW deletes has its copy before. This one may just be missing.
+        return await keep_saved_copy(pool, job_id, context, pvc_uid) == "whole"
+    return archive_has_all_of(context, vm)
 
 
 def old_files_are_saved(context: Mapping[str, Any] | str | None) -> bool:
