@@ -51349,10 +51349,7 @@ class PostgresDB:
             or not isinstance(cleanups, list)
             or len(cleanups) != 1
             or source.get("startup_protocol_version") != 1
-            or source.get("startup_stage") != "readiness"
             or source.get("startup_state") != "attention"
-            or source.get("startup_reason_code") != "ssh_deadline"
-            or source.get("startup_first_ready_at") is None
             or candidate.pvc_uid is None
             or candidate.service_uid is None
         ):
@@ -51525,9 +51522,7 @@ class PostgresDB:
             )
             != retained["seed_configmap_uid"]
             or creation["startup_protocol_version"] != 1
-            or creation["startup_stage"] != "readiness"
             or creation["startup_state"] != "attention"
-            or creation["startup_reason_code"] != "ssh_deadline"
             or creation["scheduled_at"]
             != datetime.fromisoformat(retained["scheduled_at"])
             or creation["startup_attention_at"]

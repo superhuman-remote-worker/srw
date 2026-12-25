@@ -441,6 +441,57 @@ async def test_a_start_that_missed_its_ssh_deadline_can_be_ended(
     assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
 
 
+async def deadline_missed(case, database, reason):
+    """The Pod got its node, and was not Ready within its time (here 0.2 s)."""
+    case.provisioner._reattach_ready_timeout = 0.2
+    case.provisioner._image_pull_timeout = 0.2
+    pod = case.cluster.objects["pod"]
+    pod.spec.node_name = "node8"
+    pod.status.conditions = [pod_condition("PodScheduled")]
+    if reason == "readiness_deadline":
+        pod.status.phase = "Running"
+        pod.status.container_statuses[0].state = SimpleNamespace(
+            waiting=None, running=SimpleNamespace(), terminated=None
+        )
+    await ensure_once(case, database)
+    await asyncio.sleep(0.3)
+    await ensure_once(case, database)
+    creation = await last_creation(database, case)
+    assert (creation["startup_state"], creation["startup_reason_code"]) == (
+        "attention",
+        reason,
+    )
+    case.cluster.full = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", [False, True], ids=["end", "delete"])
+@pytest.mark.parametrize("reason", ["pull_deadline", "readiness_deadline"])
+async def test_a_resumed_start_that_was_too_slow_can_be_ended(
+    database, actor, monkeypatch, startup_tracking, reason, permanent
+):
+    case = await resumed_start(database, actor, monkeypatch)
+    await deadline_missed(case, database, reason)
+    if reason == "readiness_deadline":
+        the_pod_became_ready(case)
+        assert (await ensure_once(case, database)).outcome != EnsureOutcome.READY
+    await five_hours_pass(case, database)
+
+    assert await end_resume.end(case, database) == {"status": "ended"}
+
+    assert "pod" not in case.cluster.objects
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    if permanent:
+        assert await end_resume.delete(case, database) == {"status": "deleted"}
+        assert case.cluster.objects == {}
+        return
+    monkeypatch.setattr(
+        case.provisioner, "_wait_for_ready", ready_on_wait(case, case.provisioner)
+    )
+    await end_resume.resume_until_ready(case, database, actor)
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+
+
 def ready_on_wait(case, provisioner):
     wait_for_ready = type(provisioner)._wait_for_ready.__get__(provisioner)
 
