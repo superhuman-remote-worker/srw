@@ -548,15 +548,19 @@ async def test_the_archive_of_a_cut_off_command_frees_no_volume(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["cancel", "completion_command"])
 @pytest.mark.parametrize(
     "fails", ["capture_false", "not_strict", "verify_false", "store_down"]
 )
 async def test_the_volume_stays_when_the_save_fails(
     db,
     monkeypatch,
+    tmp_path,
     fails,
+    how,
 ):
-    w = await job_on_a_volume(db, monkeypatch)
+    snapshots = S36Snapshots if how == "completion_command" else None
+    w = await job_on_a_volume(db, monkeypatch, snapshots=snapshots)
     if fails == "capture_false":
         w.snapshots.capture_vm_snapshot = AsyncMock(return_value=False)
     elif fails == "not_strict":
@@ -571,7 +575,7 @@ async def test_the_volume_stays_when_the_save_fails(
         w.snapshots.is_available, w.snapshots.needs_reprobe = False, True
 
     # The answer does not wait for the save.
-    assert await cancel(db, w, await controls_of(db, w)) == {"status": "cancelled"}
+    await ends(db, w, how, monkeypatch, tmp_path)
 
     await assert_kept(db, w)
     # The Pod is gone, so nobody has to give its files up before a Resume.

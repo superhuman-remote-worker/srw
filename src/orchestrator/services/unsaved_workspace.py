@@ -49,6 +49,7 @@ class KeepUnsavedWorkspace:
     (``release_workspace(keep_unsaved=…, on_snapshot_captured=…)``)."""
 
     def __init__(self, store: Any, job_id: str, runtime_incarnation: str) -> None:
+        self._store = store
         self._workspaces = UnsavedWorkspaces(store)
         self._job_id = str(job_id)
         self._runtime = str(runtime_incarnation)
@@ -58,7 +59,8 @@ class KeepUnsavedWorkspace:
         self, provisioner: Any
     ) -> WorkspaceTeardownIdentity | None:
         """The exact workspace to release, or None: it is kept, because its
-        Pod is there and does not answer. Raises what the capture raises."""
+        Pod is there and does not answer. On a volume the clean-up goes on with
+        the Pod, without a record. Raises what the capture raises."""
 
         owner = WorkspaceOwner.job(self._job_id)
         try:
@@ -70,7 +72,12 @@ class KeepUnsavedWorkspace:
                     owner, expected_runtime_incarnation=self._runtime
                 )
                 == "exact_live"
-                and await self.keep(WORKSPACE_UNREACHABLE)
+                and (
+                    await self.keep(WORKSPACE_UNREACHABLE)
+                    or await self._store.get_job_workspace_claim(
+                        self._job_id, runtime_incarnation=self._runtime
+                    )
+                )
             ):
                 return None
             raise

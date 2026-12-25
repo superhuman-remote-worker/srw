@@ -14146,9 +14146,13 @@ class ContainerProvisioner:
             non_strict_retry: With a captured identity, after a finished stop
                 of a job's processes, take one non-strict capture when the
                 strict one fails and no snapshot is required.
+            require_snapshot: Release nothing without a snapshot. For a Job on a
+                volume it asks for one and goes on without it: the volume stays
+                until its files are saved.
             history_only: With a captured identity: the snapshot goes beside the
                 current one, which is of another workspace of the same owner.
-                When it is tried and fails, nothing is released.
+                When it is tried and fails, nothing is released, except for a
+                Job on a volume.
             exact_absence_timeout_seconds: Maximum time to prove the exact Pod
                 UID absent after Kubernetes accepts a strict delete. Existing
                 callers retain the historical 30-second bound; captured S36
@@ -14536,9 +14540,10 @@ class ContainerProvisioner:
     ) -> bool:
         """Release only the Kubernetes objects captured in an S36 intent."""
 
+        # The volume of a Job keeps the files until they are saved, without the
+        # Pod (``job_final_save``): a snapshot that fails stops nothing.
+        on_a_volume = owner.kind == "job" and identity.pvc_uid is not None
         if identity.pvc_uid is not None:
-            # The volume keeps the files until they are saved, without the Pod
-            # (``job_final_save``).
             keep_unsaved = None
 
         async def kept(reason: str) -> bool:
@@ -14588,22 +14593,24 @@ class ContainerProvisioner:
                 or terminal_snapshot_created_at is None
             ):
                 return False
-            if not self._snapshot_service or not self._snapshot_service.is_available:
+            if self._snapshot_service and self._snapshot_service.is_available:
+                if job_end_hold is not None:
+                    await job_end_hold.start()
+                (
+                    snapshot_captured,
+                    _,
+                ) = await self._snapshot_service.reconcile_terminal_snapshot_generation(
+                    owner.id,
+                    terminal_generation=terminal_snapshot_generation,
+                    entity_type=("threads" if owner.kind == "session" else "jobs"),
+                    expected_runtime_incarnation=identity.pod_uid,
+                    expected_host_key_fingerprint=(identity.ssh_host_key_fingerprint),
+                    **({"history_only": True} if history_only else {}),
+                )
+            elif not on_a_volume:
                 await kept(SNAPSHOT_STORE_UNAVAILABLE)
                 return False
-            if job_end_hold is not None:
-                await job_end_hold.start()
-            (
-                snapshot_captured,
-                _,
-            ) = await self._snapshot_service.reconcile_terminal_snapshot_generation(
-                owner.id,
-                terminal_generation=terminal_snapshot_generation,
-                entity_type=("threads" if owner.kind == "session" else "jobs"),
-                expected_runtime_incarnation=identity.pod_uid,
-                expected_host_key_fingerprint=(identity.ssh_host_key_fingerprint),
-                **({"history_only": True} if history_only else {}),
-            )
+            require_snapshot = not on_a_volume
             # The archive of an earlier try frees no volume by being there: the
             # try that stopped the job's processes and read it back has written
             # that in the job's record.
@@ -14786,7 +14793,9 @@ class ContainerProvisioner:
                             owner.id,
                         )
                     if not captured and (
-                        await kept(SNAPSHOT_FAILED) or require_snapshot or history_only
+                        await kept(SNAPSHOT_FAILED)
+                        or require_snapshot
+                        or (history_only and not on_a_volume)
                     ):
                         return False
                     snapshot_captured = snapshot_captured or captured
