@@ -68,6 +68,16 @@ kept; running processes and packages installed outside the home folder are
 not. The [chart guide](../helm/README.md#idle-release-for-container-workspaces-preview)
 says what is released and what brings it back.
 
+The IDE of an ended job opens a copy of its files in a pod of its own. When none
+were saved, it opens what the job had pushed to its own repository. Changes there
+are not saved, and SRW deletes the copy after four hours
+(`ide.sessionMaxLifetime` in the chart, in minutes). To keep something in the
+job's repository, commit it, run `git pull --rebase --autostash` and then
+`git push`; no login is needed. The pull is there because SRW itself can have
+added commits since, for example at an approval; `--autostash` lets it run while
+other changes are not committed. Or download it: files in the folder `repos` can
+only be downloaded.
+
 Each job and session also has a **Network**, fixed when it is created:
 
 | Network | What the workspace reaches |

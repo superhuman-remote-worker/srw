@@ -1893,9 +1893,38 @@ describe('JobReviewComponent delivery section', () => {
       }
     });
 
-    it('shows no Git note for an IDE opened from a snapshot', async () => {
+    it.each([
+      [false, 'This is a copy of the job\'s files: changes', 'active', []],
+      [true, `${en.jobs.ide.fromGit} Changes`, 'idle', [{status: 'restoring'}]],
+    ] as const)('says that the IDE is a copy and when it goes (from Git: %s)', async (git_fallback, begins, status, before) => {
       await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
-      api['getIdeSession'].mockReturnValue(of({status: 'active', code_server_url: 'u'}));
+      for (const answer of before) api['getIdeSession'].mockReturnValueOnce(of(answer));
+      api['getIdeSession'].mockReturnValue(of({
+        status, code_server_url: 'u', restore_type: 'k8s_container',
+        expires_at: '2026-12-25T18:04:59+00:00', ...(git_fallback ? {git_fallback} : {}),
+      }));
+      const opened = vi.spyOn(window, 'open').mockReturnValue(tab() as unknown as Window);
+      vi.useFakeTimers();
+      try {
+        fixture.componentInstance.openIde();
+        vi.advanceTimersByTime(3000);
+        expect(opened).toHaveBeenCalledExactlyOnceWith('u', '_blank');
+        const note = fixture.componentInstance.resultMessage()!;
+        expect(note.startsWith(begins)).toBe(true);
+        expect(note).toMatch(/hanges here are not saved, and (the|this) copy is deleted by Dec 25, 2026, .+ at the latest\./);
+        expect(note).toContain('commit it, run “git pull --rebase --autostash” and then “git push”; or download it.');
+        // Only a copy of the files has a folder "repos".
+        expect(note.includes('Files in the folder “repos” can only be downloaded.')).toBe(!git_fallback);
+        expect(fixture.componentInstance.resultIsError()).toBe(false);
+      } finally {
+        vi.useRealTimers();
+        opened.mockRestore();
+      }
+    });
+
+    it('has no note for the IDE of the job\'s own workspace', async () => {
+      await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
+      api['getIdeSession'].mockReturnValue(of({status: 'active', source: 'live_workspace', code_server_url: 'u'}));
       const opened = vi.spyOn(window, 'open').mockReturnValue(tab() as unknown as Window);
       try {
         fixture.componentInstance.openIde();

@@ -1253,7 +1253,9 @@
       "rebuiltSavedCopy": "A saved copy of the old files is in the snapshot store. It was not put back."
     },
     "ide": {
-      "fromGit": "Opened from the Git repository. Files that were never pushed are missing."
+      "fromGit": "Opened from the Git repository. Files that were never pushed are missing.",
+      "copyFromGit": "Changes here are not saved, and this copy is deleted by {{time}} at the latest. To keep something in the job's repository, commit it, run “git pull --rebase --autostash” and then “git push”; or download it.",
+      "copy": "This is a copy of the job's files: changes here are not saved, and the copy is deleted by {{time}} at the latest. To keep something in the job's repository, commit it, run “git pull --rebase --autostash” and then “git push”; or download it. Files in the folder “repos” can only be downloaded."
     },
     "delegationChildren": "{{count}} children",
     "promote": {

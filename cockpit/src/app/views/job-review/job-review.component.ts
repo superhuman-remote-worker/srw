@@ -72,6 +72,7 @@ import {
   workspaceContractTitle as formatWorkspaceContractTitle,
   workspaceContractWarns as warnsForWorkspaceContract,
 } from '../../core/util/workspace-contract-presentation';
+import {ideSourceNote} from '../../core/util/ide-note';
 import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
 import {jobRunsInVm, unsavedFilesAreKept, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
@@ -1706,7 +1707,7 @@ export class JobReviewComponent {
         if (result.code_server_url) {
           window.open(result.code_server_url, '_blank');
         }
-        this.noteIdeFromGit(result);
+        this.noteIdeSource(result);
         return;
       }
 
@@ -1750,11 +1751,12 @@ export class JobReviewComponent {
     });
   }
 
-  /** An IDE opened from the Git repository lacks the files that were never
-   *  committed: say so, as a note and not an error. */
-  private noteIdeFromGit(result: IdeSessionStatus): void {
-    if (result.git_fallback) {
-      this.resultMessage.set(this.transloco.translate('jobs.ide.fromGit'));
+  /** What the person has to know of the files in the IDE (`ideSourceNote`), as
+   *  a note and not an error. */
+  private noteIdeSource(result: IdeSessionStatus): void {
+    const note = ideSourceNote(result, this.transloco);
+    if (note) {
+      this.resultMessage.set(note);
       this.resultIsError.set(false);
     }
   }
@@ -1811,7 +1813,7 @@ export class JobReviewComponent {
           if (result.code_server_url) {
             window.open(result.code_server_url, '_blank');
           }
-          this.noteIdeFromGit(result);
+          this.noteIdeSource(result);
         } else if (result.status === 'failed' || result.status === 'unavailable') {
           if (this.idePollingInterval) clearInterval(this.idePollingInterval);
           this.idePollingInterval = null;

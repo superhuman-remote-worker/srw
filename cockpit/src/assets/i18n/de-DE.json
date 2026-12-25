@@ -1253,7 +1253,9 @@
       "rebuiltSavedCopy": "Eine gesicherte Kopie der alten Dateien liegt im Snapshot-Speicher. Sie wurde nicht zurückgespielt."
     },
     "ide": {
-      "fromGit": "Aus dem Git-Repository geöffnet. Nicht gepushte Dateien fehlen."
+      "fromGit": "Aus dem Git-Repository geöffnet. Nicht gepushte Dateien fehlen.",
+      "copyFromGit": "Änderungen hier werden nicht gespeichert, und diese Kopie wird spätestens am {{time}} gelöscht. Um etwas im Repository des Jobs zu behalten, committen Sie es und führen Sie „git pull --rebase --autostash“ und danach „git push“ aus; oder laden Sie es herunter.",
+      "copy": "Dies ist eine Kopie der Dateien des Jobs: Änderungen hier werden nicht gespeichert, und die Kopie wird spätestens am {{time}} gelöscht. Um etwas im Repository des Jobs zu behalten, committen Sie es und führen Sie „git pull --rebase --autostash“ und danach „git push“ aus; oder laden Sie es herunter. Dateien im Ordner „repos“ können Sie nur herunterladen."
     },
     "delegationChildren": "{{count}} Unteraufträge",
     "promote": {

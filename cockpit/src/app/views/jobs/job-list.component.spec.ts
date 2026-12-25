@@ -940,6 +940,45 @@ describe('JobListComponent — server-resolved tree', () => {
       },
     );
 
+    it.each([
+      ['active', []],
+      ['idle', [{status: 'restoring'}]],
+    ] as const)('says that the IDE is a copy and when it goes, until it is dismissed (%s)', (status, before) => {
+      const {component, getIdeSession} = mountIde();
+      const toasts = TestBed.inject(AppToastService);
+      for (const answer of before) getIdeSession.mockReturnValueOnce(of(answer));
+      getIdeSession.mockReturnValue(of({
+        status, code_server_url: 'u', restore_type: 'k8s_container', expires_at: '2026-12-25T18:04:59+00:00',
+      }));
+      const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+      vi.useFakeTimers();
+      try {
+        component.openIde('c');
+        vi.advanceTimersByTime(60_000);
+        expect(opened).toHaveBeenCalledExactlyOnceWith('u', '_blank');
+        expect(toasts.toasts()).toHaveLength(1);
+        const [{message, tone}] = toasts.toasts();
+        expect(tone).toBe('info');
+        expect(message).toMatch(/changes here are not saved, and the copy is deleted by Dec 25, 2026, .+ at the latest\./);
+      } finally {
+        vi.useRealTimers();
+        opened.mockRestore();
+      }
+    });
+
+    it('has no note for the IDE of the job\'s own workspace', () => {
+      const {component, getIdeSession} = mountIde();
+      getIdeSession.mockReturnValue(of({status: 'active', source: 'live_workspace', code_server_url: 'u'}));
+      const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+      try {
+        component.openIde('c');
+        expect(opened).toHaveBeenCalledExactlyOnceWith('u', '_blank');
+        expect(TestBed.inject(AppToastService).toasts()).toHaveLength(0);
+      } finally {
+        opened.mockRestore();
+      }
+    });
+
     describe('while the IDE is being prepared', () => {
       beforeEach(() => vi.useFakeTimers());
       afterEach(() => vi.useRealTimers());

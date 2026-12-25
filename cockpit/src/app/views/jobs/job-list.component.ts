@@ -15,7 +15,8 @@ import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {catchError, finalize, forkJoin, of} from 'rxjs';
 import {DatePipe} from '@angular/common';
 import {ActivatedRoute, ParamMap, Router} from '@angular/router';
-import {ApiService} from '../../core/services/api.service';
+import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
+import {ideSourceNote} from '../../core/util/ide-note';
 import {LiveSessionService} from '../../core/services/live-session.service';
 import {RunRecordDownloadService} from '../../core/services/run-record-download.service';
 import {DataService} from '../../core/services/data.service';
@@ -2092,6 +2093,7 @@ export class JobListComponent implements OnInit, OnDestroy {
         if (result.code_server_url) {
           window.open(result.code_server_url, '_blank');
         }
+        this.noteIdeSource(result);
         return;
       }
 
@@ -2111,6 +2113,13 @@ export class JobListComponent implements OnInit, OnDestroy {
       this.removeIdeLoading(jobId);
       if (result.error) this.toast.warning(result.error);
     });
+  }
+
+  /** What the person has to know of the files in the IDE (`ideSourceNote`). It
+   *  opens in another tab, so the note stays until it is dismissed. */
+  private noteIdeSource(result: IdeSessionStatus): void {
+    const note = ideSourceNote(result, this.transloco);
+    if (note) this.toast.info(note, {duration: 0});
   }
 
   private startIde(jobId: string, again = false): void {
@@ -2182,6 +2191,7 @@ export class JobListComponent implements OnInit, OnDestroy {
           if (result.code_server_url) {
             window.open(result.code_server_url, '_blank');
           }
+          this.noteIdeSource(result);
         } else if (result.status === 'failed' || result.status === 'unavailable') {
           stop();
           this.removeIdeLoading(jobId);
