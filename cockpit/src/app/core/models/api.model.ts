@@ -2587,6 +2587,8 @@ export interface KnowledgeSearchResponse {
   notes: KnowledgeNote[];
   query: string;
   total: number;
+  /** `words` when no embedding model answered. Missing from an older orchestrator. */
+  mode?: 'hybrid' | 'words';
 }
 
 // =============================================================================

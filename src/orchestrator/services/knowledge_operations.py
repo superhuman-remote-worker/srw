@@ -13,6 +13,7 @@ not the note.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,6 +40,10 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
 # The note view lists at most this many direct links; the answer's
 # ``relationships_total`` counts them all.
 NOTE_VIEW_LINK_LIMIT = 100
+
+# How long a search waits for the embedding of its query before it goes on with
+# the words alone.
+QUERY_EMBEDDING_TIMEOUT_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -394,55 +399,99 @@ async def record_knowledge_projection(
     return result
 
 
+class _TimedEmbeddings:
+    """The embedding service with a limit on how long a query may wait for it.
+
+    A person sits in front of this search. The provider client waits minutes for
+    a stuck server; ``search_chunks`` turns the timeout into a search by words.
+    """
+
+    def __init__(self, service: Any):
+        self._service = service
+
+    async def embed(self, text: str) -> list[float]:
+        return await asyncio.wait_for(
+            self._service.embed(text), QUERY_EMBEDDING_TIMEOUT_SECONDS
+        )
+
+
 async def search_knowledge(
     project_id: str,
     body: KnowledgeSearchRequest,
     *,
     dependencies: KnowledgeOperationDependencies,
 ) -> dict[str, Any]:
-    """Hybrid search over project knowledge base. F5: member-only."""
+    """Search a project's notes by meaning and words. F5: member-only.
+
+    The engine is the agents' ``kb_search`` (``KnowledgeStore.search_chunks``)
+    with the installation's embedding model from the catalog. Never the
+    environment's: the orchestrator has no ``EMBEDDING_*``, and that service's
+    default is api.openai.com, which would receive the text of every search.
+
+    That engine knows active notes only. Notes that contain the words and are
+    not among its hits, closed ones above all, get up to a quarter of the places.
+    ``mode`` is ``words`` when no embedding model answered, else ``hybrid``.
+    """
+    from orchestrator.services.knowledge_index import build_kb_embedding_service
+    from shared.runtime.knowledge.chunker import embedding_version_for_service
+    from shared.runtime.services.knowledge_store import KnowledgeStore
+
+    query = body.query.strip()
+    if not query:
+        return {"notes": [], "query": body.query, "total": 0, "mode": "words"}
     try:
+        service = await build_kb_embedding_service(
+            dependencies=dependencies.knowledge_index
+        )
+    except Exception as e:
+        dependencies.logger.warning(
+            "Knowledge search in project %s runs by words only: %s", project_id, e
+        )
+        service = None
+    try:
+        found = await KnowledgeStore(
+            db=dependencies.vector_db,
+            embedding_service=_TimedEmbeddings(service) if service else None,
+        ).search_chunks(
+            [uuid.UUID(str(project_id))],
+            query,
+            embedding_version=(
+                embedding_version_for_service(service) if service else None
+            ),
+            match_count=body.limit,
+        )
+        hits = [record.id for record in found]
         async with dependencies.vector_db.acquire() as conn:
-            # Try dense+sparse search if embedding service available
-            embedding = None
-            try:
-                from shared.runtime.services.embedding_service import (
-                    get_embedding_service,
-                )
-
-                svc = get_embedding_service()
-                embedding = await svc.embed(body.query)
-            except Exception:
-                pass  # Fall back to sparse-only search
-
-            if embedding:
-                rows = await conn.fetch(
-                    "SELECT * FROM knowledge_hybrid_search($1, $2::vector, $3, $4)",
-                    body.query,
-                    str(embedding),
-                    project_id,
-                    body.limit,
-                )
-            else:
-                # Sparse-only fallback: tsvector keyword search
-                rows = await conn.fetch(
-                    "SELECT * FROM knowledge_index "
-                    "WHERE project_id = $1 AND search_doc @@ websearch_to_tsquery($2) "
-                    "ORDER BY ts_rank_cd(search_doc, websearch_to_tsquery($2)) DESC "
-                    "LIMIT $3",
-                    project_id,
-                    body.query,
-                    body.limit,
-                )
-
-            notes = []
-            for r in rows:
-                d = _with_shown_type(dict(r))
-                d.pop("embedding", None)
-                d.pop("search_doc", None)
-                notes.append(d)
-
-        return {"notes": notes, "query": body.query, "total": len(notes)}
+            left_out = await conn.fetch(
+                "SELECT id FROM knowledge_index "
+                "WHERE project_id = $1 AND NOT (id = ANY($2::uuid[])) "
+                "AND search_doc @@ websearch_to_tsquery('english', $3) "
+                "ORDER BY ts_rank_cd(search_doc, "
+                "websearch_to_tsquery('english', $3)) DESC, id "
+                "LIMIT $4",
+                project_id,
+                hits,
+                query,
+                max(body.limit // 4, body.limit - len(hits)),
+            )
+            ids = hits[: body.limit - len(left_out)] + [r["id"] for r in left_out]
+            rows = await conn.fetch(
+                "SELECT * FROM knowledge_index WHERE id = ANY($1::uuid[]) "
+                "ORDER BY array_position($1::uuid[], id)",
+                ids,
+            )
+        notes = []
+        for r in rows:
+            d = _with_shown_type(dict(r))
+            d.pop("embedding", None)
+            d.pop("search_doc", None)
+            notes.append(d)
+        return {
+            "notes": notes,
+            "query": body.query,
+            "total": len(notes),
+            "mode": "words" if getattr(found, "lexical_fallback", False) else "hybrid",
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
