@@ -265,10 +265,9 @@ async def what_is_in_the_way(
             thread_id, store=store, vm_provisioner=vm_provisioner
         )
     except HTTPException as exc:
-        if exc.status_code == 409:
-            detail = {**exc.detail, "code": "pinned_retirement_retry_pending"}
-            return HTTPException(status_code=503, detail=detail)
-        return exc
+        # The codes of a refusal say that nothing has begun.
+        detail = {**exc.detail, "code": "pinned_retirement_retry_pending"}
+        return HTTPException(status_code=503, detail=detail)
     return None
 
 

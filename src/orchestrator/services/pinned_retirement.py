@@ -34,7 +34,7 @@ from orchestrator.services.session_vm_disk_delete import (
     what_is_in_the_way,
 )
 from orchestrator.services.session_vm_final_save import (
-    files_can_be_lost,
+    how_it_may_stop,
     save_before_the_end,
     say_what_was_lost,
 )
@@ -325,10 +325,14 @@ class PinnedRetirementOperations:
         )
 
     async def _release_options(
-        self, thread_id: str, retirement: Mapping[str, Any], purge_disk: bool
-    ) -> dict[str, bool]:
-        """A Delete also stops a VM that does not answer, and so does an End that saves
-        nothing (``files_can_be_lost``). A disk that a Delete leaves is not the
+        self,
+        thread_id: str,
+        retirement: Mapping[str, Any],
+        purge_disk: bool,
+        identity: Any,
+    ) -> dict[str, Any]:
+        """A Delete also stops a VM that does not answer. An End that saves nothing may
+        do so too (``how_it_may_stop``). A disk that a Delete leaves is not the
         Session's own, so nothing waits for it to be there. An End does not wait for it
         either: when the VM and its disk are gone, somebody has deleted them. Sleep
         needs the disk."""
@@ -339,13 +343,10 @@ class PinnedRetirementOperations:
             }
         if await self._idle_release_owns_vm_stop(thread_id, retirement):
             return {}
-        given_up = files_can_be_lost(
-            await self.dependencies.store.get_thread(thread_id), retirement.get("token")
-        )
         return {
             "disk_may_be_gone": True,
-            **(
-                {"stop_without_guest": True, "files_given_up": True} if given_up else {}
+            **await how_it_may_stop(
+                self.dependencies.store, thread_id, retirement, identity
             ),
         }
 
@@ -2302,6 +2303,7 @@ class PinnedRetirementOperations:
                                 thread_id,
                                 retirement,
                                 bool(retirement.get("permanent")),
+                                captured,
                             ),
                             **vm_cleanup_kwargs(cleanup),
                         )
@@ -2698,7 +2700,7 @@ class PinnedRetirementOperations:
                             entity_type="thread",
                             capture_snapshot=False,
                             **await self._release_options(
-                                thread_id, retirement, purge_disk
+                                thread_id, retirement, purge_disk, captured_vm_identity
                             ),
                             **vm_cleanup_kwargs(cleanup),
                         )
@@ -3146,7 +3148,9 @@ class PinnedRetirementOperations:
                     purge_disk=purge_disk,
                     entity_type="thread",
                     capture_snapshot=False,
-                    **await self._release_options(thread_id, retirement, purge_disk),
+                    **await self._release_options(
+                        thread_id, retirement, purge_disk, vm_identity
+                    ),
                     **vm_cleanup_kwargs(cleanup),
                 )
                 disposition = vm_result.disposition

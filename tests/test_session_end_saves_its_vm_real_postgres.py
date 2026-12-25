@@ -17,6 +17,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -28,11 +29,14 @@ from orchestrator import main
 from orchestrator.application import controls
 from orchestrator.services import stale_agent_detector
 from orchestrator.services import snapshot_service as snapshot_module
+from orchestrator.services import vm_provisioner as vm_module
+from orchestrator.services.managed_repository_process_retirement import WorkspaceSilent
 from orchestrator.services.thread_projection import redact_thread_metadata
 from orchestrator.services.vm_thread_legacy_absence import VM_TAKES_DISK_ALONG_MESSAGE
 from tests.test_job_vm_final_save_real_postgres import Store as JobStore
 from tests.test_session_delete_default_installation_real_postgres import (
     NEEDS_HELP,
+    SETTLE_S,
     STILL_GOING,
     Default,
     _default,
@@ -55,6 +59,9 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
 )
 
 ENDED = {"status": "ended"}
+ASLEEP = {"status": "suspended"}
+#: What puts a Session to sleep when nobody has come back to it (``session_attention``).
+SLEEP = {"settle_status": "suspended", "by_a_person": False}
 ENDING = {
     "status": "ending",
     "retirement_disposition": "ended",
@@ -95,10 +102,24 @@ class Ending(Default):
 
     store = None
 
+    def the_guest(self, *, answers):
+        """One that does not answer is silent here, and not one that refuses."""
+
+        async def asked(*, silence_raises=False, **_endpoint):
+            if silence_raises and not answers:
+                raise WorkspaceSilent
+            return answers
+
+        self.monkeypatch.setattr(
+            vm_module, "retire_managed_repository_processes", asked
+        )
+
     def has_a_store(self, store):
+        """``None``: none is configured. The service is there all the same."""
         self.store = store
-        self.provisioner._snapshot_service = store
-        self.monkeypatch.setattr(snapshot_module, "snapshot_service", store)
+        service = store or snapshot_module.SnapshotService()
+        self.provisioner._snapshot_service = service
+        self.monkeypatch.setattr(snapshot_module, "snapshot_service", service)
 
     def notes_the_delete_of_its_vm(self):
         delete, happened = self.cluster._delete, self.store.happened
@@ -111,7 +132,10 @@ class Ending(Default):
         self.monkeypatch.setattr(self.cluster, "_delete", noted)
 
     async def ends_once(self, **options):
-        """What the route answers: ``(status, code)`` of an error, or the body."""
+        """What the route answers: ``(status, code)`` of an error, or the body.
+        A person's, unless ``options`` say otherwise."""
+        if "ahead_of_permanent_delete" not in options:
+            options = {"by_a_person": True} | options
         try:
             return await self.flow(permanent=False, **options)
         except HTTPException as exc:
@@ -126,6 +150,21 @@ class Ending(Default):
                 return
             await self.time_passes()
         pytest.fail("The End never finishes")
+
+    async def time_passes(self):
+        """And its guest was silent all that time, if it was before. The machine of a
+        VM that nobody has deleted stays."""
+        with self.monkeypatch.context() as still_there:
+            if self.vm_there:
+                still_there.setattr(self.cluster, "machines_stop", lambda: None)
+            await super().time_passes()
+        await self.db.execute(
+            "UPDATE threads SET metadata=jsonb_set(metadata,'{vm_end,silent,since}',"
+            "to_jsonb((metadata#>>'{vm_end,silent,since}')::float-$2::float)) "
+            "WHERE id=$1 AND metadata#>'{vm_end,silent}' IS NOT NULL",
+            UUID(self.owner),
+            float(SETTLE_S),
+        )
 
     async def is_held(self, before):
         """The VM and its disk are there, nothing is admitted, and the End is open."""
@@ -145,7 +184,7 @@ class Ending(Default):
             "UPDATE threads SET metadata=jsonb_set(metadata,$2::text[],"
             "metadata#>$2::text[]||$3::jsonb) WHERE id=$1",
             UUID(self.owner),
-            ["vm", key],
+            ["vm_end", key],
             json.dumps(changes),
         )
 
@@ -221,7 +260,9 @@ async def test_the_end_saves_first(db, monkeypatch, caplog, answer):
     assert await session.ends_once() == STILL_GOING
     assert session.store.happened == ["save", "delete"]
     token = (await db.get_thread(session.owner))["runtime_retirement_token"]
-    mark = (await session.record())["final_save"]
+    mark = json.loads((await db.get_thread(session.owner))["metadata"])["vm_end"][
+        "final_save"
+    ]
     assert mark["retirement"] == str(token)
     assert {
         key: mark[key] for key in ("provision_generation", "vm_uid", "pvc_uid")
@@ -545,6 +586,116 @@ async def test_a_session_that_was_resumed_is_not_deleted_afterwards(db, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["person", "detector"])
+async def test_a_resume_right_before_the_accepted_delete_wins(db, monkeypatch, who):
+    """After the last look at the row, and before the Delete begins."""
+    session = await _held(db, monkeypatch, "says_no")
+    assert await session.flow() == ENDING
+    await session.time_passes()
+    begins, resumed = db.begin_pinned_thread_retirement, []
+
+    async def comes_late(*args, permanent, **kwargs):
+        if permanent and not resumed:
+            resumed.append(await db.resume_thread(session.owner))
+        return await begins(*args, permanent=permanent, **kwargs)
+
+    monkeypatch.setattr(db, "begin_pinned_thread_retirement", comes_late)
+    if who == "person":
+        with pytest.raises(HTTPException) as answer:
+            await session.flow()
+        assert answer.value.status_code == 409
+    else:
+        assert await session.ends_once() == ENDED
+        await session.detector_passes()
+
+    assert resumed == [True]
+    after = await db.get_thread(session.owner)
+    assert after["status"] not in ("ended", "ending")
+    assert after["runtime_retirement_token"] is None
+    await session.detector_passes(2)
+    assert await db.get_thread(session.owner) is not None
+
+
+async def _held_sleep(db, monkeypatch):
+    """The server puts the Session to sleep, and the VM cannot be saved."""
+    session = await _ending(db, monkeypatch)
+    _breaks(session, "says_no")
+    assert await session.ends_once(**SLEEP) == STILL_GOING
+    assert session.vm_there
+    return session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["person", "detector", "after_a_crash"])
+async def test_a_delete_gets_through_a_held_sleep(db, monkeypatch, who):
+    session = await _held_sleep(db, monkeypatch)
+    begins = db.begin_pinned_thread_retirement
+
+    async def dies(*args, permanent, **kwargs):
+        if permanent:
+            raise asyncio.CancelledError
+        return await begins(*args, permanent=permanent, **kwargs)
+
+    assert await session.flow() == ENDING
+    if who == "person":
+        for _ in range(4):
+            await session.time_passes()
+            if await session.flow() == DELETED:
+                break
+    else:
+        if who == "after_a_crash":
+            await session.time_passes()
+            with monkeypatch.context() as once:
+                once.setattr(db, "begin_pinned_thread_retirement", dies)
+                with pytest.raises(asyncio.CancelledError):
+                    await session.flow()
+            assert (await db.get_thread(session.owner))["status"] == "suspended"
+        await session.detector_passes(4)
+
+    assert await db.get_thread(session.owner) is None
+    assert not session.vm_there and session.disk_uid is None
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_was_woken_is_not_deleted_afterwards(db, monkeypatch):
+    """It slept, its accepted Delete never began, and it is ended later on."""
+    session = await _held_sleep(db, monkeypatch)
+    assert await session.flow() == ENDING
+    await session.time_passes()
+    assert await session.ends_once(**SLEEP) == ASLEEP
+    await db.execute(
+        "UPDATE threads SET status='created' WHERE id=$1", UUID(session.owner)
+    )
+
+    await session.detector_passes(2)
+    assert await session.ends_once() == ENDED
+    await session.detector_passes(2)
+
+    assert (await db.get_thread(session.owner))["status"] == "ended"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["person", "account"])
+async def test_an_end_gets_through_a_held_sleep(db, monkeypatch, who):
+    """A person's waits for the save too, and is told so. An account does not wait."""
+    how = {"ahead_of_permanent_delete": True} if who == "account" else {}
+    session = await _held_sleep(db, monkeypatch)
+    if who == "person":
+        assert await session.ends_once() == STILL_GOING
+        assert session.vm_there
+        session.store.works = True
+        await session.the_pause_is_over()
+
+    for _ in range(4):
+        await session.time_passes()
+        if await session.ends_once(**how) == ENDED:
+            break
+
+    assert (await db.get_thread(session.owner))["status"] == "ended"
+    assert not session.vm_there and session.disk_uid is None
+
+
+@pytest.mark.asyncio
 async def test_the_delete_takes_the_archive_of_the_end(db, monkeypatch):
     session = await _ending(db, monkeypatch)
     await session.ends_at_last()
@@ -590,7 +741,7 @@ async def test_what_the_page_shows_of_a_held_end(db, monkeypatch):
 
     before = await shown()
     vm = before["metadata"]["vm"]
-    assert not {"held_end", "final_save", "files_given_up"} & set(vm)
+    assert vm and "vm_end" not in before["metadata"]
     assert before["runtime_retirement_pending"] is True
     assert before["retirement_permanent"] is False
     with pytest.raises(HTTPException) as answer:
@@ -643,16 +794,18 @@ async def test_a_silent_vm_holds_the_end(db, monkeypatch, caplog, store):
 async def test_a_used_vm_that_is_silent_does_not_hold_an_end_without_a_store(
     db, monkeypatch, caplog, who
 ):
-    """Nothing can ever be saved, so it is stopped from outside. The End is done once
-    its node has said that nothing of it runs."""
+    """Nothing can ever be saved, so it is stopped from outside, once its guest was
+    silent for some minutes: its node may be back in a moment. The End is done when
+    that node has said that nothing of it runs."""
     session = await _ending(db, monkeypatch)
+    vm = await session.record()
     session.has_a_store(None)
     session.the_guest(answers=False)
     caplog.clear()
 
-    for _ in range(2):
+    for _ in range(3):
         assert await session.ends_once() == STILL_GOING
-        assert (await db.get_thread(session.owner))["status"] != "ended"
+        assert session.vm_there and session.disk_uid == vm["rootdisk_pvc_uid"]
     if who == "person":
         await session.ends_at_last(6)
     else:
@@ -666,13 +819,111 @@ async def test_a_used_vm_that_is_silent_does_not_hold_an_end_without_a_store(
 
 
 @pytest.mark.asyncio
-async def test_a_used_vm_that_is_silent_holds_the_end_with_a_store(db, monkeypatch):
+@pytest.mark.parametrize("who", ["person", "server"])
+async def test_a_guest_that_is_silent_after_its_save_does_not_hold_the_end(
+    db, monkeypatch, who
+):
+    """Its files are in the store, whoever ended the Session."""
+    session = await _ending(db, monkeypatch)
+    saves = session.store.capture_vm_snapshot
+
+    async def falls_silent(**kwargs):
+        saved = await saves(**kwargs)
+        session.the_guest(answers=False)
+        return saved
+
+    monkeypatch.setattr(session.store, "capture_vm_snapshot", falls_silent)
+    assert await session.ends_once(by_a_person=who == "person") == STILL_GOING
+    # Noted before the delete, so nobody takes the disk for one that was kept.
+    assert not session.vm_there
+    assert await session.provisioner.rootdisk_went_with_vm("thread", session.owner)
+    await session.time_passes()
+    await session.detector_passes(4)
+
+    assert (await db.get_thread(session.owner))["status"] == "ended"
+    assert not session.vm_there and session.disk_uid is None
+    assert len(session.store.saves) == 1 and session.store.deleted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silence", ["over", "with_a_gap", "refuses"])
+async def test_a_guest_that_is_silent_for_a_moment_costs_nobody_a_disk(
+    db, monkeypatch, silence
+):
+    session = await _ending(db, monkeypatch)
+    vm = await session.record()
+    session.has_a_store(None)
+    session.the_guest(answers=False)
+    assert await session.ends_once() == STILL_GOING
+
+    if silence == "over":
+        session.the_guest(answers=True)
+        await session.time_passes()
+        await session.ends_at_last()
+        return
+    await session.time_passes()
+    if silence == "refuses":
+        # It answers, and its processes do not stop. So it is no silent one.
+        Default.the_guest(session, answers=False)
+    else:
+        # Nobody has looked for longer than the gap: it may have answered meanwhile.
+        await session.writes_into("silent", last=time.time() - 200)
+    assert await session.ends_once() == STILL_GOING
+    assert session.vm_there and session.disk_uid == vm["rootdisk_pvc_uid"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["end", "delete"])
+async def test_only_a_person_gives_the_files_of_a_silent_vm_up(db, monkeypatch, then):
+    """An End that the server began, or that an older server has left open. It waits
+    for the guest, and a person can still end the Session, or delete it."""
+    session = await _ending(db, monkeypatch)
+    vm = await session.record()
+    session.has_a_store(None)
+    session.the_guest(answers=False)
+
+    assert await session.ends_once(by_a_person=False) == STILL_GOING
+    await session.time_passes()
+    await session.detector_passes(4)
+    assert session.vm_there and session.disk_uid == vm["rootdisk_pvc_uid"]
+    assert (await db.get_thread(session.owner))["status"] != "ended"
+
+    if then == "delete":
+        assert await session.flow() == ENDING
+        # The machine is still there; it is gone; it was gone for long enough. The
+        # Delete does not wait once more after that.
+        await session.detector_passes(3)
+        assert await db.get_thread(session.owner) is None
+        return
+    # The detector may hold the lock just when the person asks.
+    async with db.thread_advisory_lock(session.owner) as held:
+        assert held
+        assert (await session.ends_once())["status"] == "ending"
+    assert session.vm_there
+    await session.detector_passes()
+    assert session.vm_there
+    await session.detector_passes(4)
+    assert (await db.get_thread(session.owner))["status"] == "ended"
+    assert not session.vm_there and session.disk_uid is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", ["fails", "is_down"])
+async def test_a_used_vm_that_is_silent_holds_the_end_with_a_store(
+    db, monkeypatch, store
+):
+    """Also with one that does not answer at all: it is configured."""
     session = await _ending(db, monkeypatch)
     vm = await session.record()
     session.the_guest(answers=False)
     session.store.works = False
+    if store == "is_down":
+        session.store.is_available, session.store.needs_reprobe = False, True
 
-    assert await session.ends_once() == STILL_GOING
+    for _ in range(3):
+        assert await session.ends_once() == STILL_GOING
+        await session.time_passes()
+        await session.the_pause_is_over()
     await session.is_held(vm)
 
 

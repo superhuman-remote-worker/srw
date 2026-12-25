@@ -101,11 +101,9 @@ def _end_marker_app(
     calls: list[tuple] = []
     store = _MarkerStore(calls, fail=fail)
 
-    async def end(thread_id, thread, *, permanent, force):
+    async def end(thread_id, thread, **options):
         calls.append(("end", thread_id))
-        return await end_thread_flow(
-            thread_id, thread, permanent=permanent, force=force
-        )
+        return await end_thread_flow(thread_id, thread, **options)
 
     app = FastAPI()
     app.include_router(routes.router)
@@ -143,7 +141,10 @@ def test_the_owners_end_is_marked_before_the_retirement_and_a_delete_is_not() ->
         client.delete("/api/persistent/threads/t2", params={"permanent": True})
         assert calls == [("end", "t2")]
 
-    assert flow.await_args_list[0].kwargs == {"permanent": False, "force": False}
+    assert [call.kwargs for call in flow.await_args_list] == [
+        {"permanent": False, "force": False, "by_a_person": True},
+        {"permanent": True, "force": False},
+    ]
 
 
 _TURN_IN_FLIGHT = {
@@ -211,7 +212,7 @@ def test_a_refused_end_never_takes_back_a_later_ends_marker() -> None:
     value, so the later End's marker stays."""
     app_holder: dict[str, _MarkerStore] = {}
 
-    async def refused_after_a_later_end(thread_id, thread, *, permanent, force):
+    async def refused_after_a_later_end(thread_id, thread, **_options):
         await app_holder["store"].mark_thread_ended_by_user(thread_id)
         raise HTTPException(status_code=409, detail=_TURN_IN_FLIGHT)
 

@@ -127,6 +127,7 @@ async def end_thread(
             thread,
             permanent=permanent,
             force=force,
+            **({} if permanent else {"by_a_person": True}),
         )
     except HTTPException as exc:
         if marker is not None and _refused_before_start(exc):

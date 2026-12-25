@@ -29,8 +29,7 @@ from fastapi import HTTPException
 
 from orchestrator.services.session_vm_final_save import (
     SessionVMSaveDue,
-    delete_goes_on,
-    sessions_to_delete,
+    accepted_deletes,
 )
 from orchestrator.services.session_wake import (
     kick_event_drain as _kick_officer_event_drain,
@@ -668,7 +667,7 @@ class _StatelessEndSnapshots:
 
 
 class _VMEnds:
-    """Goes on with the open Ends of Sessions whose VM takes its disk along.
+    """Goes on with the open Ends and sleeps of Sessions whose VM goes.
 
     One that saves the files runs beside the sweeps, so that they go on. One that is
     held is no failure of this pass: its own WARNING has said what is wrong."""
@@ -689,7 +688,7 @@ class _VMEnds:
                 return False
         return (
             isinstance(context, Mapping)
-            and context.get("settle_status") == "ended"
+            and context.get("settle_status") in {"ended", "suspended"}
             and bool(context.get("vm"))
             and not candidate.get("runtime_retirement_permanent")
         )
@@ -736,9 +735,10 @@ async def _finish_accepted_deletes(
     *, dependencies: StaleAgentDetectorDependencies
 ) -> None:
     """A person deleted a Session over its open End, and that End is done now."""
-    for thread_id in await sessions_to_delete(dependencies.store):
+    for accepted in await accepted_deletes(dependencies.store):
+        thread_id = accepted.pop("id")
         thread = await dependencies.store.get_thread(thread_id)
-        if not delete_goes_on(thread):
+        if thread is None:
             continue
         try:
             await dependencies.thread_retirement_operations().end_thread_flow(
@@ -748,6 +748,8 @@ async def _finish_accepted_deletes(
                 force=True,
                 # The person has had the answer: a refusal would have no reader.
                 leave_another_claim=True,
+                # A Resume since then has made a Session that nobody deleted.
+                **accepted,
             )
         except HTTPException as exc:
             logger.info("Delete of session %s goes on later: %s", thread_id, exc.detail)

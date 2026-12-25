@@ -39,12 +39,7 @@ from orchestrator.services.session_workspace_view import (
     projected_idle_release,
     session_container_lifecycle,
 )
-from orchestrator.services.job_vm_final_save import FINAL_SAVE_KEY
-from orchestrator.services.session_vm_final_save import (
-    FILES_GIVEN_UP_KEY,
-    HELD_END_KEY,
-    delete_goes_on,
-)
+from orchestrator.services.session_vm_final_save import VM_END_KEY, delete_goes_on
 from orchestrator.services.vm_rootdisk_use import (
     KEPT_DISK_NOT_THERE_KEY,
     ROOTDISK_FOUND_KEY,
@@ -138,7 +133,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
             md = {}
     if not isinstance(md, dict):
         md = {}
-    if isinstance(md.get("vm"), dict) and delete_goes_on({**thread, "metadata": md}):
+    if delete_goes_on({**thread, "metadata": md}):
         # A person has deleted it while its End waited for its VM.
         retirement_pending = retirement_permanent = True
         retirement_disposition = "ended"
@@ -162,6 +157,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     if "config_override" in md:
         md["config_override"] = redact_config_override(md["config_override"])
     md.pop("_workspace_binding", None)
+    md.pop(VM_END_KEY, None)
     md.pop("_stateless_workspace_process_zero_observation", None)
     # The agent's pending memory set (append-only context injection WP4):
     # internal turn-to-turn state of up to 32 KiB, never an owner field.
@@ -220,9 +216,6 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         REPLACED_VM_KEY,
         ROOTDISK_FOUND_KEY,
         KEPT_DISK_NOT_THERE_KEY,
-        FINAL_SAVE_KEY,
-        HELD_END_KEY,
-        FILES_GIVEN_UP_KEY,
     )
     vm = md.get("vm")
     if isinstance(vm, dict) and any(key in vm for key in internal_vm_keys):

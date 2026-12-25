@@ -85,8 +85,11 @@ from orchestrator.services.job_delete_check import (
 )
 from orchestrator.services.session_vm_final_save import (
     SessionVMSaveDue,
+    a_person_ends_it,
     delete_the_archive_of_the_end,
+    accepted_deletes,
     give_the_files_up,
+    held_as,
     held_end,
     why_it_is_held,
 )
@@ -2245,6 +2248,7 @@ async def end_thread_flow(
     require_physical_agent_stop: bool = False,
     ahead_of_permanent_delete: bool = False,
     leave_another_claim: bool = False,
+    by_a_person: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> dict[str, Any]:
     """Join an active Session creator before admitting a fresh physical End.
@@ -2256,6 +2260,8 @@ async def end_thread_flow(
     (account retirement, the detector's retry of one that has begun): a volume
     claim that has the Session's name but is not its own does not stop it. The
     claim stays either way.
+    ``by_a_person`` is for the End that its owner asks for, now or once more while it
+    is open (:func:`session_vm_final_save.how_it_may_stop`).
     """
     options = dict(
         permanent=permanent,
@@ -2276,6 +2282,7 @@ async def end_thread_flow(
         require_physical_agent_stop=require_physical_agent_stop,
         ahead_of_permanent_delete=ahead_of_permanent_delete,
         leave_another_claim=leave_another_claim,
+        by_a_person=by_a_person,
         dependencies=dependencies,
     )
     store = dependencies.store
@@ -2387,6 +2394,7 @@ async def _end_thread_flow_owned(
     require_physical_agent_stop: bool = False,
     ahead_of_permanent_delete: bool = False,
     leave_another_claim: bool = False,
+    by_a_person: bool = False,
     dependencies: ThreadRetirementDependencies,
     _workspace_lock_held: bool = False,
 ) -> dict[str, Any]:
@@ -2490,10 +2498,11 @@ async def _end_thread_flow_owned(
         )
     if permanent and not stateless:
         held = await postgres_db.get_thread(thread_id)
-        if token := held_end(held):
-            # What an End has begun cannot become a Delete. So that End is finished
-            # first, without a save. The detector goes on with both.
-            await give_the_files_up(postgres_db, held, token, then_delete=True)
+        if (token := held_end(held)) and await give_the_files_up(
+            postgres_db, held, token, then_delete=True
+        ):
+            # What an End or a sleep has begun cannot become a Delete. So that is
+            # finished first, without a save. The detector goes on with both.
             ended: dict[str, Any] = {}
             try:
                 ended = await _end_thread_flow_owned(
@@ -2501,18 +2510,55 @@ async def _end_thread_flow_owned(
                     held,
                     permanent=False,
                     force=True,
+                    settle_status=str(held_as(held)),
                     dependencies=dependencies,
                     _workspace_lock_held=_workspace_lock_held,
                 )
             except HTTPException as exc:
                 if exc.status_code != 503:
                     raise
-            if ended.get("status") != "ended":
+            if ended.get("status") != held_as(held):
                 return {
                     "status": "ending",
                     "retirement_disposition": "ended",
                     "retirement_permanent": True,
                 }
+            thread = await postgres_db.get_thread(thread_id)
+            if thread is None:
+                return {"status": "deleted"}
+            initial_status = thread.get("status")
+            # The Delete is for that Session. A Resume has made another one.
+            accepted = await accepted_deletes(postgres_db, thread_id)
+            if not accepted:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "pinned_runtime_identity_mismatch"},
+                )
+            expected_runtime_generation = accepted[0]["expected_runtime_generation"]
+            expected_agent_id = accepted[0]["expected_agent_id"]
+            expected_attach_token = accepted[0]["expected_attach_token"]
+    if (
+        (by_a_person or ahead_of_permanent_delete)
+        and settle_status == "ended"
+        and not stateless
+    ):
+        held = await postgres_db.get_thread(thread_id)
+        if held_as(held) == "suspended":
+            # A sleep that is held at its VM comes first. Whoever asks for the End is
+            # told what it waits for, and may let that VM go as at an End.
+            asleep = await _end_thread_flow_owned(
+                thread_id,
+                held,
+                permanent=False,
+                force=True,
+                settle_status="suspended",
+                ahead_of_permanent_delete=ahead_of_permanent_delete,
+                by_a_person=by_a_person,
+                dependencies=dependencies,
+                _workspace_lock_held=_workspace_lock_held,
+            )
+            if asleep.get("status") != "suspended":
+                return asleep
             thread = await postgres_db.get_thread(thread_id) or thread
             initial_status = thread.get("status")
     if (
@@ -2809,6 +2855,9 @@ async def _end_thread_flow_owned(
             )
         require_physical_agent_stop = idle_stop is not None
         already_authorized = retirement.get("authorized_at") is not None
+        if by_a_person and thread_metadata_object(thread).get("vm"):
+            # Before the lock: the detector may be at work on this End just now.
+            await a_person_ends_it(postgres_db, thread_id, str(retirement["token"]))
 
         async def _abort_hidden_preflight() -> str:
             """Resolve this request's pre-authorization marker exactly.

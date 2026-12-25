@@ -1807,11 +1807,9 @@ async def _session_time_passes(db, thread, seconds):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("machine", ["off", "unreachable", "node_removed"])
 @pytest.mark.parametrize("permanent", [False, True])
-@pytest.mark.parametrize(
-    "owns_disk,has_store", [(False, False), (True, False), (True, True)]
-)
+@pytest.mark.parametrize("owns_disk", [False, True])
 async def test_the_end_of_a_pinned_session_gets_through(
-    db, monkeypatch, permanent, machine, owns_disk, has_store
+    db, monkeypatch, permanent, machine, owns_disk
 ):
     from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 
@@ -1827,7 +1825,6 @@ async def test_the_end_of_a_pinned_session_gets_through(
     controller.vmi_present = machine != "off"
     controller.removed = {"node-a"} if machine == "node_removed" else set()
     controller.owns_disk = owns_disk
-    controller._snapshot_service = SimpleNamespace(is_available=has_store)
     retirement = await db.begin_pinned_thread_retirement(
         str(thread), permanent=permanent
     )
@@ -1850,24 +1847,24 @@ async def test_the_end_of_a_pinned_session_gets_through(
     )
 
     for _ in range(3):
-        with pytest.raises(RuntimeError, match="cleanup is retryable|still ending"):
+        with pytest.raises(RuntimeError, match="exact VM cleanup is retryable"):
             await operations.cleanup_pinned_thread_retirement(
                 retirement, cleanup_agent_pod=False
             )
-    if not permanent and (has_store or machine != "off" and not owns_disk):
-        # A soft End waits for the guest, or for the save of a disk that would go.
-        assert controller.deletes == [] and controller.disk_present
+    at_once = permanent and owns_disk
+    assert controller.disk_present is not at_once
+    if not permanent and (machine != "off" or owns_disk):
+        # A soft End waits for the guest, as before, and never takes a disk.
+        assert controller.deletes == []
         return
-    # Without a store nothing can ever be saved, so a soft End does not wait for it.
-    assert controller.disk_present is not owns_disk
-    assert controller.deletes == [{"purge_disk": permanent and owns_disk}]
+    assert controller.deletes == [{"purge_disk": at_once}]
     assert not await _receipt(db, thread, identity, "thread")
 
     await _session_time_passes(db, thread, STOP_WITHOUT_GUEST_SETTLE_S)
     await operations.cleanup_pinned_thread_retirement(
         retirement, cleanup_agent_pod=False
     )
-    assert controller.disk_present is not (permanent or owns_disk)
+    assert controller.disk_present is not permanent
     assert controller.deletes[1:] == [{"purge_disk": True}] * (
         permanent and not owns_disk
     )
