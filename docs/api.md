@@ -1014,10 +1014,11 @@ Submitting identical text from the same person for the same outbound message
 is idempotent, including after the follow-up job ends. A new outbound message
 permits that answer again. Email Message-IDs are also deduplicated. The email
 claim, message log and pending reference commit together; the follow-up job
-and removal of its references commit together. Inbox answers are instructions
-from an authenticated person. A matching email From address proves no such
-authentication, so email answers stay external data in the kickoff. Other
-jobs and standing officer thread routes retain their existing reply behavior.
+and removal of its references commit together. The kickoff names the source of
+each answer: a signed-in person, or the user by email. A matching From address
+does not prove the sender, so for an answer by email the worker is told to ask
+for a confirmation in the app before anything that costs money or cannot be
+undone. Other jobs and standing officer thread routes retain their existing reply behavior.
 
 ## Your legion
 

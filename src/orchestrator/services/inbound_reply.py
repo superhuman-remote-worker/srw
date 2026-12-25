@@ -288,8 +288,9 @@ async def route_inbound_reply(
                     routing_generation=generation,
                 )
                 return "recorded_unverified_sender", sequence
-            # From-address matching is not authentication. Keep mail in the
-            # external-data lane, even when it names the owner's address.
+            # The private reply address and the owner's address make it the
+            # owner's answer. Neither proves the sender, so the worker is told
+            # that it came by email.
             source = "email"
         before = job.get("context") or {}
         if isinstance(before, str):

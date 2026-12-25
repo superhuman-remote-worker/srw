@@ -277,9 +277,10 @@ limit keeps answers waiting. Answers queued during a job carry over if the
 job ends before reading them. The Officers tab shows these as a waiting run.
 An outside request for a run keeps its own place and prompt.
 
-Inbox answers come from the signed-in person. Email checks the owner's From
-address but does not authenticate the sender. The officer receives email
-answers as external data, without the authority of a signed-in instruction.
+An answer by email counts when it comes from the owner's address to the reply
+address of that message. A sender address can be forged, so the officer asks
+for a confirmation in the app before anything that costs money or cannot be
+undone.
 
 Open **Officers** in the project to see both automations, hold or release
 them, run the worker as it is set up (**Run now**) or open **Talk**. A one-off

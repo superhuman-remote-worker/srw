@@ -69,9 +69,10 @@ An answer to an officer's message can start another worker job after its
 previous job ends. Answers queued during a job carry over if it ends before
 reading them. A hold or daily limit keeps them waiting. Several answers can
 share a job; the Officers tab shows a waiting run. An outside run request
-keeps its own prompt and runs separately. Inbox answers are instructions
-from the signed-in person. Email matches the owner's address but does not
-authenticate the sender, so the officer treats email answers as external data.
+keeps its own prompt and runs separately. An answer by email counts too, when
+it comes from the owner's address to the message's reply address. A sender
+address can be forged, so the officer asks for a confirmation in the app
+before anything that costs money or cannot be undone.
 
 ## What the schedule creates
 
