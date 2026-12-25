@@ -45,6 +45,7 @@ from shared.pinned_vm_creation_retirement import (
     REPLACED_VM_KEY,
     failed_vm_generation,
 )
+from shared.vm_resource_admission import ResourceAdmissionError
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,39 @@ DELETE_VM_LEFT_SQL = f"""(jobs.execution_lane='stateless'
           AND a.completed_at IS NULL
           AND a.admitted_at<clock_timestamp()-interval '5 minutes')
     AND NOT {JOB_WITHOUT_CHARGE_SQL})"""
+
+#: The creation ``r`` can still end as "it was never asked for" once its Job is
+#: cancelled. It is what ``job_vm_creation_never_issued_source`` wants, as far as
+#: neither a Cancel nor the pass over the waiting creations changes it: the Job has
+#: never run, and its VM only waited for room. ``$3``: the policy of the room
+#: admission that is on. Without it that pass takes nobody out of the queue.
+_CAN_BE_GIVEN_UP_SQL = """(r.origin='initial' AND r.expected_pvc_uid IS NULL
+    AND r.creation_admission_id IS NULL
+    AND r.controller_configuration->'version'='3'::jsonb
+    AND NOT EXISTS(SELECT 1 FROM vm_creation_effects e
+        WHERE e.request_id=r.request_id)
+    AND NOT EXISTS(SELECT 1 FROM vm_resource_reservations v
+        WHERE v.request_id=r.request_id)
+    AND EXISTS(SELECT 1 FROM vm_resource_waiters w WHERE w.request_id=r.request_id
+        AND (w.state='cancelled' AND w.reason='job_cancelled'
+          OR w.state IN ('waiting','nonfit','parked')
+          AND EXISTS(SELECT 1 FROM vm_resource_admission_policy p
+            WHERE p.cluster_id=w.cluster_id AND p.mode IN ('enforce','drain')
+              AND p.policy_digest=$3 AND p.policy_digest=
+                r.controller_configuration#>>'{resource_admission,policy_digest}')))
+    AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=r.job_id
+        AND COALESCE(j.context->'workspace_container','null'::jsonb)='null'::jsonb
+        AND COALESCE(j.context->'ide_session','null'::jsonb)='null'::jsonb
+        AND (j.repo_name IS NULL
+          OR job_vm_repository_pair_evidence(j.id) IS NOT NULL))
+    AND NOT EXISTS(SELECT 1 FROM worker_batch_attempts b WHERE b.job_id=r.job_id
+        AND (b.bundle_authorized_at IS NOT NULL OR b.authority_digest IS NOT NULL))
+    AND NOT EXISTS(SELECT 1 FROM srw_execution_attempts x
+        WHERE x.execution_id=r.execution_id)
+    AND NOT EXISTS(SELECT 1 FROM srw_workspace_instances i
+        WHERE i.owner_id=r.job_id OR i.execution_id=r.execution_id)
+    AND job_vm_creation_never_issued_predecessors(
+        r.job_id,r.provision_generation::text))"""
 
 
 class JobDeleteRefused(RuntimeError):
@@ -96,9 +130,9 @@ def vm_in_use(why: str) -> JobDeleteRefused:
     logger.info("The VM of a job that is deleted is still in use: %s", why)
     return JobDeleteRefused(
         "vm_in_use",
-        "The job was not deleted: its VM is still in use, or is being cleaned up. "
-        "Close the editor and other access to it, then delete the job again in a "
-        "minute.",
+        "The job was not deleted: its VM is being made, is still in use, or is being "
+        "cleaned up. Close the editor and other access to it, then delete the job "
+        "again in a minute.",
         status=503,
     )
 
@@ -243,10 +277,14 @@ async def refuse_a_delete_that_cannot_finish(
         and job["status"] not in _ENDED_JOB_STATUSES | WAITING_JOB_STATUSES
     ):
         raise job_running()
-    if used := await _who_works_in_the_vm(conn, owner, job):
-        raise recovery_is_paused() if used == "paused recovery" else vm_in_use(used)
+    used = await _who_works_in_the_vm(conn, owner, job)
+    if used and used != "paused recovery":
+        raise vm_in_use(used)
     if charged:
         await _with_a_charge(conn, owner, job, vm_gone=vm_gone)
+    if used:
+        # Last, so that the way out it names does not end in one of those above.
+        raise recovery_is_paused()
     if await _falls_asleep_or_wakes(conn, owner):
         raise vm_in_use("sleep")
 
@@ -335,11 +373,15 @@ async def _with_a_charge(
         "AND a.outcome='completed') AS disk_purged,"
         "r.observed_vm_uid IS NOT NULL AND NOT EXISTS("
         "SELECT 1 FROM vm_resource_reservations v WHERE v.request_id=r.request_id) "
-        "AS without_charge "
+        "AS without_charge,"
+        "r.resolved_at IS NULL AND EXISTS(SELECT 1 FROM vm_resource_reservations v "
+        "WHERE v.request_id=r.request_id AND v.state<>'released') AS has_room,"
+        f"{_CAN_BE_GIVEN_UP_SQL} AS can_be_given_up "
         "FROM vm_creation_retries r WHERE r.owner_kind='job' AND r.job_id=$1 "
         "ORDER BY r.created_at,r.request_id",
         owner,
         list(keeps),
+        _room_admission(),
     )
     if any(row["keep_accepted"] is False for row in made):
         # Also of a retained Resume, whose proofs are not asked for below.
@@ -359,7 +401,8 @@ async def _with_a_charge(
     }
     asleep = vm.get("status") in ("deleted", "suspended")
     kept = asleep and vm.get("rootdisk") == "kept"
-    cancels = shared_pool and status not in _ENDED_JOB_STATUSES
+    ended = status in _ENDED_JOB_STATUSES
+    cancels = shared_pool and not ended
     cancelled = cancels or (shared_pool and status == "cancelled")
     if not vm_gone:
         if (kept or cancels) and cleans_up & {
@@ -374,6 +417,8 @@ async def _with_a_charge(
         if "_vm_job_retained_resume" in context:
             # Its proofs come with its own purge (vm_job_retained_resume).
             return
+        if "controller_vm_create" in cleans_up:
+            raise vm_in_use("its VM is being made")
     purge_comes = (
         not vm_gone
         and vm.get("status") == "deleted"
@@ -384,10 +429,13 @@ async def _with_a_charge(
             if row["generation"] == now
         )
     )
-    # A cancelled Job of the shared pool can say that it never asked for its VM.
-    held_first_vm = vm_was_never_sent_for(vm) and not cancelled
+    first_vm = vm_was_never_sent_for(vm)
     for row in made:
         current = row["generation"] == now
+        if first_vm and current and row["has_room"] and not (vm_gone or ended):
+            raise vm_in_use("its VM is made next")
+        # A cancelled Job of the shared pool can say that it never asked for its VM.
+        held_first_vm = first_vm and not (cancelled and row["can_be_given_up"])
         if purge_comes and (current or row["keep_accepted"]):
             continue
         if current and not (kept or vm_gone or row["without_charge"] or held_first_vm):
@@ -423,6 +471,19 @@ async def _with_a_charge(
             raise vm_needs_an_update()
         if cancels:
             raise cancel_it_first()
+
+
+def _room_admission() -> str | None:
+    """The policy of the room admission that is on. None: it is off or not valid."""
+    from orchestrator.services.vm_resource_job_runtime import (
+        configured_enforcement_policy,
+    )
+
+    try:
+        policy = configured_enforcement_policy()
+    except ResourceAdmissionError:
+        return None
+    return None if policy is None else policy.policy_digest
 
 
 async def _has_its_proof(conn: Any, request_id: UUID) -> bool:
