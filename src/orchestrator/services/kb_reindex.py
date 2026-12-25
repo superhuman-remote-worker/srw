@@ -42,7 +42,7 @@ from shared.runtime.knowledge.chunker import (
     chunk_note,
     embedding_version_for_service,
 )
-from shared.runtime.knowledge.note_header import header_json, split_note
+from shared.runtime.knowledge.note_header import body_line, header_json, split_note
 
 # _internal_link_targets is the same body-markdown link parser the dead-link lint
 # rule uses (external URLs / anchors / images excluded, `.md` basename returned) —
@@ -549,6 +549,7 @@ async def index_single_note(
     movable_paths: Optional[List[str]] = None,
     retrieval_messages: Optional[List[str]] = None,
     job_id: Optional[uuid.UUID] = None,
+    changed_at: Optional[datetime] = None,
     keep_vectors: bool = True,
 ) -> NoteIndexOutcome:
     """Store ONE note in the disposable index: its text, words and links.
@@ -574,6 +575,9 @@ async def index_single_note(
     for ``knowledge_index.job_id``, the provenance behind
     ``kb_list(job_id=...)``, and the file cannot carry it either. The sweep
     passes ``None`` because it re-indexes notes it did not write.
+
+    ``changed_at`` is when the file changed. A write knows it; the sweep reads
+    it from Git afterwards (:func:`_date_changes`).
 
     Raises ``NoteIndexError`` for a genuine failure; returns a ``malformed``
     outcome for unparseable frontmatter, which is not an error here.
@@ -608,6 +612,8 @@ async def index_single_note(
             movable_paths=movable_paths,
             retrieval_messages=retrieval_messages,
             job_id=job_id,
+            body_line=body_line(text),
+            changed_at=changed_at,
             keep_vectors=keep_vectors,
         )
     except Exception as exc:
@@ -1147,6 +1153,7 @@ async def _reindex_kb_unlocked(
         and wm.pipeline_version == current_version
         and headers_read
         and not force_full
+        and not await store.has_notes_without_change_date(kb_id)
     ):
         await _set_reindex_status(
             store,
@@ -1258,7 +1265,8 @@ async def _read_indexed_headers(
 
     ``knowledge_index.properties`` came later than most rows, and only the file
     has a header in full. So every file is read once and parsed: its
-    properties, title, derived type, and a date the row lacks. Nothing is
+    properties, title, derived type, where its text begins, and a date the row
+    lacks. Nothing is
     embedded, except for the rare file whose header earlier versions did not
     recognise (Windows line ends, a byte order mark): there the header stands
     in the indexed text, and the note is indexed again. The notes this run has
@@ -1314,7 +1322,14 @@ async def _read_indexed_headers(
             continue
         fields = await asyncio.to_thread(read_header, path, text)
         if fields is not None:
-            batch.append({**fields, "path": path, "blob_sha": sha})
+            batch.append(
+                {
+                    **fields,
+                    "path": path,
+                    "blob_sha": sha,
+                    "body_line": body_line(text),
+                }
+            )
         if len(batch) >= _HEADER_BATCH:
             await store_batch()
     await store_batch()
@@ -1338,6 +1353,30 @@ async def _read_indexed_headers(
             sum(derived.values()),
             ", ".join(f"{name} {n}" for name, n in derived.most_common()) or "none",
         )
+
+
+async def _date_changes(
+    *, snapshot: Any, store: Any, kb_id: uuid.UUID, changed: Set[str]
+) -> None:
+    """Note down when each file last changed, for the notes that lack it.
+
+    A file that is another one than the index held (``changed``) gets the time
+    of its commit. For a note SRW sees for the first time the date in its
+    header comes first: after an import every file has the same commit. What
+    neither knows is dated by when SRW saw it.
+    """
+    undated = await store.list_notes_without_change_date(kb_id)
+    ask = {p for p, (header, _) in undated.items() if p in changed or header is None}
+    look_up = getattr(snapshot, "last_changes", None)
+    committed = await look_up(ask) if ask and look_up is not None else {}
+    dates = {}
+    for path, (header, indexed_at) in undated.items():
+        first, second = committed.get(path), header
+        if path not in changed:
+            first, second = second, first
+        dates[path] = first or second or indexed_at
+    if dates:
+        await store.store_change_dates(kb_id, dates)
 
 
 async def _reindex_snapshot(
@@ -1412,6 +1451,7 @@ async def _reindex_snapshot(
     upserted = skipped = errors = moved = 0
     skipped_duplicates: List[Tuple[str, str, Optional[str]]] = []
     invalid_paths: List[str] = []
+    not_notes: List[Tuple[str, str, str]] = []
     note_errors: List[str] = []
     # The note id of every file in the tree, for the orphan pass below. An
     # indexed file's id is on its row; a file that is not indexed after this
@@ -1452,6 +1492,13 @@ async def _reindex_snapshot(
                 # sweep failure. Skip it, say so once, and let the KB reach ready.
                 holder = await _duplicate_holder_path(store, kb_id, err.note_id)
                 skipped_duplicates.append((err.note_id or "?", path, holder))
+                not_notes.append(
+                    (
+                        path,
+                        current_map[path],
+                        f"its id '{err.note_id}' belongs to {holder or 'another file'}",
+                    )
+                )
                 continue
             logger.warning("kb_reindex[%s]: error on %s: %s", kb_id, path, err.cause)
             errors += 1
@@ -1473,6 +1520,9 @@ async def _reindex_snapshot(
                 "kb_reindex[%s]: skipping %s: %s", kb_id, path, outcome.detail
             )
             invalid_paths.append(path)
+            not_notes.append(
+                (path, current_map[path], f"invalid header: {outcome.detail}")
+            )
             raw_id = _RAW_ID_RE.search(text)
             if raw_id:
                 file_ids.add(raw_id.group(1).strip().strip("\"'")[:_NOTE_ID_MAX])
@@ -1573,6 +1623,18 @@ async def _reindex_snapshot(
                 kb_id,
                 exc,
             )
+
+    # Neither may fail the reindex: what is missing is found by the next one.
+    try:
+        await store.replace_skipped_files(kb_id, not_notes)
+        await _date_changes(
+            snapshot=snapshot,
+            store=store,
+            kb_id=kb_id,
+            changed={p for p in indexed_now if indexed_map.get(p)},
+        )
+    except Exception as exc:
+        logger.warning("kb_reindex[%s]: dates not stored: %r", kb_id, exc)
 
     # Final progress reflects what durably landed this run so the bar doesn't
     # stall between the last throttled bump and completion (best-effort).

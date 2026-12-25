@@ -3301,15 +3301,6 @@ def create_kb_tools(
                     pattern,
                     regex=regex,
                     max_matches=max(1, min(int(max_matches), 500)),
-                    # Body-only, deliberately (final review, Important 1). The
-                    # store's title branch makes a title-only hit a *candidate*:
-                    # it counts toward `total` and occupies a LIMIT slot, but
-                    # `grep_notes` extracts lines from `content` alone, so it
-                    # renders nothing. Left on, kb_grep printed "No lines match"
-                    # for content that IS present and offered "raise
-                    # max_matches" for notes that can never render a line.
-                    # Titles are `kb_search(exact=)`'s job; grep is a body tool.
-                    include_titles=False,
                 )
             )
         except ValueError as e:

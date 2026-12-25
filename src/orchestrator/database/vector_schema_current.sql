@@ -163,6 +163,8 @@ CREATE TABLE public.knowledge_index (
     embed_attempts integer,
     embed_after timestamp with time zone,
     embed_error text,
+    changed_at timestamp with time zone,
+    body_line integer,
     CONSTRAINT knowledge_index_priority_valid CHECK (((priority >= 0) AND (priority <= 2))),
     CONSTRAINT valid_note_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'resolved'::character varying, 'superseded'::character varying, 'archived'::character varying])::text[]))),
     CONSTRAINT valid_note_type CHECK (((note_type)::text = ANY ((ARRAY['goal'::character varying, 'plan'::character varying, 'decision'::character varying, 'learning'::character varying, 'code'::character varying, 'source'::character varying, 'question'::character varying, 'state'::character varying, 'retrospective'::character varying, 'datasource'::character varying, 'feature'::character varying, 'issue'::character varying, 'idea'::character varying, 'charter'::character varying, 'report'::character varying])::text[])))
@@ -1029,6 +1031,19 @@ CREATE TABLE public.knowledge_note_revisions (
 
 
 --
+-- Name: knowledge_skipped_files; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_skipped_files (
+    kb_id uuid NOT NULL,
+    path text NOT NULL,
+    blob_sha text NOT NULL,
+    reason text NOT NULL,
+    skipped_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: memory_retrieval_messages; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1364,6 +1379,14 @@ ALTER TABLE ONLY public.knowledge_links
 
 ALTER TABLE ONLY public.knowledge_note_revisions
     ADD CONSTRAINT knowledge_note_revisions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: knowledge_skipped_files knowledge_skipped_files_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_skipped_files
+    ADD CONSTRAINT knowledge_skipped_files_pkey PRIMARY KEY (kb_id, path);
 
 
 --

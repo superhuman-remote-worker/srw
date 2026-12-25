@@ -1630,6 +1630,7 @@ class GiteaClient:
         page: int = 1,
         limit: int = 20,
         path: str | None = None,
+        files: bool = False,
     ) -> list[dict] | None:
         """List commits from a branch, tag, or SHA.
 
@@ -1639,9 +1640,11 @@ class GiteaClient:
             page: Page number (1-indexed)
             limit: Max commits per page
             path: Only the commits that changed this file
+            files: Also list the files each commit changed
 
         Returns:
-            List of commit dicts with sha, message, author, date, or None on failure.
+            List of commit dicts with sha, message, author, date, committed_at
+            (and files), or None on failure.
         """
         if not self._initialized:
             return None
@@ -1662,7 +1665,7 @@ class GiteaClient:
                     # only read sha, message, author, date.
                     "stat": "false",
                     "verification": "false",
-                    "files": "false",
+                    "files": "true" if files else "false",
                     **({"path": path} if path else {}),
                 },
             )
@@ -1682,6 +1685,14 @@ class GiteaClient:
                     "message": c.get("commit", {}).get("message", ""),
                     "author": c.get("commit", {}).get("author", {}).get("name", ""),
                     "date": c.get("commit", {}).get("author", {}).get("date", ""),
+                    "committed_at": c.get("commit", {})
+                    .get("committer", {})
+                    .get("date", ""),
+                    **(
+                        {"files": [f["filename"] for f in c.get("files") or []]}
+                        if files
+                        else {}
+                    ),
                 }
                 for c in commits
             ]

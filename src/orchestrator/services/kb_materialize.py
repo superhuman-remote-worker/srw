@@ -962,6 +962,7 @@ async def _index_note_inline(
                 expected=expected,
                 retrieval_messages=retrieval_messages,
                 job_id=writing_job,
+                changed_at=datetime.now(timezone.utc),
             )
             if outcome.status != "moved":
                 break

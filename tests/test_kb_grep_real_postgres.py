@@ -22,10 +22,11 @@ import asyncpg  # noqa: E402
 import pytest_asyncio  # noqa: E402
 
 from orchestrator.database.migrate import run_migrations  # noqa: E402
-from shared.runtime.services.knowledge_store import (  # noqa: E402
-    KnowledgeStore,
-    _grep_candidates_sql,
+from shared.runtime.services.knowledge_queries import (  # noqa: E402
+    NoteFilter,
+    line_search_sql,
 )
+from shared.runtime.services.knowledge_store import KnowledgeStore  # noqa: E402
 
 PG_IMAGE = "pgvector/pgvector:pg15"
 VECTOR_MIGRATIONS = (
@@ -172,11 +173,7 @@ async def test_regex_grep_and_cap(vector_pool):
 
 @pytest.mark.asyncio
 async def test_grep_notes_cap_across_multiple_notes_reports_full_count(vector_pool):
-    """Fix round 1, finding 4: the candidate fetch is `LIMIT`-ed to
-    `max_matches` notes (so a broad pattern can't pull every matching body
-    across the wire before the cap applies), but `matching_note_count` must
-    still report the true, uncapped candidate count — computed by a separate
-    `SELECT count(*)` over the same predicate."""
+    """The number of notes is the true one, however few lines are returned."""
     store = KnowledgeStore(db=vector_pool, embedding_service=None)
     kb = uuid.uuid4()
     for i in range(5):
@@ -189,12 +186,7 @@ async def test_grep_notes_cap_across_multiple_notes_reports_full_count(vector_po
 
 @pytest.mark.asyncio
 async def test_grep_notes_count_dedups_by_kb_and_note_not_note_id_alone(vector_pool):
-    """Fix round 2: note identity is per (project_id, note_id), not globally
-    unique, and grep_notes is routinely called across several kb_ids at once
-    (kb_grep fans out over every KB binding). _grep_count_sql's UNION must
-    dedup on (kb_id, note_id) like the candidate query does — deduping on
-    note_id alone would collapse two distinct notes in two different KBs
-    that happen to share a note_id into one, undercounting the total."""
+    """An id belongs to its knowledge base: two bases, two notes."""
     store = KnowledgeStore(db=vector_pool, embedding_service=None)
     kb_a = uuid.uuid4()
     kb_b = uuid.uuid4()
@@ -210,17 +202,16 @@ async def test_grep_notes_count_dedups_by_kb_and_note_not_note_id_alone(vector_p
 
 
 @pytest.mark.asyncio
-async def test_grep_notes_count_dedups_a_note_matching_both_branches_once(vector_pool):
-    """Mirror of the above: within ONE kb, a note whose pattern appears in
-    BOTH the body and the title (so it's a candidate via both UNION
-    branches) must still count once, not twice."""
+async def test_a_title_is_no_line(vector_pool):
+    """Titles are ``kb_search(exact=)``'s: a note that only has the text in its
+    title has no line to show, and must not count as one that was cut."""
     store = KnowledgeStore(db=vector_pool, embedding_service=None)
     kb = uuid.uuid4()
-    await _seed(vector_pool, kb, "both-branches", "needle in title", "needle in body")
+    await _seed(vector_pool, kb, "both", "needle in title", "needle in body")
+    await _seed(vector_pool, kb, "title-only", "needle in title", "nothing")
 
     matches, total = await store.grep_notes([kb], "needle")
-    assert total == 1
-    assert [m.note_id for m in matches] == ["both-branches"]
+    assert ([m.note_id for m in matches], total) == (["both"], 1)
 
 
 @pytest.mark.asyncio
@@ -229,8 +220,7 @@ async def test_regex_grep_is_newline_sensitive_anchors_match_per_line(vector_poo
     default, so `^` anchors only the start of the WHOLE body, not each
     line — a note whose only match is on a later line would never even
     become a SQL candidate (silent false negative on the most common grep
-    idiom). The `(?n)` prefix on the regex predicate (`_grep_where_clause`)
-    fixes this; this seeds a note whose match is on line 2."""
+    idiom). The `(?n)` prefix on the pattern fixes this; this seeds a note whose match is on line 2."""
     store = KnowledgeStore(db=vector_pool, embedding_service=None)
     kb = uuid.uuid4()
     await _seed(vector_pool, kb, "todo-note", "Todo", "intro\nTODO fix this\noutro")
@@ -295,20 +285,16 @@ async def test_tag_vocabulary_counts_desc(vector_pool):
 
 @pytest.mark.asyncio
 async def test_ilike_path_uses_trigram_index(vector_pool):
-    """Fix round 1, finding 1: a single combined
-    `(content ILIKE … OR title ILIKE …)` predicate defeats the trigram index
-    — Postgres can't build a `BitmapOr` across an indexed column (`content`)
-    and an unindexed one (`title`, H8), so it seq-scans regardless of table
-    size, including on the *default* call (`include_titles=True`). This runs
-    the literal SQL `grep_notes` emits for that default shape
-    (`_grep_candidates_sql`, not a hand-typed approximation of it) and
-    asserts the UNION-restructured query still lets the `content` branch use
-    `idx_knowledge_content_trgm`."""
-    sql = _grep_candidates_sql(regex=False, include_titles=True)
+    """A literal pattern finds its notes through the trigram index, so a line
+    search does not take apart every note of the knowledge base."""
+    params = [[], "", 50, 1]
+    sql = line_search_sql(NoteFilter(statuses=("active",)), params)
     kb = uuid.uuid4()
 
     async def _plan():
-        rows = await vector_pool.fetch(f"EXPLAIN {sql}", [kb], "needle-xyz", 50)
+        rows = await vector_pool.fetch(
+            f"EXPLAIN {sql}", [kb], "%needle-xyz%", *params[2:]
+        )
         text = "\n".join(r[0] for r in rows)
         return text, "idx_knowledge_content_trgm" in text
 
@@ -357,7 +343,4 @@ async def test_ilike_path_uses_trigram_index(vector_pool):
         )
         await vector_pool.execute("ANALYZE knowledge_index")
         plan, used = await _plan()
-    assert used, (
-        "planner did not choose idx_knowledge_content_trgm for the default "
-        "(include_titles=True) call:\n" + plan
-    )
+    assert used, "planner did not choose idx_knowledge_content_trgm:\n" + plan

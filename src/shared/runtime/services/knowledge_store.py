@@ -39,7 +39,6 @@ Usage:
 import hashlib
 import json
 import logging
-import re
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -47,6 +46,15 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from shared.backlog_tags import strip_machine_tags
+from shared.runtime.services.knowledge_queries import (
+    NOTE_COLUMNS,
+    SHOWN_NOTE_TYPE_SQL,
+    NoteFilter,
+    SearchWeights,
+    escape_like,
+    search_lines,
+    search_notes,
+)
 from shared.runtime.core.context_entries import (
     UPDATED_ITEM_MARKER,
     knowledge_item_key,
@@ -113,15 +121,6 @@ KB_TTL_BY_NOTE_TYPE: Dict[str, Optional[int]] = {
     "report": None,
 }
 KB_TTL_DEFAULT: Optional[int] = None
-
-
-#: What a person or a search is shown as a note's type, in SQL.
-#: ``note_type`` is what the note's file says, or ``learning`` when it says
-#: nothing; the backlog, loops, officers, lifetimes and gardening rules read it
-#: alone. ``derived_type`` is what the tag or folder of such a file names. Never
-#: use this expression to decide what is work or what expires.
-SHOWN_NOTE_TYPE_SQL = "COALESCE(derived_type, note_type)"
-
 
 #: For a write that does not mind which version it replaces.
 ANY_VERSION: Any = object()
@@ -214,11 +213,8 @@ class KnowledgeRecord:
     modified_at: Optional[datetime] = None
     indexed_at: Optional[datetime] = None
     content_hash: Optional[str] = None
-    # Which retrieval arms matched this note, in the multi-angle function's
-    # declared order (dense, sparse, recency, exact, tag) — spec WP7. Attached
-    # by search_chunks from the function's `arms` column; NOT a knowledge_index
-    # column, so from_row never reads it and every other producer of a
-    # KnowledgeRecord leaves it empty.
+    # Which parts of the search found this note (dense, sparse, recency, exact,
+    # tag). Set by search_chunks; no column of knowledge_index.
     matched_arms: List[str] = field(default_factory=list)
 
     @classmethod
@@ -398,121 +394,6 @@ class GrepMatch:
     line: str
     before: List[str]
     after: List[str]
-
-
-# Grep pattern length cap (D9): both the ILIKE substring and the ~* regex are
-# bound as a single query parameter, but an unbounded pattern is still an easy
-# way to make Postgres do pathological work — reject before it ever reaches SQL.
-_GREP_PATTERN_MAX = 256
-
-# kb_id / status / path visibility gate shared by every grep_notes query
-# (candidate fetch, candidate count) — same read-path rule as kb_read/kb_list
-# (active + materialised only). $1 is always the kb_ids array in every query
-# that includes this fragment.
-_GREP_VISIBILITY = "kb_id = ANY($1::uuid[]) AND status = 'active' AND path IS NOT NULL"
-
-
-def _escape_like(pattern: str) -> str:
-    """Escape ``\\``, ``%`` and ``_`` so a literal substring search behaves
-    literally under ``ILIKE ... ESCAPE '\\'`` (backslash must be escaped first,
-    or escaping ``%``/``_`` would itself introduce new backslashes that get
-    re-escaped)."""
-    return pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-def _grep_where_clause(regex: bool) -> Tuple[str, str]:
-    """``(body_pred, title_pred)`` SQL fragments for one ``grep_notes`` call
-    shape. Both are fixed strings chosen only by ``regex`` — never built from
-    ``pattern`` or any other caller-supplied text; the pattern itself only
-    ever reaches Postgres as the bound parameter ``$2``.
-
-    The regex path prefixes the embedded ARE option ``(?n)`` (fix round 1,
-    finding 2): Postgres's ``~*`` is newline-*insensitive* by default, so
-    ``^``/``$`` anchor the whole note body (not each line) and ``.`` matches
-    ``\\n`` — while line extraction happens in Python one line at a time.
-    Left unaligned, ``^TODO`` silently misses a later line, and a pattern
-    like ``1.l`` can pick a note as a SQL candidate by matching *across* a
-    newline that no single extracted line then satisfies (``matches=[]``
-    with ``total=1``). ``(?n)`` makes ``^``/``$`` match every line boundary
-    and stops ``.`` crossing ``\\n``, so the SQL candidate filter agrees with
-    the per-line Python extraction it feeds.
-    """
-    if regex:
-        return "content ~* ('(?n)' || $2)", "title ~* ('(?n)' || $2)"
-    return (
-        "content ILIKE '%' || $2 || '%' ESCAPE '\\'",
-        "title ILIKE '%' || $2 || '%' ESCAPE '\\'",
-    )
-
-
-def _grep_candidates_sql(*, regex: bool, include_titles: bool) -> str:
-    """The exact candidate-fetch SQL ``grep_notes`` runs for one
-    ``(regex, include_titles)`` shape — ``$1`` kb_ids, ``$2`` pattern, ``$3``
-    ``max_matches`` (as a ``LIMIT``). Factored out (fix round 1, finding 1)
-    so the real-Postgres EXPLAIN test asserts against the literal query
-    ``grep_notes`` executes, not a hand-typed approximation of it.
-
-    A single ``(content ILIKE … OR title ILIKE …)`` predicate defeats the
-    trigram index: Postgres can't build a ``BitmapOr`` across an indexed
-    column (``content``, via ``idx_knowledge_content_trgm``) and an
-    unindexed one (``title``, H8), so the combined OR forces a seq scan —
-    including on the *default* call (``include_titles=True``). UNIONing two
-    independently plannable branches lets the ``content`` branch use the
-    trigram index regardless of what the ``title`` branch does.
-
-    ``ORDER BY kb_id, note_id`` (final review, M3) rather than ``note_id``
-    alone: note ids are unique per ``(kb_id, note_id)``, not globally, and
-    ``kb_grep`` routinely passes several ``kb_ids`` at once — ordering on the
-    full identity keeps which rows survive ``LIMIT $3`` deterministic across
-    knowledge bases instead of leaving same-slug ties to the plan.
-
-    ``LIMIT $3`` bounds the number of candidate *notes* fetched (fix round
-    1, finding 4): a note contributes at least one matched line, so at most
-    ``max_matches`` notes can ever render a line, and this avoids pulling
-    every matching body (up to ~250KB each) across the wire before the
-    Python-side cap applies. :func:`_grep_count_sql` computes the *true*
-    candidate count over the same predicate, uncapped, so a caller can still
-    tell "there were more notes" even when the fetch itself was capped.
-    """
-    body_pred, title_pred = _grep_where_clause(regex)
-    body_select = (
-        "SELECT kb_id, note_id, title, content FROM knowledge_index "
-        f"WHERE {_GREP_VISIBILITY} AND {body_pred}"
-    )
-    if not include_titles:
-        return f"{body_select}\nORDER BY kb_id, note_id\nLIMIT $3"
-    title_select = (
-        "SELECT kb_id, note_id, title, content FROM knowledge_index "
-        f"WHERE {_GREP_VISIBILITY} AND {title_pred}"
-    )
-    return f"{body_select}\nUNION\n{title_select}\nORDER BY kb_id, note_id\nLIMIT $3"
-
-
-def _grep_count_sql(*, regex: bool, include_titles: bool) -> str:
-    """Exact (uncapped) count of candidate notes for the same predicate
-    :func:`_grep_candidates_sql` uses — ``$1`` kb_ids, ``$2`` pattern. Run
-    alongside the capped fetch (fix round 1, finding 4) so
-    ``matching_note_count`` stays accurate even when ``LIMIT`` truncated the
-    fetch itself.
-
-    Both branches select ``kb_id, note_id`` — not ``note_id`` alone (fix
-    round 2). Note identity is per ``(project_id, note_id)``, not globally
-    unique, and ``grep_notes`` is routinely called with several ``kb_ids`` at
-    once (``kb_grep`` fans it out across every KB binding). Deduping the
-    ``UNION`` on ``note_id`` alone would collapse two distinct notes in two
-    different KBs that happen to share a ``note_id`` into one row —
-    undercounting ``matching_note_count`` — while :func:`_grep_candidates_sql`
-    (which already selects ``kb_id, note_id, …``) keeps them apart. Matching
-    the dedup key to the candidate query's key fixes the mismatch: two notes
-    still count once only when they're the *same* ``(kb_id, note_id)`` pair
-    hit by both the body and title branches.
-    """
-    body_pred, title_pred = _grep_where_clause(regex)
-    body_select = f"SELECT kb_id, note_id FROM knowledge_index WHERE {_GREP_VISIBILITY} AND {body_pred}"
-    if not include_titles:
-        return f"SELECT count(*) FROM ({body_select}) AS candidates"
-    title_select = f"SELECT kb_id, note_id FROM knowledge_index WHERE {_GREP_VISIBILITY} AND {title_pred}"
-    return f"SELECT count(*) FROM ({body_select} UNION {title_select}) AS candidates"
 
 
 class KnowledgeStore:
@@ -1396,6 +1277,8 @@ class KnowledgeStore:
         description: Optional[str] = None,
         derived_type: Optional[str] = None,
         properties: Optional[Dict[str, Any]] = None,
+        body_line: Optional[int] = None,
+        changed_at: Optional[datetime] = None,
         conn: Any = None,
     ) -> uuid.UUID:
         """Upsert a note-level row keyed by ``(kb_id, path)``.
@@ -1484,6 +1367,9 @@ class KnowledgeStore:
         none, so the first write with a ``type:`` line takes the mark away.
         ``properties``, the header as JSON, is the same: what the file says.
 
+        ``changed_at`` counts when the file is another one than the row held;
+        for the same file the known time stays. None: the sweep looks it up.
+
         Returns the row id (for the chunk FK).
         """
         content_hash = self._content_hash(content)
@@ -1513,14 +1399,15 @@ class KnowledgeStore:
                  status, confidence, tags, keywords, retrieval_messages,
                  blob_sha, embedding_version, superseded_by, invalidated_at,
                  job_id, phase, content_hash, created_at, modified_at, indexed_at,
-                 priority, ready_at, description, derived_type, properties)
+                 priority, ready_at, description, derived_type, properties,
+                 body_line, changed_at)
             VALUES
                 ($1, $1, $2, $3, $4, $5, $6,
                  to_tsvector('english', $6),
                  $7, $8, $9, $10, COALESCE($11::text[], '{}'::text[]),
                  $12, $13, $14, $15,
                  $16, $17, $18, $19, $20, NOW(),
-                 COALESCE($21, 1), $22, $23, $24, $25::text::jsonb)
+                 COALESCE($21, 1), $22, $23, $24, $25::text::jsonb, $26, $27)
             ON CONFLICT (kb_id, path) WHERE kb_id IS NOT NULL AND path IS NOT NULL
             DO UPDATE SET
                 note_id = $2, title = $4, note_type = $5, content = $6,
@@ -1539,6 +1426,12 @@ class KnowledgeStore:
                 description = $23,
                 derived_type = $24,
                 properties = EXCLUDED.properties,
+                body_line = EXCLUDED.body_line,
+                changed_at = CASE
+                    WHEN knowledge_index.blob_sha IS DISTINCT FROM EXCLUDED.blob_sha
+                    THEN EXCLUDED.changed_at
+                    ELSE COALESCE(knowledge_index.changed_at, EXCLUDED.changed_at)
+                END,
                 embed_attempts = NULL, embed_after = NULL, embed_error = NULL
             RETURNING id
             """,
@@ -1567,6 +1460,8 @@ class KnowledgeStore:
             description,
             derived_type,
             None if properties is None else json.dumps(properties),
+            body_line,
+            changed_at,
         )
 
     async def list_notes_without_properties(
@@ -1576,7 +1471,8 @@ class KnowledgeStore:
         rows = await self.db.fetch(
             """
             SELECT path, blob_sha FROM knowledge_index
-            WHERE kb_id = $1 AND path IS NOT NULL AND properties IS NULL
+            WHERE kb_id = $1 AND path IS NOT NULL
+              AND (properties IS NULL OR body_line IS NULL)
             """,
             kb_id,
         )
@@ -1587,8 +1483,8 @@ class KnowledgeStore:
     ) -> None:
         """Store what the files of already indexed notes say in their headers.
 
-        Each entry is ``note_fields`` with the ``path`` and the ``blob_sha`` it
-        was read from. A row that no longer holds that blob is left alone:
+        Each entry is ``note_fields`` with the ``path``, the ``blob_sha`` it was
+        read from and the ``body_line``. A row that no longer holds that blob is left alone:
         whoever wrote it since has stored the new header. A date only fills a
         gap, because SRW may have changed the note since the file's date.
         """
@@ -1596,14 +1492,16 @@ class KnowledgeStore:
             """
             UPDATE knowledge_index AS ki
                SET properties = v.properties::jsonb,
+                   body_line = v.body_line,
                    title = v.title,
                    derived_type = v.derived_type,
                    created_at = COALESCE(ki.created_at, v.created_at),
                    modified_at = COALESCE(ki.modified_at, v.modified_at)
               FROM unnest($2::text[], $3::text[], $4::text[], $5::text[],
-                          $6::text[], $7::timestamptz[], $8::timestamptz[])
+                          $6::text[], $7::timestamptz[], $8::timestamptz[],
+                          $9::int[])
                    AS v(path, blob_sha, properties, title, derived_type,
-                        created_at, modified_at)
+                        created_at, modified_at, body_line)
              WHERE ki.kb_id = $1
                AND ki.path = v.path
                AND ki.blob_sha = v.blob_sha
@@ -1619,6 +1517,7 @@ class KnowledgeStore:
             [h["derived_type"] for h in headers],
             [h["created_at"] for h in headers],
             [h["modified_at"] for h in headers],
+            [h["body_line"] for h in headers],
         )
 
     async def mark_headers_read(self, kb_id: uuid.UUID) -> None:
@@ -1628,6 +1527,57 @@ class KnowledgeStore:
             "types_derived_at = NOW() WHERE kb_id = $1",
             kb_id,
         )
+
+    async def has_notes_without_change_date(self, kb_id: uuid.UUID) -> bool:
+        """Whether some note's last change is not known yet."""
+        return bool(
+            await self.db.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM knowledge_index "
+                "WHERE kb_id = $1 AND path IS NOT NULL AND changed_at IS NULL)",
+                kb_id,
+            )
+        )
+
+    async def list_notes_without_change_date(
+        self, kb_id: uuid.UUID
+    ) -> Dict[str, Tuple[Optional[datetime], datetime]]:
+        """``{path: (the date in its header, when it was indexed)}`` of those."""
+        rows = await self.db.fetch(
+            "SELECT path, modified_at, indexed_at FROM knowledge_index "
+            "WHERE kb_id = $1 AND path IS NOT NULL AND changed_at IS NULL",
+            kb_id,
+        )
+        return {r["path"]: (r["modified_at"], r["indexed_at"]) for r in rows}
+
+    async def store_change_dates(
+        self, kb_id: uuid.UUID, dates: Dict[str, datetime]
+    ) -> None:
+        """Fill in when notes last changed; a time that is known stays."""
+        await self.db.execute(
+            "UPDATE knowledge_index AS ki SET changed_at = v.changed_at "
+            "FROM unnest($2::text[], $3::timestamptz[]) AS v(path, changed_at) "
+            "WHERE ki.kb_id = $1 AND ki.path = v.path AND ki.changed_at IS NULL",
+            kb_id,
+            list(dates),
+            list(dates.values()),
+        )
+
+    async def replace_skipped_files(
+        self, kb_id: uuid.UUID, files: List[Tuple[str, str, str]]
+    ) -> None:
+        """Keep which files the last sweep could not take in as notes.
+
+        Each entry is ``(path, blob_sha, reason)``; the reason is for people.
+        """
+        async with self.db.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "DELETE FROM knowledge_skipped_files WHERE kb_id = $1", kb_id
+            )
+            await conn.executemany(
+                "INSERT INTO knowledge_skipped_files (kb_id, path, blob_sha, reason) "
+                "VALUES ($1, $2, $3, $4) ON CONFLICT (kb_id, path) DO NOTHING",
+                [(kb_id, *entry) for entry in files],
+            )
 
     async def store_note_text(
         self,
@@ -1644,6 +1594,8 @@ class KnowledgeStore:
         movable_paths: Optional[List[str]] = None,
         retrieval_messages: Optional[List[str]] = None,
         job_id: Optional[uuid.UUID] = None,
+        body_line: Optional[int] = None,
+        changed_at: Optional[datetime] = None,
         keep_vectors: bool = True,
     ) -> StoredNote:
         """Store everything about one note that needs no embedding server.
@@ -1742,7 +1694,14 @@ class KnowledgeStore:
                 description=fields["description"],
                 derived_type=fields["derived_type"],
                 properties=fields["properties"],
+                body_line=body_line,
+                changed_at=changed_at,
                 conn=conn,
+            )
+            await conn.execute(
+                "DELETE FROM knowledge_skipped_files WHERE kb_id = $1 AND path = $2",
+                kb_id,
+                path,
             )
             keep_ids = [row_id for row_id, _, _ in kept]
             if len(keep_ids) < len(old_chunks):
@@ -2721,95 +2680,38 @@ class KnowledgeStore:
         regex: bool = False,
         max_matches: int = 50,
         context: int = 1,
-        statement_timeout_ms: int = 5000,
-        include_titles: bool = True,
     ) -> Tuple[List[GrepMatch], int]:
-        """Deterministic literal/regex enumeration over note bodies (D9).
+        """Every line of the active notes with ``pattern``: the agents' ``kb_grep``.
 
-        The only lexical channel agents have into the knowledge base besides
-        stemmed English full-text search, which cannot match an identifier
-        like ``sales_page_2026_09`` or a commit sha. One indexed SQL predicate
-        (S1's ``idx_knowledge_content_trgm`` trigram GIN index for the ILIKE
-        path; a plain ``~*`` regex match otherwise) selects the *candidate*
-        notes so Postgres never returns more bodies than actually match; line
-        extraction — including the ``before``/``after`` context window — then
-        happens here in Python, against exactly those bodies. The candidate
-        fetch and its exact count run as two separate queries
-        (:func:`_grep_candidates_sql` / :func:`_grep_count_sql`, fix round 1
-        finding 4) so a broad pattern can't pull every matching body (up to
-        ~250KB each) across the wire before ``max_matches`` applies — the
-        fetch is itself ``LIMIT``-ed to ``max_matches`` candidate notes (a
-        note contributes at least one line, so no more than that can ever
-        render), while the count query still reports the true total.
-
-        ``regex=False`` (the default) is a literal substring search: the
-        pattern is escaped for ``ILIKE`` (backslash, ``%``, ``_``) so a
-        pattern containing those characters matches itself, not a wildcard.
-        ``regex=True`` passes the pattern straight to Postgres's ``~*``
-        (case-insensitive POSIX regex, newline-sensitive via an ``(?n)``
-        prefix — see :func:`_grep_where_clause`); a malformed pattern raises
-        from Postgres and is left to propagate — the tool layer renders the
-        error, this method does not swallow it.
-
-        ``include_titles=True`` (the default) unions the ``content`` and
-        ``title`` branches rather than OR-ing one predicate, so the trigram
-        index still applies to the ``content`` branch (fix round 1, finding
-        1 — see :func:`_grep_candidates_sql`).
-
-        Only active, materialised (``path IS NOT NULL``) notes are candidates,
-        matching the read path's visibility rule. Candidates are ordered by
-        ``(kb_id, note_id)`` for determinism; ``max_matches`` caps the number of
-        *matched lines* returned across all notes (not notes themselves), and
-        the second return value is always the exact number of candidate notes
-        — even when the capped fetch truncates before every candidate note is
-        scanned, so a caller can tell "there were more notes" from "there
-        were more lines in the notes we saw".
+        The only channel besides stemmed English full-text search, which cannot
+        match an identifier like ``sales_page_2026_09`` or a commit sha. See
+        :func:`shared.runtime.services.knowledge_queries.search_lines`; a bad
+        regular expression raises from PostgreSQL and the tool shows the error.
+        Returns the first ``max_matches`` lines and how many notes match in all.
         """
-        pattern = (pattern or "").strip()
-        if not pattern:
-            raise ValueError("pattern must not be empty")
-        if len(pattern) > _GREP_PATTERN_MAX:
-            raise ValueError(f"pattern longer than {_GREP_PATTERN_MAX} characters")
         if max_matches < 1:
             raise ValueError("max_matches must be at least 1")
-        if not kb_ids:
-            return [], 0
-
-        arg = pattern if regex else _escape_like(pattern)
-        candidates_sql = _grep_candidates_sql(
-            regex=regex, include_titles=include_titles
+        hits, _lines, notes = await search_lines(
+            self.db,
+            kb_ids,
+            pattern,
+            NoteFilter(statuses=("active",)),
+            regex=regex,
+            limit=max_matches,
+            context=context,
         )
-        count_sql = _grep_count_sql(regex=regex, include_titles=include_titles)
-
-        async with self.db.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    f"SET LOCAL statement_timeout = {int(statement_timeout_ms)}"
-                )
-                rows = await conn.fetch(candidates_sql, list(kb_ids), arg, max_matches)
-                total = await conn.fetchval(count_sql, list(kb_ids), arg)
-
-        rx = re.compile(pattern if regex else re.escape(pattern), re.IGNORECASE)
-        matches: List[GrepMatch] = []
-        for row in rows:
-            lines = (row["content"] or "").splitlines()
-            for ix, line in enumerate(lines):
-                if not rx.search(line):
-                    continue
-                matches.append(
-                    GrepMatch(
-                        kb_id=row["kb_id"],
-                        note_id=row["note_id"],
-                        title=row["title"] or "",
-                        line_no=ix + 1,
-                        line=line,
-                        before=lines[max(0, ix - context) : ix],
-                        after=lines[ix + 1 : ix + 1 + context],
-                    )
-                )
-                if len(matches) >= max_matches:
-                    return matches, total
-        return matches, total
+        return [
+            GrepMatch(
+                kb_id=hit.kb_id,
+                note_id=hit.note_id,
+                title=hit.title,
+                line_no=hit.line_no,
+                line=hit.line,
+                before=hit.before,
+                after=hit.after,
+            )
+            for hit in hits
+        ], notes
 
     async def tag_vocabulary(
         self, kb_id: uuid.UUID, limit: int = 20
@@ -3062,56 +2964,29 @@ class KnowledgeStore:
         recency_weight: float = 0.1,
         rrf_k: int = 60,
     ) -> List[KnowledgeRecord]:
-        """Hybrid retrieval over the chunk index (slice-3 PR4, §5.1).
+        """The active notes that fit, best first: the search of ``kb_search``.
 
-        The chunk-granular successor to :meth:`hybrid_search`. After the PR3
-        reindexer the dense vector lives on ``knowledge_chunks`` (the note row's
-        ``embedding`` is NULL for reindexed notes), so fusion runs over chunk
-        rows — dense (chunk embedding) + sparse (chunk ``search_doc``) + recency
-        (note ``modified_at``) — and the best-scoring chunk collapses back to its
-        note. Returns note-level ``KnowledgeRecord``s so the ``kb_search`` tool
-        signature is unchanged; the ``status = 'active'`` filter is preserved
-        exactly (stricter than "not superseded").
+        By meaning, words and recency, and with ``exact`` (literal texts) and
+        ``tags`` (a nudge, not a filter) by those too; see
+        :func:`shared.runtime.services.knowledge_queries.search_notes`, which
+        the REST API searches with as well. ``embedding_version`` keeps vectors
+        of another model out of the comparison; None compares all of them. An
+        empty ``kb_ids`` finds nothing.
 
-        The SQL function over-fetches ``over_fetch`` fused note candidates; this
-        method then runs the reranker slot (a no-op passthrough in v1 — a hosted
-        or local reranker wires in here as a precision mode) and truncates to
-        ``match_count``. ``embedding_version`` filters mixed-model vectors out so
-        a model migration can't silently drift the index; ``None`` disables the
-        filter (single-model deployments). An empty ``kb_ids`` is the cost guard.
+        Without an embedding of the query (no service, or it failed) the words
+        decide alone: the query also counts as a literal text, and notes that
+        are only new are left out. The returned list then carries a ``notice``,
+        also when it is empty.
 
-        ``exact`` (literal substrings, trigram-ranked) and ``tags`` (a boost, not
-        a filter) add two more arms — spec WP7. They are what selects the
-        function: with neither supplied this method runs the *existing*
-        ``knowledge_chunk_hybrid_search`` call unchanged, so no current caller's
-        ranking moves (H6); supply either and it runs
-        ``knowledge_chunk_multi_angle_search`` (migration 0025) instead, which
-        returns per-note attribution the results carry back in
-        ``KnowledgeRecord.matched_arms``.
-
-        If query embedding fails or the service is absent, use that same
-        multi-angle function with no vector or embedding-version filter. Add
-        the query as a literal substring arm so materialised notes without
-        chunks remain searchable, and omit recency-only hits. Healthy searches
-        retain their existing ranking. The returned list carries a ``notice``
-        on fallback, including when no notes match.
+        ``over_fetch`` notes are ranked, handed to the reranker's place (which
+        keeps the order today) and cut to ``match_count``.
         """
         if not kb_ids:
             return []
-
-        # Normalise the filter arms first — they decide which function runs.
-        # `exact` terms are LIKE-escaped because the SQL function builds its
-        # ILIKE pattern by plain concatenation and does not escape (0025's
-        # header), so an unescaped `%`/`_` inside an identifier would silently
-        # act as a wildcard. The escaped term is also what similarity() scores,
-        # so a term containing `%`, `_` or `\` gets a slightly perturbed trigram
-        # score; identifiers rarely contain those, and a wrong match SET is the
-        # worse failure. Tags are matched with `&&` (array containment), which
-        # has no pattern syntax to escape.
-        exact_terms = [
-            _escape_like(t.strip()) for t in (exact or []) if t and t.strip()
-        ]
+        exact_terms = [escape_like(t.strip()) for t in (exact or []) if t and t.strip()]
         tag_terms = [t.strip() for t in (tags or []) if t and t.strip()]
+        if not query.strip() and not exact_terms and not tag_terms:
+            return []
 
         query_embedding = None
         lexical_fallback = False
@@ -3121,7 +2996,9 @@ class KnowledgeStore:
                 logger.warning("KB embeddings unavailable; using lexical fallback")
             else:
                 try:
-                    query_embedding = await self.embedding_service.embed(query)
+                    query_embedding = self._prepare_embedding(
+                        await self.embedding_service.embed(query)
+                    )
                 except Exception as exc:
                     # Only embedding failures degrade. Database errors still
                     # propagate, and task cancellation must not start more work.
@@ -3130,105 +3007,50 @@ class KnowledgeStore:
                         "KB query embedding failed (%s); using lexical fallback",
                         type(exc).__name__,
                     )
-        elif not exact_terms and not tag_terms:
-            return []
-
-        if not exact_terms and not tag_terms and not lexical_fallback:
-            # H6: preserve the healthy plain query's SQL, parameters, ranking,
-            # and return shape. Only an embedding failure takes the new path.
-
-            rows = await self.db.fetch(
-                """
-                SELECT * FROM knowledge_chunk_hybrid_search(
-                    $1, $2, $3, $4, $5, $6, $7, $8, $9
-                )
-                """,
-                query,
-                query_embedding,
-                list(kb_ids),
-                embedding_version,
-                over_fetch,
-                dense_weight,
-                sparse_weight,
-                recency_weight,
-                rrf_k,
-            )
-
-            records = [KnowledgeRecord.from_row(dict(row)) for row in rows]
-            return self._rerank_chunks(records)[:match_count]
-
         if lexical_fallback:
-            # Text remains usable across model/profile changes. This filter
-            # also gates sparse chunks, so retaining it would hide old content
-            # precisely when a model is missing or misconfigured.
-            embedding_version = None
-            literal_query = _escape_like(query.strip())
+            literal_query = escape_like(query.strip())
             if literal_query not in exact_terms:
                 exact_terms.append(literal_query)
 
-        ranked = await self.db.fetch(
-            """
-            SELECT * FROM knowledge_chunk_multi_angle_search(
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
-            )
-            """,
-            query,
+        active = NoteFilter(statuses=("active",))
+        hits = await search_notes(
+            self.db,
+            kb_ids,
+            query.strip(),
             query_embedding,
-            list(kb_ids),
-            embedding_version,
-            over_fetch,
-            dense_weight,
-            sparse_weight,
-            recency_weight,
-            exact_terms,
-            exact_weight,
-            tag_terms,
-            tag_weight,
-            rrf_k,
+            active,
+            embedding_version=embedding_version,
+            exact=exact_terms,
+            tags=tag_terms,
+            limit=over_fetch,
+            weights=SearchWeights(
+                dense=dense_weight,
+                sparse=sparse_weight,
+                recency=recency_weight,
+                exact=exact_weight,
+                tag=tag_weight,
+                rrf_k=rrf_k,
+            ),
         )
         if lexical_fallback:
-            # Recency may boost a text/tag match, but freshness alone is not a
-            # lexical match. Do not report unrelated notes as fallback hits.
-            ranked = [
-                row
-                for row in ranked
-                if {"sparse", "exact", "tag"}.intersection(row["arms"] or [])
-            ]
-        if not ranked:
-            return KnowledgeSearchResults(lexical_fallback=lexical_fallback)
-
-        # The function returns (note_row, rrf_score, arms) already ordered by
-        # score; the note bodies come from a second query whose row order is
-        # arbitrary, so re-impose the function's order here. `exact` matches
-        # note rows directly, so a note with no current-version chunks can rank
-        # — and a row can vanish between the two queries: skip what's missing
-        # rather than assuming the second query returns every id.
-        #
-        # The body fetch re-states the caller's scope (final review, M4):
-        # `status = 'active'` and `kb_id = ANY($2)`. The ranking function
-        # already applies both, but the two queries do not run in one snapshot
-        # — a note archived (or re-homed) in between would otherwise be
-        # returned to the caller as a live result on the strength of a stale
-        # ranking row. Re-stating the predicate makes the second query
-        # fail-closed instead of trusting the first.
-        order = [r["note_row"] for r in ranked]
-        arms = {r["note_row"]: list(r["arms"] or []) for r in ranked}
-        rows = await self.db.fetch(
-            "SELECT * FROM knowledge_index "
-            "WHERE id = ANY($1) AND status = 'active' AND kb_id = ANY($2)",
-            order,
-            list(kb_ids),
-        )
-        by_id = {row["id"]: KnowledgeRecord.from_row(dict(row)) for row in rows}
-
+            hits = [h for h in hits if set(h.arms) != {"recency"}]
         records = []
-        for note_row in order:
-            record = by_id.get(note_row)
-            if record is None:
-                continue
-            record.matched_arms = arms.get(note_row, [])
-            records.append(record)
-
+        if hits:
+            # Another statement than the search: a note archived in between
+            # must not come back as a live one, so the conditions are repeated.
+            params: List[Any] = [[h.note_row for h in hits], list(kb_ids)]
+            rows = await self.db.fetch(
+                f"SELECT {NOTE_COLUMNS} FROM knowledge_index ki "
+                "WHERE ki.id = ANY($1::uuid[]) AND ki.kb_id = ANY($2::uuid[]) "
+                f"AND {active.sql(params)}",
+                *params,
+            )
+            by_id = {row["id"]: KnowledgeRecord.from_row(dict(row)) for row in rows}
+            for hit in hits:
+                record = by_id.get(hit.note_row)
+                if record is not None:
+                    record.matched_arms = hit.arms
+                    records.append(record)
         return KnowledgeSearchResults(
             self._rerank_chunks(records)[:match_count],
             lexical_fallback=lexical_fallback,

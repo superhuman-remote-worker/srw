@@ -115,9 +115,19 @@ class ForgeFake:
         out = []
         previous: dict[str, str] = {}
         for commit in self.repos[name].commits:
-            if path is None or commit.files.get(path) != previous.get(path):
+            changed = [
+                p
+                for p in sorted({*commit.files, *previous})
+                if commit.files.get(p) != previous.get(p)
+            ]
+            if path is None or path in changed:
                 out.append(
-                    {"sha": commit.sha, "message": commit.message, "date": commit.date}
+                    {
+                        "sha": commit.sha,
+                        "message": commit.message,
+                        "date": commit.date,
+                        "files": changed,
+                    }
                 )
             previous = commit.files
         return list(reversed(out))
@@ -209,7 +219,9 @@ class ForgeFake:
             return False
         return any(c.sha == sha for c in repo.commits)
 
-    async def get_commits(self, repo_name, sha="main", page=1, limit=20, path=None):
+    async def get_commits(
+        self, repo_name, sha="main", page=1, limit=20, path=None, files=False
+    ):
         if self.down:
             return None
         if repo_name not in self.repos:
@@ -222,6 +234,8 @@ class ForgeFake:
                 "message": c["message"],
                 "author": "srw-admin",
                 "date": c["date"],
+                "committed_at": c["date"],
+                **({"files": c["files"]} if files else {}),
             }
             for c in history[start : start + limit]
         ]
