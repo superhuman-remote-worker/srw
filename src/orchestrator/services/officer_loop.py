@@ -553,7 +553,8 @@ async def _read_last_wake_job(
 ) -> None:
     """Step 1 of the pass: act on the wake check that has not been read."""
     last = wake["last_job_id"]
-    job = await db.get_job(str(last))
+    async with db.using_connection(conn):
+        job = await db.get_job(str(last))
     if job is None:
         # Deleted before it was read: nothing happens, the next check decides.
         await store.mark_wake_job_read(conn, wake["id"], last)

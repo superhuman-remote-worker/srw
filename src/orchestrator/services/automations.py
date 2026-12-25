@@ -307,6 +307,11 @@ async def create_job_from_automation(
             ``db.fetch_next_due_cron_automation`` or ``db.get_automation``).
         trigger_kind: "cron" today; v0.5 will pass "event" so the context
             tag can disambiguate. Stored as ``context.automation_trigger``.
+        conn: The caller's connection when it already holds a transaction.
+            Every read and write of the fire then runs on it. Borrowing a
+            second one from the pool while holding the first hangs the whole
+            process as soon as as many callers do so at once as the pool has
+            free connections.
 
     Returns:
         The created job dict (as ``db.create_job`` returns it), with at
@@ -325,6 +330,29 @@ async def create_job_from_automation(
     advance; the ``run-now`` endpoint turns it into the 409 its caller can
     actually act on.
     """
+    if conn is not None:
+        async with db.using_connection(conn):
+            return await _create_job_from_automation(
+                db,
+                automation,
+                trigger_kind=trigger_kind,
+                extra_context=extra_context,
+                conn=conn,
+            )
+    return await _create_job_from_automation(
+        db, automation, trigger_kind=trigger_kind, extra_context=extra_context
+    )
+
+
+async def _create_job_from_automation(
+    db: Any,
+    automation: dict[str, Any],
+    *,
+    trigger_kind: str,
+    extra_context: Mapping[str, Any] | None,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """The body of :func:`create_job_from_automation`."""
     project_id_for_gate = automation.get("project_id")
     if project_id_for_gate:
         project = await db.get_project(str(project_id_for_gate))

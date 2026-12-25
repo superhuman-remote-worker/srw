@@ -1440,6 +1440,60 @@ async def _jobs_of_project(db, project_id: str) -> int:
         )
 
 
+class TestOneConnectionIsEnough:
+    """A start holds the officer's row on one connection. When it borrowed a
+    second one from the pool, three starts at the same moment held all the
+    leader's free connections and waited for each other for good: no job of
+    the whole installation was dispatched until the process was restarted
+    (main dev, 25 December 2026)."""
+
+    @pytest_asyncio.fixture
+    async def narrow(self, db, pg):
+        narrow = PostgresDB(pg["dsn"], min_connections=1, max_connections=1)
+        await narrow.connect()
+        yield narrow
+        await narrow.close()
+
+    @staticmethod
+    async def _soon(awaitable):
+        """A start that waits for a second connection waits for ever."""
+        return await asyncio.wait_for(awaitable, 10)
+
+    @pytest.mark.asyncio
+    async def test_a_run_by_hand(self, db, narrow, home):
+        officer = await _officer(db, home)
+        run = TestRunNow()._run
+        assert await self._soon(run(narrow, officer.wake)) is not None
+        (check,) = await _jobs(db, officer.wake)
+        await _answer(db, check["id"], "no_wake")
+        await officer_loop.officer_pass(db)
+        assert await self._soon(run(narrow, officer.worker)) is not None
+
+    @pytest.mark.asyncio
+    async def test_the_scheduler_and_the_pass(self, db, narrow, home):
+        officer = await _officer(db, home)
+        await _due(db, officer.wake)
+        assert await self._soon(cron_dispatcher._process_one_due_automation(narrow))
+        (check,) = await _jobs(db, officer.wake)
+        await _answer(db, check["id"], "wake")
+        assert await self._soon(officer_loop.officer_pass(narrow)) == 1
+        assert len(await _jobs(db, officer.worker)) == 1
+
+    @pytest.mark.asyncio
+    async def test_as_many_starts_at_once_as_there_are_connections(self, db, pg, home):
+        officers = [await _officer(db, home, name=f"officer-{n}") for n in range(3)]
+        pool = PostgresDB(pg["dsn"], min_connections=3, max_connections=3)
+        await pool.connect()
+        try:
+            run = TestRunNow()._run
+            jobs = await self._soon(
+                asyncio.gather(*(run(pool, officer.worker) for officer in officers))
+            )
+        finally:
+            await pool.close()
+        assert all(jobs)
+
+
 @pytest.fixture
 def feed(db, monkeypatch):
     from orchestrator.services.notification_service import NotificationService
