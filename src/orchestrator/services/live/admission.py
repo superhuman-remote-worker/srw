@@ -24,7 +24,10 @@ the person hung up while it rang.
 
 A named voice that cannot speak is refused in a request (:func:`settle_voice`).
 One that broke since its automation was saved gives way to the installation's
-backup voice (``backup.py``, browser_live_talk.md §4.11 "When a voice fails").
+backup voice (``backup.py``, browser_live_talk.md §4.11 "When a voice fails"). A
+page's talk that GPT-Live cannot hold comes here with that decided already: it is
+on a line where the backup can speak, and ``failed_voice`` says why
+(``other_line.py``).
 Without a backup a page's start is refused too. When a phone rings, nobody is
 there to read a refusal: the job is made and already marked as failed, with the
 reason, and the call is rejected.
@@ -131,6 +134,9 @@ class LiveAdmissionDependencies:
     attended: bool = False
     #: The connection of a page that talks to GPT-Live itself (§4.15 there).
     direct: DirectTalk | None = None
+    #: Why the voice of the talk failed on the automation's own line: the talk is
+    #: on another line now and begins with the backup voice.
+    failed_voice: str = ""
 
 
 @dataclass
@@ -561,6 +567,7 @@ async def prepare_live_session(
         unattended=dependencies.fired and not dependencies.attended,
         gateway=dependencies.gateway,
         direct=dependencies.direct,
+        failed_voice=dependencies.failed_voice,
     )
 
 
@@ -580,6 +587,7 @@ async def admit_session(
     unattended: bool = False,
     gateway: VoiceGatewayClient | None = None,
     direct: DirectTalk | None = None,
+    failed_voice: str = "",
 ) -> LiveAdmission:
     """The session of a live job on one of its connectors, for a REST job and
     a Job manifest alike: the connector is a line whose model the job's user
@@ -626,8 +634,15 @@ async def admit_session(
         "from_page": direct is not None,
     }
     backup, no_backup = await backup_voice(db, **line)
+    if direct is not None and direct.no_backup:
+        no_backup = direct.no_backup
     named, primary, failure, switched = None, None, None, None
-    if voice is None:
+    if failed_voice:
+        if backup is None:
+            told = without_backup(failed_voice, no_backup)
+            raise VoiceRefused(told).answer() from None
+        named, backup, switched = backup, None, failed_voice
+    elif voice is None:
         primary = await primary_voice(db, **line)
     else:
         try:
@@ -689,17 +704,14 @@ async def admit_session(
 
 
 def _accepts(
-    admission: LiveAdmission, voice: LiveVoice, now: datetime | None = None
+    voice: LiveVoice, model: str, briefing: str, now: datetime | None
 ) -> dict[str, Any]:
     """What an engine accepts the session with, for the talk's voice or its
     backup; the instructions end with the engine's delegation rules, the page's
     briefing and the call's date and time (``now``, the handoff by default)."""
-    model = admission.talk_model(voice)
     accept: dict[str, Any] = {
         "instructions": with_call_time(
-            with_briefing(
-                with_engine_rules(voice.instructions, model), admission.briefing
-            ),
+            with_briefing(with_engine_rules(voice.instructions, model), briefing),
             now,
         ),
         "voice": voice.voice,
@@ -707,6 +719,24 @@ def _accepts(
     if voice.speech_eagerness and is_gpt_live(model):
         accept["speech_eagerness"] = voice.speech_eagerness
     return {"model": model, "accept": accept}
+
+
+def _begins_with(
+    voice: LiveVoice, model: str, briefing: str, now: datetime | None
+) -> dict[str, Any]:
+    return {
+        **_accepts(voice, model, briefing, now),
+        "greeting_instruction": greeting_instruction(voice.greeting, model),
+    }
+
+
+def page_talk(
+    voice: LiveVoice, line_model: str, briefing: str, now: datetime
+) -> dict[str, Any]:
+    """The part of :func:`handoff_body` that a page's own talk with the engine is
+    made from, before there is a job: ``voice`` is what its job will freeze."""
+    model = talk_model(line_model, voice, from_page=True)
+    return _begins_with(voice, model, briefing, now)
 
 
 def handoff_body(
@@ -717,14 +747,14 @@ def handoff_body(
     itself (one of three own models is given to it, :func:`_voice_problem`)."""
     config = admission.connector.get("config") or {}
     voice, spare = admission.voice, admission.spare
-    accepts = _accepts(admission, voice, now)
-    model = accepts["model"]
+    if now is None and admission.direct is not None:
+        now = admission.direct.asked_at
+    model = admission.talk_model(voice)
     body = {
         "session_id": str(admission.session["id"]),
         "provider_session_id": admission.session["provider_session_id"],
         "job_id": str(job_id),
-        **accepts,
-        "greeting_instruction": greeting_instruction(voice.greeting, model),
+        **_begins_with(voice, model, admission.briefing, now),
         "idle_instruction": idle_instruction(model),
         "waiting_instruction": say_now(WAITING_INSTRUCTION, model),
         "texts": {"fallback": say_now(voice.fallback, model)},
@@ -735,7 +765,9 @@ def handoff_body(
         "transfer_target": config.get("transfer_target"),
     }
     if spare is not None and spare.own is None and admission.direct is None:
-        body["backup"] = _accepts(admission, spare, now)
+        body["backup"] = _accepts(
+            spare, admission.talk_model(spare), admission.briefing, now
+        )
     return body
 
 
@@ -757,7 +789,8 @@ async def _voice_problem(
     )
     backup = None
     if spare is not None:
-        accepts = _accepts(admission, spare)
+        model = admission.talk_model(spare)
+        accepts = _accepts(spare, model, admission.briefing, None)
         backup = TalkVoice(
             model=accepts["model"],
             label=admission.backup.label,
@@ -935,7 +968,12 @@ def _told(admission: LiveAdmission, exc: LivePodError) -> str:
     and the status tells a refused key from a caller who is gone (404)."""
     known = VOICE_REASONS.get(exc.code or "")
     own = admission.voice is not None and admission.voice.own is not None
-    reason = str(known[1] if known and own else exc)
+    return refusal_text(exc, str(known[1]) if known and own else None)
+
+
+def refusal_text(exc: LivePodError, reason: str | None = None) -> str:
+    """A refusal with its status and its code."""
+    reason = reason or str(exc)
     if exc.status and "HTTP" not in str(exc):
         reason += f", HTTP {exc.status}"
     if exc.code:

@@ -45,6 +45,7 @@ from orchestrator.services.live.admission import (
     prepare_live_session,
     refuse_session_contradictions,
 )
+from orchestrator.services.live.direct import DirectTalk
 from orchestrator.services.live.instructions import (
     CALL_TIME_CHARS,
     DEFAULT_FALLBACK,
@@ -289,7 +290,7 @@ class TestEngineRules:
         voice = build_live_voice("voice", {"live": {"engine": engine}})
         call = _admission_for(_connector(model=f"gpt-live-{line}"))
         call.voice = call.spare = voice
-        page = replace(call, direct=MagicMock(), spare=None)
+        page = replace(call, direct=DirectTalk(offer="v=0", engine={}), spare=None)
         on_the_phone = handoff_body(call, JOB)
         for body, version, told in (
             (on_the_phone, line, on_the_phone["idle_instruction"]),

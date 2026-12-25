@@ -100,6 +100,7 @@ async def automation_voice(
     config_override: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
     from_page: bool = False,
+    briefing: str = "",
 ) -> tuple[LiveVoice | None, NamedVoice | None]:
     """``(the voice its job would speak with, whose it is)``: the one it names,
     or the installation's primary voice (``voice.primary``), else ``None``: its
@@ -108,7 +109,7 @@ async def automation_voice(
     :data:`EXPERT_UNAVAILABLE` when the job has no expert to begin with. An
     automation that names no voice is refused for nothing else: whatever more its
     job would be refused for is the job's admission to say, and the first is
-    ``None``."""
+    ``None``. ``briefing``: what a page tells the voice, which takes room."""
     from orchestrator.services.manifest_execution_snapshot import (
         prepare_srw_snapshot,
         srw_snapshot_config,
@@ -165,6 +166,7 @@ async def automation_voice(
             line_model=line_model,
             line_voice=await line_default_voice(db, connector),
             grants=grants,
+            briefing=briefing,
             from_page=from_page,
         )
     except LiveVoiceError as exc:
@@ -191,11 +193,18 @@ async def voice_of(
     *,
     gateway: VoiceGatewayClient | None = None,
     from_page: bool = False,
+    briefing: str = "",
 ) -> LiveVoice | None:
     """The voice a talk on this stored automation speaks with, as
     :func:`automation_voice` says it; ``shape`` instead of its own."""
     voice, _speaker = await _stored_voice(
-        db, automation, connector, shape, gateway=gateway, from_page=from_page
+        db,
+        automation,
+        connector,
+        shape,
+        gateway=gateway,
+        from_page=from_page,
+        briefing=briefing,
     )
     return voice
 

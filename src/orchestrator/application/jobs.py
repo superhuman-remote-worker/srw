@@ -742,13 +742,15 @@ async def create_bench_job(
     fired: bool = False,
     attended: bool = False,
     direct: DirectTalk | None = None,
+    failed_voice: str = "",
 ) -> dict[str, Any]:
     """Compose trusted in-process admission with deferred creator revalidation.
 
     ``briefing`` is what the page that starts a live job's talk tells its voice
     (``services/live/start.py``), ``fired`` says that a live automation starts
-    the job, ``attended`` that such a page waits for the answer, and ``direct`` is
-    its own connection with the engine. None of them is part of the job request,
+    the job, ``attended`` that such a page waits for the answer, ``direct`` is
+    its own connection with the engine, and ``failed_voice`` why its talk begins on
+    another line with the backup voice. None of them is part of the job request,
     so no other caller can name them.
     """
     from functools import partial
@@ -790,6 +792,7 @@ async def create_bench_job(
                 fired=fired,
                 attended=attended,
                 direct=direct,
+                failed_voice=failed_voice,
             ),
         ),
     )

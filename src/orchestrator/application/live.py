@@ -29,6 +29,7 @@ def live_admission_dependencies(
     fired: bool = False,
     attended: bool = False,
     direct: DirectTalk | None = None,
+    failed_voice: str = "",
 ) -> LiveAdmissionDependencies:
     """A live-session job's admission stage (§4.2)."""
     return LiveAdmissionDependencies(
@@ -42,6 +43,7 @@ def live_admission_dependencies(
         fired=fired,
         attended=attended,
         direct=direct,
+        failed_voice=failed_voice,
     )
 
 

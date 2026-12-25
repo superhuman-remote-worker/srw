@@ -825,6 +825,10 @@ the middle of the talk. SRW sends the one an admin sets for the installation
   again. A server that both use counts once. This has a price: a backup on a server
   with `max_talks: 1` is taken by a talk that may never need it, and callers whose
   line uses that voice hear the busy tone meanwhile.
+- **It also takes talks that GPT-Live cannot hold.** When a page's talk cannot begin at
+  OpenAI, SRW starts it here with the backup as its only voice
+  ([When a voice fails](api.md#when-a-voice-fails)). Such a talk comes like any other
+  one from a page, on a line of this gateway.
 - **The same voice twice is no backup**: the same profile and voice, or three
   equal stages.
 

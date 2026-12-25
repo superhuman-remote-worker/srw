@@ -353,6 +353,53 @@ describe('what a direct talk says about itself', () => {
     ]);
   });
 
+  /** The pieces as the voice sent them, with the talk's clock. */
+  async function told(...pieces: [side: 'input' | 'output', delta: string, start: number][]) {
+    const { heard, peer } = await talking();
+    for (const [side, delta, start_ms] of pieces) {
+      peer.say({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms: start_ms + 200 });
+    }
+    const lines = new Map(heard.lines.map((line) => [(line as { id: string }).id, line]));
+    return [...lines.values()].map((line) => {
+      const { speaker, text, final } = line as { speaker: string; text: string; final: boolean };
+      return `${speaker}${final ? '' : ', open'}: ${text}`;
+    });
+  }
+
+  it('puts the end of a sentence that comes late to its sentence, and the answer stays one line', async () => {
+    expect(
+      await told(
+        ['input', ' Was steht heute', 7600],
+        ['input', ' noch', 8200],
+        ['output', 'Die Müll', 8400],
+        ['input', ' an', 8400],
+        ['input', '? ', 8600],
+        ['output', 'tonne', 8600],
+        ['output', ' sollte raus.', 8800],
+      ),
+    ).toEqual(['user: Was steht heute noch an? ', 'assistant, open: Die Mülltonne sollte raus.']);
+  });
+
+  it('begins a new line for somebody who interrupts, and the voice ends its own', async () => {
+    expect(
+      await told(
+        ['input', 'Und morgen?', 1000],
+        ['output', 'Morgen kommt', 2000],
+        ['output', ' zuerst', 4000],
+        ['input', 'Stopp', 4200],
+        ['output', ' der', 4200],
+        ['input', ', danke.', 4400],
+        ['output', 'Gern.', 6000],
+      ),
+    ).toEqual(['user: Und morgen?', 'assistant: Morgen kommt zuerst der', 'user: Stopp, danke.', 'assistant, open: Gern.']);
+  });
+
+  it('puts a space between two sentences of one side that have none', async () => {
+    expect(
+      await told(['output', 'Auf Wieder', 1000], ['output', 'hören!', 1200], ['output', 'Sind Sie noch da?', 9000], ['output', '…', 9900]),
+    ).toEqual(['assistant, open: Auf Wiederhören! Sind Sie noch da?…']);
+  });
+
   it('passes on what failed, and hands on what it does not know', async () => {
     const { heard, peer } = await talking();
     peer.say({ type: 'error', error: { type: 'invalid_request_error', code: 'event_not_allowed', message: 'No' } });

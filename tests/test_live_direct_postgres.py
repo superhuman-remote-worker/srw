@@ -648,13 +648,10 @@ class TestIdempotencyKey:
             first = await direct.store.create_session(conn, **row)
             assert await direct.store.name_at_engine(first["id"], "live_theirs", {})
             assert await direct.store.create_session(conn, **row) is None
-            found = await direct.store.find_request(
-                conn, direct.connector, "live_of_srw"
-            )
+            found = await direct.store.find_request(conn, "live_of_srw")
             assert found["id"] == first["id"]
             assert found["provider_session_id"] == "live_theirs"
-            other = await direct.line(MODEL)
-            assert await direct.store.find_request(conn, other, "live_of_srw") is None
+            assert await direct.store.find_request(conn, "live_of_another") is None
 
 
 class TestADroppedRequest:

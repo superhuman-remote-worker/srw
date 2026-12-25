@@ -509,3 +509,27 @@ class TestAPageAtOpenai:
         assert session["status"] == "active"
         assert session["metadata"]["voice"]["name"] == "Spare GPT"
         assert session["metadata"]["backup"]["since"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_voice_of_three_models_has_it_on_another_line(
+        self,
+        spare,
+        direct,  # noqa: F811
+    ):
+        """More of it is in ``test_live_other_line_postgres.py``; here the voice is
+        put together, and the gateway gets its three models."""
+        await spare.choose(expert=spare.second)
+        direct.app.state.resources.settings.live_audio_socket_enabled = True
+        direct.engine.create_refusal = (429, "insufficient_quota", "no")
+        answer = await direct.start()
+        assert answer.status_code == 201, answer.text
+        assert answer.json()["transport"]["type"] == "websocket"
+        talk = await spare.job(answer.json()["job_id"])
+        assert talk.session["voice"]["name"] == "Spare desk"
+        assert "insufficient_quota" in talk.session["backup"]["reason"]
+        [push] = spare.house.pushes()
+        assert push["llm"]["model"] == "b-gemma-4-12b-it" and "backup" not in push
+        [handoff] = direct.pod.handoffs
+        assert SECOND in handoff["accept"]["instructions"]
+        session = await direct.store.get(answer.json()["session_id"])
+        assert str(session["connector_id"]) == spare.desk.connector

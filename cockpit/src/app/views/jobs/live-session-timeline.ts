@@ -1,4 +1,4 @@
-import { LiveTalkLine } from '../../core/audio/live-talk-client';
+import { LiveTalkLine, continues, spaceBetween } from '../../core/audio/live-talk-client';
 import { TalkTurn } from '../../core/audio/talk-turns';
 import { LiveSession, LiveSessionEvent } from '../../core/models/live-session.model';
 
@@ -53,28 +53,30 @@ export function projectCallTimeline(events: readonly LiveSessionEvent[]): {
   );
   const timeline: CallTimelineEntry[] = [];
   const cards = new Map<string, BackOfficeCard>();
+  /** Each side's last bubble, and the last piece in it. */
+  const lastOf = new Map<LiveSessionEvent['speaker'], { bubble: TranscriptBubble; event: LiveSessionEvent }>();
   const explicitFollowUps: CallFollowUp[] = [];
   const followUpKeys = new Set<string>();
   let previous: LiveSessionEvent | null = null;
 
   for (const event of ordered) {
     if (event.kind === 'transcript') {
-      const last = timeline.at(-1);
-      if (
-        previous?.kind === 'transcript' &&
-        previous.speaker === event.speaker &&
-        last?.type === 'transcript'
-      ) {
-        // Deltas already carry their own whitespace; inserting spaces breaks
+      const own = lastOf.get(event.speaker);
+      const goesOn = previous?.kind === 'transcript' && previous.speaker === event.speaker;
+      if (own && (goesOn || continues(own.event, event))) {
+        // Pieces already carry their own whitespace; inserting spaces breaks
         // partial words such as "Schwimm" + "bad".
-        last.text += event.text;
+        own.bubble.text += spaceBetween(own.bubble.text, own.event, event, event.text) + event.text;
+        own.event = event;
       } else {
-        timeline.push({
+        const bubble: TranscriptBubble = {
           type: 'transcript',
           id: event.id,
           speaker: event.speaker,
           text: event.text,
-        });
+        };
+        timeline.push(bubble);
+        lastOf.set(event.speaker, { bubble, event });
       }
     } else if (['delegation', 'question', 'answer', 'fallback', 'follow_up'].includes(event.kind)) {
       const key = event.delegation_id ?? `event:${event.id}`;

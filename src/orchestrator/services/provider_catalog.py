@@ -374,6 +374,8 @@ class ProviderCatalogService:
     discovery: ProviderDiscovery
     probe: EndpointProbe
     subscriptions: SubscriptionDiscovery
+    #: Whether the voice gateway takes talks from a page.
+    page_talks: bool = False
 
     async def _reconcile_manifest(self) -> dict[str, Any] | None:
         return _manifest_value(
@@ -1040,7 +1042,7 @@ class ProviderCatalogService:
         """The primary and the backup voice as Admin → Defaults shows them."""
         from orchestrator.services.live.line_voices import default_voices
 
-        return await default_voices(self.store)
+        return await default_voices(self.store, page_talks=self.page_talks)
 
     async def _refuse_an_unusable_default(self, kind: str, model_id: str) -> None:
         row = await self.store.find_model_by_model_id(model_id)

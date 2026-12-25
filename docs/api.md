@@ -502,6 +502,13 @@ Such a line (`live_start.offer_required`) needs no voice gateway. The page's
 sound goes straight to OpenAI, and SRW joins the same talk for the transcript,
 the questions to the job, the cost and the end.
 
+**The answer may name a voice gateway all the same**, with a `transport` of the type
+`websocket` although the page sent an `offer`. That happens when GPT-Live cannot hold
+the talk and the installation's [backup voice](#when-a-voice-fails) takes it. Read
+`transport.type` and handle both; your server passes `transport` on as it is. The
+client file of this repository
+(`cockpit/src/app/core/audio/live-talk-client.ts`) does that.
+
 1. The page opens the microphone, makes an `RTCPeerConnection` with one audio
    track and the data channel `oai-events`, and calls `createOffer()` and
    `setLocalDescription()`. Give it a moment to gather its addresses.
@@ -701,8 +708,8 @@ with everybody (`is_global`), and none of its models may be restricted.
 `GET /api/admin/providers/defaults/live-voices` says who the two are, in `problem` why
 one of them cannot speak now, and in `backup_helped_7_days` how many talks the backup
 had to help. The backup also has `lines`, every line of the installation with `helps`:
-`always`, `start` (before the greeting only, at OpenAI) or `never`. `problem` has the
-reason, or says that it helps only phone calls or only talks from a page.
+`always`, `start` (before the greeting only, for a line at OpenAI) or `never`. `problem`
+has the reason, or says that it helps only phone calls or only talks from a page.
 
 The backup speaks with its own `prompt` and with the same persona, facts, greeting and
 `voice_prompt` of the job. It takes over
@@ -719,6 +726,20 @@ only another GPT-Live voice as its backup, and a line of the gateway only a voic
 its gateway can take, because a line has the key and the address of one of the two. When
 there is no backup, when it cannot help or when it fails too, the talk ends and the job
 fails with the reasons.
+
+**A talk from a page can begin on another line.** When OpenAI refuses it or does not
+answer, or when its line cannot be used, a backup that runs in the voice gateway takes the
+talk on a line of the gateway. It is the same start and the same job, which then has that
+other line as its connector. For this you need
+
+- a backup voice that is not GPT-Live,
+- a line of the voice gateway that the automation's owner may use in its project, with its
+  connector running (their own line comes first, then by name; it needs no automation), and
+- talks from a page switched on in the gateway (`voiceGateway.audioSocket.enabled`).
+
+The settings of that line count for the talk, for example its longest time. A phone call
+stays on the line it came in on, and a talk that has begun at OpenAI stays there: when it
+breaks off, start a new one.
 
 The talk's record (`GET /api/jobs/{id}/live-sessions`) then has `backup`:
 

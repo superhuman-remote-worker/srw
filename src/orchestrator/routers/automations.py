@@ -1354,7 +1354,9 @@ async def start_live_session(
 
     A line whose voice is GPT-Live has no gateway: the page sends the ``offer``
     of its WebRTC connection and gets ``{"type": "webrtc", "sdp"}``, the
-    provider's answer to it. The sound goes straight to the provider.
+    provider's answer to it. The sound goes straight to the provider. When the
+    provider cannot hold the talk and the installation's backup voice runs in a
+    voice gateway, such a page gets a ``websocket`` answer too.
 
     Send an ``Idempotency-Key`` to make a repeated request safe: the same key
     answers with the same job, and with the same ticket as long as no page has
