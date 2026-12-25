@@ -781,3 +781,27 @@ class TestOpTally:
         assert store.op_stats["lsjson"][0] == 1600
         assert store.drain_op_stats().startswith("1600 ops ")
         assert store.drain_op_stats() == "none"
+
+
+@pytest.mark.parametrize("operation", ["list", "list_dir", "delete_tree"])
+def test_strict_listing_never_turns_a_missing_remote_into_empty(operation):
+    store = RcloneObjectStore(
+        remote_type="s3", root="bucket", strict_missing_errors=True
+    )
+    with patch.object(
+        store, "_run", return_value=_cp(returncode=1, stderr=b"bucket not found")
+    ):
+        with pytest.raises(ObjectStoreError):
+            getattr(store, operation)("jobs/1/")
+
+
+@pytest.mark.parametrize("operation", ["list", "list_dir"])
+@pytest.mark.parametrize("code", [3, 4])
+def test_strict_listing_accepts_missing_path_codes(operation, code):
+    store = RcloneObjectStore(
+        remote_type="s3", root="bucket", strict_missing_errors=True
+    )
+    with patch.object(
+        store, "_run", return_value=_cp(returncode=code, stderr=b"directory not found")
+    ):
+        assert getattr(store, operation)("jobs/1/") == []

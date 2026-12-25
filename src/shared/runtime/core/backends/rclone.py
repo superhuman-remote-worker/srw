@@ -110,6 +110,8 @@ class RcloneObjectStore(ObjectStore):
         remote_name: Internal rclone remote alias (cosmetic; default ``srw``).
         transfer_timeout / meta_timeout: Per-op subprocess timeouts.
         rclone_bin: rclone executable name/path.
+        strict_missing_errors: Only accept missing-path exit codes on listings
+            and tree deletion; do not infer absence from provider error text.
         live_credential: A credential read at every spawn (a per-call bearer),
             merged over ``config`` for the child process only; None keeps the
             remote static.
@@ -126,9 +128,11 @@ class RcloneObjectStore(ObjectStore):
         meta_timeout: int = _DEFAULT_META_TIMEOUT,
         rclone_bin: str = "rclone",
         live_credential: Optional[LiveRemoteCredential] = None,
+        strict_missing_errors: bool = False,
     ):
         if not remote_type:
             raise ValueError("RcloneObjectStore requires a remote_type")
+        self._strict_missing_errors = strict_missing_errors
         self._type = remote_type
         self._config = dict(config or {})
         self._root = root.strip("/")
@@ -248,6 +252,13 @@ class RcloneObjectStore(ObjectStore):
 
     def _is_not_found(self, proc: subprocess.CompletedProcess) -> bool:
         return bool(_NOT_FOUND_RE.search(self._stderr(proc)))
+
+    def _missing_listing(self, proc: subprocess.CompletedProcess) -> bool:
+        # An error mentioning a missing bucket or remote is not an empty
+        # workspace. Strict readers accept only rclone's missing-path codes.
+        return proc.returncode in (3, 4) or (
+            not self._strict_missing_errors and self._is_not_found(proc)
+        )
 
     def _run_cancellable_stat(
         self,
@@ -556,7 +567,7 @@ class RcloneObjectStore(ObjectStore):
         # each one costs a HEAD per entry.
         proc = self._run(["lsjson", "--no-mimetype", self._remote_path(prefix)])
         if proc.returncode != 0:
-            if proc.returncode in (3, 4) or self._is_not_found(proc):
+            if self._missing_listing(proc):
                 return []
             raise ObjectStoreError(
                 f"rclone lsjson failed for {prefix}: {self._stderr(proc)}"
@@ -591,7 +602,7 @@ class RcloneObjectStore(ObjectStore):
             ]
         )
         if proc.returncode != 0:
-            if self._is_not_found(proc):
+            if self._missing_listing(proc):
                 return []
             raise ObjectStoreError(
                 f"rclone lsjson failed for {prefix}: {self._stderr(proc)}"
@@ -660,7 +671,7 @@ class RcloneObjectStore(ObjectStore):
             ["purge", self._remote_path(prefix.rstrip("/"))],
             timeout=self._transfer_timeout,
         )
-        if proc.returncode != 0 and not self._is_not_found(proc):
+        if proc.returncode != 0 and not self._missing_listing(proc):
             raise ObjectStoreError(
                 f"rclone purge failed for {prefix}: {self._stderr(proc)}"
             )

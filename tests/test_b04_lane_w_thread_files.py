@@ -1190,3 +1190,36 @@ class TestThreadFileDownload:
         response = await call(wire, "GET", self.PATH)
         assert response.status_code == status
         assert response.json()["detail"] == {"code": code, "message": "nope"}
+
+
+@pytest.mark.asyncio
+async def test_download_withholds_bytes_when_owner_access_changes(wire, monkeypatch):
+    from orchestrator.services.canvas_files import RawWorkspaceFile
+
+    class Gateway:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def read_download(self, thread, path):
+            # The first owner gate succeeded, but ownership changed in flight.
+            wire.state.thread = None
+            return path, RawWorkspaceFile(b"private content")
+
+    monkeypatch.setattr(thread_routes, "ThreadWorkspaceFileGateway", Gateway)
+    original = wire.app.state.thread_files_dependencies_factory
+    from dataclasses import replace
+
+    async def owner(request, store, thread_id):
+        if wire.state.thread is None:
+            raise HTTPException(403, "Access denied")
+        return USER, wire.state.thread
+
+    wire.app.state.thread_files_dependencies_factory = lambda: replace(
+        original(),
+        require_thread_owner=owner,
+    )
+    response = await call(
+        wire, "GET", f"/api/persistent/threads/{THREAD}/files/output/report.md"
+    )
+    assert response.status_code == 403
+    assert b"private content" not in response.content

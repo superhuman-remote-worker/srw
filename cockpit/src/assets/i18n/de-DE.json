@@ -932,6 +932,10 @@
     "legacyHeld": "Eine ältere Arbeitsbereichserstellung wird geprüft; ein Abschlussnachweis fehlt."
   },
   "jobs": {
+    "files": {
+      "empty": "No files here yet.",
+      "unavailable": "Files could not be loaded. Try again."
+    },
     "liveSessions": {
       "title": "Live-Sessions",
       "to": "an",

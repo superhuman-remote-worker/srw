@@ -179,6 +179,7 @@ def job_repo_dependencies(
         store=resources.postgres_db,
         repo_reads=job_repo_reads.JobRepoReadDependencies(
             forge=resources.gitea_client,
+            get_job=resources.postgres_db.get_job,
             resolve_job_repo=(
                 lambda job_id: subjob_output_operations.resolve_job_repo(
                     job_id,

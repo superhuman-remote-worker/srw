@@ -9,12 +9,12 @@ import {ApiService} from './api.service';
 import {WorkspaceFileDownloadService, workspaceFileViewType} from './workspace-file-download.service';
 
 describe('WorkspaceFileDownloadService', () => {
-  let api: {downloadThreadFile: ReturnType<typeof vi.fn>};
+  let api: {downloadThreadFile: ReturnType<typeof vi.fn>; downloadJobFile: ReturnType<typeof vi.fn>};
   let toast: {danger: ReturnType<typeof vi.fn>};
   let clicked: {href: string; download: string}[];
 
   beforeEach(() => {
-    api = {downloadThreadFile: vi.fn()};
+    api = {downloadThreadFile: vi.fn(), downloadJobFile: vi.fn()};
     toast = {danger: vi.fn()};
     clicked = [];
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:file');
@@ -53,6 +53,14 @@ describe('WorkspaceFileDownloadService', () => {
     expect(api.downloadThreadFile).toHaveBeenCalledWith('thread-1', 'output/site/index.html');
     expect(clicked).toEqual([{href: 'blob:file', download: 'index.html'}]);
     expect(toast.danger).not.toHaveBeenCalled();
+  });
+
+  it('saves an empty virtual job file', async () => {
+    api.downloadJobFile.mockReturnValue(of(new Blob([])));
+    const saved = await TestBed.inject(WorkspaceFileDownloadService).downloadFromJob('job-1', 'output/empty.txt');
+    expect(saved).toBe(true);
+    expect(clicked).toEqual([{href: 'blob:file', download: 'empty.txt'}]);
+    expect(api.downloadJobFile).toHaveBeenCalledWith('job-1', 'output/empty.txt');
   });
 
   it.each([

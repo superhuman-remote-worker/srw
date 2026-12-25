@@ -38,6 +38,8 @@ from orchestrator.services.managed_repository_authority import (
     revoke_and_delete_managed_repository,
 )
 
+from shared.job_file_visibility import LOOP_JOB_IGNORES
+
 logger = logging.getLogger(__name__)
 
 
@@ -64,24 +66,7 @@ class JobProvisioningError(RuntimeError):
 _LOOP_JOB_GITIGNORE = "\n".join(
     [
         "# Loop execution floor — job-scoped scratch stays out of the job commit.",
-        "workspace.md",
-        "plan.md",
-        "todos.yaml",
-        "archive/",
-        "tools/",
-        "documents/",
-        "reference/",
-        "skills/",
-        "notes/",
-        "instructions.md",
-        "task_brief.md",
-        ".srw_seeded",
-        "output/job_frozen.json",
-        "output/job_completion.json",
-        "repos/",
-        ".env",
-        "*.key",
-        "secrets*",
+        *LOOP_JOB_IGNORES,
         "",
     ]
 )

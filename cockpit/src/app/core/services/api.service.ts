@@ -2667,7 +2667,7 @@ export class ApiService {
   // ===== Repo Browser Endpoints (Gitea proxy) =====
 
   /**
-   * List directory contents from a job's Gitea repository.
+   * List files from a job's workspace store or committed Git branch.
    * @param jobId Job ID
    * @param path Directory path within the repo (empty for root)
    */
@@ -2680,17 +2680,11 @@ export class ApiService {
       .get<{ name: string; path: string; type: string; size: number }[]>(
         `${this.baseUrl}/jobs/${jobId}/repo/contents`,
         { params },
-      )
-      .pipe(
-        catchError((error) => {
-          console.error(`Failed to list repo contents for job ${jobId} path=${path}:`, error);
-          return of([]);
-        }),
       );
   }
 
   /**
-   * Get file content from a job's Gitea repository.
+   * Read a job file from its workspace store or committed Git branch.
    * A file that is not UTF-8 text (PDF, image, database) arrives with
    * `encoding: 'base64'`, its bytes base64-encoded and `size` in bytes.
    * @param jobId Job ID
@@ -2706,6 +2700,14 @@ export class ApiService {
           return of(null);
         }),
       );
+  }
+
+  /** Download a job file from the same source as its file browser. */
+  downloadJobFile(jobId: string, path: string): Observable<Blob> {
+    const params = new HttpParams().set('path', path).set('download', 'true');
+    return this.http.get(`${this.baseUrl}/jobs/${jobId}/repo/file`, {
+      params, responseType: 'blob',
+    });
   }
 
   // ===== Statistics Endpoints =====

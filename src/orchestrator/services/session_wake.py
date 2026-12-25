@@ -692,9 +692,8 @@ async def _format_wake_message(db: Any, row: dict[str, Any], thread_id: str) -> 
     deliverables = freeze.get("deliverables")
     read_hint = (
         "get_job for the summary; list_job_files / "
-        "get_job_file for the job repo's files (committed state as "
-        "of the worker's last push — mid-phase work is not visible; pass ref "
-        "for a phase tag)"
+        "get_job_file for job files (virtual jobs show current stored files; "
+        "Git jobs show their last push and accept ref for a phase tag)"
     )
     if isinstance(deliverables, list) and deliverables:
         lines.append(f"- Outputs: {len(deliverables)} deliverables — {read_hint}")
