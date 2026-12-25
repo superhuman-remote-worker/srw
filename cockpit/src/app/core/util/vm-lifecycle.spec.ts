@@ -30,6 +30,7 @@ describe('workspaceLifecycleReasonKey', () => {
     expect(workspaceLifecycleReasonKey('resource_reservation_held')).toBe('jobs.lifecycle.reason.capacity');
     expect(workspaceLifecycleReasonKey('active_workspace_access')).toBe('jobs.lifecycle.reason.access');
     expect(workspaceLifecycleReasonKey('disk_goes_with_vm')).toBe('jobs.lifecycle.reason.diskGoesWithVm');
+    expect(workspaceLifecycleReasonKey('volume_unchecked')).toBe('jobs.lifecycle.reason.volumeUnchecked');
   });
 
   it('maps the reasons a VM cannot start for', () => {

@@ -45,7 +45,10 @@ from orchestrator.services.session_vm_final_save import (
     HELD_END_KEY,
     delete_goes_on,
 )
-from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY
+from orchestrator.services.vm_rootdisk_use import (
+    KEPT_DISK_NOT_THERE_KEY,
+    ROOTDISK_FOUND_KEY,
+)
 from shared.pinned_vm_creation_retirement import REPLACED_VM_KEY
 from shared.session_retirement import (
     ACTIVE_CLAIM_KEY,
@@ -216,6 +219,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         VM_UPGRADE_SOURCE_KEY,
         REPLACED_VM_KEY,
         ROOTDISK_FOUND_KEY,
+        KEPT_DISK_NOT_THERE_KEY,
         FINAL_SAVE_KEY,
         HELD_END_KEY,
         FILES_GIVEN_UP_KEY,

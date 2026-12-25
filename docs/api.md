@@ -174,6 +174,12 @@ resumes the job, it goes on from its Git repository, without the files that were
 never pushed. With `volume_replaced` another volume claim has the name of the
 job's own, as after a restore from a backup. The files may be in it, so an
 administrator should look before the job is deleted; a resume answers `409`.
+The same is said of a job in a VM whose disk was kept and is not there when its next
+VM is to be made: no VM is made on an empty disk. When a person resumes such a job,
+the answer also says whether a saved copy of its files is in the snapshot store. A
+job that was cancelled can need its old disk; its resume then
+answers `409` for good, and a new job is needed. With `volume_unchecked` the server
+can't check yet whether the disk is there, and asks again.
 
 The job keeps its own status in each of these states: a job in
 `pending_review` whose workspace is asleep is still in `pending_review`.
@@ -212,7 +218,9 @@ are on is gone; the session can only be ended or deleted), `volume_replaced`
 a backup; the files may be in it, so an administrator should look before the
 session is deleted) or `null`;
 `idle_expires_at` and `next_retry_at` are always `null`. It is `null` for every
-other session; a VM session reports `workspace_lifecycle` instead.
+other session; a VM session reports `workspace_lifecycle` instead. There too
+`reason_code` is `volume_missing`, `volume_replaced` or `volume_unchecked` when the
+session's kept disk is gone, was replaced, or can't be checked yet.
 
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.

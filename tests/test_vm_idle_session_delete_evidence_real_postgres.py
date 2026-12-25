@@ -412,16 +412,6 @@ async def test_a_session_that_was_ended_in_its_sleep_is_resumed_on_its_disk(
     assert not cluster.disk
 
 
-def the_orchestrator_says_missing(monkeypatch):
-    """For a clean-up that was to keep the disk, and for no other."""
-    monkeypatch.setattr(
-        thread_cleanup,
-        "cleanup_stop_pvc_disposition",
-        lambda candidate: "purged" if candidate["purge_disk"] else "missing",
-        raising=False,
-    )
-
-
 async def cannot_be_resumed(db, thread_id):
     with pytest.raises(asyncpg.CheckViolationError, match="predecessor unproven"):
         await db.resume_thread(str(thread_id))
@@ -437,7 +427,6 @@ async def test_a_sleeping_session_whose_disk_is_gone_ends_and_is_deleted(
     thread, _operation, _source = await in_its_sleep(db, setup, monkeypatch, state)
     cluster = Cluster(db, monkeypatch, thread)
     cluster.disk = False
-    the_orchestrator_says_missing(monkeypatch)
 
     assert await click(db, thread) == "ended"
     # There is nothing to start again on, and a new disk would hide that.
@@ -461,7 +450,6 @@ class DiskIsGone(VmAndDiskGone):
 @pytest.mark.asyncio
 async def test_with_a_charge_a_missing_disk_does_not_hold_the_end(db, monkeypatch):
     case = await failed_upgrade(db, monkeypatch, abort=None)
-    the_orchestrator_says_missing(monkeypatch)
     thread_id, retirement = str(case["thread_id"]), case["retirement"]
 
     await operations(db, DiskIsGone(db, case)).cleanup_pinned_thread_retirement(
@@ -519,7 +507,6 @@ async def test_a_missing_disk_needs_the_proven_stop_of_its_own_vm(
     thread, _operation, source = await asleep_session(db, setup, monkeypatch)
     cluster = Cluster(db, monkeypatch, thread)
     cluster.disk = False
-    the_orchestrator_says_missing(monkeypatch)
     assert await click(db, thread) == "ended"
     holds = (
         "SELECT validate_vm_thread_cleanup_stop(a,s,true) "

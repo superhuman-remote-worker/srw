@@ -1,0 +1,641 @@
+"""The next VM of a Job or a Session gets its kept disk, or it is not made.
+
+On real PostgreSQL, with the real dispatcher, Resume, provisioner and handlers of the
+VM controller. Only Kubernetes and the clock are faked.
+"""
+# ruff: noqa: F811 -- imported pytest fixtures and their parameter names
+
+from __future__ import annotations
+
+import json
+import logging
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from fastapi import HTTPException
+from kubernetes.client import ApiException
+
+from orchestrator.schemas.job_controls import JobResumeRequest
+from orchestrator.services import job_controls, vm_kept_disk
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_VOLUME_MISSING,
+    RESTORE_VOLUME_REPLACED,
+    VOLUME_NOT_CHECKED_MESSAGE,
+    VOLUME_REPLACED_MESSAGE,
+)
+from orchestrator.services.vm_creation_retry_store import disk_is_gone
+from orchestrator.services.vm_idle_public import read_vm_idle_states
+from orchestrator.services.vm_provisioning_cleanup import VM_DISK_IS_UNCHECKED
+from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
+from tests.test_job_end_saves_first_real_postgres import _unchecked
+from tests.test_job_gets_its_next_vm_real_postgres import Dispatcher
+from tests.test_job_vm_never_made_real_postgres import (
+    _is_deleted,
+    _job,
+    no_wait,  # noqa: F401
+)
+from tests.test_kept_disk_survives_failed_creation_real_postgres import (
+    _kept_by_the_reaper,
+)
+from tests.test_uncharged_vm_job_delete_real_postgres import LANES
+from tests.test_vm_lifecycle_cleanup_real_postgres import (
+    _schema_applied,  # noqa: F401
+    controller_settings,  # noqa: F401
+    db as _db_fixture,
+    pg_dsn,  # noqa: F401
+    postgres_db_fixture,  # noqa: F401
+    profiled_idle_image_policy,  # noqa: F401
+)
+from vm_controller import controller as controller_module
+
+db = _db_fixture
+MISSING = {"state": "wake_held", "reason_code": "volume_missing"}
+REPLACED = {"state": "wake_held", "reason_code": "volume_replaced"}
+GOES_ON = job_controls.WORKSPACE_VOLUME_GIVEN_UP_MESSAGE
+
+
+def _names(owner):
+    return [(kind, f"agent-vm-{owner}-rootdisk") for kind in ("datavolumes", "pvc")]
+
+
+def _goes(owner):
+    """The disk is lost: nothing has its name any more. Returns what brings it back."""
+    objects = owner.cluster.objects
+    lost = {key: objects.pop(key) for key in _names(owner.owner)}
+    return lambda: objects.update(lost)
+
+
+def _made(owner):
+    return owner.requests.count("POST")
+
+
+def _deleted(owner):
+    return [kind for kind in owner.cluster.deleted if kind != "lease"]
+
+
+async def _page(owner):
+    return (
+        await read_vm_idle_states(
+            owner.db, owner_kind=owner.kind, owner_ids=[owner.owner]
+        )
+    ).get(owner.owner)
+
+
+def _said(caplog, owner):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+        and record.name.startswith("orchestrator.")
+        and owner.owner in record.getMessage()
+    ]
+
+
+async def _waiting(db, monkeypatch, lane="pinned"):
+    """A Job that starts again. Its VM is gone, and its disk was kept."""
+    job = await _job(db, monkeypatch, "a_disk", lane)
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,'{last_vm,namespace}',"
+        "to_jsonb($2::text)) WHERE id=$1",
+        UUID(job.owner),
+        controller_module.VM_NAMESPACE,
+    )
+    return job, Dispatcher(monkeypatch, job)
+
+
+async def _made_on_a_new_disk(job, dispatcher, monkeypatch):
+    """Its disk goes between the dispatcher's look and the creation, so the controller
+    makes a new one. Returns both."""
+    disk = job.disk_uid
+    make = job.controller.http_create
+
+    async def late(request):
+        if job.disk_uid == disk:
+            _goes(job)
+        return await make(request)
+
+    monkeypatch.setattr(job.controller, "http_create", late)
+    await dispatcher.passes(3)
+    new = job.disk_uid
+    assert new not in (None, disk) and _made(job) == 1
+    assert await _held(job) == (RESTORE_VOLUME_MISSING, disk)
+    return disk, new
+
+
+async def _held(job):
+    record = (await job.context()).get("workspace_restore") or {}
+    return record.get("held") and (record["last_error"], record["vm_disk"])
+
+
+async def _click(job, tmp_path, *, person=True, feedback=None):
+    """The answer of the real Resume, with its text."""
+    try:
+        answer = await job.resume_controls(tmp_path).resume_job_internal(
+            job.owner,
+            request=JobResumeRequest(feedback=feedback) if feedback else None,
+            user={"id": str(uuid4())} if person else None,
+            job=await job.row(),
+        )
+    except HTTPException as refused:
+        return refused.status_code, refused.detail
+    return answer["status"], answer["message"]
+
+
+async def _rows(job):
+    """The clean-ups of its disks. The controller's note that it takes a disk that is
+    there is none."""
+    return [
+        tuple(row)
+        for row in await job.db.fetch(
+            "SELECT source,outcome,pvc_uid::text FROM vm_workspace_cleanup_admissions "
+            "WHERE owner_id=$1 AND source<>'controller_rootdisk_adopt' "
+            "ORDER BY admitted_at",
+            UUID(job.owner),
+        )
+    ]
+
+
+# --- a Job --------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("durable", [False, True])
+async def test_a_job_gets_no_vm_on_an_empty_disk(
+    db, monkeypatch, tmp_path, caplog, lane, durable
+):
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", str(durable).lower())
+    disk = job.disk_uid
+    _goes(job)
+
+    await dispatcher.passes(4)
+
+    assert _made(job) == 0 and job.disk_uid is None
+    assert "vm" not in await job.context()
+    assert not await db.fetchval("SELECT count(*) FROM vm_creation_retries")
+    assert await _held(job) == (RESTORE_VOLUME_MISSING, disk)
+    assert await _page(job) == MISSING
+    assert await _rows(job) == []
+    [line] = _said(caplog, job)
+    assert disk in line and "until a person resumes it" in line
+
+    # Only a person decides that.
+    status, text = await _click(job, tmp_path, person=False)
+    assert (status, text) == (409, job_controls._ONLY_A_PERSON_MESSAGE)
+    assert await _held(job)
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("copy", [None, "older", "whole"])
+async def test_a_person_lets_it_go_on_without_its_files(
+    db, monkeypatch, tmp_path, lane, copy
+):
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    disk = job.disk_uid
+    _goes(job)
+    await dispatcher.passes()
+    if copy is not None:
+        snapshot = {
+            "status": "available",
+            "source_type": "vm",
+            "created_at": "2026-12-01T08:00:00+00:00",
+        }
+        await _unchecked(
+            db,
+            "UPDATE jobs SET context=context||$2::jsonb WHERE id=$1",
+            UUID(job.owner),
+            json.dumps({"snapshot": snapshot}),
+        )
+        monkeypatch.setattr(
+            vm_kept_disk, "archive_has_all_of", lambda *_: copy == "whole"
+        )
+
+    status, text = await _click(job, tmp_path)
+
+    assert (status, text) == (
+        "queued",
+        GOES_ON
+        + {
+            None: "",
+            "older": job_controls._OLDER_COPY_MESSAGE,
+            "whole": job_controls._SAVED_COPY_MESSAGE,
+        }[copy],
+    )
+    assert not await _held(job) and await _page(job) != MISSING
+    assert await _rows(job) == [("job_kept_disk_missing", "missing", disk)]
+    vm = await dispatcher.passes(3)
+    assert _made(job) == 1
+    assert vm["status"] == "created"
+    assert vm["rootdisk_pvc_uid"] == job.disk_uid not in (None, disk)
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_its_delete_is_not_held(db, monkeypatch, tmp_path, lane, accepted):
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    _goes(job)
+    await dispatcher.passes()
+    assert await _held(job)
+    if accepted:
+        assert (await _click(job, tmp_path))[0] == "queued"
+
+    assert await job.delete() == (200, "deleted")
+
+    await _is_deleted(job)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_disk_that_is_back_is_used(db, monkeypatch, tmp_path, lane):
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    disk = job.disk_uid
+    back = _goes(job)
+    await dispatcher.passes()
+    back()
+
+    status, text = await _click(job, tmp_path)
+
+    assert status == "queued" and not text.startswith(GOES_ON)
+    vm = await dispatcher.passes(2)
+    assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", disk)
+    assert await _rows(job) == [] and not await _held(job)
+
+
+@pytest.mark.asyncio
+async def test_a_disk_that_turns_up_again_is_not_deleted(db, monkeypatch, tmp_path):
+    """After a person has let the Job go on. The row says no more than "missing"."""
+    job, dispatcher = await _waiting(db, monkeypatch)
+    disk = job.disk_uid
+    back = _goes(job)
+    await dispatcher.passes()
+    assert (await _click(job, tmp_path))[0] == "queued"
+    back()
+
+    for _ in range(3):
+        await job.background()
+        await dispatcher.passes()
+
+    assert job.disk_uid == disk and not _deleted(job)
+    vm = await job.record()
+    assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", disk)
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("first", ["gone", "there"])
+async def test_another_disk_with_its_name_is_not_touched(
+    db, monkeypatch, tmp_path, lane, first
+):
+    """Somebody put it back from a backup, perhaps."""
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    disk = job.disk_uid
+    if first == "gone":
+        back = _goes(job)
+        await dispatcher.passes()
+        back()
+    other = job.cluster.put_claim_back(job.owner)["uid"]
+
+    await dispatcher.passes(2)
+    for _ in range(2):
+        assert await _click(job, tmp_path) == (409, VOLUME_REPLACED_MESSAGE)
+        await dispatcher.passes()
+
+    assert await _held(job) == (RESTORE_VOLUME_REPLACED, disk)
+    assert await _page(job) == REPLACED
+    assert _made(job) == 0 and job.disk_uid == other
+    assert not _deleted(job) and await _rows(job) == []
+
+
+def _hidden(job, monkeypatch, why):
+    """Nobody can say where the disk is. Returns what repairs that."""
+    with_answers = job.provisioner._query_http
+    if why == "no rights":
+
+        def refuses(**_kwargs):
+            raise ApiException(status=403)
+
+        job.cluster.read_namespaced_persistent_volume_claim = refuses
+        return lambda: vars(job.cluster).pop("read_namespaced_persistent_volume_claim")
+    if why == "timeout":
+        client = job.provisioner._http_client
+        job.provisioner._http_client = AsyncMock(
+            get=AsyncMock(side_effect=httpx.ReadTimeout("late")),
+            request=AsyncMock(side_effect=httpx.ReadTimeout("late")),
+        )
+        return lambda: setattr(job.provisioner, "_http_client", client)
+    if why == "not signed":
+        secret = controller_module.LIFECYCLE_HMAC_SECRET
+        monkeypatch.setattr(controller_module, "LIFECYCLE_HMAC_SECRET", b"another" * 8)
+        return lambda: monkeypatch.setattr(
+            controller_module, "LIFECYCLE_HMAC_SECRET", secret
+        )
+
+    async def answers(*args, **kwargs):
+        seen = dict(await with_answers(*args, **kwargs))
+        if why == "another namespace":
+            return seen | {"namespace": "another"}
+        seen.pop("namespace", None)
+        return seen
+
+    job.provisioner._query_http = answers
+    return lambda: vars(job.provisioner).pop("_query_http")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("why", "missing"),
+    [
+        ("no rights", False),
+        ("timeout", False),
+        ("not signed", False),
+        ("no rights", True),
+        ("another namespace", True),
+        ("an older controller", True),
+    ],
+)
+async def test_without_a_proof_it_waits_and_asks_again(
+    db, monkeypatch, tmp_path, caplog, why, missing
+):
+    job, dispatcher = await _waiting(db, monkeypatch)
+    disk = job.disk_uid
+    if missing:
+        _goes(job)
+    repaired = _hidden(job, monkeypatch, why)
+
+    await dispatcher.passes(3)
+
+    row = await job.row()
+    assert _made(job) == 0 and not await _held(job)
+    assert await _rows(job) == [] and row["error_message"] is None
+    assert not _said(caplog, job)
+
+    for _ in range(2):
+        await _unchecked(
+            db,
+            "UPDATE jobs SET updated_at=now()-interval '11 minutes' WHERE id=$1",
+            UUID(job.owner),
+        )
+        await dispatcher.passes(2)
+    assert (await job.row())["error_message"] == VM_DISK_IS_UNCHECKED
+    [line] = _said(caplog, job)
+    assert disk in line and _made(job) == 0
+
+    repaired()
+    vm = await dispatcher.passes(2)
+    if missing:
+        assert await _held(job) == (RESTORE_VOLUME_MISSING, disk)
+        assert _made(job) == 0
+    else:
+        assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", disk)
+        assert not (await job.row())["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_a_resume_cannot_tell_either(db, monkeypatch, tmp_path):
+    job, dispatcher = await _waiting(db, monkeypatch)
+    _goes(job)
+    await dispatcher.passes()
+    held = await _held(job)
+    _hidden(job, monkeypatch, "no rights")
+
+    assert await _click(job, tmp_path) == (503, VOLUME_NOT_CHECKED_MESSAGE)
+
+    assert await _held(job) == held and await _rows(job) == []
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_disk_that_goes_after_it_was_looked_for(
+    db, monkeypatch, tmp_path, lane
+):
+    """The controller made a new one then. No agent starts on it."""
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    disk, new = await _made_on_a_new_disk(job, dispatcher, monkeypatch)
+    assert await _page(job) == MISSING
+    status, text = await _click(job, tmp_path)
+    assert status == "queued" and text.startswith(GOES_ON)
+    assert await _rows(job) == [("job_kept_disk_missing", "missing", disk)]
+    vm = await dispatcher.passes(3)
+    assert not await _held(job)
+    assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", new)
+    assert job.disk_uid == new and not _deleted(job)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_disk_that_was_deleted_on_purpose_is_not_missed(db, monkeypatch, lane):
+    """That is known, and the Job is told of it in another way."""
+    job, dispatcher = await _waiting(db, monkeypatch, lane)
+    old = (await job.context())["last_vm"]
+    intent = {
+        "owner_kind": "job",
+        "owner_id": job.owner,
+        "provision_generation": old["provision_generation"],
+        "vm_uid": old["vm_uid"],
+        "pvc_uid": old["rootdisk_pvc_uid"],
+        "purge_disk": True,
+        "resource": "vm_workspace",
+        "source": "job_terminal_vm_release",
+    }
+    await _unchecked(
+        db,
+        "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,pvc_uid,"
+        "source,request_id,intent_digest,completed_at,outcome) VALUES("
+        "gen_random_uuid(),'job',$1,$2,$3,gen_random_uuid(),$4,now(),'completed')",
+        UUID(job.owner),
+        UUID(old["rootdisk_pvc_uid"]),
+        intent["source"],
+        cleanup_intent_digest(intent),
+    )
+    _goes(job)
+
+    vm = await dispatcher.passes(2)
+
+    assert vm["status"] == "created" and _made(job) == 1
+    assert vm["rootdisk_pvc_uid"] == job.disk_uid != old["rootdisk_pvc_uid"]
+    assert not await _held(job) and await _page(job) != MISSING
+
+
+@pytest.mark.asyncio
+async def test_the_row_is_only_about_this_disk_of_this_job(db, monkeypatch, tmp_path):
+    job, dispatcher = await _waiting(db, monkeypatch)
+    old = (await job.context())["last_vm"]
+    _goes(job)
+    await dispatcher.passes()
+    assert (await _click(job, tmp_path))[0] == "queued"
+
+    async with db.acquire() as conn:
+
+        async def gone(owner=job.owner, **changed):
+            return await disk_is_gone(conn, UUID(owner), old | changed)
+
+        assert await gone()
+        assert not await gone(owner=str(uuid4()))
+        assert not await gone(rootdisk_pvc_uid=str(uuid4()))
+        assert not await gone(vm_uid=str(uuid4()))
+
+
+# --- a Session ----------------------------------------------------------------
+
+
+async def _session(db, monkeypatch):
+    session, before = await _kept_by_the_reaper(db, monkeypatch)
+    await _unchecked(
+        db,
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,namespace}',"
+        "to_jsonb($2::text)) WHERE id=$1",
+        UUID(session.owner),
+        controller_module.VM_NAMESPACE,
+    )
+    return session, before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", [False, True], ids=["missing", "replaced"])
+@pytest.mark.parametrize("permanent", [False, True], ids=["end", "delete"])
+async def test_a_session_gets_no_vm_on_an_empty_disk(
+    db, monkeypatch, caplog, other, permanent
+):
+    session, before = await _session(db, monkeypatch)
+    if other:
+        session.cluster.put_claim_back(session.owner)
+    else:
+        _goes(session)
+    there = session.disk_uid
+
+    for _ in range(3):
+        vm = await session.opens()
+
+    assert _made(session) == 0 and session.disk_uid == there
+    session.asleep(vm, before)
+    assert vm["kept_disk_not_there"]["pvc_uid"] == before["rootdisk_pvc_uid"]
+    assert await _page(session) == (REPLACED if other else MISSING)
+    assert len([line for line in _said(caplog, session) if "gets no VM" in line]) == 1
+
+    if other and permanent:
+        # Only a look by hand says whose files these are.
+        with pytest.raises(HTTPException) as refused:
+            await session.ends(permanent=True)
+        assert "An administrator has to look at it" in refused.value.detail["message"]
+    else:
+        await session.ends(permanent=permanent)
+    if not permanent:
+        # An End in between does not turn it into a start on an empty disk.
+        session.asleep(await session.opens(), before)
+        assert _made(session) == 0
+        assert await _page(session) == (REPLACED if other else MISSING)
+        if not other:
+            await session.ends(permanent=True)
+    assert session.disk_uid == there
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disk", "purge", "says"),
+    [
+        ("there", False, "retained"),
+        ("missing", False, "missing"),
+        ("replaced", False, "missing"),
+        ("missing elsewhere", False, None),
+        ("missing", True, "purged"),
+        ("there", True, None),
+    ],
+)
+async def test_the_proof_of_its_end_says_where_the_disk_is(
+    db, monkeypatch, disk, purge, says
+):
+    session, before = await _session(db, monkeypatch)
+    if disk == "replaced":
+        session.cluster.put_claim_back(session.owner)
+    elif disk != "there":
+        _goes(session)
+    if disk == "missing elsewhere":
+        # The controller works in another namespace now.
+        monkeypatch.setattr(controller_module, "VM_NAMESPACE", "elsewhere")
+
+    proof = await session.provisioner.attest_vm_cleanup_stop(
+        {
+            "owner_kind": "thread",
+            "owner_id": session.owner,
+            "provision_generation": before["provision_generation"],
+            "vm_uid": before["vm_uid"],
+            "vmi_uid": None,
+            "launcher_uid": None,
+            "pvc_uid": before["rootdisk_pvc_uid"],
+            "purge_disk": purge,
+        }
+    )
+
+    assert (proof and proof["pvc_disposition"]) == says
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_disk_went_with_its_vm_gets_a_new_one(db, monkeypatch):
+    session, before = await _session(db, monkeypatch)
+    await _unchecked(
+        db,
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,rootdisk}','null') "
+        "WHERE id=$1",
+        UUID(session.owner),
+    )
+    _goes(session)
+
+    # Opening it brings only a kept disk back. A new VM is made as on its first day.
+    await session.opens()
+    thread = await db.get_thread(session.owner)
+    assert await session.provisioner.create_thread_vm(
+        session.owner,
+        expected_runtime_generation=str(thread["runtime_generation"]),
+        expected_vm_context=await session.record(),
+    )
+
+    vm = await session.record()
+    assert vm["status"] == "created" and _made(session) == 1
+    assert vm["rootdisk_pvc_uid"] == session.disk_uid != before["rootdisk_pvc_uid"]
+
+
+@pytest.mark.asyncio
+async def test_a_session_starts_when_its_disk_is_back(db, monkeypatch):
+    session, before = await _session(db, monkeypatch)
+    back = _goes(session)
+    await session.opens()
+    back()
+
+    vm = await session.opens()
+
+    session.runs(vm, before["rootdisk_pvc_uid"])
+    assert not vm.get("kept_disk_not_there")
+    assert (await _page(session) or {}).get("reason_code") != "volume_missing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["no rights", "timeout", "an older controller"])
+async def test_a_session_waits_while_nobody_can_tell(db, monkeypatch, why):
+    session, before = await _session(db, monkeypatch)
+    if why == "an older controller":
+        _goes(session)
+    _hidden(session, monkeypatch, why)
+
+    vm = await session.opens()
+
+    assert _made(session) == 0
+    session.asleep(vm, before)
+    assert vm["kept_disk_not_there"]["reason"] == "volume_unchecked"
+    assert await _page(session) == {"state": "waking"}
+    await _unchecked(
+        db,
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,kept_disk_not_there,at}',"
+        "to_jsonb($2::int)) WHERE id=$1",
+        UUID(session.owner),
+        1,
+    )
+    assert await _page(session) == {
+        "state": "waking",
+        "reason_code": "volume_unchecked",
+    }

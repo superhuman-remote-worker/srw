@@ -12,6 +12,12 @@ from typing import Any
 from uuid import UUID
 
 from orchestrator.services.vm_creation_owner_view import thread_creation_is_starting
+from orchestrator.services.vm_kept_disk import (
+    VOLUME_MISSING,
+    VOLUME_REPLACED,
+    VOLUME_UNCHECKED,
+    not_there_view,
+)
 from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.workspace_idle_policy import (
     DEFAULT_WARM_SECONDS,
@@ -38,6 +44,9 @@ _SAFE_REASONS = {
     "disk_missing",
     DISK_UNUSABLE,
     "disk_goes_with_vm",
+    VOLUME_MISSING,
+    VOLUME_REPLACED,
+    VOLUME_UNCHECKED,
     "execution_manifest_changed",
     "job_admission_expired",
 }
@@ -73,13 +82,16 @@ def project_vm_idle_state(
         return None
     context = _object(row["context"] if owner_kind == "job" else row["metadata"])
     vm = _object(context.get("vm"))
+    ended = row["status"] in {"completed", "failed", "cancelled", "ended"}
+    if not ended and (lost := not_there_view(owner_kind, context)) is not None:
+        return lost
     if not vm:
         return None
     if (owner_kind == "thread" and row["execution_lane"] != "pinned") or (
         owner_kind == "job" and row["execution_lane"] not in {"stateless", "pinned"}
     ):
         return {"state": "unsupported", "reason_code": "unsupported_lane"}
-    if row["status"] in {"completed", "failed", "cancelled", "ended"}:
+    if ended:
         return None
     if (
         vm.get("status") == "failed"

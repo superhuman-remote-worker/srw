@@ -24,6 +24,8 @@ container workspace and carries a one-time notice for the job's agent:
   restore then makes a new, empty claim. The write that finishes the restore
   removes it (``complete_managed_repository_workspace_restore_work``), and so
   do a new hold for the volume and a new workspace.
+- ``vm_disk``: the disk that the job's next VM was to get, when the job is held
+  because it is not there (:func:`vm_disk_hold`).
 - ``notice_pending``, ``notice_id`` and ``source``: the agent is told once
   that its workspace was restored from a snapshot (``source="snapshot"``) or
   came back on its own volume (``source="volume"``), that its processes were
@@ -108,6 +110,10 @@ RESTORE_VOLUME_MISSING = "workspace volume is gone"
 #: of the job's own, as after a restore from a backup. The files may be in it:
 #: nobody goes on without them by a Resume.
 RESTORE_VOLUME_REPLACED = "workspace volume was replaced"
+#: What a person is told who asks for the VM of a job whose kept disk is not there.
+VOLUME_GONE_MESSAGE = (
+    "The storage of this job is gone. Resume lets the job go on from Git."
+)
 #: What a person is told of such a claim: by a Resume, or as the error of the
 #: job whose new workspace was not made on it.
 VOLUME_REPLACED_MESSAGE = (
@@ -315,7 +321,7 @@ async def _end_wait_on_conn(conn, job_id: str, error: str) -> None:
 
 
 async def hold_restore_for_volume(
-    pool, *, job_id: str, error: str
+    pool, *, job_id: str, error: str, vm_disk: str | None = None
 ) -> Literal["first", "again"] | None:
     """Hold a restore whose volume claim is not there (``error`` is one of
     :data:`RESTORE_VOLUME_HOLDS`): one counted attempt, held at once.
@@ -325,6 +331,10 @@ async def hold_restore_for_volume(
     first. ``"again"``: this reason was recorded before, and a Resume lifted
     the hold since. The hold ends an accepted loss
     (:func:`accepted_volume_loss`).
+
+    ``vm_disk``: the UID of the disk that the job's next VM did not get. Such a
+    job has no container to restore, and starts no VM while it is held
+    (:func:`vm_disk_hold`).
     """
     job_uuid = _job_uuid(job_id)
     async with pool.acquire() as conn, conn.transaction():
@@ -336,13 +346,16 @@ async def hold_restore_for_volume(
             job_uuid,
             WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
         )
-        if row is None or not row["unrestored"]:
+        if row is None or not (row["unrestored"] or vm_disk):
             return None
         record = {**_ZERO_RECORD, **(_stored(row["record"]) or {})}
-        told = record["last_error"] == error
+        told = record["last_error"] == error and record.get("vm_disk") == vm_disk
         if told and record["held"] is True:
             return None
         record.pop("volume_loss_accepted", None)
+        record.pop("vm_disk", None)
+        if vm_disk:
+            record["vm_disk"] = vm_disk
         previous = record["attempts"]
         record.update(
             attempts=(previous if type(previous) is int and previous > 0 else 0) + 1,
@@ -352,6 +365,17 @@ async def hold_restore_for_volume(
         )
         await _write_record(conn, job_uuid, record)
         return "again" if told else "first"
+
+
+def vm_disk_hold(
+    context: Mapping[str, Any] | str | None,
+) -> tuple[str, str] | None:
+    """The disk that a VM job is held for, and the ``last_error`` that says why."""
+    record = _context_mapping(context).get(RESTORE_KEY)
+    if not isinstance(record, Mapping) or record.get("held") is not True:
+        return None
+    disk, error = record.get("vm_disk"), record.get("last_error")
+    return (disk, error) if disk and error in RESTORE_VOLUME_HOLDS else None
 
 
 async def record_restore_success(
@@ -459,9 +483,10 @@ async def reset_restore_hold(
     """Start counting failed restores again; True when the record was held.
 
     Sets ``attempts=0``, ``held=False`` and ``held_at=None`` on the record
-    under ``key`` and keeps the rest. A job without that record is left as it
-    is (False). ``accept_lost_volume`` is the UID of the volume claim a person
-    goes on without: it is stored as ``volume_loss_accepted``.
+    under ``key``, drops ``vm_disk`` and keeps the rest. A job without that
+    record is left as it is (False). ``accept_lost_volume`` is the UID of the
+    volume claim a person goes on without: it is stored as
+    ``volume_loss_accepted``.
     """
     key = _record_key(key)
     try:
@@ -469,27 +494,42 @@ async def reset_restore_hold(
     except ValueError:
         return False
     async with pool.acquire() as conn, conn.transaction():
-        row = await _locked_record(conn, job_uuid, key)
-        stored = _stored(row["record"]) if row is not None else None
-        if stored is None:
-            return False
-        await _write_record(
-            conn,
-            job_uuid,
-            {
-                **stored,
-                "attempts": 0,
-                "held": False,
-                "held_at": None,
-                **(
-                    {"volume_loss_accepted": accept_lost_volume}
-                    if accept_lost_volume is not None
-                    else {}
-                ),
-            },
-            key,
+        return await reset_restore_hold_on_conn(
+            conn, job_uuid, key=key, accept_lost_volume=accept_lost_volume
         )
-        return stored.get("held") is True
+
+
+async def reset_restore_hold_on_conn(
+    conn,
+    job_uuid: UUID,
+    *,
+    key: str = RESTORE_KEY,
+    accept_lost_volume: str | None = None,
+) -> bool:
+    """:func:`reset_restore_hold` in the caller's transaction."""
+    row = await _locked_record(conn, job_uuid, key)
+    stored = _stored(row["record"]) if row is not None else None
+    if stored is None:
+        return False
+    held = stored.get("held") is True
+    stored.pop("vm_disk", None)
+    await _write_record(
+        conn,
+        job_uuid,
+        {
+            **stored,
+            "attempts": 0,
+            "held": False,
+            "held_at": None,
+            **(
+                {"volume_loss_accepted": accept_lost_volume}
+                if accept_lost_volume is not None
+                else {}
+            ),
+        },
+        key,
+    )
+    return held
 
 
 def accepted_volume_loss(context: Mapping[str, Any] | str | None) -> str | None:

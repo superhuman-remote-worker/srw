@@ -9,6 +9,7 @@ export function workspaceLifecycleReasonKey(reason: string): string {
   if (reason === 'active_workspace_access') return 'jobs.lifecycle.reason.access';
   if (reason === 'volume_missing') return 'jobs.lifecycle.reason.volumeMissing';
   if (reason === 'volume_replaced') return 'jobs.lifecycle.reason.volumeReplaced';
+  if (reason === 'volume_unchecked') return 'jobs.lifecycle.reason.volumeUnchecked';
   if (reason === 'last_volume_busy') return 'jobs.lifecycle.reason.lastVolumeBusy';
   if (reason === 'restore_failed') return 'jobs.lifecycle.reason.restoreFailed';
   if (reason === 'snapshot_store_unavailable') return 'jobs.lifecycle.reason.storeUnavailable';

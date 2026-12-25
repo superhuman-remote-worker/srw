@@ -285,7 +285,11 @@ class ThreadCleanupResource:
             "controller_authenticated": True,
             "pvc_disposition": cleanup_stop_pvc_disposition(candidate),
         }
-        if proof != expected:
+        # The disk that was to stay can be gone when the VM has stopped.
+        if proof != expected and (
+            expected["pvc_disposition"] != "retained"
+            or proof != expected | {"pvc_disposition": "missing"}
+        ):
             raise ResourceAdmissionError("resource_cleanup_stop_unproven")
         zero = await conn.fetchval(
             "SELECT id FROM managed_repository_process_zero_receipts "

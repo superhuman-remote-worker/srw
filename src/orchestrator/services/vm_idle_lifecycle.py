@@ -36,6 +36,12 @@ from orchestrator.services.vm_creation_retry_store import (
     VMCreationRetryConflict,
     VMCreationRetryStore,
 )
+from orchestrator.services.vm_kept_disk import (
+    VOLUME_MISSING,
+    VOLUME_REPLACED,
+    VOLUME_UNCHECKED,
+    why_session_has_no_vm,
+)
 from orchestrator.services.vm_provisioner import (
     VMTeardownIdentity,
     vm_persistent_rootdisk_enabled,
@@ -79,14 +85,17 @@ DISK_UNCONFIRMED = "disk_unconfirmed"
 # Refusals of a start that asking again cannot change, and their public names.
 _FINAL_REFUSALS = {
     RETAINED_DISK_GONE: DISK_MISSING,
+    VOLUME_MISSING: VOLUME_MISSING,
+    VOLUME_REPLACED: VOLUME_REPLACED,
     "execution_manifest_changed": "execution_manifest_changed",
     "job_admission_expired": "job_admission_expired",
 }
-# Refusals of a start that belong to an ordinary control of the Job.
+# Refusals of a start that belong to an ordinary control of the Job, or to an outage.
 _PASSING_REFUSALS = {
     "job_control_busy",
     "job_completion_pending",
     "predecessor_cleanup_pending",
+    VOLUME_UNCHECKED,
 }
 # Nobody should wait in front of a wake that is held for one of these.
 _GIVEN_UP = [
@@ -5462,6 +5471,12 @@ class VMIdleLifecycleService:
             return True
         progress = await self.store.wake_progress(operation)
         if progress.state == "no_vm" and progress.reason is None:
+            thread = await self.db.get_thread(owner_id) or {}
+            refused = why_session_has_no_vm(
+                _object(_object(thread.get("metadata")).get("vm"))
+            )
+            if refused is not None:
+                return await self._start_refused(operation, refused)
             return await self._held(operation, "wake_creation_refused")
         return await self._wait_for_thread_vm(operation, progress)
 

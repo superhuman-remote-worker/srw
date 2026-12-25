@@ -243,6 +243,21 @@ def controller_provisioner(store, controller_setup, monkeypatch):
     provisioner._controller_url = "http://controller.test"
     provisioner._http_client = object()
     provisioner._lifecycle_hmac_secret = SECRET
+
+    async def left(owner_id, _generation):
+        """The controller's answer about the disk, after the VM is gone."""
+        disk = controller_setup[1].read(
+            "PersistentVolumeClaim", f"agent-vm-{owner_id}-rootdisk"
+        )
+        return {
+            "machine": False,
+            "stranger": None,
+            "pvc_uid": disk["metadata"]["uid"],
+            "made_by": None,
+            "going": False,
+        }
+
+    provisioner.what_is_left_of_job_vm = left
     return provisioner
 
 

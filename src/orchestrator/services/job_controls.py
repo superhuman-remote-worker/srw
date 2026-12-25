@@ -41,6 +41,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     RESTORE_VOLUME_HOLDS,
     RESTORE_VOLUME_REPLACED,
+    VOLUME_GONE_MESSAGE,
     VOLUME_NOT_CHECKED_MESSAGE,
     VOLUME_REPLACED_MESSAGE,
     VOLUME_UNNAMED_MESSAGE,
@@ -77,6 +78,17 @@ from shared.container_recovery import CONTAINER_CREATING_STATUSES
 from orchestrator.services.job_vm_final_save import (
     admit_job_disk_purge,
     purge_job_vm_disk,
+)
+from orchestrator.services.vm_kept_disk import (
+    VOLUME_MISSING,
+    KeptDiskNotThere,
+    KeptDiskUnchecked,
+    go_on_without,
+    kept_disk,
+    lost_disk_of_job,
+    needs_its_disk,
+    saved_copy_of,
+    state_of,
 )
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
 from orchestrator.services.vm_provisioning_cleanup import (
@@ -116,6 +128,22 @@ CASE WHEN jsonb_typeof(context->'vm')='object'
 #: on. It says what was observed, not that somebody deleted the storage.
 WORKSPACE_VOLUME_GIVEN_UP_MESSAGE = (
     "The storage of this job is gone — queued; the job goes on from Git"
+)
+#: Added to it when there is a snapshot of the job's VM, with all that the job did on
+#: that disk or with less.
+_SAVED_COPY_MESSAGE = (
+    ". A saved copy of the old files is in the snapshot store. It was not put back."
+)
+_OLDER_COPY_MESSAGE = (
+    ". An older copy of its files is in the snapshot store. It was not put back."
+)
+#: A cancelled job whose disk was kept for its Resume starts on that disk only.
+_NEEDS_ITS_STORAGE_MESSAGE = (
+    "The storage of this job is gone. It was cancelled, so it can't go on without it. "
+    "Start a new job instead."
+)
+_ONLY_A_PERSON_MESSAGE = (
+    "Only a person can decide this, in the app: Resume there goes on from Git."
 )
 
 
@@ -332,14 +360,21 @@ class JobControlOperations:
                 status_code=503,
                 detail="VM provisioning not available (no NATS or K8s)",
             )
-        success = await self.dependencies.vm_provisioner.create_vm(
-            job_id=body.job_id,
-            agent_config=body.agent_config,
-            vm_image=body.vm_image,
-            cpu_cores=body.cpu_cores,
-            memory=body.memory,
-            description=body.description,
-        )
+        try:
+            success = await self.dependencies.vm_provisioner.create_vm(
+                job_id=body.job_id,
+                agent_config=body.agent_config,
+                vm_image=body.vm_image,
+                cpu_cores=body.cpu_cores,
+                memory=body.memory,
+                description=body.description,
+            )
+        except KeptDiskUnchecked:
+            raise _volume_refusal("unknown") from None
+        except KeptDiskNotThere as refused:
+            if refused.reason != VOLUME_MISSING:
+                raise _volume_refusal("replaced") from None
+            raise HTTPException(status_code=409, detail=VOLUME_GONE_MESSAGE) from None
         if not success:
             raise HTTPException(status_code=500, detail="Failed to create VM")
         return {
@@ -1213,33 +1248,9 @@ class JobControlOperations:
                 completion_owner_command_id, completion_owner, control_claim
             )
         )
-        if job.get("execution_lane") == "stateless":
-            queued = await store.prepare_stateless_job_for_workspace_resume(
-                job_id,
-                "workspace_container",
-                context_merge,
-                keep_workspace_container=True,
-                **fences,
-            )
-            if not queued:
-                # A legacy/operator-created VM row may be repaired to the
-                # pinned lane while this request waits for the queue lock.
-                # Refresh exactly once and retry the pinned write; its status
-                # CAS still prevents a concurrent terminal control from being
-                # resurrected.
-                refreshed = await store.get_job(job_id)
-                if (
-                    refreshed
-                    and refreshed.get("execution_lane") == "pinned"
-                    and str(refreshed.get("status") or "") == expected_status
-                ):
-                    queued = await store.queue_job_for_resume(
-                        job_id, context_merge, **fences
-                    )
-                    if queued:
-                        job.update(refreshed)
-        else:
-            queued = await store.queue_job_for_resume(job_id, context_merge, **fences)
+        queued = await self._queue_with_its_workspace(
+            job_id, job, context_merge, **fences
+        )
         if queued and lost_volume is not None:
             # A dispatcher pass before this write finds the job held.
             await reset_restore_hold(
@@ -1287,14 +1298,97 @@ class JobControlOperations:
         if state != "gone":
             raise _volume_refusal(state)
         if not person_resumes:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "Only a person can decide this, in the app: "
-                    "Resume there goes on from Git."
-                ),
-            )
+            raise HTTPException(status_code=409, detail=_ONLY_A_PERSON_MESSAGE)
         return claim
+
+    async def _queue_with_its_workspace(
+        self,
+        job_id: str,
+        job: dict[str, Any],
+        context_merge: dict[str, Any] | None,
+        *,
+        expected_status: str,
+        **fences: Any,
+    ) -> bool:
+        """Queue a job for the dispatcher's preflight, and keep the records of its
+        workspace. ``job`` is updated in place when the row moved to the pinned lane
+        while this ran."""
+        store = self.dependencies.store
+        fences["expected_status"] = expected_status
+        if job.get("execution_lane") != "stateless":
+            return await store.queue_job_for_resume(job_id, context_merge, **fences)
+        if await store.prepare_stateless_job_for_workspace_resume(
+            job_id,
+            "workspace_container",
+            context_merge,
+            keep_workspace_container=True,
+            **fences,
+        ):
+            return True
+        # A legacy/operator-created VM row may be repaired to the pinned lane
+        # while this request waits for the queue lock. Refresh exactly once and
+        # retry the pinned write; its status CAS still prevents a concurrent
+        # terminal control from being resurrected.
+        refreshed = await store.get_job(job_id)
+        if (
+            not refreshed
+            or refreshed.get("execution_lane") != "pinned"
+            or str(refreshed.get("status") or "") != expected_status
+            or not await store.queue_job_for_resume(job_id, context_merge, **fences)
+        ):
+            return False
+        job.update(refreshed)
+        return True
+
+    async def _go_on_without_the_vm_disk(
+        self, job_id: str, job: Mapping[str, Any], *, person_resumes: bool
+    ) -> str | None:
+        """The same for a job whose VM was not made because its kept disk is not
+        there (``vm_kept_disk``): the answer when it goes on without it, None when
+        the job does not wait for a disk any more, or the disk is back.
+        """
+        store = self.dependencies.store
+        pvc_uid = await lost_disk_of_job(store, {**job, "id": job_id})
+        if pvc_uid is None:
+            return None
+        context = _job_context(job)
+        disk = await kept_disk(
+            store,
+            owner_kind="job",
+            owner_id=job_id,
+            document=context,
+            pvc_uid=pvc_uid,
+        )
+        state = (
+            "there"
+            if disk is None
+            else await state_of(self.dependencies.vm_provisioner, job_id, disk)
+        )
+        if state == "there":
+            await reset_restore_hold(store, job_id=job_id)
+            return None
+        if state == "replaced":
+            await hold_restore_for_volume(
+                store, job_id=job_id, error=RESTORE_VOLUME_REPLACED, vm_disk=pvc_uid
+            )
+        if state != "gone":
+            raise _volume_refusal(state)
+        if await needs_its_disk(store, job_id):
+            raise HTTPException(status_code=409, detail=_NEEDS_ITS_STORAGE_MESSAGE)
+        if not person_resumes:
+            raise HTTPException(status_code=409, detail=_ONLY_A_PERSON_MESSAGE)
+        if not await go_on_without(store, job_id, disk):
+            raise await self._resume_refused(
+                job_id, "Job changed while it was being queued for resume"
+            )
+        return (
+            WORKSPACE_VOLUME_GIVEN_UP_MESSAGE
+            + {
+                None: "",
+                "whole": _SAVED_COPY_MESSAGE,
+                "older": _OLDER_COPY_MESSAGE,
+            }[saved_copy_of(context, disk.pvc_uid)]
+        )
 
     async def _refuse_beside_another_volume(
         self, job_id: str, job: Mapping[str, Any]
@@ -1812,6 +1906,8 @@ class JobControlOperations:
                     context_merge = stamp_pinned_resume_input_ids(context_merge)
                 return context_merge
 
+            given_up: str | None = None
+
             async def _queued_answer(
                 message: str,
                 queued: bool,
@@ -1884,7 +1980,11 @@ class JobControlOperations:
                     f"{job['status']}, feedback: {bool(feedback)})"
                 )
                 self.dependencies.trigger_dispatch()
-                return {"status": "queued", "message": message, "job_id": job_id}
+                return {
+                    "status": "queued",
+                    "message": given_up or message,
+                    "job_id": job_id,
+                }
 
             async def _queue_for_dispatch(
                 message: str,
@@ -2034,6 +2134,31 @@ class JobControlOperations:
                     control_claim=control_claim,
                     reset_held_restore=reset_held_restore,
                 )
+
+            given_up = await self._go_on_without_the_vm_disk(
+                job_id, job, person_resumes=user is not None
+            )
+            if given_up is not None:
+                job = dict(await self.dependencies.store.get_job(job_id) or job)
+                resume_context = _job_context(job)
+                if self.dependencies.get_vm_context(job).get("status") not in {
+                    None,
+                    "deleted",
+                    "failed",
+                }:
+                    # Its VM is there or on its way, with a new disk: the old one
+                    # went after the dispatcher had looked for it.
+                    return await _queued_answer(
+                        given_up,
+                        await self._queue_with_its_workspace(
+                            job_id,
+                            job,
+                            _resume_context_merge(),
+                            expected_status=str(job["status"]),
+                            lift_operator_pause_hold=operator_pause_lift,
+                            **self.dependencies.completion_control.resume_guard_kwargs(),
+                        ),
+                    )
 
             if job.get("execution_lane") in {"stateless", "pinned"} and (
                 os.getenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false").lower() == "true"

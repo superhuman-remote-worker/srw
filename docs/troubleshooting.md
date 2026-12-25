@@ -959,6 +959,20 @@ is still being deleted. If the Job's own claim is there again, Resume brings the
 Job back with its files. Cancel and Delete of a Job leave another claim where it
 is.
 
+For a Job or a session on a VM the same is said of the VM's disk when that was kept
+and is not there for the next VM. Its claim is named `agent-vm-<id of the Job or
+session>-rootdisk`, in the namespace of the VMs. The orchestrator's log names the UID
+that SRW wants (`gets no VM`). Steps 1 to 3 are the same, but a disk is a DataVolume
+with a claim of the same name, so delete the DataVolume in step 2. If the disk with
+the UID that SRW wants is there again, press **Resume**, or open the session again: the
+VM starts on it. A Job that was cancelled can need its old disk. **Resume** then says
+that it can't go on, and a new Job is needed.
+
+**SRW can't check yet whether the storage of this workspace is still there** means that
+the VM controller gave no signed answer about the disk. SRW makes no VM until it does.
+Look at the log of the VM controller, at its right to read claims, and that it has the
+same version and the same lifecycle secret as the orchestrator.
+
 ## A VM does not start: its disk can't be used
 
 **Symptom.** A Job or a session shows **The disk of this VM can't be used. It may

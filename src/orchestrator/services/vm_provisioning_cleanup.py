@@ -155,25 +155,42 @@ VM_DISK_IS_UNPROVEN = (
     "This job can't start: SRW can't confirm whether the disk of its last VM was kept "
     "or deleted. An operator has to look at it."
 )
-#: A clean-up that is only late is over by then.
+#: The disk was kept, and nobody can say now whether it is still there.
+VM_DISK_IS_UNCHECKED = (
+    "This job can't start yet: SRW can't check whether its storage is still there. "
+    "It asks again until it can."
+)
+#: A clean-up or an outage that is only late is over by then.
 _UNPROVEN_FOR_S = 600
 
 
-async def tell_disk_is_unproven(db: Any, job: Mapping[str, Any], reason: str) -> None:
+async def _say_after_a_while(db: Any, job: Mapping[str, Any], text: str) -> bool:
     """The Job's next VM was refused because of its last disk, and every pass is
-    refused the same way. After a while the page and the log say it, once.
-    """
-    job_id, since = str(job["id"]), job.get("updated_at")
-    if (
-        job.get("error_message") != VM_DISK_IS_UNPROVEN
+    refused the same way. After a while the page says it: True then, once."""
+    since = job.get("updated_at")
+    return bool(
+        job.get("error_message") != text
         and since is not None
         and time.time() - since.timestamp() >= _UNPROVEN_FOR_S
         and await db.update_job_status(
-            job_id,
-            error_message=VM_DISK_IS_UNPROVEN,
-            expected_status=str(job.get("status")),
+            str(job["id"]), error_message=text, expected_status=str(job.get("status"))
         )
-    ):
+    )
+
+
+async def tell_disk_is_unchecked(db: Any, job: Mapping[str, Any], pvc_uid: str) -> None:
+    if await _say_after_a_while(db, job, VM_DISK_IS_UNCHECKED):
+        logger.warning(
+            "Job %s gets no VM yet: the VM controller did not say whether its disk %s "
+            "is still there. It is asked again at every pass",
+            job["id"],
+            pvc_uid,
+        )
+
+
+async def tell_disk_is_unproven(db: Any, job: Mapping[str, Any], reason: str) -> None:
+    job_id = str(job["id"])
+    if await _say_after_a_while(db, job, VM_DISK_IS_UNPROVEN):
         logger.warning(
             "Job %s gets no VM: nothing proves whether the disk of its last one, "
             "agent-vm-%s-rootdisk, was kept or deleted (%s). An operator has to look "
@@ -186,7 +203,7 @@ async def tell_disk_is_unproven(db: Any, job: Mapping[str, Any], reason: str) ->
 
 async def disk_is_proven_now(db: Any, job: Mapping[str, Any]) -> None:
     """The Job gets its next VM, so the page no longer says that it can't start."""
-    if job.get("error_message") == VM_DISK_IS_UNPROVEN:
+    if job.get("error_message") in {VM_DISK_IS_UNPROVEN, VM_DISK_IS_UNCHECKED}:
         await db.update_job_status(
             str(job["id"]), error_message="", expected_status=str(job.get("status"))
         )

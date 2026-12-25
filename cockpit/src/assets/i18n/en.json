@@ -1185,6 +1185,7 @@
         "startFailed": "The workspace could not be started. Continue, or send a message, to try again.",
         "volumeMissing": "The storage of this workspace is gone.",
         "volumeReplaced": "The storage of this workspace was replaced. Ask an administrator before you delete it.",
+        "volumeUnchecked": "SRW can't check yet whether the storage of this workspace is still there. It asks again until it can. If this stays, contact your administrator.",
         "lastVolumeBusy": "The storage of the last run is still being released. The job starts by itself after that. If this stays, contact your administrator.",
         "clusterRefused": "The cluster did not accept the workspace; SRW tries again by itself.",
         "releaseFailed": "Saving the workspace failed several times. An administrator may have to look at it; messages you send wait until it works.",

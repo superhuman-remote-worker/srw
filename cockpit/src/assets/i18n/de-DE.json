@@ -1185,6 +1185,7 @@
         "startFailed": "Der Arbeitsbereich konnte nicht gestartet werden. Setzen Sie die Arbeit fort oder senden Sie eine Nachricht, um es erneut zu versuchen.",
         "volumeMissing": "Der Speicher dieses Arbeitsbereichs ist nicht mehr da.",
         "volumeReplaced": "Der Speicher dieses Arbeitsbereichs wurde ersetzt. Bitten Sie einen Administrator um Hilfe, bevor Sie ihn löschen.",
+        "volumeUnchecked": "SRW kann noch nicht prüfen, ob der Speicher dieses Arbeitsbereichs noch da ist, und fragt weiter nach. Wenn es dabei bleibt, wenden Sie sich an Ihre Systemadministration.",
         "lastVolumeBusy": "Der Speicher des letzten Laufs wird noch freigegeben. Danach startet der Job von selbst. Wenn es dabei bleibt, wenden Sie sich an Ihre Systemadministration.",
         "clusterRefused": "Der Cluster hat den Arbeitsbereich nicht angenommen; SRW versucht es selbst erneut.",
         "releaseFailed": "Das Speichern des Arbeitsbereichs ist mehrmals fehlgeschlagen. Möglicherweise muss ein Administrator es prüfen; Ihre Nachrichten warten, bis es gelingt.",
