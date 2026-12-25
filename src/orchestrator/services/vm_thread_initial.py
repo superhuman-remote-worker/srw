@@ -6,13 +6,9 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from shared.pinned_vm_creation_retirement import (
-    REPLACED_VM_KEY,
-    legacy_failed_vm_generation,
-)
+from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
 from shared.vm_creation_issuance import canonical_configuration_digest
 from shared.vm_creation_retry import PREVIOUS_VM_WAIT, canonical_request_digest
-from shared.vm_disk_unusable import DISK_UNUSABLE
 
 from orchestrator.services.manifest_execution_snapshot import read_execution
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
@@ -62,9 +58,7 @@ async def session_vm_failure(thread, *, store) -> str | None:
     An agent started for such a Session finds the failed VM and exits. Only
     End lets go of the failure; Resume then creates a new VM. A creation still
     being worked on, a kept disk and a wake are not failures: their own path
-    settles them, and so is an upgrade the Session has not moved to yet. Nor is
-    a failed start on the kept disk of an earlier VM: opening the Session asks
-    for the next one (``ensure_session_workspace``), unless the disk was refused.
+    settles them, and so is an upgrade the Session has not moved to yet.
     """
     if (
         thread is None
@@ -100,8 +94,6 @@ async def session_vm_failure(thread, *, store) -> str | None:
             "cancel_requested",
         }:
             return None
-    if vm.get(REPLACED_VM_KEY) is not None and vm.get("error_code") != DISK_UNUSABLE:
-        return None
     # End claims a legacy failure as retiring before it has proven it gone.
     if vm.get("status") != "failed" and not (
         vm.get("status") == "retiring_process_zero" and legacy_failed_vm_generation(vm)
