@@ -28,6 +28,7 @@ THREAD = "11111111-1111-4111-8111-111111111111"
 GENERATION = "22222222-2222-4222-8222-222222222222"
 TOKEN = "33333333-3333-4333-8333-333333333333"
 OPERATION = "44444444-4444-4444-8444-444444444444"
+IDENTITY = SimpleNamespace(provision_generation="66666666-6666-4666-8666-666666666666")
 POD = {
     "pod_name": "srw-agent-s-1",
     "pod_uid": "55555555-5555-4555-8555-555555555555",
@@ -41,6 +42,9 @@ def _operations(
 ) -> PinnedRetirementOperations:
     vm_provisioner = MagicMock()
     vm_provisioner.vm_takes_its_disk = AsyncMock(return_value=takes_its_disk)
+    store.get_thread = AsyncMock(
+        return_value={"id": THREAD, "metadata": {"vm": vars(IDENTITY)}}
+    )
     return PinnedRetirementOperations(
         PinnedRetirementDependencies(
             store=store,
@@ -124,7 +128,7 @@ async def test_a_suspend_without_an_open_idle_operation_keeps_the_end_permit(
     store.fetchval = AsyncMock(return_value=False)
 
     permit = await _operations(store)._admit_vm_cleanup(
-        THREAD, object(), purge_disk=False, retirement=_retirement()
+        THREAD, IDENTITY, purge_disk=False, retirement=_retirement()
     )
 
     assert permit is permits.end
@@ -150,7 +154,7 @@ async def test_an_end_never_asks_for_the_idle_permit(permits, retirement, monkey
 
     await _operations(store)._admit_vm_cleanup(
         THREAD,
-        object(),
+        IDENTITY,
         purge_disk=bool(retirement["permanent"]),
         retirement=retirement,
     )
@@ -201,20 +205,21 @@ async def test_the_last_question_before_the_stop_is_whether_the_disk_stays(
 
 
 @pytest.mark.asyncio
-async def test_an_end_does_not_ask_whether_the_disk_stays(permits):
+async def test_an_end_goes_on_when_the_disk_stays(permits):
+    """Otherwise it saves the files first: ``test_session_end_saves_its_vm_*``."""
     store = MagicMock()
-    store.fetchval = AsyncMock(return_value=False)
-    operations = _operations(store, takes_its_disk=True)
+    operations = _operations(store)
 
     permit = await operations._admit_vm_cleanup(
         THREAD,
-        object(),
+        IDENTITY,
         purge_disk=False,
         retirement=_retirement(settle_status="ended"),
     )
 
     assert permit is permits.end
-    operations.dependencies.vm_provisioner.vm_takes_its_disk.assert_not_awaited()
+    asked = operations.dependencies.vm_provisioner.vm_takes_its_disk
+    asked.assert_awaited_once_with(THREAD, IDENTITY)
 
 
 VM = {

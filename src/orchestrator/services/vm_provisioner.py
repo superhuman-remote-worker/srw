@@ -2827,6 +2827,28 @@ class VMProvisioner:
             return False
         return self._owns_disk(probe)
 
+    async def vm_never_ran(
+        self, entity_type: str, owner_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """Whether this VM is there and no guest of it ever ran, as for want of a node.
+        Its disk can still be one that an earlier VM has used."""
+        generation = _provision_generation(identity.provision_generation)
+        if generation is None:
+            return False
+        probe = await self._probe_vm_teardown_identity(owner_id, generation)
+        if (
+            probe.disposition != "present"
+            or probe.identity is None
+            or probe.identity.vm_uid != identity.vm_uid
+        ):
+            return False
+        record = await self._keep_seen_machine(entity_type, owner_id, identity, probe)
+        return (
+            record.saved
+            and record.marker is None
+            and _never_ran(record.context, record.note, probe)
+        )
+
     async def _record_gone_disk(
         self,
         entity_type: str,
@@ -3241,6 +3263,7 @@ class VMProvisioner:
         stop_without_guest: bool = False,
         when_silent: Callable[[], Awaitable[bool]] | None = None,
         disk_may_be_gone: bool = False,
+        files_given_up: bool = False,
     ) -> VMTeardownResult:
         """Best-effort archive, then release only the captured VM incarnation.
 
@@ -3265,6 +3288,10 @@ class VMProvisioner:
         released when its stop is proven. The caller says then that the disk is gone.
         Otherwise the clean-up stays open.
 
+        ``files_given_up=True``, for a clean-up that keeps the disk: nothing will be
+        saved from this VM (``session_vm_final_save.files_can_be_lost``). One that owns
+        its disk is stopped from outside too then, and takes the disk along.
+
         The Delete of a Job by a person is remembered in the VM's record until
         its clean-up ends or the Job goes on. So a pass of the background that
         finishes the same clean-up may do what the person asked for.
@@ -3273,7 +3300,7 @@ class VMProvisioner:
         same_cluster = self.mode == "same-cluster"
         # Read before the storage binding may turn a purge into a keep.
         kept = purge_disk is False
-        deleted_for_good = stop_without_guest and not kept
+        deleted_for_good = stop_without_guest and (files_given_up or not kept)
         binding = await self._storage_context(job_id) if entity_type == "job" else None
         if binding is not None:
             # That disk outlives its Job, whoever deletes it.
@@ -4231,7 +4258,7 @@ class VMProvisioner:
                 return unproven
         accepted = deleted or await self._delete_vm_with_identity(
             entity_id,
-            purge_disk=owns_disk,
+            purge_disk=owns_disk and purge_disk,
             provision_generation=generation,
             expected_vm_uid=identity.vm_uid,
             expected_rootdisk_pvc_uid=identity.rootdisk_pvc_uid,

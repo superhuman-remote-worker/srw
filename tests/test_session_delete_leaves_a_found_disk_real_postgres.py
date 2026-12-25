@@ -465,6 +465,30 @@ async def test_a_vm_that_comes_after_the_last_question_stops_the_delete(
     assert session.disk_uid == files
 
 
+@pytest.mark.asyncio
+async def test_a_claim_that_comes_after_the_last_question_is_named(db, monkeypatch):
+    """No VM of the Session is there, so its record says nothing new. The Delete has
+    begun then, and waits until an administrator has deleted the claim."""
+    session, _before = await _home(db, monkeypatch)
+
+    async def is_put_back():
+        session.cluster.put_claim_back(session.owner)
+
+    session.before_begin(monkeypatch, is_put_back)
+    for _ in range(2):
+        with pytest.raises(HTTPException) as answer:
+            await session.flow()
+        assert (answer.value.status_code, answer.value.detail["code"]) == (
+            503,
+            "pinned_retirement_retry_pending",
+        )
+        message = answer.value.detail["message"]
+        assert session.claim in message and session.disk_uid in message
+
+    session.the_disk_vanishes()
+    assert await session.flow() == DELETED
+
+
 # --- a VM of the durable creation --------------------------------------------
 
 
@@ -499,12 +523,13 @@ async def test_the_cancelled_start_of_a_durable_vm_does_not_take_a_marked_disk(
     operations = PinnedRetirementOperations(
         SimpleNamespace(store=nobody, vm_provisioner=nobody, recovery_store=nobody)
     )
-    source = {"request_id": str(uuid4()), "retained_resume_id": retained}
-    context = {
-        "thread_id": str(uuid4()),
-        "vm": {"rootdisk_found": True},
-        "vm_creation_source": source,
+    source = {
+        "request_id": str(uuid4()),
+        "retained_resume_id": retained,
+        "captured_vm": {"rootdisk_found": True},
     }
+    # As Begin writes it for such a creation.
+    context = {"thread_id": str(uuid4()), "vm": None, "vm_creation_source": source}
 
     assert not await operations._settle_vm_creation_source(
         {"permanent": True, "context": context}

@@ -22,9 +22,17 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 #: End's refusals that start nothing: a turn in flight without ``force``, a
-#: busy stateless unit. The owner's End did not happen, so its marker goes.
+#: busy stateless unit, a VM on a disk that is not the session's, or that nobody
+#: can ask about. The owner's End did not happen, so its marker goes.
 #: Not the stateless 503 "retry End", after which End may have begun.
-_END_REFUSED_BEFORE_START = frozenset({"turn_in_flight", "stateless_end_busy"})
+_END_REFUSED_BEFORE_START = frozenset(
+    {
+        (409, "turn_in_flight"),
+        (409, "stateless_end_busy"),
+        (409, "vm_stop_needs_help"),
+        (503, "vm_check_failed"),
+    }
+)
 
 
 class ThreadRetirementOperations(Protocol):
@@ -136,9 +144,8 @@ async def end_thread(
 def _refused_before_start(exc: HTTPException) -> bool:
     detail = exc.detail
     return (
-        exc.status_code == 409
-        and isinstance(detail, dict)
-        and detail.get("code") in _END_REFUSED_BEFORE_START
+        isinstance(detail, dict)
+        and (exc.status_code, detail.get("code")) in _END_REFUSED_BEFORE_START
     )
 
 

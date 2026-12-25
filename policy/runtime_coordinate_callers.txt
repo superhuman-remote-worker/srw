@@ -85,6 +85,7 @@ src/orchestrator/services/pinned_retirement.py  PinnedRetirementOperations._reco
 src/orchestrator/services/pinned_session_mutation_target.py  prepare_pinned_session_mutation_target  http  client.get  8c74982a3556  #1  read-only-probe
 src/orchestrator/services/session_attach_binding.py  send_session_attach_locked  http  client.post  ac47f8baff89  #1  exact-runtime-recipient
 src/orchestrator/services/session_lifecycle.py  probe_ready  http  client.get  95d911b5ceac  #1  read-only-probe
+src/orchestrator/services/session_vm_final_save.py  save_session_vm  remote-effect  provisioner.snapshot_service.capture_vm_snapshot  8c96043d9e3d  #1  vm-authority
 src/orchestrator/services/snapshot_service.py  SnapshotService._collect_environment_info  remote-effect  create_owned_subprocess_exec  e9d9dd29f04e  #1  pinned-host-key
 src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  remote-effect  create_owned_subprocess_exec  48e3950913b3  #1  vm-authority
 src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  remote-effect  self.upload_snapshot  1a0372e25c0f  #1  vm-authority

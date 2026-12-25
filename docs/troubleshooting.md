@@ -845,6 +845,28 @@ orchestrator asks again on its own. The orchestrator's warning
 ended with it, and a stopped pod stays until the session is deleted. Copy what
 is under `threads/<session>/history/` first if somebody needs it.
 
+## A session on a VM stays on "ending"
+
+**Symptom.** A session on a VM was ended, but it does not finish, and its VM is still
+there. End answers **The session is still ending** with the reason, Resume answers 409,
+and the orchestrator warns once `VM agent-vm-<id> of ending session <id> stays`.
+
+**Cause.** `vmController.persistentRootdisk` is off, so the disk is deleted with the VM.
+End therefore saves the files to the snapshot store first, and keeps the VM while that
+fails. It tries again after one minute, then after two, four and so on, up to six hours.
+
+**Fix.** The warning names the reason:
+
+- `its files could not be saved`: check that the snapshot store answers from the
+  orchestrator and that its key may write. The next attempt then finishes the End.
+- `nobody has reached it over SSH`: the VM never came up, so nothing can be saved from
+  it. Look at the VM.
+
+If nobody needs the files, delete the session. That needs no save.
+
+Without a snapshot store nothing is saved: End deletes the VM and its disk, and the
+orchestrator warns that `no snapshot store is configured`.
+
 ## Saved files were deleted after the retention period
 
 **Symptom.** Resume of a session answers **This Session's saved files were

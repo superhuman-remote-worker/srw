@@ -311,15 +311,17 @@ def failed_whole_save(claim: str | None, *, now: float) -> dict[str, Any]:
     return {"whole_save_retry_at": now + 3600, "whole_save_claim": claim or "none"}
 
 
-def failed_save(tries: int, claim: str | None, *, now: float) -> dict[str, Any]:
-    """What a failed save of an ended Job adds to its VM's record.
+def save_pause_s(tries: int) -> float:
+    """After a failed save the next one waits 1, 2, 4, 8 minutes, at most 6 hours."""
+    return 60 * min(2 ** min(tries, 10), 360)
 
-    The next try waits 1, 2, 4, 8 minutes, and at most 6 hours.
-    """
+
+def failed_save(tries: int, claim: str | None, *, now: float) -> dict[str, Any]:
+    """What a failed save of an ended Job adds to its VM's record."""
     return {
         "snapshot_attempts": tries + 1,
         "snapshot_attempts_claim": claim or "none",
-        "save_retry_at": now + 60 * min(2 ** min(tries, 10), 360),
+        "save_retry_at": now + save_pause_s(tries),
         "save_under_way": None,
     }
 

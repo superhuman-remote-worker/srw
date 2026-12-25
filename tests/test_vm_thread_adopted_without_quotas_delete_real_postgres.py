@@ -337,6 +337,9 @@ async def cleaned_retirement(db, current, *, permanent, vm_was_made=True):
             vm_provisioner=SimpleNamespace(
                 lifecycle_available=True,
                 release_vm_captured=stop_vm,
+                # Its disk outlives it, so its End saves nothing.
+                vm_takes_its_disk=AsyncMock(return_value=False),
+                rootdisk_went_with_vm=AsyncMock(return_value=False),
                 attest_vm_cleanup_stop=attest_vm_cleanup_stop,
             ),
             agent_provisioner=agent,

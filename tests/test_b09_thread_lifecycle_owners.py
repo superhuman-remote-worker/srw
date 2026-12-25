@@ -153,19 +153,30 @@ _TURN_IN_FLIGHT = {
 _STATELESS_BUSY = {"code": "stateless_end_busy", "state": "busy", "reason": "leased"}
 
 
-@pytest.mark.parametrize("detail", [_TURN_IN_FLIGHT, _STATELESS_BUSY])
-def test_an_end_refused_before_it_starts_takes_its_own_marker_back(detail) -> None:
-    """A 409 turn in flight (the Cockpit then asks, and the owner may decline)
-    or a busy stateless unit: End never began, so an idle end later must not
-    pass for the owner's. The route removes the value it wrote and answers
-    the refusal unchanged."""
-    flow = AsyncMock(side_effect=HTTPException(status_code=409, detail=detail))
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [
+        (409, _TURN_IN_FLIGHT),
+        (409, _STATELESS_BUSY),
+        (409, {"code": "vm_stop_needs_help"}),
+        (503, {"code": "vm_check_failed"}),
+    ],
+)
+def test_an_end_refused_before_it_starts_takes_its_own_marker_back(
+    status, detail
+) -> None:
+    """A 409 turn in flight (the Cockpit then asks, and the owner may decline),
+    a busy stateless unit, or a VM whose disk is not the session's or cannot be
+    asked about: End never began, so an idle end later must not pass for the
+    owner's. The route removes the value it wrote and answers the refusal
+    unchanged."""
+    flow = AsyncMock(side_effect=HTTPException(status_code=status, detail=detail))
     app, calls, store = _end_marker_app(flow)
 
     with TestClient(app) as client:
         response = client.delete("/api/persistent/threads/t1")
 
-    assert response.status_code == 409
+    assert response.status_code == status
     assert response.json() == {"detail": detail}
     assert calls == [("mark", "t1"), ("end", "t1"), ("clear", "t1", "marker-1")]
     assert store.marker is None
@@ -177,6 +188,7 @@ def test_an_end_refused_before_it_starts_takes_its_own_marker_back(detail) -> No
         # The stateless "retry End" fence: End may have begun.
         (503, "Stateless retirement token is malformed"),
         (503, {"code": "pinned_retirement_preflight_busy"}),
+        (503, {"code": "pinned_retirement_retry_pending"}),
         (409, {"code": "pinned_retirement_conflict", "reason": "pending"}),
         (409, "Thread runtime generation changed"),
     ],
