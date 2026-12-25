@@ -162,7 +162,7 @@ async def test_every_reply_to_a_reserved_route_is_kept(after_rebind):
 
     first = await reply("First answer.")
     joined = await reply("Second answer.")
-    assert joined["queued_feedback"] == "First answer.\n\nSecond answer."
+    assert joined["queued_feedback"] == "First answer.\n\n---\n\nSecond answer."
     assert joined["queued_feedback_reason"] == QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON
     assert UUID(joined["queued_feedback_delivery_id"])
     assert joined["queued_feedback_delivery_id"] != first["queued_feedback_delivery_id"]
@@ -201,13 +201,13 @@ async def test_the_same_text_sent_twice_is_stored_once():
     assert await send("Use a comma.") == first
     joined = await send("And no header.")
     assert await send("And no header.") == joined
-    assert joined["queued_feedback"] == "Use a comma.\n\nAnd no header."
-    # Only a whole paragraph is the same text, and only the last one.
+    assert joined["queued_feedback"] == "Use a comma.\n\n---\n\nAnd no header."
+    # Only a whole text is the same one, and only the last one.
     assert (await send("header."))["queued_feedback"].endswith(
-        "And no header.\n\nheader."
+        "And no header.\n\n---\n\nheader."
     )
     assert (await send("Use a comma."))["queued_feedback"].endswith(
-        "header.\n\nUse a comma."
+        "header.\n\n---\n\nUse a comma."
     )
 
 
@@ -222,7 +222,7 @@ async def test_a_text_joins_a_stored_text_before_any_execution_request():
     )
     assert (
         rows.job["context"]["queued_feedback"]
-        == "Stored before the sleep.\n\nUse a comma."
+        == "Stored before the sleep.\n\n---\n\nUse a comma."
     )
 
 
@@ -243,7 +243,7 @@ async def test_resume_text_joins_the_text_the_reserved_wake_holds(after_rebind):
     first = await resume(queued_feedback="Use a comma.", queued_feedback_reason="A")
     assert await resume() == first
     joined = await resume(queued_feedback="And no header.", queued_feedback_reason="B")
-    assert joined["queued_feedback"] == "Use a comma.\n\nAnd no header."
+    assert joined["queued_feedback"] == "Use a comma.\n\n---\n\nAnd no header."
     assert joined["queued_feedback_reason"] == QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON
     assert UUID(joined["queued_feedback_delivery_id"])
     assert joined["queued_feedback_delivery_id"] != first["queued_feedback_delivery_id"]

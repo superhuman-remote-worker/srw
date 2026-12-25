@@ -249,11 +249,11 @@ async def test_concurrent_route_replies_are_both_kept_in_order(db):
     assert all(result is not None for result in results)
     assert results[0]["wake_id"] == results[1]["wake_id"]
     both, first_id = await stored()
-    assert sorted(both.split("\n\n")) == ["Use a comma.", "Use a tab."]
+    assert sorted(both.split("\n\n---\n\n")) == ["Use a comma.", "Use a tab."]
     before = await snapshot(db, owner, operation)
     assert await answer("Third answer.")
     text, second_id = await stored()
-    assert text == f"{both}\n\nThird answer." and second_id != first_id
+    assert text == f"{both}\n\n---\n\nThird answer." and second_id != first_id
     job, queue, wake = await snapshot(db, owner, operation)
     assert (job["status"], job["freeze_data"]) == (
         "waiting_for_reply",
@@ -332,7 +332,7 @@ async def test_attested_finish_rollback_and_replay_keep_every_reply(
     assert job["freeze_data"] is None and queue["state"] == "queued"
     assert closed["phase"] == "ready" and closed["closed_at"] is not None
     assert context["queued_feedback"] == (
-        "Use a comma.\n\nUse a tab." if after_access_rebind else "Use a comma."
+        "Use a comma.\n\n---\n\nUse a tab." if after_access_rebind else "Use a comma."
     )
     assert context["queued_feedback_delivery_id"] == delivery_id
     assert context["vm"]["rootdisk_pvc_uid"] == identity["pvc_uid"]
@@ -381,7 +381,7 @@ async def test_feedback_given_while_the_vm_wakes_is_kept(
         finish=False,
         open_wake=resume_twice,
     )
-    expected = "\n\n".join(text for text in texts if text)
+    expected = "\n\n---\n\n".join(text for text in texts if text)
     before, queue_before, _ = await snapshot(db, owner, operation)
     assert json.loads(before["context"])["queued_feedback"] == expected
     assert generations[0] is not None and generations[0] == generations[1]
@@ -808,7 +808,7 @@ async def test_an_answer_after_the_timeout_notice_is_kept_while_asleep(
         for _ in range(2):
             assert (await tick())[
                 "queued_feedback"
-            ] == f"{notice}\n\nUse a comma.\n\nAnd no header."
+            ] == f"{notice}\n\n---\n\nUse a comma.\n\n---\n\nAnd no header."
 
     operation, _, _ = await access_only_cycle(
         db,
@@ -823,7 +823,7 @@ async def test_an_answer_after_the_timeout_notice_is_kept_while_asleep(
     job, queue, _ = await snapshot(db, owner, operation)
     assert job["status"] == "paused" and queue["state"] == "queued"
     assert json.loads(job["context"])["queued_feedback"].endswith(
-        "\n\nUse a comma.\n\nAnd no header."
+        "\n\n---\n\nUse a comma.\n\n---\n\nAnd no header."
     )
     assert [
         row["message"]

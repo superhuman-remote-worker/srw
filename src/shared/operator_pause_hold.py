@@ -194,12 +194,13 @@ def appended_queued_feedback_sql(
 def joined_queued_feedback(queued: str, feedback: str) -> str:
     """``feedback`` after the ``queued`` text, separated as in the SQL above.
 
-    ``queued`` itself when it holds ``feedback`` as a whole part already (a
-    double click); words inside a part are no repeat.
+    ``queued`` itself when it ends with ``feedback`` as a whole text already (a
+    double click). Words inside a text are no repeat, and neither is an earlier
+    text: sent again after another one, it is what the person wants now.
     """
 
     separator = "\n\n---\n\n"
-    if f"{separator}{feedback}{separator}" in f"{separator}{queued}{separator}":
+    if f"{separator}{queued}".endswith(f"{separator}{feedback}"):
         return queued
     return f"{queued}{separator}{feedback}"
 
