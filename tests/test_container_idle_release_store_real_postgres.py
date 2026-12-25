@@ -663,7 +663,7 @@ async def test_the_worker_batch_is_read_without_its_lock(db):
 def test_a_claim_is_measured_with_the_databases_clock():
     # Long over on this machine's clock, still open on the one in the row.
     context = {"_completion_control_claim": {"version": 1, "expires_epoch": 1000.0}}
-    row = {"command_open": False, "worker_batch_leased": False}
+    row = {"command_open": False, "worker_batch_leased": False, "live_talk": False}
 
     assert unfinished_work_in_row({**row, "now_epoch": 999.0}, context) == (
         "control_claim"
