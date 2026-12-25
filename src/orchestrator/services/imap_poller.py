@@ -348,9 +348,15 @@ class ImapPoller:
         # could inject the same reply into the job twice. We claim only here,
         # once committed to routing, so non-routable ("skipped") emails are not
         # marked processed and stay eligible for a later retry.
-        if email_msg_id and not await self._db.claim_inbound_email(email_msg_id):
+        if (
+            email_msg_id
+            and not (job.get("officer_role") == "worker" and job.get("automation_id"))
+            and not await self._db.claim_inbound_email(email_msg_id)
+        ):
             return "duplicate"
 
+        # Officer replies claim and log the email in the handoff transaction.
+        # A crash must not leave a committed claim without its answer.
         # Route via the reply handler
         strategy = await self._reply_handler(
             job_id,
@@ -359,9 +365,11 @@ class ImapPoller:
             sender,
             email_msg_id,
         )
+        from orchestrator.services.inbound_reply import reply_delivery_text
+
         logger.info(
             f"IMAP reply routed: job={job_id[:8]}, thread={thread_id}, "
-            f"sender={sender}, strategy={strategy}"
+            f"sender={sender}, strategy={strategy}: {reply_delivery_text(strategy) or strategy}"
         )
         return "routed"
 

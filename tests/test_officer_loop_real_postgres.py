@@ -1619,3 +1619,383 @@ class TestOfficerNotices:
         assert await officer_loop.officer_pass(db) == 1
         assert await officer_loop.officer_pass(db) == 0
         record.assert_awaited_once()
+
+
+# Replies use the same transaction and worker lock as other starts.
+async def _reply_home(db, home, *, status="completed", **fields):
+    officer = await _officer(db, home, **fields)
+    job = await db.create_job(
+        "Choose paper",
+        user_id=home.owner,
+        project_id=home.project,
+        automation_id=officer.worker,
+        officer_role="worker",
+        origin="officer",
+    )
+    await _end(db, job["id"], status)
+    await db.log_message(
+        str(job["id"]),
+        "paper",
+        "outbound",
+        "Paper choice",
+        "Recycled or standard paper?",
+        "sent",
+        user_id=home.owner,
+    )
+    return officer, str(job["id"])
+
+
+async def _person_reply(db, job_id, text="recycled", **kwargs):
+    from orchestrator.services.inbound_reply import (
+        InboundReplyDependencies,
+        route_inbound_reply,
+    )
+
+    deps = InboundReplyDependencies(
+        store=db,
+        notifier=SimpleNamespace(resolve_source=AsyncMock()),
+        guard_completion_control=AsyncMock(),
+        completion_dispatch_guard_kwargs=lambda: {},
+        internal_resume_job=AsyncMock(return_value=True),
+        kick_officer_event_drain=lambda _: None,
+    )
+    return await route_inbound_reply(job_id, "paper", text, dependencies=deps, **kwargs)
+
+
+class TestPersonAnswers:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status",
+        ["completed", "failed", "cancelled", "pending_review"],
+    )
+    async def test_an_answer_to_any_ended_job_starts_once(self, db, home, status):
+        officer, job = await _reply_home(db, home, status=status)
+        assert (await _person_reply(db, job))[0] == "starts_officer_run"
+        assert await _with_work(db) == [officer.wake]
+        state = await _state(db, officer.worker)
+        assert "recycled" not in json.dumps(state)
+        assert len(state[store.STATE_PENDING_REPLIES]) == 1
+        async with db.acquire() as conn:
+            assert (
+                await officer_loop.wake_check_may_fire(
+                    conn, await _row(db, officer.wake)
+                )
+                == officer_loop.SKIP_REPLIES_WAITING
+            )
+        assert (
+            sum(
+                await asyncio.gather(
+                    officer_loop.officer_pass(db), officer_loop.officer_pass(db)
+                )
+            )
+            == 1
+        )
+        jobs = await _jobs(db, officer.worker)
+        assert len(jobs) == 2
+        assert jobs[-1]["description"].startswith("Do what is due.\n")
+        assert all(
+            text in jobs[-1]["description"]
+            for text in ["Paper choice", "Recycled or standard paper?", "recycled"]
+        )
+        assert jobs[-1]["context"]["automation_trigger"] == "officer_reply"
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+        await _end(db, jobs[-1]["id"], "completed")
+        assert (await _person_reply(db, job))[0] == "reply_already_recorded"
+        assert await officer_loop.officer_pass(db) == 0
+
+    @pytest.mark.asyncio
+    async def test_parallel_replies_batch_and_double_click_is_one_answer(
+        self, db, home
+    ):
+        officer, job = await _reply_home(db, home)
+        results = await asyncio.gather(
+            _person_reply(db, job),
+            _person_reply(db, job),
+            _person_reply(db, job, "blue ink"),
+        )
+        assert sum(r[0] == "reply_already_recorded" for r in results) == 1
+        assert len((await _state(db, officer.worker))[store.STATE_PENDING_REPLIES]) == 2
+        assert await officer_loop.officer_pass(db) == 1
+        jobs = await _jobs(db, officer.worker)
+        assert (
+            "blue ink" in jobs[-1]["description"]
+            and "recycled" in jobs[-1]["description"]
+        )
+        assert (await _row(db, officer.worker))["fires_today_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_reply_and_pass_race_keeps_the_second_answer(self, db, home):
+        officer, job = await _reply_home(db, home)
+        await _person_reply(db, job)
+        await asyncio.gather(
+            officer_loop.officer_pass(db), _person_reply(db, job, "use green ink")
+        )
+        if len(await _jobs(db, officer.worker)) == 1:
+            assert await officer_loop.officer_pass(db) == 1
+        jobs = await _jobs(db, officer.worker)
+        if (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES):
+            await _end(db, jobs[-1]["id"], "completed")
+            assert await officer_loop.officer_pass(db) == 1
+            jobs = await _jobs(db, officer.worker)
+        assert sum("use green ink" in row["description"] for row in jobs) == 1
+
+    @pytest.mark.asyncio
+    async def test_live_reply_is_carried_only_if_unread(self, db, home):
+        officer, job = await _reply_home(db, home, status="processing")
+        assert (await _person_reply(db, job))[0] == "queued_until_next_break"
+        assert await officer_loop.officer_pass(db) == 0
+        assert await db.consume_job_guidance(job, reply_threads=["paper"]) == 1
+        await _end(db, job, "completed")
+        assert await officer_loop.officer_pass(db) == 0
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+
+        await _end(db, job, "processing")
+        await _person_reply(db, job, "standard instead")
+        await _end(db, job, "failed")
+        assert await officer_loop.officer_pass(db) == 1
+        assert (
+            "standard instead" in (await _jobs(db, officer.worker))[-1]["description"]
+        )
+        context = (await db.get_job(job))["context"]
+        if isinstance(context, str):
+            context = json.loads(context)
+        assert context["queued_replies"] == []
+
+    @pytest.mark.asyncio
+    async def test_ack_and_pass_race_delivers_in_one_job(self, db, home):
+        officer, job = await _reply_home(db, home, status="processing")
+        await _person_reply(db, job)
+        await _end(db, job, "completed")
+        moved, started = await asyncio.gather(
+            db.consume_job_guidance(job, reply_threads=["paper"]),
+            officer_loop.officer_pass(db),
+        )
+        assert moved + started == 1
+        assert await officer_loop.officer_pass(db) == 0
+
+    @pytest.mark.asyncio
+    async def test_stale_status_snapshot_cannot_lose_a_reply(
+        self, db, home, monkeypatch
+    ):
+        officer, job = await _reply_home(db, home, status="processing")
+        real = db.get_job
+        first = True
+
+        async def stale(job_id):
+            nonlocal first
+            row = await real(job_id)
+            if first and job_id == job:
+                first = False
+                await _end(db, job, "completed")
+            return row
+
+        monkeypatch.setattr(db, "get_job", stale)
+        assert (await _person_reply(db, job))[0] == "starts_officer_run"
+        assert await officer_loop.officer_pass(db) == 1
+
+    @pytest.mark.asyncio
+    async def test_hold_and_cap_keep_answers_until_a_run_is_possible(self, db, home):
+        officer, job = await _reply_home(db, home, max_fires_per_day=1)
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE automations SET enabled = false WHERE id = $1",
+                UUID(officer.worker),
+            )
+        assert (await _person_reply(db, job))[0] == "officer_on_hold"
+        assert await officer_loop.officer_pass(db) == 0
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE automations SET enabled = true, fires_today_count = 1, fires_today_date = CURRENT_DATE WHERE id = $1",
+                UUID(officer.worker),
+            )
+        assert await officer_loop.officer_pass(db) == 0
+        assert len((await _state(db, officer.worker))[store.STATE_PENDING_REPLIES]) == 1
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE automations SET fires_today_count = 0 WHERE id = $1",
+                UUID(officer.worker),
+            )
+        assert await officer_loop.officer_pass(db) == 1
+
+    @pytest.mark.asyncio
+    async def test_outside_trigger_and_answers_get_separate_runs(self, db, home):
+        officer, job = await _reply_home(db, home)
+        async with db.acquire() as conn:
+            await store.set_waiting_trigger(
+                conn, officer.worker, {"prompt": "Outside task", "fired_by": home.owner}
+            )
+        await _person_reply(db, job)
+        assert await officer_loop.officer_pass(db) == 1
+        jobs = await _jobs(db, officer.worker)
+        assert jobs[-1]["description"] == "Outside task"
+        assert (await _state(db, officer.worker))[store.STATE_PENDING_REPLIES]
+        await _end(db, jobs[-1]["id"], "completed")
+        assert await officer_loop.officer_pass(db) == 1
+        assert (await _jobs(db, officer.worker))[-1]["description"].startswith(
+            "Do what is due."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("delete", ["job", "message"])
+    async def test_deleted_sources_are_skipped(self, db, home, delete):
+        officer, job = await _reply_home(db, home)
+        await _person_reply(db, job)
+        async with db.acquire() as conn:
+            if delete == "job":
+                await conn.execute("DELETE FROM jobs WHERE id = $1", UUID(job))
+            else:
+                await conn.execute(
+                    "DELETE FROM message_log WHERE job_id = $1", UUID(job)
+                )
+        assert await officer_loop.officer_pass(db) == 0
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["completed", "processing"])
+    async def test_crash_rolls_back_reply_log_email_claim_and_reference(
+        self, db, home, monkeypatch, status
+    ):
+        officer, job = await _reply_home(db, home, status=status)
+        mail = f"<rollback-{status}@example.test>"
+        real = store.set_pending_replies
+        monkeypatch.setattr(
+            store, "set_pending_replies", AsyncMock(side_effect=RuntimeError("crash"))
+        )
+        with pytest.raises(RuntimeError, match="crash"):
+            await _person_reply(db, job, email_message_id=mail)
+        assert not await db.message_exists_by_email_id(mail)
+        async with db.acquire() as conn:
+            assert not await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM processed_inbound_emails WHERE email_message_id = $1)",
+                mail,
+            )
+        monkeypatch.setattr(store, "set_pending_replies", real)
+        assert (await _person_reply(db, job, email_message_id=mail))[0] == (
+            "starts_officer_run" if status == "completed" else "queued_until_next_break"
+        )
+        await _end(db, job, "completed")
+        assert await officer_loop.officer_pass(db) == 1
+
+    @pytest.mark.asyncio
+    async def test_crash_after_insert_keeps_queue_and_does_not_count_a_fire(
+        self, db, home, monkeypatch
+    ):
+        officer, job = await _reply_home(db, home)
+        await _person_reply(db, job)
+        real = store.set_pending_replies
+        monkeypatch.setattr(
+            store, "set_pending_replies", AsyncMock(side_effect=RuntimeError("crash"))
+        )
+        assert await officer_loop.officer_pass(db) == 0
+        assert len(await _jobs(db, officer.worker)) == 1
+        assert (await _row(db, officer.worker))["fires_today_count"] == 0
+        assert (await _state(db, officer.worker))[store.STATE_PENDING_REPLIES]
+        monkeypatch.setattr(store, "set_pending_replies", real)
+        assert await officer_loop.officer_pass(db) == 1
+
+    @pytest.mark.asyncio
+    async def test_email_duplicates_and_sender_authority(self, db, home):
+        officer, job = await _reply_home(db, home)
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE users SET email = $2 WHERE id = $1",
+                UUID(home.owner),
+                f"{home.owner}@example.test",
+            )
+        kwargs = {
+            "sender_email": f"{home.owner}@example.test",
+            "email_message_id": f"<{uuid4()}@example.test>",
+        }
+        result = await asyncio.gather(
+            _person_reply(db, job, **kwargs), _person_reply(db, job, **kwargs)
+        )
+        assert sum(r[0] == "starts_officer_run" for r in result) == 1
+        assert await officer_loop.officer_pass(db) == 1
+        assert (
+            '"source": "email"' in (await _jobs(db, officer.worker))[-1]["description"]
+        )
+        assert (await _person_reply(db, job, **kwargs))[0] == "reply_already_recorded"
+        assert (
+            await _person_reply(
+                db, job, "do something else", sender_email="stranger@example.test"
+            )
+        )[0] == "recorded_unverified_sender"
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+
+    @pytest.mark.asyncio
+    async def test_batch_bound_keeps_remaining_answers(self, db, home):
+        officer, job = await _reply_home(db, home)
+        for i in range(officer_loop.REPLIES_PER_RUN + 1):
+            await _person_reply(db, job, f"answer {i}")
+        assert await officer_loop.officer_pass(db) == 1
+        assert len((await _state(db, officer.worker))[store.STATE_PENDING_REPLIES]) == 1
+        jobs = await _jobs(db, officer.worker)
+        await _end(db, jobs[-1]["id"], "completed")
+        assert await officer_loop.officer_pass(db) == 1
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+
+    @pytest.mark.asyncio
+    async def test_unread_urgent_guidance_carries_into_the_follow_up(self, db, home):
+        officer, job = await _reply_home(db, home, status="processing")
+        assert (await _person_reply(db, job, urgent=True))[0] == "guidance_next_turn"
+        await _end(db, job, "completed")
+        assert await officer_loop.officer_pass(db) == 1
+        assert "recycled" in (await _jobs(db, officer.worker))[-1]["description"]
+
+    @pytest.mark.asyncio
+    async def test_routing_context_cannot_claim_an_officer(self, db, home):
+        officer, job = await _reply_home(db, home)
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET officer_role = NULL, automation_id = NULL, context = $2::jsonb WHERE id = $1",
+                UUID(job),
+                json.dumps({"automation_id": officer.worker, "officer_role": "worker"}),
+            )
+        assert (await _person_reply(db, job))[0] == "recorded_after_disposition"
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)
+        assert await officer_loop.officer_pass(db) == 0
+
+    @pytest.mark.asyncio
+    async def test_removed_officer_keeps_the_old_reply_behavior(self, db, home):
+        officer, job = await _reply_home(db, home)
+        async with db.acquire() as conn:
+            await store.delete_officer_rows(conn, home.project, "assistant")
+        assert (await _person_reply(db, job))[0] == "recorded_after_disposition"
+        assert await officer_loop.officer_pass(db) == 0
+
+    @pytest.mark.asyncio
+    async def test_reply_waits_for_the_pass_lock_without_getting_lost(self, db, home):
+        officer, job = await _reply_home(db, home)
+        queued = asyncio.Event()
+        async with db.acquire() as conn:
+            async with conn.transaction():
+                await store.lock_automation(conn, officer.worker)
+
+                async def reply():
+                    queued.set()
+                    return await _person_reply(db, job)
+
+                task = asyncio.create_task(reply())
+                await queued.wait()
+                # Probe the held row from another connection; the reply
+                # cannot append its reference until the pass releases it.
+                async with db.acquire() as other:
+                    with pytest.raises(asyncpg.LockNotAvailableError):
+                        await other.fetchval(
+                            "SELECT id FROM automations WHERE id=$1 FOR UPDATE NOWAIT",
+                            UUID(officer.worker),
+                        )
+        assert (await task)[0] == "starts_officer_run"
+        assert await officer_loop.officer_pass(db) == 1
+
+    @pytest.mark.asyncio
+    async def test_post_commit_failure_cannot_start_the_answer_twice(self, db, home):
+        officer, job = await _reply_home(db, home)
+        await _person_reply(db, job)
+        provision = AsyncMock(side_effect=RuntimeError("crash after commit"))
+        assert await officer_loop.officer_pass(db, provision_repo=provision) == 1
+        jobs = await _jobs(db, officer.worker)
+        await _end(db, jobs[-1]["id"], "completed")
+        assert await officer_loop.officer_pass(db) == 0
+        assert len(await _jobs(db, officer.worker)) == 2
+        assert not (await _state(db, officer.worker)).get(store.STATE_PENDING_REPLIES)

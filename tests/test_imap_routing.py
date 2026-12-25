@@ -96,3 +96,16 @@ async def test_the_job_lookup_takes_only_a_whole_short_id(db):
     assert await db.get_job_by_short_id("ffffffff") is None
     for short_id in ("3fa9c1de", "3FA9C1DE"):
         assert (await db.get_job_by_short_id(short_id))["id"] == JOB_ID
+
+
+@pytest.mark.asyncio
+async def test_officer_handoff_owns_the_email_claim(poller):
+    poller._db.get_job_by_short_id.return_value = {
+        "id": JOB_ID,
+        "officer_role": "worker",
+        "automation_id": str(JOB_ID),
+    }
+    result = await poller._process_email(_reply("agent+3fa9c1de+t1@example.test"))
+    assert result == "routed"
+    poller._db.claim_inbound_email.assert_not_awaited()
+    assert poller._reply_handler.await_args.args[-1] == "<reply@example.test>"

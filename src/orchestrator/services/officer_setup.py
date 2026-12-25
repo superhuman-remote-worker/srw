@@ -501,7 +501,12 @@ def officer_view(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
         ).model_dump(),
         "wake": _half_view(rows[ROLE_WAKE]) if ROLE_WAKE in rows else None,
         "worker": _half_view(rows[ROLE_WORKER]) if ROLE_WORKER in rows else None,
-        "waiting_run": bool(waiting),
+        "waiting_run": bool(
+            waiting
+            or store.officer_state(rows.get(ROLE_WORKER)).get(
+                store.STATE_PENDING_REPLIES
+            )
+        ),
     }
 
 
