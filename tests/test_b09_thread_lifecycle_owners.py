@@ -201,6 +201,58 @@ def test_an_end_that_may_have_begun_keeps_its_marker(status, detail) -> None:
     assert store.marker == "marker-1"
 
 
+_WAITS = {"folder": "docs", "count": 1, "files": ["a.txt"]}
+_PUT_ASIDE = {
+    "folder": "old",
+    "count": 1,
+    "files": ["draft.odt"],
+    "kept_in": "~/unsent-cloud-files/old-20261225T010000Z",
+}
+_WAIT_FOR_THEM = (
+    "Files in a cloud folder are not uploaded yet. Try again in a moment, or end "
+    "the session anyway with force=true: files that are not uploaded by then are "
+    "listed and may be lost."
+)
+_COPY_THEM = (
+    "Files of a cloud folder that were not uploaded are in "
+    "~/unsent-cloud-files/old-20261225T010000Z in the session's home folder. A "
+    "permanent delete removes them. To keep them, copy them first (resume the "
+    "session if it has ended). To delete the session anyway, use force=true."
+)
+
+
+@pytest.mark.parametrize(
+    ("folders", "message"),
+    [
+        ([_WAITS], _WAIT_FOR_THEM),
+        ([_PUT_ASIDE], _COPY_THEM),
+        ([_PUT_ASIDE, _WAITS], f"{_WAIT_FOR_THEM} {_COPY_THEM}"),
+        # Too many places to name: the directory that has them all.
+        (
+            [{**_PUT_ASIDE, "kept_in": f"~/unsent-cloud-files/{n}"} for n in "abcd"],
+            _COPY_THEM.replace("/old-20261225T010000Z", ""),
+        ),
+    ],
+)
+def test_a_refused_delete_says_how_each_file_can_be_kept(folders, message) -> None:
+    """Waiting helps a file that still uploads. One that was put aside goes with
+    the next Delete, however long that waits."""
+    flow = AsyncMock(side_effect=thread_retirement.cloud_uploads_pending(folders))
+    app, _, _ = _end_marker_app(flow)
+
+    with TestClient(app) as client:
+        response = client.delete("/api/persistent/threads/t1?permanent=true")
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": {
+            "code": "cloud_uploads_pending",
+            "message": message,
+            "folders": folders,
+        }
+    }
+
+
 def test_a_refused_end_never_takes_back_a_later_ends_marker() -> None:
     """A second End marks while the first is still in the retirement flow;
     the first is then refused. Its compare-and-delete names only its own

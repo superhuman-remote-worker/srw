@@ -297,6 +297,8 @@ class SidecarMountWatcher:
         # given up for good (retire_existing adds what a person abandoned).
         self.waiting_uploads: list[dict[str, Any]] = []
         self.lost_uploads: list[dict[str, Any]] = []
+        #: The folders that have nothing left to upload.
+        self.uploaded_folders: list[str] = []
 
     # ------------------------------------------------------------- the reads
 
@@ -705,6 +707,7 @@ class SidecarMountWatcher:
             if type(ack.get("lost")) is int and ack["lost"] > 0
         )
         self.waiting_uploads, self.lost_uploads = [], []
+        self.uploaded_folders = []
         for mount in self.planned:
             ack = acks.get(mount.index) or {}
             if ack.get("state") != "drained":
@@ -717,6 +720,8 @@ class SidecarMountWatcher:
                 self.lost_uploads.append(
                     folder_uploads(mount.workspace_name, ack["lost"], ack.get("files"))
                 )
+            else:
+                self.uploaded_folders.append(mount.workspace_name)
         if lost:
             # Drained, but a folder that is gone or refuses its credential
             # gave uploads up for good: retrying End cannot help.

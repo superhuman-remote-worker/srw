@@ -30,9 +30,11 @@ import {SessionListService} from '../../core/services/session-list.service';
 import {vmCheckFailedMessage, waitingMessageQuestionKey} from '../../core/util/vm-lifecycle';
 import {
   type CloudUploads,
+  type PutAsideQuestion,
   cloudUploadsFrom,
   cloudUploadsPending,
   cloudUploadsQuestionKey,
+  deleteUploadsQuestion,
   listCloudUploads,
   lostUploadsMessage,
 } from '../../core/util/cloud-uploads';
@@ -84,9 +86,12 @@ function busyCode(err: unknown): BusyCode | null {
 interface ForceRequest {
   thread: Thread;
   action: 'end' | 'delete';
-  messageKey: string;
+  /** Null: only the question for `putAside`. */
+  messageKey: string | null;
   /** Files that are not uploaded yet, as the message names them. */
   files?: string;
+  /** Files in the home folder that no upload saves from the Delete. */
+  putAside?: PutAsideQuestion | null;
 }
 
 /**
@@ -160,7 +165,12 @@ interface ForceRequest {
         [title]="forceLabelKey() | transloco"
         (closed)="pendingForce.set(null)"
       >
-        <p>{{ forceMessageKey() | transloco: { files: pendingForce()?.files ?? '' } }}</p>
+        @if (forceMessageKey(); as question) {
+          <p>{{ question | transloco: { files: pendingForce()?.files ?? '' } }}</p>
+        }
+        @if (pendingForce()?.putAside; as putAside) {
+          <p>{{ 'sessions.confirmDeletePutAside' | transloco: { files: putAside.files, places: putAside.places } }}</p>
+        }
         <div appDialogActions>
           <app-button variant="secondary" (clicked)="pendingForce.set(null)">
             {{ 'common.cancel' | transloco }}
@@ -235,9 +245,10 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
   readonly forceLabelKey = computed(() =>
     this.pendingForce()?.action === 'end' ? 'nav.sessionMenu.end' : 'common.delete',
   );
-  readonly forceMessageKey = computed(
-    () => this.pendingForce()?.messageKey ?? 'sessions.confirmForceDelete',
-  );
+  readonly forceMessageKey = computed(() => {
+    const request = this.pendingForce();
+    return request ? request.messageKey : 'sessions.confirmForceDelete';
+  });
 
   // On a phone the rail is a transformed drawer, which would make it the
   // containing block of the dialogs' fixed backdrop and trap them in its
@@ -491,8 +502,8 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       }
       const waiting = force ? null : cloudUploadsPending(e);
       if (waiting) {
-        const files = this.describeUploads(waiting);
-        this.pendingForce.set({thread, action: 'delete', messageKey: cloudUploadsQuestionKey('delete', waiting), files});
+        const question = deleteUploadsQuestion(waiting, (key, params) => this.transloco.translate(key, params));
+        this.pendingForce.set({thread, action: 'delete', ...question});
         return;
       }
       if ((e as {status?: number})?.status === 503) {

@@ -841,6 +841,7 @@
     "confirmEndUploadsUnknown": "Dateien in Ihren Cloud-Ordnern sind möglicherweise noch nicht hochgeladen. Sitzung trotzdem beenden? Dateien, die nicht hochgeladen sind, können verloren gehen. Um sie zu behalten, brechen Sie ab und beenden Sie die Sitzung gleich noch einmal.",
     "confirmDeleteUploads": "Diese Dateien sind noch nicht in Ihre Cloud hochgeladen: {{files}}. Sitzung trotzdem löschen? Dateien, die nicht hochgeladen sind, gehen verloren. Um sie zu behalten, brechen Sie ab und löschen Sie die Sitzung gleich noch einmal.",
     "confirmDeleteUploadsUnknown": "Dateien in Ihren Cloud-Ordnern sind möglicherweise noch nicht hochgeladen. Sitzung trotzdem löschen? Dateien, die nicht hochgeladen sind, gehen verloren. Um sie zu behalten, brechen Sie ab und löschen Sie die Sitzung gleich noch einmal.",
+    "confirmDeletePutAside": "Diese Dateien wurden nicht in Ihre Cloud hochgeladen: {{files}}. Sie sind in {{places}} im Home-Ordner der Sitzung, und das Löschen entfernt sie. Um sie zu behalten, brechen Sie ab, setzen Sie die Sitzung fort, falls sie beendet ist, und kopieren Sie die Dateien. Sitzung trotzdem löschen?",
     "uploads": {
       "lost": "Beim Stoppen der Sitzung nicht in Ihre Cloud hochgeladen: {{files}}",
       "andMore": "{{list}} und {{count}} weitere",

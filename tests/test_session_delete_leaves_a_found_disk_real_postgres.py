@@ -412,6 +412,31 @@ async def test_its_own_disk_goes_with_it(db, monkeypatch, how):
     assert await db.get_thread(session.owner) is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", (False, True))
+async def test_a_delete_asks_for_files_that_a_message_put_aside(db, monkeypatch, ended):
+    """They are on that disk, and nowhere else."""
+    session, _before = await _home(db, monkeypatch)
+    place = "~/unsent-cloud-files/old-20261225T010000Z"
+    entry = {"folder": "old", "count": 1, "files": ["draft.odt"], "kept_in": place}
+    assert await db.add_thread_cloud_files_put_aside(session.owner, [entry])
+    if ended:
+        # An End takes nothing along, so it does not ask.
+        ended_with = await session.flow(permanent=False, force=False)
+        assert ended_with["status"] == "ended"
+
+    for _ in range(2):
+        message = await session.refused(409, "cloud_uploads_pending", force=False)
+        assert place in message and "again in a moment" not in message
+    assert session.disk_uid is not None
+
+    if not ended:
+        ended_with = await session.flow(permanent=False, force=False)
+        assert ended_with["status"] == "ended"
+    assert await session.flow() == DELETED
+    assert session.disk_uid is None
+
+
 # --- a VM that appears while the Delete looks --------------------------------
 
 

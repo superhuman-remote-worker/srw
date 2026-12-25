@@ -5618,6 +5618,8 @@ class VMIdleLifecycleService:
                 thread,
                 permanent=True,
                 force=False,
+                # The Delete has asked, and began then.
+                abandon_uploads=True,
                 settle_status="ended",
             )
             if result.get("status") != "deleted" or not current():

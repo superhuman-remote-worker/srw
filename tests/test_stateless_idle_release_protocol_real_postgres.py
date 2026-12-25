@@ -1192,6 +1192,11 @@ PUT_ASIDE = {
     "files": ["draft.odt"],
     "kept_in": "~/unsent-cloud-files/old-20261225T010000Z",
 }
+#: The place went with the home folder.
+DELETED_WITH_FILES_PUT_ASIDE = {
+    "status": "deleted",
+    "lost_uploads": [{"folder": "old", "count": 1, "files": ["draft.odt"]}],
+}
 
 
 async def ended_with_files_put_aside(database, actor, monkeypatch, *, permanent=False):
@@ -1239,10 +1244,163 @@ async def test_files_put_aside_before_a_refusal_are_named_by_the_next_try(
         assert answer == {"status": "ended", "lost_uploads": [PUT_ASIDE]}
         assert await lost_uploads(database, case) == [PUT_ASIDE]
     else:
-        # The place went with the home folder.
-        named = {key: PUT_ASIDE[key] for key in ("folder", "count", "files")}
-        answer = await end_resume.delete(case, database)
-        assert answer == {"status": "deleted", "lost_uploads": [named]}
+        assert await delete(database, case) == DELETED_WITH_FILES_PUT_ASIDE
+
+
+@pytest.mark.asyncio
+async def test_the_delete_of_an_ended_session_names_what_was_not_uploaded(
+    database, actor, monkeypatch
+):
+    """An End that nobody watched has told nobody."""
+    case, uploaded = await ended_with_files_put_aside(database, actor, monkeypatch)
+    uploaded.append(True)
+    await end_resume.end(case, database)
+
+    assert await delete(database, case) == DELETED_WITH_FILES_PUT_ASIDE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", (False, True))
+async def test_files_that_were_uploaded_after_all_are_not_named(
+    database, actor, monkeypatch, permanent
+):
+    """A forced End lists what it gives up, and stops before its proof. The
+    folder uploads the file after that."""
+    case = await idle_session(database, actor, monkeypatch, pvc_enabled=True)
+    with_deletable_snapshots(case)
+    given_up = {"folder": "docs", "count": 1, "files": ["a.txt"]}
+    stopped = protocol.ShellRetirementUnavailable("the Pod does not answer")
+    stopped.lost_uploads = (given_up,)
+    refusals = [stopped, protocol.CloudUploadsUnfinished([given_up])]
+    residents = protocol.retire_stateless_workspace_residents
+
+    async def stage(thread, *, terminal_token, **_):
+        if refusals:
+            raise refusals.pop(0)
+        proof = await residents(thread, terminal_token=terminal_token)
+        return replace(proof, uploaded_folders=("docs",))
+
+    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", stage)
+    with pytest.raises(HTTPException) as unanswered:
+        await end_thread_flow(
+            case.thread_id,
+            await database.get_thread(case.thread_id),
+            permanent=False,
+            force=True,
+            abandon_uploads=True,
+            dependencies=case.dependencies,
+        )
+    assert unanswered.value.status_code == 503
+    assert await lost_uploads(database, case) == [given_up]
+
+    # It is one folder, and it waits.
+    refusal = await end_refused(database, case, permanent=permanent, status=409)
+    assert refusal["folders"] == [given_up]
+
+    if permanent:
+        assert await end_resume.delete(case, database) == {"status": "deleted"}
+    else:
+        assert await end_resume.end(case, database) == {"status": "ended"}
+        assert await lost_uploads(database, case) is None
+
+
+PUT_ASIDE_QUESTION = {
+    "code": "cloud_uploads_pending",
+    "message": "Files of a cloud folder that were not uploaded are in "
+    "~/unsent-cloud-files/old-20261225T010000Z in the session's home folder. A "
+    "permanent delete removes them. To keep them, copy them first (resume the "
+    "session if it has ended). To delete the session anyway, use force=true.",
+    "folders": [PUT_ASIDE],
+}
+
+
+async def with_files_put_aside(database, actor, monkeypatch, where):
+    """Nothing uploads any more, and the home folder has files put aside:
+    ``running`` a message did it, ``asleep`` the Session sleeps since then,
+    ``ending`` its End waited for another folder that is uploaded now, ``ended``
+    that End is through."""
+    if where in ("running", "asleep"):
+        case = await idle_session(database, actor, monkeypatch, pvc_enabled=True)
+        with_deletable_snapshots(case)
+        monkeypatch.setattr(
+            initial, "retirement_dependencies", lambda *_: case.dependencies
+        )
+        assert await database.add_thread_cloud_files_put_aside(
+            case.thread_id, [PUT_ASIDE]
+        )
+        if where == "asleep":
+            token = (await begin_idle(database, case))["terminal_token"]
+            await stop_processes(database, case, token)
+            assert await settle_asleep(case)
+            assert await database.finish_stateless_thread_idle_release(
+                case.thread_id, terminal_token=token, durations_ms={}
+            )
+        return case
+    case, uploaded = await ended_with_files_put_aside(database, actor, monkeypatch)
+    uploaded.append(True)
+    if where == "ended":
+        await end_resume.end(case, database)
+    return case
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ("running", "asleep", "ending", "ended"))
+async def test_a_delete_asks_for_files_put_aside_when_they_are_all_there_is(
+    database, actor, monkeypatch, where
+):
+    """Waiting does not help them: the next Delete would take them, too."""
+    case = await with_files_put_aside(database, actor, monkeypatch, where)
+    before = await parsed_rows(database, case)
+
+    for _ in range(2):
+        refusal = await end_refused(database, case, permanent=True, status=409)
+        assert refusal == PUT_ASIDE_QUESTION
+
+    # The Session can still be kept, with its files.
+    thread, _ = await parsed_rows(database, case)
+    assert "pvc" in case.cluster.objects
+    assert await lost_uploads(database, case) == [PUT_ASIDE]
+    assert thread["status"] == "ended"
+    if where == "ended":
+        assert await parsed_rows(database, case) == before
+    else:
+        # A Delete begins as an End, and that is how far it came.
+        assert (await marker(database, case))["permanent"] is False
+
+    assert await delete(database, case) == DELETED_WITH_FILES_PUT_ASIDE
+    assert await database.get_thread(case.thread_id) is None
+    assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ("running", "ended"))
+async def test_a_delete_that_asked_for_files_put_aside_can_be_taken_back(
+    database, actor, monkeypatch, where
+):
+    case = await with_files_put_aside(database, actor, monkeypatch, where)
+    await end_refused(database, case, permanent=True, status=409)
+
+    await end_resume.resume_until_ready(case, database, actor)
+
+    assert (await database.get_thread(case.thread_id))["status"] != "ended"
+    assert "pvc" in case.cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_has_begun_does_not_ask_for_files_put_aside(
+    database, actor, monkeypatch
+):
+    """A person gave them up, and it stopped half way. Whoever goes on has
+    nobody to ask."""
+    case = await with_files_put_aside(database, actor, monkeypatch, "ending")
+    with monkeypatch.context() as patch:
+        with_a_shell_that_does_not_answer(patch, times=1)
+        with pytest.raises(HTTPException) as stopped:
+            await delete(database, case)
+        assert stopped.value.status_code == 503
+    assert (await marker(database, case))["permanent"] is True
+
+    assert (await end_resume.delete(case, database))["status"] == "deleted"
 
 
 @pytest.mark.asyncio

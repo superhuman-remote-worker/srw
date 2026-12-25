@@ -7,6 +7,7 @@ import {
   cloudUploadsLost,
   cloudUploadsPending,
   cloudUploadsQuestionKey,
+  deleteUploadsQuestion,
   listCloudUploads,
   lostUploadsMessage,
 } from './cloud-uploads';
@@ -48,6 +49,44 @@ describe('cloud uploads at the end of a session', () => {
         expect(question).not.toMatch(/[{\d:]/);
       }
     }
+  });
+
+  it('asks a Delete for files that waiting does not save in a sentence of their own', () => {
+    const waits = {folder: 'docs', count: 1, files: ['a.txt']};
+    const [first, second] = cloudUploadsFrom([
+      {folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'},
+      {folder: 'old', count: 1, files: ['c.txt'], kept_in: '~/unsent-cloud-files/old-2'},
+    ]);
+
+    expect(deleteUploadsQuestion([waits], translate)).toEqual({
+      messageKey: 'sessions.confirmDeleteUploads',
+      files: 'docs/a.txt',
+      putAside: null,
+    });
+    // Nothing uploads any more: only these are asked for.
+    expect(deleteUploadsQuestion([first], translate)).toEqual({
+      messageKey: null,
+      files: '',
+      putAside: {files: 'old/b.txt', places: '~/unsent-cloud-files/old-1'},
+    });
+    expect(deleteUploadsQuestion([first, second, waits], translate)).toEqual({
+      messageKey: 'sessions.confirmDeleteUploads',
+      files: 'docs/a.txt',
+      putAside: {
+        files: 'old/b.txt, old/c.txt',
+        places: '~/unsent-cloud-files/old-1, ~/unsent-cloud-files/old-2',
+      },
+    });
+    // A refusal that names no folder is still a question.
+    expect(deleteUploadsQuestion([], translate).messageKey).toBe('sessions.confirmDeleteUploadsUnknown');
+
+    for (const {sessions} of [en, de]) {
+      expect(sessions.confirmDeletePutAside).toContain('{{files}}');
+      expect(sessions.confirmDeletePutAside).toContain('{{places}}');
+    }
+    // To delete again in a moment would lose them.
+    expect(en.sessions.confirmDeletePutAside).not.toContain('again in a moment');
+    expect(de.sessions.confirmDeletePutAside).not.toContain('gleich noch einmal');
   });
 
   it('says where the home folder still has the files after an End, and not after a Delete', () => {

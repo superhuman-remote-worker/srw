@@ -1244,6 +1244,29 @@ class TestMcpPersistentThreadTools:
         assert "a.txt" in result
 
     @pytest.mark.asyncio
+    async def test_a_refused_delete_says_how_files_put_aside_are_kept(
+        self, mock_client
+    ):
+        """The agent reads what the Cockpit asks a person."""
+        from orchestrator.services.thread_retirement import cloud_uploads_pending
+
+        place = "~/unsent-cloud-files/old-20261225T010000Z"
+        put_aside = {"folder": "old", "count": 1, "files": ["a"], "kept_in": place}
+        detail = cloud_uploads_pending([put_aside]).detail
+        request = httpx.Request("DELETE", "http://test/api/persistent/threads/tid-1")
+        mock_client.end_persistent_thread.side_effect = httpx.HTTPStatusError(
+            "conflict",
+            request=request,
+            response=httpx.Response(409, json={"detail": detail}, request=request),
+        )
+
+        result = await _mcp_server_mod.end_persistent_thread("tid-1", permanent=True)
+
+        assert place in result and "copy them first" in result
+        assert "again in a moment" not in result
+        assert "~/unsent-cloud-files" in _mcp_server_mod.end_persistent_thread.__doc__
+
+    @pytest.mark.asyncio
     async def test_end_persistent_thread_error(self, mock_client):
         end_persistent_thread = _mcp_server_mod.end_persistent_thread
 

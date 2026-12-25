@@ -96,8 +96,11 @@ async def end_thread(
                down an active session mid-turn, destroying its in-memory
                input queue. Also required to end a session whose cloud folders
                hold files that do not upload; without it that is 409
-               ``cloud_uploads_pending`` with their names. The answer's
-               ``lost_uploads`` names what a forced End went on without.
+               ``cloud_uploads_pending`` with their names. A Delete answers so
+               too while the home folder has files that were not uploaded
+               (``kept_in``): it removes them, and waiting does not help. The
+               answer's ``lost_uploads`` names what a forced End went on
+               without.
     """
     # Incident: knowledge-history/done/session_silent_failure_audit.md #11.
     _user, thread = await dependencies.require_thread_owner(

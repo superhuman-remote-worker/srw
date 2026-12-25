@@ -573,6 +573,7 @@ async def test_without_python_the_whole_cache_is_put_aside(folder, caplog, way, 
     await getattr(folder, way)()
 
     ((name, files),) = aside(folder.home).items()
+
     assert re.fullmatch(r"docs-\d{8}T\d{6}Z-cache", name)
     assert sorted(files) == [
         f"vfs-cache/{kind}/{REMOTE}/{file}"
@@ -582,6 +583,25 @@ async def test_without_python_the_whole_cache_is_put_aside(folder, caplog, way, 
     assert folder.gone
     (warning,) = warnings(caplog)
     assert f"unsent-cloud-files/{name}" in warning
+
+
+@pytest.mark.asyncio
+async def test_an_end_that_cannot_list_the_files_still_says_where_they_are(folder):
+    cached(folder.base, "draft.odt", dirty=True)
+    folder.without("python3")
+    manager = folder.manager(folder.terminal)
+
+    await manager.retire_existing()
+
+    (name,) = aside(folder.home)
+    assert manager.lost_uploads == [
+        {
+            "folder": "docs",
+            "count": None,
+            "files": [],
+            "kept_in": f"~/unsent-cloud-files/{name}",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -787,6 +807,42 @@ async def test_a_cloud_file_named_like_an_identity_does_not_hold_the_end_up(fold
     await folder.end([mount])
 
     assert file.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", (True, False))
+@pytest.mark.parametrize("left", ("unsent", "uncounted", "nothing"))
+async def test_an_end_names_what_a_dead_client_of_the_set_had_left(
+    folder, identity, left
+):
+    """Nothing uploads it before the next wake, and a Delete takes it along. No
+    identity: an End that gave its files up has stopped the client, and its
+    mount is gone, too."""
+    mount = attached(folder)
+    manager = folder.manager(folder.terminal, [mount])
+    state = manager._state_for_mount(mount, 0)
+    (folder.base / "resident.identity").write_text(
+        f"1|{state.resident_spec_digest}|active|{'c' * 32}|4194399|"
+        "residentPass_123456789012345\n"
+    )
+    if not identity:
+        (folder.base / "resident.identity").unlink()
+        (folder.tmp_path / "mounts").write_text("")
+    cached(folder.base, "draft.odt", dirty=left != "nothing")
+    if left == "uncounted":
+        folder.without("python3")
+
+    await manager.retire_existing()
+
+    known = left == "unsent"
+    entry = {
+        "folder": "docs",
+        "count": 1 if known else None,
+        "files": ["draft.odt"] if known else [],
+    }
+    assert manager.lost_uploads == ([] if left == "nothing" else [entry])
+    # So an earlier End that named the folder is right, or not any more.
+    assert manager.uploaded_folders == (["docs"] if left == "nothing" else [])
 
 
 def test_the_limits_of_the_step_that_puts_aside_end_before_the_scripts():

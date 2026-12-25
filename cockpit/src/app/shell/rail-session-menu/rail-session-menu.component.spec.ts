@@ -266,6 +266,24 @@ describe('RailSessionMenuComponent', () => {
       expect(sessions.removeLocal).toHaveBeenCalledWith('t1');
     });
 
+    it('asks for files that were put aside in a question of their own', async () => {
+      const {component, http} = create();
+      const folders = [{folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'}];
+      http.delete.mockReturnValueOnce(
+        throwError(() => ({status: 409, error: {detail: {code: 'cloud_uploads_pending', folders}}})),
+      );
+      component.target.set(thread());
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(component.forceMessageKey()).toBeNull();
+      expect(component.pendingForce()?.putAside).toEqual({files: 'old/b.txt', places: '~/unsent-cloud-files/old-1'});
+
+      await component.confirmForce();
+      expect(http.delete).toHaveBeenLastCalledWith(
+        `${environment.apiUrl}/persistent/threads/t1?permanent=true&force=true`,
+      );
+    });
+
     it('keeps the row when the delete fails', async () => {
       const {component, http, sessions, toast} = create();
       http.delete.mockReturnValueOnce(throwError(() => ({status: 500})));

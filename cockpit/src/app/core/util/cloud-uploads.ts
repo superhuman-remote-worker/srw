@@ -63,6 +63,34 @@ export function cloudUploadsQuestionKey(action: 'end' | 'delete', folders: Cloud
   return known ? 'sessions.confirmDeleteUploads' : 'sessions.confirmDeleteUploadsUnknown';
 }
 
+/** What a refused Delete asks: for the files that still upload, and in a
+ *  question of its own for those that the home folder has. A Delete removes
+ *  these too, and waiting does not save them. */
+export function deleteUploadsQuestion(
+  folders: CloudUploads[],
+  translate: Translate,
+): {messageKey: string | null; files: string; putAside: PutAsideQuestion | null} {
+  const kept = folders.filter(({ keptIn }) => keptIn);
+  const waiting = folders.filter(({ keptIn }) => !keptIn);
+  return {
+    messageKey:
+      kept.length && !waiting.length ? null : cloudUploadsQuestionKey('delete', waiting),
+    files: waiting.length ? listCloudUploads(waiting, translate) : '',
+    putAside: kept.length
+      ? {
+          files: listCloudUploads(kept, translate),
+          places: kept.map(({ keptIn }) => keptIn).join(', '),
+        }
+      : null,
+  };
+}
+
+/** The parameters of `sessions.confirmDeletePutAside`. */
+export interface PutAsideQuestion {
+  files: string;
+  places: string;
+}
+
 /** What the last End of a thread did not upload, from its metadata. */
 export function cloudUploadsLost(metadata: unknown): CloudUploads[] {
   const record = (metadata as { cloud_uploads_lost?: { folders?: unknown } } | null | undefined)

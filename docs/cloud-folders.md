@@ -49,9 +49,13 @@ API. The answer's `lost_uploads` and the ended Session's **Cloud folders**
 list then name each file that was not uploaded. Files of a folder that was
 detached before the End are still there then: `kept_in` names the directory in
 the Session's home folder (`~/unsent-cloud-files/…`) where a resumed Session
-finds them. Nothing uploads them. A Delete removes them with the Session. An End
-that answered 409 may have moved such files already: the next End names them, and
-so does the question before a Delete.
+finds them. Nothing uploads them. An End that answered 409 may have moved such
+files already: the next End names them.
+
+A Delete removes the home folder with these files, so it asks first, also when
+nothing else is left to upload: 409 `cloud_uploads_pending` with a `kept_in` for
+each place. To keep them, cancel, resume the Session if it has ended, and copy
+them to where you want them. `force=true` deletes the Session with them.
 
 A message can move such files too: the Session's next message after a detach
 stops the folder's client, gives it a short while to upload, and puts the rest

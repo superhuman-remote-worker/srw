@@ -841,6 +841,7 @@
     "confirmEndUploadsUnknown": "Files in your cloud folders may not be uploaded yet. End the session anyway? Files that are not uploaded may be lost. To keep them, cancel and end the session again in a moment.",
     "confirmDeleteUploads": "These files are not uploaded to your cloud yet: {{files}}. Delete the session anyway? Files that are not uploaded are lost. To keep them, cancel and delete the session again in a moment.",
     "confirmDeleteUploadsUnknown": "Files in your cloud folders may not be uploaded yet. Delete the session anyway? Files that are not uploaded are lost. To keep them, cancel and delete the session again in a moment.",
+    "confirmDeletePutAside": "These files were not uploaded to your cloud: {{files}}. They are in {{places}} in the session's home folder, and a delete removes them. To keep them, cancel, resume the session if it has ended, and copy them. Delete the session anyway?",
     "uploads": {
       "lost": "Not uploaded to your cloud when the session stopped: {{files}}",
       "andMore": "{{list}} and {{count}} more",

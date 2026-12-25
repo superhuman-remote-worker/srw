@@ -81,6 +81,10 @@ class _Workspace:
         self.terminal: list[str] = []
         self.root = "/home/agent-host/workspace"
         self.drain_answer: dict | None = None
+        #: Answers of single folders, instead of ``drain_answer``.
+        self.drain_answers: dict[int, dict] = {}
+        #: What the clean-up of an old in-workspace rclone prints.
+        self.stale_rclone = ""
 
     def _answer(self, command: str) -> str:
         if "/srw/cloud-control/" in command:
@@ -88,8 +92,10 @@ class _Workspace:
             kind = "drain" if "/drain" in command else "refresh"
             for index in self.status:
                 answer = (
-                    (self.drain_answer or {"state": "drained", "pending": 0})
-                    if (kind == "drain")
+                    self.drain_answers.get(index)
+                    or self.drain_answer
+                    or {"state": "drained", "pending": 0}
+                    if kind == "drain"
                     else {"state": "done"}
                 )
                 self.status[index][kind] = {"nonce": nonce, **answer}
@@ -97,7 +103,7 @@ class _Workspace:
         if "ln -sfn" in command:
             return "SRW_LINKS_OK\n"
         if "__SRW_SIDECAR_RCLONE_ZERO__" in command:
-            return "__SRW_SIDECAR_RCLONE_ZERO__\n"
+            return f"{self.stale_rclone}__SRW_SIDECAR_RCLONE_ZERO__\n"
         if "SRW_UNLINK_OK" in command:
             return "SRW_UNLINK_OK\n"
         parts = []
@@ -326,6 +332,25 @@ async def test_a_forced_end_names_what_the_folders_did_not_upload():
 
 
 @pytest.mark.asyncio
+async def test_a_folder_that_uploaded_everything_is_known_by_its_name():
+    """So an earlier End that named it is not right any more."""
+    names = ("done", "gone", "waits")
+    workspace = _Workspace(list(names))
+    workspace.status = {index: {"state": "mounted"} for index in range(3)}
+    workspace.live = set(names)
+    workspace.drain_answers = {
+        1: {"state": "drained", "pending": 0, "lost": 1},
+        2: {"state": "incomplete", "pending": 3},
+    }
+    watcher = _watcher(workspace, _cfg(*names), terminal=True)
+
+    await watcher.retire_existing(abandon_uploads=True)
+
+    assert watcher.uploaded_folders == ["done"]
+    assert [entry["folder"] for entry in watcher.lost_uploads] == ["gone", "waits"]
+
+
+@pytest.mark.asyncio
 async def test_closing_never_raises_and_a_handoff_leaves_nothing_behind():
     workspace = _Workspace(["project"])
     workspace.status[0] = {"state": "mounted"}
@@ -443,6 +468,32 @@ async def test_stateless_end_flushes_sidecar_folders_and_proves_no_workspace_rcl
             await retirement.retire_stateless_workspace_residents(
                 _terminal_thread(), terminal_token=9, cloud_mount_cfg=_cfg("project")
             )
+
+
+@pytest.mark.asyncio
+async def test_an_end_names_the_files_of_an_old_client_that_it_puts_aside():
+    """They come from the time before the sidecars. The log alone had them."""
+    from orchestrator.services import stateless_session_retirement as retirement
+    from tests.test_managed_repository_agent_lifecycle import _terminal_thread
+
+    place = "unsent-cloud-files/docs-20261225T010000Z"
+    listed = {"folder": "docs", "count": 1, "files": ["draft.odt"]}
+    workspace = _Workspace(["project"])
+    workspace.status[0] = {"state": "mounted"}
+    workspace.live = {"project"}
+    workspace.verify_terminal_claim_resources_retired = MagicMock(return_value="")
+    workspace.retire = MagicMock()
+    workspace.stale_rclone = (
+        f"__SRW_RCLONE_UPLOADS_LOST__ {json.dumps(listed)}\n"
+        f'__SRW_UNSENT__ {{"folder": "docs", "at": "{place}", "files": 1}}\n'
+    )
+    with patch.object(retirement, "_build_terminal_backend", return_value=workspace):
+        proof = await retirement.retire_stateless_workspace_residents(
+            _terminal_thread(), terminal_token=9, cloud_mount_cfg=_cfg("project")
+        )
+
+    assert proof.lost_uploads == ({**listed, "kept_in": f"~/{place}"},)
+    assert proof.uploaded_folders == ("project",)
 
 
 @pytest.mark.asyncio
@@ -901,6 +952,7 @@ def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
     import subprocess
 
     from orchestrator.services import stateless_session_retirement as retirement
+    from shared.runtime.services.cloud_mount import files_not_uploaded
     from tests.cloud_mount import test_rclone_unsent_files as unsent
 
     thread = "33333333-3333-4333-8333-333333333333"
@@ -943,7 +995,16 @@ def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
         return done.stdout
 
     said = clean_up()
-    ((_, files),) = unsent.aside(tmp_path).items()
+    ((name, files),) = unsent.aside(tmp_path).items()
+    # The End names them, and where they are.
+    assert files_not_uploaded(said) == [
+        {
+            "folder": "docs",
+            "count": None if missing == "python3" else 1,
+            "files": [] if missing == "python3" else ["draft.odt"],
+            "kept_in": f"~/unsent-cloud-files/{name}",
+        }
+    ]
     if missing == "python3":
         assert b"only here" in files.values() and len(files) == 4
     else:
@@ -956,7 +1017,11 @@ def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
     # A Delete gives the files up with the rest of the home folder.
     before = unsent.aside(tmp_path)
     unsent.cached(base / "docs", "more.odt", dirty=True)
-    assert "__SRW_UNSENT__" not in clean_up(put_aside=False)
+    said = clean_up(put_aside=False)
+    assert "__SRW_UNSENT__" not in said
+    assert files_not_uploaded(said) == [
+        {"folder": "docs", "count": 1, "files": ["more.odt"]}
+    ]
     assert unsent.aside(tmp_path) == before
 
 

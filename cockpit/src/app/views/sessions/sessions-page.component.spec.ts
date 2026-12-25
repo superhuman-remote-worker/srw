@@ -656,6 +656,42 @@ describe('SessionsPageComponent', () => {
             expect(mockToast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
         });
 
+        it('asks for files that were put aside apart from the ones that upload', async () => {
+            const folders = [
+                {folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'},
+                {folder: 'docs', count: 1, files: ['a.txt']},
+            ];
+            const putAside = {files: 'old/b.txt', places: '~/unsent-cloud-files/old-1'};
+            const refusal = (named: unknown[]) => throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'cloud_uploads_pending', folders: named}},
+            }));
+            component.deleteSession(makeThread({id: 't-up', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(refusal(folders));
+            await component.confirmDelete();
+            expect(component.forceMessageKey()).toBe('sessions.confirmDeleteUploads');
+            expect(component.pendingUploads()).toBe('docs/a.txt');
+            expect(component.pendingPutAside()).toEqual(putAside);
+
+            // The upload is through, and the others are still there.
+            component.confirmForceOpen.set(false);
+            mockHttp.delete.mockReturnValueOnce(refusal([folders[0]]));
+            await component.confirmDelete();
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.forceMessageKey()).toBeNull();
+            expect(component.pendingPutAside()).toEqual(putAside);
+
+            // Another question names no file of this one.
+            component.deleteSession(makeThread({id: 't-busy', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'turn_in_flight'}},
+            })));
+            await component.confirmDelete();
+            expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
+            expect(component.pendingPutAside()).toBeNull();
+        });
+
         // Guard (holds before and after): a Delete refused because the
         // session changed underneath it (e.g. a just-Resumed workspace) shows
         // the server's own reason, arms no retry and is never replayed.

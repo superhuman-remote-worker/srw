@@ -19,6 +19,7 @@ from fastapi import HTTPException
 import httpx
 
 from orchestrator.database.postgres import (
+    CloudFilesPutAside,
     OfficerPostLifecycleConflict,
     SessionMemoryEffectsPending,
 )
@@ -103,6 +104,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     complete_vm_cleanup_permit,
 )
 from shared.pinned_session_identity import PinnedSessionBinding
+from shared.runtime.services.cloud_mount import UNSENT_FILES_DIR
 from shared.vm_resource_admission import ResourceAdmissionError
 from shared.workspace_disk import (
     RESTORE_VOLUME_MISSING_KEY,
@@ -460,24 +462,43 @@ def cloud_uploads_pending(
     folders: list[dict[str, Any]], *, resumes: bool = False
 ) -> HTTPException:
     """End waits: files written to a cloud folder are not uploaded yet. A
-    Resume (``resumes``) first finishes the End it finds, and waits with it."""
-    message = (
-        "This session was ended, and files in a cloud folder are not uploaded "
-        "yet. Resume it again in a moment. To resume it without these files, "
-        "end it first with force=true: they are listed then and may be lost."
-        if resumes
-        else "Files in a cloud folder are not uploaded yet. Try again in a "
-        "moment, or end the session anyway with force=true: files that "
-        "are not uploaded by then are listed and may be lost."
-    )
+    Resume (``resumes``) first finishes the End it finds, and waits with it.
+
+    A Delete also names files that were put aside in the home folder
+    (``kept_in``). It would remove them, and no waiting changes that."""
+    places = [entry["kept_in"] for entry in folders if entry.get("kept_in")]
+    message = []
+    if not places or len(places) < len(folders):
+        message.append(
+            "This session was ended, and files in a cloud folder are not uploaded "
+            "yet. Resume it again in a moment. To resume it without these files, "
+            "end it first with force=true: they are listed then and may be lost."
+            if resumes
+            else "Files in a cloud folder are not uploaded yet. Try again in a "
+            "moment, or end the session anyway with force=true: files that "
+            "are not uploaded by then are listed and may be lost."
+        )
+    if places:
+        named = ", ".join(places) if len(places) <= 3 else f"~/{UNSENT_FILES_DIR}"
+        message.append(
+            f"Files of a cloud folder that were not uploaded are in {named} in "
+            "the session's home folder. A permanent delete removes them. To keep "
+            "them, copy them first (resume the session if it has ended). To "
+            "delete the session anyway, use force=true."
+        )
     return HTTPException(
         status_code=409,
         detail={
             "code": "cloud_uploads_pending",
-            "message": message,
+            "message": " ".join(message),
             "folders": folders,
         },
     )
+
+
+def _put_aside(folders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The files that the home folder still has."""
+    return [entry for entry in folders if entry.get("kept_in")]
 
 
 async def _record_lost_uploads(
@@ -487,30 +508,34 @@ async def _record_lost_uploads(
     *,
     terminal_token: int,
     folders: list[dict[str, Any]],
+    uploaded: tuple[str, ...] = (),
     logger: logging.Logger,
 ) -> list[dict[str, Any]]:
     """Add the files this try did not upload to the thread's list, and return
     it. What an earlier try or an idle release stopped is on it already, and
     nothing names it again: the list stays until a person resumes the ended
-    Session (:func:`forget_lost_uploads`). The folders are stopped already, so
+    Session (:func:`forget_lost_uploads`), or the folder says that it uploaded
+    everything after all (``uploaded``). The folders are stopped already, so
     a store that does not answer is logged and never fails the End."""
     # A folder that is given up a second time has one entry; every place in the
     # home folder has its own.
     again = {entry["folder"] for entry in folders if not entry.get("kept_in")}
+    before = _lost_uploads_of(metadata)
     named = [
         entry
-        for entry in _lost_uploads_of(metadata)
-        if entry.get("kept_in") or entry.get("folder") not in again
+        for entry in before
+        if entry.get("kept_in") or entry.get("folder") not in again.union(uploaded)
     ] + folders
-    if not folders:
+    if named == before:
         return named
-    logger.warning(
-        "The workspace of thread %s stopped %d cloud folder(s) without %s of "
-        "their upload(s)",
-        thread_id,
-        len(folders),
-        sum(entry.get("count") or 0 for entry in folders),
-    )
+    if folders:
+        logger.warning(
+            "The workspace of thread %s stopped %d cloud folder(s) without %s of "
+            "their upload(s)",
+            thread_id,
+            len(folders),
+            sum(entry.get("count") or 0 for entry in folders),
+        )
     record = {
         "terminal_token": terminal_token,
         "at": datetime.now(timezone.utc).isoformat(),
@@ -518,7 +543,7 @@ async def _record_lost_uploads(
     }
     try:
         await store.merge_thread_cloud_metadata(
-            thread_id, {CLOUD_UPLOADS_LOST_KEY: record}
+            thread_id, {CLOUD_UPLOADS_LOST_KEY: record if named else None}
         )
     except Exception:
         logger.warning(
@@ -1189,6 +1214,8 @@ async def reconcile_stateless_thread_retirement(
             ):
                 raise _restore_not_ready_for_retirement()
 
+    # The files put aside were on it.
+    volume_is_gone = volume_missing_for is not None
     if soft_end_first:
         # The released Pod was retired once, keeping its volume. A soft End
         # names it again, and the Delete goes on from that End as from any
@@ -1214,10 +1241,11 @@ async def reconcile_stateless_thread_retirement(
     def _uploads_may_refuse() -> bool:
         # A Delete whose person was not asked yet about files that are not
         # uploaded, and can still keep the Session then. A workspace that never
-        # started has none.
+        # started has none, nor has one whose volume is gone.
         return (
             permanent
             and not abandon_uploads
+            and not volume_is_gone
             and initial_creation is None
             and unpublished_creation is None
         )
@@ -1259,6 +1287,8 @@ async def reconcile_stateless_thread_retirement(
                 ),
                 **({"uploads_may_refuse": True} if _uploads_may_refuse() else {}),
             )
+        except CloudFilesPutAside as exc:
+            raise cloud_uploads_pending(exc.folders) from exc
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=503,
@@ -1359,11 +1389,14 @@ async def reconcile_stateless_thread_retirement(
                         status_code=503,
                         detail="Settled workspace permanent cleanup is incomplete",
                     )
-        return {
-            "state": "settled",
-            "thread": await postgres_db.get_thread(thread_id),
-            "closure": closure,
-        }
+        ended = await postgres_db.get_thread(thread_id)
+        result = {"state": "settled", "thread": ended, "closure": closure}
+        if permanent:
+            # The End named them, perhaps to nobody. This takes the volume.
+            result["lost_uploads"] = _lost_uploads_of(
+                thread_metadata_object(ended or {})
+            )
+        return result
     if state != "closed":
         raise HTTPException(
             status_code=503,
@@ -1769,7 +1802,9 @@ async def reconcile_stateless_thread_retirement(
                     )
                     # A Delete takes what was put aside, too.
                     raise cloud_uploads_pending(
-                        [*lost_so_far, *exc.folders] if permanent else exc.folders
+                        [*_put_aside(lost_so_far), *exc.folders]
+                        if permanent
+                        else exc.folders
                     ) from exc
                 cause = exc.__cause__
                 logger.warning(
@@ -1794,6 +1829,7 @@ async def reconcile_stateless_thread_retirement(
                 metadata,
                 terminal_token=terminal_token,
                 folders=list(proof.lost_uploads),
+                uploaded=proof.uploaded_folders,
                 logger=logger,
             )
             # The resident protocol's final command independently proves the
@@ -2441,7 +2477,9 @@ async def end_thread_flow(
     follow (account retirement): it never ends a refused restore through the
     refusal. ``abandon_uploads`` is a person's forced End: it goes on without
     the cloud uploads that do not finish and names them (both: see
-    :func:`reconcile_stateless_thread_retirement`).
+    :func:`reconcile_stateless_thread_retirement`). Without it, a Delete that
+    has not begun is refused while the home folder has files of a cloud folder
+    that were not uploaded.
     ``leave_another_claim`` is for a Delete whose refusal nobody would read
     (account retirement, the detector's retry of one that has begun): a volume
     claim that has the Session's name but is not its own does not stop it. The
@@ -2680,6 +2718,11 @@ async def _end_thread_flow_owned(
         await refuse_over_a_found_disk(
             thread_id, store=postgres_db, vm_provisioner=vm_provisioner
         )
+    if asks_for_the_disk and not force and not abandon_uploads:
+        # A message put them aside. They are on that disk.
+        put_aside = _put_aside(_lost_uploads_of(thread_metadata_object(thread)))
+        if put_aside:
+            raise cloud_uploads_pending(put_aside)
     if ahead_of_permanent_delete and not stateless:
         await wait_for_the_vm_of_a_found_disk(
             thread_id, store=postgres_db, vm_provisioner=vm_provisioner

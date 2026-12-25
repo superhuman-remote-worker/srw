@@ -222,18 +222,29 @@ def _said_of_unsent_files(output: str) -> list[dict[str, Any]]:
     return found
 
 
-def _say_where_they_are(lost: list[dict[str, Any]], output: str) -> None:
-    """Name in the entries of ``lost`` the directory (``kept_in``) in which the
-    home folder still has their files: the script put them aside after it had
-    listed them."""
+def files_not_uploaded(output: str) -> list[dict[str, Any]]:
+    """What a script stopped or removed without its uploads, by folder, with the
+    directory (``kept_in``) in which the home folder still has the files: it put
+    them aside after it had listed them. A folder it could not list has no names,
+    and no count if none is known."""
+    lost = read_uploads(output, UPLOADS_LOST)
     for said in _said_of_unsent_files(output):
         at = str(said.get("at") or "")
         if not at.startswith(f"{UNSENT_FILES_DIR}/"):
             continue
-        for entry in lost:
-            if entry["folder"] == said.get("folder") and "kept_in" not in entry:
-                entry["kept_in"] = f"~/{at[:300]}"
-                break
+        entry = next(
+            (
+                entry
+                for entry in lost
+                if entry["folder"] == said.get("folder") and "kept_in" not in entry
+            ),
+            None,
+        )
+        if entry is None:
+            entry = folder_uploads(said.get("folder"), said.get("files"))
+            lost.append(entry)
+        entry["kept_in"] = f"~/{at[:300]}"
+    return lost
 
 
 def warn_of_unsent_files(thread_id: str, output: str) -> None:
@@ -536,6 +547,7 @@ class RcloneMountManager:
         self._mount_index_by_id: dict[str, int] = {}
         # What End gave up, by folder (retire_existing).
         self.lost_uploads: list[dict[str, Any]] = []
+        self.uploaded_folders: list[str] = []
 
     @property
     def active(self) -> bool:
@@ -996,8 +1008,9 @@ echo "{_OK}"
         one that was detached since it was mounted. ``abandon_uploads`` (the
         person ends the session anyway) waits as long, then goes on; what was
         not uploaded is in ``self.lost_uploads`` by folder and file. So is
-        what a rclone that no longer runs had left in a detached folder's
-        cache: no wait can upload it.
+        what a rclone that no longer runs had left in its cache: no wait can
+        upload it. ``self.uploaded_folders`` names the folders of the payload
+        that have nothing left to upload.
 
         Public stateless End reconstructs this manager from the same
         orchestrator-resolved mount payload used at attach.  It must never run
@@ -1055,6 +1068,12 @@ echo "{_OK}"
             )
 
         await asyncio.to_thread(_retire)
+        named = {entry["folder"] for entry in self.lost_uploads}
+        self.uploaded_folders = [
+            state.workspace_name
+            for state in expected
+            if state.workspace_name not in named
+        ]
         return {"rclone_mounts": len(expected), "rclone_processes": 0}
 
     async def uploads_are_done(self) -> bool:
@@ -1132,9 +1151,7 @@ echo "{_OK}"
             )
             return False
         warn_of_unsent_files(self.thread_id, output)
-        lost = read_uploads(output, UPLOADS_LOST)
-        _say_where_they_are(lost, output)
-        self.lost_uploads += lost
+        self.lost_uploads += files_not_uploaded(output)
         if _OK not in output:
             logger.warning(
                 "rclone residents outside the planned set were not retired: "
@@ -2201,21 +2218,25 @@ echo "{_OK}"
 
         Not drained: refused with the files that wait (``UPLOADS_WAITING``),
         or, with ``abandon_uploads``, stopped with them reported
-        (``UPLOADS_LOST``)."""
+        (``UPLOADS_LOST``). So is what a client that is gone already had left:
+        nothing uploads it before the Session's next client runs."""
 
         drain_flag = "yes" if drain else "no"
-        list_uploads = shlex.join(
-            [
-                "python3",
-                "-c",
-                LIST_UPLOADS_PY,
-                UPLOADS_LOST if abandon_uploads else UPLOADS_WAITING,
-                state.cache_dir,
-                state.workspace_name,
-                self._source_root(state),
-            ]
-        )
-        not_counted = f"{UPLOADS_WAITING} {json.dumps(folder_uploads(state.workspace_name, None))}"
+
+        def list_uploads(marker: str) -> str:
+            return shlex.join(
+                [
+                    "python3",
+                    "-c",
+                    LIST_UPLOADS_PY,
+                    marker,
+                    state.cache_dir,
+                    state.workspace_name,
+                    self._source_root(state),
+                ]
+            )
+
+        not_counted = json.dumps(folder_uploads(state.workspace_name, None))
         return f"""#!/usr/bin/env bash
 set -euo pipefail
 identity={shlex.quote(state.identity_file)}
@@ -2257,9 +2278,15 @@ _srw_any_exact_process() {{
   done
   return 1
 }}
+_srw_say_lost() {{
+  [ -d {shlex.quote(state.cache_dir)}/vfsMeta ] || return 0
+  _srw_held=$({list_uploads(UPLOADS_LOST)} 2>/dev/null) || _srw_held={shlex.quote(f"{UPLOADS_LOST} {not_counted}")}
+  [ -z "$_srw_held" ] || printf '%s\n' "$_srw_held"
+}}
 if [ ! -f "$identity" ]; then
   ! _srw_mount_present || exit 87
   ! _srw_any_exact_process || exit 85
+  _srw_say_lost
   echo "{_OK}"
   exit 0
 fi
@@ -2271,7 +2298,9 @@ case "$_srw_status" in active|creating) ;; *) exit 84 ;; esac
 printf '%s' "$_srw_generation" | grep -Eq '^[0-9a-f]{{32}}$' || exit 84
 printf '%s' "$_srw_pid" | grep -Eq '^[1-9][0-9]*$' || exit 84
 [ -n "$_srw_pass" ] && [ -z "$_srw_extra" ] || exit 84
-if [ -e "/proc/$_srw_pid" ]; then
+if [ ! -e "/proc/$_srw_pid" ]; then
+  _srw_say_lost
+else
   _srw_pid_matches || exit 85
   if [ "$drain" = yes ]; then
     _srw_drained=
@@ -2287,14 +2316,14 @@ if [ -e "/proc/$_srw_pid" ]; then
       sleep 0.5
     done
     if [ "$_srw_drained" != yes ]; then
-      _srw_held=$({list_uploads} 2>/dev/null) || _srw_held=
       if [ {"yes" if abandon_uploads else "no"} != yes ]; then
-        [ -n "$_srw_held" ] || _srw_held={shlex.quote(not_counted)}
+        _srw_held=$({list_uploads(UPLOADS_WAITING)} 2>/dev/null) || _srw_held=
+        [ -n "$_srw_held" ] || _srw_held={shlex.quote(f"{UPLOADS_WAITING} {not_counted}")}
         printf '%s\n' "$_srw_held"
         # No OK says that it waits.
         exit 0
       fi
-      [ -z "$_srw_held" ] || printf '%s\n' "$_srw_held"
+      _srw_say_lost
     fi
   fi
   timeout 10 rclone rc --rc-addr "$expected_rc" --rc-user {shlex.quote(state.rc_user)} --rc-pass "$_srw_pass" core/quit >/dev/null 2>&1 || true
@@ -2565,9 +2594,7 @@ echo "{_OK}"
             operation=f"terminal rclone cleanup {name}",
         )
         warn_of_unsent_files(self.thread_id, output)
-        lost = read_uploads(output, UPLOADS_LOST)
-        _say_where_they_are(lost, output)
-        self.lost_uploads += lost
+        self.lost_uploads += files_not_uploaded(output)
         waiting = read_uploads(output, UPLOADS_WAITING)
         if waiting:
             raise CloudUploadsWaiting(waiting)

@@ -551,7 +551,10 @@ async def _process_zero_retry(
         host_key_fingerprint=FINGERPRINT,
     )
     proof = SimpleNamespace(
-        authority=authority, as_dict=lambda: {}, lost_uploads=tuple(lost_uploads)
+        authority=authority,
+        as_dict=lambda: {},
+        lost_uploads=tuple(lost_uploads),
+        uploaded_folders=(),
     )
     retire_residents = retire_residents or AsyncMock(return_value=proof)
     retire_shell = AsyncMock(return_value=authority)
@@ -2432,7 +2435,9 @@ def ending_session(monkeypatch):
         runtime_incarnation=RUNTIME,
         host_key_fingerprint=FINGERPRINT,
     )
-    proof = SimpleNamespace(authority=authority, lost_uploads=(), as_dict=lambda: {})
+    proof = SimpleNamespace(
+        authority=authority, lost_uploads=(), uploaded_folders=(), as_dict=lambda: {}
+    )
     provisioner = SimpleNamespace(
         another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value="exact_live"),

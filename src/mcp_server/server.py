@@ -2940,7 +2940,10 @@ async def end_persistent_thread(
         permanent: If true, permanently delete instead of soft-end
         force: End it although its agent is working or files of a cloud folder
             are not uploaded yet: the running turn is stopped, and what is not
-            uploaded by then is lost (the result lists these files)
+            uploaded by then is lost (the result lists these files). A permanent
+            delete then also removes files in the session's home folder
+            (~/unsent-cloud-files) that were never uploaded: ask the person
+            before you use it for those
 
     Returns:
         Action result with status

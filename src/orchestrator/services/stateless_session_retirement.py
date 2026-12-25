@@ -103,6 +103,8 @@ class ResidentRetirementProof:
     #: Files that were not uploaded when the folders were stopped, by folder
     #: (``pending_uploads.folder_uploads``). No part of the zero proof.
     lost_uploads: tuple[dict[str, Any], ...] = ()
+    #: The folders that had nothing left to upload.
+    uploaded_folders: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -360,13 +362,17 @@ def _sidecar_stale_rclone_cleanup_command(
     reads one as a live rclone and End would answer 503 forever. Nothing in
     a sidecar Pod's workspace starts an rclone (an unprotected one has no
     /dev/fuse), so a process of the thread is a refusal, never removed.
-    Files that session's rclone never uploaded are put aside, as at every
-    other pass that retires a folder (``REMOVE_STATE_DIR_SHELL``), except by a
-    Delete."""
+    Files that session's rclone never uploaded are named and put aside, as at
+    every other pass that retires a folder (``REMOVE_STATE_DIR_SHELL``); a
+    Delete only names them."""
 
     from shared.runtime.services.cloud_mount import (
         REMOVE_STATE_DIR_SHELL,
         UNSENT_FILES_DIR,
+    )
+    from shared.runtime.services.cloud_mount.pending_uploads import (
+        LIST_UPLOADS_PY,
+        UPLOADS_LOST,
     )
 
     thread = shlex.quote(str(UUID(str(thread_id))))
@@ -392,7 +398,11 @@ done
 # cannot be put aside stay.
 for _srw_entry in "$_srw_rclone_base"/*/; do
   [ -d "$_srw_entry" ] || continue
-  _srw_remove_state_dir "${{_srw_entry%/}}" {unsent} || exit 0  # No marker: a refusal.
+  _srw_entry=${{_srw_entry%/}}
+  # What an earlier pass could not put aside has the folder's name in front.
+  _srw_name=${{_srw_entry##*/}}
+  python3 -c {shlex.quote(LIST_UPLOADS_PY)} {UPLOADS_LOST} "$_srw_entry/vfs-cache" "${{_srw_name%%.unsent-*}}" "" 2>/dev/null || true
+  _srw_remove_state_dir "$_srw_entry" {unsent} || exit 0  # No marker: a refusal.
 done
 _srw_left=
 for _srw_entry in "$_srw_rclone_base"/*/; do
@@ -576,6 +586,7 @@ async def retire_stateless_workspace_residents(
 
     from shared.runtime.services.cloud_mount import (
         RcloneMountManager,
+        files_not_uploaded,
         warn_of_unsent_files,
     )
     from shared.runtime.services.cloud_mount.pending_uploads import (
@@ -590,6 +601,7 @@ async def retire_stateless_workspace_residents(
     backend = _build_terminal_backend(authority)
     counters: dict[str, int] = {}
     lost_uploads: list[dict[str, Any]] = []
+    uploaded_folders: list[str] = []
     try:
         await asyncio.to_thread(
             backend.exec_terminal_claim_resource,
@@ -634,6 +646,7 @@ async def retire_stateless_workspace_residents(
                 )
             )
             lost_uploads += watcher.lost_uploads
+            uploaded_folders += watcher.uploaded_folders
             cleared = await asyncio.to_thread(
                 backend.exec_terminal_claim_resource,
                 _sidecar_stale_rclone_cleanup_command(
@@ -643,6 +656,7 @@ async def retire_stateless_workspace_residents(
                 operation="stale in-workspace rclone state cleanup",
             )
             warn_of_unsent_files(authority.thread_id, str(cleared or ""))
+            lost_uploads += files_not_uploaded(str(cleared or ""))
             if SIDECAR_RCLONE_ZERO_MARKER not in str(cleared or ""):
                 raise ShellRetirementUnavailable(
                     "stale in-workspace rclone state was not cleared"
@@ -671,6 +685,7 @@ async def retire_stateless_workspace_residents(
                 )
             finally:
                 lost_uploads += mount_manager.lost_uploads
+            uploaded_folders += mount_manager.uploaded_folders
         await asyncio.to_thread(
             backend.exec_terminal_claim_resource,
             _resident_zero_command(authority.thread_id)
@@ -696,7 +711,10 @@ async def retire_stateless_workspace_residents(
         except Exception:
             pass
     return ResidentRetirementProof(
-        authority=authority, lost_uploads=tuple(lost_uploads), **counters
+        authority=authority,
+        lost_uploads=tuple(lost_uploads),
+        uploaded_folders=tuple(uploaded_folders),
+        **counters,
     )
 
 

@@ -3613,7 +3613,8 @@ class AsyncCockpitClient:
         """End or permanently delete a persistent thread.
 
         ``force`` ends it in the middle of a turn, and without the files of its
-        cloud folders that are not uploaded.
+        cloud folders that are not uploaded. A permanent delete is refused
+        without it while the home folder has such files.
 
         Returns:
             Dict with ``status`` ('ended' or 'deleted') and, when files were
