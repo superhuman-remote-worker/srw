@@ -10,12 +10,32 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from starlette.responses import JSONResponse
 
 from orchestrator.security.access import require_job_access
 from orchestrator.services import job_repo_reads
+from orchestrator.services.canvas_files import (
+    CanvasFileError,
+    CanvasResponseLease,
+    acquire_canvas_response_lease,
+)
 
 router = APIRouter()
+
+
+class _LeasedFileResponse(Response):
+    """Keep file response capacity until ASGI sends the body or fails."""
+
+    def __init__(self, *args: Any, lease: CanvasResponseLease, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._lease = lease
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._lease.release()
 
 
 @dataclass(frozen=True)
@@ -82,37 +102,55 @@ async def get_repo_file(
         Dict with path, content (text), and size
     """
     _, job = await dependencies.require_job_access(request, dependencies.store, job_id)
-    if download is True:
-        path, raw = await job_repo_reads.download_job_file(
-            job_id=job_id,
-            path=path,
-            ref=ref,
-            authorized_job=job,
-            dependencies=dependencies.repo_reads,
-        )
-        await dependencies.require_job_access(request, dependencies.store, job_id)
-        return Response(
-            content=raw,
-            media_type="application/octet-stream",
-            headers={
+    lease: CanvasResponseLease | None = None
+    try:
+        if job_repo_reads.uses_virtual_job_files(job):
+            lease = await acquire_canvas_response_lease()
+        if download is True:
+            path, raw = await job_repo_reads.download_job_file(
+                job_id=job_id,
+                path=path,
+                ref=ref,
+                authorized_job=job,
+                dependencies=dependencies.repo_reads,
+            )
+            await dependencies.require_job_access(request, dependencies.store, job_id)
+            content = raw
+            media_type = "application/octet-stream"
+            headers = {
                 "Content-Disposition": "attachment; filename*=UTF-8''"
                 + quote(path.rsplit("/", 1)[-1], safe=""),
                 "Cache-Control": "private, no-store",
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
                 "Content-Security-Policy": "default-src 'none'; sandbox",
-            },
+            }
+        else:
+            result = await job_repo_reads.get_repo_file(
+                job_id=job_id,
+                authorized_job=job,
+                path=path,
+                ref=ref,
+                dependencies=dependencies.repo_reads,
+            )
+            await dependencies.require_job_access(request, dependencies.store, job_id)
+            if lease is None:
+                return result
+            content = JSONResponse(result).body
+            media_type = "application/json"
+            headers = {}
+        if lease is None:
+            return Response(content=content, media_type=media_type, headers=headers)
+        response = _LeasedFileResponse(
+            content=content, media_type=media_type, headers=headers, lease=lease
         )
-    result = await job_repo_reads.get_repo_file(
-        job_id=job_id,
-        authorized_job=job,
-        path=path,
-        ref=ref,
-        dependencies=dependencies.repo_reads,
-    )
-
-    await dependencies.require_job_access(request, dependencies.store, job_id)
-    return result
+        lease = None
+        return response
+    except CanvasFileError as exc:
+        raise HTTPException(exc.status_code, "Workspace storage is busy") from exc
+    finally:
+        if lease is not None:
+            lease.release()
 
 
 @router.get("/api/jobs/{job_id}/repo/commits")

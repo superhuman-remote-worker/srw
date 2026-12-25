@@ -62,6 +62,8 @@ class JobRepoReadDependencies:
 
 # Match the session download ceiling, including files that grow during a read.
 MAX_JOB_FILE_BYTES = 50 * 1024 * 1024
+MAX_JOB_LIST_BYTES = 4 * 1024 * 1024
+MAX_JOB_LIST_ENTRIES = 10_000
 
 
 def uses_virtual_job_files(job: dict[str, Any]) -> bool:
@@ -131,12 +133,19 @@ async def _list_virtual_files(job_id: str, path: str) -> list[dict[str, Any]]:
 
     def list_files(store: Any) -> list[dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
-        for entry in store.list(directory):
+        # Descendants are needed to omit directories containing only hidden files.
+        for entry in store.list_bounded(
+            directory, MAX_JOB_LIST_BYTES, MAX_JOB_LIST_ENTRIES
+        ):
             if not entry.key.startswith(directory):
                 raise HTTPException(503, "Workspace storage returned an invalid path")
             relative = entry.key[len(prefix) :]
-            # Validate before filtering, including paths supplied by the store.
-            _virtual_path_syntax(relative)
+            if ".." in relative.split("/"):
+                raise HTTPException(503, "Workspace storage returned an invalid path")
+            try:
+                _virtual_path_syntax(relative)
+            except HTTPException:
+                continue
             if not virtual_job_file_visible(relative):
                 continue
             tail = entry.key[len(directory) :]

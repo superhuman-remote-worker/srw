@@ -559,6 +559,9 @@ class TestVirtualJobFiles:
         from shared.runtime.core.backends import rclone
 
         class Store(InMemoryObjectStore):
+            def list_bounded(self, prefix, max_bytes, max_entries):
+                return self.list(prefix)
+
             def get_bounded(self, key, limit):
                 raw = self.get(key)
                 if len(raw) > limit:
@@ -687,6 +690,19 @@ class TestVirtualJobFiles:
         assert response.status_code == 200
         assert response.json() == []
 
+    @pytest.mark.parametrize("name", ["bad\nname", "bad\\name", "bad\x7fname"])
+    def test_unrepresentable_names_do_not_hide_valid_files(self, virtual, name):
+        virtual.store.put(virtual.prefix + "output/" + name, b"bad")
+        virtual.store.put(virtual.prefix + "output/report.md", b"good")
+        with TestClient(virtual.app) as client:
+            response = client.get(
+                f"/api/jobs/{JOB_ID}/repo/contents", params={"path": "output"}
+            )
+        assert response.status_code == 200
+        assert response.json() == [
+            {"name": "report.md", "path": "output/report.md", "type": "file", "size": 4}
+        ]
+
     def test_binary_attachment_is_inert_and_json_shape_is_unchanged(self, virtual):
         raw = b"\x00\xff\x01"
         virtual.store.put(virtual.prefix + "output/Bericht ü.html", raw)
@@ -710,6 +726,120 @@ class TestVirtualJobFiles:
         assert (
             response.headers["content-security-policy"] == "default-src 'none'; sandbox"
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("download", [False, True])
+    @pytest.mark.parametrize("finish", ["sent", "cancelled", "disconnected"])
+    async def test_response_capacity_lasts_through_send(
+        self, virtual, monkeypatch, download, finish
+    ):
+        import asyncio
+        from orchestrator.services import canvas_files
+
+        slots = asyncio.Semaphore(1)
+        monkeypatch.setattr(canvas_files, "_RESPONSE_BUFFER_SEMAPHORE", slots)
+        virtual.store.put(virtual.prefix + "output/report.md", b"report")
+        original = virtual.store.get_bounded
+
+        def read(*args):
+            assert slots.locked()
+            return original(*args)
+
+        monkeypatch.setattr(virtual.store, "get_bounded", read)
+        response = await get_repo_file(
+            _request(),
+            JOB_ID,
+            path="output/report.md",
+            ref=None,
+            download=download,
+            dependencies=virtual.deps,
+        )
+        started, allow = asyncio.Event(), asyncio.Event()
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                started.set()
+                await allow.wait()
+                if finish == "disconnected":
+                    raise OSError("client disconnected")
+
+        task = asyncio.create_task(response({"type": "http"}, None, send))
+        await asyncio.wait_for(started.wait(), 1)
+        try:
+            assert slots.locked()
+        finally:
+            if finish == "cancelled":
+                task.cancel()
+            else:
+                allow.set()
+        if finish == "sent":
+            await task
+        else:
+            with pytest.raises(
+                asyncio.CancelledError if finish == "cancelled" else OSError
+            ):
+                await task
+        assert slots._value == 1
+
+    @pytest.mark.asyncio
+    async def test_response_capacity_is_reserved_before_reading(
+        self, virtual, monkeypatch
+    ):
+        import asyncio
+        from orchestrator.services import canvas_files
+
+        slots = asyncio.Semaphore(0)
+        monkeypatch.setattr(canvas_files, "_RESPONSE_BUFFER_SEMAPHORE", slots)
+        monkeypatch.setattr(canvas_files, "MATERIALIZATION_QUEUE_TIMEOUT", 0.01)
+        read = AsyncMock()
+        monkeypatch.setattr(job_repo_reads, "with_virtual_workspace_store", read)
+        with pytest.raises(HTTPException) as raised:
+            await get_repo_file(
+                _request(),
+                JOB_ID,
+                path="output/report.md",
+                ref=None,
+                download=True,
+                dependencies=virtual.deps,
+            )
+        assert raised.value.status_code == 503
+        assert raised.value.detail == "Workspace storage is busy"
+        assert slots._value == 0
+        read.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["storage", "source", "access"])
+    async def test_response_capacity_is_released_before_send_on_error(
+        self, virtual, monkeypatch, failure
+    ):
+        import asyncio
+        from orchestrator.services import canvas_files
+
+        slots = asyncio.Semaphore(1)
+        monkeypatch.setattr(canvas_files, "_RESPONSE_BUFFER_SEMAPHORE", slots)
+        if failure != "storage":
+            virtual.store.put(virtual.prefix + "output/report.md", b"report")
+        if failure == "source":
+            virtual.deps.repo_reads.get_job.side_effect = lambda _id: None
+        if failure == "access":
+            virtual.deps.require_job_access.side_effect = [
+                (USER, virtual.job),
+                HTTPException(403, "Access denied"),
+            ]
+        with pytest.raises(HTTPException) as raised:
+            await get_repo_file(
+                _request(),
+                JOB_ID,
+                path="output/report.md",
+                ref=None,
+                download=True,
+                dependencies=virtual.deps,
+            )
+        assert (
+            raised.value.status_code
+            == {"storage": 404, "source": 409, "access": 403}[failure]
+        )
+        assert slots._value == 1
 
     @pytest.mark.parametrize("endpoint", ["contents", "file"])
     def test_outage_is_a_sanitized_error(self, virtual, monkeypatch, endpoint):
@@ -814,6 +944,20 @@ class TestVirtualJobFiles:
             response = client.get(f"/api/jobs/{JOB_ID}/repo/contents")
         assert response.status_code in {422, 503}
 
+    def test_provider_cannot_return_a_sibling_directory(self, virtual, monkeypatch):
+        from shared.runtime.core.backends.object_store import ObjectInfo
+
+        monkeypatch.setattr(
+            virtual.store,
+            "list",
+            lambda _prefix: [ObjectInfo(virtual.prefix + "other/private.md", 1)],
+        )
+        with TestClient(virtual.app) as client:
+            response = client.get(
+                f"/api/jobs/{JOB_ID}/repo/contents", params={"path": "output"}
+            )
+        assert response.status_code == 503
+
     @pytest.mark.parametrize("kind", [None, "memory"])
     def test_non_durable_storage_is_unavailable_not_empty(
         self, virtual, monkeypatch, kind
@@ -861,6 +1005,34 @@ async def test_virtual_job_file_growth_is_bounded_in_the_transport(
             dependencies=deps.repo_reads,
         )
     assert raised.value.status_code == 413
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+
+
+@pytest.mark.parametrize("mode", ["bytes", "entries"])
+def test_virtual_listing_overflow_is_a_plain_413(monkeypatch, tmp_path, mode):
+    import os
+    from orchestrator.services import virtual_workspace
+    from tests.test_rclone_object_store import _write_listing_rclone
+
+    _write_listing_rclone(tmp_path)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ.get('PATH', '')}")
+    marker = tmp_path / "pid"
+    monkeypatch.setattr(
+        virtual_workspace,
+        "virtual_workspace_rclone_spec",
+        lambda: {"type": "s3", "config": {"mode": mode, "marker": str(marker)}},
+    )
+    monkeypatch.setattr(job_repo_reads, "MAX_JOB_LIST_BYTES", 4096)
+    monkeypatch.setattr(job_repo_reads, "MAX_JOB_LIST_ENTRIES", 3)
+    job = {"id": JOB_ID, "config_override": {"workspace": {"backend": "virtual"}}}
+    deps = _deps(gate=AsyncMock(return_value=(USER, job)))
+    app = mount_router(job_repo_router)
+    app.state.job_repo_dependencies_factory = lambda: deps
+    with TestClient(app) as client:
+        response = client.get(f"/api/jobs/{JOB_ID}/repo/contents")
+    assert response.status_code == 413
+    assert response.json() == {"detail": "Directory listing is too large"}
     with pytest.raises(ProcessLookupError):
         os.kill(int(marker.read_text()), 0)
 
@@ -938,6 +1110,12 @@ async def test_virtual_files_keep_the_real_job_access_gate(
     monkeypatch.setattr(access, "require_approved_user", AsyncMock(return_value=caller))
     storage = InMemoryObjectStore()
     storage.put(f"jobs/{job_a['id']}/output/report.md", b"report")
+    monkeypatch.setattr(
+        storage,
+        "list_bounded",
+        lambda prefix, _bytes, _entries: storage.list(prefix),
+        raising=False,
+    )
 
     async def read(operation):
         return operation(storage)

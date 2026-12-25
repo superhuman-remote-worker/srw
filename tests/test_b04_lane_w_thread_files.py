@@ -1172,6 +1172,49 @@ class TestThreadFileDownload:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish", ["sent", "cancelled", "disconnected"])
+    async def test_download_capacity_lasts_through_send(
+        self, wire, gateway, monkeypatch, finish
+    ):
+        import asyncio
+        from orchestrator.services import canvas_files
+
+        slots = asyncio.Semaphore(1)
+        monkeypatch.setattr(canvas_files, "_RESPONSE_BUFFER_SEMAPHORE", slots)
+        response = await thread_routes.download_thread_file(
+            THREAD,
+            "output/site/index.html",
+            SimpleNamespace(headers={"x-test-user": USER["id"]}),
+            dependencies=get_thread_files_dependencies(SimpleNamespace(app=wire.app)),
+        )
+        started, allow = asyncio.Event(), asyncio.Event()
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                started.set()
+                await allow.wait()
+                if finish == "disconnected":
+                    raise OSError("client disconnected")
+
+        task = asyncio.create_task(response({"type": "http"}, None, send))
+        await asyncio.wait_for(started.wait(), 1)
+        try:
+            assert slots.locked()
+        finally:
+            if finish == "cancelled":
+                task.cancel()
+            else:
+                allow.set()
+        if finish == "sent":
+            await task
+        else:
+            with pytest.raises(
+                asyncio.CancelledError if finish == "cancelled" else OSError
+            ):
+                await task
+        assert slots._value == 1
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("status", "code"),
         [
