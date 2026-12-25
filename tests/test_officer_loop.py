@@ -380,6 +380,7 @@ class TestTheTickCallsThePass:
         db.fetch_next_due_cron_automation = AsyncMock(return_value=None)
         conn = db.acquire.return_value.value
         conn.transaction = MagicMock(return_value=_Ctx(MagicMock()))
+        conn.execute = AsyncMock()
         return db
 
     @pytest.mark.asyncio

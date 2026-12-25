@@ -158,6 +158,7 @@ def _make_mock_db(due_row: dict | None) -> MagicMock:
     helpers the dispatcher calls.
     """
     conn = MagicMock()
+    conn.execute = AsyncMock()
     conn.transaction = MagicMock(return_value=_AsyncCtx(MagicMock()))
 
     db = MagicMock()
