@@ -54,8 +54,10 @@ from orchestrator.services.session_runtime_admission import (
 from orchestrator.services.snapshot_retention import SessionArchiveExpired
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.thread_retirement import (
+    CLOUD_UPLOADS_LOST_KEY,
     ThreadRetirementOperations,
     cloud_uploads_pending,
+    forget_lost_uploads,
 )
 from orchestrator.services.vm_thread_initial import (
     session_vm_failed_message,
@@ -532,6 +534,12 @@ async def resume_thread(
                         status_code=409,
                         detail="Thread lifecycle changed before resume",
                     )
+                # What an End that this Resume has to finish did not upload was
+                # not said yet: the next End says it.
+                uploads_were_said = (
+                    "_stateless_workspace_retirement_pending" not in locked_metadata
+                    and bool(locked_metadata.get(CLOUD_UPLOADS_LOST_KEY))
+                )
                 if "_stateless_workspace_retirement_pending" in locked_metadata:
                     try:
                         marker = _stateless_retirement_marker(locked_thread)
@@ -673,6 +681,8 @@ async def resume_thread(
                             "Thread could not be resumed while workspace cleanup is active"
                         ),
                     )
+                if uploads_were_said:
+                    await forget_lost_uploads(postgres_db, thread_id, logger)
                 thread = await postgres_db.get_thread(thread_id) or locked_thread
                 metadata = thread_metadata_object(thread)
         except SavedVolumeUnproven as exc:

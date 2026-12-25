@@ -1025,19 +1025,22 @@ async def test_delete_takes_over_a_pending_idle_release(database, actor, monkeyp
     case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
 
 
-def with_an_upload_that_never_finishes(monkeypatch, *, uploaded=()):
+def with_an_upload_that_never_finishes(monkeypatch, *, uploaded=(), aside=()):
     """The residents stage of a Session whose detached cloud folder never
     uploads its files (or does, once ``uploaded`` has something in it):
-    refused until they are given up."""
+    refused until they are given up. The first try puts ``aside`` what a
+    folder with a dead client had left."""
     residents = protocol.retire_stateless_workspace_residents
     given_up = []
 
     async def stage(thread, *, terminal_token, abandon_uploads=False, **_):
         given_up.append(abandon_uploads)
         if not abandon_uploads and not uploaded:
-            raise protocol.CloudUploadsUnfinished(
+            refusal = protocol.CloudUploadsUnfinished(
                 [{"folder": "docs", "count": 1, "files": ["a.txt"]}]
             )
+            refusal.lost_uploads = tuple(aside) if len(given_up) == 1 else ()
+            raise refusal
         return await residents(thread, terminal_token=terminal_token)
 
     monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", stage)
@@ -1181,6 +1184,83 @@ async def test_a_delete_that_waits_for_an_upload_can_be_taken_back(
 
     assert await database.get_thread(case.thread_id) is None
     assert case.cluster.objects == {}
+
+
+PUT_ASIDE = {
+    "folder": "old",
+    "count": 1,
+    "files": ["draft.odt"],
+    "kept_in": "~/unsent-cloud-files/old-20261225T010000Z",
+}
+
+
+async def ended_with_files_put_aside(database, actor, monkeypatch, *, permanent=False):
+    """An End (or Delete) that put a folder's files aside, and was then refused
+    because another folder still uploads. Second: what ends that wait."""
+    case = await idle_session(database, actor, monkeypatch, pvc_enabled=True)
+    with_deletable_snapshots(case)
+    monkeypatch.setattr(
+        initial, "retirement_dependencies", lambda *_: case.dependencies
+    )
+    uploaded = []
+    with_an_upload_that_never_finishes(
+        monkeypatch, uploaded=uploaded, aside=[PUT_ASIDE]
+    )
+    refusal = await end_refused(database, case, permanent=permanent)
+    waits = [entry["folder"] for entry in refusal["folders"]]
+    assert waits == (["old", "docs"] if permanent else ["docs"])
+    return case, uploaded
+
+
+async def lost_uploads(database, case):
+    thread = await database.get_thread(case.thread_id)
+    record = metadata(thread).get("cloud_uploads_lost")
+    return record and record["folders"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ("end", "delete"))
+@pytest.mark.parametrize("then", ("end", "delete", "delete_while_it_uploads"))
+async def test_files_put_aside_before_a_refusal_are_named_by_the_next_try(
+    database, actor, monkeypatch, first, then
+):
+    case, uploaded = await ended_with_files_put_aside(
+        database, actor, monkeypatch, permanent=first == "delete"
+    )
+    assert await lost_uploads(database, case) == [PUT_ASIDE]
+
+    if then == "delete_while_it_uploads":
+        refusal = await end_refused(database, case, permanent=True)
+        assert [entry["folder"] for entry in refusal["folders"]] == ["old", "docs"]
+        return
+    uploaded.append(True)
+    if then == "end":
+        answer = await end_resume.end(case, database)
+        assert answer == {"status": "ended", "lost_uploads": [PUT_ASIDE]}
+        assert await lost_uploads(database, case) == [PUT_ASIDE]
+    else:
+        # The place went with the home folder.
+        named = {key: PUT_ASIDE[key] for key in ("folder", "count", "files")}
+        answer = await end_resume.delete(case, database)
+        assert answer == {"status": "deleted", "lost_uploads": [named]}
+
+
+@pytest.mark.asyncio
+async def test_a_resume_drops_the_files_that_an_end_has_named(
+    database, actor, monkeypatch
+):
+    case, uploaded = await ended_with_files_put_aside(database, actor, monkeypatch)
+    uploaded.append(True)
+
+    # It finishes the End itself, and nobody was told what that put aside.
+    await end_resume.resume_until_ready(case, database, actor)
+    assert await lost_uploads(database, case) == [PUT_ASIDE]
+    answer = await end_resume.end(case, database)
+    assert answer == {"status": "ended", "lost_uploads": [PUT_ASIDE]}
+
+    await end_resume.resume_until_ready(case, database, actor)
+    assert await lost_uploads(database, case) is None
+    assert await end_resume.end(case, database) == {"status": "ended"}
 
 
 @pytest.mark.asyncio

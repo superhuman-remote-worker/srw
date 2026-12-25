@@ -2553,7 +2553,8 @@ async def test_another_resident_failure_keeps_its_own_answer(ending_session) -> 
             True,
             True,
         ),
-        ({"force": False, "permanent": True}, False, False),
+        # It can be refused, and taken back then.
+        ({"force": False, "permanent": True}, False, True),
         (
             {"force": True, "permanent": True, "abandon_uploads": True},
             True,
@@ -2619,11 +2620,16 @@ async def test_who_waits_for_the_uploads(
 @pytest.mark.parametrize("abandon", [False, True])
 async def test_the_resident_stage_hands_the_upload_rule_to_the_folders(abandon) -> None:
     from orchestrator.services import stateless_session_retirement as retirement_service
-    from shared.runtime.services.cloud_mount.pending_uploads import UPLOADS_WAITING
+    from shared.runtime.services.cloud_mount.pending_uploads import (
+        UPLOADS_LOST,
+        UPLOADS_WAITING,
+    )
 
+    stopped = {"folder": "old", "count": 1, "files": ["draft.odt"]}
     backend = MagicMock()
     backend.resolve_home_path.side_effect = lambda path: f"/home/agent-host/{path}"
     backend.exec_terminal_claim_resource.side_effect = lambda command, *_a, **_k: (
+        f"{UPLOADS_LOST} {json.dumps(stopped)}\n"
         f"{UPLOADS_WAITING} {json.dumps(_NOT_UPLOADED[0])}\n"
         if "retire_unplanned" in command
         else ""
@@ -2641,6 +2647,8 @@ async def test_the_resident_stage_hands_the_upload_rule_to_the_folders(abandon) 
             abandon_uploads=abandon,
         )
     assert raised.value.folders == _NOT_UPLOADED
+    # The next try does not see that folder any more.
+    assert raised.value.lost_uploads == (stopped,)
     script = backend.write_home_file.call_args.args[1]
     assert f"\nkeep_waiting={'no' if abandon else 'yes'}\n" in script
 

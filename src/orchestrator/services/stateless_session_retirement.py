@@ -56,7 +56,12 @@ UPLOADS_UNANSWERED = "uploads_unanswered"
 
 
 class ShellRetirementUnavailable(RuntimeError):
-    """The exact authoritative workspace cannot acknowledge retirement."""
+    """The exact authoritative workspace cannot acknowledge retirement.
+
+    ``lost_uploads`` is what the proof would have named: the folders that this
+    try stopped are gone, so the next one does not see them."""
+
+    lost_uploads: tuple[dict[str, Any], ...] = ()
 
 
 class UploadsUnanswered(RuntimeError):
@@ -565,7 +570,8 @@ async def retire_stateless_workspace_residents(
     Files not uploaded in time raise :class:`CloudUploadsUnfinished`. With
     ``abandon_uploads`` the folders stop anyway and the proof names the files.
     What goes with a folder that left the set or changed is put aside in the
-    home folder. ``put_aside`` False is a Delete: the home folder goes too.
+    home folder. ``put_aside`` False is a Delete that nothing can refuse any
+    more: the home folder goes too.
     """
 
     from shared.runtime.services.cloud_mount import (
@@ -655,14 +661,16 @@ async def retire_stateless_workspace_residents(
                 workspace_backend=backend,
                 workspace_root="/home/agent-host/workspace",
             )
-            counters.update(
-                await mount_manager.retire_existing(
-                    drain=True,
-                    abandon_uploads=abandon_uploads,
-                    put_aside=put_aside,
+            try:
+                counters.update(
+                    await mount_manager.retire_existing(
+                        drain=True,
+                        abandon_uploads=abandon_uploads,
+                        put_aside=put_aside,
+                    )
                 )
-            )
-            lost_uploads += mount_manager.lost_uploads
+            finally:
+                lost_uploads += mount_manager.lost_uploads
         await asyncio.to_thread(
             backend.exec_terminal_claim_resource,
             _resident_zero_command(authority.thread_id)
@@ -673,11 +681,15 @@ async def retire_stateless_workspace_residents(
         )
     except Exception as exc:
         waiting = exc if isinstance(exc, CloudUploadsWaiting) else exc.__cause__
-        if isinstance(waiting, CloudUploadsWaiting):
-            raise CloudUploadsUnfinished(waiting.folders) from exc
-        raise ShellRetirementUnavailable(
-            "workspace resident cleanup was not acknowledged"
-        ) from exc
+        refusal = (
+            CloudUploadsUnfinished(waiting.folders)
+            if isinstance(waiting, CloudUploadsWaiting)
+            else ShellRetirementUnavailable(
+                "workspace resident cleanup was not acknowledged"
+            )
+        )
+        refusal.lost_uploads = tuple(lost_uploads)
+        raise refusal from exc
     finally:
         try:
             await asyncio.to_thread(backend.retire)

@@ -474,28 +474,34 @@ async def _record_lost_uploads(
     terminal_token: int,
     folders: list[dict[str, Any]],
     logger: logging.Logger,
-) -> None:
-    """Keep the files this End did not upload on the thread, or drop an
-    earlier End's list. The folders are stopped already, so a store that
-    does not answer is logged and never fails the End."""
-    if not folders and not metadata.get(CLOUD_UPLOADS_LOST_KEY):
-        return
-    record = (
-        {
-            "terminal_token": terminal_token,
-            "at": datetime.now(timezone.utc).isoformat(),
-            "folders": folders,
-        }
-        if folders
-        else None
+) -> list[dict[str, Any]]:
+    """Add the files this try did not upload to the thread's list, and return
+    it. What an earlier try or an idle release stopped is on it already, and
+    nothing names it again: the list stays until a person resumes the ended
+    Session (:func:`forget_lost_uploads`). The folders are stopped already, so
+    a store that does not answer is logged and never fails the End."""
+    # A folder that is given up a second time has one entry; every place in the
+    # home folder has its own.
+    again = {entry["folder"] for entry in folders if not entry.get("kept_in")}
+    named = [
+        entry
+        for entry in _lost_uploads_of(metadata)
+        if entry.get("kept_in") or entry.get("folder") not in again
+    ] + folders
+    if not folders:
+        return named
+    logger.warning(
+        "The workspace of thread %s stopped %d cloud folder(s) without %s of "
+        "their upload(s)",
+        thread_id,
+        len(folders),
+        sum(entry.get("count") or 0 for entry in folders),
     )
-    if folders:
-        logger.warning(
-            "End of thread %s went on without %s upload(s) of %d cloud folder(s)",
-            thread_id,
-            sum(entry.get("count") or 0 for entry in folders),
-            len(folders),
-        )
+    record = {
+        "terminal_token": terminal_token,
+        "at": datetime.now(timezone.utc).isoformat(),
+        "folders": named,
+    }
     try:
         await store.merge_thread_cloud_metadata(
             thread_id, {CLOUD_UPLOADS_LOST_KEY: record}
@@ -504,18 +510,27 @@ async def _record_lost_uploads(
         logger.warning(
             "Could not record the lost uploads of thread %s", thread_id, exc_info=True
         )
+    return named
 
 
-def _lost_uploads_of(
-    metadata: Mapping[str, Any], terminal_token: int
-) -> list[dict[str, Any]]:
-    """What the End of this token did not upload."""
+async def forget_lost_uploads(
+    store: Any, thread_id: str, logger: logging.Logger
+) -> None:
+    """The Session was ended, said what was not uploaded, and runs again."""
+    try:
+        await store.merge_thread_cloud_metadata(
+            thread_id, {CLOUD_UPLOADS_LOST_KEY: None}
+        )
+    except Exception:
+        logger.warning(
+            "Could not drop the lost uploads of thread %s", thread_id, exc_info=True
+        )
+
+
+def _lost_uploads_of(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What was not uploaded since the Session was last resumed."""
     record = metadata.get(CLOUD_UPLOADS_LOST_KEY)
-    if (
-        not isinstance(record, Mapping)
-        or record.get("terminal_token") != terminal_token
-        or not isinstance(record.get("folders"), list)
-    ):
+    if not isinstance(record, Mapping) or not isinstance(record.get("folders"), list):
         return []
     return list(record["folders"])
 
@@ -1716,17 +1731,30 @@ async def reconcile_stateless_thread_retirement(
                     terminal_token=terminal_token,
                     cloud_mount_cfg=terminal_cloud_mount_cfg,
                     abandon_uploads=abandon_uploads,
-                    # A Delete gives them up with the home folder.
-                    put_aside=not permanent and not ahead_of_permanent_delete,
+                    # A Delete gives them up with the home folder, once a
+                    # folder that still uploads cannot refuse it any more.
+                    put_aside=not abandon_uploads
+                    or not (permanent or ahead_of_permanent_delete),
                 )
-            except CloudUploadsUnfinished as exc:
-                logger.info(
-                    "End of thread %s waits for uploads of %d cloud folder(s)",
-                    thread_id,
-                    len(exc.folders),
-                )
-                raise cloud_uploads_pending(exc.folders) from exc
             except ShellRetirementUnavailable as exc:
+                lost_so_far = await _record_lost_uploads(
+                    postgres_db,
+                    thread_id,
+                    metadata,
+                    terminal_token=terminal_token,
+                    folders=list(exc.lost_uploads),
+                    logger=logger,
+                )
+                if isinstance(exc, CloudUploadsUnfinished):
+                    logger.info(
+                        "End of thread %s waits for uploads of %d cloud folder(s)",
+                        thread_id,
+                        len(exc.folders),
+                    )
+                    # A Delete takes what was put aside, too.
+                    raise cloud_uploads_pending(
+                        [*lost_so_far, *exc.folders] if permanent else exc.folders
+                    ) from exc
                 cause = exc.__cause__
                 logger.warning(
                     "Stateless terminal cleanup remains pending: thread=%s "
@@ -2301,7 +2329,7 @@ async def reconcile_stateless_thread_retirement(
         "state": "settled",
         "thread": current,
         "closure": closure,
-        "lost_uploads": _lost_uploads_of(metadata, terminal_token),
+        "lost_uploads": _lost_uploads_of(metadata),
     }
 
 
@@ -3674,6 +3702,12 @@ async def _end_thread_flow_owned(
             if result.get("state") == "missing":
                 return {"status": "deleted"}
             lost = result.get("lost_uploads")
+            if permanent:
+                # The home folder with its place goes, too.
+                lost = [
+                    {key: said for key, said in entry.items() if key != "kept_in"}
+                    for entry in lost or ()
+                ]
             lost_uploads = {"lost_uploads": lost} if lost else {}
 
             # These side effects are serialized after the fresh-state check;
