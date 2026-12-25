@@ -148,10 +148,14 @@ class Gate:
 
     async def access(self) -> None:
         self.admin = self.mint("admin", "admin")
+        me = await self.http.get("/api/auth/me", headers=self.admin)
         made = await self.http.post(
-            "/api/projects", headers=self.admin, json={"name": self.gate_id}
+            "/api/projects",
+            headers=self.admin,
+            json={"name": self.gate_id, "user_id": me.json()["user"]["id"]},
         )
-        made.raise_for_status()
+        if made.status_code >= 300:
+            raise RuntimeError(f"no project: {made.text[:300]}")
         self.project = made.json()["id"]
         self.base = f"/api/knowledge/bases/{self.project}"
         self.app = self.mint("app", f"knowledge:write:{self.project}")
