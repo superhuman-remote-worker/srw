@@ -172,6 +172,21 @@ async def test_a_disk_that_was_kept_comes_back_without_a_word(
 
 @pytest.mark.asyncio
 @LANES
+async def test_a_kept_disk_whose_record_does_not_say_so_is_not_taken_for_gone(
+    db, monkeypatch, tmp_path, lane
+):
+    """Only a VM that owned its disk takes it along, and its record names that one."""
+    job = await _ended(db, monkeypatch, tmp_path, lane, "failed", saved=False)
+    old = job.controller.identity["pvc_uid"]
+    await _set_vm(db, job.owner, rootdisk=None)
+    await _click_resume(db, tmp_path, job.owner)
+    start = Next(db, monkeypatch, job.owner, job.controller, retry=True)
+
+    await start.gets_the_disk(old)
+
+
+@pytest.mark.asyncio
+@LANES
 @HOW
 @RETRY
 @pytest.mark.parametrize("lost", [False, True], ids=["kept", "lost"])
@@ -301,12 +316,13 @@ async def test_a_disk_that_nothing_proves_is_named_after_a_while(
     # What the page says until an agent takes a resumed Job: how it ended before.
     assert await page() == "it failed" and not said()
 
-    await _unchecked(
-        db,
-        "UPDATE jobs SET updated_at=now()-interval '11 minutes' WHERE id=$1",
-        job.owner,
-    )
-    assert "vm" not in await start.passes(3)
+    for _ in range(2):
+        await _unchecked(
+            db,
+            "UPDATE jobs SET updated_at=now()-interval '11 minutes' WHERE id=$1",
+            job.owner,
+        )
+        assert "vm" not in await start.passes(3)
     assert await page() == vm_provisioning_cleanup.VM_DISK_IS_UNPROVEN
     assert len(said()) == 1
 
