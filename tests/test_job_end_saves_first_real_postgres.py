@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.database import postgres
 from orchestrator.services import job_vm_final_save
 from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services.completion_effects import (
@@ -1299,21 +1300,40 @@ async def test_a_resume_during_the_save_keeps_the_vm(db, route, save):
     await _run_again(db, owner)
 
 
+async def _an_older_version_resumes(db, monkeypatch, owner):
+    """It did not ask whether a Delete is open. This one does, and refuses."""
+    go_on = {"queued_feedback": "go on"}
+    assert not await db.queue_job_for_resume(str(owner), go_on)
+    with monkeypatch.context() as older:
+        older.setattr(postgres, "_ENDED_JOB_VM_CLEANUP_OPEN_SQL", "FALSE")
+        await _resume_ended(db, owner, "failed")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("saves", [True, False])
-async def test_work_after_a_refused_delete_is_not_lost(db, monkeypatch, saves):
-    """The Delete gave up the files of its time, not those made after a Resume."""
+@pytest.mark.parametrize("began", ["delete", "end"])
+async def test_work_after_an_open_purge_is_not_lost(db, monkeypatch, saves, began):
+    """A Delete gave up the files of its time, and the Job's own end had saved them.
+    Neither knows those made after a Resume."""
     owner, _identity, controller = await _ended_job(db, "failed")
     _manager, _reconciler, store = _start(db, controller)
     release = controller.release_vm_captured
     controller.release_vm_captured = AsyncMock(side_effect=RuntimeError("no answer"))
-    with pytest.raises(HTTPException) as refused:
-        await _delete_by_person(db, controller, owner)
-    assert refused.value.status_code == 503
+    if began == "delete":
+        with pytest.raises(HTTPException) as refused:
+            await _delete_by_person(db, controller, owner)
+        assert refused.value.status_code == 503
+    else:
+        with pytest.raises(RuntimeError, match="no answer"):
+            await _end(db, owner, controller, "archive")
     assert await _open_admissions(db, owner) == [(RELEASE, None)]
     controller.release_vm_captured = release
+    before = list(store.saves)
 
-    await _resume_ended(db, owner, "failed")
+    if began == "delete":
+        await _an_older_version_resumes(db, monkeypatch, owner)
+    else:
+        await _resume_ended(db, owner, "failed")
     await _run_again(db, owner)
     await _set_status(db, owner, "failed")
     store.works = saves
@@ -1322,7 +1342,7 @@ async def test_work_after_a_refused_delete_is_not_lost(db, monkeypatch, saves):
 
     if saves:
         assert done == ["vm released"]
-        assert store.saves == ["strict"]
+        assert store.saves == [*before, "strict"]
         assert controller.deletes == [{"purge_disk": True}]
     else:
         assert done == ["vm kept, save is due"]
@@ -1331,7 +1351,7 @@ async def test_work_after_a_refused_delete_is_not_lost(db, monkeypatch, saves):
 
 
 @pytest.mark.asyncio
-async def test_a_resume_takes_a_refused_delete_back(db):
+async def test_a_resume_takes_a_refused_delete_back(db, monkeypatch):
     """Also when nothing claimed the Job before it ended again."""
     owner, _identity, controller = await _ended_job(db, "failed")
     _manager, _reconciler, store = _start(db, controller)
@@ -1340,7 +1360,7 @@ async def test_a_resume_takes_a_refused_delete_back(db):
     with pytest.raises(HTTPException):
         await _delete_by_person(db, controller, owner)
     controller.release_vm_captured = release
-    await _resume_ended(db, owner, "failed")
+    await _an_older_version_resumes(db, monkeypatch, owner)
     await _set_status(db, owner, "cancelled")
     store.works = False
 
@@ -1385,7 +1405,7 @@ async def test_a_purge_that_was_sent_is_not_taken_back(db, monkeypatch, sent):
             identity["pvc_uid"],
             RELEASE,
         )
-    await _resume_ended(db, owner, "failed")
+    await _an_older_version_resumes(db, monkeypatch, owner)
     await _set_status(db, owner, "failed")
     recovery = VMWorkspaceRecoveryStore(db)
     captured = await controller.capture_vm_teardown_identity(str(owner))
