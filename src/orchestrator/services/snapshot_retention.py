@@ -171,8 +171,9 @@ def snapshot_retention_start(job: Mapping[str, Any]) -> datetime | None:
     """When the retention of a finished job's snapshot began; None keeps it.
 
     ``job`` is the row: status, context, completed_at and updated_at. None
-    while the job is not finished, when a person pinned the snapshot, while the
-    job's last files may still be saved, and when the job's end is not known.
+    while the job is not finished, when a person pinned the snapshot, while one
+    is written or the job's last files may still be saved, and when the job's
+    end is not known.
     ``failed_at`` is not used: it keeps the *first* failure of a job that was
     resumed. A failed or cancelled job counts from its last change, which is
     never before its end. Files that were saved after the job's end count from
@@ -182,6 +183,7 @@ def snapshot_retention_start(job: Mapping[str, Any]) -> datetime | None:
     if (
         status not in FINISHED
         or snapshot.get("pinned")
+        or snapshot.get("status") == "capturing"
         or _files_may_be_saved_again(_context(job))
     ):
         return None

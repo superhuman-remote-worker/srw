@@ -11,6 +11,7 @@ from orchestrator.services.snapshot_retention import (
     SETTING_COLUMN,
     ended_job_days,
     snapshot_kept_until,
+    snapshot_retention_start,
 )
 
 ENDED = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
@@ -60,6 +61,11 @@ def test_the_date_counts_from_the_jobs_end(row, until):
     assert snapshot_kept_until(row, 90) == until
     as_text = {**row, "context": json.dumps(row["context"])}
     assert snapshot_kept_until(as_text, 90) == until
+
+
+def test_an_archive_that_is_written_right_now_stays():
+    assert snapshot_retention_start(job()) == ENDED
+    assert snapshot_retention_start(job(snapshot={"status": "capturing"})) is None
 
 
 @pytest.mark.parametrize(
