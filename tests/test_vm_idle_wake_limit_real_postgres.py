@@ -475,7 +475,8 @@ async def test_after_the_last_attempt_the_reply_is_still_there(
         None,
     )
     await message_tick()
-    assert (await job.context())["queued_feedback"] == f"{ANSWER}\n\nAnd no header."
+    both = f"{ANSWER}\n\n---\n\nAnd no header."
+    assert (await job.context())["queued_feedback"] == both
     before = await db.fetchval(
         "SELECT COALESCE(input_seq,0) FROM run_queue WHERE unit_id=$1", UUID(job.owner)
     )
@@ -486,7 +487,7 @@ async def test_after_the_last_attempt_the_reply_is_still_there(
     )
     assert row["status"] == "paused"
     assert (queue["state"], queue["input_seq"]) == ("queued", before + 1)
-    assert (await job.context())["queued_feedback"] == f"{ANSWER}\n\nAnd no header."
+    assert (await job.context())["queued_feedback"] == both
     assert len(job.made) == 6 and len(job.deletes) == 5
 
 

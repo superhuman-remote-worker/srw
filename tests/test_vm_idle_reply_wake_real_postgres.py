@@ -738,6 +738,7 @@ async def test_a_text_keeps_the_job_open_against_a_later_final_approval(
         with pytest.raises(HTTPException) as refused:
             await approve(db, controls, owner)
         assert refused.value.status_code == 409
+        assert "sent back to work" in refused.value.detail
 
     operation, _, _ = await access_only_cycle(
         db,
@@ -755,6 +756,35 @@ async def test_a_text_keeps_the_job_open_against_a_later_final_approval(
     assert closed["terminal_source_command_id"] is None
     assert context["queued_feedback"] == "Use a comma."
     assert "_completion_control_claim" not in context
+
+
+@pytest.mark.asyncio
+async def test_a_text_after_an_opened_ide_holds_a_later_final_approval_too(
+    db, monkeypatch, tmp_path, minimal_execution_snapshot
+):
+    """The VM woke for the IDE, and the text comes before that wake is finished."""
+    owner, episode, identity, _ = await seed_final_review(db)
+    controls = await controls_for(db, monkeypatch, tmp_path)
+    controls.dependencies.forge.is_initialized = False
+    operation, _, _ = await access_only_cycle(
+        db, owner, episode, identity, execution_requested=False, finish=False
+    )
+    answer = await resume_with(db, controls, owner, "Use a comma.")
+    assert answer["status"] == "waking"
+    idle = VMIdleLifecycleStore(db)
+    asked = await idle.get_operation(str(operation["id"]))
+    assert asked["post_ready_resume_requested"]
+    assert not asked["wake_execution_requested"]
+
+    with pytest.raises(HTTPException) as refused:
+        await approve(db, controls, owner)
+
+    assert refused.value.status_code == 409
+    assert "sent back to work" in refused.value.detail
+    assert await idle.finish_wake(str(operation["id"]))
+    job, queue, _ = await snapshot(db, owner, operation)
+    assert job["status"] == "paused" and queue["state"] == "queued"
+    assert json.loads(job["context"])["queued_feedback"] == "Use a comma."
 
 
 @pytest.mark.asyncio

@@ -446,6 +446,10 @@ class JobVMStillStopping(RuntimeError):
     """
 
 
+class JobGoesBackToWork(RuntimeError):
+    """Somebody sent a Job in review back to work, and its VM wakes for that."""
+
+
 async def ask_for_no_vm_on_conn(conn: Any, job_id: UUID) -> None:
     """An ended Job gets no VM of which only the settings were asked for.
 
@@ -1162,6 +1166,10 @@ class VMIdleLifecycleStore:
         durable claim it cannot join (``may_join``), and a wake is no release. The
         caller holds the locks of queue and Job. What refuses a release because the
         VM is in use refuses this too.
+
+        A Job that wakes to go on with a text raises ``JobGoesBackToWork``: its end
+        would drop the text. A start that was given up does not hold the approval,
+        or a Job whose VM never comes up could not be approved for good.
         """
         from orchestrator.services.vm_idle_phase_approval import (
             review_source_snapshot,
@@ -1171,11 +1179,15 @@ class VMIdleLifecycleStore:
         job = await conn.fetchrow("SELECT * FROM jobs WHERE id=$1 FOR UPDATE", owner_id)
         if job is None or review_source_snapshot(dict(job)) != expected_source:
             return False
-        phase = await conn.fetchval(
-            "SELECT phase FROM vm_idle_operations WHERE owner_kind='job' "
-            "AND owner_id=$1 AND closed_at IS NULL",
+        operation = await conn.fetchrow(
+            "SELECT phase,wake_requested AND (wake_execution_requested "
+            "OR post_ready_resume_requested) AS goes_on FROM vm_idle_operations "
+            "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL",
             owner_id,
         )
+        phase = operation["phase"] if operation else None
+        if operation and operation["goes_on"]:
+            raise JobGoesBackToWork(job_id)
         if phase is None:
             if disk_stays:
                 return None

@@ -382,7 +382,7 @@ async def test_default_wake_restart_and_concurrency_preserve_one_source_deadline
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["stop", "pvc", "cancelled", "expired", "protocol"])
+@pytest.mark.parametrize("changed", ["stop", "pvc", "expired", "protocol"])
 async def test_default_wake_preserves_native_authority_refusals(
     db, monkeypatch, changed
 ):
@@ -397,10 +397,6 @@ async def test_default_wake_preserves_native_authority_refusals(
             "UPDATE jobs SET context=jsonb_set(context,'{vm,rootdisk_pvc_uid}',to_jsonb($2::text)) WHERE id=$1",
             retry["job_id"],
             str(uuid4()),
-        )
-    elif changed == "cancelled":
-        await db.execute(
-            "UPDATE jobs SET status='cancelled' WHERE id=$1", retry["job_id"]
         )
     elif changed == "expired":
         # Rewrite the manifest and projection, but preserve the immutable source
@@ -425,7 +421,6 @@ async def test_default_wake_preserves_native_authority_refusals(
     assert (held["phase"], held["reason"]) == (
         "wake_held",
         {
-            "cancelled": "idle_wake_unproven",
             "expired": "idle_wake_predecessor_unproven",
             "protocol": "idle_wake_unproven",
         }.get(changed, "wake_source_changed"),
@@ -434,6 +429,39 @@ async def test_default_wake_preserves_native_authority_refusals(
         await db.fetchval("SELECT context FROM jobs WHERE id=$1", retry["job_id"])
     )
     assert context["vm"]["provision_generation"] != str(wake["wake_generation"])
+    assert await db.fetchval("SELECT count(*) FROM vm_creation_effects") == 0
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM vm_resource_reservations WHERE state<>'released'"
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_wake_of_a_cancelled_job_ends_without_a_vm(db, monkeypatch):
+    _, retry, operation, wake, identity = await suspended_charged_job(db, monkeypatch)
+    await db.execute("UPDATE jobs SET status='cancelled' WHERE id=$1", retry["job_id"])
+    service = application_service(db, monkeypatch)
+    claimed = await service.store.claim(str(operation["id"]), claimant=service.claimant)
+
+    # Done, not begun: nobody looks at this wake again.
+    assert await service._wake(claimed, current=lambda: True) is True
+
+    ended = await service.store.get_operation(str(operation["id"]))
+    assert ended["phase"] == "superseded" and ended["closed_at"] is not None
+    assert ended["wake_requested"] is False
+    vm = json.loads(
+        await db.fetchval("SELECT context FROM jobs WHERE id=$1", retry["job_id"])
+    )["vm"]
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    assert vm["rootdisk_pvc_uid"] == identity["pvc_uid"]
+    assert vm["provision_generation"] != str(wake["wake_generation"])
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_creation_retries "
+        "WHERE provision_generation=$1)",
+        wake["wake_generation"],
+    )
     assert await db.fetchval("SELECT count(*) FROM vm_creation_effects") == 0
     assert (
         await db.fetchval(

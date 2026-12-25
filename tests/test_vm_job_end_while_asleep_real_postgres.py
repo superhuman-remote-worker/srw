@@ -9,11 +9,13 @@ creation service and reaper. The VM controller and the snapshot store are faked.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 
 from orchestrator.services import thread_retirement
 from orchestrator.services import vm_provisioner as vm_provisioner_module
@@ -25,6 +27,11 @@ from orchestrator.services.vm_idle_lifecycle import (
 )
 from orchestrator.services.vm_provisioner import STOP_WITHOUT_GUEST_SETTLE_S
 from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
+from shared.workspace_idle_policy import (
+    IdleEpisode,
+    RuntimeIdentity,
+    episode_document,
+)
 from tests._vm_delete_audit import only_its_own_disk_went
 from tests.test_job_end_saves_first_real_postgres import _unchecked
 from tests.test_job_vm_final_save_real_postgres import (
@@ -238,12 +245,16 @@ class EndingJob(WakingJob):
         await pause_is_over(self.db, self.id)
         return await self.service.reconcile_once()
 
-    async def ends(self, how, tmp_path):
+    async def ends(self, how, tmp_path, *, takes_its_disk=False):
         job = await self.db.get_job(self.owner)
         if how == "cancel":
             return await self.controls.cancel(self.owner, job=job)
         controls = await controls_for(
-            self.db, self.monkeypatch, tmp_path, commands=self.commands
+            self.db,
+            self.monkeypatch,
+            tmp_path,
+            commands=self.commands,
+            takes_its_disk=takes_its_disk,
         )
         _quiet_forge(controls, self.monkeypatch)
         self.monkeypatch.setattr(
@@ -262,6 +273,46 @@ class EndingJob(WakingJob):
             UUID(self.owner),
             charged=self.charged,
         )()
+
+    async def store_text(self, text):
+        """What a Resume with a text does while the VM sleeps, stops or wakes."""
+        return await VMIdleLifecycleStore(self.db).request_wake(
+            self.owner,
+            execution_requested=True,
+            context_merge={"queued_feedback": text},
+        )
+
+    async def comes_back_for_a_review(self):
+        """The agent has the text and worked on it. Its next result waits."""
+        owner, vm = UUID(self.owner), (await self.context())["vm"]
+        episode = IdleEpisode(
+            str(uuid4()),
+            1
+            + await self.db.fetchval(
+                "SELECT workspace_idle_revision FROM jobs WHERE id=$1", owner
+            ),
+            "human_review",
+            str(uuid4()),
+            datetime.now(timezone.utc),
+            None,
+            0,
+            RuntimeIdentity(
+                "job", self.owner, "vm", vm["provision_generation"], vm["vm_uid"]
+            ),
+        )
+        await _unchecked(
+            self.db, "UPDATE run_queue SET state='done' WHERE unit_id=$1", owner
+        )
+        await _unchecked(
+            self.db,
+            "UPDATE jobs SET status='pending_review',context=context-'queued_feedback',"
+            "freeze_data=$2::jsonb,workspace_idle_revision=$3,"
+            "workspace_idle_episode=$4::jsonb WHERE id=$1",
+            owner,
+            json.dumps({"freeze_type": "job_complete", "summary": "with a comma"}),
+            episode.revision,
+            json.dumps(episode_document(episode)),
+        )
 
     async def status(self):
         return await self.db.fetchval(
@@ -1090,7 +1141,49 @@ async def test_an_operation_that_ran_out_does_not_hold_the_delete(
     assert await job.status() == "waiting_for_reply"
 
 
-# --- approval after a wake that was given up ---------------------------------
+# --- approval after somebody sent the Job back to work -----------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["releasing", "asleep", "waking_vm_not_ready"])
+@COMMANDS
+async def test_an_approval_does_not_drop_a_text_that_the_vm_wakes_for(
+    db, monkeypatch, tmp_path, state, commands
+):
+    job = await job_while(db, monkeypatch, state, review=True, commands=commands)
+    assert await job.store_text("Use a comma.")
+    before = await job.operation()
+
+    with pytest.raises(HTTPException) as refused:
+        await job.ends("approve", tmp_path)
+
+    assert refused.value.status_code == 409
+    assert "sent back to work" in refused.value.detail
+    assert await job.status() == "pending_review"
+    assert await job.operation() == before and before["wake_requested"]
+    context = await job.context()
+    assert context["queued_feedback"] == "Use a comma."
+    assert "_completion_control_claim" not in context
+
+
+@pytest.mark.asyncio
+async def test_after_the_text_is_worked_on_a_later_final_approval_goes_through(
+    db, monkeypatch, tmp_path
+):
+    job = await job_while(db, monkeypatch, "asleep", review=True)
+    assert await job.store_text("Use a comma.")
+    with pytest.raises(HTTPException):
+        await job.ends("approve", tmp_path)
+
+    # What the refusal promised: it goes on with the text and stops again.
+    await job.wake_up()
+    assert await job.status() == "paused"
+    assert (await job.context())["queued_feedback"] == "Use a comma."
+    await job.comes_back_for_a_review()
+
+    answer = await job.ends("approve", tmp_path, takes_its_disk=True)
+    assert (answer["status"], answer["summary"]) == ("approved", "with a comma")
+    assert await job.status() == "completed"
 
 
 @pytest.mark.asyncio
@@ -1098,13 +1191,15 @@ async def test_an_operation_that_ran_out_does_not_hold_the_delete(
 async def test_an_approval_after_a_wake_that_was_given_up(
     db, monkeypatch, tmp_path, commands
 ):
-    """The wish to run waits for the next wake. That does not hold the approval."""
+    """The wish to run waits for the next wake. That does not hold the approval,
+    also when it came with a text: that VM may never start."""
     job = await job_while(db, monkeypatch, "asleep", review=True, commands=commands)
     await db.execute(
         "UPDATE vm_idle_operations SET wake_execution_requested=TRUE,"
         "wake_attempt=5,reason='start_failed' WHERE id=$1",
         job.id,
     )
+    await db.merge_job_context(job.owner, {"queued_feedback": "Use a comma."})
 
     assert (await job.ends("approve", tmp_path))["status"] == "approved"
 

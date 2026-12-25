@@ -213,6 +213,12 @@ FEEDBACK_REQUIRED_DETAIL = {
 }
 
 
+_GOES_BACK_TO_WORK = (
+    "The job was not approved: it was sent back to work, and it continues as soon "
+    "as its VM is up. Approve its next result, or cancel the job."
+)
+
+
 def _refuse_resume_without_feedback(
     job: Mapping[str, Any], request: JobResumeRequest
 ) -> None:
@@ -3119,6 +3125,7 @@ class JobControlOperations:
                     CompletionControlClaimConflict,
                 )
                 from orchestrator.services.vm_idle_lifecycle import (
+                    JobGoesBackToWork,
                     VMIdleLifecycleStore,
                 )
 
@@ -3194,6 +3201,10 @@ class JobControlOperations:
                                     operation["id"],
                                 ),
                             }
+                except JobGoesBackToWork as exc:
+                    raise HTTPException(
+                        status_code=409, detail=_GOES_BACK_TO_WORK
+                    ) from exc
                 except CompletionControlClaimConflict as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 control_claim_finished = control_claim is not None
