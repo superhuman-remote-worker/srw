@@ -224,8 +224,14 @@ class TestTheTalkGoesOver:
         await over.db.execute(
             "UPDATE users SET is_admin = true WHERE id = $1::uuid", over.owner
         )
-        second = await over.talk(await over.start())
-        assert str(second.row["connector_id"]) == rows["1 shared"]
+        second = await over.start()
+        # Another test has no line but its own.
+        await over.db.execute(
+            "UPDATE datasources SET is_global = false WHERE id = $1::uuid",
+            rows["1 shared"],
+        )
+        talk = await over.talk(second)
+        assert str(talk.row["connector_id"]) == rows["1 shared"]
 
     @pytest.mark.asyncio
     async def test_the_line_must_be_one_of_the_automations_project(self, over):
@@ -475,10 +481,12 @@ class TestNobodyIsLeftToSpeak:
         assert len(over.engine.page_creates) == 1 and len(over.gateway.creates) == 1
 
     @pytest.mark.asyncio
-    async def test_the_talk_was_ended_while_the_engine_was_asked(self, over):
+    async def test_the_talk_was_ended_while_the_engine_was_asked(
+        self, over, monkeypatch
+    ):
         """It does not come back to life on the other line."""
+        monkeypatch.setattr(direct_talk, "CREATE_TIMEOUT_SECONDS", 1.5)
         over.engine.create_gate = asyncio.Event()
-        over.engine.create_refusal = None
         request = asyncio.create_task(over.start())
         async with asyncio.timeout(20):
             while not over.engine.sessions:
@@ -486,8 +494,8 @@ class TestNobodyIsLeftToSpeak:
         async with over.db.acquire() as conn:
             session_id = await conn.fetchval("SELECT id FROM live_sessions")
         await over.store.transition(session_id, "failed", error="stopped by hand")
-        await over.engine.stop()  # its answer never comes
         refused = await request
+        over.engine.create_gate.set()
         assert refused.status_code in (409, 502), refused.text
         assert over.gateway.ringing() == []
         row = await over.store.get(session_id)
@@ -520,7 +528,8 @@ class TestTheSameKeyAgain:
         assert other.json()["transport"]["type"] == "webrtc"
 
     @pytest.mark.asyncio
-    async def test_it_waits_for_the_first(self, over):
+    async def test_it_waits_for_the_first(self, over, monkeypatch):
+        monkeypatch.setattr(direct_talk, "CREATE_TIMEOUT_SECONDS", 1.5)
         who = await over.token(over.owner)
         over.engine.create_gate = asyncio.Event()
         first = asyncio.create_task(over.start(who=who, key="tap"))
@@ -530,8 +539,8 @@ class TestTheSameKeyAgain:
         again = asyncio.create_task(over.start(who=who, key="tap"))
         await asyncio.sleep(0.2)
         assert not again.done()
-        await over.engine.stop()
         first, again = await asyncio.gather(first, again)
+        over.engine.create_gate.set()
         await _went_over(over, first, "did not answer")
         assert again.json() == first.json()
         assert len(over.engine.page_creates) == 1
