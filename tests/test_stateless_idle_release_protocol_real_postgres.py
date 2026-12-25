@@ -1047,7 +1047,7 @@ def with_an_upload_that_never_finishes(monkeypatch, *, uploaded=(), aside=()):
     return given_up
 
 
-async def end_refused(database, case, *, permanent=False, status=409):
+async def end_refused(database, case, *, permanent=False, status=503):
     with pytest.raises(HTTPException) as refused:
         await end_thread_flow(
             case.thread_id,
@@ -1109,7 +1109,7 @@ async def test_delete_takes_over_a_soft_end_that_waits_for_an_upload(
     )
     assert ("pvc" in case.cluster.objects) is volume
     given_up = with_an_upload_that_never_finishes(monkeypatch)
-    refusal = await end_refused(database, case)
+    refusal = await end_refused(database, case, status=409)
     assert refusal["code"] == "cloud_uploads_pending"
     pending = await marker(database, case)
     assert (await database.get_thread(case.thread_id))["status"] == "ended"
@@ -1121,7 +1121,7 @@ async def test_delete_takes_over_a_soft_end_that_waits_for_an_upload(
     seen = watch_begin(database, monkeypatch)
 
     # The Delete waits for the files like the End, and leaves it an End.
-    assert await end_refused(database, case, permanent=True) == refusal
+    assert await end_refused(database, case, permanent=True, status=409) == refusal
     assert await marker(database, case) == pending
     assert "pod" in case.cluster.objects
     seen.clear()
@@ -1153,7 +1153,7 @@ async def test_a_delete_that_waits_for_an_upload_can_be_taken_back(
     uploaded = []
     with_an_upload_that_never_finishes(monkeypatch, uploaded=uploaded)
 
-    refusal = await end_refused(database, case, permanent=True)
+    refusal = await end_refused(database, case, permanent=True, status=409)
 
     assert refusal["code"] == "cloud_uploads_pending"
     pending = await marker(database, case)
@@ -1206,7 +1206,7 @@ async def ended_with_files_put_aside(database, actor, monkeypatch, *, permanent=
     with_an_upload_that_never_finishes(
         monkeypatch, uploaded=uploaded, aside=[PUT_ASIDE]
     )
-    refusal = await end_refused(database, case, permanent=permanent)
+    refusal = await end_refused(database, case, permanent=permanent, status=409)
     waits = [entry["folder"] for entry in refusal["folders"]]
     assert waits == (["old", "docs"] if permanent else ["docs"])
     return case, uploaded
@@ -1230,7 +1230,7 @@ async def test_files_put_aside_before_a_refusal_are_named_by_the_next_try(
     assert await lost_uploads(database, case) == [PUT_ASIDE]
 
     if then == "delete_while_it_uploads":
-        refusal = await end_refused(database, case, permanent=True)
+        refusal = await end_refused(database, case, permanent=True, status=409)
         assert [entry["folder"] for entry in refusal["folders"]] == ["old", "docs"]
         return
     uploaded.append(True)
@@ -1294,7 +1294,7 @@ async def test_a_delete_stops_when_the_clean_up_works_on_its_pod(
             "_make_stateless_end_permanent_on_conn",
             AsyncMock(return_value=None),
         )
-        refusal = await end_refused(database, case, permanent=True)
+        refusal = await end_refused(database, case, permanent=True, status=409)
     assert refusal["code"] == "session_is_ending"
     pending = await marker(database, case)
     assert (pending["permanent"], pending["residents_retired"]) == (False, True)
@@ -1449,7 +1449,7 @@ async def test_a_delete_that_stopped_after_its_takeover_is_finished_by_the_next(
 ):
     case = await idle_session(database, actor, monkeypatch)
     with_an_upload_that_never_finishes(monkeypatch)
-    await end_refused(database, case)
+    await end_refused(database, case, status=409)
     stage = protocol.retire_stateless_workspace_residents
     with_deletable_snapshots(case)
 
@@ -1545,7 +1545,7 @@ async def test_an_account_deletion_gets_past_an_end_that_did_not_finish(
     if left_at == "upload":
         case = await idle_session(database, actor, monkeypatch)
         given_up = with_an_upload_that_never_finishes(monkeypatch)
-        await end_refused(database, case)
+        await end_refused(database, case, status=409)
     else:
         case = await end_that_stopped_between_its_stages(database, actor, monkeypatch)
         given_up = with_an_upload_that_never_finishes(monkeypatch)
