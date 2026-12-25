@@ -933,25 +933,31 @@ async def resume_job_on_agent(
                 container_ctx.get("provisioner", "k8s"),
             )
 
-        try:
-            (
-                git_remote_url,
-                repositories_payload,
-                managed_repository_credentials,
-            ) = await dependencies.authorize_job_repository_transport(
-                dependencies.store,
-                dependencies.gitea_client,
-                job,
-                repositories_payload,
-                backend=str(workspace_decision.effective_backend),
-            )
-        except ManagedRepositoryAuthorityError as exc:
-            dependencies.logger.warning(
-                "Resume dispatch: repository authority unavailable for job %s (%s)",
-                job_id,
-                exc.code,
-            )
-            return False
+        # As at first dispatch: repository keys only ever reach a shell-capable
+        # workspace. A Virtual or workspace-less job has nowhere to load them,
+        # and its agent refuses the whole start when it is sent one.
+        git_remote_url = job_context.get("git_remote_url")
+        managed_repository_credentials: list[dict[str, Any]] | None = None
+        if workspace_decision.effective_backend in {"sandbox", "vm"}:
+            try:
+                (
+                    git_remote_url,
+                    repositories_payload,
+                    managed_repository_credentials,
+                ) = await dependencies.authorize_job_repository_transport(
+                    dependencies.store,
+                    dependencies.gitea_client,
+                    job,
+                    repositories_payload,
+                    backend=str(workspace_decision.effective_backend),
+                )
+            except ManagedRepositoryAuthorityError as exc:
+                dependencies.logger.warning(
+                    "Resume dispatch: repository authority unavailable for job %s (%s)",
+                    job_id,
+                    exc.code,
+                )
+                return False
         # Connector keys only ever reach a shell-capable workspace.
         workspace_ssh_identities = (
             dependencies.build_workspace_ssh_identities(resolved_ds)

@@ -1185,6 +1185,28 @@ async def test_a_resume_that_must_wait_is_not_refused(case, monkeypatch):
     dependencies.store.update_job_status.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "asked"), [("none", 0), ("virtual", 0), ("sandbox", 1)]
+)
+async def test_a_resume_asks_for_repository_keys_only_for_a_shell(
+    backend, asked, monkeypatch
+):
+    """A workspace-less job paused by a model outage failed on its resume:
+    the agent has no shell to load the keys into and refuses the start."""
+    dependencies, _message = _resume_refusal(
+        "model_unavailable", commands_on=True, monkeypatch=monkeypatch
+    )
+    _override, decision = dependencies.inject_matching_workspace_config({}, {})
+    decision.effective_backend = backend
+
+    assert not await _resume(dependencies)
+
+    # The resume got past the point where the keys are built.
+    dependencies.inject_dispatch_credentials.assert_awaited_once()
+    assert dependencies.authorize_job_repository_transport.await_count == asked
+
+
 # A revoked resume keeps the workspace but scrubs SRW's credentials from it,
 # through the endpoint the claim attested (owner decision, 2026-10-10).
 
