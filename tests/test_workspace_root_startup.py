@@ -247,3 +247,23 @@ def test_the_settings_seed_runs_as_the_agent(workspace):
     )
     workspace.start()
     assert workspace.sh("cat /srv/out/seed") == AGENT_UID
+
+
+def test_the_container_ends_with_sshd(workspace):
+    """The Pod has no liveness probe: only this end reports a dead sshd."""
+    workspace.sh(
+        "cat > /usr/bin/code-server <<'EOS'\n"
+        "#!/bin/sh\n"
+        "echo $$ > /srv/out/code-server-pid\n"
+        "/usr/bin/id -u > /srv/out/code-server-uid\n"
+        "exec /usr/bin/sleep 120\n"
+        "EOS\n"
+        "echo 'exit 7' >> /usr/sbin/sshd"
+    )
+    # Its output goes nowhere: code-server lives on and would hold a pipe open.
+    ended = workspace.sh(
+        "HASHED_PASSWORD=test-only-hash /usr/local/bin/entrypoint.sh "
+        "> /dev/null 2>&1 < /dev/null; echo $?"
+    )
+    assert ended == "7"
+    workspace.sh("kill -0 $(cat /srv/out/code-server-pid)")
