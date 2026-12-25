@@ -41,18 +41,15 @@ def _context(job: Mapping[str, Any]) -> Mapping[str, Any]:
     return context if isinstance(context, Mapping) else {}
 
 
-def job_end_teardown_due(job: Mapping[str, Any], *, stateless: bool = False) -> bool:
+def job_end_teardown_due(job: Mapping[str, Any]) -> bool:
     """Whether a job that has just ended has a live Kubernetes workspace whose
     last snapshot the background teardown should take.
 
-    On the stateless lane only when the caller asks for it (ruling W2 keeps
-    Approve out), and not for a job on the VM tier.
+    The same on both execution lanes; not for a job on the VM tier.
     An inherited subjob is not excluded here: its teardown changes nothing
     (ruling X7).
     """
 
-    if job.get("execution_lane") == "stateless" and not stateless:
-        return False
     if job_needs_vm(dict(job)):
         return False
     workspace = _context(job).get("workspace_container")
@@ -68,7 +65,6 @@ def start_job_end_teardown(
     teardown: Callable[[str], Awaitable[list[str]]] | None,
     *,
     source: str,
-    stateless: bool = False,
 ) -> asyncio.Task | None:
     """Start ``teardown(job_id)`` in the background when the job is due.
 
@@ -80,7 +76,7 @@ def start_job_end_teardown(
     """
 
     try:
-        if teardown is None or not job_end_teardown_due(job, stateless=stateless):
+        if teardown is None or not job_end_teardown_due(job):
             return None
         task = asyncio.create_task(teardown(job_id), name=f"job-end-teardown:{job_id}")
     except Exception:

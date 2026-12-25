@@ -1370,7 +1370,8 @@ what the Job's Git repository holds:
 - The Job failed or was cancelled and was then resumed. Such a Job gets a new
   workspace from its Git repository.
 - The Job has no volume and was approved on the default lane while its workspace
-  ran. Approve does not take a final snapshot there yet.
+  ran, by v0.6.2 or older: Approve took no final snapshot there. In every
+  version, a restart of the orchestrator can cut off the snapshot of an Approve.
 - The snapshot at the Job's end failed, for example because the home folder was
   larger than `s3.snapshotMaxSizeGb`. The kept workspace of a Job without a
   volume was then deleted at the end of its time (see

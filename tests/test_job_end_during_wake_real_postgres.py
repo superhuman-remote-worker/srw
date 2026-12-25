@@ -497,9 +497,10 @@ async def test_a_job_cancelled_during_its_wake_and_resumed_starts_anew(
     assert (workspace["status"], workspace["_runtime_incarnation"]) == ("ready", fresh)
 
 
-async def finishes(db, w, how, monkeypatch, tmp_path):
+async def finishes(db, w, how, monkeypatch, tmp_path, *, teardown=None):
     """The job ends in another way than by Cancel: a person approves it, with
-    or without the completion commands, or it fails."""
+    or without the completion commands, or it fails. The approval starts
+    ``teardown`` in the background."""
     if how == "fails":
         await db.execute("UPDATE jobs SET status='failed' WHERE id=$1", w.job_id)
         return
@@ -508,7 +509,14 @@ async def finishes(db, w, how, monkeypatch, tmp_path):
         w.job_id,
         json.dumps({"freeze_type": "job_complete", "summary": "done"}),
     )
-    await approve(db, monkeypatch, tmp_path, w.job_id, commands=how == "approved-cmds")
+    await approve(
+        db,
+        monkeypatch,
+        tmp_path,
+        w.job_id,
+        commands=how == "approved-cmds",
+        teardown=teardown,
+    )
     assert (await db.get_job(str(w.job_id)))["status"] == "completed"
 
 

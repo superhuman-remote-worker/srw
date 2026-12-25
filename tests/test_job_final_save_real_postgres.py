@@ -33,7 +33,7 @@ from orchestrator.database.unsaved_workspace import (
 )
 from orchestrator.schemas.job_create import JobCreate
 from orchestrator.services import container_provisioner as provisioner_module
-from orchestrator.services import job_final_save, thread_retirement
+from orchestrator.services import job_end_teardown, job_final_save, thread_retirement
 from orchestrator.services.container_idle_release import ReleaseOutcome
 from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
 from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
@@ -665,7 +665,8 @@ async def test_the_approval_of_a_stateless_job_keeps_the_volume(
     tmp_path,
     commands_on,
 ):
-    """Its end reads no Pod: the sweep removes it, and the save is due."""
+    """The orchestrator restarted before the approval's own save: the sweep
+    removes the Pod, and the save is due."""
     w = await job_on_a_volume(db, monkeypatch, lane="stateless")
     # The approval closes the job's row in the worker queue first.
     await db.execute(
@@ -682,6 +683,31 @@ async def test_the_approval_of_a_stateless_job_keeps_the_volume(
 
     await assert_kept(db, w)
     assert w.events == ["pod delete"]
+
+
+@pytest.mark.asyncio
+async def test_the_approval_of_a_stateless_job_saves_then_deletes(
+    db, monkeypatch, tmp_path
+):
+    w = await job_on_a_volume(db, monkeypatch, lane="stateless")
+
+    async def teardown(job_id):
+        return await thread_retirement.archive_and_cleanup_workspace(
+            job_id, dependencies=await teardown_dependencies(db, w)
+        )
+
+    await finishes(db, w, "approved", monkeypatch, tmp_path, teardown=teardown)
+    await asyncio.gather(*job_end_teardown._TEARDOWNS)
+
+    assert w.events == [
+        "quiesce",
+        "strict",
+        "verify deep",
+        "saved",
+        "pod delete",
+        "volume delete",
+    ]
+    assert w.cluster.resources == {} and await open_cleanups(db, w) == 0
 
 
 @pytest.mark.asyncio

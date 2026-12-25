@@ -141,9 +141,7 @@ async def refuse_during_workspace_cleanup(
             raise workspace_cleanup_in_progress()
     elif status == "paused" and workspace.get("status") == "retiring_process_zero":
         if await _return_to_its_end(store, job_id):
-            start_job_end_teardown(
-                job_id, job, teardown, source="resume", stateless=True
-            )
+            start_job_end_teardown(job_id, job, teardown, source="resume")
             raise workspace_cleanup_in_progress()
 
 
