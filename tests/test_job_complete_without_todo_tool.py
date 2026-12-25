@@ -163,6 +163,22 @@ class TestMissingOrEmptyFile:
         ]
 
     @pytest.mark.asyncio
+    async def test_accepted_and_recorded_without_todo_complete(self, workspace):
+        """Neither the refusal nor the answer names what this job does not have."""
+        workspace.write_file("output/empty.md", "")
+        job_complete, mgr = _job_complete(workspace, DIRECT_TASK_TOOLS)
+
+        refused = await _call(job_complete, ["output/empty.md"])
+        accepted = await _call(job_complete, ["output/empty.md"])
+
+        assert accepted.startswith("Job marked as complete. It ends now.")
+        assert "Deliverable 'output/empty.md' is empty" in accepted
+        for answer in (refused, accepted):
+            assert not [word for word in PHASE_WORDS if word in answer.lower()]
+        assert JOB_ID in _final_phase_data
+        assert mgr.all_complete()
+
+    @pytest.mark.asyncio
     async def test_one_refusal_per_job_not_per_file(self, workspace):
         job_complete, _ = _job_complete(workspace, PHASED_TOOLS)
 

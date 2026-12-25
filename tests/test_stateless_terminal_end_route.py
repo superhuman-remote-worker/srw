@@ -2432,7 +2432,7 @@ def ending_session(monkeypatch):
         runtime_incarnation=RUNTIME,
         host_key_fingerprint=FINGERPRINT,
     )
-    proof = SimpleNamespace(authority=authority, as_dict=lambda: {})
+    proof = SimpleNamespace(authority=authority, lost_uploads=(), as_dict=lambda: {})
     provisioner = SimpleNamespace(
         another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value="exact_live"),

@@ -1833,7 +1833,8 @@ async def cancelled_under_restore(
 
 async def resume_for_a_new_workspace(db, tmp_path, w):
     """The real Resume, with the deployment's own test of a missing workspace
-    (``resume_missing_workspace``) and its context keys."""
+    (``resume_missing_workspace``) and its context keys. At a review it says
+    what to change."""
     from orchestrator.services.job_controls import JobControlOperations
     from tests.test_job_control_operations import _operations
 
@@ -1849,8 +1850,16 @@ async def resume_for_a_new_workspace(db, tmp_path, w):
             container_provisioner=w.provisioner,
         )
     )
+    job = await db.get_job(str(w.job_id))
     result = await operations.resume_job_internal(
-        str(w.job_id), user={"id": str(uuid4())}, job=await db.get_job(str(w.job_id))
+        str(w.job_id),
+        user={"id": str(uuid4())},
+        job=job,
+        request=(
+            JobResumeRequest(feedback=NOTE)
+            if job["status"] == "pending_review"
+            else None
+        ),
     )
     operations.dependencies.resume_job_on_agent.assert_not_awaited()
     return result
