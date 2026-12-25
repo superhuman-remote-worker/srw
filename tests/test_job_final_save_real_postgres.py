@@ -957,10 +957,15 @@ async def its_start_fails(db, monkeypatch, tmp_path, w, *, stages):
         await a_dispatcher_pass(db, w, monkeypatch)
     if stages == "true":
         assert (await db.get_job(str(w.job_id)))["status"] == "paused"
-        gone = AsyncMock(return_value=dispatch_tests._unavailable())
-        await a_dispatcher_pass(db, w, monkeypatch, unavailable_job_models=gone)
+        await its_model_is_gone(db, w, monkeypatch)
     assert (await db.get_job(str(w.job_id)))["status"] == "failed"
     return w.cluster.resources["pod"]
+
+
+async def its_model_is_gone(db, w, monkeypatch):
+    gone = AsyncMock(return_value=dispatch_tests._unavailable())
+    await a_dispatcher_pass(db, w, monkeypatch, unavailable_job_models=gone)
+    assert (await db.get_job(str(w.job_id)))["status"] == "failed"
 
 
 async def a_dispatcher_pass(db, w, monkeypatch, **ports):
@@ -971,7 +976,10 @@ async def a_dispatcher_pass(db, w, monkeypatch, **ports):
     # Either lane is asked for this case's job only.
     deps.store.get_admittable_stateless_jobs = deps.store.get_dispatchable_jobs
     try:
-        await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+        await dispatch_tests.schedule_pending_jobs(dependencies=deps)
+        while deps.state.tasks:
+            await asyncio.wait_for(asyncio.gather(*deps.state.tasks), 30)
+            await asyncio.sleep(0)
     finally:
         await deps.state.drain()
 
@@ -1102,6 +1110,28 @@ async def test_a_failed_job_whose_pod_may_hold_files_is_no_dead_end(
 
     assert w.cluster.resources == {} and await open_cleanups(db, w) == 0
     await starts_again_and_can_be_deleted(db, tmp_path, w)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_second_failure_does_not_free_a_pod_that_was_ready(
+    db, monkeypatch, tmp_path, lane
+):
+    """Somebody may have worked in it through the IDE, without a claim, and it
+    has no volume."""
+    w = await ended_before_a_start(db, monkeypatch, lane=lane, volume=False)
+    pod = await its_start_fails(db, monkeypatch, tmp_path, w, stages="false")
+    await somebody_worked_in_it(db, w, lane, "ready")
+
+    for _ in range(2):
+        await _resume(db, tmp_path, w)
+        await its_model_is_gone(db, w, monkeypatch)
+        await the_clean_up_passes(db, w)
+        assert w.cluster.resources["pod"] is pod
+
+    await cancel(db, w, await controls_of(db, w))
+    await the_clean_up_passes(db, w)
+    assert w.cluster.resources == {} and await open_cleanups(db, w) == 0
 
 
 @pytest.mark.asyncio

@@ -145,14 +145,17 @@ class UnsavedWorkspaces:
         """Whether somebody may have worked in this Pod of a finished job.
 
         Nobody has when the Pod was not ready as the job ended, and no worker
-        or agent claimed the job after the cluster made it (``made_at``).
+        or agent claimed the job after the cluster made it (``made_at``). A
+        clean-up that left the Pod wrote ``retiring_process_zero`` over
+        ``ready``: that is what a second end of the same Pod finds.
         """
 
         if _may_be_claimed_since(context, made_at):
             return True
         async with self._store.acquire() as conn:
             was_ready = await conn.fetchval(
-                "SELECT intent.lifecycle_fingerprint ->> 'runtime_status' = 'ready' "
+                "SELECT intent.lifecycle_fingerprint ->> 'runtime_status' "
+                "IN ('ready', 'retiring_process_zero') "
                 "FROM managed_repository_workspace_cleanup_intents AS intent "
                 f"WHERE intent.owner_id = $1 AND {_JOB_END_INTENT} "
                 "AND intent.runtime_incarnation = $2::uuid",
