@@ -2403,8 +2403,9 @@ class JobControlOperations:
                     if not await self.dependencies.store.shed_workspace_context(
                         job_id, workspace_context_key, expected_status=read_as
                     ):
-                        raise await self._resume_refused(
-                            job_id, "Workspace cleanup is still pending"
+                        # Also while the workspace of an earlier Resume starts.
+                        return await _queued_answer(
+                            "", False, lost="Workspace cleanup is still pending"
                         )
                 # A released workspace keeps its ``suspended`` record; the
                 # dispatcher restores its snapshot instead of starting empty.

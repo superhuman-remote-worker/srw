@@ -228,10 +228,12 @@ async def held_and_kept(db, w, outcome):
     return held
 
 
-async def resume(db, tmp_path, w, *, job=None, feedback=None):
+async def resume(db, tmp_path, w, *, job=None, feedback=None, commands_on=True):
     """A person's Resume, with the deployment's test of a missing workspace.
     ``job``: the row as this request has read it, if not just now."""
-    base = report_cases._job_controls(db, tmp_path, w.provisioner)
+    base = report_cases._job_controls(
+        db, tmp_path, w.provisioner, commands_on=commands_on
+    )
     operations = JobControlOperations(
         dataclasses.replace(
             base.dependencies,

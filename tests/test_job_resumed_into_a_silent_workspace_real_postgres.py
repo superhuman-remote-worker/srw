@@ -519,16 +519,19 @@ async def test_a_job_with_an_open_clean_up_is_cancelled_and_deleted(
 
 @pytest.mark.asyncio
 @silent.LANES
-@pytest.mark.parametrize("meanwhile", ["cancelled", "resumed"])
+@pytest.mark.parametrize("commands_on", [False, True])
+@pytest.mark.parametrize("meanwhile", ["cancelled", "queued", "starting", "resumed"])
 async def test_what_a_person_does_while_a_resume_cleans_up_stays(
-    db, monkeypatch, tmp_path, lane, meanwhile
+    db, monkeypatch, tmp_path, lane, commands_on, meanwhile
 ):
     """The Resume reads the Job again right after that. It leaves a cancelled
-    Job alone, and joins an earlier Resume whose Job is at work already."""
+    Job alone, and joins an earlier Resume, whose Job waits, gets its new
+    workspace or is at work already."""
     w = await held_job(db, monkeypatch, lane=lane)
     w.provisioner._workspace_cleanup_reconciliation_enabled = False
     silent.ended(w.pod)
-    controls = await end_cases.end_controls(db, w, commands_on=True)
+    controls = await end_cases.end_controls(db, w, commands_on=commands_on)
+    resume = functools.partial(silent.resume, commands_on=commands_on)
     clean_up = w.provisioner.reconcile_workspace_cleanup_intent
     held = await current_job(db, w.job_id)
 
@@ -538,25 +541,33 @@ async def test_what_a_person_does_while_a_resume_cleans_up_stays(
         if meanwhile == "cancelled":
             answer = await end_cases.cancel(db, w, controls)
             assert answer == {"status": "cancelled"}
-        else:
-            await silent.resume(db, tmp_path, w, job=held)
+            return outcome
+        await resume(db, tmp_path, w, job=held)
+        if meanwhile == "starting":
+            with monkeypatch.context() as its_pod:
+                its_pod.setattr(silent, "started", AsyncMock())
+                await silent.dispatcher_pass(db, w, monkeypatch)
+        elif meanwhile == "resumed":
             await silent.dispatched(db, w, monkeypatch)
         return outcome
 
     w.provisioner.reconcile_workspace_cleanup_intent = then_a_person_acts
     if meanwhile == "cancelled":
         with pytest.raises(HTTPException) as refused:
-            await silent.resume(db, tmp_path, w, job=held)
+            await resume(db, tmp_path, w, job=held)
         assert refused.value.status_code == 409
         assert refused.value.detail == JOB_STATE_CONFLICT_DETAIL
     else:
-        answer = await silent.resume(db, tmp_path, w, job=held)
+        answer = await resume(db, tmp_path, w, job=held)
         assert "already lifted by a concurrent resume" in answer["message"]
 
     job = await current_job(db, w.job_id)
-    assert (job["status"], w.cluster.pods_created) == (
-        ("cancelled", 1) if meanwhile == "cancelled" else ("processing", 2)
-    )
+    assert (job["status"], w.cluster.pods_created) == {
+        "cancelled": ("cancelled", 1),
+        "queued": ("paused", 1),
+        "starting": ("paused", 2),
+        "resumed": ("processing", 2),
+    }[meanwhile]
 
 
 def on_another_replica(db, w, monkeypatch):
