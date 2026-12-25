@@ -104,6 +104,12 @@ VM_CLEANUP_IS_OPEN = (
     "SRW is still stopping the VM that this job had. Try again in a few minutes. If "
     "this lasts, an operator has to look at it."
 )
+#: The same when SRW does not stop it any more: an older version put its record aside
+#: before its delete was sent, or after that was refused.
+OLD_VM_IS_LEFT = {
+    "code": "job_old_vm_left",
+    "message": "An operator has to delete the old VM of this job; then Resume works.",
+}
 
 
 def silent_vm_text(provisioner: Any) -> str:
@@ -196,8 +202,13 @@ async def open_cleanup_text(db: Any, job_id: str) -> str | dict[str, str]:
     context = (await db.get_job(job_id) or {}).get("context") or {}
     if isinstance(context, str):
         context = json.loads(context)
-    vm = context.get("vm") or context.get("last_vm") or {}
-    result = vm.get("retirement_last_result")
+    vm, last_vm = context.get("vm") or {}, context.get("last_vm") or {}
+    if not vm.get("provision_generation") and last_vm.get("status") in {
+        "retiring_process_zero",
+        "delete_failed",
+    }:
+        return OLD_VM_IS_LEFT
+    result = (vm or last_vm).get("retirement_last_result")
     return _TEXT_OF_RESULT.get(result) or (
         VM_DISK_STAYS if result == DISK_STAYS_KEY else VM_CLEANUP_IS_OPEN
     )

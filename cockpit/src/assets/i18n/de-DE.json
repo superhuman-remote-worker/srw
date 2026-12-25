@@ -5725,6 +5725,7 @@
       "job_disk_delete_needs_update": "Dieser Job kann noch nicht gelöscht werden: Seine Festplatte wurde behalten, als seine VM gestoppt wurde, und diese Version von SRW kann eine solche Festplatte nicht löschen. Es wurde nichts gelöscht, und der Job ist unverändert. Lösche ihn nach einem Update von SRW noch einmal.",
       "job_vm_delete_needs_update": "Dieser Job kann noch nicht gelöscht werden: Diese Version von SRW kann das Löschen seiner VM nicht abschließen. Es wurde nichts gelöscht, und der Job ist unverändert. Lösche ihn nach einem Update von SRW noch einmal.",
       "job_disk_being_deleted": "Die Festplatte dieses Jobs wird gerade gelöscht. Lösche den Job noch einmal, um es abzuschließen.",
+      "job_old_vm_left": "Die Systemadministration muss die alte VM dieses Jobs löschen. Danach können Sie ihn fortsetzen.",
       "job_disk_delete_left_open": "Der Job wurde nicht fortgesetzt: Das Löschen seiner VM ist nicht abgeschlossen. Der Job ist unverändert. Löschen Sie die VM noch einmal mit DELETE /api/vms/{id} und setzen Sie den Job dann fort. Wenn die VM nicht antwortet, kann diese Version von SRW das nicht abschließen: Versuchen Sie es nach einem Update von SRW noch einmal.",
       "staging_missing": "Der bereitgestellte Inhalt ist im Speicher nicht mehr vorhanden und kann daher nicht übernommen werden. Stelle die Änderungen erneut bereit und prüfe sie noch einmal.",
       "invalid_epoch": "Diese Prüfung ist veraltet. Lade sie neu und entscheide erneut.",

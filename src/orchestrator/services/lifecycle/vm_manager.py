@@ -1622,11 +1622,8 @@ class VMInstanceManager:
         )
 
     async def _settle_open_recycle(self, row: Any) -> bool:
-        job_id, cleanup = row["owner_id"], None
+        job_id, cleanup, stuck, answered = row["owner_id"], None, None, True
         try:
-            stuck = await self._close_recycle_of_an_earlier_vm(row)
-            if stuck is None:
-                return True
             if row["job_vm_generation"] is not None:
                 try:
                     async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
@@ -1635,13 +1632,18 @@ class VMInstanceManager:
                         )
                 except RuntimeError:
                     # Also when an earlier VM has the name that the next one needs.
-                    if stuck == _NOT_OF_THIS_VM:
-                        stuck = _NO_ANSWER
+                    answered = False
                 else:
                     store = self._workspace_recovery_store
                     cleanup = await store.take_over_job_vm_recycle(
                         row["id"], job_id, identity
                     )
+            if cleanup is None:
+                stuck = await self._close_recycle_of_an_earlier_vm(row)
+                if stuck is None:
+                    return True
+                if stuck == _NOT_OF_THIS_VM and not answered:
+                    stuck = _NO_ANSWER
         except WorkspaceRecoveryControlConflict as refused:
             stuck = f"it is refused ({refused.message}). {_ASK_AN_OPERATOR}"
             if refused.message == "active_workspace_access":
@@ -1676,20 +1678,24 @@ class VMInstanceManager:
 
         The receipt says that its processes stopped, and it is written before the
         delete is sent. So the controller has to say that the VM is not there. Its
-        disk needs no word: the Job's next VM took it, or will.
+        disk needs no word: the Job's next VM took it, or will. Where the record does
+        not say which VM it was, no VM at all may be there. Ask for the current one
+        first: its record has to say that it is over.
 
         None: it is closed. Otherwise why it is not, and what a person can do.
         """
         job_id, store = row["owner_id"], self._workspace_recovery_store
         job, stuck = await self._db.get_job(job_id) or {}, _NOT_OF_THIS_VM
         for record in vm_records(as_object(job.get("context"))):
-            generation = record.get("provision_generation")
-            if (
-                generation in {None, row["job_vm_generation"]}
-                or record.get("vm_uid") is None
-                or record.get("rootdisk_pvc_uid") is None
-            ):
+            generation, uid = record.get("provision_generation"), record.get("vm_uid")
+            if generation in {None, row["job_vm_generation"]}:
                 continue
+            # Without them the answer to its create was lost.
+            exact = (
+                uid is not None
+                and record.get("rootdisk_pvc_uid") is not None
+                and record.get("identity_authenticated") is True
+            )
             if not await store.job_vm_processes_stopped(job_id, generation):
                 continue
             async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
@@ -1699,24 +1705,33 @@ class VMInstanceManager:
                 if left is None:
                     stuck = _NO_ANSWER
                     continue
-                same = (left["stranger"] or {}).get("uid") == record["vm_uid"]
+                other = left["stranger"] or {}
+                same = uid is not None and other.get("uid") == uid
                 if left["machine"] or same:
                     # A person has to delete it: no release takes a VM that is not
                     # the current one.
+                    named = f" (UID {uid})" if uid is not None else ""
                     stuck = (
-                        f"its VM agent-vm-{job_id} (UID {record['vm_uid']}) or the "
-                        "machine of that VM is still there, and SRW does not delete it "
-                        "any more. Delete this VM by hand"
+                        f"its VM agent-vm-{job_id}{named} or the machine of that VM is "
+                        "still there, and SRW does not delete it any more. Delete this "
+                        "VM by hand"
                     )
                     if same or left["takes_disk"] is not False:
                         stuck += (
                             ", but copy its files out first: its disk can go with it"
                         )
                     continue
-                identity = await self._provisioner.capture_vm_teardown_identity(
-                    job_id, record=record
-                )
-            cleanup = await store.take_over_job_vm_recycle(row["id"], job_id, identity)
+                if exact:
+                    identity = await self._provisioner.capture_vm_teardown_identity(
+                        job_id, record=record
+                    )
+                elif other.get("kind") == "VirtualMachine":
+                    continue
+                else:
+                    identity = VMTeardownIdentity(generation, None, row["pvc_uid"])
+            cleanup = await store.take_over_job_vm_recycle(
+                row["id"], job_id, identity, any_vm=not exact
+            )
             if cleanup is not None:
                 await self._complete_destructive_cleanup(cleanup, outcome="completed")
                 return None

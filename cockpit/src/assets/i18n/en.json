@@ -5725,6 +5725,7 @@
       "job_disk_delete_needs_update": "This job cannot be deleted yet: its disk was kept when its VM was stopped, and this version of SRW cannot delete such a disk. Nothing was deleted and the job is unchanged. Delete it again after an update of SRW.",
       "job_vm_delete_needs_update": "This job cannot be deleted yet: this version of SRW cannot finish the delete of its VM. Nothing was deleted and the job is unchanged. Delete it again after an update of SRW.",
       "job_disk_being_deleted": "The disk of this job is being deleted. Delete the job again to finish.",
+      "job_old_vm_left": "An operator has to delete the old VM of this job; then Resume works.",
       "job_disk_delete_left_open": "The job was not resumed: the delete of its VM is not finished. The job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then resume the job. If the VM does not answer, this version of SRW cannot finish that: try again after an update of SRW.",
       "staging_missing": "The staged content is no longer available in storage, so it cannot be applied. Re-stage the changes and review them again.",
       "invalid_epoch": "This review is out of date. Reload it and decide again.",

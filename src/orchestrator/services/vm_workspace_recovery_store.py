@@ -2035,6 +2035,7 @@ class VMWorkspaceRecoveryStore:
         async with self.db.acquire() as conn:
             return await conn.fetch(
                 "SELECT a.id,a.source,a.owner_kind,a.owner_id::text AS owner_id,"
+                "a.pvc_uid::text AS pvc_uid,"
                 "COALESCE(j.status::text,t.status::text) AS owner_status,"
                 "COALESCE(j.context->'vm',t.metadata->'vm')->>'status' AS vm_status,"
                 "j.context->'vm'->>'provision_generation' AS job_vm_generation,"
@@ -2100,7 +2101,7 @@ class VMWorkspaceRecoveryStore:
             )
 
     async def take_over_job_vm_recycle(
-        self, admission_id: UUID, job_id: str, identity: Any
+        self, admission_id: UUID, job_id: str, identity: Any, *, any_vm: bool = False
     ) -> CleanupPermit | None:
         """The open recycle of exactly this VM, when the dispatcher has left it.
 
@@ -2108,6 +2109,10 @@ class VMWorkspaceRecoveryStore:
         same transaction, so that a Delete may purge the disk later. None when it
         is of another VM or is done, when its Job goes on, or when that older version
         may still be at it. Raises with the reason when it may not go on now.
+
+        ``any_vm``: the Job's record does not say which VM it is of, and the caller
+        has proven that none is left. Not while a charge of the Job is open: only the
+        exact clean-up gives that back.
         """
         async with self.db.acquire() as conn, conn.transaction():
             # The lock order of admission: owner, disk, owner row, admission.
@@ -2120,9 +2125,13 @@ class VMWorkspaceRecoveryStore:
                 )
             if not await conn.fetchval(
                 f"SELECT {_RECYCLE_LEFT_OPEN_SQL.format('jobs', '$2')} "
+                "AND (NOT $3 OR NOT EXISTS(SELECT 1 FROM vm_resource_reservations r "
+                "JOIN vm_creation_retries c USING(request_id) "
+                "WHERE c.job_id=jobs.id AND r.state<>'released')) "
                 "FROM jobs WHERE id=$1 FOR UPDATE",
                 UUID(job_id),
                 sorted(_ENDED_JOB_STATUSES),
+                any_vm,
             ):
                 return None
             asked = {
@@ -2138,17 +2147,18 @@ class VMWorkspaceRecoveryStore:
             source = await conn.fetchval(
                 "SELECT a.source FROM vm_workspace_cleanup_admissions a "
                 "JOIN unnest($2::text[],$3::uuid[],$4::text[]) AS r(source,request_id,"
-                "digest) ON a.source=r.source AND a.request_id=r.request_id "
-                "AND a.intent_digest=r.digest WHERE a.id=$1 AND a.completed_at IS NULL "
+                "digest) ON a.source=r.source AND ($5 OR a.request_id=r.request_id "
+                "AND a.intent_digest=r.digest) WHERE a.id=$1 AND a.completed_at IS NULL "
                 f"AND {_RECYCLE_WAS_LEFT_SQL.format('a')} FOR UPDATE OF a",
                 admission_id,
                 list(asked),
                 [identities[2] for identities in asked.values()],
                 [identities[3] for identities in asked.values()],
+                any_vm,
             )
             if source is None:
                 return None
-            if source != VM_RECYCLE_SOURCES[0]:
+            if any_vm or source != VM_RECYCLE_SOURCES[0]:
                 await conn.execute(
                     "DELETE FROM vm_workspace_cleanup_admissions WHERE id=$1",
                     admission_id,
