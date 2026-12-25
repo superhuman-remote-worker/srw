@@ -145,6 +145,8 @@ async def _assign(job):
             dispatch_job_to_agent=nobody,
             resume_job_on_agent=nobody,
             trigger_dispatch=lambda: None,
+            archive_and_cleanup_workspace=None,
+            container_provisioner=None,
         )
     )
     return await operations.assign(job.owner, str(uuid4()))

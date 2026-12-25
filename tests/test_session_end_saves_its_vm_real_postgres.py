@@ -28,6 +28,7 @@ from orchestrator import main
 from orchestrator.application import controls
 from orchestrator.services import stale_agent_detector
 from orchestrator.services import snapshot_service as snapshot_module
+from orchestrator.services.cloud_mount_status import record_files_put_aside
 from orchestrator.services.thread_projection import redact_thread_metadata
 from orchestrator.services.vm_thread_legacy_absence import VM_TAKES_DISK_ALONG_MESSAGE
 from tests.test_job_vm_final_save_real_postgres import Store as JobStore
@@ -499,6 +500,26 @@ async def test_a_delete_gets_through_a_held_end(db, monkeypatch, why, who):
     assert session.disk_uid is None and not session.vm_there
     assert len(session.store.saves) == saves
     assert await session.open_clean_ups() == []
+
+
+@pytest.mark.asyncio
+async def test_a_delete_asks_before_it_gives_the_files_up(db, monkeypatch):
+    """A message put a file aside that was not uploaded. The End goes on with its save
+    until the person says that the file may go."""
+    session = await _ending(db, monkeypatch)
+    place = "~/unsent-cloud-files/old-20261225T010000Z"
+    entry = {"folder": "old", "count": 1, "files": ["draft.odt"], "kept_in": place}
+    assert await record_files_put_aside(db, session.owner, {"folders": [entry]})
+    _breaks(session, "says_no")
+    assert await session.ends_once() == STILL_GOING
+
+    assert place in await session.refused(409, "cloud_uploads_pending", force=False)
+
+    assert await session.flow() == ENDING
+    for _ in range(8):
+        await session.time_passes()
+        await session.detector_passes()
+    assert await db.get_thread(session.owner) is None
 
 
 @pytest.mark.asyncio

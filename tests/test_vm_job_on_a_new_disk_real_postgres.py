@@ -553,8 +553,8 @@ async def test_a_disk_that_nothing_proves_is_named_after_a_while(
         return (await db.get_job(owner))["error_message"] or None
 
     assert "vm" not in await start.passes(3)
-    # What the page says until an agent takes a resumed Job: how it ended before.
-    assert await page() == "it failed" and not said()
+    # The Resume has taken the error of the last run away.
+    assert await page() is None and not said()
 
     for _ in range(2):
         await _unchecked(
