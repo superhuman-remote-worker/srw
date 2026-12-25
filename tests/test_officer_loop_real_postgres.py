@@ -32,6 +32,7 @@ from orchestrator.database.repositories import officers as store
 from orchestrator.routers import automations as routes
 from orchestrator.services import cron_dispatcher, officer_loop
 from orchestrator.services.default_experts import ExpertSelectionError
+from orchestrator.services.manifest_officers import officer_edit
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = ROOT / "src/orchestrator/database/migrations/app"
@@ -1509,6 +1510,49 @@ class TestOneConnectionIsEnough:
         finally:
             await pool.close()
         assert all(jobs)
+
+
+class TestAStartAndAnEditAtTheSameMoment:
+    """An edit locks the resource catalog, then the officer's rows. A start
+    that took them the other way round ended in a deadlock: PostgreSQL aborted
+    one of the two, the person's edit or the officer's run."""
+
+    @staticmethod
+    async def _edit_while(db, home, start):
+        """Hold the officer while ``start`` runs into the edit's locks."""
+        async with officer_edit(db, home.project, "mail") as conn:
+            running = asyncio.create_task(start())
+            await asyncio.sleep(0.3)
+            await conn.fetch(
+                "SELECT id FROM automations WHERE project_id = $1 FOR UPDATE",
+                UUID(home.project),
+            )
+            assert not running.done()
+        return await asyncio.wait_for(running, 10)
+
+    @pytest.mark.asyncio
+    async def test_the_pass(self, db, home):
+        officer = await _officer(db, home, name="mail")
+        await _answer(db, await _wake_check(db, officer), "wake")
+        assert await self._edit_while(db, home, lambda: officer_loop.officer_pass(db))
+        assert len(await _jobs(db, officer.worker)) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_scheduler(self, db, home):
+        officer = await _officer(db, home, name="mail")
+        await _due(db, officer.wake)
+        assert await self._edit_while(
+            db, home, lambda: cron_dispatcher._process_one_due_automation(db)
+        )
+        assert len(await _jobs(db, officer.wake)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_run_by_hand(self, db, home):
+        officer = await _officer(db, home, name="mail")
+        assert await self._edit_while(
+            db, home, lambda: TestRunNow()._run(db, officer.worker)
+        )
+        assert len(await _jobs(db, officer.worker)) == 1
 
 
 @pytest.fixture

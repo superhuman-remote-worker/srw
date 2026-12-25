@@ -41,6 +41,9 @@ from orchestrator.services.automations import (
     create_job_from_automation,
 )
 from orchestrator.services import officer_loop
+from orchestrator.services.manifest_execution_retirement import (
+    lock_manifest_execution_catalog,
+)
 from orchestrator.services.notification_service import notification_service
 
 logger = logging.getLogger(__name__)
@@ -239,6 +242,9 @@ async def _process_one_due_automation(
 
     async with db.acquire() as conn:
         async with conn.transaction():
+            # Creating the job takes this lock. An officer's edit takes it before
+            # the rows, so the tick does too.
+            await lock_manifest_execution_catalog(conn)
             row = await db.fetch_next_due_cron_automation(conn)
             if row is None:
                 return False

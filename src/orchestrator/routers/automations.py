@@ -74,6 +74,9 @@ from orchestrator.services.live.saved_voice import (
     read_voice,
     refuse_voice_outside_live,
 )
+from orchestrator.services.manifest_execution_retirement import (
+    lock_manifest_execution_catalog,
+)
 from orchestrator.services.live.start import (
     MAX_PLACE_CHARS,
     LiveStartDependencies,
@@ -1171,6 +1174,8 @@ async def _fire_officer_automation_now(
     """
     async with store.acquire() as conn:
         async with conn.transaction():
+            # Before the row, as an edit takes them.
+            await lock_manifest_execution_catalog(conn)
             row = await officers_store.lock_automation(conn, automation_id)
             if row is None or not row.get("officer_role"):
                 raise HTTPException(status_code=404, detail="Automation not found")

@@ -42,6 +42,11 @@ item, and again only when something changed or its date to look again has come. 
 the memory does not say that the user was told about an open item, tell them now.
 In a conversation, use your reply for this purpose.
 
+An item is settled when what it asks for is done, not when the user has decided.
+If their decision still has to reach someone and you cannot send it, tell the
+user that this is left to them and keep the item open. Offer only what your tools
+can do.
+
 Keep durable project knowledge in notes. Before job_complete, update the
 shared officer memory if anything changed. Record the last item handled per
 source, open items, outstanding job IDs and links to the notes you wrote. For an
