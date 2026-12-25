@@ -17,6 +17,7 @@ service, plus the three that a move can silently drop:
 """
 # ruff: noqa: F811  (the imported fixture is requested by name as a test argument)
 
+import dataclasses
 import asyncio
 import uuid
 from contextlib import asynccontextmanager
@@ -383,19 +384,25 @@ async def test_build_kb_embedding_service_never_builds_unpinned_on_a_broken_pin(
 
 
 @pytest.mark.asyncio
-async def test_reindex_project_kb_skips_when_no_embedding_service_resolves():
+async def test_a_project_without_an_embedding_model_is_indexed_all_the_same():
     db = MagicMock()
-    db.mark_knowledge_projections_synced = AsyncMock()
-    dependencies = _dependencies(store=db, inject=AsyncMock(return_value=None))
-
-    with patch("orchestrator.services.kb_reindex.reindex_kb", AsyncMock()) as reindex:
+    db.mark_knowledge_projections_synced = AsyncMock(return_value=0)
+    rung = []
+    dependencies = dataclasses.replace(
+        _dependencies(store=db, inject=AsyncMock(return_value=None)),
+        wake_embedder=lambda: rung.append(1),
+    )
+    done = {"status": "completed"}
+    with patch(
+        "orchestrator.services.kb_reindex.reindex_kb", AsyncMock(return_value=done)
+    ) as reindex:
         result = await knowledge_index.reindex_project_kb(
             PROJECT_ID, repo_name="vault", branch="main", dependencies=dependencies
         )
 
-    assert result == {"status": "no-embedding-service"}
-    reindex.assert_not_awaited()
-    db.mark_knowledge_projections_synced.assert_not_awaited()
+    assert result["status"] == "completed"
+    assert reindex.await_args.kwargs["embedding_service"] is None
+    assert rung == [1]
 
 
 @pytest.mark.asyncio
@@ -444,29 +451,18 @@ async def test_reindex_project_kb_settles_the_projection_ledger_on_success():
 
 
 @pytest.mark.asyncio
-async def test_reindex_now_marks_the_watermark_failed_when_no_key_resolves(
+async def test_a_connected_base_without_an_embedding_model_is_indexed_too(
     datasource_id: str,
 ):
-    events: list[str] = []
-    knowledge_store = _CoordinatedStore(events)
-    db = MagicMock()
-    db.get_datasource = AsyncMock(return_value={"id": datasource_id, "type": "kb"})
-    dependencies = _dependencies(store=db, inject=AsyncMock(return_value=None))
-
-    with patch(
-        "shared.runtime.services.knowledge_store.KnowledgeStore",
-        return_value=knowledge_store,
-    ):
+    dependencies = _dependencies(store=MagicMock(), inject=AsyncMock(return_value=None))
+    done = AsyncMock(return_value={"status": "completed"})
+    with patch("orchestrator.services.kb_datasources.reindex_kb_datasource", done):
         result = await knowledge_index.reindex_kb_datasource_now(
             {"id": datasource_id, "type": "kb", "default_branch": "main"},
             dependencies=dependencies,
         )
-
-    assert result["status"] == "no-embedding-service"
-    assert result["errors"] == 1
-    status_kwargs = knowledge_store.set_watermark_status.call_args
-    assert status_kwargs.args[1] == "failed"
-    assert status_kwargs.kwargs["last_error"] == "No embedding service is configured"
+    assert result == {"status": "completed"}
+    assert done.await_args.kwargs["embedding_service"] is None
 
 
 @pytest.mark.asyncio

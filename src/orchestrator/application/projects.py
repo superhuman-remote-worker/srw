@@ -71,6 +71,7 @@ def knowledge_index_dependencies(
             preparation_composition.dispatch_credential_dependencies,
             resources,
         ),
+        wake_embedder=resources.kb_embedder.wake,
     )
 
 

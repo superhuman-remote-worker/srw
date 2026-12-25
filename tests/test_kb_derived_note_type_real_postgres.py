@@ -30,6 +30,7 @@ from orchestrator.database.migrate import run_migrations  # noqa: E402
 from orchestrator.schemas.knowledge import KnowledgeNoteUpdate  # noqa: E402
 from orchestrator.services import kb_prefilter, kb_purge  # noqa: E402
 from orchestrator.services import knowledge_operations as operations  # noqa: E402
+from orchestrator.services.kb_embedder import embed_due_notes  # noqa: E402
 from orchestrator.services.kb_reindex import reindex_kb  # noqa: E402
 from orchestrator.services.project_backlog import (  # noqa: E402
     fetch_backlog,
@@ -137,6 +138,8 @@ class Vault:
             **kw,
         )
         assert result["errors"] == 0, result
+        while (await embed_due_notes(self.store, self.embeddings))[0]:
+            pass
         return result
 
     async def forget_headers(self):
@@ -402,8 +405,9 @@ async def test_an_indexed_vault_gets_its_headers_once(pool):
         vault.kb,
     )
     await pool.execute(
-        "UPDATE knowledge_index SET note_id = 'windows', content = $2 "
-        "WHERE kb_id = $1 AND note_id = 'from-windows'",
+        "WITH note AS (UPDATE knowledge_index SET note_id = 'windows', content = $2 "
+        "WHERE kb_id = $1 AND note_id = 'from-windows' RETURNING id) "
+        "UPDATE knowledge_chunks SET content = $2 FROM note WHERE note_row = note.id",
         vault.kb,
         windows,
     )

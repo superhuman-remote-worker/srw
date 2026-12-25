@@ -29,7 +29,6 @@ import base64
 import hashlib
 import json
 import logging
-import os
 import random
 import re
 import uuid
@@ -52,6 +51,7 @@ from orchestrator.services.kb_reindex import (
     note_fields,
     resolve_kb_repo,
 )
+from shared.runtime.services.knowledge_store import ANY_VERSION
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 
 logger = logging.getLogger(__name__)
@@ -73,51 +73,6 @@ _RESERVED_SLUGS = frozenset({"index", "log"})
 _STATUS_COMMITTED = "committed"
 _STATUS_SKIPPED = "skipped"
 _STATUS_FAILED = "failed"
-
-# Chunks a note may have and still be indexed inside the write request.
-# 64 = DEFAULT_MAX_EMBED_BATCH (src/tools/knowledge/chunker.py): at or under
-# it, embed_note_chunks sends exactly one embedding request, so the cap means
-# "index inline costs one round-trip" — the real boundary this guard exists
-# to hold. Measured against this repo's own 665-note OKF vault with the real
-# chunker: median 11 chunks, mean 16.2, p75 21, p90 36, p95 47, p99 80, max
-# 227 — so cap=64 defers only the pathological tail (17/665 notes, 2.6%; the
-# 127 KB curator dump that chunks to ~95) rather than the majority of writes
-# a lower cap deferred. Over it the note commits and the sweep indexes it.
-_INLINE_MAX_CHUNKS_DEFAULT = 64
-
-
-def _inline_max_chunks() -> int:
-    """The chunk cap from the environment, never a boot failure.
-
-    This runs at import. A typo in the Helm value (``"64 "``, ``"sixty-four"``,
-    an accidental quote) would otherwise raise ``ValueError`` during module
-    import and crash-loop the orchestrator — in the one module whose entire
-    premise is that an index failure never fails a write. A bad value costs
-    the deployment a tuned cap, which is a log line; it must not cost it a
-    boot.
-
-    Only an unparseable value falls back. A parseable but odd one (0, a
-    negative) is left alone on purpose: it is expressible, its effect is
-    "defer every write to the sweep", and overriding it here would take away
-    an operator's kill switch on inline indexing.
-    """
-    raw = os.getenv("KB_INLINE_INDEX_MAX_CHUNKS")
-    if raw is None or not str(raw).strip():
-        return _INLINE_MAX_CHUNKS_DEFAULT
-    try:
-        return int(str(raw).strip())
-    except (TypeError, ValueError):
-        logger.warning(
-            "kb-materialize: KB_INLINE_INDEX_MAX_CHUNKS=%r is not an integer "
-            "— falling back to %d",
-            raw,
-            _INLINE_MAX_CHUNKS_DEFAULT,
-        )
-        return _INLINE_MAX_CHUNKS_DEFAULT
-
-
-_INLINE_MAX_CHUNKS = _inline_max_chunks()
-
 
 # How often one call offers its commit to the forge. Gitea answers a commit that
 # lost the race for the branch with 500 even when the two touched different
@@ -915,46 +870,62 @@ def _is_canonical(result: dict[str, Any]) -> bool:
     )
 
 
+async def _read_newest(
+    *, postgres_db: Any, gitea_client: Any, project_id: str, path: str
+) -> Optional[Tuple[str, str]]:
+    """``(text, blob_sha)`` of a file on the branch now; None without one."""
+    resolved = await resolve_kb_repo(postgres_db, project_id)
+    if resolved is None:
+        return None
+    repo_client = await kb_client_for_repo(postgres_db, gitea_client, resolved)
+    exists, blob_sha = await _path_exists(
+        repo_client, resolved.repo, resolved.branch or "main", path
+    )
+    if not exists or not blob_sha:
+        return None
+    text = await _read_version(repo_client, resolved, path, blob_sha)
+    return None if text is None else (text, blob_sha)
+
+
+# How often a write looks again when somebody else stores the same note.
+_STORE_ATTEMPTS = 4
+
+
 async def _index_note_inline(
     *,
     postgres_db: Any,
+    gitea_client: Any,
     store: Any,
     embedding_service: Any,
     project_id: str,
-    slug: str,
     content: str,
     intent_id: Optional[str],
+    path: str,
+    previous_version: Any = ANY_VERSION,
     retrieval_messages: Optional[list[str]] = None,
     job_id: Optional[str] = None,
-    path: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Index a just-committed note so it is searchable when the write returns.
+    """Store a just-committed note, so it is found when the write returns.
 
-    Slice A. Without this the row is pathless and chunkless until the next
-    sweep, which is post-job or up to 900s away — so an agent could not read
-    back the note it had just written.
+    Its text, words and links, in one transaction; the vectors follow
+    (``kb_embedder``), so no embedding server can hold up a write. The answer's
+    ``embedding`` says where they are: ``ready``, ``pending``, or ``off`` when
+    the installation has no embedding model.
 
-    Deliberately narrow: one note, no deletes, no reconcile, and never a
-    watermark write. The blob SHA stamped here is the one we just committed,
-    so the next sweep's tree diff skips this note instead of re-embedding it.
+    The row may hold another version than the one this write replaced: an
+    outside push nobody has looked at yet, or the text of a writer who was
+    faster to commit and slower to store. Which of the two is newer only the
+    branch knows, so the file is read again and that text is stored.
 
-    ``retrieval_messages`` forwards straight to :func:`index_single_note`;
-    ``None`` leaves whatever is already stored alone (see that function and
-    ``KnowledgeStore.upsert_kb_note``).
-
-    ``job_id`` arrives as the request's string and becomes
-    ``knowledge_index.job_id`` (a UUID column), so it is parsed here, at the
-    boundary where strings stop. An unparseable one costs the note its
-    provenance, not its index: the commit has already happened and a note
-    nobody can find is far worse than one whose author is unknown.
+    ``embedding_service`` is only asked for its version stamp. ``job_id``
+    arrives as the request's string and becomes ``knowledge_index.job_id`` (a
+    UUID column); an unparseable one costs the note its provenance, not its
+    index: the commit has already happened and a note nobody can find is far
+    worse than one whose author is unknown.
 
     Never raises. Every failure degrades to "committed but not yet indexed",
-    which is exactly the state the sweep already knows how to heal.
-
-    ``path`` is where the commit landed (a nested note stays in its folder);
-    omitted, the flat ``knowledge/<slug>.md``.
+    which the next sweep heals.
     """
-    path = str(path or "").strip() or note_repo_path(slug)
     try:
         kb_id = uuid.UUID(str(project_id))
     except (TypeError, ValueError):
@@ -972,37 +943,37 @@ async def _index_note_inline(
                 job_id,
             )
 
-    blob_sha = _git_blob_sha(str(content).encode("utf-8"))
+    text, blob_sha = content, _git_blob_sha(content.encode("utf-8"))
+    expected = previous_version
     try:
-        embedding_stamp = embedding_version_for_service(embedding_service)
-        # Non-blocking: if the sweep owns this KB we defer rather than hold a
-        # request open behind a full-vault rebuild. The sweep will index the
-        # note in the pass that is already running.
-        async with store.try_reindex_lock(kb_id) as claimed:
-            if not claimed:
-                # The reason token is interpolated verbatim so an operator can
-                # grep the logs for the exact string the tool put in the
-                # transcript (`indexed=deferred:reindex-running`).
-                logger.info(
-                    "kb-materialize: %s committed but deferred:%s — KB %s "
-                    "index lock held (sweep or concurrent write)",
-                    path,
-                    "reindex-running",
-                    kb_id,
-                )
-                return {"indexed": False, "index_reason": "reindex-running"}
+        stamp = (
+            embedding_version_for_service(embedding_service)
+            if embedding_service is not None
+            else None
+        )
+        for _attempt in range(_STORE_ATTEMPTS):
             outcome = await index_single_note(
                 store=store,
-                embedding_service=embedding_service,
                 kb_id=kb_id,
                 path=path,
-                text=content,
+                text=text,
                 blob_sha=blob_sha,
-                embedding_stamp=embedding_stamp,
-                max_chunks=_INLINE_MAX_CHUNKS,
+                embedding_stamp=stamp,
+                expected=expected,
                 retrieval_messages=retrieval_messages,
                 job_id=writing_job,
             )
+            if outcome.status != "moved":
+                break
+            newest = await _read_newest(
+                postgres_db=postgres_db,
+                gitea_client=gitea_client,
+                project_id=project_id,
+                path=path,
+            )
+            if newest is None:
+                break
+            (text, blob_sha), expected = newest, outcome.blob_sha
     except Exception as e:  # noqa: BLE001 — non-fatal by contract
         logger.error(
             "kb-materialize: inline index of %s failed — deferred:%s: %r — "
@@ -1016,11 +987,9 @@ async def _index_note_inline(
 
     if outcome.status != "indexed":
         logger.warning(
-            "kb-materialize: %s committed but deferred:%s — not indexed "
-            "inline (%d chunks)",
+            "kb-materialize: %s committed but deferred:%s — not indexed inline",
             path,
             outcome.status,
-            outcome.chunks,
         )
         return {"indexed": False, "index_reason": outcome.status}
 
@@ -1035,7 +1004,11 @@ async def _index_note_inline(
                 intent_id,
                 e,
             )
-    return {"indexed": True, "index_reason": None}
+    if stamp is None:
+        embedding = "off"
+    else:
+        embedding = "ready" if outcome.embedded else "pending"
+    return {"indexed": True, "index_reason": None, "embedding": embedding}
 
 
 async def _materialize_note_canonical(
@@ -1174,10 +1147,8 @@ async def materialize_knowledge_note(
     canonical, so the searchable projection can never claim something git does
     not have.
 
-    ``store``/``embedding_service`` are optional so the service stays testable
-    without a vector DB, and so a deployment with no resolvable embedding
-    service degrades to the pre-Slice-A behaviour (commit now, sweep indexes
-    later) instead of failing the write.
+    ``store`` is optional so the service stays testable without a vector DB;
+    ``embedding_service`` because an installation may have no embedding model.
 
     ``retrieval_messages`` forwards to the inline index call (``None`` leaves
     any already-stored value alone) — see :func:`_index_note_inline`. So does
@@ -1199,6 +1170,7 @@ async def materialize_knowledge_note(
     return await _index_result(
         result,
         postgres_db=postgres_db,
+        gitea_client=gitea_client,
         store=store,
         embedding_service=embedding_service,
         project_id=project_id,
@@ -1213,6 +1185,7 @@ async def _index_result(
     result: dict[str, Any],
     *,
     postgres_db: Any,
+    gitea_client: Any,
     store: Any,
     embedding_service: Any,
     project_id: str,
@@ -1235,19 +1208,21 @@ async def _index_result(
     }
     if not _is_canonical(result):
         return {**result, "indexed": False, "index_reason": "not-canonical"}
-    if store is None or embedding_service is None or text is None:
+    if store is None or text is None:
         return {**result, "indexed": False, "index_reason": "no-indexer"}
     index_state = await _index_note_inline(
         postgres_db=postgres_db,
+        gitea_client=gitea_client,
         store=store,
         embedding_service=embedding_service,
         project_id=project_id,
-        slug=slug,
         content=text,
         retrieval_messages=retrieval_messages,
         job_id=job_id,
         intent_id=result.get("intent_id"),
-        path=result.get("path"),
+        path=str(result.get("path") or "") or note_repo_path(slug),
+        # An unchanged file is what the row should hold already.
+        previous_version=result.get("previous_version") or result.get("version"),
     )
     return {**result, **index_state}
 
@@ -1553,6 +1528,7 @@ async def materialize_knowledge_change(
     return await _index_result(
         result,
         postgres_db=postgres_db,
+        gitea_client=gitea_client,
         store=store,
         embedding_service=embedding_service,
         project_id=project_id,

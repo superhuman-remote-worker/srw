@@ -1075,7 +1075,8 @@ class TestMaterializeEndpointIndexesInline:
             )
 
         assert result["status"] == "committed"
-        assert captured["store"] is None
+        # The text is stored all the same; only the vectors are missing.
+        assert captured["store"] is not None
         assert captured["embedding_service"] is None
 
     @pytest.mark.asyncio
@@ -1114,5 +1115,6 @@ class TestMaterializeEndpointIndexesInline:
             )
 
         assert result["status"] == "committed"
-        assert captured["store"] is None
+        # The text is stored all the same; only the vectors are missing.
+        assert captured["store"] is not None
         assert captured["embedding_service"] is None

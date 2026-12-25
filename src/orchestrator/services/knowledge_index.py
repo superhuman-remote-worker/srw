@@ -35,20 +35,22 @@ class KnowledgeIndexDependencies:
     logger: Any
     tasks: KbDatasourceTaskRegistry
     inject_system_kb_embedding_profile: Callable[[dict[str, Any]], Awaitable[Any]]
+    #: Tells this application's ``kb_embedder`` that a note was stored.
+    wake_embedder: Callable[[], None] = lambda: None
 
 
 async def build_kb_embedding_service(
     *, dependencies: KnowledgeIndexDependencies
 ) -> Any | None:
-    """EmbeddingService for the KB reindexer, catalog-first (slice 3 PR3).
+    """EmbeddingService for the knowledge bases, catalog-first (slice 3 PR3).
 
     The orchestrator pod carries no EMBEDDING_* env (models_yaml_removal), so
     the credential comes from the same place dispatch gets it for agents: the
     admin-curated system embedding in the catalog
     (``resolve_default_for_capability`` + ``_inject_env_key_credentials``).
     Env-based construction is the fallback for dev/compose stacks that still
-    set EMBEDDING_*. Returns ``None`` when no usable key resolves — the caller
-    must skip reindexing (a keyless run could only write vectorless rows).
+    set EMBEDDING_*. Returns ``None`` when no usable key resolves: notes are
+    then stored without vectors and found by their words.
     """
     from shared.runtime.core.transport_resolution import served_model_from_env
     from shared.runtime.services.embedding_service import EmbeddingService
@@ -128,61 +130,15 @@ async def reindex_kb_datasource_now(
     force_full: bool = False,
     dependencies: KnowledgeIndexDependencies,
 ) -> dict[str, Any]:
-    """Resolve embeddings and run one credential-contained external rebuild."""
+    """Run one credential-contained rebuild of an external source."""
     from shared.runtime.services.knowledge_store import KnowledgeStore
 
     from orchestrator.services.kb_datasources import reindex_kb_datasource
-    from orchestrator.services.kb_reindex import kb_index_lock
 
     datasource_id = str(datasource["id"])
-    kb_id = UUID(datasource_id)
     store = KnowledgeStore(db=dependencies.vector_db, embedding_service=None)
     svc = await build_kb_embedding_service(dependencies=dependencies)
-    if svc is None:
-        indexed_commit: str | None = None
-        async with kb_index_lock(store, kb_id) as claimed:
-            if not claimed:
-                return {
-                    "status": "already-indexing",
-                    "indexed_commit": None,
-                    "full": False,
-                    "upserted": 0,
-                    "deleted": 0,
-                    "skipped": 0,
-                    "errors": 0,
-                }
-            if not await kb_datasource_is_active(
-                datasource_id, dependencies=dependencies
-            ):
-                return {
-                    "status": "source-deleted",
-                    "indexed_commit": None,
-                    "full": False,
-                    "upserted": 0,
-                    "deleted": 0,
-                    "skipped": 0,
-                    "errors": 0,
-                }
-            watermark = await store.get_watermark(kb_id)
-            indexed_commit = watermark.indexed_commit if watermark else None
-            await store.set_watermark_status(
-                kb_id,
-                "failed",
-                repo_name=f"datasource:{datasource_id}",
-                branch=datasource.get("default_branch") or None,
-                last_error="No embedding service is configured",
-            )
-        return {
-            "status": "no-embedding-service",
-            "indexed_commit": indexed_commit,
-            "full": False,
-            "upserted": 0,
-            "deleted": 0,
-            "skipped": 0,
-            "errors": 1,
-        }
-    store.embedding_service = svc
-    return await reindex_kb_datasource(
+    result = await reindex_kb_datasource(
         datasource,
         store=store,
         embedding_service=svc,
@@ -191,6 +147,8 @@ async def reindex_kb_datasource_now(
             datasource_id, dependencies=dependencies
         ),
     )
+    dependencies.wake_embedder()
+    return result
 
 
 async def run_scheduled_kb_datasource_reindex(
@@ -338,7 +296,7 @@ async def reindex_project_kb(
     when not supplied, builds the
     catalog-resolved embedding service, and runs the tree-diff reindex. Returns
     the reindex summary dict; ``status`` carries the honesty signal
-    (no-repo / no-embedding-service / up-to-date / completed / partial / ...).
+    (no-repo / up-to-date / completed / partial / ...).
     """
     from shared.runtime.services.knowledge_store import KnowledgeStore
 
@@ -355,14 +313,7 @@ async def reindex_project_kb(
             dependencies.store, dependencies.gitea_client, resolved
         )
     svc = await build_kb_embedding_service(dependencies=dependencies)
-    if svc is None:
-        dependencies.logger.warning(
-            "kb_reindex: no embedding service resolvable for project %s — "
-            "skipping (check the system embedding in Settings → Models)",
-            project_id,
-        )
-        return {"status": "no-embedding-service"}
-    store = KnowledgeStore(db=dependencies.vector_db, embedding_service=svc)
+    store = KnowledgeStore(db=dependencies.vector_db, embedding_service=None)
     result = await reindex_kb(
         gitea_client=repo_client,
         store=store,
@@ -372,6 +323,7 @@ async def reindex_project_kb(
         branch=branch or "main",
         force_full=force_full,
     )
+    dependencies.wake_embedder()
     if result.get("status") in {"completed", "up-to-date"}:
         # A successful rebuild is also the recovery path for a canonical Git
         # mutation whose direct projection failed.  The scheduled sweep

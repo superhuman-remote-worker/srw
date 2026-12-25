@@ -168,6 +168,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "officer_storage",
     "default_project_knowledge_backfill",
     "kb_reindex_sweeper",
+    "kb_embedder",
     "knowledge_graph_orphan_sweep",
     "project_deletion_sweep",
     "account_retirement_sweep",
@@ -991,30 +992,42 @@ async def start_background_tasks(
 
     # Slice-3 KB index freshness sweep: catch out-of-band vault edits (human
     # pushes, recovered partial reindexes) the post-merge trigger can't see.
-    # Leader-gated — two replicas replace-note-chunks'ing the same KB would
-    # interleave delete+insert batches. The store rides the vector pool; the
+    # Leader-gated: one replica compares. The store rides the vector pool; the
     # embedding service is catalog-re-resolved per tick inside the loop.
+    from shared.runtime.services.knowledge_store import KnowledgeStore
+
+    async def _kb_embedding_service() -> Any:
+        return await knowledge_index_operations.build_kb_embedding_service(
+            dependencies=projects_composition.knowledge_index_dependencies(resources)
+        )
+
     def _kb_sweeper_coro(ev: asyncio.Event):
         from orchestrator.services.kb_reindex import kb_reindex_sweeper_loop
-        from shared.runtime.services.knowledge_store import KnowledgeStore
 
         return kb_reindex_sweeper_loop(
             resources.postgres_db,
             KnowledgeStore(db=resources.vector_db, embedding_service=None),
             resources.gitea_client,
             ev,
-            embedding_service_factory=(
-                lambda: knowledge_index_operations.build_kb_embedding_service(
-                    dependencies=projects_composition.knowledge_index_dependencies(
-                        resources
-                    )
-                )
-            ),
+            embedding_service_factory=_kb_embedding_service,
+            on_stored=resources.kb_embedder.wake,
         )
 
     tasks.start_leader_gated(
         "kb_reindex_sweeper",
         _kb_sweeper_coro,
+    )
+
+    # Vectors for the notes that writes and sweeps store. Not leader-gated:
+    # every replica embeds what it stored at once, and the claims in the
+    # database keep two of them off the same note.
+    tasks.start(
+        "kb_embedder",
+        resources.kb_embedder.run(
+            KnowledgeStore(db=resources.vector_db, embedding_service=None),
+            resources.shutdown_event,
+            embedding_service_factory=_kb_embedding_service,
+        ),
     )
 
     # Removes the Neo4j knowledge of deleted projects that the project delete

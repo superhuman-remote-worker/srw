@@ -334,11 +334,12 @@ async def materialize_knowledge_note(
         materialize_knowledge_note as _materialize_note,
     )
 
-    # Slice A: hand the materialiser an indexer so the note is searchable when
-    # this call returns. Both legs are optional by design — a deployment with
-    # no resolvable embedding service commits the note and lets the sweep
-    # index it, which is exactly the pre-Slice-A behaviour.
-    store = None
+    # The note's text is stored with the write, whatever becomes of its vectors:
+    # an installation without an embedding model, or with a broken one, still
+    # reads, lists and finds its notes by their words.
+    from shared.runtime.services.knowledge_store import KnowledgeStore
+
+    store = KnowledgeStore(db=dependencies.vector_db, embedding_service=None)
     svc = None
     try:
         from orchestrator.services.knowledge_index import build_kb_embedding_service
@@ -346,34 +347,23 @@ async def materialize_knowledge_note(
         svc = await build_kb_embedding_service(
             dependencies=dependencies.knowledge_index
         )
-        if svc is not None:
-            from shared.runtime.services.knowledge_store import KnowledgeStore
-
-            store = KnowledgeStore(db=dependencies.vector_db, embedding_service=svc)
-        else:
-            # INFO, not WARNING: a deployment with no system embedding is a
-            # valid degraded configuration, not a fault. But it silently
-            # disables inline indexing for EVERY write in the deployment, so
-            # it needs one log line an operator can find — without it the
-            # only evidence is `indexed=deferred:no-indexer` in a transcript.
+        if svc is None:
             dependencies.logger.info(
                 "kb-materialize: no embedding service resolvable for project "
-                "%s — the note will commit and be indexed by the next sweep "
+                "%s — the note is found by its words only "
                 "(check the system embedding in Settings → Models)",
                 project_id,
             )
     except Exception:
         dependencies.logger.warning(
-            "kb-materialize: no inline indexer for project %s — the note will "
-            "commit and be indexed by the next sweep",
+            "kb-materialize: no embedding version for project %s — the note is "
+            "found by its words until it is embedded",
             project_id,
             exc_info=True,
         )
-        store = None
-        svc = None
 
     if body.change is not None:
-        return await materialize_knowledge_change(
+        result = await materialize_knowledge_change(
             postgres_db=dependencies.store,
             gitea_client=dependencies.gitea_client,
             project_id=project_id,
@@ -386,7 +376,9 @@ async def materialize_knowledge_note(
             embedding_service=svc,
             retrieval_messages=body.retrieval_messages,
         )
-    return await _materialize_note(
+        dependencies.knowledge_index.wake_embedder()
+        return result
+    result = await _materialize_note(
         postgres_db=dependencies.store,
         gitea_client=dependencies.gitea_client,
         project_id=project_id,
@@ -399,6 +391,8 @@ async def materialize_knowledge_note(
         expected_blob_sha=body.expected_blob_sha,
         mode=body.mode,
     )
+    dependencies.knowledge_index.wake_embedder()
+    return result
 
 
 async def record_knowledge_projection(

@@ -44,7 +44,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from shared.backlog_tags import strip_machine_tags
 from shared.runtime.core.context_entries import (
@@ -121,6 +121,28 @@ KB_TTL_DEFAULT: Optional[int] = None
 #: alone. ``derived_type`` is what the tag or folder of such a file names. Never
 #: use this expression to decide what is work or what expires.
 SHOWN_NOTE_TYPE_SQL = "COALESCE(derived_type, note_type)"
+
+
+#: For a write that does not mind which version it replaces.
+ANY_VERSION: Any = object()
+
+#: A note whose text is stored and whose vectors are not, in SQL.
+_NEEDS_VECTORS = (
+    "path IS NOT NULL AND blob_sha IS NOT NULL AND embedding_version IS NULL"
+)
+
+
+@dataclass(frozen=True)
+class StoredNote:
+    """What :meth:`KnowledgeStore.store_note_text` did.
+
+    ``blob_sha`` is the version the row holds now: the caller's, or the other
+    one that kept it from storing. ``embedded`` says that no vector is missing.
+    """
+
+    stored: bool
+    blob_sha: str
+    embedded: bool = False
 
 
 def json_object(value: Any) -> Optional[Dict[str, Any]]:
@@ -1259,77 +1281,6 @@ class KnowledgeStore:
         )
         return {r["path"]: r["blob_sha"] for r in rows}
 
-    async def clear_note_stamps(
-        self,
-        kb_id: uuid.UUID,
-        *,
-        embedding_version: Optional[str] = None,
-        batch_size: int = 200,
-    ) -> int:
-        """Drop note ``blob_sha`` stamps so a rebuild becomes resumable.
-
-        A full rebuild used to exist only as ``plan_reindex(full=True)`` — a
-        per-run instruction that had to survive to completion, because the fact
-        driving it (the watermark's ``pipeline_version``) is written on success
-        alone. Any interruption left that fact unrecorded, so the next run
-        re-derived ``full=True`` and re-embedded the notes the dead run had
-        already finished: a 2635-note vault restarted from note zero after every
-        orchestrator rollout.
-
-        Recording the invalidation on the rows instead makes it durable. An
-        unstamped note stays in every subsequent diff until it is individually
-        re-embedded and re-stamped, so a rebuild resumes exactly where it
-        stopped — the per-row self-heal :func:`plan_reindex` was built around.
-
-        Chunks are deliberately left in place: :meth:`replace_note_chunks` swaps
-        them one note at a time, so search keeps serving the previous index for
-        the duration of the rebuild rather than going dark.
-
-        **Batched deliberately.** ``knowledge_index`` carries an HNSW index over
-        the note centroid plus two GIN indexes, so each row touched costs an
-        index insert on every one of them — measured at ~9ms/row on dev. As a
-        single statement over a large KB that runs past the pool's 60s
-        ``command_timeout``, and asyncpg cancels it with an *empty-message*
-        ``asyncio.TimeoutError`` (Postgres side: ``canceling statement due to
-        user request``). That is exactly how the first version of this shipped
-        and silently fell back in production, so keep the batching. Each batch
-        is its own statement, which also makes a half-finished invalidation
-        harmless — the next run simply continues it.
-
-        ``embedding_version`` narrows the sweep to rows stamped by a *different*
-        embedding version. That is the form to use when nothing is known to be
-        stale: it normally matches zero rows and costs one cheap statement,
-        while still catching a KB whose embedding model moved under it.
-
-        Returns the number of stamps cleared.
-        """
-        total = 0
-        while True:
-            rows = await self.db.fetch(
-                """
-                UPDATE knowledge_index
-                   SET blob_sha = NULL
-                 WHERE id IN (
-                       SELECT id
-                         FROM knowledge_index
-                        WHERE kb_id = $1
-                          AND blob_sha IS NOT NULL
-                          AND ($2::text IS NULL
-                               OR embedding_version IS DISTINCT FROM $2::text)
-                        LIMIT $3
-                 )
-                RETURNING id
-                """,
-                kb_id,
-                embedding_version,
-                batch_size,
-            )
-            total += len(rows)
-            # A short batch means the predicate is exhausted — every row this
-            # statement touched no longer matches it.
-            if len(rows) < batch_size:
-                return total
-
     async def adopt_legacy_row(
         self,
         kb_id: uuid.UUID,
@@ -1337,6 +1288,7 @@ class KnowledgeStore:
         path: str,
         *,
         movable_paths: Optional[List[str]] = None,
+        conn: Any = None,
     ) -> Optional[uuid.UUID]:
         """Claim a pre-slice-3 row or move a stable note id to its new path.
 
@@ -1360,7 +1312,7 @@ class KnowledgeStore:
         Returns the adopted/moved row id, or ``None`` when no row was eligible.
         """
         movable_paths = movable_paths or []
-        return await self.db.fetchval(
+        return await (conn or self.db).fetchval(
             """
             UPDATE knowledge_index AS note
             SET kb_id = $1, path = $3
@@ -1444,6 +1396,7 @@ class KnowledgeStore:
         description: Optional[str] = None,
         derived_type: Optional[str] = None,
         properties: Optional[Dict[str, Any]] = None,
+        conn: Any = None,
     ) -> uuid.UUID:
         """Upsert a note-level row keyed by ``(kb_id, path)``.
 
@@ -1454,9 +1407,7 @@ class KnowledgeStore:
         queries, and it is separate from the chunk-level arm ``kb_search`` uses.
         Without it here, a vault seeded by pushing files indexes fine and stays
         invisible to note-level search — the agent finds it, a human browsing the
-        cockpit does not. The reindexer passes ``blob_sha`` /
-        ``embedding_version`` as None and stamps them via
-        :meth:`stamp_note_indexed` only after the chunk write succeeds; the row
+        cockpit does not. It is one step of :meth:`store_note_text`; the row
         also carries ``project_id = kb_id`` so legacy project-scoped queries keep
         working through the transition. ``priority`` is the backlog rank parsed
         by ``note_fields`` from frontmatter (0=high/1=normal/2=low) — this is
@@ -1554,7 +1505,7 @@ class KnowledgeStore:
         # Postgres's fallback type for an all-unknown COALESCE is scalar
         # ``text``, not ``text[]`` (this mock-based suite cannot catch that
         # mistake — it never executes real SQL).
-        return await self.db.fetchval(
+        return await (conn or self.db).fetchval(
             """
             INSERT INTO knowledge_index
                 (kb_id, project_id, note_id, path, title, note_type, content,
@@ -1587,7 +1538,8 @@ class KnowledgeStore:
                 ready_at = COALESCE($22, knowledge_index.ready_at),
                 description = $23,
                 derived_type = $24,
-                properties = EXCLUDED.properties
+                properties = EXCLUDED.properties,
+                embed_attempts = NULL, embed_after = NULL, embed_error = NULL
             RETURNING id
             """,
             kb_id,
@@ -1677,113 +1629,359 @@ class KnowledgeStore:
             kb_id,
         )
 
-    async def stamp_note_indexed(
+    async def store_note_text(
         self,
-        note_row: uuid.UUID,
-        blob_sha: str,
-        embedding_version: str,
-        centroid: Optional[List[float]] = None,
-    ) -> None:
-        """Mark a note's chunks as durably written (PR3.1).
-
-        ``blob_sha``/``embedding_version`` on the note row mean "the chunk set for
-        this git blob is fully persisted" — so the reindexer upserts the note
-        UNSTAMPED, writes chunks, then stamps. A chunk-write failure leaves
-        ``blob_sha`` NULL and the next tree-diff retries the note (a stamped-but-
-        chunkless note would read as up-to-date forever — the live 2026-07-05
-        zero-chunks gap).
-
-        ``centroid`` (PR4d) is the note's whole-note vector — the mean of its
-        chunk embeddings — written back to the ``embedding`` column *in the same
-        UPDATE* so it lands atomically with the stamp (no stamped-without-centroid
-        window). It re-arms ``find_near_duplicate_pairs``, which the chunk cutover
-        left blind (the note row's ``embedding`` had gone NULL). Omitted for a
-        chunkless note, in which case the embedding column is left untouched.
-        """
-        if centroid is not None:
-            await self.db.execute(
-                """
-                UPDATE knowledge_index
-                SET blob_sha = $2, embedding_version = $3, embedding = $4
-                WHERE id = $1
-                """,
-                note_row,
-                blob_sha,
-                embedding_version,
-                self._prepare_embedding(centroid),
-            )
-        else:
-            await self.db.execute(
-                """
-                UPDATE knowledge_index
-                SET blob_sha = $2, embedding_version = $3
-                WHERE id = $1
-                """,
-                note_row,
-                blob_sha,
-                embedding_version,
-            )
-
-    async def replace_note_chunks(
-        self,
-        note_row: uuid.UUID,
+        *,
         kb_id: uuid.UUID,
-        chunks: List[Dict[str, Any]],
-        embedding_version: str,
-    ) -> int:
-        """Replace a note's chunk rows wholesale — delete all, insert the new set.
+        path: str,
+        fields: Dict[str, Any],
+        body: str,
+        blob_sha: str,
+        chunks: Sequence[Any],
+        links: List[str],
+        embedding_version: Optional[str],
+        expected: Any = ANY_VERSION,
+        movable_paths: Optional[List[str]] = None,
+        retrieval_messages: Optional[List[str]] = None,
+        job_id: Optional[uuid.UUID] = None,
+        keep_vectors: bool = True,
+    ) -> StoredNote:
+        """Store everything about one note that needs no embedding server.
 
-        Called by the reindexer right after :meth:`upsert_kb_note`; the delete keeps
-        chunk_ix contiguous when a note shrinks. One transaction: a failing insert
-        leaves the note's old chunks in place. Each chunk is a dict with
-        ``chunk_ix``, ``content``, ``embedding`` (and optional ``heading_path``);
-        ``search_doc`` is computed at write time so the sparse arm needs no trigger.
-        Returns the number of chunks written.
+        Row, chunks and links in one transaction, so a reader sees the old
+        note or the new one. The note can be read, listed and found by its
+        words afterwards; :class:`orchestrator.services.kb_embedder.KbEmbedder`
+        adds the vectors.
+
+        ``blob_sha`` names the file the text is from. ``expected`` is the one
+        the caller believes the row holds (None: no row): when it holds
+        another, somebody stored a text since that the caller does not know,
+        and nothing is written (``stored`` False, ``blob_sha`` the row's).
+
+        A chunk keeps its vector while the text that was embedded for it is
+        the same, so an edit costs one or two embeddings, not the note's. New
+        chunks carry ``embedding_version`` without a vector: the search
+        functions filter by it, and it is what lets the words be found.
+        ``keep_vectors=False`` drops all of them.
         """
-        rows = [
-            (
-                note_row,
+        async with self.db.acquire() as conn, conn.transaction():
+            held = await conn.fetchrow(
+                "SELECT blob_sha FROM knowledge_index "
+                "WHERE kb_id = $1 AND path = $2 FOR UPDATE",
                 kb_id,
-                ch["chunk_ix"],
-                ch.get("heading_path"),
-                ch["content"],
-                self._prepare_embedding(ch["embedding"]),
-                embedding_version,
+                path,
             )
-            for ch in chunks
-        ]
-        async with self.db.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    "DELETE FROM knowledge_chunks WHERE note_row = $1",
-                    note_row,
+            held_sha = held["blob_sha"] if held else None
+            if (
+                expected is not ANY_VERSION
+                and held_sha is not None
+                and held_sha not in (expected, blob_sha)
+            ):
+                return StoredNote(stored=False, blob_sha=held_sha)
+            await self.adopt_legacy_row(
+                kb_id, fields["note_id"], path, movable_paths=movable_paths, conn=conn
+            )
+            before = await conn.fetchrow(
+                "SELECT id, title, note_type, tags FROM knowledge_index "
+                "WHERE kb_id = $1 AND path = $2 FOR UPDATE",
+                kb_id,
+                path,
+            )
+            old_chunks = []
+            if before is not None:
+                old_chunks = await conn.fetch(
+                    "SELECT id, chunk_ix, heading_path, content, "
+                    "embedding IS NOT NULL AND embedding_version = $2 AS embedded "
+                    "FROM knowledge_chunks WHERE note_row = $1 ORDER BY chunk_ix",
+                    before["id"],
+                    embedding_version,
                 )
+            # Title, type and tags stand in the embedded text of every chunk.
+            same_note = before is not None and (
+                before["title"],
+                before["note_type"],
+                list(before["tags"] or []),
+            ) == (fields["title"], fields["note_type"], list(fields["tags"]))
+            reusable: Dict[Tuple[Optional[str], str], List[Any]] = {}
+            if same_note and keep_vectors:
+                for chunk in old_chunks:
+                    if chunk["embedded"]:
+                        key = (chunk["heading_path"], chunk["content"])
+                        reusable.setdefault(key, []).append(chunk)
+            kept: List[Tuple[uuid.UUID, int, int]] = []
+            added = []
+            for chunk in chunks:
+                same = reusable.get((chunk.heading_path, chunk.content))
+                if same:
+                    old = same.pop(0)
+                    kept.append((old["id"], old["chunk_ix"], chunk.chunk_ix))
+                else:
+                    added.append(chunk)
+            embedded = embedding_version is not None and not added
+
+            note_row = await self.upsert_kb_note(
+                kb_id=kb_id,
+                note_id=fields["note_id"],
+                path=path,
+                title=fields["title"],
+                note_type=fields["note_type"],
+                content=body,
+                blob_sha=blob_sha,
+                embedding_version=embedding_version if embedded else None,
+                status=fields["status"],
+                confidence=fields["confidence"],
+                tags=fields["tags"],
+                keywords=fields["keywords"],
+                retrieval_messages=retrieval_messages,
+                superseded_by=fields["superseded_by"],
+                job_id=job_id,
+                priority=fields["priority"],
+                created_at=fields["created_at"],
+                modified_at=fields["modified_at"],
+                ready_at=fields["ready_at"],
+                description=fields["description"],
+                derived_type=fields["derived_type"],
+                properties=fields["properties"],
+                conn=conn,
+            )
+            keep_ids = [row_id for row_id, _, _ in kept]
+            if len(keep_ids) < len(old_chunks):
+                await conn.execute(
+                    "DELETE FROM knowledge_chunks "
+                    "WHERE note_row = $1 AND NOT (id = ANY($2::uuid[]))",
+                    note_row,
+                    keep_ids,
+                )
+            moved = [(row_id, new) for row_id, old, new in kept if old != new]
+            if moved:
+                # Out of the way first: (note_row, chunk_ix) is unique.
+                await conn.execute(
+                    "UPDATE knowledge_chunks SET chunk_ix = -1 - chunk_ix "
+                    "WHERE id = ANY($1::uuid[])",
+                    [row_id for row_id, _ in moved],
+                )
+                await conn.execute(
+                    "UPDATE knowledge_chunks AS c SET chunk_ix = v.chunk_ix "
+                    "FROM unnest($1::uuid[], $2::int[]) AS v(id, chunk_ix) "
+                    "WHERE c.id = v.id",
+                    [row_id for row_id, _ in moved],
+                    [new for _, new in moved],
+                )
+            if added:
                 await conn.executemany(
                     """
                     INSERT INTO knowledge_chunks
                         (note_row, kb_id, chunk_ix, heading_path, content,
-                         embedding, search_doc, embedding_version)
-                    VALUES ($1, $2, $3, $4, $5, $6, to_tsvector('english', $5), $7)
+                         search_doc, embedding_version)
+                    VALUES ($1, $2, $3, $4, $5, to_tsvector('english', $5), $6)
                     """,
-                    rows,
+                    [
+                        (
+                            note_row,
+                            kb_id,
+                            chunk.chunk_ix,
+                            chunk.heading_path,
+                            chunk.content,
+                            embedding_version,
+                        )
+                        for chunk in added
+                    ],
                 )
-        return len(rows)
+            elif len(keep_ids) < len(old_chunks):
+                await self._store_centroid(conn, note_row)
+            await self.replace_note_links(
+                source_note_row=note_row,
+                kb_id=kb_id,
+                source_id=fields["note_id"],
+                targets=links,
+                conn=conn,
+            )
+        return StoredNote(stored=True, blob_sha=blob_sha, embedded=embedded)
 
-    async def delete_kb_note(self, kb_id: uuid.UUID, path: str) -> bool:
+    @staticmethod
+    async def _store_centroid(conn: Any, note_row: uuid.UUID) -> None:
+        """The note's own vector, the mean of its chunks': what the search for
+        near duplicates compares. A note without text has none."""
+        await conn.execute(
+            "UPDATE knowledge_index SET embedding = "
+            "(SELECT AVG(embedding) FROM knowledge_chunks WHERE note_row = $1) "
+            "WHERE id = $1",
+            note_row,
+        )
+
+    async def has_notes_to_embed(self) -> bool:
+        """Whether some note waits for its vectors and is due."""
+        return bool(
+            await self.db.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM knowledge_index "
+                f"WHERE {_NEEDS_VECTORS} AND COALESCE(embed_after, NOW()) <= NOW())"
+            )
+        )
+
+    async def claim_notes_to_embed(
+        self, *, limit: int, claim_seconds: float
+    ) -> List[Dict[str, Any]]:
+        """Take notes that are due; nobody else gets them for ``claim_seconds``."""
+        rows = await self.db.fetch(
+            f"""
+            WITH due AS (
+                SELECT id FROM knowledge_index
+                 WHERE {_NEEDS_VECTORS} AND COALESCE(embed_after, NOW()) <= NOW()
+                 ORDER BY embed_after NULLS FIRST, indexed_at
+                 LIMIT $1
+                 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE knowledge_index AS ki
+               SET embed_attempts = COALESCE(embed_attempts, 0) + 1,
+                   embed_after = NOW() + make_interval(secs => $2)
+              FROM due
+             WHERE ki.id = due.id
+            RETURNING ki.id, ki.kb_id, ki.path, ki.blob_sha, ki.title,
+                      ki.note_type, ki.tags, ki.embed_attempts
+            """,
+            limit,
+            float(claim_seconds),
+        )
+        return [dict(row) for row in rows]
+
+    async def list_chunks_to_embed(
+        self, note_row: uuid.UUID, embedding_version: str
+    ) -> List[Dict[str, Any]]:
+        """The chunks of a note without a vector of this embedding version."""
+        rows = await self.db.fetch(
+            "SELECT id, heading_path, content FROM knowledge_chunks "
+            "WHERE note_row = $1 AND (embedding IS NULL "
+            "OR embedding_version IS DISTINCT FROM $2) ORDER BY chunk_ix",
+            note_row,
+            embedding_version,
+        )
+        return [dict(row) for row in rows]
+
+    async def store_chunk_vectors(
+        self,
+        note_row: uuid.UUID,
+        blob_sha: str,
+        embedding_version: str,
+        vectors: List[Tuple[uuid.UUID, List[float]]],
+    ) -> bool:
+        """Store vectors made from the text of ``blob_sha``.
+
+        False, and nothing stored, when the note has another text by now.
+        """
+        async with self.db.acquire() as conn, conn.transaction():
+            if not await self._holds(conn, note_row, blob_sha):
+                return False
+            await conn.executemany(
+                "UPDATE knowledge_chunks SET embedding = $2, embedding_version = $3 "
+                "WHERE id = $1",
+                [
+                    (chunk, self._prepare_embedding(vector), embedding_version)
+                    for chunk, vector in vectors
+                ],
+            )
+        return True
+
+    async def finish_note_embedding(
+        self, note_row: uuid.UUID, blob_sha: str, embedding_version: str
+    ) -> bool:
+        """Say that every chunk of this text has its vector."""
+        async with self.db.acquire() as conn, conn.transaction():
+            if not await self._holds(conn, note_row, blob_sha):
+                return False
+            await conn.execute(
+                "UPDATE knowledge_index SET embedding_version = $2, "
+                "embed_attempts = NULL, embed_after = NULL, embed_error = NULL "
+                "WHERE id = $1",
+                note_row,
+                embedding_version,
+            )
+            await self._store_centroid(conn, note_row)
+        return True
+
+    @staticmethod
+    async def _holds(conn: Any, note_row: uuid.UUID, blob_sha: str) -> bool:
+        return blob_sha == await conn.fetchval(
+            "SELECT blob_sha FROM knowledge_index WHERE id = $1 FOR UPDATE", note_row
+        )
+
+    async def defer_note_embedding(
+        self, note_row: uuid.UUID, blob_sha: str, seconds: float, reason: str
+    ) -> None:
+        """Try this text again later, and keep why it failed."""
+        await self.db.execute(
+            "UPDATE knowledge_index SET embed_error = $4, "
+            "embed_after = NOW() + make_interval(secs => $3) "
+            "WHERE id = $1 AND blob_sha = $2",
+            note_row,
+            blob_sha,
+            float(seconds),
+            reason,
+        )
+
+    async def release_notes_to_embed(self, note_rows: List[uuid.UUID]) -> None:
+        """Give claimed notes back untried."""
+        if note_rows:
+            await self.db.execute(
+                "UPDATE knowledge_index SET embed_after = NULL, "
+                "embed_attempts = GREATEST(COALESCE(embed_attempts, 0) - 1, 0) "
+                "WHERE id = ANY($1::uuid[])",
+                note_rows,
+            )
+
+    async def mark_notes_for_embedding(
+        self, kb_id: uuid.UUID, embedding_version: str, *, batch_size: int = 200
+    ) -> int:
+        """Have the notes embedded again that another model embedded.
+
+        Their old vectors stay until the new ones are there. In batches:
+        ``knowledge_index`` carries an HNSW and several GIN indexes, about 9 ms
+        a row on dev, so one statement over a large KB runs past the pool's
+        command timeout and is cancelled with an empty error message.
+        """
+        total = 0
+        while True:
+            rows = await self.db.fetch(
+                """
+                UPDATE knowledge_index
+                   SET embedding_version = NULL, embed_attempts = NULL,
+                       embed_after = NULL, embed_error = NULL
+                 WHERE id IN (
+                       SELECT id FROM knowledge_index
+                        WHERE kb_id = $1 AND path IS NOT NULL
+                          AND embedding_version <> $2
+                        LIMIT $3
+                 )
+                RETURNING id
+                """,
+                kb_id,
+                embedding_version,
+                batch_size,
+            )
+            total += len(rows)
+            if len(rows) < batch_size:
+                return total
+
+    async def delete_kb_note(
+        self, kb_id: uuid.UUID, path: str, *, expected: Any = ANY_VERSION
+    ) -> bool:
         """Remove a note by ``(kb_id, path)``; its chunks cascade away.
 
         The reindexer calls this for notes that vanished from the git tree. The
         ``ON DELETE CASCADE`` on ``knowledge_chunks.note_row`` reaps the chunk rows.
-        Returns True if a row was deleted.
+        With ``expected`` only a row that still holds that version goes; one
+        that was written since stays. Returns True if a row was deleted.
         """
+        guard, args = "", [kb_id, path]
+        if expected is not ANY_VERSION:
+            guard = "AND blob_sha IS NOT DISTINCT FROM $3"
+            args.append(expected)
         result = await self.db.fetchval(
-            """
+            f"""
             DELETE FROM knowledge_index
-            WHERE kb_id = $1 AND path = $2
+            WHERE kb_id = $1 AND path = $2 {guard}
             RETURNING id
             """,
-            kb_id,
-            path,
+            *args,
         )
         return result is not None
 
@@ -1848,6 +2046,7 @@ class KnowledgeStore:
         source_id: str,
         targets: List[str],
         rel_type: str = "references",
+        conn: Any = None,
     ) -> int:
         """Replace a note's outbound link edges wholesale (slice-3 PR4c).
 
@@ -1885,20 +2084,26 @@ class KnowledgeStore:
                 continue
             seen.add(target)
             rows.append((source_note_row, kb_id, source_id, target, rel_type))
-        async with self.db.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    "DELETE FROM knowledge_links WHERE source_note_row = $1",
-                    source_note_row,
-                )
-                await conn.executemany(
-                    """
-                    INSERT INTO knowledge_links
-                        (source_note_row, kb_id, source_id, target_id, rel_type)
-                    VALUES ($1, $2, $3, $4, $5)
-                    """,
-                    rows,
-                )
+
+        async def write(active: Any) -> None:
+            await active.execute(
+                "DELETE FROM knowledge_links WHERE source_note_row = $1",
+                source_note_row,
+            )
+            await active.executemany(
+                """
+                INSERT INTO knowledge_links
+                    (source_note_row, kb_id, source_id, target_id, rel_type)
+                VALUES ($1, $2, $3, $4, $5)
+                """,
+                rows,
+            )
+
+        if conn is not None:
+            await write(conn)
+        else:
+            async with self.db.acquire() as own, own.transaction():
+                await write(own)
         return len(rows)
 
     async def walk_related_notes(
@@ -2296,15 +2501,11 @@ class KnowledgeStore:
         return None
 
     async def note_is_indexed(self, kb_id: uuid.UUID, note_id: str) -> bool:
-        """Whether this note's chunks are durable — i.e. it is searchable.
+        """Whether this note's text is stored: it can be read and found by words.
 
-        Reads the stamp, not the row. ``embedding_version`` is written **last**,
-        after the chunk rows land (``index_single_note``), so a non-NULL stamp
-        is the index's own promise that the note can be found; a row with a NULL
-        stamp is precisely the deferred state a write reports as
-        ``indexed=deferred:<reason>``. Distinguishing the two is the whole point
-        — "the note exists" and "the note is findable" are different questions,
-        and only this one answers the second.
+        A row from before the write stored the text itself (or one a full
+        rebuild has not reached) has no ``blob_sha``. Whether the note is found
+        by meaning too is another question (``embedding_version``).
 
         Files-canonical like :meth:`get_note_by_slug`: a pathless ghost row from
         the DELETE dual-write gap is not an indexed note. Returns False for an
@@ -2312,7 +2513,7 @@ class KnowledgeStore:
         """
         row = await self.db.fetchrow(
             """
-            SELECT embedding_version IS NOT NULL AS indexed
+            SELECT blob_sha IS NOT NULL AS indexed
             FROM knowledge_index
             WHERE kb_id = $1 AND note_id = $2 AND path IS NOT NULL
             LIMIT 1

@@ -1759,21 +1759,8 @@ class TestKnowledgeMutationEndpoint:
 # next 900s sweep.
 
 import asyncio  # noqa: E402
-from contextlib import asynccontextmanager  # noqa: E402
 
 from orchestrator.services.kb_reindex import NoteIndexOutcome  # noqa: E402
-
-
-def _indexing_store(*, lock_claimed: bool = True) -> MagicMock:
-    """A store whose only job is to lend (or refuse) the per-KB reindex lock."""
-    store = MagicMock()
-
-    @asynccontextmanager
-    async def _lock(_kb_id):
-        yield lock_claimed
-
-    store.try_reindex_lock = _lock
-    return store
 
 
 class TestInlineIndexOnMaterialize:
@@ -1799,7 +1786,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1810,7 +1797,8 @@ class TestInlineIndexOnMaterialize:
         assert indexed["path"] == PATH
         assert indexed["kb_id"] == uuid.UUID(PROJECT)
         assert indexed["blob_sha"] == _blob_sha(BODY)
-        assert indexed["max_chunks"] is not None
+        # A new note: the row must not hold another text.
+        assert indexed["expected"] is None or indexed["expected"] == _blob_sha(BODY)
         db.finish_knowledge_projection.assert_awaited_once()
 
     def test_the_writing_job_reaches_the_indexed_row(self):
@@ -1841,7 +1829,7 @@ class TestInlineIndexOnMaterialize:
                     slug=SLUG,
                     content=BODY,
                     job_id=job,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1872,7 +1860,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1903,7 +1891,7 @@ class TestInlineIndexOnMaterialize:
                     slug=SLUG,
                     content=BODY,
                     job_id="not-a-uuid",
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1926,39 +1914,36 @@ class TestInlineIndexOnMaterialize:
         assert result["indexed"] is False
         assert result["index_reason"] == "no-indexer"
 
-    def test_a_held_reindex_lock_defers_instead_of_blocking(self, caplog):
-        gitea = _make_gitea(change_results=[True])
-        caplog.set_level(logging.INFO)
+    @pytest.mark.parametrize(
+        ("service", "embedded", "embedding"),
+        [
+            (AsyncMock(), False, "pending"),
+            (AsyncMock(), True, "ready"),
+            (None, False, "off"),
+        ],
+    )
+    def test_the_answer_says_where_the_vectors_are(self, service, embedded, embedding):
+        outcome = NoteIndexOutcome(status="indexed", note_id=SLUG, embedded=embedded)
         with (
             _patch_resolve(_ref()),
             patch(
                 "orchestrator.services.kb_materialize.index_single_note",
-                AsyncMock(
-                    side_effect=AssertionError("must not index under a held lock")
-                ),
-            ),
+                AsyncMock(return_value=outcome),
+            ) as index,
         ):
             result = asyncio.run(
                 materialize_knowledge_note(
                     postgres_db=_ledger_db(),
-                    gitea_client=gitea,
+                    gitea_client=_make_gitea(),
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(lock_claimed=False),
-                    embedding_service=AsyncMock(),
+                    store=MagicMock(),
+                    embedding_service=service,
                 )
             )
-        assert result["status"] == "committed"
-        assert result["indexed"] is False
-        assert result["index_reason"] == "reindex-running"
-        # The refusal must not be silent (review finding): the note is
-        # canonical but unsearchable until the sweep heals it, and the holder
-        # may be a concurrent inline write to this same project, not only the
-        # sweep — the message must not blame the sweep alone.
-        assert PATH in caplog.text
-        assert "index lock held" in caplog.text
-        assert "sweep or concurrent write" in caplog.text
+        assert (result["indexed"], result["embedding"]) == (True, embedding)
+        assert (index.await_args.kwargs["embedding_stamp"] is None) is (service is None)
 
     def test_an_index_failure_leaves_the_note_canonical_and_deferred(self):
         db = _ledger_db()
@@ -1967,7 +1952,7 @@ class TestInlineIndexOnMaterialize:
             _patch_resolve(_ref()),
             patch(
                 "orchestrator.services.kb_materialize.index_single_note",
-                AsyncMock(side_effect=RuntimeError("embedding backend down")),
+                AsyncMock(side_effect=RuntimeError("vector database down")),
             ),
         ):
             result = asyncio.run(
@@ -1977,7 +1962,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -2003,7 +1988,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=_indexing_store(),
+                    store=MagicMock(),
                     embedding_service=AsyncMock(),
                 )
             )

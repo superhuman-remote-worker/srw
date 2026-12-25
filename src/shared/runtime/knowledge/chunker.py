@@ -1,10 +1,8 @@
 """OKF KB chunker + embed pipeline — pure structural chunking (slice 3, PR2).
 
-No DB: a heading-aware structural chunker, a breadcrumb embed-text builder, an
-``embedding_version`` stamp, and the async embed pipeline that wires the bulk
-``embed_batch`` into the chunk shape ``KnowledgeStore.replace_note_chunks``
-(slice 3 PR1) consumes. The reindexer (PR3) parses a changed note with
-``gardener.parse_note_md`` and feeds the body here.
+No DB: a heading-aware structural chunker, a breadcrumb embed-text builder and an
+``embedding_version`` stamp. ``KnowledgeStore.store_note_text`` stores the
+chunks with a note's text; the orchestrator's ``kb_embedder`` embeds them.
 
 Design: knowledge-base/knowledge/features/okf_knowledge_base.md §5.1.
 
@@ -17,12 +15,11 @@ big to fit and must be cut mid-section; clean heading boundaries need none.
 
 from __future__ import annotations
 
-import asyncio
 import math
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from shared.runtime.core.chunk_planner import count_text_tokens
 
@@ -277,75 +274,3 @@ def embedding_version_for_service(
         chunker_version,
         fingerprint,
     )
-
-
-def note_centroid(embeddings: List[List[float]]) -> Optional[List[float]]:
-    """Mean of a note's chunk embeddings — its whole-note vector (PR4d).
-
-    After the chunk cutover the note row's ``embedding`` is NULL (vectors live on
-    ``knowledge_chunks``), so ``find_near_duplicate_pairs`` went blind. The
-    reindexer averages the chunks it just embedded and stores the centroid back on
-    the note row, restoring the note-vs-note near-duplicate self-join with a
-    whole-note ("should a gardener merge these?") semantic. Cosine (pgvector
-    ``<=>``) normalises magnitude, so a plain mean is a sound centroid. Returns
-    ``None`` for a chunkless (empty-body) note — it simply doesn't participate.
-    """
-    if not embeddings:
-        return None
-    n = len(embeddings)
-    return [sum(col) / n for col in zip(*embeddings)]
-
-
-async def embed_note_chunks(
-    body: str,
-    title: str,
-    note_type: str,
-    tags: List[str],
-    embedding_service: Any,
-    *,
-    chunker_version: str = CHUNKER_VERSION,
-    target_tokens: int = TARGET_TOKENS,
-    token_counter: Optional[Callable[[str], int]] = None,
-    max_batch: Optional[int] = None,
-) -> Tuple[List[Dict[str, Any]], str]:
-    """Chunk a note, bulk-embed the chunks, return persistable rows.
-
-    The end-to-end pipeline PR3 calls per changed note: it produces the exact dict
-    shape ``KnowledgeStore.replace_note_chunks`` consumes (``chunk_ix``,
-    ``heading_path``, ``content``, ``embedding``) plus the ``embedding_version``
-    stamp for the note + chunk rows. Uses the bulk ``embed_batch`` (one request per
-    ``max_batch`` chunks — most notes fit in one) rather than the legacy
-    one-call-per-note upsert path. An empty body embeds nothing (no wasted API
-    call) but still returns the version so the caller can stamp the — now
-    chunk-less — note row consistently.
-    """
-    version = embedding_version_for_service(embedding_service, chunker_version)
-    # Off the event loop: tokenizing is CPU work that scales with the note, and
-    # a cold tiktoken cache makes the first count a synchronous vocab download.
-    # The loop also answers health probes and agent heartbeats.
-    chunks = await asyncio.to_thread(
-        chunk_note, body, target_tokens=target_tokens, token_counter=token_counter
-    )
-    if not chunks:
-        return [], version
-
-    embed_texts = [
-        build_embed_text(c.content, c.heading_path, title, note_type, tags)
-        for c in chunks
-    ]
-    cap = max_batch or DEFAULT_MAX_EMBED_BATCH
-    vectors: List[Any] = []
-    for start in range(0, len(embed_texts), cap):
-        vectors.extend(
-            await embedding_service.embed_batch(embed_texts[start : start + cap])
-        )
-    rows = [
-        {
-            "chunk_ix": c.chunk_ix,
-            "heading_path": c.heading_path,
-            "content": c.content,
-            "embedding": vec,
-        }
-        for c, vec in zip(chunks, vectors)
-    ]
-    return rows, version
