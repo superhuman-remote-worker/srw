@@ -372,6 +372,8 @@ describe('workspace rebuilt from Git', () => {
     expect(Array.from(spans).map(textOf)).toEqual(['Files kept until', 'Mar 23, 2027']);
     TestBed.resetTestingModule();
     expect(fact(renderRestored({snapshot_kept_until: null}))).toBeUndefined();
+  });
+
   it.each([
     ['the files of the VM before', {}, true],
     ['a save that came later', {created_at: '2026-12-07T11:00:00Z'}, false],
