@@ -1131,8 +1131,11 @@ what the Job's Git repository holds:
   `0` keeps snapshots for ever), and was removed.
 - The Job's volume was deleted or lost while the Job waited, and its workspace
   got a new, empty one.
+- The Job ran in a VM. The VM's disk is deleted when the Job has ended and its
+  files were saved. A Resume then starts a new VM from Git, and does not put the
+  saved files back.
 
-**Fix.** What was committed is there. Files that were never committed cannot
+**Fix.** What was pushed is there. Files that were never committed cannot
 be brought back from Git. To look at a Job's uncommitted files, open its IDE
 while the Job still waits for its review, before you approve it.
 

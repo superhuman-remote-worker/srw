@@ -181,7 +181,8 @@ The job keeps its own status in each of these states: a job in
 `GET /api/jobs/{id}` and the job list also say where the job's workspace last
 came from. `workspace_restored_from` is `"snapshot"` when the workspace was
 brought back from its saved files, and `"git"` when it was rebuilt from the
-job's Git repository; files that were never committed are missing then.
+job's Git repository; files that were never pushed are missing then. That is
+also said of a job in a VM whose disk was deleted when the job ended, or was lost.
 `workspace_restored_at` is the UTC time of that. Both are `null` for a job
 whose workspace was never brought back, or was kept as it was.
 

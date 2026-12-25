@@ -136,7 +136,7 @@ def _started(job, vm, before, disk):
 # --- after a VM that was replaced --------------------------------------------
 
 
-async def _does_not_boot(job, dispatcher, disk="kept"):
+async def _does_not_boot(job, dispatcher, disk="kept", **seen_before):
     """Its first VM waits for a node, until the dispatcher takes it away."""
     first = await dispatcher.passes()
     name = f"agent-vm-{job.owner}"
@@ -152,6 +152,7 @@ async def _does_not_boot(job, dispatcher, disk="kept"):
         status="starting",
         provisioning_revision=1,
         provisioning=observe_provisioning(None, seen, now=100),
+        **seen_before,
     )
     assert (await dispatcher.passes())["retirement_cleanup_pending"] is True
     assert ("virtualmachines", name) not in job.cluster.objects
@@ -191,12 +192,14 @@ def _makes_vms(controller):
         body = json.loads(request.content)
         wanted = unsigned_payload(body)
         asked.append(wanted)
+        disk = controller.identity["pvc_uid"] if controller.disk_present else uuid4()
         controller.identity = {
             "generation": wanted["provision_generation"],
             "vm_uid": str(uuid4()),
-            "pvc_uid": controller.identity["pvc_uid"],
+            "pvc_uid": str(disk),
         }
         controller.vm_present, controller.vmi_uid = True, str(uuid4())
+        controller.disk_present = True
         return httpx.Response(
             200,
             json=sign_payload(
@@ -1025,6 +1028,29 @@ async def test_a_disk_that_no_clean_up_knows_is_not_promised_to_the_delete(
     assert "also deletes its disk" not in (await job.row())["error_message"]
     status, detail = await job.delete()
     assert (status, detail["code"]) == (409, "vm_disk_unknown")
+    assert job.disk_uid == disk
+
+
+@pytest.mark.asyncio
+@lanes
+async def test_after_an_earlier_durable_vm_the_page_does_not_speak_of_a_delete(
+    db, monkeypatch, tmp_path, lane
+):
+    """The Delete asks for a proof of that one too, which this disk is not."""
+    job, disk = await _left_by_v061(db, monkeypatch, lane, "failed")
+    await db.execute(
+        "INSERT INTO vm_job_creation_owners(job_id,live_job_id) VALUES($1,$1)",
+        UUID(job.owner),
+    )
+    _durable(monkeypatch, True, enforced=True)
+
+    assert await job.resume(tmp_path) == (200, "queued")
+    await Dispatcher(monkeypatch, job).passes()
+
+    await _says(job, "An administrator has to turn that off, then use Resume.")
+    assert (await job.row())["error_message"].endswith("use Resume.")
+    status, detail = await job.delete()
+    assert status in {409, 503}, detail
     assert job.disk_uid == disk
 
 

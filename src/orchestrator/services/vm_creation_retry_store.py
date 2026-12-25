@@ -40,6 +40,10 @@ class VMCreationRetryConflict(RuntimeError):
         super().__init__(reason)
 
 
+class LastVMUnproven(VMCreationRetryConflict):
+    """Nothing proves what became of the disk of the Job's last VM."""
+
+
 class NoNextVM(VMCreationRetryConflict):
     """No later pass of the dispatcher makes this VM either, so the Job fails.
 
@@ -60,7 +64,7 @@ BEGUN_BEFORE_ADMISSION = (
 DISK_OF_AN_UNKNOWN_VM = (
     "SRW does not know which VM used the disk of this job, and while VM resource "
     "admission is enforced it starts none on such a disk. An administrator has to "
-    "turn that off, then use Resume. "
+    "turn that off, then use Resume."
 )
 ITS_DELETE_TAKES_THE_DISK = "A Delete of the job also deletes its disk."
 #: No Delete takes a disk that nothing proves to be the Job's.
@@ -140,21 +144,25 @@ def _creation_intent(row):
 
 
 async def disk_is_gone(conn, job_id: UUID, old: dict) -> bool:
-    """Whether the end of this VM proved that its disk is gone with it.
+    """Whether the disk of this VM is proven gone.
 
-    Only what that clean-up wrote counts (``vm_provisioning_cleanup``), and that it
-    is complete. A person resumed the Job since, so the next VM gets a new disk.
+    Either a delete of exactly this disk is complete: then it does not matter that
+    an earlier clean-up kept it. Or the VM owned it and is gone, as on every
+    installation without persistent disks. Should Kubernetes still be at it, the
+    controller starts no VM on a disk that this creation did not make.
     """
     from orchestrator.services.vm_provisioner import rootdisk_went
 
     if not (
-        old.get("rootdisk") == "gone"
-        and rootdisk_went(old)
+        old.get("rootdisk_pvc_uid")
         and old.get("status") == "deleted"
         and old.get("identity_authenticated") is True
         and old.get("identity_provision_generation") == old.get("provision_generation")
+        # Such a disk is never deleted with its VM, whatever the clean-up asked for.
+        and old.get("workspace_storage") is None
     ):
         return False
+    went_with_vm = old.get("rootdisk") != "kept" and rootdisk_went(old)
     cleanups = await conn.fetch(
         "SELECT source,intent_digest FROM vm_workspace_cleanup_admissions "
         "WHERE owner_kind='job' AND owner_id=$1 AND pvc_uid=$2 "
@@ -171,12 +179,13 @@ async def disk_is_gone(conn, job_id: UUID, old: dict) -> bool:
                 "provision_generation": old["provision_generation"],
                 "vm_uid": old.get("vm_uid"),
                 "pvc_uid": old["rootdisk_pvc_uid"],
-                "purge_disk": False,
+                "purge_disk": purge_disk,
                 "resource": "vm_workspace",
                 "source": cleanup["source"],
             }
         )
         for cleanup in cleanups
+        for purge_disk in ((True, False) if went_with_vm else (True,))
     )
 
 

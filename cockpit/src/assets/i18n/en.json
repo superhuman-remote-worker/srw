@@ -1204,7 +1204,8 @@
       "popupBlocked": "Allow popups for this site, then open the IDE again.",
       "wakeTimedOut": "The workspace is taking longer to start. Open the IDE again to check its progress.",
       "ideUnavailable": "The workspace IDE is unavailable. Try opening it again shortly.",
-      "rebuiltFromGit": "Workspace rebuilt from Git on {{time}}. Files that were never committed were not kept."
+      "rebuiltFromGit": "Workspace rebuilt from Git on {{time}}. Files that were never pushed were not kept.",
+      "rebuiltSavedCopy": "A saved copy of the old files is in the snapshot store. It was not put back."
     },
     "ide": {
       "fromGit": "Opened from the Git repository. Files that were never committed are missing."

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -108,6 +109,48 @@ VM_CLEANUP_IS_OPEN = (
 def silent_vm_text(provisioner: Any) -> str:
     """What the page says about a VM whose replacement starts now."""
     return VM_IS_REPLACED if provisioner.mode == "same-cluster" else VM_IS_ASKED_AGAIN
+
+
+#: Why a resumed Job gets no next VM.
+VM_DISK_IS_UNPROVEN = (
+    "This job can't start: SRW can't confirm whether the disk of its last VM was kept "
+    "or deleted. An operator has to look at it."
+)
+#: A clean-up that is only late is over by then.
+_UNPROVEN_FOR_S = 600
+
+
+async def tell_disk_is_unproven(db: Any, job: Mapping[str, Any], reason: str) -> None:
+    """The Job's next VM was refused because of its last disk, and every pass is
+    refused the same way. After a while the page and the log say it, once.
+    """
+    job_id, since = str(job["id"]), job.get("updated_at")
+    if (
+        job.get("error_message") != VM_DISK_IS_UNPROVEN
+        and since is not None
+        and time.time() - since.timestamp() >= _UNPROVEN_FOR_S
+        and await db.update_job_status(
+            job_id,
+            error_message=VM_DISK_IS_UNPROVEN,
+            expected_status=str(job.get("status")),
+        )
+    ):
+        logger.warning(
+            "Job %s gets no VM: nothing proves whether the disk of its last one, "
+            "agent-vm-%s-rootdisk, was kept or deleted (%s). An operator has to look "
+            "at it",
+            job_id,
+            job_id,
+            reason,
+        )
+
+
+async def disk_is_proven_now(db: Any, job: Mapping[str, Any]) -> None:
+    """The Job gets its next VM, so the page no longer says that it can't start."""
+    if job.get("error_message") == VM_DISK_IS_UNPROVEN:
+        await db.update_job_status(
+            str(job["id"]), error_message="", expected_status=str(job.get("status"))
+        )
 
 
 async def job_waits_for_its_old_vm(

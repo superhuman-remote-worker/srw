@@ -30,6 +30,8 @@ container workspace and carries a one-time notice for the job's agent:
   stopped while the files were kept (``source="kept"``), or that it was
   rebuilt from the Git repository (``source="git"``,
   :func:`arm_git_rebuild_notice`, or a restore after an accepted volume loss).
+  ``disk`` is the UID of the new disk when that workspace is a VM: the notice
+  is given once for each.
   ``restored_at`` is the last successful restore; the public job carries it
   with its source (:func:`workspace_restored_from`).
 
@@ -347,12 +349,13 @@ async def hold_restore_for_volume(
 
 
 async def record_restore_success(
-    pool, *, job_id: str, source: str = "snapshot"
+    pool, *, job_id: str, source: str = "snapshot", disk: str | None = None
 ) -> None:
     """Record a finished restore and arm the agent's notice.
 
     The record becomes the zero record with ``restored_at``,
-    ``notice_pending=True``, a new ``notice_id`` and ``source``. A release
+    ``notice_pending=True``, a new ``notice_id``, ``source`` and, for a VM on
+    a new disk, ``disk``. A release
     record in phase ``released`` is removed with it (its last attempt stays
     in ``last_idle_release``); an open release record is never removed.
     """
@@ -367,6 +370,7 @@ async def record_restore_success(
             "notice_pending": True,
             "notice_id": str(uuid4()),
             "source": source,
+            **({"disk": disk} if disk is not None else {}),
         }
         await conn.execute(
             """
@@ -655,6 +659,37 @@ def git_rebuild_expected(job: Mapping[str, Any], *, volume_lost: bool = False) -
     return isinstance(repo_name, str) and bool(repo_name)
 
 
+def vm_rebuilt_from_git(job: Mapping[str, Any]) -> str | None:
+    """The new disk (its UID) on which the job's VM starts from Git, or None.
+
+    An earlier VM of the job ran on another disk, which this one did not get: it
+    was deleted at the job's end, or lost. ``repo_name`` is what the agent clones
+    on the new one. None on the disk that the VM had before, and once the record
+    names the new one: the agent was told.
+    """
+    from orchestrator.services.job_workspace_runtime import job_needs_vm
+    from orchestrator.services.vm_rootdisk_use import ran_before
+
+    context = _context_mapping(job.get("context"))
+    vm = context.get("vm")
+    if not isinstance(vm, Mapping) or not job_needs_vm(dict(job)):
+        return None
+    disk, before = vm.get("rootdisk_pvc_uid"), ran_before(context)
+    told = context.get(RESTORE_KEY)
+    if (
+        not disk
+        or not vm.get("vm_uid")
+        or vm.get("status") == "deleted"
+        or before is None
+        or before.get("rootdisk_pvc_uid") in (None, disk)
+        or not job.get("repo_name")
+        or isinstance(told, Mapping)
+        and told.get("disk") == disk
+    ):
+        return None
+    return str(disk)
+
+
 async def arm_git_rebuild_notice(
     pool, *, job: Mapping[str, Any], path: str, volume_lost: bool = False
 ) -> bool:
@@ -663,7 +698,9 @@ async def arm_git_rebuild_notice(
     ``job`` is the row the missing-workspace branch ``path`` read, with its
     ``id``; the branch calls this after it queued the job for a new
     workspace, or the provisioner calls it with ``volume_lost=True`` after it
-    made a new, empty volume claim for the job's lost one. When
+    made a new, empty volume claim for the job's lost one. For a VM the
+    dispatcher calls it at every pass; the record names the disk, so each new one
+    is told once. When :func:`vm_rebuilt_from_git` names a disk, or
     :func:`git_rebuild_expected` (with ``volume_lost``) holds and the row's
     record is not already a pending Git notice (``source == "git"`` and
     ``notice_pending is True``), logs the use of ``path``
@@ -674,11 +711,13 @@ async def arm_git_rebuild_notice(
     """
     job_id = str(job.get("id"))
     try:
-        if not git_rebuild_expected(job, volume_lost=volume_lost):
+        disk = vm_rebuilt_from_git(job)
+        if disk is None and not git_rebuild_expected(job, volume_lost=volume_lost):
             return False
         stored = _context_mapping(job.get("context")).get(RESTORE_KEY)
         if (
-            isinstance(stored, Mapping)
+            disk is None
+            and isinstance(stored, Mapping)
             and stored.get("source") == "git"
             and stored.get("notice_pending") is True
         ):
@@ -688,7 +727,7 @@ async def arm_git_rebuild_notice(
         # restored; this path stays until Git restore is reviewed again. See
         # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         log_git_restore(path, owner=job_id)
-        await record_restore_success(pool, job_id=job_id, source="git")
+        await record_restore_success(pool, job_id=job_id, source="git", disk=disk)
         return True
     except Exception:
         logger.warning(
@@ -721,6 +760,25 @@ def workspace_restored_from(
     return source, restored_at if isinstance(restored_at, str) else None
 
 
+def _old_vm_is_saved(context: Mapping[str, Any]) -> bool:
+    """Whether the files of the VM before the rebuild are in the snapshot store."""
+    snapshot, restore = context.get("snapshot"), context.get(RESTORE_KEY)
+    if not (
+        isinstance(snapshot, Mapping)
+        and snapshot.get("status") == "available"
+        and snapshot.get("source_type") == "vm"
+        and isinstance(restore, Mapping)
+        and restore.get("disk")
+    ):
+        return False
+    try:
+        return datetime.fromisoformat(snapshot["created_at"]) < datetime.fromisoformat(
+            restore["restored_at"]
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def pending_notice_fields(context: Any) -> dict[str, str]:
     """The two keys an agent reads for the job's pending notice.
 
@@ -733,8 +791,11 @@ def pending_notice_fields(context: Any) -> dict[str, str]:
             context = json.loads(context)
         except ValueError:
             return {}
-    restore = context.get(RESTORE_KEY) if isinstance(context, Mapping) else None
-    notice = workspace_notice(restore)
+    if not isinstance(context, Mapping):
+        return {}
+    notice = workspace_notice(
+        context.get(RESTORE_KEY), saved_copy=_old_vm_is_saved(context)
+    )
     if notice is None:
         return {}
     notice_id, text = notice
@@ -797,5 +858,6 @@ __all__ = [
     "record_restore_attempt",
     "record_restore_success",
     "reset_restore_hold",
+    "vm_rebuilt_from_git",
     "workspace_restored_from",
 ]

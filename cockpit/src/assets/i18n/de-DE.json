@@ -1204,7 +1204,8 @@
       "popupBlocked": "Erlauben Sie Pop-ups für diese Seite und öffnen Sie die IDE erneut.",
       "wakeTimedOut": "Der Start des Arbeitsbereichs dauert länger. Öffnen Sie die IDE erneut, um den Fortschritt zu prüfen.",
       "ideUnavailable": "Die IDE des Arbeitsbereichs ist nicht verfügbar. Versuchen Sie es in Kürze erneut.",
-      "rebuiltFromGit": "Arbeitsbereich am {{time}} aus Git neu aufgebaut. Nicht committete Dateien wurden nicht übernommen."
+      "rebuiltFromGit": "Arbeitsbereich am {{time}} aus Git neu aufgebaut. Nicht gepushte Dateien wurden nicht übernommen.",
+      "rebuiltSavedCopy": "Eine gesicherte Kopie der alten Dateien liegt im Snapshot-Speicher. Sie wurde nicht zurückgespielt."
     },
     "ide": {
       "fromGit": "Aus dem Git-Repository geöffnet. Nicht committete Dateien fehlen."

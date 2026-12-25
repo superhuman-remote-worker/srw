@@ -1,0 +1,316 @@
+"""A resumed Job whose VM and disk are gone starts on a new disk, and says so.
+
+On real PostgreSQL, with the real end, Resume, dispatcher and ``create_vm``. Only
+the answers of the VM controller, the guest and the clock are faked.
+"""
+# ruff: noqa: F811 -- imported pytest fixtures and their parameter names
+
+from __future__ import annotations
+
+from uuid import UUID
+
+import pytest
+
+from orchestrator.services import job_dispatcher, vm_provisioning_cleanup
+from orchestrator.services import vm_provisioner as vm_provisioner_module
+from orchestrator.services.job_workspace_restore_record import (
+    clear_restore_notice,
+    pending_notice_fields,
+)
+from shared.workspace_restore_notice import GIT_NOTICE, SAVED_COPY_NOTICE
+from tests import test_job_gets_its_next_vm_real_postgres as next_vm
+from tests.test_job_end_saves_first_real_postgres import _unchecked
+from tests.test_job_gets_its_next_vm_real_postgres import (
+    _dispatcher_of,
+    _has_an_execution,
+    _makes_vms,
+)
+from tests.test_job_vm_final_save_real_postgres import _context
+from tests.test_job_vm_never_made_real_postgres import no_wait  # noqa: F401
+from tests.test_silent_vm_replaced_real_postgres import (
+    Clock,
+    Guest,
+    Reaper,
+    _click_resume,
+    _dispatch,
+    _ends,
+    _freed,
+    _lost,
+    _no_worker_has_it,
+    _settled,
+    _silent_job,
+    _the_next_vm_is_made,
+    _ticks_until,
+)
+from tests.test_uncharged_vm_job_cancel_real_postgres import _job, _waits
+from tests.test_uncharged_vm_job_delete_real_postgres import LANES
+from tests.test_vm_lifecycle_cleanup_real_postgres import (
+    _schema_applied,  # noqa: F401
+    _set_vm,
+    controller_settings,  # noqa: F401
+    db as _db_fixture,
+    pg_dsn,  # noqa: F401
+    postgres_db_fixture,  # noqa: F401
+    profiled_idle_image_policy,  # noqa: F401
+)
+from vm_controller import controller as controller_module
+
+db = _db_fixture
+RETRY = pytest.mark.parametrize("retry", [False, True], ids=["once", "durable"])
+HOW = pytest.mark.parametrize("how", ["failed", "cancelled"])
+
+
+async def _has_run(db, owner):
+    """Its guest answered once, and its files come from a repository."""
+    await _unchecked(db, "UPDATE jobs SET repo_name='a-repo' WHERE id=$1", owner)
+    await _set_vm(db, owner, ssh_verified_at="2026-12-24T08:00:00+00:00")
+
+
+async def _ended(db, monkeypatch, tmp_path, lane, how, *, saved=True):
+    job = await _job(db, monkeypatch, tmp_path, lane)
+    await _has_run(db, job.owner)
+    await _has_an_execution(db, job.owner)
+    job.store.works = saved
+    if how == "cancelled":
+        await _waits(job, "paused")
+        assert await job.cancel() == "cancelled"
+    else:
+        await job.ends(how)
+    await job.minutes(8)
+    assert (await job.row())["status"] == how
+    assert not job.controller.vm_present
+    assert job.controller.disk_present is not saved
+    return job
+
+
+class Next:
+    """The passes of the real dispatcher after a Resume."""
+
+    def __init__(self, db, monkeypatch, owner, controller, *, retry):
+        monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", str(retry).lower())
+        monkeypatch.setattr(job_dispatcher, "time", vm_provisioner_module.time)
+        self.db, self.monkeypatch, self.owner = db, monkeypatch, owner
+        self.controller, self.retry = controller, retry
+        self.clock, self.asked = Clock(monkeypatch), _makes_vms(controller)
+        self.dependencies = _dispatcher_of(db, controller)
+
+    async def passes(self, times=1):
+        for _ in range(times):
+            self.clock.now += 15
+            await _dispatch(self.dependencies)
+        return await _context(self.db, self.owner)
+
+    async def gets_a_new_disk(self, old):
+        vm = (await self.passes(2))["vm"]
+        if self.retry:
+            assert vm["creation_preflight"]["expected_pvc_uid"] is None
+            vm = await _the_next_vm_is_made(self.db, self.monkeypatch, self.owner)
+        else:
+            assert len(self.asked) == 1
+        assert vm["status"] == "created" and vm["vm_uid"]
+        assert vm["rootdisk_pvc_uid"] not in {None, old}
+        return vm["rootdisk_pvc_uid"]
+
+    async def gets_the_disk(self, old):
+        """The same one, so nothing is lost and nothing is said."""
+        vm = (await self.passes(2))["vm"]
+        if self.retry:
+            assert vm["creation_preflight"]["expected_pvc_uid"] == old
+        else:
+            assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", old)
+        context = await self.passes(2)
+        assert _told(context) is None and "workspace_restore" not in context
+
+
+def _told(context):
+    return pending_notice_fields(context).get("workspace_notice")
+
+
+@pytest.mark.asyncio
+@LANES
+@HOW
+@RETRY
+async def test_after_the_end_it_starts_on_a_new_disk_and_says_so(
+    db, monkeypatch, tmp_path, lane, how, retry
+):
+    job = await _ended(db, monkeypatch, tmp_path, lane, how)
+    old = job.controller.identity["pvc_uid"]
+    await _click_resume(db, tmp_path, job.owner)
+    start = Next(db, monkeypatch, job.owner, job.controller, retry=retry)
+
+    disk = await start.gets_a_new_disk(old)
+
+    context = await start.passes()
+    assert _told(context) == GIT_NOTICE + SAVED_COPY_NOTICE
+    restore = context["workspace_restore"]
+    assert (restore["source"], restore["disk"]) == ("git", disk)
+    assert context["snapshot"]["created_at"] < restore["restored_at"]
+    # Once: the agent took it, and the VM is still the same.
+    assert await clear_restore_notice(
+        db, job_id=str(job.owner), notice_id=restore["notice_id"]
+    )
+    context = await start.passes(3)
+    assert _told(context) is None
+    assert context["workspace_restore"] == restore | {"notice_pending": False}
+
+
+@pytest.mark.asyncio
+@LANES
+@HOW
+@RETRY
+async def test_a_disk_that_was_kept_comes_back_without_a_word(
+    db, monkeypatch, tmp_path, lane, how, retry
+):
+    """Five times its files could not be saved."""
+    job = await _ended(db, monkeypatch, tmp_path, lane, how, saved=False)
+    old = job.controller.identity["pvc_uid"]
+    await _click_resume(db, tmp_path, job.owner)
+    start = Next(db, monkeypatch, job.owner, job.controller, retry=retry)
+
+    await start.gets_the_disk(old)
+
+
+@pytest.mark.asyncio
+@LANES
+@HOW
+@RETRY
+@pytest.mark.parametrize("lost", [False, True], ids=["kept", "lost"])
+async def test_after_an_end_while_its_vm_was_replaced(
+    db, monkeypatch, tmp_path, lane, how, retry, lost
+):
+    """The files of the disk that was lost with that VM were not saved."""
+    if lost:
+        owner, controller, dispatcher = await _lost(db, monkeypatch, lane)
+    else:
+        owner, controller, _guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    await _has_run(db, owner)
+    old = controller.identity["pvc_uid"]
+    await _no_worker_has_it(db, owner)
+    await _ends(db, owner, how)
+    await _ticks_until(
+        _settled(db, owner), dispatcher, Reaper(db, dispatcher.clock, controller)
+    )
+    await _click_resume(db, tmp_path, owner)
+    start = Next(db, monkeypatch, owner, controller, retry=retry)
+
+    if not lost:
+        await start.gets_the_disk(old)
+        return
+    await start.gets_a_new_disk(old)
+    assert _told(await start.passes()) == GIT_NOTICE
+
+
+@pytest.mark.asyncio
+@LANES
+@RETRY
+async def test_a_job_that_waited_when_its_disk_was_lost(
+    db, monkeypatch, tmp_path, lane, retry
+):
+    owner, controller, dispatcher = await _lost(db, monkeypatch, lane)
+    await _has_run(db, owner)
+    old = controller.identity["pvc_uid"]
+    await _ticks_until(_freed(db, owner), dispatcher)
+    await _click_resume(db, tmp_path, owner)
+    start = Next(db, monkeypatch, owner, controller, retry=retry)
+
+    await start.gets_a_new_disk(old)
+
+    assert _told(await start.passes()) == GIT_NOTICE
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("then", ["waits", "failed"])
+@pytest.mark.parametrize("ran", [True, False], ids=["ran", "never_ran"])
+async def test_a_disk_that_went_with_its_vm_before_durable_creations_were_on(
+    db, monkeypatch, tmp_path, lane, then, ran
+):
+    """On a default installation the VM was replaced, and its disk went with it.
+    Then the administrator turned on persistent disks and durable creations."""
+    job = await next_vm._job(db, monkeypatch, next_vm.GOES, lane)
+    owner = UUID(job.owner)
+    await _unchecked(db, "UPDATE jobs SET repo_name='a-repo' WHERE id=$1", owner)
+    await _has_an_execution(db, owner)
+    Guest(monkeypatch).says = "silent"
+    dispatcher = next_vm.Dispatcher(monkeypatch, job)
+    seen = {"ssh_verified_at": "2026-12-24T08:00:00+00:00"} if ran else {}
+    first = await next_vm._does_not_boot(job, dispatcher, None, **seen)
+    old, record = first["rootdisk_pvc_uid"], await job.record()
+    assert (record["rootdisk"], record["rootdisk_goes_with_vm"]) == (None, old)
+    monkeypatch.setattr(controller_module, "VM_PERSISTENT_ROOTDISK", True)
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
+    if then == "failed":
+        await db.update_job_status(job.owner, status="failed", error_message="lost")
+        assert await job.resume(tmp_path) == (200, "queued")
+
+    asked = (await dispatcher.passes())["creation_preflight"]
+
+    assert asked["expected_pvc_uid"] is None
+    vm = await _the_next_vm_is_made(db, monkeypatch, owner)
+    assert vm["rootdisk_pvc_uid"] not in {None, old}
+    await dispatcher.passes()
+    assert _told(await job.context()) == (GIT_NOTICE if ran else None)
+
+
+@pytest.mark.asyncio
+@RETRY
+@pytest.mark.parametrize("why", ["no_repository", "never_ran"])
+async def test_nothing_is_said_where_nothing_was_rebuilt(
+    db, monkeypatch, tmp_path, why, retry
+):
+    job = await _ended(db, monkeypatch, tmp_path, "pinned", "failed")
+    old = job.controller.identity["pvc_uid"]
+    if why == "no_repository":
+        await _unchecked(db, "UPDATE jobs SET repo_name=NULL WHERE id=$1", job.owner)
+    else:
+        await _set_vm(db, job.owner, ssh_verified_at=None, ssh_ready_source=None)
+    await _click_resume(db, tmp_path, job.owner)
+    start = Next(db, monkeypatch, job.owner, job.controller, retry=retry)
+
+    await start.gets_a_new_disk(old)
+
+    assert "workspace_restore" not in await start.passes(2)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_disk_that_nothing_proves_is_named_after_a_while(
+    db, monkeypatch, tmp_path, caplog, lane
+):
+    """Each pass is refused, and before nobody learned of it."""
+    job = await _ended(db, monkeypatch, tmp_path, lane, "failed")
+    old, owner = job.controller.identity["pvc_uid"], str(job.owner)
+    cleanup = "UPDATE vm_workspace_cleanup_admissions SET outcome=$2 WHERE owner_id=$1"
+    await _unchecked(db, cleanup, job.owner, "identity_superseded")
+    await _click_resume(db, tmp_path, job.owner)
+    start = Next(db, monkeypatch, job.owner, job.controller, retry=True)
+
+    def said():
+        return [
+            record
+            for record in caplog.records
+            if record.levelname == "WARNING"
+            and f"agent-vm-{owner}-rootdisk" in str(record.args) + record.getMessage()
+        ]
+
+    async def page():
+        return (await db.get_job(owner))["error_message"] or None
+
+    assert "vm" not in await start.passes(3)
+    # What the page says until an agent takes a resumed Job: how it ended before.
+    assert await page() == "it failed" and not said()
+
+    await _unchecked(
+        db,
+        "UPDATE jobs SET updated_at=now()-interval '11 minutes' WHERE id=$1",
+        job.owner,
+    )
+    assert "vm" not in await start.passes(3)
+    assert await page() == vm_provisioning_cleanup.VM_DISK_IS_UNPROVEN
+    assert len(said()) == 1
+
+    # The operator has made it right.
+    await _unchecked(db, cleanup, job.owner, "completed")
+    await start.gets_a_new_disk(old)
+    assert await page() is None and len(said()) == 1
