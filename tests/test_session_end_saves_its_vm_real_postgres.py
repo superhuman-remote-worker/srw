@@ -463,18 +463,17 @@ async def test_a_crash(db, monkeypatch, at):
     async def dies(*_args, **_kwargs):
         raise Killed
 
-    if at == "before_the_save":
-        session.store.during = dies
-    elif at == "before_the_mark":
-        session.store.after = dies
-    else:
-        monkeypatch.setattr(session.store, "snapshot_is_stored", dies)
-    with pytest.raises(Killed):
-        await session.ends_once()
+    step = {
+        "before_the_save": "during",
+        "before_the_mark": "after",
+        "before_the_clean_up": "snapshot_is_stored",
+    }[at]
+    with monkeypatch.context() as once:
+        once.setattr(session.store, step, dies)
+        with pytest.raises(Killed):
+            await session.ends_once()
     await session.is_held(vm)
 
-    session.store.during = session.store.after = None
-    vars(session.store).pop("snapshot_is_stored", None)
     await session.the_pause_is_over()
     await session.ends_at_last()
 

@@ -488,6 +488,17 @@ async def test_a_delete_asks_for_the_turn_and_the_files_at_once(db, monkeypatch)
 
 # --- a VM that appears while the Delete looks --------------------------------
 
+#: The VM of a Session that was resumed. ``meanwhile``: the Resume came as late as the
+#: VM, and the Delete is for the Session as it was before.
+AFTER_THE_LAST_QUESTION = pytest.mark.parametrize(
+    ("resumed", "code"),
+    [
+        ("before", (503, "vm_check_failed")),
+        ("meanwhile", (409, "session_was_resumed")),
+    ],
+    ids=["before", "meanwhile"],
+)
+
 
 @pytest.mark.asyncio
 async def test_a_delete_while_its_next_vm_is_made_leaves_the_disk(db, monkeypatch):
@@ -509,13 +520,16 @@ async def test_a_delete_while_its_next_vm_is_made_leaves_the_disk(db, monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("account", [False, True])
+@AFTER_THE_LAST_QUESTION
 async def test_a_vm_that_comes_after_the_last_question_stops_the_delete(
-    db, monkeypatch, account
+    db, monkeypatch, resumed, code, account
 ):
     """Its own disk was there when it was asked. Begin has seen a VM on somebody's
     files. With nothing there before: the test of this name for the installation as
     the chart makes it."""
     session, _before = await _home(db, monkeypatch)
+    if resumed == "before":
+        assert await db.resume_thread(session.owner)
 
     def files_are_there_instead():
         session.the_disk_vanishes()
@@ -531,8 +545,7 @@ async def test_a_vm_that_comes_after_the_last_question_stops_the_delete(
     with pytest.raises(HTTPException) as answer:
         await session.flow(**options)
 
-    assert answer.value.status_code == 503
-    assert answer.value.detail["code"] == "vm_check_failed"
+    assert (answer.value.status_code, answer.value.detail["code"]) == code
     await session.has_not_begun()
     files = session.disk_uid
     session.runs(await session.record(), files)

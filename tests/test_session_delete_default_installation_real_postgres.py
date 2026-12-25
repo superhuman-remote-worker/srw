@@ -32,6 +32,7 @@ from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services.vm_thread_legacy_absence import VM_TAKES_DISK_ALONG_MESSAGE
 from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
 from tests.test_session_delete_leaves_a_found_disk_real_postgres import (
+    AFTER_THE_LAST_QUESTION,
     DELETED,
     Home,
     _home,
@@ -95,7 +96,17 @@ class KubeVirt(Cluster):
         volume["status"]["phase"] = "Succeeded"
         if claim:
             # CDI gives a claim that it finds to the DataVolume of its name.
-            (owner,) = claim["metadata"]["ownerReferences"]
+            (owner,) = claim["metadata"].setdefault(
+                "ownerReferences",
+                [
+                    {
+                        "apiVersion": "cdi.kubevirt.io/v1beta1",
+                        "kind": "DataVolume",
+                        "name": disk,
+                        "controller": True,
+                    }
+                ],
+            )
             owner["uid"] = volume["metadata"]["uid"]
             self.objects["pvc", disk] = claim
 
@@ -127,12 +138,13 @@ class Default(Home):
         await self.provisioner.query_status(self.owner, entity_type="thread")
 
     def files_are_put_back(self):
-        """Somebody applies a claim from a backup, without its DataVolume."""
+        """Somebody applies a claim from a backup, without its DataVolume. It names
+        no owner: Kubernetes deletes one whose owner is gone."""
         volume = self.cluster.put(
             "datavolumes", self.claim, owner=self.owner, generation=str(uuid4())
         )
         self.cluster.make_claim(volume)
-        self.cluster.put_claim_back(self.owner)
+        del self.cluster.put_claim_back(self.owner)["ownerReferences"]
         del self.cluster.objects["datavolumes", self.claim]
 
     async def its_vm_boots(self, *, seen=True):
@@ -448,12 +460,15 @@ async def test_a_delete_while_its_vm_is_made_on_them_is_refused(db, monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("account", [False, True])
+@AFTER_THE_LAST_QUESTION
 async def test_a_vm_that_comes_after_the_last_question_stops_the_delete(
-    db, monkeypatch, account
+    db, monkeypatch, resumed, code, account
 ):
     """Nothing was there when it was asked. Begin has seen a VM on somebody's files."""
     session = await _ended_with_files(db, monkeypatch)
     session.the_disk_vanishes()
+    if resumed == "before":
+        assert await db.resume_thread(session.owner)
 
     async def a_vm_on_files():
         session.files_are_put_back()
@@ -464,8 +479,7 @@ async def test_a_vm_that_comes_after_the_last_question_stops_the_delete(
     with pytest.raises(HTTPException) as answer:
         await session.flow(**options)
 
-    assert answer.value.status_code == 503
-    assert answer.value.detail["code"] == "vm_check_failed"
+    assert (answer.value.status_code, answer.value.detail["code"]) == code
     await session.has_not_begun()
     await session.refused(*NEEDS_HELP, **options)
 
@@ -505,6 +519,29 @@ async def test_files_without_a_vm_stop_the_delete_until_they_are_gone(
     session.the_disk_vanishes()
 
     await session.deletes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", [False, True])
+async def test_a_claim_that_still_names_its_datavolume_is_waited_for(
+    db, monkeypatch, account
+):
+    """Somebody left that in the backup. Kubernetes deletes such a claim a moment after
+    it was applied, and SRW does not touch it."""
+    session = await _no_vm(db, monkeypatch, "ended")
+    files = session.disk_uid
+    session.cluster.objects["pvc", session.claim]["metadata"]["ownerReferences"] = [
+        {"kind": "DataVolume", "name": session.claim, "uid": str(uuid4())}
+    ]
+
+    for _ in range(2):
+        await session.refused(503, "vm_check_failed", **(ACCOUNT if account else {}))
+        if account:
+            assert not await session.its_account_goes()
+        assert session.disk_uid == files
+    session.the_disk_vanishes()
+
+    await (session.goes_with_its_account() if account else session.deletes())
 
 
 @pytest.mark.asyncio

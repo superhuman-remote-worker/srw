@@ -1043,6 +1043,9 @@ session.
 
 Put a claim or a disk back only while no VM of this Job or session is being made, for
 example after **End**. Otherwise the VM can start on it before its files are complete.
+Take `metadata.ownerReferences` out of a claim from a backup before you apply it. They
+name the DataVolume of that time. Kubernetes deletes a claim whose owner is gone, and its
+files with it unless the volume has the reclaim policy `Retain`.
 
 ## An ended Job keeps the disk of its VM
 
