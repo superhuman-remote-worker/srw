@@ -66,21 +66,33 @@ class KeepUnsavedWorkspace:
         try:
             return await provisioner.capture_terminal_workspace_identity(owner)
         except WorkspaceRuntimeAuthorityError:
-            if (
-                provisioner.snapshot_store_configured
-                and await provisioner.workspace_pod_authority(
-                    owner, expected_runtime_incarnation=self._runtime
-                )
-                == "exact_live"
-                and (
-                    await self.keep(WORKSPACE_UNREACHABLE)
-                    or await self._store.get_job_workspace_claim(
-                        self._job_id, runtime_incarnation=self._runtime
-                    )
-                )
+            if await self._runs_on(provisioner) and (
+                await self.keep(WORKSPACE_UNREACHABLE) or await self._on_a_volume()
             ):
                 return None
             raise
+
+    async def runs_on_with_its_volume(self, provisioner: Any) -> bool:
+        """For a release that did not finish, because the Pod stopped answering.
+        The clean-up goes on with it, and the volume keeps the files."""
+
+        return await self._runs_on(provisioner) and await self._on_a_volume()
+
+    async def _runs_on(self, provisioner: Any) -> bool:
+        return (
+            provisioner.snapshot_store_configured
+            and await provisioner.workspace_pod_authority(
+                WorkspaceOwner.job(self._job_id),
+                expected_runtime_incarnation=self._runtime,
+            )
+            == "exact_live"
+        )
+
+    async def _on_a_volume(self) -> bool:
+        claim = await self._store.get_job_workspace_claim(
+            self._job_id, runtime_incarnation=self._runtime
+        )
+        return bool(claim)
 
     async def keep(self, reason: str) -> bool:
         self.kept = await self._workspaces.keep(self._job_id, self._runtime, reason)

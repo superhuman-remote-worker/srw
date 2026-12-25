@@ -1850,6 +1850,28 @@ STORES = {
 
 
 @pytest.mark.asyncio
+async def test_every_job_that_waits_says_that_the_store_takes_no_files(db, monkeypatch):
+    """It is found out with one of them, and no other is tried."""
+    jobs, service, saved = await jobs_and_a_store(db, monkeypatch, 3)
+    refuses = AsyncMock(return_value=STORES["down"])
+    monkeypatch.setattr(service, "_store_refuses", refuses)
+
+    assert await a_round(service) == 0
+
+    assert refuses.await_count == 1 and saved == []
+    for job_id in jobs:
+        job = await db.get_job(job_id)
+        shown = container_job_lifecycle_view(job)
+        assert (shown["state"], shown["reason_code"], shown["next_retry_at"]) == (
+            "unsaved",
+            "snapshot_store_unavailable",
+            None,
+        )
+        save = job_final_save.final_save_from_context(job["context"])
+        assert (save.attempts, save.next_attempt_at) == (0, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("store", list(STORES))
 async def test_a_store_that_takes_nothing_is_asked_again_in_ten_minutes(
     db, monkeypatch, caplog, store
@@ -2713,7 +2735,7 @@ async def test_a_save_that_goes_on_failing_is_told_once_a_day(db, monkeypatch, c
     since = (await context_of(db, w))["final_save"]["since"]
     assert waiting == (
         "1 ended jobs wait for the save of their files, and their volumes are kept. "
-        "For 1 of them it was tried and failed. The oldest of these waits since "
+        "1 of them could not be saved so far. The oldest of these waits since "
         f"{since}: job {w.job_id} (its Pod could not be prepared: timeout)"
     )
 
@@ -2798,7 +2820,7 @@ async def test_the_daily_warning_counts_all_that_wait(db, monkeypatch, caplog, s
         assert nobody_failed == []
         assert warnings_in(caplog) == [
             "3 ended jobs wait for the save of their files, and their volumes are "
-            "kept. For 1 of them it was tried and failed. The oldest of these waits "
+            "kept. 1 of them could not be saved so far. The oldest of these waits "
             f"since {since[1]}: job {jobs[1]} (no room)"
         ]
     else:
@@ -2954,6 +2976,27 @@ async def test_a_claim_that_does_not_go_is_told_after_an_hour(db, monkeypatch, c
     api.side_effect = works
     assert await service.save(job_id) == "saved"
     assert w.cluster.resources == {} and w.events.count("strict") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_volume_that_stayed_after_its_save_is_saved_again_after_a_claim(
+    db, monkeypatch
+):
+    """A worker took the resumed job, and it was cancelled before it had a Pod."""
+    w = await ended_asleep(db, monkeypatch)
+    api = w.provisioner._core_api.delete_namespaced_persistent_volume_claim
+    works, api.side_effect = api.side_effect, ApiException(status=500)
+    service = service_of(db, w)
+    assert await service.save(str(w.job_id)) == "claim_left"
+    api.side_effect = works
+    await was_claimed(db, w, "pinned", lease_ends_in=timedelta(minutes=1))
+
+    await service.tidy()
+
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    assert (await context_of(db, w))["final_save"]["state"] == "due"
+    assert await a_round(service) == 1
+    assert w.cluster.resources == {} and w.events.count("strict") == 2
 
 
 @pytest.mark.asyncio

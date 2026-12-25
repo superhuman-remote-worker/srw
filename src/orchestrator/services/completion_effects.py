@@ -587,6 +587,11 @@ async def run_completion_workspace_teardown(
             )
             if disposition == "identity_superseded":
                 await _complete_destructive_cleanup(cleanup, disposition)
+            elif disposition == "matched" and await files.runs_on_with_its_volume(
+                container_provisioner
+            ):
+                await _complete_destructive_cleanup(cleanup, KEPT)
+                return KEPT
             return disposition
 
         try:

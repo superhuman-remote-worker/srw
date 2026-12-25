@@ -330,7 +330,9 @@ async def test_a_workspace_that_does_not_answer_is_kept_too(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fails", ["store_down", "capture", "no_answer"])
+@pytest.mark.parametrize(
+    "fails", ["store_down", "capture", "no_answer", "silent_during_the_save"]
+)
 async def test_on_a_volume_the_command_is_done_and_the_volume_waits(
     db, monkeypatch, tmp_path, fails
 ):
@@ -339,7 +341,7 @@ async def test_on_a_volume_the_command_is_done_and_the_volume_waits(
     w = await reporting_job(db, monkeypatch, end="failed", volume=True)
     if fails != "store_down":
         w.snapshots.comes_back()
-    w.snapshots.captures_fail = fails == "capture"
+    w.snapshots.captures_fail = fails in ("capture", "silent_during_the_save")
     ops = with_commands_on(_ops(tmp_path, db, w.provisioner), db)
 
     async def not_ready(owner):
@@ -348,11 +350,18 @@ async def test_on_a_volume_the_command_is_done_and_the_volume_waits(
     with monkeypatch.context() as patch:
         if fails == "no_answer":
             patch.setattr(w.provisioner, "attest_workspace_runtime", not_ready)
+        elif fails == "silent_during_the_save":
+            # Nothing proves that its repository credentials are out of use.
+            patch.setattr(
+                w.provisioner,
+                "_retire_managed_repository_agents",
+                AsyncMock(return_value=False),
+            )
         await let_it_run(db, w)
 
     assert await command(db, w) == {"state": "done", "error_code": None}
     assert w.alerts == [] and len(w.outputs) == 1
-    if fails == "no_answer":
+    if fails in ("no_answer", "silent_during_the_save"):
         assert w.outputs[0]["teardown_disposition"] == "kept" and is_there(w)
         with pytest.raises(HTTPException) as refused:
             await resume(ops, db, w)

@@ -244,6 +244,17 @@ async def forget_final_save(pool: Any, *, job_id: str, pvc_uid: str) -> None:
             await _write(conn, job_id, job, again)
 
 
+async def ask_for_the_save_again(pool: Any, *, job_id: str) -> None:
+    """A record from before the Job's last claim is stored as ``saved`` and reads
+    as ``due`` (:func:`final_save_from_context`). Stored as that, it is found."""
+    async with pool.acquire() as conn, conn.transaction():
+        job = await lock_job(conn, job_id)
+        save = job.final_save if job is not None and job.ended else None
+        stored = json_object(job.context.get(FINAL_SAVE_KEY)) if save else {}
+        if save is not None and (stored["state"], save.state) == ("saved", "due"):
+            await _write(conn, job_id, job, save)
+
+
 async def _write(
     conn: Any,
     job_id: str,
@@ -552,6 +563,23 @@ async def record_final_save_failure(
     return failed
 
 
+async def the_store_failed_for_all(pool: Any, why: str) -> None:
+    """The store takes the files of no Job, which was found out with one of them.
+    Every other Job that waits and has no reason on record says so too. It was
+    not tried: nothing else of its record changes. A row that is locked is left
+    to the next time."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE jobs SET context=jsonb_set(context, ARRAY[$1, 'last_error'], "
+            "to_jsonb($2::text)) WHERE id IN (SELECT id FROM jobs WHERE context ? $1 "
+            "AND context->$1->>'state'='due' AND context->$1->>'last_error' IS NULL "
+            "AND status::text = ANY($3::text[]) FOR UPDATE SKIP LOCKED)",
+            FINAL_SAVE_KEY,
+            why,
+            sorted(ENDED_JOB_STATUSES),
+        )
+
+
 async def _a_claim_stays_too_long(
     pool: Any, *, job_id: str, pvc_uid: str, for_good: bool
 ) -> bool:
@@ -841,7 +869,11 @@ class JobFinalSaveService:
         for job_id in await saved_final_save_job_ids(self._db):
             job = await self._db.get_job(job_id)
             save = final_save_from_context((job or {}).get("context"))
-            if job_id not in self._running and save and save.state == "saved":
+            if job_id in self._running or save is None:
+                continue
+            if save.state == "due":
+                await ask_for_the_save_again(self._db, job_id=job_id)
+            else:
                 await self._let_go(WorkspaceOwner.job(job_id), save)
         for job_id in await given_up_final_save_job_ids(self._db):
             if job_id in self._running:
@@ -889,7 +921,7 @@ class JobFinalSaveService:
         elif oldest["failed"]:
             logger.warning(
                 "%d ended jobs wait for the save of their files, and their volumes "
-                "are kept. For %d of them it was tried and failed. The oldest of "
+                "are kept. %d of them could not be saved so far. The oldest of "
                 "these waits since %s: job %s (%s)",
                 oldest["jobs"],
                 oldest["failed"],
@@ -949,6 +981,13 @@ class JobFinalSaveService:
             counts=failure.counts,
             tell=failure.stops_all and self._pause_all(failure),
         )
+        if failure.stops_all == "store":
+            await the_store_failed_for_all(
+                self._db,
+                failure.why
+                if failure.why.startswith((_STORE, _NO_STORE))
+                else f"{_STORE} takes no files",
+            )
         # A person resumed or deleted the Job meanwhile.
         return "not_needed" if recorded is None else "failed"
 
