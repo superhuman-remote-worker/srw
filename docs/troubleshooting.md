@@ -1098,7 +1098,9 @@ on after you have deleted the disk as above.
 **503 `vm_check_failed`** is another answer of the same Delete: the VM controller did not
 say what is left of the VM, or the VM changed at that moment. Nothing was deleted. Try
 again once the controller runs. If it stays so, the log of the orchestrator says why once
-a day (`is not deleted`). With `VM_MODE=off` nobody can ask the controller: switch VMs on,
+a day (`is not deleted`). If the disk `is being deleted and is still there`, an
+administrator has to look at what holds the claim that the log names: a pod that still
+uses it, or a finalizer. With `VM_MODE=off` nobody can ask the controller: switch VMs on,
 and delete the session then.
 
 ## A Job shows "Workspace start needs attention"

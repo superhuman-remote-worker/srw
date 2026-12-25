@@ -341,7 +341,13 @@ class JobVMWithoutCharge:
                 job_id, "its VM is gone, and something of its machine is still there"
             )
         if seen["going"] and not seen["machine"]:
-            raise _unknown(job_id, "its disk is being deleted and is still there")
+            # Mostly for a moment. One that stays is held in Kubernetes, and only an
+            # administrator can look at it.
+            raise _unknown(
+                job_id,
+                f"its disk agent-vm-{job_id}-rootdisk is being deleted and is still "
+                "there",
+            )
         if disk and not seen["ours"] and not (seen["machine"] and never_made):
             # With a late VM on it, the proof that comes next decides.
             if not seen["maker_known"]:

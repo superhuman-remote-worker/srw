@@ -437,7 +437,9 @@ async def test_an_answer_that_was_lost_is_made_good_by_the_next_look(
 @LANES
 @INSTALLATION
 @pytest.mark.parametrize("vm", ["there", "gone", "gone_and_the_volume_too"])
-async def test_a_disk_that_is_being_deleted_is_waited_for(db, made, lane, lasting, vm):
+async def test_a_disk_that_is_being_deleted_is_waited_for(
+    db, made, caplog, lane, lasting, vm
+):
     """An administrator has deleted somebody's files. While something still uses the
     claim it stays. If that is the VM, the Delete stops it. A claim whose DataVolume
     is gone already gets its own mark a moment later."""
@@ -465,6 +467,8 @@ async def test_a_disk_that_is_being_deleted_is_waited_for(db, made, lane, lastin
         for _ in range(2):
             assert await job.answer() == NOT_KNOWN
             assert await job.as_it_is() == before
+        # A claim that never goes needs an administrator, who has to find it.
+        assert f"its disk {job.claim} is being deleted" in caplog.text
         claim["metadata"]["deletionTimestamp"] = "2026-12-24T09:00:00Z"
     assert all(status == 503 for status, _code in await job.deletes())
 
