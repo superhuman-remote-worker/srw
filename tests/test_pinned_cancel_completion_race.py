@@ -41,6 +41,10 @@ class _RacingPostgres:
     _emit_workspace_recovery_cancel = staticmethod(
         PostgresDB._emit_workspace_recovery_cancel
     )
+    _access_goes_with_the_job_on_conn = staticmethod(
+        PostgresDB._access_goes_with_the_job_on_conn
+    )
+    _end_the_sleep_on_conn = PostgresDB._end_the_sleep_on_conn
     _queue_job_for_resume_on_conn = PostgresDB._queue_job_for_resume_on_conn
     _hold_workspace_recovery_attention = PostgresDB._hold_workspace_recovery_attention
     transaction_scope = PostgresDB.transaction_scope
