@@ -31,7 +31,10 @@ from orchestrator.services import stale_agent_detector
 from orchestrator.services import snapshot_service as snapshot_module
 from orchestrator.services import vm_provisioner as vm_module
 from orchestrator.services.managed_repository_process_retirement import WorkspaceSilent
-from orchestrator.services.session_vm_final_save import why_it_is_held
+from orchestrator.services.session_vm_final_save import (
+    accepted_deletes,
+    why_it_is_held,
+)
 from orchestrator.services.thread_projection import redact_thread_metadata
 from orchestrator.services.vm_thread_legacy_absence import VM_TAKES_DISK_ALONG_MESSAGE
 from tests.test_job_vm_final_save_real_postgres import Store as JobStore
@@ -700,6 +703,37 @@ async def test_a_session_that_was_woken_is_not_deleted_afterwards(db, monkeypatc
     await session.detector_passes(2)
 
     assert (await db.get_thread(session.owner))["status"] == "ended"
+
+
+@pytest.mark.asyncio
+async def test_a_delete_over_a_held_sleep_leaves_a_session_that_is_being_woken(
+    db, monkeypatch
+):
+    """Its next agent is attached first, and only says later that it is awake."""
+    session = await _held_sleep(db, monkeypatch)
+    assert await session.flow() == ENDING
+    await session.time_passes()
+    assert await session.ends_once(**SLEEP) == ASLEEP
+    (accepted,) = await accepted_deletes(db, session.owner)
+    assert accepted["id"] == session.owner
+
+    agent = await db.fetchval(
+        "INSERT INTO agents(config_name,hostname,status) "
+        "VALUES('session_base',$1,'ready') RETURNING id",
+        f"wakes-{session.owner}",
+    )
+    async with db.acquire() as conn, conn.transaction():
+        # Without its Pod, which the database asks for and this query does not.
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE threads SET agent_id=$2,runtime_attach_token=gen_random_uuid() "
+            "WHERE id=$1",
+            UUID(session.owner),
+            agent,
+        )
+
+    assert (await db.get_thread(session.owner))["status"] == "suspended"
+    assert await accepted_deletes(db, session.owner) == []
 
 
 @pytest.mark.asyncio

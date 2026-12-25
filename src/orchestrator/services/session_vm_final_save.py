@@ -264,6 +264,8 @@ async def accepted_deletes(
             "AND t.metadata#>>$2::text[]=last.retirement_token::text "
             "AND t.status::text=last.disposition AND t.execution_lane='pinned' "
             "AND t.runtime_retirement_token IS NULL "
+            # Attached: it is being woken, and nothing of that has ended yet.
+            "AND t.agent_id IS NULL AND t.runtime_attach_token IS NULL "
             "AND ($3::uuid IS NULL OR t.id=$3) ORDER BY t.id LIMIT $4",
             [VM_END_KEY, FILES_GIVEN_UP_KEY, "then_delete"],
             [VM_END_KEY, FILES_GIVEN_UP_KEY, "retirement"],
