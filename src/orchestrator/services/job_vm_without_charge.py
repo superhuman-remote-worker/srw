@@ -50,6 +50,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     JOB_WITHOUT_CHARGE_SQL,
     acquire_vm_cleanup_permit,
 )
+from shared.operator_pause_hold import LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY
 from shared.pinned_vm_creation_retirement import failed_vm_generation
 
 logger = logging.getLogger(__name__)
@@ -140,14 +141,24 @@ def _given_up(generation: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
     return change
 
 
+#: What a Resume writes of a Job that is ``paused`` before and after it: its text, the
+#: pause that it ends, or what the Job had stopped for.
+_A_RESUME_WRITES = (
+    "queued_feedback",
+    LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    "last_freeze_data",
+)
+
+
 def _was_resumed(before: Mapping[str, Any], now: Mapping[str, Any]) -> bool:
-    """Whether somebody has asked the Job to go on since the Delete read it."""
+    """Whether somebody has asked the Job to go on since the Delete read it. A Job that
+    waited for nobody and is resumed without a text shows no difference."""
     if now["status"] in _ENDED_JOB_STATUSES:
         return False
-    text = "queued_feedback"
-    return now["status"] != before["status"] or as_object(now["context"]).get(
-        text
-    ) != as_object(before.get("context")).get(text)
+    was, is_now = as_object(before.get("context")), as_object(now["context"])
+    return now["status"] != before["status"] or any(
+        is_now.get(key) != was.get(key) for key in _A_RESUME_WRITES
+    )
 
 
 def _put_back(disk: str) -> Callable[[dict[str, Any]], dict[str, Any]]:

@@ -615,6 +615,41 @@ async def test_a_resume_while_a_pinned_job_is_cleaned_up_wins(
 
 @pytest.mark.asyncio
 @INSTALLATION
+@pytest.mark.parametrize("why", ["a_person", "the_job_itself"])
+async def test_a_resume_without_a_text_wins_too(db, made, monkeypatch, lasting, why):
+    """The Job was ``paused`` before and is after it, by a person or by itself."""
+    job = await made("pinned", lasting)
+    disk = await job.gets_a_vm()
+    await db.execute("UPDATE jobs SET status='paused'")
+    lifts = {}
+    if why == "a_person":
+        hold = {"version": 1, "source": "public_pause", "hold_id": str(uuid4())}
+        await db.execute(
+            "UPDATE jobs SET context=context||jsonb_build_object("
+            "'_operator_pause_hold',$1::jsonb)",
+            json.dumps(hold),
+        )
+        lifts = {"lift_operator_pause_hold": hold["hold_id"]}
+    else:
+        await db.execute('UPDATE jobs SET freeze_data=\'{"summary":"a question"}\'')
+    begin = JobVMWithoutCharge.begin
+
+    async def and_a_resume(self, row):
+        result = await begin(self, row)
+        assert await db.queue_job_for_resume(job.owner, {}, **lifts)
+        return result
+
+    with monkeypatch.context() as now:
+        now.setattr(JobVMWithoutCharge, "begin", and_a_resume)
+        assert await job.answer() == (409, "job_running")
+
+    assert await job.status() == "paused"
+    assert (job.disk_uid, job.vm_there) == (disk, True)
+    assert not await job.open_clean_ups()
+
+
+@pytest.mark.asyncio
+@INSTALLATION
 @pytest.mark.parametrize("status", ["paused", "failed"])
 @pytest.mark.parametrize("guest", ["answers", "silent"])
 async def test_a_resume_is_refused_once_the_delete_has_the_vm(
