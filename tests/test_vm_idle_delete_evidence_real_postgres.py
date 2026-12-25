@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import asyncpg
 import pytest
 
+from orchestrator.services.vm_creation_preflight import VMCreationPreflightStore
 from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
 from orchestrator.services.vm_job_retained_disk_purge import (
     acquire_job_retained_disk_purge,
@@ -28,11 +29,18 @@ from orchestrator.services.vm_workspace_recovery_store import (
     KEEPS_THAT_DELETE_ACCEPTS,
     VMWorkspaceRecoveryStore,
     acquire_vm_cleanup_permit,
+    bind_vm_cleanup_permit,
+    cleanup_intent_digest,
     complete_vm_cleanup_permit,
+    prepare_vm_cleanup_resource,
+    vm_cleanup_request_identity,
 )
+from tests import test_vm_creation_preflight_real_postgres as preflight
+from tests import test_vm_creation_retry_real_postgres as creation
 from tests import test_vm_job_lifecycle_terminal_real_postgres as lifecycle
 from tests import test_vm_job_retained_late_purge_real_postgres as late_purge
 from tests import test_vm_never_issued_job_terminal_real_postgres as never_issued
+from tests import test_vm_resource_whole_store_real_postgres as whole
 from tests._vm_delete_proofs_before import compared
 from tests.test_vm_idle_wake_limit_real_postgres import (
     _base_db,  # noqa: F401
@@ -103,14 +111,17 @@ async def ends(db, owner, *, status="failed", vm=None):
 async def clean_up(db, owner, identity, *, source, purge, provisioner=None):
     """One finished clean-up of the product."""
     store = VMWorkspaceRecoveryStore(db)
-    permit = await acquire_vm_cleanup_permit(
-        store,
-        owner_kind="job",
-        owner_id=owner,
-        identity=identity,
-        source=source,
-        purge_disk=purge,
-    )
+    if source == "completion_workspace_teardown":
+        permit = await permit_of_the_completion(store, owner, identity, purge)
+    else:
+        permit = await acquire_vm_cleanup_permit(
+            store,
+            owner_kind="job",
+            owner_id=owner,
+            identity=identity,
+            source=source,
+            purge_disk=purge,
+        )
     assert permit.allowed, permit
     await complete_vm_cleanup_permit(
         store, permit, outcome="completed", provisioner=provisioner
@@ -121,6 +132,33 @@ async def clean_up(db, owner, identity, *, source, purge, provisioner=None):
     )
     assert row["outcome"] == "completed"
     return row
+
+
+async def permit_of_the_completion(store, owner, identity, purge):
+    """The end of a completed Job signs its clean-ups itself, with other words
+    (``_admit_destructive_cleanup`` in completion_effects)."""
+    intent = {
+        "provision_generation": identity.provision_generation,
+        "purge_disk": purge,
+        "vm_uid": identity.vm_uid,
+        "owner_kind": "job",
+        "owner_id": owner,
+        "pvc_uid": identity.rootdisk_pvc_uid,
+        "resource": "vm",
+        "source": "completion_workspace_teardown",
+    }
+    request_id = uuid5(uuid4(), f"vm:{identity.rootdisk_pvc_uid}")
+    permit = await store.acquire_cleanup_permit(
+        owner_kind="job",
+        owner_id=UUID(owner),
+        pvc_uid=UUID(identity.rootdisk_pvc_uid),
+        request_id=request_id,
+        source="completion_workspace_teardown",
+        intent_digest=cleanup_intent_digest(intent),
+    )
+    permit = bind_vm_cleanup_permit(permit, request_id=request_id, intent=intent)
+    await prepare_vm_cleanup_resource(store, permit)
+    return permit
 
 
 def controller_says(job, *, disk):
@@ -294,6 +332,96 @@ async def test_a_given_back_generation_counts(db, monkeypatch):
     assert proof["vm_uid"] == job.made[0]["vm_uid"]
 
 
+async def a_person_purges_the_slept_disk(db, monkeypatch):
+    """The VM of the wake was given back with a receipt, and the Job ended on the disk
+    of the VM that slept. A person's purge of that disk is sent and not settled."""
+    job = await waking_job(db, monkeypatch)
+    await job.make_vm(seconds_ago=901)
+    assert await job.tick() == 1
+    await ends(db, job.owner)
+    permit = await acquire_vm_cleanup_permit(
+        VMWorkspaceRecoveryStore(db),
+        owner_kind="job",
+        owner_id=job.owner,
+        identity=slept(job),
+        source="public_vm_delete",
+        purge_disk=True,
+    )
+    assert permit.allowed, permit
+    return job, permit
+
+
+@pytest.mark.asyncio
+async def test_a_person_purges_the_disk_that_a_given_back_vm_left(db, monkeypatch):
+    """The process dies after the send, and a second Delete finishes it."""
+    job, permit = await a_person_purges_the_slept_disk(db, monkeypatch)
+    rows = await creations(db, job.owner)
+    assert [await evidence(db, row["request_id"]) for row in rows] == [None, None]
+
+    # The same purge again, not a second one.
+    purge = await clean_up(
+        db, job.owner, slept(job), source="public_vm_delete", purge=True
+    )
+
+    assert purge["id"] == permit.admission_id
+    for row in rows:
+        proof = await evidence(db, row["request_id"])
+        assert proof["cleanup_admission_id"] == str(purge["id"])
+    assert await db.delete_job(job.owner, prepared_stateless=True)
+    assert await db.get_job(job.owner) is None
+
+
+#: What makes that purge one of another VM or disk, or of a disk that is still used.
+#: ``$1``: the Job, ``$2``: the creation of the VM that slept, ``$3``: that of its wake.
+NOT_THE_SLEPT_DISK = {
+    "another_vm": "UPDATE vm_workspace_cleanup_admissions c SET intent_digest="
+    "vm_job_cleanup_intent_digest($1,r.provision_generation,r.observed_vm_uid,"
+    "c.pvc_uid,c.source,TRUE) FROM vm_creation_retries r WHERE r.request_id=$3 "
+    "AND c.owner_id=$1 AND c.completed_at IS NULL AND $2::uuid IS NOT NULL",
+    "another_disk": "UPDATE vm_creation_retries SET observed_pvc_uid=gen_random_uuid() "
+    "WHERE request_id=$2 AND $1::uuid<>$3::uuid",
+    "no_proven_stop": "UPDATE vm_idle_operations SET stop_evidence=NULL,"
+    "stop_verified_at=NULL WHERE owner_id=$1 AND $2::uuid<>$3::uuid",
+    "a_sleep_that_is_open": "UPDATE vm_idle_operations SET phase='waking',"
+    "closed_at=NULL WHERE owner_id=$1 AND $2::uuid<>$3::uuid",
+    "a_next_vm_that_runs": "UPDATE vm_creation_retries SET observed_vm_uid="
+    "gen_random_uuid() WHERE request_id=$3 AND $1::uuid<>$2::uuid",
+    "a_next_vm_that_waits": "UPDATE vm_creation_retries SET state='queued',"
+    "resolved_at=NULL,observed_vm_uid=NULL WHERE request_id=$3 "
+    "AND $1::uuid<>$2::uuid",
+    "a_next_vm_that_is_asked_for": "UPDATE jobs SET context=jsonb_set(context,"
+    "'{vm,provision_generation}',to_jsonb(gen_random_uuid()::text)) WHERE id=$1 "
+    "AND $2::uuid<>$3::uuid",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong", NOT_THE_SLEPT_DISK)
+async def test_a_purge_needs_the_typed_proof_unless_all_of_it_slept(
+    db, monkeypatch, wrong
+):
+    job, permit = await a_person_purges_the_slept_disk(db, monkeypatch)
+    rows = [row["request_id"] for row in await creations(db, job.owner)]
+
+    async def settles(damage=None):
+        async with db.acquire() as conn, conn.transaction():
+            if damage:
+                await conn.execute("SET LOCAL session_replication_role=replica")
+                changed = await conn.execute(damage, UUID(job.owner), *rows)
+                assert changed == "UPDATE 1", changed
+                await conn.execute("SET LOCAL session_replication_role=origin")
+            await conn.execute(
+                "UPDATE vm_workspace_cleanup_admissions "
+                "SET completed_at=clock_timestamp(),outcome='completed' WHERE id=$1",
+                permit.admission_id,
+            )
+
+    with pytest.raises(asyncpg.CheckViolationError, match="retained disk purge"):
+        await settles(NOT_THE_SLEPT_DISK[wrong])
+    # Rolled back, so nothing but the damage was in the way.
+    await settles()
+
+
 async def gives_the_wake_up(db, job, source):
     """What the background does with the creation of a Job that has ended."""
     request_id = str(source["request_id"])
@@ -363,6 +491,53 @@ async def test_only_an_ended_job_drops_a_wake_that_made_no_vm(db, monkeypatch, a
 
     vm = (await job.context())["vm"]
     assert (vm["status"], vm["vm_uid"]) == ("suspended", job.identity["vm_uid"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["withdrawn", "waits", "resumed", "another_disk"])
+async def test_an_ended_job_drops_its_next_vm_that_was_never_made(
+    db, monkeypatch, case
+):
+    """It was resumed on its kept disk and waited for room: no wake says so."""
+    job = await waking_job(db, monkeypatch)
+    source = await job.ask_for_vm()
+    generation = str(source["provision_generation"])
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE vm_idle_operations SET phase='superseded',"
+            "closed_at=clock_timestamp(),wake_id=NULL,wake_generation=NULL,"
+            "wake_request_id=NULL,wake_requested=FALSE,"
+            "wake_execution_requested=FALSE WHERE id=$1",
+            job.id,
+        )
+    owner = UUID(job.owner)
+    await db.execute("UPDATE jobs SET status='cancelled' WHERE id=$1", owner)
+    if case != "waits":
+        await gives_the_wake_up(db, job, source)
+    if case == "resumed":
+        await db.execute("UPDATE jobs SET status='paused' WHERE id=$1", owner)
+    if case == "another_disk":
+        async with db.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL session_replication_role=replica")
+            await conn.execute(
+                "UPDATE vm_creation_retries SET expected_pvc_uid=gen_random_uuid() "
+                "WHERE request_id=$1",
+                source["request_id"],
+            )
+
+    dropped = db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{vm}',context->'last_vm') "
+        "WHERE id=$1 AND context->'vm'->>'provision_generation'=$2",
+        owner,
+        generation,
+    )
+    if case == "withdrawn":
+        assert await dropped == "UPDATE 1"
+        assert (await job.context())["vm"]["vm_uid"] == job.identity["vm_uid"]
+        return
+    with pytest.raises(asyncpg.CheckViolationError, match="process-zero"):
+        await dropped
 
 
 @pytest.mark.asyncio
@@ -439,6 +614,59 @@ async def test_a_foreign_purge_does_not_count(db, monkeypatch, foreign):
     assert purge is not None
 
     assert await evidence(db, row["request_id"]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wrong", [None, "disk", "job", "vm", "ordered", "completed", "open", "earlier"]
+)
+async def test_a_kept_disk_that_is_missing_needs_no_purge(db, monkeypatch, wrong):
+    """The controller did not find it. The row says that, and no purge that never was."""
+    job = await sleeping_job(db, monkeypatch)
+    await ends(db, job.owner)
+    [row] = await creations(db, job.owner)
+    owner, pvc, vm = job.owner, job.identity["pvc_uid"], job.identity["vm_uid"]
+    if wrong == "job":
+        owner = str(
+            await db.fetchval(
+                "INSERT INTO jobs(description,status) VALUES('other','failed') "
+                "RETURNING id"
+            )
+        )
+    missing = await db.fetchval(
+        "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,pvc_uid,"
+        "source,request_id,intent_digest,admitted_at,completed_at,outcome) "
+        "SELECT gen_random_uuid(),'job',$1::uuid,$2::uuid,'job_kept_disk_missing',"
+        "gen_random_uuid(),vm_job_cleanup_intent_digest($1::uuid,$3::uuid,$4::uuid,"
+        "$2::uuid,'job_kept_disk_missing',$5),"
+        "clock_timestamp()-interval '3 hours',"
+        "CASE $6 WHEN 'open' THEN NULL WHEN 'earlier' "
+        "THEN clock_timestamp()-interval '2 hours' ELSE clock_timestamp() END,"
+        "CASE $6 WHEN 'open' THEN NULL WHEN 'completed' THEN 'completed' "
+        "ELSE 'missing' END RETURNING id",
+        UUID(owner),
+        uuid4() if wrong == "disk" else UUID(pvc),
+        row["provision_generation"],
+        uuid4() if wrong == "vm" else UUID(vm),
+        wrong == "ordered",
+        wrong or "",
+    )
+
+    proof = await evidence(db, row["request_id"])
+
+    # It is no stop, and nobody may take it for a purge.
+    stop = await db.fetchval(
+        "SELECT vm_job_creation_stop_evidence($1)->>'disk'", row["request_id"]
+    )
+    assert stop == "retained"
+    if wrong:
+        assert proof is None
+        return
+    assert proof["kind"] == "physical_stop"
+    assert proof["cleanup_source"] == "job_kept_disk_missing"
+    assert proof["cleanup_admission_id"] == str(missing)
+    assert await db.delete_job(job.owner, prepared_stateless=True)
+    assert await db.get_job(job.owner) is None
 
 
 @pytest.mark.asyncio
@@ -635,6 +863,343 @@ async def test_the_typed_purge_knows_the_sleep_before_the_keep(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("next_vm", ["never_made", "on_another_disk", "waits"])
+async def test_the_typed_purge_knows_the_next_vm_that_was_never_made(
+    db, monkeypatch, next_vm
+):
+    """The Job was resumed on its kept disk, and ended while it waited for room."""
+    owner, request_id, identity, controller = await awake_job(db, monkeypatch)
+    vm = identity_of(identity, identity["pvc_uid"])
+    keep = {"purge": False, "provisioner": controller("retained")}
+    await clean_up(db, owner, vm, source="dispatcher_vm_recycle", **keep)
+    await recorded(db, owner, status="deleted", rootdisk="kept")
+    waits = next_vm == "waits"
+    changed = {
+        "request_id": str(uuid4()),
+        "provision_generation": str(uuid4()),
+        "state": "queued" if waits else "settled",
+        "reason": None if waits else "creation_never_issued",
+        "expected_pvc_uid": identity["pvc_uid"],
+        **dict.fromkeys(
+            (
+                "creation_admission_id",
+                "observed_vm_uid",
+                "observed_pvc_uid",
+                "ready_at",
+                "resolved_at" if waits else "ready_at",
+            )
+        ),
+    }
+    if next_vm == "on_another_disk":
+        changed["expected_pvc_uid"] = str(uuid4())
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "INSERT INTO vm_creation_retries SELECT (jsonb_populate_record(r,"
+            "$2::jsonb||jsonb_build_object('created_at',clock_timestamp(),"
+            "'boot_counted',FALSE))).* FROM vm_creation_retries r WHERE request_id=$1",
+            request_id,
+            json.dumps(changed),
+        )
+
+    if next_vm != "never_made":
+        with pytest.raises(asyncpg.CheckViolationError, match="current authority"):
+            await typed_purge(db, owner, vm, controller("purged"))
+        return
+    await typed_purge(db, owner, vm, controller("purged"))
+
+    rows = await creations(db, owner)
+    kinds = [(await evidence(db, row["request_id"]))["kind"] for row in rows]
+    assert kinds == ["retained_late_purge", "never_issued"]
+
+
+async def waits_for_its_first_vm(db, monkeypatch, kind, lane="pinned"):
+    """``no_quotas``: nothing but the creation is recorded. ``had_room``: its room was
+    reserved. ``allowed``: the controller was told to make it, and nothing was sent.
+    ``child``: a critic, whose Job ends it. ``child_in_repository``: it works in the
+    repository of that Job."""
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    policy, inventory, _, _ = await whole.environment(db)
+    if kind == "no_quotas":
+        retry = await creation.admit(db, *await creation.admitted_job(db, lane=lane))
+    else:
+        retry = await whole.waiter(db, policy, inventory, lane=lane)
+    owner, request_id = retry["job_id"], str(retry["request_id"])
+    if kind in ("had_room", "allowed"):
+        assert (await policy.admit(request_id=request_id))["action"] == "admitted"
+    if kind == "allowed":
+        store = VMCreationRetryStore(db)
+        [claim] = await store.claim_due(limit=1)
+        allowed = await store.authorize_controller(
+            request_id=request_id,
+            claim_token=str(claim["claim_token"]),
+            observed={
+                "job_id": str(owner),
+                "provision_generation": str(claim["provision_generation"]),
+                "request_digest": claim["request_digest"],
+                "controller_configuration_digest": claim[
+                    "controller_configuration_digest"
+                ],
+                "expected_pvc_uid": None,
+            },
+        )
+        assert allowed["allowed"], allowed
+    if kind.startswith("child"):
+        parent = await db.fetchval(
+            "INSERT INTO jobs(description,status) VALUES('its job','failed') "
+            "RETURNING id"
+        )
+        await db.execute("UPDATE jobs SET parent_job_id=$2 WHERE id=$1", owner, parent)
+        if kind == "child_in_repository":
+            name = f"job-{str(parent)[:8]}"
+            await db.execute(
+                "UPDATE jobs SET repo_name=$2,context=jsonb_set(context,"
+                "'{git_remote_url}',to_jsonb($3::text)) WHERE id=$1",
+                owner,
+                name,
+                f"https://git.example/srw/{name}.git",
+            )
+    if lane == "stateless":
+        await db.execute(
+            "INSERT INTO run_queue(unit_id,unit_kind,state) "
+            "VALUES($1,'worker_batch','queued') ON CONFLICT (unit_id) DO NOTHING",
+            owner,
+        )
+    return policy, retry
+
+
+async def its_delete_begins(db, owner):
+    """The mark and the closed queue row, as the first step of a Delete in the shared
+    pool leaves them."""
+    await db.execute(
+        "INSERT INTO run_queue(unit_id,unit_kind,state) VALUES($1,'worker_batch','done') "
+        "ON CONFLICT(unit_id) DO UPDATE SET state='done'",
+        owner,
+    )
+    await db.execute(
+        "UPDATE jobs SET context=context||'{\"_stateless_delete_pending\":true}' "
+        "WHERE id=$1",
+        owner,
+    )
+
+
+async def is_given_up(db, policy, retry, *, asked=False):
+    """What the background does with the creation of a Job that has ended."""
+    request_id = str(retry["request_id"])
+    if not asked:
+        await db.execute("SELECT request_vm_creation_retry_cancel($1)", retry["job_id"])
+    await VMResourceWaiterMaintenance(policy).maintain(request_id=request_id)
+    settled = await VMCreationRetryStore(db).settle_never_issued(request_id=request_id)
+    assert settled["settled"], settled
+
+
+async def nothing_to_clean_up(db, owner, generation):
+    """The finished clean-up of a VM and a disk that never were."""
+    identity = SimpleNamespace(
+        provision_generation=generation, vm_uid=None, rootdisk_pvc_uid=None
+    )
+    _, _, request_id, digest, _ = vm_cleanup_request_identity(
+        owner_kind="job",
+        owner_id=owner,
+        identity=identity,
+        source="job_terminal_vm_release",
+        purge_disk=True,
+    )
+    store = VMWorkspaceRecoveryStore(db)
+    permit = await store.acquire_cleanup_permit(
+        owner_kind="job",
+        owner_id=owner,
+        pvc_uid=None,
+        request_id=request_id,
+        source="job_terminal_vm_release",
+        intent_digest=digest,
+    )
+    assert permit.allowed, permit
+    await store.complete_cleanup_permit(permit.admission_id, outcome="completed")
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{vm,status}','\"deleted\"') "
+        "WHERE id=$1",
+        owner,
+    )
+    return permit.admission_id
+
+
+async def made_no_vm(db, owner, generation):
+    return await db.fetchval(
+        "SELECT job_vm_creation_never_issued_terminal_source($1,$2)", owner, generation
+    )
+
+
+FIRST_VMS = pytest.mark.parametrize(
+    "kind", ["no_quotas", "had_room", "allowed", "child", "child_in_repository"]
+)
+
+
+@pytest.mark.asyncio
+@FIRST_VMS
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+async def test_a_job_whose_first_vm_was_never_made_can_be_deleted(
+    db, monkeypatch, kind, status
+):
+    lane = "stateless" if status == "cancelled" else "pinned"
+    policy, retry = await waits_for_its_first_vm(db, monkeypatch, kind, lane)
+    owner, generation = retry["job_id"], str(retry["provision_generation"])
+    if status == "cancelled":
+        assert (await db.cancel_stateless_job(str(owner)))[0]
+    else:
+        await db.execute("UPDATE jobs SET status='failed' WHERE id=$1", owner)
+    assert not await made_no_vm(db, owner, generation)
+    await is_given_up(db, policy, retry, asked=status == "cancelled")
+    assert await made_no_vm(db, owner, generation)
+    # Only a finished clean-up speaks for it, like for every other VM.
+    assert await evidence(db, retry["request_id"]) is None
+
+    cleanup = await nothing_to_clean_up(db, owner, generation)
+    if lane == "stateless":
+        await its_delete_begins(db, owner)
+
+    proof = await evidence(db, retry["request_id"])
+    assert (proof["kind"], proof["vm_uid"], proof["pvc_uid"]) == (
+        "never_issued",
+        None,
+        None,
+    )
+    assert proof["cleanup_admission_id"] == str(cleanup)
+    assert await db.delete_job(str(owner), prepared_stateless=lane == "stateless")
+    assert await db.get_job(str(owner)) is None
+
+
+@pytest.mark.asyncio
+@FIRST_VMS
+@pytest.mark.parametrize(
+    "spoiled",
+    [
+        "UPDATE jobs SET status='paused' WHERE id=$1",
+        "UPDATE jobs SET context=jsonb_set(context,'{vm,vm_uid}',"
+        "to_jsonb(gen_random_uuid()::text)) WHERE id=$1",
+        "UPDATE vm_creation_retries SET observed_vm_uid=gen_random_uuid() "
+        "WHERE job_id=$1",
+        "UPDATE vm_creation_retries SET expected_pvc_uid=gen_random_uuid() "
+        "WHERE job_id=$1",
+        "UPDATE vm_creation_retries SET state='queued',resolved_at=NULL "
+        "WHERE job_id=$1",
+        "INSERT INTO vm_creation_effects(effect_nonce,request_id,effect_number,"
+        "effect_kind,carrier_uid,carrier_namespace,carrier_intent) SELECT "
+        "gen_random_uuid(),request_id,9,'vm',gen_random_uuid(),'workers','{}' "
+        "FROM vm_creation_retries WHERE job_id=$1",
+    ],
+    ids=["resumed", "recorded_vm", "seen_vm", "a_disk", "goes_on", "sent_for"],
+)
+async def test_a_first_vm_that_may_have_been_made_is_not_never_made(
+    db, monkeypatch, kind, spoiled
+):
+    policy, retry = await waits_for_its_first_vm(db, monkeypatch, kind)
+    owner, generation = retry["job_id"], str(retry["provision_generation"])
+    await db.execute("UPDATE jobs SET status='failed' WHERE id=$1", owner)
+    await is_given_up(db, policy, retry)
+    await nothing_to_clean_up(db, owner, generation)
+    assert await made_no_vm(db, owner, generation)
+
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(spoiled, owner)
+
+    assert not await made_no_vm(db, owner, generation)
+    if "UPDATE jobs" not in spoiled:
+        assert await evidence(db, retry["request_id"]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+@pytest.mark.parametrize("case", ["given_up", "asked", "resumed", "another_job"])
+async def test_a_first_vm_whose_settings_were_still_asked_for(db, lane, case):
+    """No creation is recorded yet, so nothing but the note on the Job says it."""
+    job = await preflight.initial_job(db, lane=lane)
+    store = VMCreationPreflightStore(db)
+    request, vm = preflight.candidate(job)
+    await store.begin(job_id=str(job), request=request, fresh_context=vm)
+    generation = vm["provision_generation"]
+    await db.execute("UPDATE jobs SET status='cancelled' WHERE id=$1", job)
+    if case != "asked":
+        assert not await made_no_vm(db, job, generation)
+        assert await store.settle_cancelled(limit=10) == 1
+    if case == "resumed":
+        await db.execute("UPDATE jobs SET status='paused' WHERE id=$1", job)
+    if case == "another_job":
+        async with db.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL session_replication_role=replica")
+            await conn.execute(
+                "UPDATE jobs SET context=jsonb_set(context,'{vm,creation_preflight,"
+                "job_id}',to_jsonb(gen_random_uuid()::text)) WHERE id=$1",
+                job,
+            )
+
+    if case != "given_up":
+        assert not await made_no_vm(db, job, generation)
+        with pytest.raises(asyncpg.CheckViolationError, match="process-zero"):
+            await db.execute(
+                "UPDATE jobs SET context=context-'vm' WHERE id=$1",
+                job,
+            )
+        return
+    assert await made_no_vm(db, job, generation)
+    # There is nothing to keep of it: the note may go, and then the Job.
+    await db.execute("UPDATE jobs SET context=context-'vm' WHERE id=$1", job)
+    if lane == "stateless":
+        await its_delete_begins(db, job)
+    assert await db.delete_job(str(job), prepared_stateless=lane == "stateless")
+    assert await db.get_job(str(job)) is None
+
+
+WRITES = {
+    "the_mark_of_its_delete": "context||'{\"_stateless_delete_pending\":true}'",
+    "a_notice": "jsonb_set(context,'{notices}','[{\"kind\":\"a_notice\"}]')",
+    "its_retention": 'context||\'{"retention":{"days":30}}\'',
+    "the_status_of_the_vm": "jsonb_set(context,'{vm,status}','\"failed\"')",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [False, True], ids=["never_made", "it_ran"])
+@pytest.mark.parametrize("made", ["first_vm", "first_settings", "next_vm"])
+async def test_a_job_whose_vm_was_never_made_can_still_be_written_to(
+    db, monkeypatch, made, stopped
+):
+    """The proof that it never was is no stop: the record may stay as it is. A real
+    receipt still keeps the same record from coming back."""
+    if made == "first_settings":
+        owner = await preflight.initial_job(db)
+        store = VMCreationPreflightStore(db)
+        request, vm = preflight.candidate(owner)
+        await store.begin(job_id=str(owner), request=request, fresh_context=vm)
+        generation = vm["provision_generation"]
+        await db.execute("UPDATE jobs SET status='cancelled' WHERE id=$1", owner)
+        assert await store.settle_cancelled(limit=10) == 1
+    elif made == "first_vm":
+        policy, retry = await waits_for_its_first_vm(db, monkeypatch, "had_room")
+        owner, generation = retry["job_id"], str(retry["provision_generation"])
+        await db.execute("UPDATE jobs SET status='failed' WHERE id=$1", owner)
+        await is_given_up(db, policy, retry)
+    else:
+        job = await waking_job(db, monkeypatch)
+        source = await job.ask_for_vm()
+        owner, generation = UUID(job.owner), str(source["provision_generation"])
+        await db.execute("UPDATE jobs SET status='failed' WHERE id=$1", owner)
+        await gives_the_wake_up(db, job, source)
+    assert await made_no_vm(db, owner, generation)
+    if stopped:
+        await process_zero(db, str(owner), generation)
+
+    for write in WRITES.values():
+        statement = f"UPDATE jobs SET context={write} WHERE id=$1"
+        if stopped:
+            with pytest.raises(asyncpg.CheckViolationError, match="may not be react"):
+                await db.execute(statement, owner)
+        else:
+            assert await db.execute(statement, owner) == "UPDATE 1"
+
+
+@pytest.mark.asyncio
 async def test_a_vm_that_never_got_a_machine_gives_its_charge_back(db, monkeypatch):
     """Quotas are on and no launcher ever ran, so none was ever bound."""
     job = await waking_job(db, monkeypatch)
@@ -754,7 +1319,9 @@ async def test_a_vm_that_had_a_machine_needs_the_receipt_of_its_stop(db, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stopped_by", ["sleep", "clean_up", "nobody"])
+@pytest.mark.parametrize(
+    "stopped_by", ["sleep", "clean_up", "its_delete", "another_vm", "nobody"]
+)
 async def test_a_vm_that_was_recorded_while_quotas_were_off(
     db, monkeypatch, stopped_by
 ):
@@ -776,15 +1343,38 @@ async def test_a_vm_that_was_recorded_while_quotas_were_off(
         )
         if stopped_by != "sleep":
             await conn.execute("DELETE FROM vm_idle_operations WHERE id=$1", job.id)
+        if stopped_by == "nobody":
+            await conn.execute(
+                "DELETE FROM managed_repository_process_zero_receipts "
+                "WHERE owner_id=$1",
+                UUID(job.owner),
+            )
     if stopped_by == "clean_up":
         await clean_up(
             db, job.owner, slept(job), source="dispatcher_vm_recycle", purge=False
         )
-    await clean_up(
+    purge = await clean_up(
         db, job.owner, slept(job), source="job_terminal_vm_release", purge=True
     )
+    if stopped_by == "another_vm":
+        # Of the same disk, and not of this VM.
+        async with db.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL session_replication_role=replica")
+            await conn.execute(
+                "UPDATE vm_workspace_cleanup_admissions SET intent_digest="
+                "vm_job_cleanup_intent_digest(owner_id,$2::uuid,gen_random_uuid(),"
+                "pvc_uid,source,true) WHERE id=$1",
+                purge["id"],
+                row["provision_generation"],
+            )
     proof = await evidence(db, row["request_id"])
-    assert (proof is None) is (stopped_by == "nobody")
+    if stopped_by in ("another_vm", "nobody"):
+        assert proof is None
+        return
+    assert proof["kind"] == "physical_stop"
+    assert proof["cleanup_admission_id"] == str(purge["id"])
+    kept = {"sleep": "retained", "clean_up": "retained", "its_delete": "purged"}
+    assert proof["stop"]["disk"] == kept[stopped_by]
 
 
 @pytest.mark.asyncio
@@ -822,6 +1412,158 @@ async def test_only_a_cancel_needs_its_own_keep_of_a_running_vm(
     else:
         with pytest.raises(asyncpg.CheckViolationError, match="bootstrap"):
             await admits
+
+
+# --- a Job that was approved while its VM slept -------------------------------
+
+
+async def approved_asleep(db, monkeypatch, *, recorded=True):
+    """Its decision names the command of its last report, and its disk is purged."""
+    job = await sleeping_job(db, monkeypatch)
+    owner, command = UUID(job.owner), uuid4()
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "INSERT INTO job_completion_commands(id,job_id,report_seq,"
+            "client_report_id,payload,payload_digest,accepted_lease_token,"
+            "requested_by,state,outcome,finalized_at,deadline_at,code_version) "
+            "VALUES($1,$2,1,gen_random_uuid(),'{}',$3,71,'review','done','{}',"
+            "now(),now(),'review')",
+            command,
+            owner,
+            "sha256:" + "a" * 64,
+        )
+        await conn.execute(
+            "UPDATE vm_idle_operations SET terminal_source_command_id=$2,"
+            "terminal_decided_at=now(),storage_disposition='retention_unknown',"
+            "terminal_publication='{\"version\":1}' WHERE id=$1",
+            job.id,
+            command,
+        )
+    await ends(db, job.owner, status="completed")
+    await clean_up(db, job.owner, slept(job), source="public_vm_delete", purge=True)
+    if not recorded:
+        async with db.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL session_replication_role=replica")
+            for table in ("vm_creation_retries", "vm_job_creation_owners"):
+                await conn.execute(f"DELETE FROM {table} WHERE job_id=$1", owner)
+            await conn.execute(
+                "UPDATE jobs SET context=jsonb_set(context #- '{vm,creation_request_id}'"
+                " #- '{vm,creation_preflight}','{vm,rootdisk}','\"purged\"') WHERE id=$1",
+                owner,
+            )
+    return job
+
+
+LET_GO = (
+    "UPDATE vm_idle_operations SET terminal_source_command_id=NULL,"
+    "terminal_decided_at=NULL,storage_disposition=NULL,terminal_publication=NULL,"
+    "terminal_published_at=NULL,terminal_publication_retry_after=NULL"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "older"])
+async def test_a_job_that_was_approved_in_its_sleep_can_be_deleted(
+    db, monkeypatch, recorded
+):
+    job = await approved_asleep(db, monkeypatch, recorded=recorded)
+    before = dict(await job.operation())
+
+    assert await db.delete_job(
+        job.owner,
+        prepared_stateless=True,
+        vm_proof={"provision_generation": job.identity["generation"]},
+    )
+
+    assert await db.get_job(job.owner) is None
+    left = dict(await job.operation())
+    changed = {key for key in left if left[key] != before[key]}
+    assert changed == {
+        "terminal_source_command_id",
+        "terminal_decided_at",
+        "storage_disposition",
+        "terminal_publication",
+    }
+    assert left["stop_evidence"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spoiled",
+    [
+        None,
+        "UPDATE vm_idle_operations SET phase='suspended',closed_at=NULL WHERE id=$1",
+        "UPDATE vm_idle_operations SET pvc_uid=gen_random_uuid() WHERE id=$1",
+        "UPDATE vm_workspace_cleanup_admissions SET pvc_uid=gen_random_uuid() "
+        "WHERE source='public_vm_delete' AND $1::uuid IS NOT NULL",
+        "UPDATE vm_workspace_cleanup_admissions SET completed_at=NULL,outcome=NULL "
+        "WHERE source='public_vm_delete' AND $1::uuid IS NOT NULL",
+        "DELETE FROM vm_job_creation_terminal_packets WHERE $1::uuid IS NOT NULL",
+        "UPDATE vm_job_creation_owners SET deleted_at=NULL,deletion_receipt=NULL "
+        "WHERE $1::uuid IS NOT NULL",
+    ],
+    ids=[
+        "nothing",
+        "open_operation",
+        "another_disk_held",
+        "another_disk_purged",
+        "purge_not_finished",
+        "no_proof",
+        "no_delete",
+    ],
+)
+async def test_a_decision_goes_only_with_its_job_and_its_disk(db, monkeypatch, spoiled):
+    class Undo(Exception):
+        pass
+
+    job, went = await approved_asleep(db, monkeypatch), []
+    async with db.acquire() as conn:
+        outer = conn.transaction()
+        await outer.start()
+        await db._capture_vm_job_delete_audit(
+            conn,
+            UUID(job.owner),
+            status="completed",
+            deletion_reason="test",
+            prepared_stateless=True,
+        )
+        if spoiled is not None:
+            await conn.execute("SET LOCAL session_replication_role=replica")
+            assert (await conn.execute(spoiled, job.id))[-2:] != " 0"
+            await conn.execute("SET LOCAL session_replication_role=origin")
+        for more in ("", ",reason='other'", ",stop_evidence='{}'"):
+            try:
+                async with conn.transaction():
+                    await conn.execute(f"{LET_GO}{more} WHERE id=$1", job.id)
+                    went.append(more)
+                    raise Undo
+            except Undo:
+                pass
+            except asyncpg.CheckViolationError as refused:
+                assert "retention identity is immutable" in str(refused)
+        await outer.rollback()
+    # And with it nothing else of the row.
+    assert went == ([""] if spoiled is None else [])
+
+
+@pytest.mark.asyncio
+async def test_a_decision_is_not_let_go_while_its_job_stays(db, monkeypatch):
+    """The mark that allows it cannot be committed without the Delete."""
+    job = await approved_asleep(db, monkeypatch)
+    before = dict(await job.operation())
+
+    with pytest.raises(asyncpg.CheckViolationError, match="must commit together"):
+        async with db.acquire() as conn, conn.transaction():
+            await db._capture_vm_job_delete_audit(
+                conn,
+                UUID(job.owner),
+                status="completed",
+                deletion_reason="test",
+                prepared_stateless=True,
+            )
+            await conn.execute(LET_GO + " WHERE id=$1", job.id)
+    assert dict(await job.operation()) == before
 
 
 @pytest.mark.asyncio

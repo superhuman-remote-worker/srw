@@ -548,7 +548,7 @@ async def resume_on_kept_disk_then_delete(
     [
         ("awake", "wake_request"),
         ("awake", "ready_identity"),
-        ("awake", "open_operation"),
+        ("awake", "vm_not_ready"),
         ("awake", "slept_pod"),
         ("asleep", "runtime_generation"),
         ("asleep", "wake_pvc"),
@@ -575,8 +575,10 @@ async def test_end_after_idle_wake_refuses_inexact_wake_evidence(
             "jsonb_set(thread_wake_ready_identity,'{vm_uid}',"
             "to_jsonb(gen_random_uuid()::text)) WHERE id=$1"
         ),
-        "open_operation": (
-            "UPDATE vm_idle_operations SET phase='waking',closed_at=NULL WHERE id=$1"
+        # An agent came, and the wake has not noted its VM as ready.
+        "vm_not_ready": (
+            "UPDATE vm_idle_operations SET phase='waking',closed_at=NULL,"
+            "wake_ready_at=NULL,thread_wake_ready_identity=NULL WHERE id=$1"
         ),
         # The captured agent would be the Pod the sleep stopped.
         "slept_pod": (
