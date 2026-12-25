@@ -115,7 +115,7 @@ async def test_hits_keep_the_searchs_order_and_say_what_found_them(search):
     search.db.fetch.return_value = [
         r for r in search.db.fetch.return_value if r["note_id"] != "gone"
     ]
-    found = await search.store.search_chunks([KB], "auth")
+    found = await search.store.search_chunks([KB], "auth", exact=["x"], tags=["t"])
     assert [(r.note_id, r.matched_arms) for r in found] == [
         ("a", ["exact"]),
         ("b", ["sparse", "tag"]),
@@ -127,6 +127,14 @@ async def test_hits_keep_the_searchs_order_and_say_what_found_them(search):
     assert "ki.status = ANY($3::text[])" in statement
     # They carry no vector: 16 KB a note that nobody reads.
     assert "ki.*" not in statement and "ki.embedding," not in statement
+
+
+@pytest.mark.asyncio
+async def test_a_plain_search_does_not_say_what_found_a_note(search):
+    """It would stand behind every note an agent is given."""
+    search.finds(("a", ["dense", "sparse", "recency"]))
+    (found,) = await search.store.search_chunks([KB], "auth")
+    assert found.matched_arms == []
 
 
 @pytest.mark.asyncio

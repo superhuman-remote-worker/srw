@@ -225,7 +225,8 @@ class KnowledgeRecord:
     indexed_at: Optional[datetime] = None
     content_hash: Optional[str] = None
     # Which parts of the search found this note (dense, sparse, recency, exact,
-    # tag). Set by search_chunks; no column of knowledge_index.
+    # tag). Set by search_chunks for a search with exact or tags, or by words
+    # alone; no column of knowledge_index.
     matched_arms: List[str] = field(default_factory=list)
 
     @classmethod
@@ -1537,6 +1538,29 @@ class KnowledgeStore:
             "UPDATE kb_index_watermark SET headers_read_at = NOW(), "
             "types_derived_at = NOW() WHERE kb_id = $1",
             kb_id,
+        )
+
+    async def has_notes_without_body_line(self, kb_id: uuid.UUID) -> bool:
+        """Whether some note was stored before ``body_line`` existed."""
+        return bool(
+            await self.db.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM knowledge_index "
+                "WHERE kb_id = $1 AND path IS NOT NULL AND body_line IS NULL)",
+                kb_id,
+            )
+        )
+
+    async def store_body_line(
+        self, kb_id: uuid.UUID, path: str, blob_sha: str, line: int
+    ) -> None:
+        """Say where the text begins in a file whose header says nothing else."""
+        await self.db.execute(
+            "UPDATE knowledge_index SET body_line = $4 "
+            "WHERE kb_id = $1 AND path = $2 AND blob_sha = $3",
+            kb_id,
+            path,
+            blob_sha,
+            line,
         )
 
     async def has_notes_without_change_date(self, kb_id: uuid.UUID) -> bool:
@@ -2999,10 +3023,13 @@ class KnowledgeStore:
                 rrf_k=rrf_k,
             ),
         )
+        # An agent is told what found a note only where that says something:
+        # when it asked in several ways, or when the words had to decide alone.
+        tell = bool(exact or tags or found.by_words)
         records = []
         for hit, row in found.notes:
             record = KnowledgeRecord.from_row(row)
-            record.matched_arms = hit.arms
+            record.matched_arms = hit.arms if tell else []
             records.append(record)
         return KnowledgeSearchResults(records, lexical_fallback=found.by_words)
 

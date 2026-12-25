@@ -109,6 +109,10 @@ def _deps(notes):
     store.get_watermark.return_value = None
     store.get_indexed_blob_shas.return_value = {}
     store.mark_notes_for_embedding.return_value = 0
+    store.has_notes_without_change_date.return_value = False
+    store.has_notes_without_body_line.return_value = False
+    store.list_notes_without_change_date.return_value = {}
+    store.list_notes_without_properties.return_value = {}
     store.store_note_text.return_value = StoredNote(True, "sha")
 
     svc = MagicMock()

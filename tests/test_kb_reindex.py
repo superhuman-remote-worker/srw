@@ -81,6 +81,7 @@ def _make_deps(
     store.store_note_text.return_value = StoredNote(True, "sha", embedded=False)
     store.mark_notes_for_embedding.return_value = 0
     store.has_notes_without_change_date.return_value = False
+    store.has_notes_without_body_line.return_value = False
     store.list_notes_without_change_date.return_value = {}
     store.delete_kb_note.return_value = True
     store.list_notes_without_properties.return_value = {}

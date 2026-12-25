@@ -1146,7 +1146,13 @@ async def _reindex_kb_unlocked(
         embedding_version_for_service(embedding_service) if embedding_service else None
     )
     current_version = reindex_pipeline_version(embedding_stamp, root_path)
-    headers_read = wm is not None and wm.headers_read_at is not None
+    # The mark says that every header was read once. Notes stored since then by
+    # a version that did not know `body_line` lack it and are read again.
+    headers_read = (
+        wm is not None
+        and wm.headers_read_at is not None
+        and not await store.has_notes_without_body_line(kb_id)
+    )
     if (
         wm is not None
         and wm.indexed_commit == head
@@ -1321,7 +1327,10 @@ async def _read_indexed_headers(
             )
             continue
         fields = await asyncio.to_thread(read_header, path, text)
-        if fields is not None:
+        if fields is None:
+            # Indexed by an earlier, more lenient reader. It stays as it is.
+            await store.store_body_line(kb_id, path, sha, body_line(text))
+        else:
             batch.append(
                 {
                     **fields,
