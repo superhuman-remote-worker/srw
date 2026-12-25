@@ -216,6 +216,25 @@ async def add_control_claim(db, job_id, *, seconds_left):
     )
 
 
+async def add_talk(db, job_id, status, *, began=0, accepted=None, handoff=None):
+    """A live talk with the job; ``began`` and ``accepted`` are seconds ago."""
+    return await db.fetchval(
+        "INSERT INTO live_sessions(provider_session_id,origin,status,job_id,"
+        "created_at,accepted_at,handoff) VALUES(gen_random_uuid()::text,'api',$1,$2,"
+        "now()-make_interval(secs=>$3::int),now()-make_interval(secs=>$4::int),"
+        "$5::jsonb) RETURNING id",
+        status,
+        job_id,
+        began,
+        accepted,
+        json.dumps({} if handoff is None else handoff),
+    )
+
+
+async def end_talks(db, job_id):
+    await db.execute("UPDATE live_sessions SET status='ended' WHERE job_id=$1", job_id)
+
+
 async def start_work(db, job_id, kind):
     """One of :data:`OPEN_WORK`, or its finished counterpart: ``done``,
     ``expired_claim``, ``queued_unit``, ``expired_lease``."""
@@ -1074,6 +1093,35 @@ async def test_the_authority_ends_with_open_work(db, work):
 
     await remove_work(db, job_id)
     assert await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+async def test_the_authority_ends_with_a_live_talk(db):
+    job_id, record = await recorded_job(db)
+    release = {"job_id": job_id, "release_id": record.release_id}
+
+    await add_talk(db, job_id, "ringing")
+    assert not await authority(db, job_id, record)
+    assert await idle_release_stopped_by_open_work(db, **release) == "live_talk"
+
+    await end_talks(db, job_id)
+    assert await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+async def test_a_job_somebody_talks_to_does_not_take_the_turn_of_another(db):
+    talking = str(await entered_job(db))
+    await add_talk(db, UUID(talking), "active", accepted=0)
+    await asyncio.sleep(0.01)
+    other = str(await eligible_job(db))
+    unfinished = {}
+
+    due = await due_idle_release_job_ids(
+        db, job_ids=[talking, other], wait_seconds=1, unfinished=unfinished
+    )
+
+    assert due == [other, talking]
+    assert unfinished == {talking: "live_talk"}
 
 
 @pytest.mark.asyncio

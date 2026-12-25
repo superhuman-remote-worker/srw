@@ -130,6 +130,7 @@ from orchestrator.services.thread_retirement import (
     stateless_workspace_asleep_for,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from orchestrator.services.workspace_sleep_gate import open_work_reason
 from shared.container_idle_wait import container_job_runtime_identity
 from shared.session_retirement import stateless_retirement_authority
 from shared.workspace_disk import volume_uid_from_backing
@@ -1805,8 +1806,9 @@ class ContainerIdleReleaseService:
         also takes the authority away. An authority that cannot be read is
         ``authority_unavailable``, not a person's act, and neither is
         open work of a job that is otherwise as recorded: that is
-        ``completion_open`` for its own unfinished execution work and
-        ``shared_child`` for a child on its Pod.
+        ``completion_open`` for its own unfinished execution work,
+        ``live_talk`` for a call with it and ``shared_child`` for a child on
+        its Pod.
         """
         if not container_idle_release_enabled():
             return "switch_off"
@@ -1824,9 +1826,7 @@ class ContainerIdleReleaseService:
                     job_id,
                     open_work,
                 )
-                return (
-                    "shared_child" if open_work == "shared_child" else "completion_open"
-                )
+                return open_work_reason(open_work)
         except Exception:
             logger.warning(
                 "Idle release authority of job %s could not be read",

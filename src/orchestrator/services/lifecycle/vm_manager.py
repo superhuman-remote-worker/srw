@@ -87,6 +87,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     completed_cleanup_outcome,
     lifecycle_vm_cleanup_identity,
 )
+from orchestrator.services.workspace_sleep_gate import live_talk_sql
 from shared.pinned_vm_creation_retirement import (
     failed_vm_generation,
     vm_was_only_wanted,
@@ -404,6 +405,9 @@ class VMInstanceManager:
             return False
         # The agent of a cancelled Job has not stopped yet.
         if inst.metadata.get("agent_works"):
+            return False
+        # Somebody talks to a waiting Job.
+        if inst.metadata.get("live_talk"):
             return False
         ide_session_status = inst.metadata.get("ide_session_status")
         if ide_session_status in ("restoring", "active", "idle"):
@@ -2401,7 +2405,9 @@ class VMInstanceManager:
                                  AND NOT COALESCE(
                                      context->'vm'->>'status', '') = ANY($2::text[])
                                 THEN {OTHER_WRITERS_SQL} END AS other_writers,
-                           {CANCELLED_AGENT_WORKS_SQL} AS agent_works
+                           {CANCELLED_AGENT_WORKS_SQL} AS agent_works,
+                           status <> ALL($1::text[])
+                               AND {live_talk_sql("jobs.id")} AS live_talk
                     FROM jobs
                     WHERE context->'vm' IS NOT NULL
                       AND context->'vm' <> '{{}}'::jsonb
@@ -2448,6 +2454,7 @@ class VMInstanceManager:
                     "execution_lane": r.get("execution_lane"),
                     "job_dispatchable": dispatchable,
                     "agent_works": r.get("agent_works") is True,
+                    "live_talk": r.get("live_talk") is True,
                     # Carried for the infra_transient reap carve-out: a job
                     # paused for a DB-blip retry must keep its VM, or the retry
                     # resumes into an empty workspace. (Defect 1b)
@@ -2558,6 +2565,7 @@ class VMInstanceManager:
             metadata["job_updated_at"] = row.get("owner_updated_at")
             metadata["job_dispatchable"] = bool(row.get("job_dispatchable"))
             metadata["agent_works"] = bool(row.get("agent_works"))
+            metadata["live_talk"] = bool(row.get("live_talk"))
             metadata["job_freeze"] = row.get("job_freeze_data") or {}
         else:
             metadata["thread_status"] = row.get("owner_status")

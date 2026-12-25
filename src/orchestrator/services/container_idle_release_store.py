@@ -363,6 +363,7 @@ async def _locked_release(
 _ANSWER_OF_REASON = {
     "runtime_changed": "runtime_changed",
     "completion_hold": "completion_open",
+    "talk_hold": "live_talk",
     "dependent_hold": "shared_child",
     "activity_lease": "access_lease",
 }
@@ -379,7 +380,8 @@ async def record_idle_release(
     no ``SHA256:`` host key), ``episode_missing`` (no episode, or one that
     times another kind of wait), ``runtime_changed`` (the episode names
     another Pod), ``completion_open`` (unfinished execution work,
-    :mod:`~orchestrator.services.workspace_sleep_gate`), ``shared_child``,
+    :mod:`~orchestrator.services.workspace_sleep_gate`), ``live_talk`` (a call
+    with the job is running), ``shared_child``,
     ``access_lease``, ``backoff`` (a release was dropped less than
     ``wait_seconds`` ago), ``warm`` (the wait or the last access is younger
     than ``wait_seconds``). An episode that begins in the future (the

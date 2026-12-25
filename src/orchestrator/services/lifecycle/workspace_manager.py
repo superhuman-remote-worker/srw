@@ -59,6 +59,10 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceOwner,
 )
+from orchestrator.services.workspace_sleep_gate import (
+    live_talk_holds_on_conn,
+    open_work_reason,
+)
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
@@ -741,9 +745,10 @@ class WorkspaceInstanceManager:
         for job_id, work in without_a_turn.items():
             if job_id not in said:
                 logger.info(
-                    "Idle release of job %s: skipped (completion_open), "
+                    "Idle release of job %s: skipped (%s), "
                     "unfinished work without a turn: %s",
                     job_id,
+                    open_work_reason(work),
                     work,
                 )
         self._idle_jobs_with_unfinished_work = said | without_a_turn.keys()
@@ -842,6 +847,9 @@ class WorkspaceInstanceManager:
                     )
                     metadata["idle_check_refuses"] = automatic_cleanup_refuses(
                         **owner, freeze_data=row.get("freeze_data")
+                    ) or (
+                        metadata["job_status"] in _IDLE_JOB_STATUSES
+                        and await self._live_talk_holds(job_id)
                     )
                     metadata["creation_unsettled"] = await self._job_creation_unsettled(
                         job_id, row, ws_ctx
@@ -1004,8 +1012,9 @@ class WorkspaceInstanceManager:
             # Cancel for the claim's lease and ends in a refused give_up.
             return False
         if inst.metadata.get("idle_check_refuses"):
-            # The same holds for a Job that works or is picked up again
-            # without a person: the admission of its cleanup asks this too.
+            # The same holds for a Job that works, is picked up again without
+            # a person or is on the phone: the admission of its cleanup asks
+            # this too.
             return False
         job_status = inst.metadata.get("job_status")
         thread_status = inst.metadata.get("thread_status")
@@ -2242,6 +2251,20 @@ class WorkspaceInstanceManager:
             for pod in result.items
             if JOB_SAVE_POD_LABEL not in (pod.metadata.labels or {})
         ]
+
+    async def _live_talk_holds(self, job_id: str) -> bool:
+        """True while somebody talks to this waiting job. On a DB error too,
+        as in ``_live_shared_child_exists``."""
+        if self._db is None:
+            return False
+        try:
+            async with self._db.acquire() as conn:
+                return await live_talk_holds_on_conn(conn, job_id=job_id)
+        except Exception:
+            logger.exception(
+                "Failed to check for a live talk with job %s; not reaping", job_id
+            )
+            return True
 
     async def _fetch_job(self, job_id: str) -> dict[str, Any] | None | Any:
         """Bound-row lookup: the row, None when confirmed absent, or

@@ -19,6 +19,10 @@ or the transaction that decides:
 and the settle's admission
 (``prepare_managed_repository_workspace_cleanup_intent``).
 
+**A live talk** counts as such work, with a reason of its own: a job can wait
+while somebody is on the phone with it (:func:`live_talk_sql`). The reaper and
+the release of a VM, which do not ask the gate, ask for it themselves.
+
 The answer does not depend on ``completionCommandsEnabled``: a command
 accepted while it was on is still unfinished after it was turned off. Nothing
 here takes a lock or writes.
@@ -54,7 +58,7 @@ from shared.workspace_idle_policy import (
     read_episode,
 )
 
-UnfinishedWork = Literal["command", "control_claim", "worker_batch"]
+UnfinishedWork = Literal["command", "control_claim", "worker_batch", "live_talk"]
 
 
 def unfinished_command_sql(job: str) -> str:
@@ -93,11 +97,52 @@ def leased_worker_batch_sql(job: str) -> str:
     )
 
 
+def live_talk_sql(job: str) -> str:
+    """The SQL condition "somebody talks to this job now".
+
+    ``job`` as for :func:`unfinished_command_sql`. A talk (a phone call) runs
+    while its row is ``ringing`` or ``active``, but the end of one is not
+    always written: the orchestrator may stop while it rings, and the line or
+    its pod may be gone for good. So a row counts for a limited time: 120
+    seconds from its creation while it rings, and the longest talk its line
+    allows (900 seconds when that is no whole number) plus 120 seconds once it
+    is active. The pod's lease on the row says less: it runs out in a talk that
+    moves to another pod, and a dead pod still holds one.
+    """
+    longest = "talk.handoff->'limits'->>'max_duration_s'"
+    return (
+        "EXISTS (SELECT 1 FROM live_sessions talk "
+        f"WHERE talk.job_id = {job} AND clock_timestamp() < CASE talk.status "
+        "WHEN 'ringing' THEN talk.created_at + interval '120 seconds' "
+        "WHEN 'active' THEN COALESCE(talk.accepted_at, talk.created_at) "
+        "+ make_interval(secs => 120 + "
+        f"CASE WHEN {longest} ~ '^[0-9]{{1,5}}$' THEN ({longest})::int "
+        "ELSE 900 END) END)"
+    )
+
+
+async def live_talk_holds_on_conn(conn, *, job_id: UUID) -> bool:
+    """Whether somebody talks to a job that has not ended.
+
+    For a cleanup that does not ask the gate. Binding a talk to a job waits for
+    the job's row (its foreign key takes it), so a caller that holds the row
+    ``FOR UPDATE`` sees the talk or comes before it.
+    """
+    return bool(
+        await conn.fetchval(
+            f"SELECT {live_talk_sql('j.id')} FROM jobs j WHERE j.id = $1::uuid "
+            "AND j.status NOT IN ('completed', 'failed', 'cancelled')",
+            job_id,
+        )
+    )
+
+
 def unfinished_work_columns_sql(job: str) -> str:
     """The columns :func:`unfinished_work_in_row` reads, for a SELECT list."""
     return (
         f"{unfinished_command_sql(job)} AS command_open, "
         f"{leased_worker_batch_sql(job)} AS worker_batch_leased, "
+        f"{live_talk_sql(job)} AS live_talk, "
         "extract(epoch FROM clock_timestamp())::float8 AS now_epoch"
     )
 
@@ -118,7 +163,15 @@ def unfinished_work_in_row(
         return "control_claim"
     if row["worker_batch_leased"]:
         return "worker_batch"
+    if row["live_talk"]:
+        return "live_talk"
     return None
+
+
+def open_work_reason(work: str) -> str:
+    """The reason a release gives for open work: a live talk and a child on the
+    Pod (``shared_child``) have their own, the rest is ``completion_open``."""
+    return work if work in ("live_talk", "shared_child") else "completion_open"
 
 
 async def unfinished_execution_work_on_conn(
@@ -127,9 +180,9 @@ async def unfinished_execution_work_on_conn(
     """The job's unfinished execution work, or None.
 
     A statement of its own, for a caller that holds the job's row lock and
-    passes the context it read under it: accepting a command and claiming a
-    control take the same lock, so either is seen here or comes after the
-    caller's own write.
+    passes the context it read under it: accepting a command, claiming a
+    control and binding a talk take the same lock, so each is seen here or
+    comes after the caller's own write.
     """
     row = await conn.fetchrow(
         f"SELECT {unfinished_work_columns_sql('$1::uuid')}", job_id
@@ -299,7 +352,8 @@ def job_sleep_decision(facts: JobSleepFacts, *, wait_seconds: int) -> IdleDecisi
         leases=connections,
         restore_hold=facts.restore_open,
         last_access_at=facts.access.last_access_at,
-        completion_hold=facts.open_work is not None,
+        completion_hold=facts.open_work not in (None, "live_talk"),
+        talk_hold=facts.open_work == "live_talk",
         dependent_hold=facts.shared_child,
     )
 
@@ -309,6 +363,9 @@ __all__ = [
     "UnfinishedWork",
     "job_sleep_decision",
     "leased_worker_batch_sql",
+    "live_talk_holds_on_conn",
+    "live_talk_sql",
+    "open_work_reason",
     "read_job_sleep_facts_on_conn",
     "shared_child_exists_on_conn",
     "shared_child_sql",

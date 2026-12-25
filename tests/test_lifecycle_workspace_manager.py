@@ -565,6 +565,23 @@ class TestLiveSharedChildGuard:
         assert await mgr.is_reapable(inst) is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("talks", [True, False])
+    async def test_a_waiting_job_somebody_talks_to_is_not_reapable(self, talks):
+        job = {"id": "parent1", "status": "waiting_for_reply", "context": {}}
+        mgr, *_ = _make_manager(
+            pods=[self._job_pod("parent1")], job_rows={"parent1": job}
+        )
+        with (
+            patch(
+                "orchestrator.services.lifecycle.workspace_manager.asyncio.to_thread",
+                side_effect=_fake_to_thread,
+            ),
+            patch.object(mgr, "_live_talk_holds", AsyncMock(return_value=talks)),
+        ):
+            (inst,) = await mgr.list_instances()
+        assert await mgr.is_reapable(inst) is not talks
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("made_of, saved", [("pod", True), ("vm", False)])
     async def test_an_archive_of_the_vm_does_not_save_the_old_container(
         self, made_of, saved
@@ -4272,6 +4289,21 @@ class TestIdleReleaseQueue:
             work[second] = "command"
             assert await mgr.queue_idle_releases(instances) == 3
         assert lines() == [*said, said[1].replace("worker_batch", "command")]
+
+    @pytest.mark.asyncio
+    async def test_a_live_talk_without_a_turn_has_its_own_reason(self, caplog):
+        mgr, _ = _manager_with(_release_service())
+        caplog.set_level(logging.INFO, logger=self._LOGGER)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 5)]
+        talking = instances[-1].bound_to
+
+        async def due(_db, *, job_ids, unfinished, **_):
+            unfinished[talking] = "live_talk"
+            return job_ids
+
+        with patch(self._PREFILTER, due):
+            assert await mgr.queue_idle_releases(instances) == 3
+        assert f"Idle release of job {talking}: skipped (live_talk)" in caplog.text
 
     @pytest.mark.asyncio
     async def test_unfinished_work_with_a_turn_is_left_to_the_turn(self, caplog):

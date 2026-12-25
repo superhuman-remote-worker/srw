@@ -313,7 +313,12 @@ def test_partial_extension_state_cannot_erase_or_invent_a_hold(count, override):
 ENTERED, RUNTIME, EPISODE = setup()
 ANOTHER_POD = replace(RUNTIME, runtime_uid=str(uuid4()))
 #: The new arguments of ``evaluate_idle`` with their defaults written out.
-DEFAULTS = {"last_access_at": None, "completion_hold": False, "dependent_hold": False}
+DEFAULTS = {
+    "last_access_at": None,
+    "completion_hold": False,
+    "talk_hold": False,
+    "dependent_hold": False,
+}
 
 
 def after(**elapsed):
@@ -375,6 +380,7 @@ def test_completion_and_dependent_holds():
         "cleanup_hold",
         "restore_hold",
         "completion_hold",
+        "talk_hold",
         "dependent_hold",
     ]
     for position, hold in enumerate(order):
@@ -391,7 +397,7 @@ def test_completion_and_dependent_holds():
         "blocked",
         "not_human_wait",
     )
-    for hold in ("completion_hold", "dependent_hold"):
+    for hold in ("completion_hold", "talk_hold", "dependent_hold"):
         assert answer(**{hold: 1}) == ("blocked", "invalid_idle_state")
 
 
