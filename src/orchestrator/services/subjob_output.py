@@ -20,6 +20,7 @@ from orchestrator.services.completion_effect_reconciliation import (
     graft_commit_message,
     probe_graft_commit,
 )
+from orchestrator.services.gitea import MAX_FILE_READ_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -191,12 +192,19 @@ async def graft_subjob_output(
     if tree_result is None and completion_command_id is not None:
         raise RuntimeError("could not read the subjob tree for durable graft")
     tree = tree_result or []
-    output_blobs = [
-        entry["path"]
-        for entry in tree
-        if entry.get("type") == "blob" and entry["path"].startswith("output/")
-    ]
-    if not output_blobs:
+    output_blobs: list[str] = []
+    left_out: list[str] = []
+    total_bytes = 0
+    for entry in tree:
+        if entry.get("type") != "blob" or not entry["path"].startswith("output/"):
+            continue
+        size = int(entry.get("size") or 0)
+        if total_bytes + size > MAX_FILE_READ_BYTES:
+            left_out.append(entry["path"])
+            continue
+        total_bytes += size
+        output_blobs.append(entry["path"])
+    if not output_blobs and not left_out:
         await store.update_job_merge_status(job_id, merge_status="skipped")
         return {"status": "skipped", "reason": "no-output"}
 
@@ -219,6 +227,26 @@ async def graft_subjob_output(
             {
                 "path": f"{dest}/{rel}",
                 "content_b64": base64.b64encode(data).decode("ascii"),
+            }
+        )
+
+    if left_out:
+        # Decided by size alone, so a repeat of the command decides the same.
+        logger.warning(
+            "Graft %s: %d file(s) are too large for one commit and stay on %s",
+            job_id,
+            len(left_out),
+            subjob_branch,
+        )
+        notice = (
+            "These files are too large to be copied here. "
+            f"They are on the branch {subjob_branch} of this repository:\n\n"
+            + "".join(f"- {path}\n" for path in left_out)
+        )
+        files.append(
+            {
+                "path": f"{dest}/FILES_LEFT_OUT.txt",
+                "content_b64": base64.b64encode(notice.encode("utf-8")).decode("ascii"),
             }
         )
 

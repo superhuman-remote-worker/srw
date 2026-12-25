@@ -282,7 +282,8 @@ class TestGetRepoFile:
 
         assert exc.value.status_code == 404
         assert (
-            exc.value.detail == f"File 'gone.py' not found in repo for job '{JOB_ID}'"
+            exc.value.detail == f"File 'gone.py' not found in repo for job '{JOB_ID}', "
+            "or too large to read"
         )
 
     @pytest.mark.asyncio
