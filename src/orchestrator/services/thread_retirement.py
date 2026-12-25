@@ -48,6 +48,7 @@ from orchestrator.services.session_vm_disk_delete import (
     refuse_over_a_found_disk,
     vm_changed_meanwhile,
     wait_for_the_vm_of_a_found_disk,
+    wait_for_the_vm_of_a_wake,
 )
 from orchestrator.services.session_workspace_view import (
     REASON_VOLUME_REPLACED,
@@ -2372,6 +2373,22 @@ async def end_thread_flow(
         raise session_workspace_lifecycle_busy() from exc
 
 
+def _end_was_left_in_its_sleep(thread: Mapping[str, Any] | None) -> bool:
+    """An End of a sleeping Session that has begun and is not done.
+
+    Before SRW could finish one, it stayed open. A Delete cannot take its place."""
+    thread = thread or {}
+    context = thread.get("runtime_retirement_context") or {}
+    if isinstance(context, str):
+        context = json.loads(context)
+    return (
+        thread.get("status") == "suspended"
+        and thread.get("runtime_retirement_token") is not None
+        and not thread.get("runtime_retirement_permanent")
+        and context.get("settle_status") == "ended"
+    )
+
+
 async def _end_thread_flow_owned(
     thread_id: str,
     thread: dict[str, Any],
@@ -2496,6 +2513,16 @@ async def _end_thread_flow_owned(
         await refuse_over_a_found_disk(
             thread_id, store=postgres_db, vm_provisioner=vm_provisioner
         )
+    if thread_metadata_object(thread).get("vm") and (
+        asks_for_the_disk
+        or not (permanent or stateless)
+        and settle_status == "ended"
+        and thread.get("runtime_retirement_token") is None
+    ):
+        # Before anything is written, too.
+        await wait_for_the_vm_of_a_wake(
+            thread_id, store=postgres_db, deleting=permanent
+        )
     if permanent and not stateless:
         held = await postgres_db.get_thread(thread_id)
         if (token := held_end(held)) and await give_the_files_up(
@@ -2582,6 +2609,55 @@ async def _end_thread_flow_owned(
         terminal_join = await postgres_db.reserve_pinned_thread_idle_terminal_end(
             thread_id,
         )
+        ends_first = terminal_join == "vm_is_starting"
+        if ends_first:
+            await wait_for_the_vm_of_a_wake(thread_id, store=postgres_db, deleting=True)
+        elif terminal_join == "held":
+            ends_first = _end_was_left_in_its_sleep(
+                await postgres_db.get_thread(thread_id)
+            )
+        if ends_first:
+            # The next VM runs and is not ready, or an End was begun and left. The End
+            # goes first: it stops the VM and keeps the disk, which this Delete takes.
+            try:
+                ended = await _end_thread_flow_owned(
+                    thread_id,
+                    await postgres_db.get_thread(thread_id) or thread,
+                    permanent=False,
+                    force=True,
+                    dependencies=dependencies,
+                    _workspace_lock_held=_workspace_lock_held,
+                )
+            except HTTPException:
+                held = await postgres_db.get_thread(thread_id)
+                token = held_end(held)
+                if not token or not await give_the_files_up(
+                    postgres_db, held, token, then_delete=True
+                ):
+                    raise
+                # It waits for a save that this Delete makes needless. The detector
+                # goes on with both.
+                return {
+                    "status": "ending",
+                    "retirement_disposition": "ended",
+                    "retirement_permanent": True,
+                }
+            thread = await postgres_db.get_thread(thread_id)
+            if thread is None:
+                return {"status": "deleted"}
+            if ended.get("status") != "ended" or thread.get("status") != "ended":
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "pinned_idle_terminal_join_held"},
+                )
+            # A Resume from here on makes a Session that nobody deleted.
+            initial_status = "ended"
+            expected_runtime_generation = str(thread["runtime_generation"])
+            expected_agent_id = str(thread.get("agent_id") or "")
+            expected_attach_token = str(thread.get("runtime_attach_token") or "")
+            terminal_join = await postgres_db.reserve_pinned_thread_idle_terminal_end(
+                thread_id,
+            )
         if terminal_join == "waiting_for_release":
             return {
                 "status": "ending",

@@ -23,12 +23,14 @@ logger = logging.getLogger(__name__)
 
 #: End's refusals that start nothing: a turn in flight without ``force``, a
 #: busy stateless unit, a VM on a disk that is not the session's, or that nobody
-#: can ask about. The owner's End did not happen, so its marker goes.
+#: can ask about, or the VM of a wake that is not there yet. The owner's End did
+#: not happen, so its marker goes.
 #: Not the stateless 503 "retry End", after which End may have begun.
 _END_REFUSED_BEFORE_START = frozenset(
     {
         (409, "turn_in_flight"),
         (409, "stateless_end_busy"),
+        (409, "session_vm_is_starting"),
         (409, "vm_stop_needs_help"),
         (503, "vm_check_failed"),
     }

@@ -47823,26 +47823,6 @@ class PostgresDB:
                 != operation["thread_retirement_token"]
             ):
                 return "held"
-            if operation["thread_terminal_intent_at"] is None:
-                stamped = await conn.fetchrow(
-                    "UPDATE vm_idle_operations SET "
-                    "thread_terminal_intent_at=clock_timestamp(),"
-                    "thread_terminal_intent_generation=$2 "
-                    "WHERE id=$1 AND thread_terminal_intent_at IS NULL "
-                    "RETURNING thread_terminal_intent_at",
-                    operation["id"],
-                    thread["runtime_generation"],
-                )
-                if stamped is None:
-                    return "held"
-                mirrored = await conn.execute(
-                    "UPDATE threads SET pinned_idle_terminal_intent_at=$2 "
-                    "WHERE id=$1 AND pinned_idle_terminal_intent_at IS NULL",
-                    owner_id,
-                    stamped["thread_terminal_intent_at"],
-                )
-                if mirrored != "UPDATE 1":
-                    raise RuntimeError("pinned idle terminal intent mirror lost")
             metadata = thread["metadata"] or {}
             if isinstance(metadata, str):
                 try:
@@ -47882,6 +47862,40 @@ class PostgresDB:
                 == str(operation["provision_generation"])
                 and vm.get("rootdisk_pvc_uid") == str(operation["pvc_uid"])
             )
+            if (
+                operation["thread_terminal_intent_at"] is None
+                and operation["phase"] in {"waking", "wake_held"}
+                and vm.get("provision_generation") == str(operation["wake_generation"])
+                and not issued_successor_ready
+                and await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_creation_retries "
+                    "WHERE thread_wake_operation_id=$1)",
+                    operation["id"],
+                )
+            ):
+                # Not written down: that would keep this VM from getting ready, and a
+                # Delete that waits for it could never go on.
+                return "vm_is_starting"
+            if operation["thread_terminal_intent_at"] is None:
+                stamped = await conn.fetchrow(
+                    "UPDATE vm_idle_operations SET "
+                    "thread_terminal_intent_at=clock_timestamp(),"
+                    "thread_terminal_intent_generation=$2 "
+                    "WHERE id=$1 AND thread_terminal_intent_at IS NULL "
+                    "RETURNING thread_terminal_intent_at",
+                    operation["id"],
+                    thread["runtime_generation"],
+                )
+                if stamped is None:
+                    return "held"
+                mirrored = await conn.execute(
+                    "UPDATE threads SET pinned_idle_terminal_intent_at=$2 "
+                    "WHERE id=$1 AND pinned_idle_terminal_intent_at IS NULL",
+                    owner_id,
+                    stamped["thread_terminal_intent_at"],
+                )
+                if mirrored != "UPDATE 1":
+                    raise RuntimeError("pinned idle terminal intent mirror lost")
             return (
                 "ready_for_destructive_retirement"
                 if joined_permanent
