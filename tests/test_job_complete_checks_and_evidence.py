@@ -116,11 +116,23 @@ class TestTheSchemaAModelSees:
             "failed",
             "not_checked",
         ]
-        assert check["required"] == ["title", "status"]
 
         evidence = _item(parameters, "evidence")
         assert list(evidence["properties"]) == ["source", "label", "kind", "media_type"]
-        assert evidence["required"] == ["source"]
+
+        for item, needed in ((check, ["title", "status"]), (evidence, ["source"])):
+            if wire == "openai_strict":
+                # Newer converters require every field here, as OpenAI does.
+                assert set(needed) <= set(item["required"])
+            else:
+                assert item["required"] == needed
+            # So a field with nothing to say takes null, and none is made up.
+            takes_null = [
+                name
+                for name, field in item["properties"].items()
+                if {"type": "null"} in field.get("anyOf", [])
+            ]
+            assert takes_null == [n for n in item["properties"] if n not in needed]
 
     def test_both_arguments_are_optional(self):
         for tool in _variants().values():
@@ -158,6 +170,10 @@ class TestWrongShapesAreRepaired:
             (
                 [{"title": "Build", "status": "Failure"}],
                 [{"title": "Build", "status": "failed"}],
+            ),
+            (
+                [{"title": "UI", "status": "failed", "detail": None, "evidence": None}],
+                [{"title": "UI", "status": "failed"}],
             ),
             # Neither may turn into a claim that it passed.
             ([{"title": "Build"}], [{"title": "Build", "status": "not_checked"}]),
@@ -219,6 +235,10 @@ class TestWrongShapesAreRepaired:
                         "source": "output/tests.txt",
                     }
                 ],
+            ),
+            (
+                [{"source": "a.png", "label": None, "kind": None, "media_type": None}],
+                [{"source": "a.png"}],
             ),
             # Claimed without a file: kept, so the gap is on record.
             ([{"label": "Dark mode"}], [{"source": "", "label": "Dark mode"}]),

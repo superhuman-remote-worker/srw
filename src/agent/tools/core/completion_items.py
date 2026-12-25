@@ -4,7 +4,9 @@ Both are lists of small objects, typed here instead of ``Dict[str, str]`` so
 their fields are in the schema every provider sends to its model. A free-form
 object has no ``properties``, and a strict schema closes it to ``{}``. This
 code never asks for strict mode, but the OpenAI Responses API (the Codex lane)
-applies it by itself where it can when a request does not say otherwise.
+applies it by itself where it can when a request does not say otherwise. It
+then requires every field, so the optional ones take null: a model with nothing
+to say must not have to make something up.
 
 The types tell the model what to write; they never refuse what it wrote. A
 completion must not be lost over a malformed check, so a ``BeforeValidator``
@@ -36,22 +38,31 @@ class CheckItem(TypedDict):
     title: Annotated[str, Field(description="What was checked, in a few words")]
     status: Literal["passed", "failed", "not_checked"]
     detail: NotRequired[
-        Annotated[str, Field(description="The result, or why it was not checked")]
+        Annotated[
+            Optional[str], Field(description="The result, or why it was not checked")
+        ]
     ]
     evidence: NotRequired[
-        Annotated[List[str], Field(description="Workspace paths of files showing it")]
+        Annotated[
+            Optional[List[str]],
+            Field(description="Workspace paths of files showing it"),
+        ]
     ]
 
 
 class EvidenceItem(TypedDict):
     source: Annotated[str, Field(description="Workspace path of the file")]
     label: NotRequired[
-        Annotated[str, Field(description="What it shows, in a few words")]
+        Annotated[Optional[str], Field(description="What it shows, in a few words")]
     ]
     kind: NotRequired[
-        Annotated[str, Field(description="Optional, e.g. screenshot or test_report")]
+        Annotated[
+            Optional[str], Field(description="Optional, e.g. screenshot or test_report")
+        ]
     ]
-    media_type: NotRequired[Annotated[str, Field(description="Optional MIME type")]]
+    media_type: NotRequired[
+        Annotated[Optional[str], Field(description="Optional MIME type")]
+    ]
 
 
 def _entries(value: Any) -> List[Any]:
