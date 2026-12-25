@@ -252,7 +252,11 @@ class ForgeFake:
             for path, text in repo.files.items()
         ]
 
-    async def get_file_content(self, repo_name, path):
+    async def get_branch_head_sha(self, repo_name, branch):
+        repo = self.repos.get(repo_name)
+        return None if self.down or repo is None else repo.commits[-1].sha
+
+    async def get_file_content(self, repo_name, path, ref=None):
         repo = self.repos.get(repo_name)
         return None if self.down or repo is None else repo.files.get(path)
 

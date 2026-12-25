@@ -1,0 +1,187 @@
+"""The knowledge base API: notes for any application, under ``/api/knowledge``.
+
+``{kb_id}`` is a project's id for its own knowledge base, or a connector's id
+for a connected one, which can be read only. Every answer that refuses carries
+``{"detail": {"code", "message"}}``.
+
+Personal access tokens need ``knowledge:read`` or ``knowledge:write``, or the
+same for one knowledge base (``knowledge:read:<id>``); see
+``security.token_scopes``.
+
+Design: knowledge-base/knowledge/features/knowledge_base_api.md §5.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, Request
+
+from orchestrator.schemas.knowledge_bases import KnowledgeSearch
+from orchestrator.security.knowledge_access import (
+    KnowledgeApiError,
+    require_knowledge_base,
+    require_knowledge_reader,
+)
+from orchestrator.services import knowledge_bases
+
+router = APIRouter(prefix="/api/knowledge", tags=["knowledge bases"])
+
+
+@dataclass(frozen=True)
+class KnowledgeBasesDependencies:
+    """Per-app auth store and the collaborators of the service."""
+
+    store: Any
+    service: knowledge_bases.KnowledgeBaseDependencies
+
+
+def get_knowledge_bases_dependencies(request: Request) -> KnowledgeBasesDependencies:
+    """Resolve collaborators only from the application handling this request."""
+    return request.app.state.knowledge_bases_dependencies_factory()
+
+
+@router.get("/bases")
+async def list_knowledge_bases(
+    request: Request,
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """The knowledge bases you can reach, with your role in each."""
+    _user, bases = await require_knowledge_reader(request, dependencies.store)
+    return await knowledge_bases.list_bases(bases, dependencies=dependencies.service)
+
+
+@router.get("/bases/{kb_id}")
+async def get_knowledge_base(
+    request: Request,
+    kb_id: str,
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """One knowledge base: the state of its index, and its types, statuses and
+    tags with how many notes have them."""
+    _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
+    return await knowledge_bases.get_base(kb, dependencies=dependencies.service)
+
+
+@router.post("/bases/{kb_id}/reindex", status_code=202)
+async def reindex_knowledge_base(
+    request: Request,
+    kb_id: str,
+    full: bool = Query(
+        False, description="Read every file again and make new embeddings"
+    ),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Look at the repository now instead of at the next regular time.
+
+    Answers at once; the state is in ``GET /bases/{kb_id}``. For a connected
+    knowledge base only its owner may ask.
+    """
+    _user, kb = await require_knowledge_base(
+        request, dependencies.store, kb_id, need="write"
+    )
+    return await knowledge_bases.refresh(
+        kb, full=full, dependencies=dependencies.service
+    )
+
+
+@router.get("/bases/{kb_id}/notes")
+async def list_notes(
+    request: Request,
+    kb_id: str,
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """The notes, filtered and sorted.
+
+    Filters, all combinable: ``type``, ``status``, ``tag`` (each repeatable),
+    ``tag_mode=any|all``, ``path_prefix``, ``modified_after``,
+    ``modified_before``, and any header field with ``property.<name>=<value>``,
+    ``property.<name>.gte``, ``.lte`` and ``.exists=true|false``.
+
+    ``sort`` is ``modified_at`` (the default), ``created_at``, ``title``,
+    ``path`` or ``property.<name>``, with ``order=asc|desc``.
+    ``include=body,links`` adds the text and the links. ``limit`` is 50, at
+    most 500; ``cursor`` from the answer brings the next page.
+    """
+    _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
+    asked = knowledge_bases.parse_note_list(request.query_params.multi_items())
+    return await knowledge_bases.list_notes(
+        kb, asked, dependencies=dependencies.service
+    )
+
+
+@router.get("/bases/{kb_id}/notes/{note_id}")
+async def get_note(
+    request: Request,
+    kb_id: str,
+    note_id: str,
+    include: str = Query("", description="`links` names the notes on both ends"),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """One note with its text."""
+    _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
+    if include not in ("", "links"):
+        raise KnowledgeApiError(422, "invalid_parameter", "include knows only links")
+    return await knowledge_bases.get_note(
+        kb, note_id, include=[include], dependencies=dependencies.service
+    )
+
+
+@router.get("/bases/{kb_id}/files")
+async def list_files(
+    request: Request,
+    kb_id: str,
+    path_prefix: str | None = Query(None, max_length=1000),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Every file in the repository, notes and others.
+
+    A Markdown file that could not be read as a note has the reason in
+    ``error``.
+    """
+    _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
+    return await knowledge_bases.list_files(
+        kb, path_prefix=path_prefix, dependencies=dependencies.service
+    )
+
+
+@router.post("/search")
+async def search_knowledge_bases(
+    request: Request,
+    body: KnowledgeSearch,
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Search one, several or all of your knowledge bases.
+
+    ``mode``: ``hybrid`` by meaning and words, ``words``, ``exact`` for a text
+    and ``regex`` for a regular expression, both line by line. The answer's
+    ``mode`` is the one that really ran, with a ``notice`` when it is another.
+    """
+    _user, bases = await require_knowledge_reader(request, dependencies.store)
+    if body.bases:
+        reached = {kb.id: kb for kb in bases}
+        missing = [str(kb_id) for kb_id in body.bases if kb_id not in reached]
+        if missing:
+            raise KnowledgeApiError(
+                404,
+                "not_found",
+                "There is no such knowledge base, or you cannot reach it: "
+                + ", ".join(missing),
+            )
+        bases = [reached[kb_id] for kb_id in dict.fromkeys(body.bases)]
+    return await knowledge_bases.search(bases, body, dependencies=dependencies.service)

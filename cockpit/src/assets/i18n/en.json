@@ -1991,6 +1991,16 @@
         "memoryWrite": "Change, restore, pause and delete your personal memory note.",
         "admin": "Sudo approvals, user/project admin, connector admin."
       },
+      "bases": {
+        "legend": "Knowledge bases",
+        "all": "All knowledge bases I can reach",
+        "chosen": "Only the ones I choose",
+        "readOnly": "Reading",
+        "readWrite": "Reading and writing",
+        "readOnlyRole": "Reading only: you may not change this one",
+        "none": "You are not a member of any knowledge base yet.",
+        "failed": "The knowledge bases could not be loaded. Reload the page to try again."
+      },
       "expiryLabel": "Expiry",
       "expiryNever": "Never expires (with warning)",
       "create": "Create token",

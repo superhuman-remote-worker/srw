@@ -23,6 +23,7 @@ from orchestrator.routers import (
     citations as citations_routes,
     datasources as datasources_routes,
     knowledge as knowledge_routes,
+    knowledge_bases as knowledge_bases_routes,
     media as media_routes,
     project_officers as project_officers_routes,
     projects as projects_routes,
@@ -37,6 +38,7 @@ from orchestrator.services import (
     default_project_knowledge as default_project_knowledge_operations,
     deployment_gates,
     dispatch_credentials,
+    knowledge_bases as knowledge_bases_service,
     knowledge_index as knowledge_index_operations,
     knowledge_operations as knowledge_operations_module,
     knowledge_projection as knowledge_projection_operations,
@@ -243,6 +245,22 @@ def knowledge_dependencies(
         require_project_member=access.require_project_member,
         # The KB write lane refuses a call the MCP server makes for a user (G2).
         require_internal_service=access.require_internal_service,
+    )
+
+
+def knowledge_bases_dependencies(
+    resources: ApplicationResources,
+) -> knowledge_bases_routes.KnowledgeBasesDependencies:
+    """Compose the knowledge base API over the current stores."""
+    return knowledge_bases_routes.KnowledgeBasesDependencies(
+        store=resources.postgres_db,
+        service=knowledge_bases_service.KnowledgeBaseDependencies(
+            store=resources.postgres_db,
+            vector_db=resources.vector_db,
+            gitea_client=resources.gitea_client,
+            logger=logger,
+            knowledge_index=knowledge_index_dependencies(resources),
+        ),
     )
 
 

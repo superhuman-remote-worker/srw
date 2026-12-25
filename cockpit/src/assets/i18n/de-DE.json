@@ -1991,6 +1991,16 @@
         "memoryWrite": "Ihre persönliche Gedächtnisnotiz ändern, wiederherstellen, pausieren und löschen.",
         "admin": "Sudo-Freigaben, Benutzer-/Projekt-Verwaltung, Konnektor-Verwaltung."
       },
+      "bases": {
+        "legend": "Wissensdatenbanken",
+        "all": "Alle Wissensdatenbanken, die ich erreiche",
+        "chosen": "Nur die ausgewählten",
+        "readOnly": "Lesen",
+        "readWrite": "Lesen und Schreiben",
+        "readOnlyRole": "Nur Lesen: diese dürfen Sie nicht ändern",
+        "none": "Sie sind noch in keiner Wissensdatenbank Mitglied.",
+        "failed": "Die Wissensdatenbanken konnten nicht geladen werden. Laden Sie die Seite neu."
+      },
       "expiryLabel": "Ablaufdatum",
       "expiryNever": "Läuft nie ab (mit Warnung)",
       "create": "Token erstellen",

@@ -50,6 +50,7 @@ from shared.runtime.services.knowledge_queries import (
     NOTE_COLUMNS,
     SHOWN_NOTE_TYPE_SQL,
     NoteFilter,
+    SearchHit,
     SearchWeights,
     escape_like,
     search_lines,
@@ -142,6 +143,16 @@ class StoredNote:
     stored: bool
     blob_sha: str
     embedded: bool = False
+
+
+@dataclass(frozen=True)
+class FoundNotes:
+    """What :meth:`KnowledgeStore.find_notes` found, best first."""
+
+    #: Each hit with its row.
+    notes: List[Tuple[SearchHit, Dict[str, Any]]] = field(default_factory=list)
+    #: The query could not be embedded, so its words decided alone.
+    by_words: bool = False
 
 
 def json_object(value: Any) -> Optional[Dict[str, Any]]:
@@ -2966,63 +2977,19 @@ class KnowledgeStore:
     ) -> List[KnowledgeRecord]:
         """The active notes that fit, best first: the search of ``kb_search``.
 
-        By meaning, words and recency, and with ``exact`` (literal texts) and
-        ``tags`` (a nudge, not a filter) by those too; see
-        :func:`shared.runtime.services.knowledge_queries.search_notes`, which
-        the REST API searches with as well. ``embedding_version`` keeps vectors
-        of another model out of the comparison; None compares all of them. An
-        empty ``kb_ids`` finds nothing.
-
-        Without an embedding of the query (no service, or it failed) the words
-        decide alone: the query also counts as a literal text, and notes that
-        are only new are left out. The returned list then carries a ``notice``,
+        :meth:`find_notes` for the agents: only active notes, as records. The
+        returned list carries a ``notice`` when the words had to decide alone,
         also when it is empty.
-
-        ``over_fetch`` notes are ranked, handed to the reranker's place (which
-        keeps the order today) and cut to ``match_count``.
         """
-        if not kb_ids:
-            return []
-        exact_terms = [escape_like(t.strip()) for t in (exact or []) if t and t.strip()]
-        tag_terms = [t.strip() for t in (tags or []) if t and t.strip()]
-        if not query.strip() and not exact_terms and not tag_terms:
-            return []
-
-        query_embedding = None
-        lexical_fallback = False
-        if query.strip():
-            if self.embedding_service is None:
-                lexical_fallback = True
-                logger.warning("KB embeddings unavailable; using lexical fallback")
-            else:
-                try:
-                    query_embedding = self._prepare_embedding(
-                        await self.embedding_service.embed(query)
-                    )
-                except Exception as exc:
-                    # Only embedding failures degrade. Database errors still
-                    # propagate, and task cancellation must not start more work.
-                    lexical_fallback = True
-                    logger.warning(
-                        "KB query embedding failed (%s); using lexical fallback",
-                        type(exc).__name__,
-                    )
-        if lexical_fallback:
-            literal_query = escape_like(query.strip())
-            if literal_query not in exact_terms:
-                exact_terms.append(literal_query)
-
-        active = NoteFilter(statuses=("active",))
-        hits = await search_notes(
-            self.db,
+        found = await self.find_notes(
             kb_ids,
-            query.strip(),
-            query_embedding,
-            active,
+            query,
+            NoteFilter(statuses=("active",)),
+            exact=exact,
+            tags=tags,
             embedding_version=embedding_version,
-            exact=exact_terms,
-            tags=tag_terms,
-            limit=over_fetch,
+            limit=match_count,
+            over_fetch=over_fetch,
             weights=SearchWeights(
                 dense=dense_weight,
                 sparse=sparse_weight,
@@ -3032,32 +2999,104 @@ class KnowledgeStore:
                 rrf_k=rrf_k,
             ),
         )
-        if lexical_fallback:
-            hits = [h for h in hits if set(h.arms) != {"recency"}]
         records = []
-        if hits:
-            # Another statement than the search: a note archived in between
-            # must not come back as a live one, so the conditions are repeated.
-            params: List[Any] = [[h.note_row for h in hits], list(kb_ids)]
-            rows = await self.db.fetch(
-                f"SELECT {NOTE_COLUMNS} FROM knowledge_index ki "
-                "WHERE ki.id = ANY($1::uuid[]) AND ki.kb_id = ANY($2::uuid[]) "
-                f"AND {active.sql(params)}",
-                *params,
-            )
-            by_id = {row["id"]: KnowledgeRecord.from_row(dict(row)) for row in rows}
-            for hit in hits:
-                record = by_id.get(hit.note_row)
-                if record is not None:
-                    record.matched_arms = hit.arms
-                    records.append(record)
-        return KnowledgeSearchResults(
-            self._rerank_chunks(records)[:match_count],
-            lexical_fallback=lexical_fallback,
+        for hit, row in found.notes:
+            record = KnowledgeRecord.from_row(row)
+            record.matched_arms = hit.arms
+            records.append(record)
+        return KnowledgeSearchResults(records, lexical_fallback=found.by_words)
+
+    async def find_notes(
+        self,
+        kb_ids: Sequence[uuid.UUID],
+        query: str,
+        note_filter: NoteFilter,
+        *,
+        words_only: bool = False,
+        exact: Optional[Sequence[str]] = None,
+        tags: Optional[Sequence[str]] = None,
+        embedding_version: Optional[str] = None,
+        limit: int = 15,
+        over_fetch: int = 50,
+        weights: SearchWeights = SearchWeights(),
+    ) -> FoundNotes:
+        """Search by meaning, words and recency, and by ``exact`` texts and
+        ``tags`` (a nudge, not a filter) when given.
+
+        One engine for the agents and the REST API; how it ranks stands in
+        :func:`shared.runtime.services.knowledge_queries.search_notes`.
+        ``embedding_version`` keeps vectors of another model out of the
+        comparison; None compares all of them.
+
+        With ``words_only``, or without an embedding of the query (no service,
+        or it failed: ``by_words``), the words decide alone. The query then also
+        counts as a literal text, and notes that are only new are left out.
+
+        ``over_fetch`` notes are ranked, handed to the reranker's place (which
+        keeps the order today) and cut to ``limit``.
+        """
+        query = query.strip()
+        exact_terms = [escape_like(t.strip()) for t in (exact or []) if t and t.strip()]
+        tag_terms = [t.strip() for t in (tags or []) if t and t.strip()]
+        if not kb_ids or not (query or exact_terms or tag_terms):
+            return FoundNotes()
+
+        query_embedding = None
+        by_words = False
+        if query and not words_only:
+            if self.embedding_service is None:
+                by_words = True
+                logger.warning("KB embeddings unavailable; using lexical fallback")
+            else:
+                try:
+                    query_embedding = self._prepare_embedding(
+                        await self.embedding_service.embed(query)
+                    )
+                except Exception as exc:
+                    # Only embedding failures degrade. Database errors still
+                    # propagate, and task cancellation must not start more work.
+                    by_words = True
+                    logger.warning(
+                        "KB query embedding failed (%s); using lexical fallback",
+                        type(exc).__name__,
+                    )
+        words_decide = bool(query) and query_embedding is None
+        if words_decide:
+            literal_query = escape_like(query)
+            if literal_query not in exact_terms:
+                exact_terms.append(literal_query)
+
+        hits = await search_notes(
+            self.db,
+            kb_ids,
+            query,
+            query_embedding,
+            note_filter,
+            embedding_version=embedding_version,
+            exact=exact_terms,
+            tags=tag_terms,
+            limit=over_fetch,
+            weights=weights,
         )
+        if words_decide:
+            hits = [h for h in hits if set(h.arms) != {"recency"}]
+        if not hits:
+            return FoundNotes(by_words=by_words)
+        # Another statement than the search: a note archived in between must
+        # not come back as a live one, so the conditions are repeated.
+        params: List[Any] = [[h.note_row for h in hits], list(kb_ids)]
+        rows = await self.db.fetch(
+            f"SELECT {NOTE_COLUMNS} FROM knowledge_index ki "
+            "WHERE ki.id = ANY($1::uuid[]) AND ki.kb_id = ANY($2::uuid[]) "
+            f"AND {note_filter.sql(params)}",
+            *params,
+        )
+        by_id = {row["id"]: dict(row) for row in rows}
+        notes = [(h, by_id[h.note_row]) for h in hits if h.note_row in by_id]
+        return FoundNotes(self._rerank_chunks(notes)[:limit], by_words)
 
     @staticmethod
-    def _rerank_chunks(records: List[KnowledgeRecord]) -> List[KnowledgeRecord]:
+    def _rerank_chunks(records: List[Any]) -> List[Any]:
         """Reranker slot between RRF fusion and return (§5.1).
 
         v1 is a no-op passthrough that preserves the fusion order — the single

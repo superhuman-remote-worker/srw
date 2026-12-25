@@ -18,7 +18,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 #: What a person or a search is shown as a note's type.
 #: ``note_type`` is what the note's file says, or ``learning`` when it says
@@ -185,6 +185,69 @@ async def list_notes_page(
         *params,
     )
     return [dict(row) for row in rows], int(total or 0)
+
+
+async def read_note(
+    db: Any, kb_id: uuid.UUID, note_id: str
+) -> Optional[dict[str, Any]]:
+    """The row of one note that has a file."""
+    row = await db.fetchrow(
+        f"SELECT {NOTE_COLUMNS} FROM knowledge_index ki "
+        "WHERE ki.kb_id = $1 AND ki.note_id = $2 AND ki.path IS NOT NULL",
+        kb_id,
+        note_id,
+    )
+    return None if row is None else dict(row)
+
+
+@dataclass(frozen=True)
+class NoteLinks:
+    """The links of one note: ``(id, title)`` of both ends, and what is open."""
+
+    outgoing: list[tuple[str, str]] = field(default_factory=list)
+    incoming: list[tuple[str, str]] = field(default_factory=list)
+    #: Names it links to that no note has.
+    unresolved: list[str] = field(default_factory=list)
+
+
+async def read_links(
+    db: Any, kb_id: uuid.UUID, notes: Sequence[Mapping[str, Any]]
+) -> dict[uuid.UUID, NoteLinks]:
+    """The links of these rows, by row. A link of a note to itself is none."""
+    links = {note["id"]: NoteLinks() for note in notes}
+    row_of = {note["note_id"]: note["id"] for note in notes}
+    for row in await db.fetch(
+        """
+        SELECT DISTINCT l.source_note_row AS source, l.target_id, t.title, t.id
+        FROM knowledge_links l
+        LEFT JOIN knowledge_index t ON t.kb_id = l.kb_id
+             AND t.note_id = l.target_id AND t.path IS NOT NULL
+        WHERE l.kb_id = $1 AND l.source_note_row = ANY($2::uuid[])
+          AND t.id IS DISTINCT FROM l.source_note_row
+        ORDER BY l.target_id
+        """,
+        kb_id,
+        list(links),
+    ):
+        found = links[row["source"]]
+        if row["id"] is None:
+            found.unresolved.append(row["target_id"])
+        else:
+            found.outgoing.append((row["target_id"], row["title"]))
+    for row in await db.fetch(
+        """
+        SELECT DISTINCT l.target_id, s.note_id, s.title
+        FROM knowledge_links l
+        JOIN knowledge_index s ON s.id = l.source_note_row
+        WHERE l.kb_id = $1 AND l.target_id = ANY($2::text[])
+          AND s.path IS NOT NULL AND s.note_id <> l.target_id
+        ORDER BY s.note_id
+        """,
+        kb_id,
+        list(row_of),
+    ):
+        links[row_of[row["target_id"]]].incoming.append((row["note_id"], row["title"]))
+    return links
 
 
 async def unknown_properties(
@@ -508,6 +571,7 @@ __all__ = [
     "LineHit",
     "NOTE_COLUMNS",
     "NoteFilter",
+    "NoteLinks",
     "PATTERN_MAX",
     "PropertyFilter",
     "SHOWN_NOTE_TYPE_SQL",
@@ -516,6 +580,8 @@ __all__ = [
     "escape_like",
     "line_search_sql",
     "list_notes_page",
+    "read_links",
+    "read_note",
     "read_sections",
     "search_lines",
     "search_notes",

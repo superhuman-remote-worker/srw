@@ -145,6 +145,10 @@ GATE_NAMES = {
     "require_job_control",
     "require_project_member",
     "require_project_owner",
+    # The knowledge base API (security/knowledge_access.py): one base by role
+    # and token limit, or all the caller reaches.
+    "require_knowledge_base",
+    "require_knowledge_reader",
     "require_thread_owner",
     "require_datasource_access",
     "require_datasource_owner",
@@ -1124,6 +1128,8 @@ def _classify(
         "require_job_control": 0,
         "require_project_owner": 0,
         "require_project_member": 0,
+        "require_knowledge_base": 0,
+        "require_knowledge_reader": 0,
         "require_thread_owner": 0,
         "require_datasource_owner": 0,
         "require_datasource_access": 0,

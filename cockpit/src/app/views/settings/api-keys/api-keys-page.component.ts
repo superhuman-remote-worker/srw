@@ -9,6 +9,7 @@ import {
 } from '@angular/core';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {ApiKey, ApiKeysService, CreateApiKeyResponse} from '../../../core/services/api-keys.service';
+import {KnowledgeBase, KnowledgeBasesService} from '../../../core/services/knowledge-bases.service';
 import {UserService} from '../../../core/services/user.service';
 import {SidebarToggleComponent} from '../../../shell/sidebar-toggle/sidebar-toggle.component';
 import {AppButtonComponent} from '../../../ui/button';
@@ -16,6 +17,7 @@ import {AppInputComponent} from '../../../ui/input';
 import {AppSelectComponent} from '../../../ui/select';
 import {AppCheckboxComponent} from '../../../ui/checkbox';
 import {AppIconComponent} from '../../../ui/icon';
+import {AppRadioComponent, AppRadioGroupComponent} from '../../../ui/radio-group';
 
 /**
  * Personal Access Token (PAT) management.
@@ -56,6 +58,28 @@ const ALL_SCOPES: ScopeOption[] = [
 ];
 
 const DEFAULT_SCOPES = ['jobs:read', 'chat:read'];
+const KNOWLEDGE_READ = 'knowledge:read';
+const KNOWLEDGE_WRITE = 'knowledge:write';
+
+/**
+ * The scopes to ask for when a token is limited to chosen knowledge bases:
+ * `knowledge:read:<id>` or `knowledge:write:<id>`, which includes reading,
+ * in place of the general scopes. Where the user may only read, it asks for
+ * reading only.
+ */
+export function limitedScopes(scopes: Iterable<string>, chosen: readonly KnowledgeBase[]): string[] {
+  const asked = new Set(scopes);
+  const write = asked.has(KNOWLEDGE_WRITE);
+  const others = [...asked].filter((s) => s !== KNOWLEDGE_READ && s !== KNOWLEDGE_WRITE);
+  const limits = chosen.map((base) =>
+    `${write && mayWrite(base) ? KNOWLEDGE_WRITE : KNOWLEDGE_READ}:${base.id}`,
+  );
+  return [...others, ...limits].sort();
+}
+
+function mayWrite(base: KnowledgeBase): boolean {
+  return base.kind === 'project' && base.role !== 'viewer';
+}
 
 @Component({
   selector: 'app-api-keys-page',
@@ -69,6 +93,8 @@ const DEFAULT_SCOPES = ['jobs:read', 'chat:read'];
     AppSelectComponent,
     AppCheckboxComponent,
     AppIconComponent,
+    AppRadioComponent,
+    AppRadioGroupComponent,
   ],
   template: `
     <div class="api-keys-page">
@@ -139,7 +165,7 @@ const DEFAULT_SCOPES = ['jobs:read', 'chat:read'];
                   </span>
                   <span class="col-scopes">
                     @for (s of key.scopes; track s) {
-                      <span class="scope-chip">{{ s }}</span>
+                      <span class="scope-chip">{{ scopeLabel(s) }}</span>
                     }
                   </span>
                   <span class="col-hint mono">{{ formatHint(key) }}</span>
@@ -199,6 +225,42 @@ const DEFAULT_SCOPES = ['jobs:read', 'chat:read'];
                 }
               </div>
             </fieldset>
+
+            @if (asksForKnowledge()) {
+              <fieldset class="scopes-fieldset">
+                <legend>{{ 'settings.apiKeys.bases.legend' | transloco }}</legend>
+                <app-radio-group
+                  orientation="vertical"
+                  [value]="formReach()"
+                  [disabled]="creating()"
+                  [attr.aria-label]="'settings.apiKeys.bases.legend' | transloco"
+                  (valueChange)="setReach($event)"
+                >
+                  <app-radio value="all">{{ 'settings.apiKeys.bases.all' | transloco }}</app-radio>
+                  <app-radio value="chosen">{{ 'settings.apiKeys.bases.chosen' | transloco }}</app-radio>
+                </app-radio-group>
+                @if (formReach() === 'chosen') {
+                  <div class="scopes-grid bases">
+                    @for (base of ownBases(); track base.id) {
+                      <label class="scope-checkbox">
+                        <app-checkbox
+                          [checked]="formBases().has(base.id)"
+                          (changed)="toggleBase(base.id, $event)"
+                        />
+                        <span>
+                          <strong>{{ base.name }}</strong>
+                          <small>{{ baseHint(base) | transloco }}</small>
+                        </span>
+                      </label>
+                    } @empty {
+                      <p class="empty-state">
+                        {{ (basesFailed() ? 'settings.apiKeys.bases.failed' : 'settings.apiKeys.bases.none') | transloco }}
+                      </p>
+                    }
+                  </div>
+                }
+              </fieldset>
+            }
 
             <div class="form-row">
               <label class="form-label">{{ 'settings.apiKeys.expiryLabel' | transloco }}</label>
@@ -304,6 +366,8 @@ const DEFAULT_SCOPES = ['jobs:read', 'chat:read'];
     .scopes-fieldset legend { padding: 0; margin-bottom: 8px; font-weight: 600; font-size: 0.9rem; }
     .scopes-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; }
     .scope-checkbox { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+    .scope-checkbox > span { min-width: 0; overflow-wrap: anywhere; }
+    .bases { margin-top: 12px; }
     .scope-checkbox small { display: block; color: var(--text-secondary); font-size: 0.8rem; }
     .create-error { color: var(--danger); padding: 8px 12px; border-radius: var(--radius-control); background: color-mix(in srgb, var(--danger) 12%, transparent); }
 
@@ -313,6 +377,7 @@ const DEFAULT_SCOPES = ['jobs:read', 'chat:read'];
 export class ApiKeysPageComponent {
   readonly service = inject(ApiKeysService);
   private readonly userService = inject(UserService);
+  private readonly knowledgeBases = inject(KnowledgeBasesService);
 
   /** Master list of all scope options. */
   readonly scopes = ALL_SCOPES;
@@ -340,7 +405,24 @@ export class ApiKeysPageComponent {
   readonly formName = signal('');
   readonly formScopes = signal<Set<string>>(new Set(DEFAULT_SCOPES));
   readonly formExpiryText = signal<string>('365');
-  readonly canCreate = computed(() => this.formName().trim().length > 0 && this.formScopes().size > 0);
+  /** Whether the knowledge scopes count everywhere or for chosen bases only. */
+  readonly formReach = signal<'all' | 'chosen'>('all');
+  readonly formBases = signal<ReadonlySet<string>>(new Set());
+  readonly asksForKnowledge = computed(
+    () => this.formScopes().has(KNOWLEDGE_READ) || this.formScopes().has(KNOWLEDGE_WRITE),
+  );
+  private readonly limited = computed(() => this.asksForKnowledge() && this.formReach() === 'chosen');
+  readonly canCreate = computed(
+    () =>
+      this.formName().trim().length > 0 &&
+      this.formScopes().size > 0 &&
+      (!this.limited() || this.formBases().size > 0),
+  );
+
+  private readonly bases = signal<KnowledgeBase[]>([]);
+  readonly basesFailed = signal(false);
+  /** A token has no admin reach, so only the user's own can be chosen. */
+  readonly ownBases = computed(() => this.bases().filter((base) => base.member));
 
   readonly creating = signal(false);
   readonly createError = signal<string | null>(null);
@@ -357,6 +439,38 @@ export class ApiKeysPageComponent {
 
   constructor() {
     this.service.loadKeys();
+    this.knowledgeBases.list().subscribe({
+      next: (bases) => this.bases.set(bases),
+      error: () => this.basesFailed.set(true),
+    });
+  }
+
+  setReach(value: 'all' | 'chosen' | null): void {
+    this.formReach.set(value ?? 'all');
+  }
+
+  toggleBase(id: string, checked: boolean): void {
+    this.formBases.update((chosen) => {
+      const next = new Set(chosen);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  /** What the token could do in this knowledge base, as an i18n key. */
+  baseHint(base: KnowledgeBase): string {
+    const write = this.formScopes().has(KNOWLEDGE_WRITE);
+    if (write && mayWrite(base)) return 'settings.apiKeys.bases.readWrite';
+    return write ? 'settings.apiKeys.bases.readOnlyRole' : 'settings.apiKeys.bases.readOnly';
+  }
+
+  /** `knowledge:read:<id>` with the name of the knowledge base, if it is known. */
+  scopeLabel(scope: string): string {
+    const [family, level, id] = scope.split(':');
+    if (family !== 'knowledge' || !id) return scope;
+    const name = this.bases().find((base) => base.id === id)?.name;
+    return `${family}:${level} · ${name ?? id.slice(0, 8)}`;
   }
 
   toggleScope(value: string, checked: boolean): void {
@@ -381,7 +495,9 @@ export class ApiKeysPageComponent {
     this.service
       .createKey({
         name: this.formName().trim(),
-        scopes: Array.from(this.formScopes()).sort(),
+        scopes: this.limited()
+          ? limitedScopes(this.formScopes(), this.ownBases().filter((b) => this.formBases().has(b.id)))
+          : Array.from(this.formScopes()).sort(),
         expires_in_days: expiresInDays,
       })
       .subscribe({
@@ -392,6 +508,8 @@ export class ApiKeysPageComponent {
           this.copied.set(false);
           this.formName.set('');
           this.formScopes.set(new Set(DEFAULT_SCOPES));
+          this.formReach.set('all');
+          this.formBases.set(new Set());
           this.formExpiryText.set('365');
         },
         error: (err) => {
