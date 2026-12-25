@@ -50,6 +50,7 @@ async def _asked(db, monkeypatch):
     vms.vm_never_ran = AsyncMock(return_value=False)
     vms.revalidate_vm_teardown_identity = AsyncMock(return_value="matched")
     vms.rootdisk_went_with_vm = AsyncMock(return_value=True)
+    vms.captured_vm_and_disk_are_gone = AsyncMock(return_value=True)
     return ids["thread"], request, events, store
 
 

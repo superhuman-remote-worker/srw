@@ -34,6 +34,8 @@ from orchestrator.services.session_vm_disk_delete import (
     what_is_in_the_way,
 )
 from orchestrator.services.session_vm_final_save import (
+    DISK_STILL_GOES,
+    SessionDiskStillGoes,
     how_it_may_stop,
     its_disk_still_goes,
     its_guest_did_not_stop,
@@ -370,7 +372,7 @@ class PinnedRetirementOperations:
             identity,
             retirement,
         ):
-            return "disk_still_goes"
+            return DISK_STILL_GOES
         else:
             await say_what_was_lost(
                 self.dependencies.store,
@@ -3185,6 +3187,8 @@ class PinnedRetirementOperations:
             if refused := await self._another_disk(thread_id, disposition, purge_disk):
                 raise refused
             await self._complete_vm_cleanup(cleanup, disposition)
+            if disposition == DISK_STILL_GOES:
+                raise SessionDiskStillGoes
             if disposition != "completed":
                 raise RuntimeError("exact VM cleanup is retryable")
             completed_quiescence_protocol = "workspace_actuator_zero_v1"

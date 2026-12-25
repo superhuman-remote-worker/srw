@@ -85,6 +85,7 @@ from orchestrator.services.job_delete_check import (
     vm_was_never_sent_for,
 )
 from orchestrator.services.session_vm_final_save import (
+    SessionDiskStillGoes,
     SessionVMSaveDue,
     a_person_ends_it,
     delete_the_archive_of_the_end,
@@ -3588,9 +3589,15 @@ async def _end_thread_flow_owned(
                     },
                 ) from exc
             except Exception as exc:
-                logger.exception(
-                    "Pinned retirement remains retryable for thread %s", thread_id
-                )
+                if isinstance(exc, SessionDiskStillGoes):
+                    logger.info(
+                        "Session %s has ended when the disk of its VM is gone",
+                        thread_id,
+                    )
+                else:
+                    logger.exception(
+                        "Pinned retirement remains retryable for thread %s", thread_id
+                    )
                 raise HTTPException(
                     status_code=503,
                     detail={

@@ -56,6 +56,8 @@ from orchestrator.services.vm_thread_legacy_absence import VM_TAKES_DISK_ALONG_M
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "DISK_STILL_GOES",
+    "SessionDiskStillGoes",
     "SessionVMSaveDue",
     "VM_END_KEY",
     "a_person_ends_it",
@@ -104,6 +106,14 @@ _SAVED = "saved"
 
 class SessionVMSaveDue(RuntimeError):
     """The VM of an ending Session stays for now. The text is for the person."""
+
+
+#: The outcome of a release after which the End waits for the disk.
+DISK_STILL_GOES = "disk_still_goes"
+
+
+class SessionDiskStillGoes(RuntimeError):
+    """The VM of an ending Session is gone, and its disk goes in a moment."""
 
 
 def _vm(thread: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -700,13 +710,15 @@ async def its_disk_still_goes(
     Session needs the name of that disk, so the End is not done before.
 
     It waits some minutes at most: a disk that somebody has taken off its VM never
-    goes. A Delete of the Session needs no name, and does not wait."""
+    goes. A Delete, also one over this End, needs no name and does not wait."""
     if not await provisioner.rootdisk_went_with_vm(
         "thread", thread_id
     ) or await provisioner.captured_vm_and_disk_are_gone(thread_id, identity):
         return False
-    token = str(retirement["token"])
-    noted = _of_this_end(await store.get_thread(thread_id), DISK_GOES_KEY, token)
+    token, thread = str(retirement["token"]), await store.get_thread(thread_id)
+    if files_were_given_up(thread, token):
+        return False
+    noted = _of_this_end(thread, DISK_GOES_KEY, token)
     if not noted:
         noted = {"since": time.time()}
         await _note(store, thread_id, token, DISK_GOES_KEY, noted)

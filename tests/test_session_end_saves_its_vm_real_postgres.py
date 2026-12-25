@@ -854,6 +854,8 @@ async def test_the_end_is_not_done_before_the_disk_is_gone(
         assert not session.vm_there and await session.open_clean_ups()
     assert not await db.resume_thread(session.owner)
     assert "is still there" not in caplog.text
+    # Every End here waits some seconds for it. That is no error.
+    assert [r.message for r in caplog.records if r.exc_info] == []
 
     if disk == "goes":
         del session.cluster.objects[claim]
@@ -863,6 +865,20 @@ async def test_the_end_is_not_done_before_the_disk_is_gone(
     assert await session.ends_once() == ENDED
     assert await session.open_clean_ups() == []
     assert ("is still there" in caplog.text) is (disk == "stays")
+
+
+@pytest.mark.asyncio
+async def test_a_delete_over_a_held_end_does_not_wait_for_the_disk(db, monkeypatch):
+    session = await _held(db, monkeypatch, "says_no")
+    claim = ("pvc", session.claim)
+    going = session.cluster.objects[claim]
+    assert await session.flow() == ENDING
+    assert not session.vm_there
+    session.cluster.machines_stop()
+    session.cluster.objects[claim] = going
+
+    assert await session.ends_once(by_a_person=False) == ENDED
+    assert session.cluster.objects[claim] is going
 
 
 # --- a VM that is silent, or gone (F80) --------------------------------------
