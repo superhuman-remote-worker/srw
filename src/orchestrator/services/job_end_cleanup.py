@@ -101,7 +101,8 @@ async def refuse_during_workspace_cleanup(
     """Raise 409 while the workspace of the job's last run is still there, or
     the volume of its last end is being deleted (its files are saved, and
     ``provisioner`` is asked for the claim). A job that was accepted just
-    before that waits by itself, at the start of its Pod.
+    before that waits by itself, at the start of its Pod. So does one whose
+    clean-up does not end by itself (:func:`_held_by_its_failed_start`).
 
     One that is kept because its files could not be saved has its own answer,
     and this request makes the next try to save them due now. A VM job and a
@@ -133,6 +134,8 @@ async def refuse_during_workspace_cleanup(
     workspace = context.get("workspace_container")
     if not isinstance(workspace, Mapping) or not workspace.get("_runtime_incarnation"):
         return
+    if await _held_by_its_failed_start(store, job_id, context, provisioner):
+        return
     if status in _RESUMABLE_ENDS:
         if await _cleanup_unfinished(store, job_id):
             raise workspace_cleanup_in_progress()
@@ -142,6 +145,52 @@ async def refuse_during_workspace_cleanup(
                 job_id, job, teardown, source="resume", stateless=True
             )
             raise workspace_cleanup_in_progress()
+
+
+async def _held_by_its_failed_start(
+    store: Any, job_id: str, context: Mapping[str, Any], provisioner: Any
+) -> bool:
+    """Whether the job failed while its workspace started, and the Pod runs on
+    although somebody may have worked in it.
+
+    No clean-up takes that Pod
+    (``_cancelled_creation_may_reuse_terminal_intent``), so "later" could mean
+    never, and Delete waits for the same clean-up. The job is resumed instead:
+    it waits then, and a Cancel, whose clean-up does take the Pod, frees it.
+    """
+
+    if provisioner is None:
+        return False
+    async with store.acquire() as conn:
+        runtime = await conn.fetchval(
+            "SELECT intent.runtime_incarnation "
+            "FROM managed_repository_workspace_cleanup_intents AS intent "
+            "JOIN managed_repository_workspace_creation_reservations AS creation "
+            "ON creation.owner_kind = intent.owner_kind "
+            "AND creation.owner_id = intent.owner_id "
+            "AND creation.scope = intent.scope "
+            "AND creation.runtime_incarnation = intent.runtime_incarnation "
+            f"WHERE intent.owner_id = $1 AND {_UNFINISHED_CLEANUP} "
+            "AND intent.lifecycle_fingerprint ->> 'owner_status' = 'failed' "
+            "AND creation.operation_kind = 'create' "
+            "AND creation.settled_at IS NULL "
+            "AND creation.cancel_requested_at IS NOT NULL",
+            UUID(str(job_id)),
+        )
+    if runtime is None:
+        return False
+    try:
+        pod = await provisioner.read_workspace_pod(WorkspaceOwner.job(job_id))
+    except Exception:
+        return False  # No answer: "try again in a minute" is right.
+    return (
+        pod is not None
+        and pod.runtime_incarnation == str(runtime)
+        and not (pod.stopped or pod.terminating)
+        and await UnsavedWorkspaces(store).may_hold_files(
+            job_id, context, str(runtime), pod.created_at
+        )
+    )
 
 
 async def _cleanup_unfinished(store: Any, job_id: str) -> bool:

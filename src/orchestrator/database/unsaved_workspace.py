@@ -35,6 +35,8 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
+
 UNSAVED_WORKSPACE_KEY = "_unsaved_workspace"
 
 UNSAVED_WORKSPACE_KEEP_DAYS_ENV = "WORKSPACE_UNSAVED_KEEP_DAYS"
@@ -111,11 +113,53 @@ def _next_try(attempts: int, now: datetime, kept_until: datetime | None) -> str 
     return None if kept_until is not None and at >= kept_until else at.isoformat()
 
 
+def _may_be_claimed_since(context: Any, moment: datetime | None) -> bool:
+    """Whether the job's last claim can be from after ``moment``.
+
+    The marker names only the end of the claim's lease, so a claim of the last
+    minutes before ``moment`` counts too. So does one whose time is unknown.
+    """
+    claim = _decoded(context).get(WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY)
+    if claim is None:
+        return False
+    try:
+        lease = claim.get("queue_leased_until") or claim["lease_expires_at"]
+        return datetime.fromisoformat(lease) > moment
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return True
+
+
 class UnsavedWorkspaces:
     """The writes of the record and of the hold it stands for."""
 
     def __init__(self, store: Any) -> None:
         self._store = store
+
+    async def may_hold_files(
+        self,
+        job_id: str,
+        context: Any,
+        runtime_incarnation: str,
+        made_at: datetime | None,
+    ) -> bool:
+        """Whether somebody may have worked in this Pod of a finished job.
+
+        Nobody has when the Pod was not ready as the job ended, and no worker
+        or agent claimed the job after the cluster made it (``made_at``).
+        """
+
+        if _may_be_claimed_since(context, made_at):
+            return True
+        async with self._store.acquire() as conn:
+            was_ready = await conn.fetchval(
+                "SELECT intent.lifecycle_fingerprint ->> 'runtime_status' = 'ready' "
+                "FROM managed_repository_workspace_cleanup_intents AS intent "
+                f"WHERE intent.owner_id = $1 AND {_JOB_END_INTENT} "
+                "AND intent.runtime_incarnation = $2::uuid",
+                UUID(str(job_id)),
+                str(runtime_incarnation),
+            )
+        return was_ready is not False
 
     async def keep(
         self,

@@ -1173,6 +1173,12 @@ look at the Job's volume:
 Its files are saved, and `Terminating` means that the cluster does not let go
 of it, usually because something still uses it.
 
+A Job can fail while its workspace starts, and its pod runs on. SRW deletes that
+pod like any other, unless the Job may have worked in it: its files are not
+saved then. **Resume** is accepted in that case, but the Job stays **Paused**.
+Press **Cancel** and wait a minute: SRW deletes the pod then, and the next
+**Resume** starts the Job with a new one.
+
 A Job that was resumed during its clean-up by an older version of SRW stays
 **Paused** and never starts. Press **Resume** once: it takes the status its
 last run ended with, its clean-up starts again, and the next **Resume** works.

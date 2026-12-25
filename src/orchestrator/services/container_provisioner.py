@@ -97,6 +97,7 @@ from orchestrator.services.cloud_mount_sidecar import (
     recorded_plan_from_annotations,
 )
 from orchestrator.database.unsaved_workspace import (
+    UnsavedWorkspaces,
     SNAPSHOT_FAILED,
     SNAPSHOT_STORE_UNAVAILABLE,
     WORKSPACE_UNREACHABLE,
@@ -480,7 +481,8 @@ class WorkspacePodObservation:
     ``stopped``: the cluster reports the Pod as finished and none of its
     containers runs. Its emptyDir is gone then, the object may still be there.
     ``still_stopping``: it is being deleted, and nothing shows yet that all
-    its containers have ended. ``node`` is where it runs.
+    its containers have ended. ``node`` is where it runs, ``created_at`` when
+    the cluster made it.
     """
 
     runtime_incarnation: str
@@ -489,6 +491,7 @@ class WorkspacePodObservation:
     stopped: bool = False
     still_stopping: bool = False
     node: str | None = None
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -12410,15 +12413,27 @@ class ContainerProvisioner:
             pod
         )
         if owner.kind == "job" and not stopped_job:
-            # A failed Job reuses its terminal intent only with exact
-            # process-zero evidence: its creation failed on a stopped Pod (one
-            # that exited before Ready). Its live or never-started Pod stays
-            # held exactly as before a failed Job could hand off at all.
+            # The Pod of a failed Job goes like that of a cancelled one when
+            # nobody can have worked in it. Otherwise it has files that are not
+            # saved, and stays until it stops or a person decides: a stateless
+            # Job that is being deleted cannot be resumed any more.
             try:
                 job = await self._db.get_job(owner.id)
+                if not job:
+                    return False
+                context = json_object(job.get("context"))
+                if (
+                    str(job.get("status") or "") == "failed"
+                    and context.get("_stateless_delete_pending") is not True
+                    and await UnsavedWorkspaces(self._db).may_hold_files(
+                        owner.id,
+                        context,
+                        str(reservation["runtime_incarnation"]),
+                        pod.metadata.creation_timestamp,
+                    )
+                ):
+                    return False
             except Exception:
-                return False
-            if not job or str(job.get("status") or "") == "failed":
                 return False
         if (
             owner.kind == "job"
@@ -16175,6 +16190,7 @@ class ContainerProvisioner:
             stopped=phase in ("Failed", "Succeeded") and ended,
             still_stopping=terminating and not ended,
             node=_resource_field(getattr(pod, "spec", None), "node_name", "nodeName"),
+            created_at=getattr(metadata, "creation_timestamp", None),
         )
 
     async def _workspace_pod_has_stopped(

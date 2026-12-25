@@ -11,6 +11,7 @@ real one.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import json
 import logging
@@ -48,6 +49,7 @@ from orchestrator.services.workspace_access_leases import (
     close_access_lease,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceVolumeInUse
+from tests import test_b11_job_dispatcher as dispatch_tests
 from tests.test_container_idle_release_real_postgres import (
     _schema_applied,  # noqa: F401
     db as _db_fixture,
@@ -76,10 +78,12 @@ from tests.test_job_workspace_wake_real_postgres import (
     a_claim,
     context_of,
     dispatch_once,
+    dispatcher_for,
     lose_the_claim,
     restorable,
     resume_for_a_new_workspace,
     running_volume_job,
+    stop_every_container,
     suspension_for,
     teardown_dependencies,
     terminates_when_deleted,
@@ -938,6 +942,203 @@ async def test_a_job_cancelled_while_it_starts_on_its_volume_ends(
     copy = f"jobs/{w.job_id}/history/volume-{w.claim}/env.tar.zst"
     assert w.snapshots.stored[copy] == b"never pushed: notes.txt"
     assert (await delete(db, w, controls))["status"] == "deleted"
+
+
+async def its_start_fails(db, monkeypatch, tmp_path, w, *, stages):
+    """The ended job is resumed, its new Pod runs, and SRW gets no connection to
+    it. The dispatcher fails the job for that. With the stages of a start (the
+    chart's default) the start goes on, and the job fails at the next pass, for
+    example because its model is gone by then."""
+    monkeypatch.setenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", stages)
+    await _resume(db, tmp_path, w)
+    no_answer = AsyncMock(return_value=(False, 3, "connection refused"))
+    with monkeypatch.context() as patch:
+        patch.setattr(provisioner_module, "wait_for_agent_ssh", no_answer)
+        await a_dispatcher_pass(db, w, monkeypatch)
+    if stages == "true":
+        assert (await db.get_job(str(w.job_id)))["status"] == "paused"
+        gone = AsyncMock(return_value=dispatch_tests._unavailable())
+        await a_dispatcher_pass(db, w, monkeypatch, unavailable_job_models=gone)
+    assert (await db.get_job(str(w.job_id)))["status"] == "failed"
+    return w.cluster.resources["pod"]
+
+
+async def a_dispatcher_pass(db, w, monkeypatch, **ports):
+    service = suspension_for(db, w, FakeExtract(db))
+    dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+    deps = dataclasses.replace(dispatcher.deps, stateless_worker_enabled=True, **ports)
+    monkeypatch.setattr(w.provisioner, "_in_cluster", True)
+    # Either lane is asked for this case's job only.
+    deps.store.get_admittable_stateless_jobs = deps.store.get_dispatchable_jobs
+    try:
+        await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+    finally:
+        await deps.state.drain()
+
+
+async def the_clean_up_passes(db, w, times=3):
+    for _ in range(times):
+        await past_the_open_call(db, w)
+        await past_the_snapshot_hold(db, w)
+        await sweep(w)
+        await a_round(service_of(db, w))
+
+
+async def was_claimed(db, w, lane, *, lease_ends_in):
+    """The last claim of the job, as the dispatcher or a worker writes it."""
+    ends = "lease_expires_at" if lane == "pinned" else "queue_leased_until"
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context = jsonb_set(context, "
+        "'{_workspace_dispatch_authority}', jsonb_build_object("
+        "'version', 1, 'dispatch_kind', $2::text, $3::text, now() + $4::interval)) "
+        "WHERE id = $1",
+        w.job_id,
+        lane,
+        ends,
+        lease_ends_in,
+    )
+
+
+async def ended_before_a_start(db, monkeypatch, *, lane, volume):
+    """It ran for an hour and was cancelled."""
+    w = await ended_asleep(db, monkeypatch, lane=lane)
+    w.snapshots = w.provisioner._snapshot_service = VolumeSnapshots(db)
+    await was_claimed(db, w, lane, lease_ends_in=timedelta(hours=-1))
+    if not volume:
+        await service_of(db, w).save(str(w.job_id))
+        assert w.cluster.resources == {}
+        w.provisioner._pvc_enabled = False
+    return w
+
+
+async def starts_again_and_can_be_deleted(db, tmp_path, w):
+    controls = await controls_of(db, w)
+    await _resume(db, tmp_path, w)
+    assert await w.provisioner.create_workspace(w.owner)
+    await cancel(db, w, controls)
+    await the_clean_up_passes(db, w)
+    assert (await delete(db, w, controls))["status"] == "deleted"
+
+
+VOLUME = pytest.mark.parametrize("volume", [True, False], ids=["volume", "no_volume"])
+STAGES = pytest.mark.parametrize(
+    "stages", ["true", "false"], ids=["stages_on", "stages_off"]
+)
+
+
+@pytest.mark.asyncio
+@LANES
+@VOLUME
+@STAGES
+async def test_a_start_that_failed_beside_a_running_pod_is_cleaned_up(
+    db, monkeypatch, tmp_path, lane, volume, stages
+):
+    """As after a Cancel: nobody has worked in that Pod."""
+    w = await ended_before_a_start(db, monkeypatch, lane=lane, volume=volume)
+    await its_start_fails(db, monkeypatch, tmp_path, w, stages=stages)
+
+    with pytest.raises(HTTPException) as refused:
+        await _resume(db, tmp_path, w)
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "workspace_cleanup_in_progress"
+    await the_clean_up_passes(db, w)
+
+    assert w.cluster.resources == {} and await open_cleanups(db, w) == 0
+    copy = f"jobs/{w.job_id}/history/volume-{w.claim}/env.tar.zst"
+    assert w.snapshots.stored[copy] == b"never pushed: notes.txt"
+    await starts_again_and_can_be_deleted(db, tmp_path, w)
+
+
+@pytest.mark.asyncio
+@LANES
+@VOLUME
+@STAGES
+async def test_a_job_whose_start_failed_beside_a_running_pod_can_be_deleted(
+    db, monkeypatch, tmp_path, lane, volume, stages
+):
+    w = await ended_before_a_start(db, monkeypatch, lane=lane, volume=volume)
+    await its_start_fails(db, monkeypatch, tmp_path, w, stages=stages)
+
+    answer = await delete(db, w, await controls_of(db, w))
+
+    assert answer["status"] == "deleted" and w.cluster.resources == {}
+
+
+async def somebody_worked_in_it(db, w, lane, how):
+    if how == "claimed":
+        await was_claimed(db, w, lane, lease_ends_in=timedelta(minutes=1))
+        return
+    await write_past_the_guards(
+        db,
+        "UPDATE managed_repository_workspace_cleanup_intents SET "
+        "lifecycle_fingerprint = lifecycle_fingerprint || "
+        '\'{"runtime_status": "ready"}\' WHERE owner_id=$1 AND settled_at IS NULL',
+        w.job_id,
+    )
+
+
+@pytest.mark.asyncio
+@LANES
+@VOLUME
+@pytest.mark.parametrize("how", ["claimed", "ready"])
+async def test_a_failed_job_whose_pod_may_hold_files_is_no_dead_end(
+    db, monkeypatch, tmp_path, lane, volume, how
+):
+    """No clean-up takes that Pod while it runs. Resume is accepted, and Cancel
+    then frees everything."""
+    w = await ended_before_a_start(db, monkeypatch, lane=lane, volume=volume)
+    pod = await its_start_fails(db, monkeypatch, tmp_path, w, stages="false")
+    await somebody_worked_in_it(db, w, lane, how)
+    await the_clean_up_passes(db, w)
+    assert w.cluster.resources["pod"] is pod
+
+    for _ in range(2):
+        await _resume(db, tmp_path, w)
+        assert (await db.get_job(str(w.job_id)))["status"] == "paused"
+        await the_clean_up_passes(db, w, times=1)
+    await cancel(db, w, await controls_of(db, w))
+    await the_clean_up_passes(db, w)
+
+    assert w.cluster.resources == {} and await open_cleanups(db, w) == 0
+    await starts_again_and_can_be_deleted(db, tmp_path, w)
+
+
+@pytest.mark.asyncio
+@VOLUME
+async def test_a_stateless_job_whose_pod_may_hold_files_can_be_deleted(
+    db, monkeypatch, tmp_path, volume
+):
+    """Its Delete closes Resume and Cancel, so it has to end by itself."""
+    w = await ended_before_a_start(db, monkeypatch, lane="stateless", volume=volume)
+    await its_start_fails(db, monkeypatch, tmp_path, w, stages="false")
+    await somebody_worked_in_it(db, w, "stateless", "claimed")
+
+    answer = await delete(db, w, await controls_of(db, w))
+
+    assert answer["status"] == "deleted" and w.cluster.resources == {}
+
+
+@pytest.mark.asyncio
+@VOLUME
+async def test_a_failed_job_whose_pod_stops_is_cleaned_up_before_the_next_start(
+    db, monkeypatch, tmp_path, volume
+):
+    """That clean-up ends by itself, so Resume says "later" until it has."""
+    w = await ended_before_a_start(db, monkeypatch, lane="pinned", volume=volume)
+    pod = await its_start_fails(db, monkeypatch, tmp_path, w, stages="false")
+    await somebody_worked_in_it(db, w, "pinned", "claimed")
+    stop_every_container(pod, exit_code=1)
+    pod.status.phase = "Failed"
+
+    with pytest.raises(HTTPException) as refused:
+        await _resume(db, tmp_path, w)
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "workspace_cleanup_in_progress"
+    await the_clean_up_passes(db, w)
+
+    assert await open_cleanups(db, w) == 0
+    await _resume(db, tmp_path, w)
 
 
 # =============================================================================
