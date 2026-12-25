@@ -238,6 +238,7 @@ def _recover(db, job, runner, provisioner, *, probe, dispatch):
         cleanup_service=provisioner,
         trigger_dispatch=dispatch,
         probe=probe,
+        workspace_has_ended=AsyncMock(return_value=True),
         completion_command_id=runner.command_id,
         completion_finalizing_by=runner.owner,
     )

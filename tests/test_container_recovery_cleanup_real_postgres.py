@@ -183,6 +183,7 @@ async def test_cleanup_settles_exact_uid_preserves_pvc_then_explicit_resume(
             cleanup_service=p,
             trigger_dispatch=dispatch,
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             completion_command_id=runner.command_id,
             completion_finalizing_by=runner.owner,
         )
@@ -454,6 +455,7 @@ async def test_effect_journal_restart_replays_pending_cleanup_not_pure_hold(db):
             delete_workspace=AsyncMock(side_effect=AssertionError("untyped delete")),
             trigger_dispatch=dispatch,
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             completion_command_id=current_runner.command_id,
             completion_finalizing_by=current_runner.owner,
         )
@@ -607,6 +609,7 @@ async def test_cancel_supersedes_pending_recovery_completion_without_reentering_
             delete_workspace=AsyncMock(side_effect=AssertionError("untyped cleanup")),
             trigger_dispatch=Mock(side_effect=AssertionError("automatic replay")),
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             completion_command_id=runner.command_id,
             completion_finalizing_by=runner.owner,
         )

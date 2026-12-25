@@ -16025,6 +16025,52 @@ class ContainerProvisioner:
             return "exact_live"
         return "unknown"
 
+    async def workspace_has_ended(
+        self, owner: "WorkspaceOwner", record: Mapping[str, Any]
+    ) -> bool | None:
+        """Whether one read proves that the workspace of this record is over.
+
+        True: no Pod has its name in its namespace (404), another Pod has the
+        name, or its ``workspace`` container or all its containers have ended.
+        False: the cluster shows its Pod, and nothing of that; Ready or not.
+        None: no answer (a time-out, any other API error), or a record that
+        does not name this Pod exactly. Only True allows a deletion: without a
+        volume the home folder goes with the Pod.
+        """
+        runtime = record.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+        if (
+            not self._k8s_available
+            or not runtime
+            or record.get("namespace") != self._namespace
+            or record.get("pod_name") != owner.pod_name
+        ):
+            return None
+        try:
+            pod = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=self._namespace,
+                _request_timeout=(3, 5),
+            )
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                return True
+            logger.warning(
+                "The Pod of %s %s could not be read and is kept: %s",
+                owner.kind,
+                owner.id,
+                type(exc).__name__,
+            )
+            return None
+        observed = getattr(getattr(pod, "metadata", None), "uid", None)
+        if not observed:
+            return None
+        return (
+            str(observed) != str(runtime)
+            or workspace_termination_from_pod(pod) is not None
+            or _pod_has_exact_process_zero(pod)
+        )
+
     async def read_workspace_pod(
         self, owner: "WorkspaceOwner"
     ) -> WorkspacePodObservation | None:
@@ -20138,9 +20184,10 @@ class ContainerProvisioner:
                         # runs only after it has passed, so it needs no start
                         # delay of its own.
                         # There is no liveness probe: this Pod never restarts,
-                        # so one could only kill a workspace for good when its
-                        # node or network stalls. A dead sshd ends the
-                        # container by itself (docker/workspace-entrypoint.sh).
+                        # so one could only kill a workspace for good, also
+                        # when just its node or network stalls. A dead sshd ends
+                        # the container by itself
+                        # (docker/workspace-entrypoint.sh).
                         "startupProbe": {
                             "tcpSocket": {"port": 30022},
                             "periodSeconds": 1,

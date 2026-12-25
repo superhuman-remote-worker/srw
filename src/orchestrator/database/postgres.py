@@ -8880,8 +8880,13 @@ class PostgresDB:
         error_detail: str,
         completion_command_id: str | None = None,
         completion_finalizing_by: str | None = None,
+        answers: bool = True,
     ) -> Dict[str, Any] | None:
-        """Hold an interrupted command without granting cleanup or replay."""
+        """Hold an interrupted command without granting cleanup or replay.
+
+        ``answers``: whether the workspace answered the live probe. Without
+        that the hold says that it is not known whether it still runs.
+        """
         return await self._hold_workspace_recovery_attention(
             job_id,
             expected_workspace=expected_workspace,
@@ -8891,6 +8896,7 @@ class PostgresDB:
             completion_command_id=completion_command_id,
             completion_finalizing_by=completion_finalizing_by,
             interrupted_command=True,
+            answers=answers,
         )
 
     async def hold_retired_workspace_recovery(
@@ -8978,6 +8984,7 @@ class PostgresDB:
         requeue: bool = False,
         retired_runtime: bool = False,
         memory_growth_cap_bytes: int | None = None,
+        answers: bool = True,
     ) -> Dict[str, Any] | None:
         """Retain uncertain container work behind the existing explicit-resume fence.
 
@@ -9188,18 +9195,18 @@ class PostgresDB:
                     and attempts <= recovery_cap
                 ):
                     return None
-                # A full disk was measured through a live transport and an
-                # interrupted command passed the live probe: the Pod runs. A
-                # retired runtime, or an exhausted one the reconciler already
-                # retired, is gone. Otherwise this hold removed nothing and
-                # nobody checked the Pod.
+                # A full disk was measured through a live transport, and an
+                # interrupted command whose workspace ``answers`` passed the
+                # live probe: the Pod runs. A retired runtime, or an exhausted
+                # one the reconciler already retired, is gone. Otherwise this
+                # hold removed nothing and does not know whether the Pod runs.
                 facts = workspace_hold_facts(
                     runtime_replaced=(
                         True
                         if retired_runtime
                         or (disk_full is None and workspace.get("status") == "deleted")
                         else False
-                        if disk_full is not None or interrupted_command
+                        if disk_full is not None or (interrupted_command and answers)
                         else None
                     ),
                     binding=context.get("_workspace_binding"),

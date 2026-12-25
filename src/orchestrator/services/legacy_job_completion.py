@@ -951,8 +951,9 @@ async def complete_job_legacy(
             entry_needs_vm = bool(late_guard.get("entry_needs_vm", _job_needs_vm(job)))
             if not entry_needs_vm:
                 # --- G1: pod (sandbox/PVC) recovery -------------------------------
-                # Extracted to services.completion for testability. Probes the
-                # workspace sshd before any delete (a live pod is kept warm),
+                # Extracted to services.completion for testability. Deletes only
+                # a workspace the cluster proves to be over (a silent port is
+                # no proof),
                 # bounds attempts at the cap, and tears the last pod down on
                 # fail-loud so it cannot leak.
                 # See knowledge-base/knowledge/features/workspace_pvc_branch_a_implementation.md (G1)
@@ -1020,6 +1021,11 @@ async def complete_job_legacy(
                         expected_runtime_incarnation=str(runtime_incarnation),
                     )
 
+                async def _pod_workspace_has_ended() -> bool | None:
+                    return await container_provisioner.workspace_has_ended(
+                        WorkspaceOwner.job(job_id), _get_container_context(job)
+                    )
+
                 async def _recover_pod_workspace() -> dict[str, Any]:
                     return await handle_pod_workspace_recovery(
                         job,
@@ -1030,6 +1036,7 @@ async def complete_job_legacy(
                         cleanup_service=container_provisioner,
                         grow_workspace_volume=_grow_pod_volume,
                         read_termination=_read_pod_termination,
+                        workspace_has_ended=_pod_workspace_has_ended,
                         trigger_dispatch=_trigger_dispatch,
                         completion_command_id=(
                             _effect_runner.command_id

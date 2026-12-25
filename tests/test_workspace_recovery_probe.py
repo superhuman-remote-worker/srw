@@ -2,10 +2,12 @@
 
 knowledge-base/knowledge/issues/maxsessions_parallel_tools_false_workspace_death.md (slice D):
 
-1. Probe before punch — on a ``workspace_unavailable`` report the orchestrator
-   TCP-probes the workspace sshd; a listening pod is NOT deleted (the report
-   still leaves command effects unknown), only held for explicit Resume. The
-   attempts counter still increments either way so a report-loop stays bounded.
+1. Proof before punch — on a ``workspace_unavailable`` report the orchestrator
+   TCP-probes the workspace sshd. Neither a listening pod nor a silent one is
+   deleted (the report still leaves command effects unknown), only held for
+   explicit Resume; a silent one is cleaned up when the cluster proves that it
+   is over. The attempts counter still increments either way so a report-loop
+   stays bounded.
 2. Counter reset — a handled completion that is not ``workspace_unavailable``
    resets ``recovery_attempts`` (one recovered blip must not poison the job).
 3. Exhaustion preserves work under an explicit Resume hold. Retry count alone
@@ -265,9 +267,73 @@ class TestHandlePodWorkspaceRecovery:
 
         delete_workspace.assert_not_awaited()
         assert result == held
+        assert (
+            db.hold_unavailable_workspace_recovery.await_args.kwargs["answers"] is True
+        )
         db.merge_workspace_container_context.assert_not_awaited()
         db.pause_job_shed_freeze.assert_not_awaited()
         trigger_dispatch.assert_not_called()
+
+    @staticmethod
+    async def _silent_port(monkeypatch, looks):
+        """The port does not answer; ``looks``: what the cluster says each time."""
+        slept = AsyncMock()
+        monkeypatch.setattr("orchestrator.services.completion.asyncio.sleep", slept)
+        db, delete_workspace, trigger_dispatch, probe = _make_deps(pod_alive=False)
+        db.hold_unavailable_workspace_recovery.return_value = {"held": "not known"}
+        db.prepare_dead_workspace_recovery.return_value = {"held": "over"}
+        has_ended = None if looks is None else AsyncMock(side_effect=looks)
+        job = _job()
+        result = await handle_pod_workspace_recovery(
+            job,
+            job["id"],
+            _ERROR,
+            db=db,
+            delete_workspace=delete_workspace,
+            trigger_dispatch=trigger_dispatch,
+            probe=probe,
+            workspace_has_ended=has_ended,
+        )
+        delete_workspace.assert_not_awaited()
+        trigger_dispatch.assert_not_called()
+        return result, db, has_ended, [call.args[0] for call in slept.await_args_list]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "looks,asked",
+        [
+            # The Pod runs at every look: nothing proves that it is over.
+            ([False, False, False], 3),
+            # The cluster gave no answer: the looking ends there.
+            ([None], 1),
+            ([False, None], 2),
+            (None, 0),
+        ],
+    )
+    async def test_a_silent_port_alone_admits_no_cleanup(
+        self, monkeypatch, looks, asked
+    ):
+        result, db, has_ended, slept = await self._silent_port(monkeypatch, looks)
+
+        assert result == {"held": "not known"}
+        assert (has_ended.await_count if has_ended else 0) == asked
+        assert slept == [0, 2, 3][:asked]
+        assert (
+            db.hold_unavailable_workspace_recovery.await_args.kwargs["answers"] is False
+        )
+        db.prepare_dead_workspace_recovery.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("looks", [[True], [False, True], [False, False, True]])
+    async def test_a_silent_port_and_a_proven_end_take_the_dead_arm(
+        self, monkeypatch, looks
+    ):
+        result, db, has_ended, _ = await self._silent_port(monkeypatch, looks)
+
+        assert result == {"held": "over"}
+        assert has_ended.await_count == len(looks)
+        db.prepare_dead_workspace_recovery.assert_awaited_once()
+        db.hold_unavailable_workspace_recovery.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_durable_reconciled_cleanup_failure_remains_retryable(self):

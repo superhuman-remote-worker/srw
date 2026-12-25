@@ -54,6 +54,7 @@ async def test_settled_recovery_cancel_supersedes_then_purges_exact_retained_pvc
             delete_workspace=AsyncMock(side_effect=AssertionError("untyped cleanup")),
             trigger_dispatch=Mock(side_effect=AssertionError("automatic replay")),
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             completion_command_id=runner.command_id,
             completion_finalizing_by=runner.owner,
         )

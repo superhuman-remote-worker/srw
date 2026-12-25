@@ -1968,7 +1968,20 @@ async def test_durable_recovery_delete_uses_exact_cleanup_intent(
         reconcile_cleanup,
     )
 
-    async def recovery(_job, job_id, _error, *, delete_workspace, **_kwargs):
+    proof = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        container_provisioner_module.container_provisioner,
+        "workspace_has_ended",
+        proof,
+    )
+
+    async def recovery(
+        _job, job_id, _error, *, delete_workspace, workspace_has_ended, **_kwargs
+    ):
+        assert await workspace_has_ended() is None
+        proof.assert_awaited_once_with(
+            WorkspaceOwner.job(JOB_ID), job["context"]["workspace_container"]
+        )
         assert await delete_workspace(job_id) is expected_result
         return {
             "status": "handled",

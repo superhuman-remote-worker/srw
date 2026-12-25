@@ -317,6 +317,7 @@ async def test_real_postgres_pod_recovery_loses_before_context_or_delete(pg, pod
         delete_workspace=delete,
         trigger_dispatch=dispatch,
         probe=AsyncMock(return_value=pod_alive),
+        workspace_has_ended=AsyncMock(return_value=not pod_alive),
         expected_status="processing",
     )
     assert outcome["paused"] is False
