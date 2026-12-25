@@ -1208,25 +1208,20 @@ class GitManager:
             logger.error(f"Failed to checkout branch {branch_name}: {e}")
             return False
 
-    def paths_in_history(self, paths: Sequence[str]) -> Optional[set[str]]:
-        """Which of ``paths`` a commit on the current branch ever touched.
+    def has_file_version(self, content: bytes) -> Optional[bool]:
+        """Whether this repository holds a file with exactly ``content``.
 
-        A path that is in here and not in the tree was deleted on purpose.
-        None when Git could not be asked.
+        None when Git gave no answer.
         """
-        if not paths:
-            return set()
-        records = self._run_git_nul_records(
-            ["log", "--format=", "--name-only", "--no-renames", "-z", "--", *paths]
-        )
-        return None if records is None else {record for record in records if record}
-
-    def has_file_version(self, content: bytes) -> bool:
-        """Whether this repository holds a file with exactly ``content``."""
         blob = hashlib.sha1(
             b"blob %d\0" % len(content) + content, usedforsecurity=False
         ).hexdigest()
-        return self._run_git(["cat-file", "-e", blob]).returncode == 0
+        result = self._run_git(["cat-file", "-e", blob])
+        if result.returncode == 0:
+            return True
+        # Git says no with 1 and not a word; a call that failed says why.
+        silent = not (result.stdout or result.stderr).strip()
+        return False if result.returncode == 1 and silent else None
 
     def current_branch(self) -> str | None:
         """Get current branch name.
@@ -1998,7 +1993,10 @@ class GitManager:
             except Exception as e:
                 logger.error(f"Backend git command failed: {e}")
                 return subprocess.CompletedProcess(
-                    ["git"] + args, returncode=1, stdout="", stderr=str(e)
+                    ["git"] + args,
+                    returncode=1,
+                    stdout="",
+                    stderr=str(e) or type(e).__name__,
                 )
 
         # --- Local subprocess path (no backend) ---

@@ -368,6 +368,94 @@ async def test_a_file_that_was_deleted_in_git_does_not_come_back(
     assert (home / "todos.yaml").read_text() == "todos: []\n"
 
 
+def push_moved_plan(work):
+    git(work, "mv", "plan.md", "old-plan.md")
+
+
+def push_untracked_plan(work):
+    git(work, "rm", "-q", "--cached", "plan.md")
+    (work / ".gitignore").write_text("plan.md\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [push_moved_plan, push_untracked_plan])
+async def test_a_file_that_was_written_after_its_deletion_in_git_comes_back(
+    tmp_path, monkeypatch, work, remote, home, change, caplog
+):
+    """A commit took the path away, but this content was never pushed."""
+    change(work)
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "no plan any more")
+    git(work, "push", "-q", "origin", BRANCH)
+    hold_snapshot(tmp_path, {"plan.md": "plan, third\n"})
+
+    await Setup(monkeypatch, home, remote).run()
+
+    assert (home / "plan.md").read_text() == "plan, third\n"
+    assert "no pushed commit" not in caplog.text
+
+
+def no_answer():
+    return "Tab 'git' did not answer within 60 s"
+
+
+def no_connection():
+    raise TimeoutError()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silence", [no_answer, no_connection])
+async def test_without_an_answer_from_git_nothing_is_left_out_or_claimed(
+    tmp_path, monkeypatch, work, remote, home, silence, caplog
+):
+    git(work, "rm", "-q", "plan.md")
+    (work / "todos.yaml").write_text("pushed\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "no plan any more")
+    git(work, "push", "-q", "origin", BRANCH)
+    hold_snapshot(tmp_path, {"plan.md": "plan, second\n", "todos.yaml": "held\n"})
+    setup = Setup(monkeypatch, home, remote)
+    run = setup.backend.shell_run
+    setup.backend.shell_run = lambda command, *args, **kwargs: (
+        silence()
+        if "cat-file" in command or "git log" in command
+        else run(command, *args, **kwargs)
+    )
+
+    await setup.run()
+
+    assert (home / "plan.md").read_text() == "plan, second\n"
+    assert (home / "todos.yaml").read_text() == "pushed\n"
+    assert "no pushed commit" not in caplog.text
+    (line,) = [r.getMessage() for r in caplog.records if "todos.yaml" in r.getMessage()]
+    assert "could not be checked" in line and "phase 0" in line
+
+
+@pytest.mark.asyncio
+async def test_a_repository_without_a_commit_takes_every_file_of_the_snapshot(
+    tmp_path, monkeypatch, home
+):
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(tmp_path / "new.git"))
+    hold_snapshot(tmp_path, {"plan.md": "plan, first\n", "archive/a.md": "a\n"})
+
+    await Setup(monkeypatch, home, f"file://{tmp_path / 'new.git'}").run()
+
+    assert (home / "plan.md").read_text() == "plan, first\n"
+    assert (home / "archive/a.md").read_text() == "a\n"
+
+
+@pytest.mark.asyncio
+async def test_a_file_of_the_snapshot_arrives_byte_by_byte(
+    tmp_path, monkeypatch, remote, home
+):
+    folder = hold_snapshot(tmp_path, {"todos.yaml": ""})
+    (folder / "todos.yaml").write_bytes(b"todos:\r\n- caf\xe9\r\n")
+
+    await Setup(monkeypatch, home, remote).run()
+
+    assert (home / "todos.yaml").read_bytes() == b"todos:\r\n- caf\xe9\r\n"
+
+
 @pytest.mark.asyncio
 async def test_a_version_that_was_never_pushed_is_named_in_the_log(
     tmp_path, monkeypatch, remote, home, caplog

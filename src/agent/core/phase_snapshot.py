@@ -539,10 +539,12 @@ class PhaseSnapshotManager:
 
         For a workspace that was just cloned from the job's repository: the
         clone is what the job pushed last, so nothing in it is replaced, and
-        the checkpoint DB is not touched. A file that a commit deleted stays
-        away. A version that is in no pushed commit (the last push did not get
-        through) is not used either, but the log names it and where it is.
-        Never raises.
+        the checkpoint DB is not touched. A file that the workspace does not
+        have stays away only if the repository has exactly this content: it
+        was pushed and deleted later. Where the workspace has another version,
+        that one stays, and the log names the snapshot's if it is in no pushed
+        commit (the last push did not get through) and where it is. Never
+        raises.
 
         Returns:
             The workspace-relative paths that were written.
@@ -562,24 +564,27 @@ class PhaseSnapshotManager:
 
         added: List[str] = []
         unpushed: List[str] = []
+        unchecked: List[str] = []
         git = self._workspace_git() if remote else None
         for name in names:
             try:
                 if remote:
                     content = (snapshot_dir / name).read_bytes()
                     there = self._backend.exists(name)
-                    if there or (git and git.paths_in_history([name]) != set()):
-                        same = there and (
-                            self._backend.read_file(name, binary=True) == content
-                        )
-                        if git and not same and not git.has_file_version(content):
+                    if there and content == self._backend.read_file(name, binary=True):
+                        continue
+                    pushed = git.has_file_version(content) if git else None
+                    if there:
+                        if pushed is None:
+                            unchecked.append(name)
+                        elif not pushed:
                             unpushed.append(name)
+                        continue
+                    if pushed:
                         continue
                     if "/" in name:
                         self._backend.mkdir(name.rsplit("/", 1)[0])
-                    self._backend.write_file(
-                        name, (snapshot_dir / name).read_text(encoding="utf-8")
-                    )
+                    self._backend.write_file(name, content)
                 else:
                     dst = root / name
                     if dst.exists():
@@ -593,13 +598,18 @@ class PhaseSnapshotManager:
                     f"[{self.job_id}] Could not add {name} from the phase "
                     f"{phase_number} snapshot: {e}"
                 )
-        if unpushed:
-            logger.warning(
-                f"[{self.job_id}] The phase {phase_number} snapshot has versions "
-                f"that are in no pushed commit: {unpushed}. The job goes on with "
-                f"the repository's; the copies stay in {snapshot_dir} on this "
-                "agent until that phase ends again or the agent is replaced"
-            )
+        for versions, which in (
+            (unpushed, "are in no pushed commit"),
+            (unchecked, "could not be checked against the pushed commits"),
+        ):
+            if versions:
+                logger.warning(
+                    f"[{self.job_id}] The phase {phase_number} snapshot has "
+                    f"versions that {which}: {versions}. The job goes on with "
+                    "the repository's; "
+                    f"the copies stay in {snapshot_dir} on this agent until that "
+                    "phase ends again or the agent is replaced"
+                )
         if added:
             logger.info(
                 f"[{self.job_id}] Added {len(added)} file(s) the workspace did not "
