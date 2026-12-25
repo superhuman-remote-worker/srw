@@ -1,3 +1,4 @@
+import { NgTemplateOutlet } from '@angular/common';
 import { CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Router } from '@angular/router';
@@ -366,7 +367,7 @@ describe('JobReviewComponent delivery section', () => {
     // pipe, while treating its child elements as inert render containers.
     TestBed.overrideComponent(JobReviewComponent, {
       set: {
-        imports: [TranslocoPipe, MarkdownComponent, WorkspaceFileLinkDirective],
+        imports: [NgTemplateOutlet, TranslocoPipe, MarkdownComponent, WorkspaceFileLinkDirective],
         schemas: [CUSTOM_ELEMENTS_SCHEMA],
       },
     });
@@ -1314,6 +1315,57 @@ describe('JobReviewComponent delivery section', () => {
 
     TestBed.resetTestingModule();
     root = await render({}, OPEN_STATUS, undefined, stopped(false));
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+  });
+
+  it.each([
+    ['its workspace did not come back', {workspace_lifecycle: {state: 'wake_held', reason_code: 'restore_failed'}},
+      en.jobs.lifecycle.reason.restoreFailed],
+    ['its container did not start in time', {workspace_creation: {
+      stage: 'readiness', state: 'attention', reason_code: 'ssh_deadline', readiness_deadline_at: null, exit_code: null, automatic_retries_left: 0,
+    }}, en.workspaceCreation.sshDeadline],
+    ['its project was archived', {freeze_data: JSON.stringify({freeze_type: 'project_archived'})}, en.jobs.detail.projectArchived],
+  ] as [string, Partial<Job>, string][])('says why a paused job goes on only by Continue: %s', async (_what, state, why) => {
+    // Nobody holds it, so the hold does not say that it waits for a person.
+    const root = await render({}, OPEN_STATUS, undefined, {status: 'paused', ...state});
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobs.status.paused);
+    expect(root.querySelector('[data-testid="result-waits"]')?.textContent).toBe(why);
+    expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
+  });
+
+  it('leads a job that asks for a VM to its request', async () => {
+    const root = await render({}, OPEN_STATUS, undefined, {
+      status: 'paused', freeze_data: JSON.stringify({freeze_type: 'vm_upgrade_required', command: 'sudo dnf install gcc'}),
+    });
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobs.status.waiting_approval);
+    const request = root.querySelector('[data-testid="review-vm-upgrade"]')!;
+    expect(request.textContent).toContain('sudo dnf install gcc');
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+    expect(root.querySelector('[data-testid="review-without-vm"]')).toBeNull();
+    request.querySelector('[data-testid="review-open-request"]')!.dispatchEvent(new CustomEvent('clicked'));
+    expect(router.navigate).toHaveBeenCalledWith(['/inbox']);
+  });
+
+  it('offers no Continue while nobody knows what the last command did', async () => {
+    heldBy = 'worker_execution_outcome_unknown';
+    const why = 'Execution was interrupted and the command outcome is unknown. Resume is blocked.';
+    const root = await render({}, OPEN_STATUS, undefined, {status: 'paused', error_message: why});
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobs.status.paused);
+    expect(root.querySelector('[data-testid="result-reason"]')?.textContent).toBe(why);
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+  });
+
+  it('says that the VM of a resumed job starts, as the jobs list does', async () => {
+    const message = 'Waiting for VM capacity.';
+    const creation = {
+      state: 'reconciling', message, resumable: false,
+      wait: {kind: 'resource', since: null, size_nonfit: false, guest_vcpus: 4, guest_memory_bytes: 8 * 1024 ** 3},
+    } as Job['vm_creation'];
+    // The server fills an empty error with the message of the creation.
+    const root = await render({}, OPEN_STATUS, undefined, {status: 'paused', error_message: message, vm_creation: creation});
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain(en.jobs.lifecycle.state.waking);
+    expect((root.querySelector('app-vm-creation-wait') as unknown as {creation: unknown}).creation).toBe(creation);
+    expect(root.textContent).not.toContain(message);
     expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
   });
 

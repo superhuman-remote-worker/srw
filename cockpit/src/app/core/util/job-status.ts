@@ -1,5 +1,7 @@
 import {BadgeTone} from '../../ui/badge/badge.component';
-import type {WorkspaceCreationView} from '../models/api.model';
+import type {WorkspaceCreationView, WorkspaceLifecycleView} from '../models/api.model';
+import {waitsForLastVolume, workspaceLifecycleReasonKey} from './vm-lifecycle';
+import {workspaceCreationMessageKey, workspaceCreationMessageParams} from './workspace-creation';
 
 /**
  * Shared job-status vocabulary.
@@ -73,7 +75,7 @@ export interface JobOutcomeView {
     status?: string | null;
     completion_outcome_kind?: string | null;
     workspace_recovery?: {state?: string | null} | null;
-    vm_creation?: {resumable?: boolean} | null;
+    vm_creation?: {resumable?: boolean; state?: string} | null;
 }
 
 /** Presentation status for a job whose storage status stays rolling-safe. */
@@ -113,16 +115,92 @@ const RETIRABLE_STARTUP_ATTENTION_REASONS: ReadonlySet<string> = new Set([
     'ssh_deadline',
 ]);
 
-export interface JobsListResumeView extends JobOutcomeView {
-    workspace_creation?: Pick<WorkspaceCreationView, 'state' | 'reason_code'> | null;
+/** What a paused job waits for. */
+export type PausedWait =
+    /** An agent that is free. */
+    | 'agent'
+    /** Its workspace, which starts by itself. */
+    | 'workspace'
+    /** The server, which goes on by itself and says in `error_message` what is in the way. */
+    | 'server'
+    /** A Resume; nothing goes on without one. */
+    | 'resume'
+    /** The answer to its request for a VM, in the inbox. */
+    | 'decision'
+    /** Something a Resume does not change; the server refuses it. */
+    | 'blocked';
+
+export interface PausedJobView {
+    error_message?: string | null;
+    vm_creation?: {resumable?: boolean; state?: string} | null;
+    workspace_creation?: Pick<WorkspaceCreationView, 'state' | 'reason_code' | 'automatic_retries_left'> | null;
+    workspace_lifecycle?: WorkspaceLifecycleView | null;
+    /** Only the single job has it; the list says `pending_approval`. */
+    freeze_data?: unknown;
+    pending_approval?: boolean;
+}
+
+/** `held_by` of a job whose worker was lost in the middle of a command. */
+const OUTCOME_UNKNOWN = 'worker_execution_outcome_unknown';
+
+/** Stops that `held_by` does not name, and that no sweeper of the server ends. */
+const RESUME_FREEZES: ReadonlySet<unknown> = new Set(['project_archived', 'redispatch_livelock']);
+
+function freezeType(job: Pick<PausedJobView, 'freeze_data'>): unknown {
+    return asRecord(job.freeze_data)?.['freeze_type'];
 }
 
 /**
- * Whether the Jobs list offers Resume (its button and its row menu): a job
- * that stopped (`failed`, `cancelled`), a `paused` one (only Resume lifts an
- * operator pause hold, and a paused job's starting workspace is kept), a VM
- * creation that asks for a retry, and a `created` job whose workspace ran out
- * of time starting.
+ * What a paused job waits for, and so whether a person has to do something.
+ * The one place that decides it, for the Jobs list and the job's page.
+ *
+ * `heldBy` is the `held_by` of the job's progress: null when nobody holds it,
+ * undefined when that is not known. A Resume is offered then, unless the job
+ * itself says that it does nothing.
+ */
+export function pausedWait(job: PausedJobView, heldBy?: string | null): PausedWait {
+    if (heldBy === OUTCOME_UNKNOWN) return 'blocked';
+    const freeze = freezeType(job);
+    if (job.pending_approval || freeze === 'vm_upgrade_required') return 'decision';
+    if (job.vm_creation) {
+        if (job.vm_creation.resumable) return 'resume';
+        return heldBy || job.vm_creation.state === 'attention' ? 'blocked' : 'workspace';
+    }
+    const creation = job.workspace_creation;
+    if (creation?.state === 'attention' && !creation.automatic_retries_left) {
+        return RETIRABLE_STARTUP_ATTENTION_REASONS.has(creation.reason_code) ? 'resume' : 'blocked';
+    }
+    // A held start also where an administrator has to act first (`volume_replaced`):
+    // only a Resume finds out that it is repaired.
+    if (heldBy || job.workspace_lifecycle?.state === 'wake_held' || RESUME_FREEZES.has(freeze)) return 'resume';
+    if (waitsForLastVolume(job)) return 'workspace';
+    if (heldBy === undefined) return 'resume';
+    if (creation || job.workspace_lifecycle?.state === 'waking') return 'workspace';
+    return job.error_message?.trim() ? 'server' : 'agent';
+}
+
+/** Why a job is paused, where the locale files have a text for it; else the server wrote one. */
+export function pausedCopy(
+    job: Pick<PausedJobView, 'freeze_data' | 'workspace_lifecycle'> & {workspace_creation?: WorkspaceCreationView | null},
+): {key: string; params?: {exitCode?: number}} | null {
+    if (freezeType(job) === 'project_archived') return {key: 'jobs.detail.projectArchived'};
+    const lifecycle = job.workspace_lifecycle;
+    if (lifecycle?.reason_code && (lifecycle.state === 'wake_held' || lifecycle.state === 'waking')) {
+        return {key: workspaceLifecycleReasonKey(lifecycle.reason_code)};
+    }
+    const creation = job.workspace_creation;
+    return creation
+        ? {key: workspaceCreationMessageKey(creation), params: workspaceCreationMessageParams(creation)}
+        : null;
+}
+
+export interface JobsListResumeView extends JobOutcomeView, Omit<PausedJobView, 'vm_creation'> {}
+
+/**
+ * Whether the Jobs list and the job's page offer Resume: a job that stopped
+ * (`failed`, `cancelled`), a `paused` one that waits for it
+ * ({@link pausedWait}), a VM creation that asks for a retry, and a `created`
+ * job whose workspace ran out of time starting.
  *
  * Any other `created` job is being started by the dispatcher: Resume there
  * did nothing useful. While its workspace was starting the server answered
@@ -130,21 +208,22 @@ export interface JobsListResumeView extends JobOutcomeView {
  * (knowledge-base/knowledge/issues/created_job_offers_resume_while_its_workspace_starts.md).
  * The caller still checks that the user may change the job.
  */
-export function canResumeFromJobsList(job: JobsListResumeView | null | undefined): boolean {
+export function canResumeFromJobsList(job: JobsListResumeView | null | undefined, heldBy?: string | null): boolean {
     if (!job || job.workspace_recovery || job.completion_outcome_kind === 'blocked_undelivered') {
         return false;
     }
     const status = job.status ?? '';
+    if (status === 'paused') return pausedWait(job, heldBy) === 'resume';
     if (job.vm_creation) {
         return job.vm_creation.resumable === true
-            && ['created', 'paused', 'failed', 'cancelled'].includes(status);
+            && ['created', 'failed', 'cancelled'].includes(status);
     }
     if (status === 'created') {
         const creation = job.workspace_creation;
         return creation?.state === 'attention'
             && RETIRABLE_STARTUP_ATTENTION_REASONS.has(creation.reason_code);
     }
-    return status === 'failed' || status === 'cancelled' || status === 'paused';
+    return status === 'failed' || status === 'cancelled';
 }
 
 /**

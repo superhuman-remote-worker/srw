@@ -13,6 +13,7 @@ import {
   viewChild,
   WritableSignal,
 } from '@angular/core';
+import {NgTemplateOutlet} from '@angular/common';
 import {Observable, tap, timeout} from 'rxjs';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -26,6 +27,7 @@ import {WorkspaceFileDownloadService} from '../../core/services/workspace-file-d
 import {WorkspaceFileLinkDirective} from '../../core/markdown/workspace-file-link.directive';
 import {Datasource, Job, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
 import type {JobResult, JobResultCheck, JobResultCheckStatus} from '../../core/models/job-result.model';
+import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
 import {environment} from '../../core/environment';
 import {AppButtonComponent} from '../../ui/button';
@@ -61,6 +63,8 @@ import {
   effectiveJobStatus,
   jobStatusLabelKey,
   jobStatusTone as sharedJobStatusTone,
+  pausedCopy,
+  pausedWait,
 } from '../../core/util/job-status';
 import {
   workspaceContractSummary as formatWorkspaceContractSummary,
@@ -68,7 +72,7 @@ import {
   workspaceContractWarns as warnsForWorkspaceContract,
 } from '../../core/util/workspace-contract-presentation';
 import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
-import {jobRunsInVm, waitsForLastVolume, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
+import {jobRunsInVm, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {jobHeading} from '../../core/util/job-name';
 import {
@@ -263,10 +267,22 @@ export function deliverableFilePath(deliverable: string): string | null {
     JobResultDeskComponent,
     JobResultTaskComponent,
     MarkdownComponent,
+    NgTemplateOutlet,
+    VMCreationWaitComponent,
     WorkspaceFileLinkDirective,
   ],
   providers: [JobResultContentService],
   template: `
+    <!-- Why the job stands where it does: a text of our own, else the server's. -->
+    <ng-template #why>
+      @if (vmWait(); as creation) {
+        <app-vm-creation-wait [creation]="creation" />
+      } @else if (waitCopy(); as copy) {
+        <p class="verdict-line" data-testid="result-waits">{{ copy.key | transloco: copy.params }}</p>
+      } @else {
+        <p class="verdict-line reason" data-testid="result-reason">@for (part of reason(); track $index) {@if (part.code) {<code>{{ part.text }}</code>} @else {{{ part.text }}}}</p>
+      }
+    </ng-template>
     <div class="review">
       @if (!currentJobId()) {
         <div class="empty">
@@ -309,12 +325,8 @@ export function deliverableFilePath(deliverable: string): string | null {
                   {{ ' ' }}<span>{{ 'jobResult.byline.project' | transloco: {name: name} }}</span>
                 }
                 @if (phase() !== 'waiting' && !holdUnknown()) {
-                  <app-badge [tone]="jobStatusTone(effectiveJobStatus(job()!))" size="sm">
-                    @if (waitsForStorage()) {
-                      {{ 'jobs.lifecycle.state.waking' | transloco }}
-                    } @else if (queued()) {
-                      {{ 'jobResult.queued' | transloco }}
-                    } @else if (jobStatusLabelKey(effectiveJobStatus(job()!)); as statusKey) {
+                  <app-badge [tone]="waitsFor() === 'decision' ? 'warning' : jobStatusTone(effectiveJobStatus(job()!))" size="sm">
+                    @if (badgeKey(); as statusKey) {
                       {{ statusKey | transloco }}
                     } @else {
                       {{ effectiveJobStatus(job()!) }}
@@ -343,10 +355,13 @@ export function deliverableFilePath(deliverable: string): string | null {
                   <div>
                     <h3 class="verdict-title">{{ 'jobReview.vmUpgrade.title' | transloco }}</h3>
                     <p class="verdict-line">{{ 'jobReview.vmUpgrade.reason' | transloco }}</p>
-                    @if (frozenData()!.command) {
-                      <code class="command">{{ frozenData()!.command }}</code>
+                    @if (stopCommand(); as command) {
+                      <code class="command">{{ command }}</code>
                     }
                     <p class="verdict-line">{{ 'jobReview.vmUpgrade.hint' | transloco }}</p>
+                    @if (waitsFor() === 'decision') {
+                      <app-button variant="primary" size="sm" (clicked)="openRequest()" data-testid="review-open-request">{{ 'jobs.action.approveRequest' | transloco }}</app-button>
+                    }
                   </div>
                 </div>
               } @else if (freezeType() === 'phase_boundary') {
@@ -368,10 +383,8 @@ export function deliverableFilePath(deliverable: string): string | null {
                   <app-icon class="verdict-mark" size="lg">{{ verdictIcon() }}</app-icon>
                   <div>
                     <h3 class="verdict-title">{{ verdictTitle() | transloco }}</h3>
-                    @if (waitsForStorage()) {
-                      <p class="verdict-line" data-testid="result-waits">{{ 'jobs.lifecycle.reason.lastVolumeBusy' | transloco }}</p>
-                    } @else if (reason().length) {
-                      <p class="verdict-line reason" data-testid="result-reason">@for (part of reason(); track $index) {@if (part.code) {<code>{{ part.text }}</code>} @else {{{ part.text }}}}</p>
+                    @if (hasWhy()) {
+                      <ng-container [ngTemplateOutlet]="why" />
                     }
                     @if (phase() === 'working' && sentFeedback(); as text) {
                       <p class="verdict-line">{{ 'jobResult.decision.sent' | transloco }}</p>
@@ -404,10 +417,8 @@ export function deliverableFilePath(deliverable: string): string | null {
                   <app-icon class="verdict-mark" size="lg">{{ underway() ? 'hourglass_empty' : failed() ? 'close' : 'remove' }}</app-icon>
                   <div>
                     <h3 class="verdict-title">{{ 'jobResult.none.' + (underway() ? 'title' : failed() ? 'titleFailed' : 'titleEnded') | transloco }}</h3>
-                    @if (waitsForStorage()) {
-                      <p class="verdict-line" data-testid="result-waits">{{ 'jobs.lifecycle.reason.lastVolumeBusy' | transloco }}</p>
-                    } @else if (reason().length) {
-                      <p class="verdict-line reason" data-testid="result-reason">@for (part of reason(); track $index) {@if (part.code) {<code>{{ part.text }}</code>} @else {{{ part.text }}}}</p>
+                    @if (hasWhy()) {
+                      <ng-container [ngTemplateOutlet]="why" />
                     } @else {
                       <p class="verdict-line">{{ (underway() ? 'jobResult.none.text' : 'jobResult.none.textEnded') | transloco }}</p>
                     }
@@ -1050,8 +1061,14 @@ export class JobReviewComponent {
   readonly phase = computed(() => resultPhase(this.job()?.status));
   /** The two stops that are not a result: a pause between phases, a needed VM. */
   readonly freezeType = computed(() => {
+    if (this.waitsFor() === 'decision') return 'vm_upgrade_required';
     const type = this.phase() === 'waiting' ? this.frozenData()?.freeze_type : null;
     return type === 'phase_boundary' || type === 'vm_upgrade_required' ? type : null;
+  });
+  /** What the agent wanted to run when it stopped for a VM. */
+  readonly stopCommand = computed(() => {
+    const command = this.frozenData()?.command ?? asRecord(this.job()?.freeze_data)?.['command'];
+    return typeof command === 'string' ? command : null;
   });
   readonly underway = computed(() => this.phase() === 'working' || this.phase() === 'checking');
   readonly settled = computed(
@@ -1081,22 +1098,31 @@ export class JobReviewComponent {
   });
   readonly failed = computed(() => this.job()?.status === 'failed');
   /**
-   * A job sent back to its agent is `paused` until an agent is free. Only a
-   * held one waits for a person. Null: not known yet.
+   * Who holds a paused job, which its progress says. Null: not known yet;
+   * without `by` the answer did not come.
    */
-  private readonly held = signal<boolean | null>(null);
+  private readonly hold = signal<{by?: string | null} | null>(null);
   private readonly paused = computed(() => !!this.job() && effectiveJobStatus(this.job()) === 'paused');
-  readonly holdUnknown = computed(() => this.paused() && this.held() === null);
-  /** The server goes on with it by itself; a Resume does nothing or is refused.
-   *  Not when the start of its VM has stopped: that is tried again by a Resume. */
-  private readonly unheld = computed(
-    () => this.paused() && this.held() === false && !this.job()?.vm_creation?.resumable,
-  );
-  readonly queued = computed(() => this.unheld() && !statedReason(this.job()));
-  /** What a resumed job waits for before an agent can take it. */
-  readonly waitsForStorage = computed(() => this.unheld() && waitsForLastVolume(this.job()));
+  readonly holdUnknown = computed(() => this.paused() && this.hold() === null);
+  /** What a paused job waits for; null for any other. */
+  readonly waitsFor = computed(() => this.paused() && this.hold() ? pausedWait(this.job()!, this.hold()!.by) : null);
+  readonly badgeKey = computed(() => {
+    switch (this.waitsFor()) {
+      case 'agent': return 'jobResult.queued';
+      case 'workspace': return 'jobs.lifecycle.state.waking';
+      case 'decision': return 'jobs.status.waiting_approval';
+      default: return jobStatusLabelKey(effectiveJobStatus(this.job()));
+    }
+  });
+  readonly waitCopy = computed(() => (this.waitsFor() ? pausedCopy(this.job()!) : null));
+  /** The wait for its VM, as the jobs list shows it. */
+  readonly vmWait = computed(() => {
+    const creation = this.waitsFor() ? this.job()!.vm_creation : null;
+    return creation?.wait ? creation : null;
+  });
+  readonly hasWhy = computed(() => !!this.vmWait() || !!this.waitCopy() || this.reason().length > 0);
   /** A job that stopped can go on, by the rules of the jobs list. */
-  readonly restartable = computed(() => canResumeFromJobsList(this.job()) && !this.unheld() && !this.holdUnknown());
+  readonly restartable = computed(() => !this.holdUnknown() && canResumeFromJobsList(this.job(), this.hold()?.by));
   readonly takesFeedback = computed(() => canResumeJob(this.job()));
   /** The stop of a phase stays on a job that was cancelled there: the server
    *  then lets it go on only with feedback. */
@@ -1312,7 +1338,7 @@ export class JobReviewComponent {
     this.unsavedResume.set(null);
     this.contents.reset(jobId);
     this.job.set(null);
-    this.held.set(null);
+    this.hold.set(null);
     this.result.set(null);
     this.resultLoaded.set(false);
     this.resultFailed.set(false);
@@ -1357,11 +1383,9 @@ export class JobReviewComponent {
     if (!job || !this.underway() || document.hidden) return;
     this.api.getJob(job.id).subscribe((now) => {
       if (!now || this.job() !== job) return;
-      if (
-        now.status === job.status &&
-        statedReason(now) === statedReason(job) &&
-        waitsForLastVolume(now) === waitsForLastVolume(job)
-      ) return;
+      const stands = (at: Job) =>
+        [at.status, statedReason(at), pausedWait(at, this.hold()?.by), pausedCopy(at)?.key].join();
+      if (stands(now) === stands(job)) return;
       if (resultPhase(now.status) !== this.phase()) {
         // The message goes, and the way on beside it: whoever stood there is
         // taken to the top, where the new state is.
@@ -1406,7 +1430,7 @@ export class JobReviewComponent {
       if (!job) return;
 
       if (job.status === 'paused') this.loadHold(jobId);
-      else this.held.set(null);
+      else this.hold.set(null);
 
       this.loadRepositoryDatasources(jobId);
       if (this.pullRequest()) this.loadPullRequestStatus(jobId);
@@ -1420,11 +1444,16 @@ export class JobReviewComponent {
     });
   }
 
+  /** The request for a VM is answered in the inbox, as the jobs list leads there. */
+  openRequest(): void {
+    void this.router.navigate(['/inbox']);
+  }
+
   /** An answer that does not come leaves the job as paused, which offers more. */
   private loadHold(jobId: string): void {
     const read = this.reading;
     this.api.getJobProgress(jobId).subscribe((progress) => {
-      if (read === this.reading) this.held.set(!progress || !!progress.held_by);
+      if (read === this.reading) this.hold.set({by: progress ? (progress.held_by ?? null) : undefined});
     });
   }
 
@@ -2007,7 +2036,6 @@ export class JobReviewComponent {
 
   protected readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
   protected readonly effectiveJobStatus = effectiveJobStatus;
-  protected readonly jobStatusLabelKey = jobStatusLabelKey;
 
   formatDate(dateString: string, withYear = false): string {
     const date = new Date(dateString);

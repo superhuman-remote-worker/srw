@@ -1280,6 +1280,7 @@
       "reviewSkippedHint": "Dieser Job sollte vor dem Abschluss von einem Critic geprüft werden. Diese Prüfung hat nie stattgefunden.",
       "heldForReview": "Zur Prüfung angehalten",
       "pausedReason": "Warum er pausiert ist",
+      "projectArchived": "Das Projekt dieses Jobs ist archiviert. Heben Sie die Archivierung auf und setzen Sie den Job dann fort.",
       "waitingReason": "Warum er wartet",
       "loading": "Details werden geladen…",
       "model": "Modell",

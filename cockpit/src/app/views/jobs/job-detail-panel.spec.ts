@@ -659,7 +659,7 @@ describe('paused reason', () => {
     });
     afterEach(() => TestBed.resetTestingModule());
 
-    it('shows the cause and what Resume does on the panel', () => {
+    const panelText = (job: Partial<JobSummary>, data: unknown) => {
       TestBed.configureTestingModule({
         imports: [
           JobDetailPanelComponent,
@@ -680,17 +680,30 @@ describe('paused reason', () => {
           description: 'Transcribe the talk',
           status: 'paused',
           created_at: '2026-11-20T08:00:00Z',
-          error_message: reason,
+          ...job,
         } as unknown as JobSummary),
       });
-      Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+      Object.defineProperty(fixture.componentInstance, 'data', {value: signal(data)});
 
       fixture.detectChanges();
 
-      const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
+      return (fixture.nativeElement as HTMLElement).textContent ?? '';
+    };
+
+    it('shows the cause and what Resume does on the panel', () => {
+      const text = panelText({error_message: reason}, null);
       expect(text).toContain('Why it is paused');
       expect(text).toContain('workspace ran out of memory (limit 4 GiB)');
       expect(text).toContain("Resume raises the job's memory limit to 8 GiB.");
+    });
+
+    it('says that the project was archived, which only the full job knows', () => {
+      const detail = {freeze_data: JSON.stringify({freeze_type: 'project_archived'})};
+      const text = panelText({}, {loading: true, detail});
+      expect(text).toContain('Why it is paused');
+      expect(text).toContain(en.jobs.detail.projectArchived);
+      TestBed.resetTestingModule();
+      expect(panelText({status: 'processing'}, {loading: true, detail})).not.toContain('Why it is paused');
     });
   });
 });

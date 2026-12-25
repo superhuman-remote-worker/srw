@@ -660,6 +660,12 @@ export function failureReason(
           <span>{{ paused }}</span>
         </section>
       }
+      @if (projectArchived()) {
+        <section class="recovery-detail attention held-detail">
+          <strong>{{ 'jobs.detail.pausedReason' | transloco }}</strong>
+          <span>{{ 'jobs.detail.projectArchived' | transloco }}</span>
+        </section>
+      }
       @if (!workspaceCreation() && waitingReason(job()); as waiting) {
         <section class="recovery-detail attention held-detail">
           <strong>{{ 'jobs.detail.waitingReason' | transloco }}</strong>
@@ -1389,6 +1395,11 @@ export class JobDetailPanelComponent {
   protected readonly failureReason = failureReason;
   protected readonly oldVmIsSaved = oldVmIsSaved;
   protected readonly pausedReason = pausedReason;
+  /** The stop of a project that was archived is only on the full job. */
+  protected readonly projectArchived = computed(
+    () => this.job().status === 'paused'
+      && asRecord(this.data()?.detail?.freeze_data)?.['freeze_type'] === 'project_archived',
+  );
   protected readonly waitingReason = waitingReason;
   protected readonly formatUsd = formatUsd;
   protected readonly shortId = shortJobId;
