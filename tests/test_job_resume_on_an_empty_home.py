@@ -688,6 +688,106 @@ async def test_a_file_that_is_saved_right_before_the_checkout_is_kept(
         assert_refused_untouched(home, {"plan.md": "mine\n"}, refused, "plan.md")
 
 
+async def die_in_the_checkout(tmp_path, monkeypatch, home, remote):
+    first = Setup(monkeypatch, home, remote)
+    first.backend.kill_at = kill_in_the_checkout(tmp_path)
+    with pytest.raises(AgentDied):
+        await first.run()
+    assert not (home / ".git/index").exists()
+
+
+BUSY = (
+    "Tab 'git' has a previous command still running; your new command was NOT executed."
+)
+STILL_RUNNING = "Exit code: -1\n--- still running ---\nCommand on tab 'git' …"
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_waits_for_the_command_an_earlier_agent_left_running(
+    tmp_path, monkeypatch, remote, home
+):
+    monkeypatch.setattr("agent.managers.git_manager._CLONE_POLL_INTERVAL_SECONDS", 0)
+    await die_in_the_checkout(tmp_path, monkeypatch, home, remote)
+    setup = Setup(monkeypatch, home, remote)
+    run, busy = setup.backend.shell_run, [BUSY, BUSY]
+    setup.backend.shell_run = lambda *args, **kwargs: (
+        busy.pop() if busy else run(*args, **kwargs)
+    )
+
+    await setup.run()
+
+    assert_goes_on_from_git(home)
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_clone_is_no_repository_without_a_commit(
+    tmp_path, monkeypatch, remote, home
+):
+    """Taken for one, the next commit would delete every file of the job."""
+    await die_in_the_checkout(tmp_path, monkeypatch, home, remote)
+    (home / ".git/refs/heads" / BRANCH).write_text("")
+
+    with pytest.raises(RuntimeError, match="could not be checked out"):
+        await Setup(monkeypatch, home, remote).run()
+
+    assert (home / MARKER).exists()
+
+
+def full_disk(tmp_path) -> dict[str, str]:
+    """The checkout of ``result.txt`` fails, as on a full disk."""
+    attributes = tmp_path / "attributes-full"
+    attributes.write_text("result.txt filter=full\n")
+    config = tmp_path / "gitconfig-full"
+    config.write_text(
+        f"[core]\n\tattributesFile = {attributes}\n"
+        '[filter "full"]\n\tsmudge = false\n\trequired = true\n'
+    )
+    return {"GIT_CONFIG_GLOBAL": str(config)}
+
+
+@pytest.mark.asyncio
+@IN_A_PROJECT
+@pytest.mark.parametrize("resume", [True, False], ids=["resume", "first-start"])
+async def test_a_checkout_that_failed_does_not_count_as_finished(
+    tmp_path, monkeypatch, remote, library, home, project, resume
+):
+    library = library if project else None
+    with monkeypatch.context() as full:
+        full.setenv(*full_disk(tmp_path).popitem())
+        with pytest.raises(RuntimeError):
+            await Setup(monkeypatch, home, remote, library=library).run(resume=resume)
+    assert (home / MARKER).exists()
+
+    await Setup(monkeypatch, home, remote, library=library).run(resume=resume)
+
+    assert_goes_on_from_git(home)
+
+
+@pytest.mark.asyncio
+@IN_A_PROJECT
+async def test_a_long_clone_whose_checkout_failed_is_finished_after_the_wait(
+    tmp_path, monkeypatch, remote, library, home, project
+):
+    monkeypatch.setattr("agent.managers.git_manager._CLONE_POLL_INTERVAL_SECONDS", 0)
+    setup = Setup(monkeypatch, home, remote, library=library if project else None)
+    run, calls = setup.backend.shell_run, []
+
+    def outlives_its_call(command, *args, **kwargs):
+        calls.append(command)
+        if len(calls) > 1:
+            return run(command, *args, **kwargs)
+        with monkeypatch.context() as full:
+            full.setenv(*full_disk(tmp_path).popitem())
+            assert "Exit code: 0" not in run(command, *args, **kwargs)
+        return STILL_RUNNING
+
+    setup.backend.shell_run = outlives_its_call
+
+    await setup.run()
+
+    assert_goes_on_from_git(home)
+
+
 @pytest.mark.asyncio
 async def test_a_crash_between_the_clone_and_the_snapshot_is_finished(
     tmp_path, monkeypatch, remote, home

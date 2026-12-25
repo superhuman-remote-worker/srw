@@ -1760,8 +1760,10 @@ class GitManager:
                 )
 
                 first_line = output.split("\n", 1)[0].strip()
+                waited = False
                 if not first_line.startswith("Exit code: 0"):
                     if cls._clone_in_flight(output):
+                        waited = True
                         if not cls._wait_for_remote_clone(
                             backend, remote_target, masked, shell_tab=shell_tab
                         ):
@@ -1786,6 +1788,14 @@ class GitManager:
                     remote_cwd=remote_cwd,
                     shell_tab=shell_tab,
                 )
+                if (
+                    waited
+                    and not remote_cwd
+                    and backend.exists(SETUP_UNFINISHED)
+                    and not mgr.complete_checkout()
+                ):
+                    # The wait only saw that the ``.git`` is there.
+                    return None
                 mgr._run_git(["config", "user.email", "agent@workspace.local"])
                 mgr._run_git(["config", "user.name", "Agent"])
 
@@ -1886,32 +1896,33 @@ class GitManager:
             f'&& ref=$(git -C {target} for-each-ref "$head") && [ -z "$ref" ] )'
         )
 
-    @staticmethod
-    def _checkout_command(root: str) -> str:
-        """The shell command that writes every file of HEAD into ``root``.
-
-        Git writes the index after the last file, so with an index the files
-        are there. A repository without a commit has none to write.
-        """
-        target = shlex.quote(root)
-        return (
-            f"{{ rm -f -- {target}/.git/index.lock; [ -e {target}/.git/index ] "
-            f"|| ! git -C {target} rev-parse -q --verify HEAD >/dev/null "
-            f"|| git -C {target} reset -q --hard; }}"
-        )
-
     def complete_checkout(self) -> bool:
         """Check the files out if the root clone's checkout was cut off.
 
         Only for a workspace that still has :data:`SETUP_UNFINISHED`: the last
         file of such a checkout may be cut short, so it writes over what is
-        there. Returns whether the files are there now.
+        there. Git writes the index after the last file, so with an index the
+        files are there. Waits for a command that an earlier agent left running
+        in the tab. Returns whether the files are there now.
         """
-        output = self._backend.shell_run(
-            self._checkout_command(self._backend.root.rstrip("/")),
-            timeout=_CLONE_SHELL_TIMEOUT_SECONDS,
-            tab_name=self.shell_tab,
+        root = shlex.quote(self._backend.root.rstrip("/"))
+        # ``reset`` alone takes a HEAD it cannot read for an empty tree.
+        command = (
+            f"{{ rm -f -- {root}/.git/index.lock; [ -e {root}/.git/index ] "
+            f"|| {self._no_commit_command(root)} "
+            f"|| {{ git -C {root} rev-parse -q --verify HEAD >/dev/null "
+            f"&& git -C {root} reset -q --hard; }}; }}"
         )
+        deadline = time.monotonic() + _CLONE_WAIT_DEADLINE_SECONDS
+        while True:
+            output = self._backend.shell_run(
+                command,
+                timeout=_CLONE_SHELL_TIMEOUT_SECONDS,
+                tab_name=self.shell_tab,
+            )
+            if not self._clone_in_flight(output) or time.monotonic() >= deadline:
+                break
+            time.sleep(_CLONE_POLL_INTERVAL_SECONDS)
         if output.startswith("Exit code: 0"):
             return True
         logger.warning(f"Could not check the workspace's files out: {output}")

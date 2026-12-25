@@ -757,7 +757,7 @@ class WorkspaceManager:
         """
         repo_url = str(self.config.git_remote_url)
         if not self.setup_unfinished:
-            return _clone_repo_with_retry(
+            git_mgr = _clone_repo_with_retry(
                 repo_url,
                 self._workspace_path,
                 backend=self._backend,
@@ -765,6 +765,8 @@ class WorkspaceManager:
                 keep_files=keep_files,
                 attempts=attempts,
             )
+            if git_mgr is not None or not self.setup_unfinished:
+                return git_mgr
         name = repo_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
         return self._attach_existing_workspace_repo(
             {"name": name or "job-workspace", "repo_url": repo_url}
