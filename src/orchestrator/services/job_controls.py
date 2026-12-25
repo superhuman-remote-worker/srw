@@ -1867,7 +1867,7 @@ class JobControlOperations:
                         and refreshed.get("execution_lane") == "stateless"
                         and isinstance(refreshed_context, dict)
                     ):
-                        self._refuse_during_stateless_cleanup(
+                        await self._refuse_during_stateless_cleanup(
                             refreshed, refreshed_context
                         )
                     if operator_pause_lift_already_consumed(

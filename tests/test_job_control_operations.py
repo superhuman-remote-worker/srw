@@ -580,6 +580,43 @@ async def test_concurrent_resume_of_the_same_hold_is_idempotent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pending", "said"),
+    [
+        ("_stateless_cancel_cleanup_pending", "workspace_cleanup_in_progress"),
+        ("_stateless_delete_pending", "cleanup is already in progress"),
+    ],
+)
+async def test_a_resume_that_loses_against_a_cancel_says_so(
+    tmp_path: Path, pending, said
+) -> None:
+    """The Cancel or Delete came after the checks and before the queue write.
+    The hold that both lifted does not make it a second click."""
+    job = {**_operator_paused_job(), "execution_lane": "stateless"}
+    store = MagicMock()
+    store.queue_stateless_job_for_resume = AsyncMock(return_value=False)
+    store.job_vm_delete_left = AsyncMock(return_value=False)
+    store.ended_job_vm_cleanup_open = AsyncMock(return_value=False)
+    store.get_job = AsyncMock(
+        return_value={
+            **job,
+            "status": "cancelled",
+            "context": {
+                "last_operator_pause_hold": {"hold_id": "hold-1"},
+                pending: True,
+            },
+        }
+    )
+    operations = _operations(tmp_path, store=store)
+
+    with pytest.raises(HTTPException) as refused:
+        await operations.resume_job_internal(JOB_ID, user={"id": "user-a"}, job=job)
+
+    assert refused.value.status_code == 409
+    assert said in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
 async def test_generic_resume_routes_unresolved_workspace_recovery_without_unparking(
     tmp_path: Path,
 ) -> None:
