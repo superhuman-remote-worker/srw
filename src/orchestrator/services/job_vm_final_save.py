@@ -528,7 +528,12 @@ async def save_is_there(
 
 
 async def admit_job_disk_purge(
-    recovery_store: Any, *, job_id: str, identity: Any, with_job: bool = False
+    recovery_store: Any,
+    *,
+    job_id: str,
+    identity: Any,
+    with_job: bool = False,
+    as_it_was: Any = None,
 ) -> tuple[Any, bool]:
     """Ask for the purge that a person's delete makes, saved or not.
 
@@ -539,7 +544,8 @@ async def admit_job_disk_purge(
 
     ``with_job``: the disk was kept and the Job is deleted too. One that waits is
     cancelled in the transaction that admits the purge. A refusal, and an error,
-    leaves it as it was, its conversation included.
+    leaves it as it was, its conversation included. ``as_it_was``: see
+    :func:`free_ended_job_vm`.
     """
     from orchestrator.services.vm_job_retained_disk_purge import (
         acquire_job_retained_disk_purge,
@@ -574,6 +580,8 @@ async def admit_job_disk_purge(
         await conn.fetchrow(
             "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", owner
         )
+        if as_it_was is not None:
+            await as_it_was.check(conn, identity.rootdisk_pvc_uid)
         kept_by = await conn.fetchval(
             "SELECT context->'vm'->>'provision_generation' FROM jobs WHERE id=$1 "
             "FOR UPDATE",
@@ -698,23 +706,33 @@ class _End:
             self.job_id, self.identity.provision_generation, dict(updates)
         )
 
-    async def admit(self, *, purge_disk: bool, by_person: bool = False) -> Any:
-        asked = {}
-        if not by_person:
-            asked = {
-                "ended_owner_only": True,
-                "purges_job_disk": purge_disk,
-                "store_configured": store_is_configured(self.snapshots),
-            }
-        return await acquire_vm_cleanup_permit(
-            self.recovery_store,
+    async def admit(
+        self, *, purge_disk: bool, by_person: bool = False, as_it_was: Any = None
+    ) -> Any:
+        asked = dict(
             owner_kind="job",
             owner_id=self.job_id,
             identity=self.identity,
             source="job_terminal_vm_release",
             purge_disk=purge_disk,
-            **asked,
         )
+        if not by_person:
+            asked |= {
+                "ended_owner_only": True,
+                "purges_job_disk": purge_disk,
+                "store_configured": store_is_configured(self.snapshots),
+            }
+        if as_it_was is not None:
+            async with self.db.acquire() as conn, conn.transaction():
+                await as_it_was.check(conn, self.identity.rootdisk_pvc_uid)
+                permit = await acquire_vm_cleanup_permit(
+                    self.recovery_store, **asked, _conn=conn
+                )
+            if permit.reason != "workspace_cleanup_already_admitted":
+                return permit
+            # That one is open, so there is no Resume. One that an older version left
+            # is taken over in a transaction of its own.
+        return await acquire_vm_cleanup_permit(self.recovery_store, **asked)
 
     async def later(self, before: Mapping[str, Any], why: str) -> JobVMSaveDue:
         """The usual pause for something that is no failed save. ``before`` is
@@ -845,6 +863,7 @@ async def free_ended_job_vm(
     job_id: str,
     identity: Any,
     by_person: bool = False,
+    as_it_was: Any = None,
     keep_disk: bool = False,
 ) -> FreedJobVM:
     """Release the VM of an ended Job: save it, then purge its disk.
@@ -858,6 +877,9 @@ async def free_ended_job_vm(
 
     ``by_person``: a person deletes the Job for good, so nothing is saved, and a
     VM whose guest does not answer is stopped from outside.
+
+    ``as_it_was``: that Delete is refused when the Job was resumed since
+    (``job_vm_without_charge.AsItWas``).
 
     ``keep_disk``: another workspace of the Job is still to be saved. Its archive
     will replace the one of this VM, so the disk stays whatever was saved.
@@ -904,7 +926,9 @@ async def free_ended_job_vm(
             keep = keep_disk
             if not keep:
                 await end.save_is_there()
-    cleanup = await end.admit(purge_disk=not keep, by_person=by_person)
+    cleanup = await end.admit(
+        purge_disk=not keep, by_person=by_person, as_it_was=as_it_was
+    )
     if not cleanup.allowed and cleanup.reason == "disk_not_saved":
         keep = not await end.save()
         cleanup = await end.admit(purge_disk=not keep)

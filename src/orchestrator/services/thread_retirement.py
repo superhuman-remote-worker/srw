@@ -3836,12 +3836,13 @@ async def _release_job_vm(
     raw_context: Any,
     *,
     by_person: bool,
+    as_it_was: Any = None,
     keep_disk: bool,
     dependencies: ThreadRetirementDependencies,
 ) -> list[str]:
     """Release the VM of an ended Job, and its disk under the Job's policy.
 
-    ``keep_disk``: see ``free_ended_job_vm``.
+    ``keep_disk`` and ``as_it_was``: see ``free_ended_job_vm``.
     """
     entity_id = str(job["id"])
     postgres_db = dependencies.store
@@ -4030,6 +4031,7 @@ async def _release_job_vm(
                     job_id=entity_id,
                     identity=teardown_identity,
                     by_person=by_person,
+                    as_it_was=as_it_was,
                     keep_disk=keep_disk,
                 )
                 if freed.disposition != "completed":
@@ -4147,7 +4149,11 @@ async def _release_job_vm(
         ):
             identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
             permit, retained = await admit_job_disk_purge(
-                recovery_store, job_id=entity_id, identity=identity, with_job=True
+                recovery_store,
+                job_id=entity_id,
+                identity=identity,
+                with_job=True,
+                as_it_was=as_it_was,
             )
             if not permit.allowed:
                 raise RuntimeError("kept Job VM rootdisk purge remains held")
@@ -4170,7 +4176,10 @@ async def _release_job_vm(
             # the checkpoints itself, when all of the workspace is gone.
             # False: somebody else has ended it meanwhile.
             await postgres_db.cancel_job(
-                entity_id, prune_checkpoints=False, for_delete=True
+                entity_id,
+                prune_checkpoints=False,
+                for_delete=True,
+                as_it_was=as_it_was,
             )
     return actions
 
@@ -4293,6 +4302,7 @@ async def archive_and_cleanup_workspace(
     job_id: str,
     *,
     by_person: bool = False,
+    as_it_was: Any = None,
     dependencies: ThreadRetirementDependencies,
 ) -> list[str]:
     """Retire a Job's workspace compute under its admitted storage policy.
@@ -4310,6 +4320,8 @@ async def archive_and_cleanup_workspace(
         job_id: Job UUID.
         by_person: A person deletes the Job for good. A VM whose guest does not
             answer is then stopped from outside, and no save holds the Job.
+        as_it_was: That Delete is refused when the Job was resumed since
+            (``job_vm_without_charge.AsItWas``).
 
     Returns:
         List of action descriptions for logging.
@@ -4351,6 +4363,7 @@ async def archive_and_cleanup_workspace(
             {**job, "id": job_id},
             raw_context,
             by_person=by_person,
+            as_it_was=as_it_was,
             keep_disk=bool(failures) and not by_person,
             dependencies=dependencies,
         )
@@ -4489,10 +4502,13 @@ class ThreadRetirementOperations:
     dependencies: ThreadRetirementDependencies
 
     async def archive_and_cleanup_workspace(
-        self, job_id: str, *, by_person: bool = False
+        self, job_id: str, *, by_person: bool = False, as_it_was: Any = None
     ) -> list[str]:
         return await archive_and_cleanup_workspace(
-            job_id, by_person=by_person, dependencies=self.dependencies
+            job_id,
+            by_person=by_person,
+            as_it_was=as_it_was,
+            dependencies=self.dependencies,
         )
 
     async def suspend_thread_resources(self, thread_id: str) -> None:

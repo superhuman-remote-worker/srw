@@ -517,6 +517,78 @@ async def test_a_resume_just_before_the_clean_up_wins(
     assert await checkpoint_row_counts(db, UUID(job.owner)) != (0, 0, 0)
 
 
+async def _with(job, left):
+    """What is left of its last VM."""
+    if left == "vm":
+        return await job.gets_a_vm()
+    context = await job.context()
+    context["vm"] = context.pop("last_vm")
+    assert (context["vm"]["rootdisk"] == "kept") is (left == "disk")
+    await job.db.execute("UPDATE jobs SET context=$1::jsonb", json.dumps(context))
+    return job.disk_uid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("left", "lasting", "status", "moment"),
+    [
+        (left, lasting, status, moment)
+        for left, lasting in (
+            ("vm", True),
+            ("vm", False),
+            ("disk", True),
+            ("nothing", False),
+        )
+        for status in ("failed", "paused")
+        for moment in ("first", "last")
+        # That one has ended, and there is nothing to clean up.
+        if (left, status, moment) != ("nothing", "failed", "last")
+    ],
+)
+async def test_a_resume_while_a_pinned_job_is_cleaned_up_wins(
+    db, made, monkeypatch, left, lasting, status, moment
+):
+    """``last``: when all that the clean-up goes by has been read."""
+    job = await made("pinned", lasting, before="nothing" if left == "vm" else "a_disk")
+    disk = await _with(job, left)
+    await db.execute("UPDATE jobs SET status=$1::text", status)
+    resumes = []
+
+    def after_a_resume(then):
+        async def call(*args, **kwargs):
+            if not resumes:
+                text = {"queued_feedback": "one more page"}
+                resumes.append(await db.queue_job_for_resume(job.owner, text))
+            return await then(*args, **kwargs)
+
+        return call
+
+    with monkeypatch.context() as now:
+        if moment == "first":
+            controls = job.controls()
+            work = controls.dependencies
+            work.archive_and_cleanup_workspace = after_a_resume(
+                work.archive_and_cleanup_workspace
+            )
+            now.setattr(job, "controls", lambda: controls)
+        else:
+            on, name = (
+                (db, "cancel_job")
+                if left == "nothing"
+                else (job.provisioner, "capture_vm_teardown_identity")
+            )
+            now.setattr(on, name, after_a_resume(getattr(on, name)))
+        answer = await job.answer()
+
+    assert resumes == [True]
+    assert answer == (409, "job_running")
+    assert await job.status() == "paused"
+    assert (await job.context())["queued_feedback"] == "one more page"
+    assert (job.disk_uid, job.vm_there) == (disk, left == "vm")
+    assert not await job.open_clean_ups()
+    assert await checkpoint_row_counts(db, UUID(job.owner)) != (0, 0, 0)
+
+
 # --- Cancel ------------------------------------------------------------------
 
 

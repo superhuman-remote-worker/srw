@@ -693,7 +693,11 @@ class JobControlOperations:
             has_vm = bool(job_context.get("vm"))
 
             async def retire_workspace_authority() -> None:
-                await d.archive_and_cleanup_workspace(job_id, by_person=True)
+                await d.archive_and_cleanup_workspace(
+                    job_id,
+                    by_person=True,
+                    **({"as_it_was": with_vm} if with_vm and not stateless else {}),
+                )
                 select_vm = getattr(
                     store, "quiesce_cancelled_stateless_vm_parent", None
                 )

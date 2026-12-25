@@ -27,6 +27,7 @@ from tests.test_job_vm_final_save_real_postgres import (
     _all_admissions,
     _background,
     _base_db,  # noqa: F401
+    _context,
     _db_fixture,  # noqa: F401
     _schema_applied,  # noqa: F401
     _set_status,
@@ -213,6 +214,43 @@ async def test_what_somebody_left_behind_does_not_hold_the_delete(
         "WHERE owner_id=$1 AND closed_at IS NULL",
         owner,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["paused", "failed", "cancelled"])
+@pytest.mark.parametrize("moment", ["first", "last"])
+async def test_a_resume_while_a_pinned_job_is_cleaned_up_wins(
+    charged_db, monkeypatch, status, moment
+):
+    """``last``: when all that the clean-up goes by has been read."""
+    db = charged_db
+    owner, controller, _reconciler, person = await _an_ended_job(
+        db, monkeypatch, status
+    )
+    work = person.operations.dependencies
+    on, name = (
+        (work, "archive_and_cleanup_workspace")
+        if moment == "first"
+        else (controller, "capture_vm_teardown_identity")
+    )
+    go_on, resumes = getattr(on, name), []
+
+    async def after_a_resume(*args, **kwargs):
+        if not resumes:
+            text = {"queued_feedback": "one more page"}
+            resumes.append(await db.queue_job_for_resume(str(owner), text))
+        return await go_on(*args, **kwargs)
+
+    monkeypatch.setattr(on, name, after_a_resume)
+    before = await _all_admissions(db, owner)
+
+    assert await person.click() == (409, "job_running")
+
+    assert resumes == [True]
+    assert (await db.get_job(str(owner)))["status"] == "paused"
+    assert (await _context(db, owner))["queued_feedback"] == "one more page"
+    assert controller.vm_present and controller.disk_present and person.took == []
+    assert await _all_admissions(db, owner) == before
 
 
 async def _recovery(db, owner, phase):

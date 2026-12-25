@@ -6561,6 +6561,7 @@ class PostgresDB:
         *,
         prune_checkpoints: bool = True,
         for_delete: bool = False,
+        as_it_was: Any = None,
     ) -> bool:
         """Cancel a job by setting its status to 'cancelled'.
 
@@ -6572,6 +6573,8 @@ class PostgresDB:
             for_delete: A person deletes the Job, and its VM is gone. Raises, and
                 cancels nothing, when that Delete cannot finish
                 (``job_delete_check``)
+            as_it_was: That Delete refuses when the Job was resumed since
+                (``job_vm_without_charge.AsItWas``)
 
         Returns:
             True if cancelled, False if not found or already completed/cancelled
@@ -6582,6 +6585,8 @@ class PostgresDB:
             return False
 
         async with self.acquire() as conn, conn.transaction():
+            if as_it_was is not None:
+                await as_it_was.check(conn)
             cancelled = await self.cancel_job_on_conn(
                 conn, uuid_val, while_it_waits=for_delete
             )
