@@ -557,6 +557,42 @@ async def test_lost_attestation_completed_permit_and_concurrent_replay_release_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ready", [True, False])
+async def test_an_end_that_another_pass_finishes_first_is_finished(
+    db, monkeypatch, ready
+):
+    """The other one releases the charge while this one waits for the controller."""
+    case = await retiring(db, monkeypatch, ready=ready)
+    physical = PhysicalStop(db, case)
+    answers = physical.attest_vm_cleanup_stop
+    asked = []
+
+    async def ends():
+        await operations(db, physical).cleanup_pinned_thread_retirement(
+            case["retirement"], cleanup_agent_pod=False
+        )
+        return await db.fetchval(
+            "SELECT state FROM vm_resource_reservations WHERE id=$1",
+            UUID(case["admitted"]["reservation_id"]),
+        )
+
+    async def overtaken(candidate):
+        asked.append(candidate)
+        answer = await answers(candidate)
+        if len(asked) == 1:
+            assert await ends() == "released"
+        return answer
+
+    physical.attest_vm_cleanup_stop = overtaken
+    assert await ends() == "released"
+
+    assert len(asked) == 2
+    assert (
+        await db.fetchval("SELECT count(*) FROM vm_resource_thread_cleanup_stops") == 1
+    )
+
+
+@pytest.mark.asyncio
 async def test_direct_sql_cannot_release_without_stop_or_mutate_authority(
     db, monkeypatch
 ):

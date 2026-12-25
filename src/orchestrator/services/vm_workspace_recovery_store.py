@@ -1108,7 +1108,7 @@ async def complete_vm_cleanup_permit(
                 "OR EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions c "
                 "JOIN vm_creation_retries n ON n.owner_kind='job' "
                 "AND n.job_id=c.owner_id "
-                "JOIN vm_resource_reservations r USING(request_id) "
+                "JOIN vm_resource_reservations r ON r.request_id=n.request_id "
                 "WHERE c.id=$1 AND c.owner_kind='job' AND r.state='released' "
                 "AND r.release_evidence->>'kind'='exact_cleanup_unbound_absent' "
                 "AND r.release_evidence->>'cleanup_admission_id'=c.id::text)",

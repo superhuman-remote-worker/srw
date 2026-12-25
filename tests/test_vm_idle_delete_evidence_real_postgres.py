@@ -1497,6 +1497,62 @@ async def test_a_vm_that_never_got_a_machine_gives_its_charge_back(db, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("machine", ["had_one", "never_had_one"])
+async def test_a_clean_up_that_another_pass_finishes_first_is_finished(
+    db, monkeypatch, machine
+):
+    """The other one releases the charge while this one waits for the controller. Only
+    a VM that had a machine leaves the receipt of its stop."""
+    if machine == "had_one":
+        owner, request_id, vm, controller = await awake_job(db, monkeypatch)
+        answers = controller("retained").attest_vm_cleanup_stop
+        identity = identity_of(vm, vm["pvc_uid"])
+    else:
+        job = await waking_job(db, monkeypatch)
+        vm = await job.make_vm(bound=False)
+        owner, identity = job.owner, identity_of(vm, job.identity["pvc_uid"])
+        await ends(db, owner)
+        await process_zero(db, owner, vm["generation"])
+        request_id = (await creations(db, owner))[-1]["request_id"]
+
+        async def answers(candidate):
+            return {**await job._gone(candidate), "vmi_uid": None, "launcher_uid": None}
+
+    asked = []
+
+    async def finishes():
+        await clean_up(
+            db,
+            owner,
+            identity,
+            source="dispatcher_vm_recycle",
+            purge=False,
+            provisioner=SimpleNamespace(attest_vm_cleanup_stop=overtaken),
+        )
+        return await db.fetchrow(
+            "SELECT state,release_evidence->>'kind' AS proof "
+            "FROM vm_resource_reservations WHERE request_id=$1",
+            request_id,
+        )
+
+    async def overtaken(candidate):
+        asked.append(candidate)
+        if len(asked) == 1:
+            assert (await finishes())["state"] == "released"
+        return await answers(candidate)
+
+    charge = await finishes()
+
+    assert len(asked) == 2
+    assert charge["state"] == "released"
+    assert charge["proof"] == (
+        "exact_cleanup_compute_absent"
+        if machine == "had_one"
+        else "exact_cleanup_unbound_absent"
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_vm_that_had_a_machine_needs_the_receipt_of_its_stop(db, monkeypatch):
     job = await waking_job(db, monkeypatch)
     vm = await job.make_vm()
