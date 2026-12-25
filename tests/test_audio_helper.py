@@ -93,6 +93,17 @@ class TestAudioHelperInit:
         helper = AudioHelper()
         assert helper.api_key == "whisper-key"
 
+    @pytest.mark.asyncio
+    async def test_without_a_key_the_call_says_why(
+        self, mock_env, monkeypatch, tmp_audio
+    ):
+        # The SDK refuses to build a client without a key; the helper answers.
+        monkeypatch.delenv("OPENAI_API_KEY")
+        helper = AudioHelper()
+        assert helper.client is None
+        answer = await helper.transcribe(str(tmp_audio))
+        assert "no WHISPER_API_KEY or OPENAI_API_KEY is configured" in answer
+
     def test_init_custom_model(self, mock_env, monkeypatch, mock_openai_client):
         """Respects WHISPER_MODEL env var."""
         monkeypatch.setenv("WHISPER_MODEL", "whisper-large-v3")
