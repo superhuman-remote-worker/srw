@@ -9984,6 +9984,42 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     expect(ctx.service.cloudFilesPutAside()).toEqual([]);
   });
 
+  it('says in a sleeping session which files wait for the next message', async () => {
+    const waits = { folder: 'docs', count: 1, files: ['a.txt'], waits: true };
+    const ctx = createService();
+    let status = 'active';
+    let folders: unknown[] = [];
+    ctx.mockHttp.get.mockImplementation(
+      sessionGetWithMeta(() => ({
+        execution_lane: 'stateless',
+        status,
+        metadata: { cloud_uploads_lost: { folders } },
+      })),
+    );
+    await ctx.service.connect('thread-waits');
+    fireSseOpen(ctx.sseInstances[0]);
+    expect(ctx.service.cloudUploadsLost()).toEqual([]);
+
+    // It falls asleep, and the page follows its state alone.
+    status = 'suspended';
+    folders = [waits, ...uploads];
+    await (ctx.service as any).loadThreadMeta('thread-waits', (ctx.service as any).connectGeneration, {
+      fresh: true, lifecycleOnly: true,
+    });
+    expect(ctx.service.cloudUploadsLost()).toEqual([waits]);
+
+    // A message woke it. Its folders are not up yet, and then they are.
+    const report = (mounted: boolean, id: string) => fireSseMessage(
+      ctx.sseInstances[0],
+      { method: 'cloud_mount.files_put_aside', params: { folders: [], mounted } },
+      id,
+    );
+    report(false, '1:1');
+    expect(ctx.service.cloudUploadsLost()).toEqual([waits]);
+    report(true, '1:2');
+    expect(ctx.service.cloudUploadsLost()).toEqual([]);
+  });
+
   it('leaves a busy stateless session running, never retrying, when the user declines', async () => {
     const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
     try {

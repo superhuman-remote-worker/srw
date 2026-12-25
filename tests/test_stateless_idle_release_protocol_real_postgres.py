@@ -12,6 +12,7 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -1309,10 +1310,20 @@ PUT_ASIDE_QUESTION = {
     "code": "cloud_uploads_pending",
     "message": "Files of a cloud folder that were not uploaded are in "
     "~/unsent-cloud-files/old-20261225T010000Z in the session's home folder. A "
-    "permanent delete removes them. To keep them, copy them first (resume the "
-    "session if it has ended). To delete the session anyway, use force=true.",
+    "permanent delete removes them. To keep them, resume the session if it has "
+    "ended, and copy them. To delete the session anyway, use force=true.",
     "folders": [PUT_ASIDE],
 }
+
+
+def stopped_for(question):
+    """The same question of a Delete that has just ended the Session for it."""
+    message = question["message"].replace(" if it has ended", "")
+    return {
+        **question,
+        "message": f"The session has been stopped for this. {message}",
+        "stopped": True,
+    }
 
 
 async def with_files_put_aside(database, actor, monkeypatch, where):
@@ -1351,19 +1362,22 @@ async def test_a_delete_asks_for_files_put_aside_when_they_are_all_there_is(
     case = await with_files_put_aside(database, actor, monkeypatch, where)
     before = await parsed_rows(database, case)
 
-    for _ in range(2):
+    for first in (True, False):
         refusal = await end_refused(database, case, permanent=True, status=409)
-        assert refusal == PUT_ASIDE_QUESTION
+        stopped = first and where == "running"
+        question = stopped_for(PUT_ASIDE_QUESTION) if stopped else PUT_ASIDE_QUESTION
+        assert refusal == question
 
     # The Session can still be kept, with its files.
     thread, _ = await parsed_rows(database, case)
     assert "pvc" in case.cluster.objects
     assert await lost_uploads(database, case) == [PUT_ASIDE]
-    assert thread["status"] == "ended"
-    if where == "ended":
+    if where in ("asleep", "ended"):
+        # All that can be known is known: it was asked before anything began.
         assert await parsed_rows(database, case) == before
     else:
         # A Delete begins as an End, and that is how far it came.
+        assert thread["status"] == "ended"
         assert (await marker(database, case))["permanent"] is False
 
     assert await delete(database, case) == DELETED_WITH_FILES_PUT_ASIDE
@@ -1527,6 +1541,169 @@ async def test_an_end_keeps_a_report_that_lands_while_it_runs(
 
     assert answer == {"status": "ended", "lost_uploads": [GIVEN_UP, PUT_ASIDE]}
     assert await lost_uploads(database, case) == [GIVEN_UP, PUT_ASIDE]
+
+
+WAITS = {**GIVEN_UP, "waits": True}
+WAITS_QUESTION = {
+    "code": "cloud_uploads_pending",
+    "message": "Files in a cloud folder are not uploaded yet: they are uploaded "
+    "after the next message to the session once the cloud answers again. A "
+    "permanent delete removes them. To keep them, resume the session if it has "
+    "ended, and send that message. To delete the session anyway, use force=true.",
+    "folders": [WAITS],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ("running", "asleep", "ended"))
+async def test_a_delete_asks_for_files_that_wait_for_the_next_message(
+    database, actor, monkeypatch, where
+):
+    """Their folder is in the set, and its client is gone."""
+    case = await running_session(database, actor, monkeypatch)
+    if where == "asleep":
+        assert await database.change_thread_cloud_uploads_lost(
+            case.thread_id, lambda _: [WAITS]
+        )
+        token = (await begin_idle(database, case))["terminal_token"]
+        await stop_processes(database, case, token)
+        assert await settle_asleep(case)
+        assert await database.finish_stateless_thread_idle_release(
+            case.thread_id, terminal_token=token, durations_ms={}
+        )
+    else:
+        with_residents_that_say(monkeypatch, lost_uploads=(WAITS,), put_aside=())
+    if where == "ended":
+        answer = await end_resume.end(case, database)
+        assert answer == {"status": "ended", "lost_uploads": [WAITS]}
+
+    for first in (True, False):
+        refusal = await end_refused(database, case, permanent=True, status=409)
+        stopped = first and where == "running"
+        assert refusal == (stopped_for(WAITS_QUESTION) if stopped else WAITS_QUESTION)
+    assert "pvc" in case.cluster.objects
+    status = (await database.get_thread(case.thread_id))["status"]
+    assert status == ("suspended" if where == "asleep" else "ended")
+
+    # They do not wait any more: they go.
+    assert await delete(database, case) == {
+        "status": "deleted",
+        "lost_uploads": [GIVEN_UP],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_delete_asks_for_every_file_that_is_not_uploaded(
+    database, actor, monkeypatch
+):
+    """Of a client that is gone, put aside, and given up, beside the folder that
+    still uploads."""
+    case = await running_session(database, actor, monkeypatch)
+    lost = {"folder": "team", "count": None, "files": []}
+    uploads = {"folder": "photos", "count": 1, "files": ["b.jpg"]}
+    stage = protocol.CloudUploadsUnfinished([uploads])
+    stage.lost_uploads = (WAITS, PUT_ASIDE, lost)
+    stage.put_aside = (PUT_ASIDE,)
+
+    async def refuses(*_, **__):
+        raise stage
+
+    with monkeypatch.context() as patch:
+        patch.setattr(protocol, "retire_stateless_workspace_residents", refuses)
+        refusal = await end_refused(database, case, permanent=True, status=409)
+
+    given_up = {**lost, "given_up": True}
+    assert refusal == {
+        "code": "cloud_uploads_pending",
+        "message": "The session has been stopped for this. Files in a cloud folder "
+        "are not uploaded yet. Try again in a moment, or end the session anyway with "
+        "force=true: files that are not uploaded by then are listed and may be lost. "
+        "Files in a cloud folder are not uploaded yet: they are uploaded after the "
+        "next message to the session once the cloud answers again. Files of a cloud "
+        "folder that were not uploaded are in "
+        "~/unsent-cloud-files/old-20261225T010000Z in the session's home folder. "
+        "A permanent delete removes them. To keep them, resume the session, and send "
+        "that message or copy them. Some files were not uploaded, and the session "
+        "will not upload them any more. To delete the session anyway, use force=true.",
+        "folders": [WAITS, given_up, PUT_ASIDE, uploads],
+        "stopped": True,
+    }
+    # The upload is through.
+    refusal = await end_refused(database, case, permanent=True, status=409)
+    assert refusal["folders"] == [WAITS, given_up, PUT_ASIDE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", (False, True))
+async def test_the_refusal_of_a_busy_session_names_the_files_of_a_delete(
+    database, actor, monkeypatch, permanent
+):
+    """The force that stops the turn removes them, too."""
+    case = await running_session(database, actor, monkeypatch)
+    assert await database.change_thread_cloud_uploads_lost(
+        case.thread_id, lambda _: [WAITS, GIVEN_UP]
+    )
+    await queue_input_behind_the_release(database, case)
+
+    refusal = await end_refused(database, case, permanent=permanent, status=409)
+
+    assert refusal.pop("code") == "stateless_end_busy"
+    said = {key: refusal.get(key) for key in ("message", "folders")}
+    assert said == (
+        {
+            "message": "Files in a cloud folder are not uploaded yet: they are "
+            "uploaded after the next message to the session once the cloud answers "
+            "again. A permanent delete removes them. To keep them, resume the session "
+            "if it has ended, and send that message. Some files were not uploaded, "
+            "and the session will not upload them any more.",
+            "folders": [WAITS, {**GIVEN_UP, "given_up": True}],
+        }
+        if permanent
+        else {"message": None, "folders": None}
+    )
+
+
+@pytest.mark.asyncio
+async def test_files_that_wait_are_named_until_their_folder_has_uploaded_them(
+    database, actor, monkeypatch
+):
+    """A resume alone uploads nothing."""
+    case = await running_session(database, actor, monkeypatch)
+    with monkeypatch.context() as patch:
+        with_residents_that_say(patch, lost_uploads=(WAITS,), put_aside=())
+        await end_resume.end(case, database)
+    await end_resume.resume_until_ready(case, database, actor)
+    assert await lost_uploads(database, case) == [WAITS]
+
+    with_residents_that_say(monkeypatch, uploaded_folders=("docs",))
+    assert await end_resume.delete(case, database) == {"status": "deleted"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found", ((), ({**GIVEN_UP, "kept_in": LATER["kept_in"]},)))
+@pytest.mark.parametrize("by", ("attach", "end"))
+async def test_the_next_run_says_what_became_of_files_that_waited(
+    database, actor, monkeypatch, by, found
+):
+    """Its client uploads them, or their folder was detached and they are put
+    aside."""
+    case = await running_session(database, actor, monkeypatch)
+    assert await database.change_thread_cloud_uploads_lost(
+        case.thread_id, lambda _: [WAITS]
+    )
+
+    if by == "attach":
+        # The cloud is silent, and its client did not start.
+        report = partial(record_files_put_aside, database, case.thread_id, list(found))
+        assert await report(mounted=False) is bool(found)
+        assert await lost_uploads(database, case) == (list(found) or [WAITS])
+        assert await report(mounted=True) is not bool(found)
+    else:
+        with_residents_that_say(monkeypatch, put_aside=found)
+        named = {"lost_uploads": list(found)} if found else {}
+        assert await end_resume.end(case, database) == {"status": "ended", **named}
+
+    assert await lost_uploads(database, case) == (list(found) or None)
 
 
 @pytest.mark.asyncio

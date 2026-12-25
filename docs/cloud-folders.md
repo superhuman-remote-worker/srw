@@ -52,10 +52,27 @@ the Session's home folder (`~/unsent-cloud-files/…`) where a resumed Session
 finds them. Nothing uploads them. An End that answered 409 may have moved such
 files already: the next End names them.
 
-A Delete removes the home folder with these files, so it asks first, also when
-nothing else is left to upload: 409 `cloud_uploads_pending` with a `kept_in` for
-each place. To keep them, cancel, resume the Session if it has ended, and copy
-them to where you want them. `force=true` deletes the Session with them.
+Files of a folder that is still attached can wait in the home folder, for
+example when the cloud did not answer until the Session went to sleep. They have
+`waits: true` in the same lists, of a sleeping Session too. They are uploaded
+after the next message to the Session once the cloud answers again; a message
+while it is silent uploads nothing.
+
+A Delete removes the home folder. It asks for every file that the Session's
+record names, also when nothing uploads any more: 409 `cloud_uploads_pending`,
+with `kept_in`, `waits`, or `given_up: true` for files that the Session will not
+upload any more. Of a sleeping or ended Session it asks before it changes
+anything. A running stateless Session is stopped first, because only then it is
+known what was not uploaded; the answer then has `stopped: true`. To keep the
+files, cancel, resume the Session if it has ended, and copy them or send it a
+message. If a turn is running, the 409 `stateless_end_busy` or `turn_in_flight`
+carries the same `folders`: one `force=true` stops the turn and deletes the
+Session with these files.
+
+The question knows what was recorded. It cannot name files that nobody could
+report, for example because the workspace's pod died, or because the database
+did not answer at that moment. A Session on a VM or with its own agent does not
+wait for running uploads when it is deleted. Deleting an account does not ask.
 
 A message can move such files too: the Session's next message after a detach
 stops the folder's client, gives it a short while to upload, and puts the rest

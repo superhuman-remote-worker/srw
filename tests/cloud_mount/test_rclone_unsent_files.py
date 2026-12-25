@@ -947,6 +947,8 @@ async def test_an_end_names_what_a_dead_client_of_the_set_had_left(
         "folder": "docs",
         "count": 1 if known else None,
         "files": ["draft.odt"] if known else [],
+        # Its next client goes on with the cache.
+        "waits": True,
     }
     assert manager.lost_uploads == ([] if left == "nothing" else [entry])
     # So an earlier End that named the folder is right, or not any more.

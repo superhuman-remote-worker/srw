@@ -439,6 +439,40 @@ async def test_a_delete_asks_for_files_that_a_message_put_aside(db, monkeypatch,
     assert session.disk_uid is None
 
 
+@pytest.mark.asyncio
+async def test_a_delete_asks_for_the_turn_and_the_files_at_once(db, monkeypatch):
+    """One yes stops the turn and removes the files."""
+    from orchestrator.services import thread_retirement
+
+    session, _before = await _home(db, monkeypatch)
+    place = "~/unsent-cloud-files/old-20261225T010000Z"
+    entry = {"folder": "old", "count": 1, "files": ["draft.odt"], "kept_in": place}
+    assert await record_files_put_aside(db, session.owner, [entry])
+    for name, answer in (
+        ("thread_turn_in_flight", True),
+        ("_exact_stopped_pinned_agent_for_normal_end", False),
+    ):
+        monkeypatch.setattr(thread_retirement, name, AsyncMock(return_value=answer))
+    turn = (
+        "The agent is mid-turn on this session. Retry with force=true to end it anyway."
+    )
+    files = (
+        f"Files of a cloud folder that were not uploaded are in {place} in the "
+        "session's home folder. A permanent delete removes them. To keep them, "
+        "resume the session if it has ended, and copy them."
+    )
+
+    for permanent, said in (
+        (True, {"message": f"{turn} {files}", "folders": [entry]}),
+        (False, {"message": turn}),
+    ):
+        with pytest.raises(HTTPException) as refused:
+            await session.flow(permanent=permanent, force=False)
+        assert refused.value.status_code == 409
+        assert refused.value.detail == {"code": "turn_in_flight", **said}
+    await session.refused(409, "turn_in_flight", force=False)
+
+
 # --- a VM that appears while the Delete looks --------------------------------
 
 

@@ -14,7 +14,7 @@ import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
 import {Thread} from '../../core/models/api.model';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
-import {type PutAsideQuestion, cloudUploadsFrom, cloudUploadsPending, deleteUploadsQuestion, lostUploadsMessage} from '../../core/util/cloud-uploads';
+import {cloudUploadsFrom, cloudUploadsPending, deleteUploadsQuestion, filesOfDelete, lostUploadsMessage} from '../../core/util/cloud-uploads';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {vmCheckFailedMessage, waitingMessageQuestionKey, workspaceLifecycleReasonKey, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
@@ -239,8 +239,8 @@ const ENDING_POLL_MAX_MS = 15_000;
         @if (forceMessageKey(); as question) {
           <p>{{ question | transloco: { files: pendingUploads() } }}</p>
         }
-        @if (pendingPutAside(); as putAside) {
-          <p>{{ 'sessions.confirmDeletePutAside' | transloco: { files: putAside.files, places: putAside.places } }}</p>
+        @for (line of pendingFiles(); track $index) {
+          <p>{{ line }}</p>
         }
         <div appDialogActions>
           <app-button variant="secondary" (clicked)="confirmForceOpen.set(false)">
@@ -552,14 +552,14 @@ export class SessionsPageComponent implements OnInit {
     // Themed delete-confirmation dialogs (replace the native confirm()).
     confirmDeleteOpen = signal(false);
     confirmForceOpen = signal(false);
-    /** The question of the force dialog; set each time it opens. Null: only
-     *  the one for `pendingPutAside`. */
+    /** The question of the force dialog; set each time it opens. Null:
+     *  `pendingFiles` is the question. */
     readonly forceMessageKey = signal<string | null>('sessions.confirmForceDelete');
     pendingDelete = signal<Thread | null>(null);
     /** Files the Delete waits for (not uploaded yet), as the dialog names them. */
     pendingUploads = signal('');
-    /** Files in the home folder that no upload saves from the Delete. */
-    pendingPutAside = signal<PutAsideQuestion | null>(null);
+    /** What the Delete removes that waiting does not save, one paragraph each. */
+    pendingFiles = signal<string[]>([]);
 
     /**
      * Thread id → the `force` flag of a confirmed permanent Delete that the
@@ -848,6 +848,8 @@ export class SessionsPageComponent implements OnInit {
 
     private async sendPermanentDelete(thread: Thread, force: boolean): Promise<void> {
         const query = force ? 'permanent=true&force=true' : 'permanent=true';
+        const translate = (key: string, params?: Record<string, unknown>): string =>
+            this.transloco.translate(key, params);
         try {
             const deleted = await firstValueFrom(
                 this.http.delete<{lost_uploads?: unknown}>(`${environment.apiUrl}/persistent/threads/${thread.id}?${query}`)
@@ -855,7 +857,7 @@ export class SessionsPageComponent implements OnInit {
             this.setDeleteRetry(thread.id, null);
             const lost = cloudUploadsFrom(deleted?.lost_uploads);
             if (lost.length) {
-                const message = lostUploadsMessage('delete', lost, (key, params) => this.transloco.translate(key, params));
+                const message = lostUploadsMessage('delete', lost, translate);
                 this.toast.warning(message, {duration: 0});
             }
         } catch (e: any) {
@@ -871,7 +873,7 @@ export class SessionsPageComponent implements OnInit {
             ) {
                 // Live/mid-turn session — escalate to a force-delete confirm.
                 this.pendingUploads.set('');
-                this.pendingPutAside.set(null);
+                this.pendingFiles.set(filesOfDelete(e, translate));
                 this.pendingDelete.set(thread);
                 this.forceMessageKey.set(
                     waitingMessageQuestionKey(e, thread.container_lifecycle) ?? 'sessions.confirmForceDelete',
@@ -879,13 +881,12 @@ export class SessionsPageComponent implements OnInit {
                 this.confirmForceOpen.set(true);
                 return;
             }
-            const waiting = force ? null : cloudUploadsPending(e);
-            if (waiting) {
+            if (!force && cloudUploadsPending(e)) {
                 // The Delete has begun and stopped at these files; an upload
                 // goes on, so Delete again later keeps what it uploads.
-                const question = deleteUploadsQuestion(waiting, (key, params) => this.transloco.translate(key, params));
+                const question = deleteUploadsQuestion(e, translate);
                 this.pendingUploads.set(question.files);
-                this.pendingPutAside.set(question.putAside);
+                this.pendingFiles.set(question.more);
                 this.forceMessageKey.set(question.messageKey);
                 this.pendingDelete.set(thread);
                 this.setDeleteRetry(thread.id, false);

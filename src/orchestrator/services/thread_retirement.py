@@ -19,7 +19,7 @@ from fastapi import HTTPException
 import httpx
 
 from orchestrator.database.postgres import (
-    CloudFilesPutAside,
+    CloudFilesNotUploaded,
     OfficerPostLifecycleConflict,
     SessionMemoryEffectsPending,
 )
@@ -459,16 +459,21 @@ CLOUD_UPLOADS_LOST_KEY = "cloud_uploads_lost"
 
 
 def cloud_uploads_pending(
-    folders: list[dict[str, Any]], *, resumes: bool = False
+    uploading: list[dict[str, Any]],
+    *,
+    resumes: bool = False,
+    record: list[dict[str, Any]] | None = None,
+    stopped: bool = False,
 ) -> HTTPException:
     """End waits: files written to a cloud folder are not uploaded yet. A
     Resume (``resumes``) first finishes the End it finds, and waits with it.
 
-    A Delete also names files that were put aside in the home folder
-    (``kept_in``). It would remove them, and no waiting changes that."""
-    places = [entry["kept_in"] for entry in folders if entry.get("kept_in")]
-    message = []
-    if not places or len(places) < len(folders):
+    A Delete also asks for the files on the thread's ``record``: it would remove
+    them, and to wait changes nothing. ``stopped``: this Delete ended the Session
+    to learn what is not uploaded."""
+    asked = _asked_for(record or [], uploading)
+    message = ["The session has been stopped for this."] if stopped else []
+    if uploading or not asked:
         message.append(
             "This session was ended, and files in a cloud folder are not uploaded "
             "yet. Resume it again in a moment. To resume it without these files, "
@@ -478,27 +483,107 @@ def cloud_uploads_pending(
             "moment, or end the session anyway with force=true: files that "
             "are not uploaded by then are listed and may be lost."
         )
-    if places:
-        named = ", ".join(places) if len(places) <= 3 else f"~/{UNSENT_FILES_DIR}"
-        message.append(
-            f"Files of a cloud folder that were not uploaded are in {named} in "
-            "the session's home folder. A permanent delete removes them. To keep "
-            "them, copy them first (resume the session if it has ended). To "
-            "delete the session anyway, use force=true."
-        )
+    if asked:
+        message.append(_what_a_delete_removes(asked, stopped=stopped))
+        message.append("To delete the session anyway, use force=true.")
     return HTTPException(
         status_code=409,
         detail={
             "code": "cloud_uploads_pending",
             "message": " ".join(message),
-            "folders": folders,
+            "folders": [*asked, *uploading],
+            **({"stopped": True} if stopped else {}),
+        },
+    )
+
+
+def _asked_for(
+    record: list[dict[str, Any]], uploading: Any = ()
+) -> list[dict[str, Any]]:
+    """The thread's record as a Delete asks for it: files in the home folder
+    (``kept_in``), files that the next message uploads (``waits``), and files
+    that nothing uploads any more (``given_up``). A folder that uploads again
+    is not asked for twice."""
+    names = {entry["folder"] for entry in uploading}
+    return [
+        entry
+        if entry.get("kept_in") or entry.get("waits")
+        else {**entry, "given_up": True}
+        for entry in record
+        if entry.get("kept_in") or entry.get("folder") not in names
+    ]
+
+
+def _what_a_delete_removes(
+    asked: list[dict[str, Any]], *, stopped: bool = False
+) -> str:
+    message: list[str] = []
+    ways: list[str] = []
+    if any(entry.get("waits") for entry in asked):
+        message.append(
+            "Files in a cloud folder are not uploaded yet: they are uploaded after "
+            "the next message to the session once the cloud answers again."
+        )
+        ways.append("send that message")
+    places = [entry["kept_in"] for entry in asked if entry.get("kept_in")]
+    if places:
+        named = ", ".join(places) if len(places) <= 3 else f"~/{UNSENT_FILES_DIR}"
+        message.append(
+            f"Files of a cloud folder that were not uploaded are in {named} in "
+            "the session's home folder."
+        )
+        ways.append("copy them")
+    if ways:
+        resume = "resume the session" + ("" if stopped else " if it has ended")
+        message.append(
+            "A permanent delete removes them. To keep them, "
+            f"{resume}, and {' or '.join(ways)}."
+        )
+    if any(entry.get("given_up") for entry in asked):
+        message.append(
+            "Some files were not uploaded, and the session will not upload them any "
+            "more."
+        )
+    return " ".join(message)
+
+
+def _files_of_a_busy_session(
+    metadata: Mapping[str, Any], message: str = ""
+) -> dict[str, Any]:
+    """What the refusal of a Delete over a turn says of files that were not
+    uploaded: one ``force`` stops the turn and removes them."""
+    asked = _asked_for(_lost_uploads_of(metadata))
+    if not asked:
+        return {"message": message} if message else {}
+    said = [message] if message else []
+    said.append(_what_a_delete_removes(asked))
+    return {"message": " ".join(said), "folders": asked}
+
+
+def _turn_in_flight(metadata: Mapping[str, Any] | None = None) -> HTTPException:
+    """End waits for the turn of a pinned Session. ``metadata``: a Delete also
+    names the files it would remove."""
+    message = (
+        "The agent is mid-turn on this session. Retry with force=true to end it anyway."
+    )
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "turn_in_flight",
+            **_files_of_a_busy_session(metadata or {}, message),
         },
     )
 
 
 def _put_aside(folders: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The files that the home folder still has."""
+    """The files that were put aside in the home folder."""
     return [entry for entry in folders if entry.get("kept_in")]
+
+
+def _still_there(folders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The files that were not uploaded and that the home folder still has: put
+    aside, or in the cache of a folder whose next client uploads them."""
+    return [entry for entry in folders if entry.get("kept_in") or entry.get("waits")]
 
 
 async def _record_lost_uploads(
@@ -507,7 +592,7 @@ async def _record_lost_uploads(
     metadata: Mapping[str, Any],
     said: Any,
     *,
-    uploaded: tuple[str, ...] = (),
+    uploaded: tuple[str, ...] | None = None,
     logger: logging.Logger,
 ) -> list[dict[str, Any]]:
     """Add what the residents' stage ``said`` was not uploaded (its proof, or
@@ -515,14 +600,23 @@ async def _record_lost_uploads(
     an idle release stopped is on it already, and nothing names it again: a file
     that was given up stays until a person resumes the ended Session
     (:func:`forget_given_up_uploads`), or its folder says that it uploaded
-    everything after all (``uploaded``). What the home folder has is named as
-    long as it is there: the stage says all of it, unless it could not look.
+    everything after all (``uploaded``; None: the stage did not come through).
+    What the home folder has is named as long as it is there: the stage says all
+    of it, unless it could not look.
     The folders are stopped already, so a store that does not answer is logged
     and never fails the End."""
     folders = list(said.lost_uploads)
     given_up = [entry for entry in folders if not entry.get("kept_in")]
     # A folder that is given up a second time has one entry.
-    named_anew = {entry["folder"] for entry in given_up}.union(uploaded)
+    named_anew = {entry["folder"] for entry in given_up}.union(uploaded or ())
+    # Nothing waits any more in a folder that was detached and put aside.
+    moved = {entry["folder"] for entry in _put_aside(folders)}
+    looked_at_all = uploaded is not None and said.put_aside is not None
+
+    def stays(entry: dict[str, Any]) -> bool:
+        if entry.get("waits") and (looked_at_all or entry.get("folder") in moved):
+            return False
+        return not entry.get("kept_in") and entry.get("folder") not in named_anew
 
     def change(known: list[dict[str, Any]]) -> list[dict[str, Any]]:
         in_the_home_folder = said.put_aside
@@ -531,15 +625,7 @@ async def _record_lost_uploads(
             in_the_home_folder = _put_aside(known) + [
                 entry for entry in _put_aside(folders) if entry["kept_in"] not in places
             ]
-        return [
-            *(
-                entry
-                for entry in known
-                if not entry.get("kept_in") and entry.get("folder") not in named_anew
-            ),
-            *given_up,
-            *in_the_home_folder,
-        ]
+        return [*filter(stays, known), *given_up, *in_the_home_folder]
 
     before, after = await _change_lost_uploads(
         store, thread_id, metadata, change, logger
@@ -560,7 +646,7 @@ async def forget_given_up_uploads(
 ) -> None:
     """The Session was ended, said what was not uploaded, and runs again. What
     its home folder has is still there: that is what it says now."""
-    await _change_lost_uploads(store, thread_id, metadata, _put_aside, logger)
+    await _change_lost_uploads(store, thread_id, metadata, _still_there, logger)
 
 
 async def _change_lost_uploads(
@@ -597,9 +683,9 @@ def _names_lost_uploads(
 ) -> dict[str, Any]:
     """What the answer of an End or a Delete says of them."""
     if permanent:
-        # The home folder with its place goes, too.
+        # The home folder goes, too: no place is left, and nothing waits.
         lost = [
-            {key: said for key, said in entry.items() if key != "kept_in"}
+            {k: said for k, said in entry.items() if k not in ("kept_in", "waits")}
             for entry in lost or ()
         ]
     return {"lost_uploads": lost} if lost else {}
@@ -1318,15 +1404,20 @@ async def reconcile_stateless_thread_retirement(
                 ),
                 **({"uploads_may_refuse": True} if _uploads_may_refuse() else {}),
             )
-        except CloudFilesPutAside as exc:
-            raise cloud_uploads_pending(exc.folders) from exc
+        except CloudFilesNotUploaded as exc:
+            raise cloud_uploads_pending(
+                [], record=exc.folders, stopped=stopped_for_the_question
+            ) from exc
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=503,
                 detail="Stateless retirement authority is malformed or changed",
             ) from exc
 
+    # A Session that runs is ended to learn what is not uploaded.
+    stopped_for_the_question = False
     closure = await _begin_retirement(requested_force=force)
+    stopped_for_the_question = permanent and preflight_thread.get("status") != "ended"
     state = str(closure.get("state") or "")
     if state == "missing":
         return {"state": "missing"}
@@ -1335,7 +1426,11 @@ async def reconcile_stateless_thread_retirement(
     if state == "busy":
         raise HTTPException(
             status_code=409,
-            detail={"code": "stateless_end_busy", **closure},
+            detail={
+                "code": "stateless_end_busy",
+                **closure,
+                **(_files_of_a_busy_session(preflight_metadata) if permanent else {}),
+            },
         )
     if state in {
         "incompatible",
@@ -1826,11 +1921,10 @@ async def reconcile_stateless_thread_retirement(
                         thread_id,
                         len(exc.folders),
                     )
-                    # A Delete takes what was put aside, too.
                     raise cloud_uploads_pending(
-                        [*_put_aside(lost_so_far), *exc.folders]
-                        if permanent
-                        else exc.folders
+                        exc.folders,
+                        record=lost_so_far if permanent else None,
+                        stopped=stopped_for_the_question,
                     ) from exc
                 cause = exc.__cause__
                 logger.warning(
@@ -2751,11 +2845,27 @@ async def _end_thread_flow_owned(
         await refuse_over_a_found_disk(
             thread_id, store=postgres_db, vm_provisioner=vm_provisioner
         )
+
+    async def _a_turn_runs() -> bool:
+        return bool(
+            expected_runtime_generation is None
+            and not (
+                thread.get("runtime_retirement_token") is not None
+                and thread.get("runtime_retirement_authorized_at") is not None
+            )
+            and await _thread_turn_in_flight(thread)
+            and not await _exact_stopped_pinned_agent_for_normal_end(
+                thread, dependencies=dependencies
+            )
+        )
+
     if asks_for_the_disk and not force and not abandon_uploads:
-        # A message put them aside. They are on that disk.
-        put_aside = _put_aside(_lost_uploads_of(thread_metadata_object(thread)))
-        if put_aside:
-            raise cloud_uploads_pending(put_aside)
+        # They are on that disk. The answer to this question stops a turn, too.
+        not_uploaded = _lost_uploads_of(thread_metadata_object(thread))
+        if not_uploaded:
+            if await _a_turn_runs():
+                raise _turn_in_flight(thread_metadata_object(thread))
+            raise cloud_uploads_pending([], record=not_uploaded)
     if ahead_of_permanent_delete and not stateless:
         await wait_for_the_vm_of_a_found_disk(
             thread_id, store=postgres_db, vm_provisioner=vm_provisioner
@@ -2882,31 +2992,11 @@ async def _end_thread_flow_owned(
                 )
 
     if not stateless:
-        if (
-            not force
-            and expected_runtime_generation is None
-            and not (
-                thread.get("runtime_retirement_token") is not None
-                and thread.get("runtime_retirement_authorized_at") is not None
-            )
-            and await _thread_turn_in_flight(thread)
-            and not await _exact_stopped_pinned_agent_for_normal_end(
-                thread, dependencies=dependencies
-            )
-        ):
+        if not force and await _a_turn_runs():
             # Fast observational no-op for the common non-force refusal.  The
             # locked post-Begin probe below still catches a turn admitted in
             # the narrow interval before the token closes durable admission.
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "turn_in_flight",
-                    "message": (
-                        "The agent is mid-turn on this session. Retry with "
-                        "force=true to end it anyway."
-                    ),
-                },
-            )
+            raise _turn_in_flight()
         if expected_runtime_generation is not None:
             pre_begin = await postgres_db.get_thread(thread_id)
             identity_mismatch = bool(
@@ -3189,16 +3279,7 @@ async def _end_thread_flow_owned(
                             "code": "pinned_retirement_preflight_recovery_required"
                         },
                     )
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "turn_in_flight",
-                        "message": (
-                            "The agent is mid-turn on this session. Retry with "
-                            "force=true to end it anyway."
-                        ),
-                    },
-                )
+                raise _turn_in_flight()
 
             authoritative_thread = await postgres_db.get_thread(thread_id)
             if authoritative_thread is None:

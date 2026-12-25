@@ -19,6 +19,10 @@ export interface CloudUploads {
    *  detached are put aside there. A Delete takes the home folder too, and its
    *  answer may still name the place. */
   keptIn?: string;
+  /** Nothing is lost: the next message to the session uploads them. */
+  waits?: true;
+  /** Nothing uploads them any more (only in the question of a Delete). */
+  givenUp?: true;
 }
 
 type Translate = (key: string, params?: Record<string, unknown>) => string;
@@ -37,6 +41,8 @@ export function cloudUploadsFrom(value: unknown): CloudUploads[] {
         ? row['files'].filter((name): name is string => typeof name === 'string')
         : [],
       ...(typeof row['kept_in'] === 'string' && row['kept_in'] ? { keptIn: row['kept_in'] } : {}),
+      ...(row['waits'] === true ? { waits: true as const } : {}),
+      ...(row['given_up'] === true ? { givenUp: true as const } : {}),
     }));
 }
 
@@ -63,32 +69,57 @@ export function cloudUploadsQuestionKey(action: 'end' | 'delete', folders: Cloud
   return known ? 'sessions.confirmDeleteUploads' : 'sessions.confirmDeleteUploadsUnknown';
 }
 
-/** What a refused Delete asks: for the files that still upload, and in a
- *  question of its own for those that the home folder has. A Delete removes
- *  these too, and waiting does not save them. */
+/** What a Delete asks that was refused with `409 cloud_uploads_pending`: the
+ *  question for the files that still upload, or null, and `more` for those that
+ *  waiting does not save. */
 export function deleteUploadsQuestion(
-  folders: CloudUploads[],
+  err: unknown,
   translate: Translate,
-): {messageKey: string | null; files: string; putAside: PutAsideQuestion | null} {
-  const kept = folders.filter(({ keptIn }) => keptIn);
-  const waiting = folders.filter(({ keptIn }) => !keptIn);
+): {messageKey: string | null; files: string; more: string[]} {
+  const {folders, stopped} = refusalOf(err);
+  const uploading = folders.filter(({ keptIn, waits, givenUp }) => !keptIn && !waits && !givenUp);
+  const asks = !!uploading.length || !folders.length;
+  const more = filesOfDelete(err, translate);
+  if (stopped) more.unshift(translate('sessions.confirmDeleteStopped'));
+  if (!asks) more.push(translate('sessions.confirmDeleteAnyway'));
   return {
-    messageKey:
-      kept.length && !waiting.length ? null : cloudUploadsQuestionKey('delete', waiting),
-    files: waiting.length ? listCloudUploads(waiting, translate) : '',
-    putAside: kept.length
-      ? {
-          files: listCloudUploads(kept, translate),
-          places: kept.map(({ keptIn }) => keptIn).join(', '),
-        }
-      : null,
+    messageKey: asks ? cloudUploadsQuestionKey('delete', uploading) : null,
+    files: uploading.length ? listCloudUploads(uploading, translate) : '',
+    more,
   };
 }
 
-/** The parameters of `sessions.confirmDeletePutAside`. */
-export interface PutAsideQuestion {
-  files: string;
-  places: string;
+/** The files that a refused Delete would remove and that waiting does not
+ *  save, in a sentence for each kind. The refusal over a turn names them too:
+ *  one `force` stops the turn and removes them. */
+export function filesOfDelete(err: unknown, translate: Translate): string[] {
+  const {folders, stopped} = refusalOf(err);
+  const later = folders.filter(({ waits }) => waits);
+  const kept = folders.filter(({ keptIn }) => keptIn);
+  const givenUp = folders.filter(({ givenUp }) => givenUp);
+  const said: string[] = [];
+  if (later.length) {
+    said.push(translate('sessions.uploads.later', { files: listCloudUploads(later, translate) }));
+  }
+  if (kept.length) {
+    const places = kept.map(({ keptIn }) => keptIn).join(', ');
+    said.push(
+      translate('sessions.confirmDeletePutAside', { files: listCloudUploads(kept, translate), places }),
+    );
+  }
+  if (later.length || kept.length) {
+    said.push(translate(stopped ? 'sessions.confirmDeleteKeepStopped' : 'sessions.confirmDeleteKeep'));
+  }
+  if (givenUp.length) {
+    said.push(translate('sessions.confirmDeleteGivenUp', { files: listCloudUploads(givenUp, translate) }));
+  }
+  return said;
+}
+
+function refusalOf(err: unknown): {folders: CloudUploads[]; stopped: boolean} {
+  const detail = (err as {error?: {detail?: {folders?: unknown; stopped?: unknown}}} | null)?.error
+    ?.detail;
+  return {folders: cloudUploadsFrom(detail?.folders), stopped: detail?.stopped === true};
 }
 
 /** What the last End of a thread did not upload, from its metadata. */
@@ -124,17 +155,23 @@ export function listCloudUploads(folders: CloudUploads[], translate: Translate):
 }
 
 /** What an End or Delete went on without, for a toast, and after an End where
- *  the home folder still has it. */
+ *  the home folder still has it, or what uploads it. */
 export function lostUploadsMessage(
   action: 'end' | 'delete',
   lost: CloudUploads[],
   translate: Translate,
 ): string {
-  const message = translate('sessions.uploads.lost', { files: listCloudUploads(lost, translate) });
-  const kept = action === 'end' ? lost.filter(({ keptIn }) => keptIn) : [];
-  if (!kept.length) return message;
-  const places = kept.map(({ folder, keptIn }) =>
-    translate('sessions.uploads.keptIn', { folder, place: keptIn }),
-  );
-  return `${message}. ${places.join(' ')}`;
+  const later = lost.filter(({ waits }) => waits);
+  const gone = lost.filter(({ waits }) => !waits);
+  const said = gone.length
+    ? [translate('sessions.uploads.lost', { files: listCloudUploads(gone, translate) })]
+    : [];
+  const more = gone
+    .filter(({ keptIn }) => action === 'end' && keptIn)
+    .map(({ folder, keptIn }) => translate('sessions.uploads.keptIn', { folder, place: keptIn }));
+  if (later.length) {
+    more.push(translate('sessions.uploads.later', { files: listCloudUploads(later, translate) }));
+  }
+  if (more.length) said.push(more.join(' '));
+  return said.join('. ');
 }

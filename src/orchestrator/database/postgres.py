@@ -334,12 +334,12 @@ class SessionMemoryEffectsPending(RuntimeError):
     """Permanent session deletion waits for its final-memory extraction."""
 
 
-class CloudFilesPutAside(RuntimeError):
-    """A Delete would take files that nobody was asked about: they were not
-    uploaded, and are in the Session's home folder (``kept_in``)."""
+class CloudFilesNotUploaded(RuntimeError):
+    """Nobody was asked about files that were not uploaded and that a Delete
+    would take: the whole record of the Session (``cloud_uploads_lost``)."""
 
     def __init__(self, folders: list[dict[str, Any]]) -> None:
-        super().__init__("the home folder has files that were not uploaded")
+        super().__init__("the session has files that were not uploaded")
         self.folders = folders
 
 
@@ -52711,9 +52711,9 @@ class PostgresDB:
         answer that files of a cloud folder are not uploaded, and the person
         may then keep the Session. So it is an End (``permanent`` False in the
         answer) until its residents are retired; Begin is asked again then.
-        Where it becomes a Delete, :class:`CloudFilesPutAside` stops it, with
-        nothing of this Begin written, if the home folder has files that were
-        not uploaded.
+        Where it becomes a Delete, or the Session sleeps,
+        :class:`CloudFilesNotUploaded` stops it, with nothing of this Begin
+        written, if the Session's record names files that were not uploaded.
 
         ``volume_missing_for`` names the released Pod whose files were on a
         volume that is gone, so that no restore of it can run. An End of a
@@ -52976,19 +52976,14 @@ class PostgresDB:
                     settled = stateless_settled_retirement_authority(metadata)
                     marker_pending = False
 
-                def _ask_for_files_put_aside() -> None:
+                def _ask_for_files_not_uploaded() -> None:
                     # The Delete takes the home folder. Raised, not answered:
                     # nothing that this Begin wrote stays.
                     if not uploads_may_refuse:
                         return
-                    record = metadata.get("cloud_uploads_lost")
-                    put_aside = [
-                        entry
-                        for entry in (record or {}).get("folders") or ()
-                        if entry.get("kept_in")
-                    ]
-                    if put_aside:
-                        raise CloudFilesPutAside(put_aside)
+                    record = metadata.get("cloud_uploads_lost") or {}
+                    if record.get("folders"):
+                        raise CloudFilesNotUploaded(record["folders"])
 
                 if settled is not None:
                     if str(thread["status"] or "") != "ended":
@@ -53035,7 +53030,7 @@ class PostgresDB:
                         settled["runtime_incarnation"] = volume_missing_for
                         upgrade = True
                     if upgrade:
-                        _ask_for_files_put_aside()
+                        _ask_for_files_not_uploaded()
                         settled = {**settled, "permanent": True}
                         metadata = dict(metadata)
                         metadata["_stateless_workspace_retirement_settled"] = settled
@@ -53172,7 +53167,7 @@ class PostgresDB:
                             or retirement
                         )
                     if permanent_now and not was_permanent:
-                        _ask_for_files_put_aside()
+                        _ask_for_files_not_uploaded()
                     if retirement["permanent"] is False and disposition == "ended":
                         await self._terminalize_live_session_subagents_for_retirement(
                             conn,
@@ -53504,8 +53499,10 @@ class PostgresDB:
                 # deletion; exact runtime absence is the only shortcut.
                 resident_cleanup_required = shell_retirement_required
                 permanent_now = _permanent_now(resident_cleanup_required)
-                if permanent_now:
-                    _ask_for_files_put_aside()
+                # Its folders were stopped when it fell asleep: nothing new
+                # will be known, so it can go on sleeping.
+                if permanent_now or thread["status"] == "suspended":
+                    _ask_for_files_not_uploaded()
                 marker = {
                     "terminal_token": terminal_token,
                     "previous_lease_token": (

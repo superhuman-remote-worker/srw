@@ -290,6 +290,22 @@ describe('CloudFoldersNoticeComponent', () => {
     expect(root.querySelector('.cfn')?.classList.contains('cfn--ok')).toBe(false);
   });
 
+  it('says that files are uploaded after the next message, folded too', async () => {
+    const later = { folder: 'docs', count: 1, files: ['a.txt'], waits: true as const };
+    const gone = { folder: 'photos', count: 1, files: ['b.jpg'] };
+    for (const folded of [false, true]) {
+      const root = await render({ problems: [], lostUploads: [later], folded });
+      expect(text(root.querySelector<HTMLElement>('[data-testid="cloud-uploads-later"]')!)).toBe(
+        'Not uploaded yet: docs/a.txt. They are uploaded after the next message to the session once the cloud answers again.',
+      );
+      expect(root.querySelector('[data-testid="cloud-uploads-lost"]')).toBeNull();
+      expect(root.querySelector('.cfn')?.classList.contains('cfn--ok')).toBe(false);
+      TestBed.resetTestingModule();
+    }
+    const both = await render({ problems: [], lostUploads: [later, gone] });
+    expect([...both.querySelectorAll<HTMLElement>('li')].map(text)).toEqual(['photos/b.jpg']);
+  });
+
   it('says where the home folder still has files of a detached folder', async () => {
     const root = await render({
       problems: [],

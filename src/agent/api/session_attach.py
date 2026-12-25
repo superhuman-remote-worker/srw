@@ -659,11 +659,15 @@ class SessionAttachCoordinator:
         client = self._client
         if not isinstance(folders, list) or client is None:
             return
+        report = {
+            "folders": folders,
+            "mounted": not getattr(session, "cloud_mount_error", None),
+        }
 
         async def send() -> None:
             try:
                 changed = await client.report_cloud_files_put_aside(
-                    str(thread_id), folders=folders
+                    str(thread_id), **report
                 )
             except Exception:
                 changed = None
@@ -675,9 +679,7 @@ class SessionAttachCoordinator:
                 )
                 changed = bool(folders)
             if changed and tell and self._session is session:
-                self._ports.broadcast(
-                    "cloud_mount.files_put_aside", {"folders": folders}
-                )
+                self._ports.broadcast("cloud_mount.files_put_aside", report)
 
         task = asyncio.create_task(send(), name="cloud-files-put-aside-report")
         self._report_tasks.add(task)

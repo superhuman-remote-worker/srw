@@ -1207,10 +1207,11 @@ async def test_the_agent_reports_what_the_home_folder_has():
     )
 
     given_up = {"folder": "home", "count": 1, "files": ["a.txt"]}
+    waits = {"folder": "team", "count": 1, "files": ["b.txt"], "waits": True}
 
     class _Store:
         known = True
-        kept = [given_up, _put_aside("gone")]
+        kept = [given_up, waits, _put_aside("gone")]
 
         async def change_thread_cloud_uploads_lost(self, thread_id, change):
             assert thread_id == THREAD_ID
@@ -1221,18 +1222,22 @@ async def test_the_agent_reports_what_the_home_folder_has():
 
     store = _Store()
 
-    async def report(folders):
+    async def report(folders, **more):
         return await agent_report_cloud_files_put_aside(
-            _Request({"folders": folders}, store), THREAD_ID
+            _Request({"folders": folders, **more}, store), THREAD_ID
         )
 
     found = [_put_aside(), _put_aside("b", count=None, files=["n" * 500], more=1)]
     assert await report(found) == {"ok": True, "changed": True}
     # The entries of an End, and nothing else the agent sent. What an End gave
     # up is not in the home folder: the agent cannot know of it.
-    kept = [given_up, _put_aside(), _put_aside("b", count=None, files=["n" * 400])]
-    assert store.kept == kept
+    kept = [_put_aside(), _put_aside("b", count=None, files=["n" * 400])]
+    assert store.kept == [given_up, waits, *kept]
     assert await report(found) == {"ok": True, "changed": False}
+    # Its folder is up, so its client uploads them.
+    kept = [given_up, *kept]
+    assert await report(found, mounted=True) == {"ok": True, "changed": True}
+    assert store.kept == kept
     for refused_body in (
         {},
         {"folders": "docs"},

@@ -216,28 +216,32 @@ _WAIT_FOR_THEM = (
 _COPY_THEM = (
     "Files of a cloud folder that were not uploaded are in "
     "~/unsent-cloud-files/old-20261225T010000Z in the session's home folder. A "
-    "permanent delete removes them. To keep them, copy them first (resume the "
-    "session if it has ended). To delete the session anyway, use force=true."
+    "permanent delete removes them. To keep them, resume the session if it has "
+    "ended, and copy them. To delete the session anyway, use force=true."
 )
 
 
 @pytest.mark.parametrize(
-    ("folders", "message"),
+    ("record", "uploading", "message"),
     [
-        ([_WAITS], _WAIT_FOR_THEM),
-        ([_PUT_ASIDE], _COPY_THEM),
-        ([_PUT_ASIDE, _WAITS], f"{_WAIT_FOR_THEM} {_COPY_THEM}"),
+        ([], [_WAITS], _WAIT_FOR_THEM),
+        ([_PUT_ASIDE], [], _COPY_THEM),
+        ([_PUT_ASIDE], [_WAITS], f"{_WAIT_FOR_THEM} {_COPY_THEM}"),
         # Too many places to name: the directory that has them all.
         (
             [{**_PUT_ASIDE, "kept_in": f"~/unsent-cloud-files/{n}"} for n in "abcd"],
+            [],
             _COPY_THEM.replace("/old-20261225T010000Z", ""),
         ),
     ],
 )
-def test_a_refused_delete_says_how_each_file_can_be_kept(folders, message) -> None:
+def test_a_refused_delete_says_how_each_file_can_be_kept(
+    record, uploading, message
+) -> None:
     """Waiting helps a file that still uploads. One that was put aside goes with
     the next Delete, however long that waits."""
-    flow = AsyncMock(side_effect=thread_retirement.cloud_uploads_pending(folders))
+    refusal = thread_retirement.cloud_uploads_pending(uploading, record=record)
+    flow = AsyncMock(side_effect=refusal)
     app, _, _ = _end_marker_app(flow)
 
     with TestClient(app) as client:
@@ -248,7 +252,7 @@ def test_a_refused_delete_says_how_each_file_can_be_kept(folders, message) -> No
         "detail": {
             "code": "cloud_uploads_pending",
             "message": message,
-            "folders": folders,
+            "folders": [*record, *uploading],
         }
     }
 

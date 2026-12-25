@@ -8,6 +8,7 @@ import {
   cloudUploadsPending,
   cloudUploadsQuestionKey,
   deleteUploadsQuestion,
+  filesOfDelete,
   listCloudUploads,
   lostUploadsMessage,
 } from './cloud-uploads';
@@ -51,42 +52,54 @@ describe('cloud uploads at the end of a session', () => {
     }
   });
 
-  it('asks a Delete for files that waiting does not save in a sentence of their own', () => {
-    const waits = {folder: 'docs', count: 1, files: ['a.txt']};
-    const [first, second] = cloudUploadsFrom([
-      {folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'},
-      {folder: 'old', count: 1, files: ['c.txt'], kept_in: '~/unsent-cloud-files/old-2'},
-    ]);
+  it('asks a Delete for each kind of file in a sentence of its own', () => {
+    const refused = (folders: unknown[], more = {}) => ({status: 409, error: {detail: {folders, ...more}}});
+    const uploads = {folder: 'docs', count: 1, files: ['a.txt']};
+    const first = {folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'};
+    const second = {folder: 'old', count: 1, files: ['c.txt'], kept_in: '~/unsent-cloud-files/old-2'};
+    const later = {folder: 'team', count: 1, files: ['d.txt'], waits: true};
+    const givenUp = {folder: 'x', count: 1, files: ['e.txt'], given_up: true};
+    const ask = (...args: Parameters<typeof refused>) => deleteUploadsQuestion(refused(...args), translate);
+    const anyway = 'sessions.confirmDeleteAnyway';
 
-    expect(deleteUploadsQuestion([waits], translate)).toEqual({
-      messageKey: 'sessions.confirmDeleteUploads',
-      files: 'docs/a.txt',
-      putAside: null,
-    });
+    expect(ask([uploads])).toEqual({messageKey: 'sessions.confirmDeleteUploads', files: 'docs/a.txt', more: []});
+    expect(ask([uploads], {stopped: true}).more).toEqual(['sessions.confirmDeleteStopped']);
     // Nothing uploads any more: only these are asked for.
-    expect(deleteUploadsQuestion([first], translate)).toEqual({
+    const aside = 'sessions.confirmDeletePutAside{"files":"old/b.txt","places":"~/unsent-cloud-files/old-1"}';
+    expect(ask([first])).toEqual({messageKey: null, files: '', more: [aside, 'sessions.confirmDeleteKeep', anyway]});
+    expect(ask([givenUp], {stopped: true})).toEqual({
       messageKey: null,
       files: '',
-      putAside: {files: 'old/b.txt', places: '~/unsent-cloud-files/old-1'},
+      more: ['sessions.confirmDeleteStopped', 'sessions.confirmDeleteGivenUp{"files":"x/e.txt"}', anyway],
     });
-    expect(deleteUploadsQuestion([first, second, waits], translate)).toEqual({
+    const all = refused([later, first, second, givenUp, uploads], {stopped: true});
+    const more = [
+      'sessions.uploads.later{"files":"team/d.txt"}',
+      'sessions.confirmDeletePutAside{"files":"old/b.txt, old/c.txt",' +
+        '"places":"~/unsent-cloud-files/old-1, ~/unsent-cloud-files/old-2"}',
+      'sessions.confirmDeleteKeepStopped',
+      'sessions.confirmDeleteGivenUp{"files":"x/e.txt"}',
+    ];
+    expect(deleteUploadsQuestion(all, translate)).toEqual({
       messageKey: 'sessions.confirmDeleteUploads',
       files: 'docs/a.txt',
-      putAside: {
-        files: 'old/b.txt, old/c.txt',
-        places: '~/unsent-cloud-files/old-1, ~/unsent-cloud-files/old-2',
-      },
+      more: ['sessions.confirmDeleteStopped', ...more],
     });
+    expect(filesOfDelete(all, translate)).toEqual(more);
+    expect(filesOfDelete(refused([]), translate)).toEqual([]);
+    expect(filesOfDelete({status: 409, error: {detail: 'busy'}}, translate)).toEqual([]);
     // A refusal that names no folder is still a question.
-    expect(deleteUploadsQuestion([], translate).messageKey).toBe('sessions.confirmDeleteUploadsUnknown');
+    expect(ask([])).toEqual({messageKey: 'sessions.confirmDeleteUploadsUnknown', files: '', more: []});
 
     for (const {sessions} of [en, de]) {
       expect(sessions.confirmDeletePutAside).toContain('{{files}}');
       expect(sessions.confirmDeletePutAside).toContain('{{places}}');
+      expect(sessions.confirmDeleteGivenUp).toContain('{{files}}');
+      expect(sessions.uploads.later).toContain('{{files}}');
     }
     // To delete again in a moment would lose them.
-    expect(en.sessions.confirmDeletePutAside).not.toContain('again in a moment');
-    expect(de.sessions.confirmDeletePutAside).not.toContain('gleich noch einmal');
+    expect(en.sessions.confirmDeleteKeep).not.toContain('again in a moment');
+    expect(de.sessions.confirmDeleteKeep).not.toContain('gleich noch einmal');
   });
 
   it('says where the home folder still has the files after an End, and not after a Delete', () => {
@@ -109,6 +122,19 @@ describe('cloud uploads at the end of a session', () => {
       expect(sessions.uploads.keptIn).toContain('{{folder}}');
       expect(sessions.uploads.keptIn).toContain('{{place}}');
     }
+  });
+
+  it('says that files are uploaded later instead of calling them lost', () => {
+    const [later] = cloudUploadsFrom([{folder: 'docs', count: 1, files: ['a.txt'], waits: true}]);
+    const gone = {folder: 'photos', count: 1, files: ['b.jpg']};
+    expect(later).toEqual({folder: 'docs', count: 1, files: ['a.txt'], waits: true});
+    expect(cloudUploadsFrom([{...gone, waits: false}, {...gone, waits: 'x'}])).toEqual([gone, gone]);
+
+    const message = 'sessions.uploads.later{"files":"docs/a.txt"}';
+    expect(lostUploadsMessage('end', [later], translate)).toBe(message);
+    expect(lostUploadsMessage('end', [later, gone], translate)).toBe(
+      `sessions.uploads.lost{"files":"photos/b.jpg"}. ${message}`,
+    );
   });
 
   it('names while a session runs only what its home folder has', () => {

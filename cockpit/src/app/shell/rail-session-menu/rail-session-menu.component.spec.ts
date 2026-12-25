@@ -257,6 +257,7 @@ describe('RailSessionMenuComponent', () => {
       component.requestDelete();
       await component.confirmDelete();
       expect(component.pendingForce()?.action).toBe('delete');
+      expect(component.pendingForce()?.more).toEqual([]);
       expect(sessions.removeLocal).not.toHaveBeenCalled();
 
       await component.confirmForce();
@@ -266,17 +267,38 @@ describe('RailSessionMenuComponent', () => {
       expect(sessions.removeLocal).toHaveBeenCalledWith('t1');
     });
 
-    it('asks for files that were put aside in a question of their own', async () => {
+    it('names the files that the forced Delete of a busy session removes', async () => {
       const {component, http} = create();
-      const folders = [{folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'}];
+      const folders = [{folder: 'team', count: 1, files: ['c.txt'], waits: true}];
       http.delete.mockReturnValueOnce(
-        throwError(() => ({status: 409, error: {detail: {code: 'cloud_uploads_pending', folders}}})),
+        throwError(() => ({status: 409, error: {detail: {code: 'stateless_end_busy', folders}}})),
       );
       component.target.set(thread());
       component.requestDelete();
       await component.confirmDelete();
+      expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
+      expect(component.pendingForce()?.more).toEqual(['sessions.uploads.later', 'sessions.confirmDeleteKeep']);
+    });
+
+    it('asks for files that were put aside in a question of their own', async () => {
+      const {component, http, sessions} = create();
+      const folders = [{folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'}];
+      http.delete.mockReturnValueOnce(
+        throwError(() => ({status: 409, error: {detail: {code: 'cloud_uploads_pending', folders, stopped: true}}})),
+      );
+      component.target.set(thread());
+      component.requestDelete();
+      sessions.refresh.mockClear();
+      await component.confirmDelete();
       expect(component.forceMessageKey()).toBeNull();
-      expect(component.pendingForce()?.putAside).toEqual({files: 'old/b.txt', places: '~/unsent-cloud-files/old-1'});
+      expect(component.pendingForce()?.more).toEqual([
+        'sessions.confirmDeleteStopped',
+        'sessions.confirmDeletePutAside',
+        'sessions.confirmDeleteKeepStopped',
+        'sessions.confirmDeleteAnyway',
+      ]);
+      // The Delete has stopped the session: the rail shows it as ended.
+      expect(sessions.refresh).toHaveBeenCalledOnce();
 
       await component.confirmForce();
       expect(http.delete).toHaveBeenLastCalledWith(

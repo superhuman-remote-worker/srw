@@ -1252,7 +1252,7 @@ class TestMcpPersistentThreadTools:
 
         place = "~/unsent-cloud-files/old-20261225T010000Z"
         put_aside = {"folder": "old", "count": 1, "files": ["a"], "kept_in": place}
-        detail = cloud_uploads_pending([put_aside]).detail
+        detail = cloud_uploads_pending([], record=[put_aside]).detail
         request = httpx.Request("DELETE", "http://test/api/persistent/threads/tid-1")
         mock_client.end_persistent_thread.side_effect = httpx.HTTPStatusError(
             "conflict",
@@ -1262,7 +1262,7 @@ class TestMcpPersistentThreadTools:
 
         result = await _mcp_server_mod.end_persistent_thread("tid-1", permanent=True)
 
-        assert place in result and "copy them first" in result
+        assert place in result and "To keep them, resume the session" in result
         assert "again in a moment" not in result
         assert "~/unsent-cloud-files" in _mcp_server_mod.end_persistent_thread.__doc__
 

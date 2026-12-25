@@ -1016,8 +1016,10 @@ echo "{_OK}"
         person ends the session anyway) waits as long, then goes on; what was
         not uploaded is in ``self.lost_uploads`` by folder and file. So is
         what a rclone that no longer runs had left in its cache: no wait can
-        upload it. ``self.uploaded_folders`` names the folders of the payload
-        that have nothing left to upload.
+        upload it. The files of a folder of the payload stay in its cache for
+        its next rclone, so their entry has ``waits``.
+        ``self.uploaded_folders`` names the folders of the payload that have
+        nothing left to upload.
 
         Public stateless End reconstructs this manager from the same
         orchestrator-resolved mount payload used at attach.  It must never run
@@ -1067,6 +1069,7 @@ echo "{_OK}"
                         state, drain=drain, abandon_uploads=abandon_uploads
                     ),
                     timeout=_TERMINAL_UNMOUNT_TIMEOUT_SECONDS,
+                    in_the_set=True,
                 )
             self._run_terminal_remote_script(
                 "terminal_verify_rclone_zero.sh",
@@ -1168,9 +1171,14 @@ echo "{_OK}"
             return False
         return True
 
-    def _keep_what_was_said(self, output: str) -> None:
+    def _keep_what_was_said(self, output: str, *, in_the_set: bool = False) -> None:
         warn_of_unsent_files(self.thread_id, output)
-        self.lost_uploads += files_not_uploaded(output)
+        # A folder in the set keeps its cache, and its next client uploads what
+        # is in there: these files are not given up, they wait for it.
+        waits = {"waits": True} if in_the_set else {}
+        self.lost_uploads += [
+            {**entry, **waits} for entry in files_not_uploaded(output)
+        ]
         put_aside = read_put_aside(output)
         if put_aside is not None:
             self.put_aside = put_aside
@@ -2583,8 +2591,10 @@ echo "{_OK}"
         script: str,
         *,
         timeout: int,
+        in_the_set: bool = False,
     ) -> str:
-        """Stage an inert script, then execute it under End's terminal token."""
+        """Stage an inert script, then execute it under End's terminal token.
+        ``in_the_set``: it stops a folder that the Session still has."""
 
         rel_path = (
             f".cache/srw/rclone/{self.thread_id}/scripts/{self._script_nonce}/{name}"
@@ -2608,7 +2618,7 @@ echo "{_OK}"
             timeout=outer_timeout,
             operation=f"terminal rclone cleanup {name}",
         )
-        self._keep_what_was_said(output)
+        self._keep_what_was_said(output, in_the_set=in_the_set)
         waiting = read_uploads(output, UPLOADS_WAITING)
         if waiting:
             raise CloudUploadsWaiting(waiting)

@@ -1868,7 +1868,7 @@ class TestGetThreadWorkspace:
 
             async def report():
                 return await client.report_cloud_files_put_aside(
-                    "tid-1", folders=folders
+                    "tid-1", folders=folders, mounted=True
                 )
 
             for changed in (True, False):
@@ -1882,7 +1882,7 @@ class TestGetThreadWorkspace:
         assert url == (
             "http://localhost:8085/api/agents/threads/tid-1/cloud-files-put-aside",
         )
-        assert kwargs["json"] == {"folders": folders}
+        assert kwargs["json"] == {"folders": folders, "mounted": True}
 
     @pytest.mark.asyncio
     async def test_returns_parsed_json_on_200(self, client):

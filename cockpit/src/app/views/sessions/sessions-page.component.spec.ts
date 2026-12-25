@@ -660,8 +660,9 @@ describe('SessionsPageComponent', () => {
             const folders = [
                 {folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'},
                 {folder: 'docs', count: 1, files: ['a.txt']},
+                {folder: 'team', count: 1, files: ['c.txt'], waits: true},
             ];
-            const putAside = {files: 'old/b.txt', places: '~/unsent-cloud-files/old-1'};
+            const putAside = ['sessions.confirmDeletePutAside', 'sessions.confirmDeleteKeep'];
             const refusal = (named: unknown[]) => throwError(() => new HttpErrorResponse({
                 status: 409,
                 error: {detail: {code: 'cloud_uploads_pending', folders: named}},
@@ -671,7 +672,7 @@ describe('SessionsPageComponent', () => {
             await component.confirmDelete();
             expect(component.forceMessageKey()).toBe('sessions.confirmDeleteUploads');
             expect(component.pendingUploads()).toBe('docs/a.txt');
-            expect(component.pendingPutAside()).toEqual(putAside);
+            expect(component.pendingFiles()).toEqual(['sessions.uploads.later', ...putAside]);
 
             // The upload is through, and the others are still there.
             component.confirmForceOpen.set(false);
@@ -679,17 +680,20 @@ describe('SessionsPageComponent', () => {
             await component.confirmDelete();
             expect(component.confirmForceOpen()).toBe(true);
             expect(component.forceMessageKey()).toBeNull();
-            expect(component.pendingPutAside()).toEqual(putAside);
+            expect(component.pendingFiles()).toEqual([...putAside, 'sessions.confirmDeleteAnyway']);
 
-            // Another question names no file of this one.
-            component.deleteSession(makeThread({id: 't-busy', execution_lane: 'stateless'}));
-            mockHttp.delete.mockReturnValueOnce(throwError(() => new HttpErrorResponse({
+            // The force that stops a turn removes them, too: this question names them.
+            const busy = (detail: object) => throwError(() => new HttpErrorResponse({
                 status: 409,
-                error: {detail: {code: 'turn_in_flight'}},
-            })));
-            await component.confirmDelete();
-            expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
-            expect(component.pendingPutAside()).toBeNull();
+                error: {detail: {code: 'turn_in_flight', ...detail}},
+            }));
+            for (const [detail, files] of [[{folders: [folders[0]]}, putAside], [{}, []]] as const) {
+                component.deleteSession(makeThread({id: 't-busy', execution_lane: 'stateless'}));
+                mockHttp.delete.mockReturnValueOnce(busy(detail));
+                await component.confirmDelete();
+                expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
+                expect(component.pendingFiles()).toEqual(files);
+            }
         });
 
         // Guard (holds before and after): a Delete refused because the

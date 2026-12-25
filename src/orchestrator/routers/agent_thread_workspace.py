@@ -152,9 +152,10 @@ async def agent_report_cloud_files_put_aside(
 
     Kept beside what the Session's ends gave up
     (``metadata.cloud_uploads_lost``), so the Session names them while it runs
-    and its next End names them too. ``changed``: the record did not say so
-    before. True of the home folder whichever executor reports it, so the
-    report names no claim.
+    and its next End names them too. ``mounted``: its cloud folders are up, so
+    files that waited for that (``waits``) do not any more. ``changed``: the
+    record did not say so before. True of the home folder whichever executor
+    reports it, so the report names no claim.
     """
     dependencies = get_thread_workspace_dependencies(request)
     await dependencies.require_internal(request)
@@ -163,10 +164,12 @@ async def agent_report_cloud_files_put_aside(
     except ValueError:
         raise HTTPException(status_code=422, detail="body must be JSON") from None
     try:
+        body = body if isinstance(body, dict) else {}
         changed = await cloud_mount_status.record_files_put_aside(
             dependencies.store,
             thread_id,
-            body.get("folders") if isinstance(body, dict) else None,
+            body.get("folders"),
+            mounted=body.get("mounted") is True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None

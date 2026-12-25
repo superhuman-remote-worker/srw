@@ -3614,7 +3614,7 @@ class AsyncCockpitClient:
 
         ``force`` ends it in the middle of a turn, and without the files of its
         cloud folders that are not uploaded. A permanent delete is refused
-        without it while the home folder has such files.
+        without it while the session's record names such files.
 
         Returns:
             Dict with ``status`` ('ended' or 'deleted') and, when files were

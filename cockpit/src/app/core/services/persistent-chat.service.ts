@@ -3669,6 +3669,12 @@ export class PersistentChatService {
       this.containerLifecycle.set(thread.container_lifecycle ?? null);
       this.workspaceCreation.set(thread.workspace_creation ?? null);
       this.workspaceUpgrade.set(thread.workspace_upgrade ?? null);
+      if (!lifecycleOnly || thread.status === 'suspended') {
+        // Before its End nothing is lost, but some files may wait for a message.
+        this.cloudUploadsLost.set(
+          cloudUploadsLost(thread.metadata).filter(({ waits }) => waits || thread.status === 'ended'),
+        );
+      }
       if (!lifecycleOnly) {
         this.threadMounts.set(Array.isArray(thread.mounts) ? thread.mounts : []);
         this.protectedSource.set(thread.protected_source ?? null);
@@ -3678,10 +3684,10 @@ export class PersistentChatService {
         this.cloudFolders.set(folders.folders);
         this.cloudFoldersAgentOutdated.set(folders.agentOutdated);
         this.cloudFoldersProtected.set(folders.protected);
-        const ended = thread.status === 'ended';
-        this.cloudUploadsLost.set(ended ? cloudUploadsLost(thread.metadata) : []);
         this.cloudFilesPutAside.set(
-          ended ? [] : cloudFilesPutAside(thread.metadata?.cloud_uploads_lost?.folders),
+          thread.status === 'ended'
+            ? []
+            : cloudFilesPutAside(thread.metadata?.cloud_uploads_lost?.folders),
         );
         if (this._protectedCloud()) {
           void this.refreshCloudDiffCount();
@@ -10145,8 +10151,10 @@ export class PersistentChatService {
 
       case 'cloud_mount.files_put_aside': {
         // What the home folder has of folders that were detached has changed: a
-        // message moved files there, or the person has taken them.
+        // message moved files there, or the person has taken them. With the
+        // folders of the set up, their files wait no longer.
         this.cloudFilesPutAside.set(cloudFilesPutAside(params['folders']));
+        if (params['mounted'] === true) this.cloudUploadsLost.set([]);
         break;
       }
 

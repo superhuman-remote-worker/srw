@@ -30,11 +30,11 @@ import {SessionListService} from '../../core/services/session-list.service';
 import {vmCheckFailedMessage, waitingMessageQuestionKey} from '../../core/util/vm-lifecycle';
 import {
   type CloudUploads,
-  type PutAsideQuestion,
   cloudUploadsFrom,
   cloudUploadsPending,
   cloudUploadsQuestionKey,
   deleteUploadsQuestion,
+  filesOfDelete,
   listCloudUploads,
   lostUploadsMessage,
 } from '../../core/util/cloud-uploads';
@@ -86,12 +86,12 @@ function busyCode(err: unknown): BusyCode | null {
 interface ForceRequest {
   thread: Thread;
   action: 'end' | 'delete';
-  /** Null: only the question for `putAside`. */
+  /** Null: `more` is the question. */
   messageKey: string | null;
   /** Files that are not uploaded yet, as the message names them. */
   files?: string;
-  /** Files in the home folder that no upload saves from the Delete. */
-  putAside?: PutAsideQuestion | null;
+  /** What a Delete removes that waiting does not save, one paragraph each. */
+  more?: string[];
 }
 
 /**
@@ -168,8 +168,8 @@ interface ForceRequest {
         @if (forceMessageKey(); as question) {
           <p>{{ question | transloco: { files: pendingForce()?.files ?? '' } }}</p>
         }
-        @if (pendingForce()?.putAside; as putAside) {
-          <p>{{ 'sessions.confirmDeletePutAside' | transloco: { files: putAside.files, places: putAside.places } }}</p>
+        @for (line of pendingForce()?.more ?? []; track $index) {
+          <p>{{ line }}</p>
         }
         <div appDialogActions>
           <app-button variant="secondary" (clicked)="pendingForce.set(null)">
@@ -497,13 +497,13 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       if (!force && busyCode(e)) {
         const messageKey =
           waitingMessageQuestionKey(e, thread.container_lifecycle) ?? 'sessions.confirmForceDelete';
-        this.pendingForce.set({thread, action: 'delete', messageKey});
+        this.pendingForce.set({thread, action: 'delete', messageKey, more: filesOfDelete(e, this.translate)});
         return;
       }
-      const waiting = force ? null : cloudUploadsPending(e);
-      if (waiting) {
-        const question = deleteUploadsQuestion(waiting, (key, params) => this.transloco.translate(key, params));
-        this.pendingForce.set({thread, action: 'delete', ...question});
+      if (!force && cloudUploadsPending(e)) {
+        this.pendingForce.set({thread, action: 'delete', ...deleteUploadsQuestion(e, this.translate)});
+        // It may have stopped the session to learn what is not uploaded.
+        await this.sessions.refresh();
         return;
       }
       if ((e as {status?: number})?.status === 503) {
@@ -528,12 +528,15 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
    *  session's files. */
   private warnLostUploads(action: 'end' | 'delete', lost: CloudUploads[]): void {
     if (!lost.length) return;
-    const message = lostUploadsMessage(action, lost, (key, params) => this.transloco.translate(key, params));
+    const message = lostUploadsMessage(action, lost, this.translate);
     this.toast.warning(message, {duration: 0});
   }
 
+  private readonly translate = (key: string, params?: Record<string, unknown>): string =>
+    this.transloco.translate(key, params);
+
   private describeUploads(folders: CloudUploads[]): string {
-    return listCloudUploads(folders, (key, params) => this.transloco.translate(key, params));
+    return listCloudUploads(folders, this.translate);
   }
 
   private isShowing(threadId: string): boolean {

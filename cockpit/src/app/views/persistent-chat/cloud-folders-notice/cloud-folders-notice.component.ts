@@ -1,10 +1,10 @@
 import { ChangeDetectionStrategy, Component, computed, inject, input, output } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { RouterLink } from '@angular/router';
-import { TranslocoPipe } from '@jsverse/transloco';
+import { TranslocoPipe, TranslocoService } from '@jsverse/transloco';
 import { AppIconComponent } from '../../../ui/icon';
 import { CloudFolderBinding, CloudFolderProblem } from '../../../core/util/cloud-mount-status';
-import { CloudUploads } from '../../../core/util/cloud-uploads';
+import { CloudUploads, listCloudUploads } from '../../../core/util/cloud-uploads';
 import { accessLevelLabelKey } from '../../../core/models/platform-connector';
 import { ChatPreferencesService } from '../../../core/services/chat-preferences.service';
 
@@ -151,13 +151,19 @@ import { ChatPreferencesService } from '../../../core/services/chat-preferences.
               <ng-container *ngTemplateOutlet="names; context: { $implicit: folder }" />
             </ul>
           }
-          @if (lostUploads().length) {
+          @if (later(); as files) {
+            <!-- Folded too: they need a message. -->
+            <p class="cfn__meta" data-testid="cloud-uploads-later">
+              {{ 'sessions.uploads.later' | transloco: { files } }}
+            </p>
+          }
+          @if (gone().length) {
             <!-- Folded too: the person must learn which files did not make it. -->
             <p class="cfn__meta" data-testid="cloud-uploads-lost">
               {{ 'chat.cloudFolders.uploadsLost' | transloco }}
             </p>
             <ul class="cfn__list">
-              @for (folder of lostUploads(); track $index) {
+              @for (folder of gone(); track $index) {
                 <ng-container *ngTemplateOutlet="names; context: { $implicit: folder }" />
                 @if (folder.keptIn) {
                   <li data-testid="cloud-uploads-kept">{{ 'sessions.uploads.keptIn' | transloco: { folder: folder.folder, place: folder.keptIn } }}</li>
@@ -191,8 +197,16 @@ export class CloudFoldersNoticeComponent {
   /** A protected session runs without its cloud (decision 42). */
   protectedCloud = input<boolean>(false);
   agentOutdated = input<boolean>(false);
-  /** Files a forced End went on without. */
+  /** Files a forced End went on without, and files that the next message
+   *  uploads (`waits`). */
   lostUploads = input<CloudUploads[]>([]);
+  readonly gone = computed(() => this.lostUploads().filter(({ waits }) => !waits));
+  readonly later = computed(() => {
+    const later = this.lostUploads().filter(({ waits }) => waits);
+    return later.length
+      ? listCloudUploads(later, (key, params) => this.transloco.translate(key, params))
+      : '';
+  });
   /** Files of detached folders that are in the home folder of a session that
    *  runs (`keptIn`). */
   putAside = input<CloudUploads[]>([]);
@@ -207,6 +221,7 @@ export class CloudFoldersNoticeComponent {
    *  review banner, the one place the review opens from. */
   showReview = output<void>();
 
+  private readonly transloco = inject(TranslocoService);
   private readonly prefs = inject(ChatPreferencesService);
   readonly folded = this.prefs.cloudFoldersFolded;
 

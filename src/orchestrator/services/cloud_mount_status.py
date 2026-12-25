@@ -141,22 +141,27 @@ def report_entries(
 
 
 async def record_files_put_aside(
-    store: Any, thread_id: str, listed: Any
+    store: Any, thread_id: str, listed: Any, *, mounted: bool = False
 ) -> bool | None:
     """Keep what the agent of a running Session found in the home folder: the
     whole of it, so what is not there any more goes from the thread's record.
-    What an End gave up is none of it, and stays.
+    What an End gave up is none of it, and stays. Files that wait for their
+    folder's next client (``waits``) stay unless it runs now (``mounted``), or
+    the folder was detached and they are in the home folder.
 
     True when that is news, None for an unknown thread. Raises ``ValueError``
     for a list that cannot be one (``put_aside_entries``).
     """
     found = put_aside_entries(listed)
+    moved = {entry["folder"] for entry in found}
+
+    def stays(entry: Mapping[str, Any]) -> bool:
+        if entry.get("waits"):
+            return not mounted and entry.get("folder") not in moved
+        return not entry.get("kept_in")
+
     changed = await store.change_thread_cloud_uploads_lost(
-        thread_id,
-        lambda known: [
-            *(entry for entry in known if not entry.get("kept_in")),
-            *found,
-        ],
+        thread_id, lambda known: [*filter(stays, known), *found]
     )
     return None if changed is None else changed[0] != changed[1]
 

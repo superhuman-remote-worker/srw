@@ -963,8 +963,9 @@ async def test_what_the_home_folder_has_is_kept_and_said(
     await _exact_attach(monkeypatch)
     await asyncio.gather(*pa._session_attach._report_tasks)
 
-    client.report_cloud_files_put_aside.assert_awaited_once_with(TA, folders=found)
-    assert told == ([{"folders": found}] if said else [])
+    report = {"folders": found, "mounted": True}
+    client.report_cloud_files_put_aside.assert_awaited_once_with(TA, **report)
+    assert told == ([report] if said else [])
 
 
 @pytest.mark.asyncio
@@ -978,6 +979,13 @@ async def test_a_failed_attach_reports_what_the_home_folder_has(monkeypatch, fai
     _poll(monkeypatch, _workspace())
     told = _told_of_files_put_aside(monkeypatch)
     monkeypatch.setattr(FakeSession, "cloud_files_put_aside", PUT_ASIDE, raising=False)
+    made = FakeSession.__init__
+
+    def with_a_silent_cloud(self, *args, **kwargs):
+        made(self, *args, **kwargs)
+        self.cloud_mount_error = "silent"
+
+    monkeypatch.setattr(FakeSession, "__init__", with_a_silent_cloud)
     if fails == "setup":
         FakeSession.fail_setup = RuntimeError("setup failed")
     else:
@@ -991,7 +999,9 @@ async def test_a_failed_attach_reports_what_the_home_folder_has(monkeypatch, fai
         await _exact_attach(monkeypatch)
     await asyncio.gather(*pa._session_attach._report_tasks)
 
-    client.report_cloud_files_put_aside.assert_awaited_with(TA, folders=PUT_ASIDE)
+    client.report_cloud_files_put_aside.assert_awaited_with(
+        TA, folders=PUT_ASIDE, mounted=False
+    )
     assert told == []
 
 

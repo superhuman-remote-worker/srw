@@ -2941,9 +2941,10 @@ async def end_persistent_thread(
         force: End it although its agent is working or files of a cloud folder
             are not uploaded yet: the running turn is stopped, and what is not
             uploaded by then is lost (the result lists these files). A permanent
-            delete then also removes files in the session's home folder
-            (~/unsent-cloud-files) that were never uploaded: ask the person
-            before you use it for those
+            delete then also removes files that wait in the session's home folder
+            for the next message, or were put aside there
+            (~/unsent-cloud-files). The refusal names them: ask the person before
+            you use it for those
 
     Returns:
         Action result with status
