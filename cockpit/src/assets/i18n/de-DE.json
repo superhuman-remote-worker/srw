@@ -845,7 +845,8 @@
       "lost": "Beim Stoppen der Sitzung nicht in Ihre Cloud hochgeladen: {{files}}",
       "andMore": "{{list}} und {{count}} weitere",
       "files": "{{count}} Datei(en)",
-      "unknownIn": "eine unbekannte Zahl von Dateien in {{folder}}"
+      "unknownIn": "eine unbekannte Zahl von Dateien in {{folder}}",
+      "keptIn": "Die Dateien aus {{folder}} sind nicht in Ihrer Cloud, sondern in {{place}} im Home-Ordner der Sitzung."
     },
     "turnsOne": "Zug",
     "turnsMany": "Züge",

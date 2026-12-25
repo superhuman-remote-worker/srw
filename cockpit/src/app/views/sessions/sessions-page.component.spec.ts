@@ -648,7 +648,9 @@ describe('SessionsPageComponent', () => {
             expect(component.pendingUploads()).toBe('docs/a.txt');
             expect(mockToast.danger).not.toHaveBeenCalled();
 
-            mockHttp.delete.mockReturnValueOnce(of({status: 'deleted', lost_uploads: folders}));
+            // An earlier End had put them aside, in the home folder that is gone now.
+            const lost_uploads = [{...folders[0], kept_in: '~/unsent-cloud-files/docs-1'}];
+            mockHttp.delete.mockReturnValueOnce(of({status: 'deleted', lost_uploads}));
             await component.confirmForceDelete();
             expect(mockHttp.delete.mock.calls[1][0]).toContain('/persistent/threads/t-up?permanent=true&force=true');
             expect(mockToast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});

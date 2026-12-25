@@ -158,6 +158,9 @@ import { ChatPreferencesService } from '../../../core/services/chat-preferences.
                     {{ 'chat.cloudFolders.moreFiles' | transloco: { folder: folder.folder, count: folder.count - folder.files.length } }}
                   </li>
                 }
+                @if (folder.keptIn) {
+                  <li data-testid="cloud-uploads-kept">{{ 'sessions.uploads.keptIn' | transloco: { folder: folder.folder, place: folder.keptIn } }}</li>
+                }
               }
             </ul>
           }

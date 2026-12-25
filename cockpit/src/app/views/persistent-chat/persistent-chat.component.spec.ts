@@ -686,7 +686,6 @@ describe('disconnectAndLeave', () => {
             chat: {
                 endSession: vi.fn(endSession),
                 cloudUploadsLost: signal<unknown[]>([]),
-                describeUploads: () => 'docs/a.txt',
             },
             router: {navigate},
             toast: {danger, warning},
@@ -737,6 +736,15 @@ describe('disconnectAndLeave', () => {
         await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
         expect(warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
         expect(navigate).toHaveBeenCalledWith(['/sessions']);
+    });
+
+    it('says where the home folder still has files of a detached folder', async () => {
+        const {host, warning} = makeHost(() => Promise.resolve('done'));
+        host.chat.cloudUploadsLost.set([
+            {folder: 'docs', count: 1, files: ['a.txt'], keptIn: '~/unsent-cloud-files/docs-1'},
+        ]);
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+        expect(warning).toHaveBeenCalledWith('sessions.uploads.lost. sessions.uploads.keptIn', {duration: 0});
     });
 
     it.each([0, 409, 503, 500])('keeps failed End visible and retryable for HTTP %s', async (status) => {

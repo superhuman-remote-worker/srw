@@ -1,7 +1,14 @@
 import {describe, expect, it} from 'vitest';
 import de from '../../../assets/i18n/de-DE.json';
 import en from '../../../assets/i18n/en.json';
-import {cloudUploadsLost, cloudUploadsPending, cloudUploadsQuestionKey, listCloudUploads} from './cloud-uploads';
+import {
+  cloudUploadsFrom,
+  cloudUploadsLost,
+  cloudUploadsPending,
+  cloudUploadsQuestionKey,
+  listCloudUploads,
+  lostUploadsMessage,
+} from './cloud-uploads';
 
 const translate = (key: string, params?: Record<string, unknown>) =>
   `${key}${params ? JSON.stringify(params) : ''}`;
@@ -39,6 +46,28 @@ describe('cloud uploads at the end of a session', () => {
       for (const question of [sessions.confirmEndUploadsUnknown, sessions.confirmDeleteUploadsUnknown]) {
         expect(question).not.toMatch(/[{\d:]/);
       }
+    }
+  });
+
+  it('says where the home folder still has the files after an End, and not after a Delete', () => {
+    // As the server sends it for a folder that was detached before the End.
+    const kept = {folder: 'docs', count: 1, files: ['a.txt'], kept_in: '~/unsent-cloud-files/docs-1'};
+    const gone = {folder: 'photos', count: 1, files: ['b.jpg']};
+    const lost = cloudUploadsFrom([kept, gone]);
+    expect(lost).toEqual([{folder: 'docs', count: 1, files: ['a.txt'], keptIn: '~/unsent-cloud-files/docs-1'}, gone]);
+    expect(cloudUploadsLost({cloud_uploads_lost: {folders: [kept]}})[0].keptIn).toBe('~/unsent-cloud-files/docs-1');
+    expect(cloudUploadsFrom([{...gone, kept_in: ''}, {...gone, kept_in: 7}])).toEqual([gone, gone]);
+
+    const message = 'sessions.uploads.lost{"files":"docs/a.txt, photos/b.jpg"}';
+    expect(lostUploadsMessage('end', lost, translate)).toBe(
+      `${message}. sessions.uploads.keptIn{"folder":"docs","place":"~/unsent-cloud-files/docs-1"}`,
+    );
+    // The home folder goes with the session, also when an earlier End had put files there.
+    expect(lostUploadsMessage('delete', lost, translate)).toBe(message);
+    expect(lostUploadsMessage('end', [gone], translate)).toBe('sessions.uploads.lost{"files":"photos/b.jpg"}');
+    for (const {sessions} of [en, de]) {
+      expect(sessions.uploads.keptIn).toContain('{{folder}}');
+      expect(sessions.uploads.keptIn).toContain('{{place}}');
     }
   });
 

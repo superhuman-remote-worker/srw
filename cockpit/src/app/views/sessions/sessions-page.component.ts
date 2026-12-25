@@ -14,7 +14,7 @@ import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
 import {Thread} from '../../core/models/api.model';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
-import {type CloudUploads, cloudUploadsFrom, cloudUploadsPending, cloudUploadsQuestionKey, listCloudUploads} from '../../core/util/cloud-uploads';
+import {type CloudUploads, cloudUploadsFrom, cloudUploadsPending, cloudUploadsQuestionKey, listCloudUploads, lostUploadsMessage} from '../../core/util/cloud-uploads';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {vmCheckFailedMessage, waitingMessageQuestionKey, workspaceLifecycleReasonKey, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
@@ -850,8 +850,8 @@ export class SessionsPageComponent implements OnInit {
             this.setDeleteRetry(thread.id, null);
             const lost = cloudUploadsFrom(deleted?.lost_uploads);
             if (lost.length) {
-                const files = this.describeUploads(lost);
-                this.toast.warning(this.transloco.translate('sessions.uploads.lost', {files}), {duration: 0});
+                const message = lostUploadsMessage('delete', lost, (key, params) => this.transloco.translate(key, params));
+                this.toast.warning(message, {duration: 0});
             }
         } catch (e: any) {
             // Mid-turn guard (session_silent_failure_audit.md #11): a

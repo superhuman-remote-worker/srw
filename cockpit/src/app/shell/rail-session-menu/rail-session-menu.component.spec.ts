@@ -183,6 +183,20 @@ describe('RailSessionMenuComponent', () => {
       expect(toast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
     });
 
+    it('says where files are that an End put aside, and not after a Delete', async () => {
+      const {component, http, toast} = create();
+      const lost_uploads = [{folder: 'docs', count: 1, files: ['a.txt'], kept_in: '~/unsent-cloud-files/docs-1'}];
+      http.delete.mockReturnValueOnce(of({status: 'ended', lost_uploads}));
+      component.target.set(thread());
+      await component.end();
+      expect(toast.warning).toHaveBeenLastCalledWith('sessions.uploads.lost. sessions.uploads.keptIn', {duration: 0});
+
+      http.delete.mockReturnValueOnce(of({status: 'deleted', lost_uploads}));
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(toast.warning).toHaveBeenLastCalledWith('sessions.uploads.lost', {duration: 0});
+    });
+
     it('reports the retirement fence as retryable, not as a failure', async () => {
       const {component, http, toast} = create();
       http.delete.mockReturnValueOnce(throwError(() => ({status: 503})));

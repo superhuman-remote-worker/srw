@@ -71,6 +71,7 @@ import {ToolCardView} from '../../core/models/tool-card.model';
 import {buildDelegateBatchMembers, DelegateBatchMember} from '../../core/models/delegate-batch.model';
 import {toolCardViewFromEvent} from '../../core/tools/tool-card-adapters';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
+import {lostUploadsMessage} from '../../core/util/cloud-uploads';
 import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
 import {workspaceLifecycleReasonKey, workspaceLifecycleSince, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
@@ -5252,8 +5253,8 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         }
         const lost = this.chat.cloudUploadsLost();
         if (lost.length) {
-            const files = this.chat.describeUploads(lost);
-            this.toast.warning(this.transloco.translate('sessions.uploads.lost', {files}), {duration: 0});
+            const message = lostUploadsMessage('end', lost, (key, params) => this.transloco.translate(key, params));
+            this.toast.warning(message, {duration: 0});
         }
         // Leaving destroys this component, so clearing the flag is normally
         // moot — but a guard can refuse the navigation, and then the header

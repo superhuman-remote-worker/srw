@@ -34,6 +34,7 @@ import {
   cloudUploadsPending,
   cloudUploadsQuestionKey,
   listCloudUploads,
+  lostUploadsMessage,
 } from '../../core/util/cloud-uploads';
 import {AppButtonComponent} from '../../ui/button';
 import {copyText} from '../../ui/copy-field/copy-text';
@@ -439,7 +440,7 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       } catch (e) {
         this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
       }
-      this.warnLostUploads(this.chat.cloudUploadsLost());
+      this.warnLostUploads('end', this.chat.cloudUploadsLost());
       await this.sessions.refresh();
       return;
     }
@@ -447,7 +448,7 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       const ended = await firstValueFrom(
         this.http.delete<{lost_uploads?: unknown}>(`${environment.apiUrl}/persistent/threads/${thread.id}${force ? '?force=true' : ''}`),
       );
-      this.warnLostUploads(cloudUploadsFrom(ended?.lost_uploads));
+      this.warnLostUploads('end', cloudUploadsFrom(ended?.lost_uploads));
     } catch (e) {
       const waiting = force ? null : cloudUploadsPending(e);
       if (waiting) {
@@ -480,7 +481,7 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       const deleted = await firstValueFrom(
         this.http.delete<{lost_uploads?: unknown}>(`${environment.apiUrl}/persistent/threads/${thread.id}?${query}`),
       );
-      this.warnLostUploads(cloudUploadsFrom(deleted?.lost_uploads));
+      this.warnLostUploads('delete', cloudUploadsFrom(deleted?.lost_uploads));
     } catch (e) {
       if (!force && busyCode(e)) {
         const messageKey =
@@ -514,10 +515,10 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
 
   /** Stays until dismissed: it is the one place that names a deleted
    *  session's files. */
-  private warnLostUploads(lost: CloudUploads[]): void {
+  private warnLostUploads(action: 'end' | 'delete', lost: CloudUploads[]): void {
     if (!lost.length) return;
-    const files = this.describeUploads(lost);
-    this.toast.warning(this.transloco.translate('sessions.uploads.lost', {files}), {duration: 0});
+    const message = lostUploadsMessage(action, lost, (key, params) => this.transloco.translate(key, params));
+    this.toast.warning(message, {duration: 0});
   }
 
   private describeUploads(folders: CloudUploads[]): string {

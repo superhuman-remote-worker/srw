@@ -13,6 +13,10 @@ export interface CloudUploads {
   count: number | null;
   /** The first of their names, inside the folder. */
   files: string[];
+  /** Where the home folder still has them after an End: a folder that was
+   *  detached before has its files put aside there. A Delete takes the home
+   *  folder too, and its answer may still name the place. */
+  keptIn?: string;
 }
 
 type Translate = (key: string, params?: Record<string, unknown>) => string;
@@ -30,6 +34,7 @@ export function cloudUploadsFrom(value: unknown): CloudUploads[] {
       files: Array.isArray(row['files'])
         ? row['files'].filter((name): name is string => typeof name === 'string')
         : [],
+      ...(typeof row['kept_in'] === 'string' && row['kept_in'] ? { keptIn: row['kept_in'] } : {}),
     }));
 }
 
@@ -79,4 +84,20 @@ export function listCloudUploads(folders: CloudUploads[], translate: Translate):
   if (!names.length) return translate('sessions.uploads.files', { count: more });
   const list = names.join(', ');
   return more > 0 ? translate('sessions.uploads.andMore', { list, count: more }) : list;
+}
+
+/** What an End or Delete went on without, for a toast, and after an End where
+ *  the home folder still has it. */
+export function lostUploadsMessage(
+  action: 'end' | 'delete',
+  lost: CloudUploads[],
+  translate: Translate,
+): string {
+  const message = translate('sessions.uploads.lost', { files: listCloudUploads(lost, translate) });
+  const kept = action === 'end' ? lost.filter(({ keptIn }) => keptIn) : [];
+  if (!kept.length) return message;
+  const places = kept.map(({ folder, keptIn }) =>
+    translate('sessions.uploads.keptIn', { folder, place: keptIn }),
+  );
+  return `${message}. ${places.join(' ')}`;
 }

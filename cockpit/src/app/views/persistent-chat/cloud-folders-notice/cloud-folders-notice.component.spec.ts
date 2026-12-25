@@ -289,6 +289,20 @@ describe('CloudFoldersNoticeComponent', () => {
     expect(root.querySelector('.cfn')?.classList.contains('cfn--ok')).toBe(false);
   });
 
+  it('says where the home folder still has files of a detached folder', async () => {
+    const root = await render({
+      problems: [],
+      lostUploads: [
+        { folder: 'docs', count: 1, files: ['a.txt'], keptIn: '~/unsent-cloud-files/docs-1' },
+        { folder: 'photos', count: 1, files: ['b.jpg'] },
+      ],
+    });
+    const kept = [...root.querySelectorAll<HTMLElement>('[data-testid="cloud-uploads-kept"]')].map(text);
+    expect(kept).toEqual([
+      "The files from docs are not in your cloud, but in ~/unsent-cloud-files/docs-1 in the session's home folder.",
+    ]);
+  });
+
   it('says when the agent is too old to manage the folders', async () => {
     const root = await render({ problems: [], agentOutdated: true });
     expect(text(root)).toContain('older than its workspace');
