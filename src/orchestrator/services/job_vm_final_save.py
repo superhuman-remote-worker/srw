@@ -670,6 +670,15 @@ class FreedJobVM:
     disk_kept: bool = False
 
 
+def goes_with_a_found_disk(disk: str) -> str:
+    """Why the VM of an ended Job stays, when its disk would go with it and was only
+    found. A Delete of the Job is refused then."""
+    return (
+        f"it is on the disk {disk}, and no record says that this disk is of the job. "
+        "It would be deleted with the VM. Copy the files out and delete the VM"
+    )
+
+
 def say_that_a_disk_is_left(job_id: str, disk: Any) -> None:
     """One WARNING at the end of a Job with a disk that was only found."""
     logger.warning(
@@ -785,11 +794,7 @@ class _End:
         if not unsaved_was_reported(context):
             # The reaper says the same of a pinned Job.
             if takes and (found := self.found_disk(context)):
-                why = (
-                    f"it is on the disk {found}, and no record says that this disk is "
-                    "of the job. It would be deleted with the VM. Copy the files out "
-                    "and delete the VM"
-                )
+                why = goes_with_a_found_disk(found)
             elif takes:
                 why = (
                     "its files could not be saved and its disk would go with it. It "

@@ -1126,6 +1126,24 @@ async def test_a_disk_that_goes_with_its_vm_keeps_the_vm(
 
 
 @pytest.mark.asyncio
+async def test_nobody_is_told_to_delete_a_job_on_a_disk_that_was_only_found(db, caplog):
+    """That Delete is refused. The files are somebody else's, and go with the VM."""
+    owner, identity, controller = await _ended_job(db)
+    controller.owns_disk = True
+    await _set_vm(db, owner, rootdisk_found=True)
+    _manager, reconciler, store = _start(db, controller, reachable=False)
+    store.works = False
+
+    with caplog.at_level(logging.WARNING):
+        await _ticks(db, owner, reconciler, 8)
+
+    assert controller.deletes == [] and controller.vm_present
+    assert _warnings(caplog, "delete the Job") == []
+    named = _warnings(caplog, "Copy the files out and delete the VM")
+    assert len(named) == 1 and identity["pvc_uid"] in named[0]
+
+
+@pytest.mark.asyncio
 async def test_a_controller_that_does_not_answer_frees_nothing(db, caplog):
     owner, _identity, controller = await _ended_job(db)
     _manager, reconciler, store = _start(db, controller)

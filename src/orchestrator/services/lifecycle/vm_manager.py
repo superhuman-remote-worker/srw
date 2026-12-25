@@ -50,6 +50,7 @@ from orchestrator.services.job_vm_final_save import (
     failed_save,
     failed_waiting_save,
     failed_whole_save,
+    goes_with_a_found_disk,
     job_disk_decision,
     job_vm_is_saved,
     save_is_there,
@@ -76,6 +77,7 @@ from orchestrator.services.vm_provisioning_cleanup import (
     take_over_unnamed_recycle,
     warn_that_a_disk_stays,
 )
+from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
     CANCELLED_AGENT_WORKS_SQL,
     KEEPS_THAT_DELETE_ACCEPTS,
@@ -592,16 +594,19 @@ class VMInstanceManager:
             if takes_disk is False:
                 return "give_up"
             inst.metadata["disk_may_go_with_vm"] = True
+            found = inst.metadata.get("found_disk")
             await self._report_unsaved(
                 inst.bound_to,
-                "VM of ended job %s stays: its files could not be saved and "
+                "VM of ended job %s stays: "
                 + (
-                    "its disk would go with it. It is tried again; delete the Job "
-                    "to free the VM"
+                    goes_with_a_found_disk(found)
+                    if takes_disk and found
+                    else "its files could not be saved and its disk would go with it. "
+                    "It is tried again; delete the Job to free the VM"
                     if takes_disk
-                    else "nobody says whether its disk would go with it. It is "
-                    "tried again. If this lasts, the VM controller may be older "
-                    "than this orchestrator"
+                    else "its files could not be saved and nobody says whether its "
+                    "disk would go with it. It is tried again. If this lasts, the VM "
+                    "controller may be older than this orchestrator"
                 ),
                 claim=inst.metadata.get("claim_digest"),
                 reported=inst.metadata.get("unsaved_reported"),
@@ -2587,11 +2592,13 @@ class VMInstanceManager:
 
     def _ended_job_state(self, context: dict[str, Any], others: Any) -> dict[str, Any]:
         """What the reaper must know about the files of an ended Job."""
+        vm = as_object(context.get("vm"))
         return {
             "disk_decision": job_disk_decision(
                 context, store_configured=self._store_configured(), others=others
             ),
             "disk_saved": job_vm_is_saved(context, others),
+            "found_disk": vm.get("rootdisk_pvc_uid") if was_only_found(vm) else None,
             "snapshot_attempts": save_tries(context),
             "save_retry_at": save_retry_at(context),
             "claim_digest": claim_digest(context),
