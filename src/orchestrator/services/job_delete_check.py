@@ -69,13 +69,18 @@ DELETE_VM_LEFT_SQL = f"""(jobs.execution_lane='stateless'
 #: neither a Cancel nor the pass over the waiting creations changes it: the Job has
 #: never run, and its VM only waited for room. ``$3``: the policy of the room
 #: admission that is on. Without it that pass takes nobody out of the queue.
+#: "0635": that migration is to bring a proof for this case. Then the condition has
+#: to go here, and "did not wait for free capacity" and the child job in docs/api.md.
 _CAN_BE_GIVEN_UP_SQL = """(r.origin='initial' AND r.expected_pvc_uid IS NULL
     AND r.creation_admission_id IS NULL
+    -- 0635: a creation without a waiter (another version, and no row below).
     AND r.controller_configuration->'version'='3'::jsonb
     AND NOT EXISTS(SELECT 1 FROM vm_creation_effects e
         WHERE e.request_id=r.request_id)
+    -- 0635: a room that was given back (only one that is held is in the way).
     AND NOT EXISTS(SELECT 1 FROM vm_resource_reservations v
         WHERE v.request_id=r.request_id)
+    -- 0635: no waiter, or one that is 'released' together with its room.
     AND EXISTS(SELECT 1 FROM vm_resource_waiters w WHERE w.request_id=r.request_id
         AND (w.state='cancelled' AND w.reason='job_cancelled'
           OR w.state IN ('waiting','nonfit','parked')
@@ -84,9 +89,17 @@ _CAN_BE_GIVEN_UP_SQL = """(r.origin='initial' AND r.expected_pvc_uid IS NULL
               AND p.policy_digest=$3 AND p.policy_digest=
                 r.controller_configuration#>>'{resource_admission,policy_digest}')))
     AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=r.job_id
+        -- 0635: a child Job. Its repo_name below is that of its parent.
+        AND j.parent_job_id IS NULL
         AND COALESCE(j.context->'workspace_container','null'::jsonb)='null'::jsonb
         AND COALESCE(j.context->'ide_session','null'::jsonb)='null'::jsonb
-        AND (j.repo_name IS NULL
+        AND (j.repo_name IS NULL AND j.context->>'git_remote_url' IS NULL
+            AND NOT EXISTS(SELECT 1 FROM managed_repository_authorities a
+                WHERE a.authority_kind='job' AND a.authority_id=j.id
+                  AND a.status IN ('provisioning','active','revoking'))
+            AND NOT EXISTS(SELECT 1 FROM managed_repository_creation_intents i
+                WHERE i.authority_kind='job' AND i.authority_id=j.id
+                  AND i.status<>'deleted')
           OR job_vm_repository_pair_evidence(j.id) IS NOT NULL))
     AND NOT EXISTS(SELECT 1 FROM worker_batch_attempts b WHERE b.job_id=r.job_id
         AND (b.bundle_authorized_at IS NOT NULL OR b.authority_digest IS NOT NULL))
@@ -94,6 +107,14 @@ _CAN_BE_GIVEN_UP_SQL = """(r.origin='initial' AND r.expected_pvc_uid IS NULL
         WHERE x.execution_id=r.execution_id)
     AND NOT EXISTS(SELECT 1 FROM srw_workspace_instances i
         WHERE i.owner_id=r.job_id OR i.execution_id=r.execution_id)
+    AND NOT EXISTS(SELECT 1 FROM srw_execution_workspace_bindings b
+        WHERE b.execution_id=r.execution_id)
+    AND NOT EXISTS(SELECT 1 FROM managed_repository_workspace_creation_reservations m
+        WHERE m.owner_kind='job' AND m.owner_id=r.job_id)
+    AND NOT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents m
+        WHERE m.owner_kind='job' AND m.owner_id=r.job_id)
+    AND NOT EXISTS(SELECT 1 FROM managed_repository_process_zero_receipts m
+        WHERE m.owner_kind='job' AND m.owner_id=r.job_id)
     AND job_vm_creation_never_issued_predecessors(
         r.job_id,r.provision_generation::text))"""
 
@@ -376,6 +397,8 @@ async def _with_a_charge(
         "AS without_charge,"
         "r.resolved_at IS NULL AND EXISTS(SELECT 1 FROM vm_resource_reservations v "
         "WHERE v.request_id=r.request_id AND v.state<>'released') AS has_room,"
+        # No pass goes on with such a creation.
+        "r.state='attention' AS has_stopped,"
         f"{_CAN_BE_GIVEN_UP_SQL} AS can_be_given_up "
         "FROM vm_creation_retries r WHERE r.owner_kind='job' AND r.job_id=$1 "
         "ORDER BY r.created_at,r.request_id",
@@ -418,6 +441,8 @@ async def _with_a_charge(
             # Its proofs come with its own purge (vm_job_retained_resume).
             return
         if "controller_vm_create" in cleans_up:
+            if any(row["has_stopped"] for row in made):
+                raise vm_needs_an_update()
             raise vm_in_use("its VM is being made")
     purge_comes = (
         not vm_gone
@@ -432,7 +457,8 @@ async def _with_a_charge(
     first_vm = vm_was_never_sent_for(vm)
     for row in made:
         current = row["generation"] == now
-        if first_vm and current and row["has_room"] and not (vm_gone or ended):
+        is_next = row["has_room"] and not row["has_stopped"]
+        if first_vm and current and is_next and not (vm_gone or ended):
             raise vm_in_use("its VM is made next")
         # A cancelled Job of the shared pool can say that it never asked for its VM.
         held_first_vm = first_vm and not (cancelled and row["can_be_given_up"])

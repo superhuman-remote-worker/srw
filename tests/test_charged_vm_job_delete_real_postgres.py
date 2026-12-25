@@ -728,24 +728,15 @@ async def test_room_admission_that_was_turned_off_gives_no_first_vm_up(
     assert await person.click() == "deleted"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("lane", ["pinned", "stateless"])
-@pytest.mark.parametrize("status", ["created", "paused"])
-async def test_a_first_vm_that_has_its_room_is_waited_for(
-    db, monkeypatch, status, lane
-):
-    """It is made next, and its room would stay in the way of the proof."""
-    owner, person, maintenance = await _waits_for_its_first_vm(db, monkeypatch, lane)
-    request_id = await maintenance.admits()
-    await _set_status(db, owner, status)
+async def _is_claimed(db, request_id):
+    [claim] = await VMCreationRetryStore(db).claim_due(limit=1)
+    assert str(claim["request_id"]) == request_id
+    return claim
 
-    await person.is_refused(IN_USE)
 
-    # Its creation is admitted at the controller.
-    store = VMCreationRetryStore(db)
-    [claim] = await store.claim_due(limit=1)
-    allowed = await store.authorize_controller(
-        request_id=request_id,
+async def _is_admitted_at_the_controller(db, owner, claim):
+    allowed = await VMCreationRetryStore(db).authorize_controller(
+        request_id=str(claim["request_id"]),
         claim_token=str(claim["claim_token"]),
         observed={
             "job_id": str(owner),
@@ -762,7 +753,50 @@ async def test_a_first_vm_that_has_its_room_is_waited_for(
         owner,
     )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize("status", ["created", "paused"])
+async def test_a_first_vm_that_has_its_room_is_waited_for(
+    db, monkeypatch, status, lane
+):
+    """It is made next, and its room would stay in the way of the proof."""
+    owner, person, maintenance = await _waits_for_its_first_vm(db, monkeypatch, lane)
+    request_id = await maintenance.admits()
+    await _set_status(db, owner, status)
+
     await person.is_refused(IN_USE)
+
+    await _is_admitted_at_the_controller(db, owner, await _is_claimed(db, request_id))
+
+    await person.is_refused(IN_USE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize("admitted", [False, True])
+async def test_a_first_vm_whose_creation_has_stopped_is_not_waited_for(
+    db, monkeypatch, admitted, lane
+):
+    """No pass goes on with it, so "in a minute" would be said for good."""
+    owner, person, maintenance = await _waits_for_its_first_vm(db, monkeypatch, lane)
+    request_id = await maintenance.admits()
+    claim = await _is_claimed(db, request_id)
+    if admitted:
+        await _is_admitted_at_the_controller(db, owner, claim)
+    store = VMCreationRetryStore(db)
+    assert await store.apply_observation(
+        request_id=request_id,
+        claim_token=str(claim["claim_token"]),
+        expected_revision=await db.fetchval(
+            "SELECT revision FROM vm_creation_retries WHERE job_id=$1", owner
+        ),
+        observation={"outcome": "blocked"},
+    )
+    await _set_status(db, owner, "paused")
+    assert await store.claim_due(limit=5) == []
+
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
 
 
 @pytest.mark.asyncio
@@ -804,6 +838,111 @@ async def test_a_job_that_has_run_cannot_give_its_next_vm_up_like_a_first_one(
     await _set_status(db, owner, "paused")
 
     await person.is_refused(VM_NEEDS_AN_UPDATE)
+
+
+#: What is left of a repository, a container or an IDE of the Job, or of another
+#: workspace. ``$1`` is the Job.
+LEFT_BEHIND = {
+    "a_key_of_its_repository": (
+        "INSERT INTO managed_repository_authorities(repository_owner,repo_name,"
+        "authority_kind,authority_id,access_mode,clean_repo_url,public_key,"
+        "public_key_fingerprint,private_key_ciphertext,status) VALUES('srw','it','job',"
+        "$1,'write','https://git.example/srw/it','key','print','v1:it','revoking')"
+    ),
+    "a_start_of_a_container": (
+        "INSERT INTO managed_repository_workspace_creation_reservations(owner_kind,"
+        "owner_id,scope,claimed_by,desired_manifest_digest,expires_at) VALUES('job',$1,"
+        "'workspace_container','it',repeat('0',64),now()+interval '1 minute')"
+    ),
+    "a_clean_up_of_a_container": (
+        "INSERT INTO managed_repository_workspace_cleanup_intents(owner_kind,owner_id,"
+        "scope,runtime_incarnation,target_disposition,pod_uid) SELECT 'job',$1,"
+        "'workspace_container',pod,'deleted',pod FROM gen_random_uuid() pod"
+    ),
+    "the_end_of_an_ide": (
+        "INSERT INTO managed_repository_process_zero_receipts(owner_kind,owner_id,scope,"
+        "provisioner,runtime_incarnation) "
+        "VALUES('job',$1,'ide','k8s',gen_random_uuid()::text)"
+    ),
+    "a_workspace_of_its_own": (
+        "INSERT INTO srw_execution_workspace_bindings(execution_id,instance_id) "
+        "SELECT execution_id,gen_random_uuid() FROM vm_creation_retries WHERE job_id=$1"
+    ),
+}
+
+
+async def _its_repository_was_asked_for(db, owner, status):
+    """``jobs.repo_name`` is written only when the repository is there."""
+    intent = await db.reserve_managed_repository_creation_intent(
+        repository_owner="srw",
+        repo_name=f"job-{str(owner)[:8]}",
+        authority_kind="job",
+        authority_id=str(owner),
+        project_id=None,
+        access_mode="write",
+    )
+    if status == "conflicted":
+        await db.conflict_managed_repository_creation_intent(str(intent["id"]))
+    else:
+        await db.fail_managed_repository_creation_intent(
+            str(intent["id"]), failure_class="forge_create_or_adopt"
+        )
+    if status == "deleted":
+        await _by_hand(
+            db,
+            "UPDATE managed_repository_creation_intents "
+            "SET status='deleted',deleted_at=now() WHERE id=$1",
+            intent["id"],
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "why",
+    ["a_parent", "pending", "conflicted", "a_repository_of_somebody", *LEFT_BEHIND],
+)
+async def test_a_first_vm_whose_job_is_no_plain_one_cannot_be_given_up(
+    db, monkeypatch, why
+):
+    """The rest of what ``job_vm_never_issued_repository_safe`` wants. No Cancel
+    changes it, so the click must not cancel the Job."""
+    owner, person, maintenance = await _waits_for_its_first_vm(
+        db, monkeypatch, "stateless"
+    )
+    if why == "a_parent":
+        parent = await db.fetchval(
+            "INSERT INTO jobs(description,status) VALUES('p','processing') RETURNING id"
+        )
+        await _by_hand(
+            db, "UPDATE jobs SET parent_job_id=$2 WHERE id=$1", owner, parent
+        )
+    elif why in ("pending", "conflicted"):
+        await _its_repository_was_asked_for(db, owner, why)
+    elif why == "a_repository_of_somebody":
+        await _marks(db, owner, "git_remote_url", "https://git.example/they/it")
+    else:
+        await _by_hand(db, LEFT_BEHIND[why], owner)
+    await _set_status(db, owner, "paused")
+
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
+
+    # It still gets its VM when there is room.
+    assert (await maintenance())["reason"] == "authority_current"
+
+
+@pytest.mark.asyncio
+async def test_a_first_vm_is_given_up_when_the_repository_of_its_job_is_gone(
+    db, monkeypatch
+):
+    owner, person, maintenance = await _waits_for_its_first_vm(
+        db, monkeypatch, "stateless"
+    )
+    await _its_repository_was_asked_for(db, owner, "deleted")
+    await _set_status(db, owner, "paused")
+
+    assert await person.click() == IS_GIVEN_UP
+    assert (await maintenance())["action"] == "cancelled"
+    assert await person.click() == "deleted"
 
 
 @pytest.mark.asyncio
