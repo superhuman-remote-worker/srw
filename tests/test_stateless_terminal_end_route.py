@@ -483,9 +483,9 @@ async def _process_zero_retry(
 
     recorded = []
 
-    async def change_uploads(_thread_id, change):
+    async def change_uploads(_thread_id, change, *, listed_at):
         # The later reads of the row carry it.
-        folders = change([])
+        folders = change([], listed_at is not None)
         recorded.append(folders)
         for row in (resident_settled, settled):
             row["metadata"]["cloud_uploads_lost"] = {"folders": folders}

@@ -147,15 +147,17 @@ async def agent_report_cloud_files_put_aside(
 ) -> dict[str, Any]:
     """The agent reports which files of detached cloud folders the home folder
     has, at each attach and as a whole: files that the person has taken are not
-    named any more. **Internal** (P4b) — requires ``X-Internal-Key``. Ingress
-    strips this path.
+    named any more. ``listed_at``: when it looked; without it, or if the record
+    knows a newer list, this one only adds. **Internal** (P4b) — requires
+    ``X-Internal-Key``. Ingress strips this path.
 
     Kept beside what the Session's ends gave up
     (``metadata.cloud_uploads_lost``), so the Session names them while it runs
     and its next End names them too. ``mounted``: its cloud folders are up, so
     files that waited for that (``waits``) do not any more. ``changed``: the
-    record did not say so before. True of the home folder whichever executor
-    reports it, so the report names no claim.
+    record did not say so before. ``folders``: what the home folder has by the
+    record now. True of the home folder whichever executor reports it, so the
+    report names no claim.
     """
     dependencies = get_thread_workspace_dependencies(request)
     await dependencies.require_internal(request)
@@ -165,17 +167,18 @@ async def agent_report_cloud_files_put_aside(
         raise HTTPException(status_code=422, detail="body must be JSON") from None
     try:
         body = body if isinstance(body, dict) else {}
-        changed = await cloud_mount_status.record_files_put_aside(
+        kept = await cloud_mount_status.record_files_put_aside(
             dependencies.store,
             thread_id,
-            body.get("folders"),
+            body,
             mounted=body.get("mounted") is True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    if changed is None:
+    if kept is None:
         raise HTTPException(status_code=404, detail="thread not found")
-    return {"ok": True, "changed": changed}
+    changed, folders = kept
+    return {"ok": True, "changed": changed, "folders": folders}
 
 
 __all__ = [

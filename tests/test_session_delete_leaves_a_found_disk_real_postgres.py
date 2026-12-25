@@ -420,7 +420,7 @@ async def test_a_delete_asks_for_files_that_a_message_put_aside(db, monkeypatch,
     session, _before = await _home(db, monkeypatch)
     place = "~/unsent-cloud-files/old-20261225T010000Z"
     entry = {"folder": "old", "count": 1, "files": ["draft.odt"], "kept_in": place}
-    assert await record_files_put_aside(db, session.owner, [entry])
+    assert await record_files_put_aside(db, session.owner, {"folders": [entry]})
     # An End takes nothing along, so it does not ask. It says where they are.
     ended_with = {"status": "ended", "lost_uploads": [entry]}
     if ended:
@@ -433,6 +433,15 @@ async def test_a_delete_asks_for_files_that_a_message_put_aside(db, monkeypatch,
 
     if not ended:
         assert await session.flow(permanent=False, force=False) == ended_with
+    # Not yet: the Delete waits for an idle release.
+    with monkeypatch.context() as patch:
+        waiting = AsyncMock(return_value="waiting_for_release")
+        patch.setattr(db, "reserve_pinned_thread_idle_terminal_end", waiting)
+        assert await session.flow() == {
+            "status": "ending",
+            "retirement_disposition": "ended",
+            "retirement_permanent": True,
+        }
     # The place went with the disk.
     named = {key: said for key, said in entry.items() if key != "kept_in"}
     assert await session.flow() == {**DELETED, "lost_uploads": [named]}
@@ -447,7 +456,7 @@ async def test_a_delete_asks_for_the_turn_and_the_files_at_once(db, monkeypatch)
     session, _before = await _home(db, monkeypatch)
     place = "~/unsent-cloud-files/old-20261225T010000Z"
     entry = {"folder": "old", "count": 1, "files": ["draft.odt"], "kept_in": place}
-    assert await record_files_put_aside(db, session.owner, [entry])
+    assert await record_files_put_aside(db, session.owner, {"folders": [entry]})
     for name, answer in (
         ("thread_turn_in_flight", True),
         ("_exact_stopped_pinned_agent_for_normal_end", False),

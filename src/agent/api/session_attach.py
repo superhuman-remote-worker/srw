@@ -655,31 +655,33 @@ class SessionAttachCoordinator:
         open page hears of it when that is news. What cannot be kept now, the
         next attach or End finds again. Never raises."""
         session = self._session
-        folders = getattr(session, "cloud_files_put_aside", None)
+        put_aside = getattr(session, "cloud_files_put_aside", None)
         client = self._client
-        if not isinstance(folders, list) or client is None:
+        if not isinstance(put_aside, dict) or client is None:
             return
-        report = {
-            "folders": folders,
-            "mounted": not getattr(session, "cloud_mount_error", None),
-        }
+        mounted = not getattr(session, "cloud_mount_error", None)
 
         async def send() -> None:
             try:
-                changed = await client.report_cloud_files_put_aside(
-                    str(thread_id), **report
+                known = await client.report_cloud_files_put_aside(
+                    str(thread_id), put_aside=put_aside, mounted=mounted
                 )
             except Exception:
-                changed = None
-            if changed is None:
-                self._logger.warning(
-                    "The orchestrator did not keep where the files of a detached "
-                    "cloud folder are (thread=%s)",
-                    thread_id,
+                known = None
+            if known is None:
+                folders = put_aside["folders"]
+                known = {"changed": bool(folders), "folders": folders}
+                if folders:
+                    self._logger.warning(
+                        "The orchestrator did not keep where the files of a "
+                        "detached cloud folder are (thread=%s)",
+                        thread_id,
+                    )
+            if known["changed"] and tell and self._session is session:
+                self._ports.broadcast(
+                    "cloud_mount.files_put_aside",
+                    {"folders": known["folders"], "mounted": mounted},
                 )
-                changed = bool(folders)
-            if changed and tell and self._session is session:
-                self._ports.broadcast("cloud_mount.files_put_aside", report)
 
         task = asyncio.create_task(send(), name="cloud-files-put-aside-report")
         self._report_tasks.add(task)

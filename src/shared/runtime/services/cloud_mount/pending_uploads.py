@@ -22,7 +22,9 @@ UPLOADS_WAITING = "__SRW_RCLONE_UPLOADS_WAITING__"
 UPLOADS_LOST = "__SRW_RCLONE_UPLOADS_LOST__"
 
 #: One line for the whole of :data:`UNSENT_FILES_DIR`: the marker, a space, a
-#: JSON list of ``{folder, count, files, kept_in}``. No line: nobody could look.
+#: JSON object ``{listed_at, folders}``: when the look began (nanoseconds, by the
+#: workspace's clock), and a ``{folder, count, files, kept_in}`` for each
+#: directory. No line: nobody could look.
 PUT_ASIDE = "__SRW_PUT_ASIDE__"
 
 #: Where, in the home folder, the files of a retired cloud folder go that were
@@ -33,7 +35,7 @@ UNSENT_FILES_DIR = "unsent-cloud-files"
 LISTED_FILES = 100
 #: Characters kept of a name.
 _NAME_LENGTH = 400
-#: Directories listed, the newest ones.
+#: Directories listed, the newest ones. One more entry stands for all others.
 _LISTED_PLACES = 64
 
 _LINE = re.compile(
@@ -75,21 +77,29 @@ if count != 0:
 """
 
 #: ``python3 -c … <the home folder's UNSENT_FILES_DIR>``. A directory counts as
-#: long as it has a file. ``…-cache`` is a client's whole cache: nobody knows
-#: which of its files were not uploaded.
+#: long as it has a file, and one that cannot be read counts. ``…-cache`` is a
+#: client's whole cache: nobody knows which of its files were not uploaded.
 _LIST_PUT_ASIDE_PY = rf"""
-import json, os, re, sys
+import json, os, re, stat, sys, time
+listed_at = time.time_ns()
 root = sys.argv[1]
 places = []
 for name in os.listdir(root):
     match = re.fullmatch(r"(.+?)-(\d{{8}}T\d{{6}}Z(?:-\d+)?)(-cache)?", name)
-    place = os.path.join(root, name)
-    if match and name.isprintable() and os.path.isdir(place) and not os.path.islink(place):
-        places.append((match[2], name, match[1], match[3]))
+    if not match or not name.isprintable():
+        continue
+    try:
+        if not stat.S_ISDIR(os.lstat(os.path.join(root, name)).st_mode):
+            continue
+    except FileNotFoundError:
+        continue
+    except OSError:
+        pass
+    places.append((match[2], name, match[1], match[3]))
 def failed(error):
     raise error
 found = []
-for _, name, folder, cache in sorted(places, key=lambda place: place[:2])[-{_LISTED_PLACES}:]:
+for _, name, folder, cache in sorted(places, key=lambda place: place[:2], reverse=True):
     place = os.path.join(root, name)
     files, count = [], 0
     try:
@@ -101,18 +111,28 @@ for _, name, folder, cache in sorted(places, key=lambda place: place[:2])[-{_LIS
                     files.append(os.path.relpath(os.path.join(where, file), place)[:{_NAME_LENGTH}])
     except OSError:
         count = None
-    if count != 0:
-        found.append(dict(folder=folder, count=None if cache else count, files=files,
-                          kept_in="~/{UNSENT_FILES_DIR}/" + name))
-print("{PUT_ASIDE}", json.dumps(found))
+    if count == 0:
+        continue
+    if len(found) == {_LISTED_PLACES}:
+        found.append(dict(folder="{UNSENT_FILES_DIR}", count=None, files=[],
+                          kept_in="~/{UNSENT_FILES_DIR}/"))
+        break
+    found.append(dict(folder=folder, count=None if cache else count, files=files,
+                      kept_in="~/{UNSENT_FILES_DIR}/" + name))
+print("{PUT_ASIDE}", json.dumps(dict(listed_at=listed_at, folders=found[::-1])))
 """
 #: Says what the home folder has (:data:`PUT_ASIDE`): whoever moved the files,
 #: and until the person has taken them. ``$1``: its UNSENT_FILES_DIR; empty for
 #: a Delete, which nobody asks. For ``sh`` too. Never fails, and says nothing when
-#: it cannot look: that is not the same as an empty directory.
+#: it cannot look: that is not the same as an empty directory. Only a home folder
+#: that can be listed shows that it has no such directory.
 LIST_PUT_ASIDE_SHELL = f"""_srw_list_put_aside() {{
   if [ -z "$1" ] || [ -L "$1" ]; then return 0; fi
-  if [ ! -e "$1" ]; then echo '{PUT_ASIDE} []'; return 0; fi
+  _srw_now=$(date +%s)000000000
+  if _srw_there=$(find "${{1%/*}}/." -maxdepth 1 -name "${{1##*/}}" 2>/dev/null) && [ -z "$_srw_there" ]; then
+    printf '{PUT_ASIDE} {{"listed_at": %s, "folders": []}}\\n' "$_srw_now"
+    return 0
+  fi
   timeout 10 python3 -c {shlex.quote(_LIST_PUT_ASIDE_PY)} "$1" 2>/dev/null || true
 }}
 """
@@ -160,7 +180,7 @@ def put_aside_entries(listed: Any) -> list[dict[str, Any]]:
     Raises ``ValueError`` for a list that is too long, and for an entry
     without a place below :data:`UNSENT_FILES_DIR`.
     """
-    if not isinstance(listed, list) or len(listed) > _LISTED_PLACES:
+    if not isinstance(listed, list) or len(listed) > _LISTED_PLACES + 1:
         raise ValueError("folders must be a list")
     entries = []
     for entry in listed:
@@ -180,16 +200,44 @@ def put_aside_entries(listed: Any) -> list[dict[str, Any]]:
     return entries
 
 
-def read_put_aside(output: Any) -> list[dict[str, Any]] | None:
-    """What :data:`LIST_PUT_ASIDE_SHELL` said the home folder has; None when it
-    said nothing."""
+def put_aside_list(said: Any) -> dict[str, Any]:
+    """A list of what the home folder has: ``{listed_at, folders}``. Without a
+    time (None) it is not known to be all there is.
+
+    Raises ``ValueError`` for a list that cannot be one.
+    """
+    if not isinstance(said, Mapping):
+        raise ValueError("a list must be an object")
+    listed_at = said.get("listed_at")
+    if listed_at is not None and not (
+        type(listed_at) is int and 0 < listed_at < 1 << 63
+    ):
+        raise ValueError("listed_at must be a time in nanoseconds")
+    return {"listed_at": listed_at, "folders": put_aside_entries(said.get("folders"))}
+
+
+def read_put_aside(output: Any) -> dict[str, Any] | None:
+    """What :data:`LIST_PUT_ASIDE_SHELL` said the home folder has
+    (:func:`put_aside_list`); None when it said nothing."""
     for line in reversed(str(output or "").splitlines()):
         if line.startswith(f"{PUT_ASIDE} "):
             try:
-                return put_aside_entries(json.loads(line[len(PUT_ASIDE) :]))
+                return put_aside_list(json.loads(line[len(PUT_ASIDE) :]))
             except ValueError:
                 return None
     return None
+
+
+def with_put_aside(
+    known: list[dict[str, Any]], found: list[dict[str, Any]], *, newest: bool
+) -> list[dict[str, Any]]:
+    """What the home folder has, after a list ``found`` it. Only the ``newest``
+    list shows that files are gone: any other adds what is not ``known``."""
+    if newest:
+        return list(found)
+    kept = [entry for entry in known if entry.get("kept_in")]
+    places = {entry["kept_in"] for entry in kept}
+    return kept + [entry for entry in found if entry["kept_in"] not in places]
 
 
 class CloudUploadsWaiting(RuntimeError):
@@ -216,6 +264,8 @@ __all__ = [
     "CloudUploadsWaiting",
     "folder_uploads",
     "put_aside_entries",
+    "put_aside_list",
     "read_put_aside",
     "read_uploads",
+    "with_put_aside",
 ]

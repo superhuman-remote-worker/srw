@@ -18331,12 +18331,16 @@ class PostgresDB:
     async def change_thread_cloud_uploads_lost(
         self,
         thread_id: str,
-        change: Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]],
+        change: Callable[[List[Dict[str, Any]], bool], List[Dict[str, Any]]],
+        *,
+        listed_at: Optional[int] = None,
     ) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
         """Change ``metadata.cloud_uploads_lost``, the files of a session that
         were not uploaded: ``change`` gets its entries and returns the new ones.
         A report of the agent and an End can meet, so it happens under the row's
-        lock and neither drops what the other wrote.
+        lock and neither drops what the other wrote. The record keeps when the
+        home folder was last listed: ``change`` is also told whether a list of
+        ``listed_at`` is the newest, because they can arrive in any order.
 
         Returns the entries before and after, None if the thread is not found.
         """
@@ -18348,22 +18352,28 @@ class PostgresDB:
             return None
         async with self.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
-                "SELECT metadata->'cloud_uploads_lost'->'folders' AS folders "
+                "SELECT metadata->'cloud_uploads_lost' AS record "
                 "FROM threads WHERE id = $1 FOR NO KEY UPDATE",
                 uuid_val,
             )
             if row is None:
                 return None
-            known = row["folders"]
+            known = row["record"]
             if isinstance(known, str):
                 known = json_module.loads(known)
-            before = known if isinstance(known, list) else []
-            after = change(list(before))
-            if after != before:
+            known = known if isinstance(known, dict) else {}
+            folders = known.get("folders")
+            before = folders if isinstance(folders, list) else []
+            last_listed = known.get("listed_at") or 0
+            newest = listed_at is not None and listed_at >= last_listed
+            after = change(list(before), newest)
+            if after != before or (after and newest and listed_at > last_listed):
                 record = {
                     "at": datetime.now(timezone.utc).isoformat(),
                     "folders": after,
                 }
+                if newest or last_listed:
+                    record["listed_at"] = listed_at if newest else last_listed
                 await conn.execute(
                     "UPDATE threads SET metadata = "
                     "(COALESCE(metadata, '{}'::jsonb) - 'cloud_uploads_lost') "

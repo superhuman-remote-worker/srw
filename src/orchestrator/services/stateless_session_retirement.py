@@ -63,7 +63,7 @@ class ShellRetirementUnavailable(RuntimeError):
     in the proof."""
 
     lost_uploads: tuple[dict[str, Any], ...] = ()
-    put_aside: tuple[dict[str, Any], ...] | None = None
+    put_aside: dict[str, Any] | None = None
 
 
 class UploadsUnanswered(RuntimeError):
@@ -108,9 +108,9 @@ class ResidentRetirementProof:
     #: The folders that had nothing left to upload.
     uploaded_folders: tuple[str, ...] = ()
     #: What the home folder has of folders that are gone, of this End and of
-    #: earlier passes (``pending_uploads.put_aside_entries``). None: it did not
+    #: earlier passes (``pending_uploads.put_aside_list``). None: it did not
     #: say, or a Delete takes it.
-    put_aside: tuple[dict[str, Any], ...] | None = None
+    put_aside: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -611,7 +611,7 @@ async def retire_stateless_workspace_residents(
     counters: dict[str, int] = {}
     lost_uploads: list[dict[str, Any]] = []
     uploaded_folders: list[str] = []
-    put_aside_now: list[dict[str, Any]] | None = None
+    put_aside_now: dict[str, Any] | None = None
     try:
         await asyncio.to_thread(
             backend.exec_terminal_claim_resource,
@@ -716,8 +716,7 @@ async def retire_stateless_workspace_residents(
             )
         )
         refusal.lost_uploads = tuple(lost_uploads)
-        if put_aside_now is not None:
-            refusal.put_aside = tuple(put_aside_now)
+        refusal.put_aside = put_aside_now
         raise refusal from exc
     finally:
         try:
@@ -728,7 +727,7 @@ async def retire_stateless_workspace_residents(
         authority=authority,
         lost_uploads=tuple(lost_uploads),
         uploaded_folders=tuple(uploaded_folders),
-        put_aside=None if put_aside_now is None else tuple(put_aside_now),
+        put_aside=put_aside_now,
         **counters,
     )
 

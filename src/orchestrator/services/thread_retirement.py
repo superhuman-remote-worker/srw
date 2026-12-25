@@ -106,6 +106,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
 )
 from shared.pinned_session_identity import PinnedSessionBinding
 from shared.runtime.services.cloud_mount import UNSENT_FILES_DIR
+from shared.runtime.services.cloud_mount.pending_uploads import with_put_aside
 from shared.vm_resource_admission import ResourceAdmissionError
 from shared.workspace_disk import (
     RESTORE_VOLUME_MISSING_KEY,
@@ -605,7 +606,7 @@ async def _record_lost_uploads(
     (:func:`forget_given_up_uploads`), or its folder says that it uploaded
     everything after all (``uploaded``; None: the stage did not come through).
     What the home folder has is named as long as it is there: the stage says all
-    of it, unless it could not look.
+    of it. If it could not look, or somebody has looked since, it only adds.
     The folders are stopped already, so a store that does not answer is logged
     and never fails the End."""
     folders = list(said.lost_uploads)
@@ -614,24 +615,24 @@ async def _record_lost_uploads(
     named_anew = {entry["folder"] for entry in given_up}.union(uploaded or ())
     # Nothing waits any more in a folder that was detached and put aside.
     moved = {entry["folder"] for entry in _put_aside(folders)}
-    looked_at_all = uploaded is not None and said.put_aside is not None
+    listed = said.put_aside or {"listed_at": None, "folders": _put_aside(folders)}
 
-    def stays(entry: dict[str, Any]) -> bool:
-        if entry.get("waits") and (looked_at_all or entry.get("folder") in moved):
-            return False
-        return not entry.get("kept_in") and entry.get("folder") not in named_anew
+    def change(known: list[dict[str, Any]], newest: bool) -> list[dict[str, Any]]:
+        looked_at_all = uploaded is not None and newest
 
-    def change(known: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        in_the_home_folder = said.put_aside
-        if in_the_home_folder is None:
-            places = {entry.get("kept_in") for entry in known}
-            in_the_home_folder = _put_aside(known) + [
-                entry for entry in _put_aside(folders) if entry["kept_in"] not in places
-            ]
-        return [*filter(stays, known), *given_up, *in_the_home_folder]
+        def stays(entry: dict[str, Any]) -> bool:
+            if entry.get("waits") and (looked_at_all or entry.get("folder") in moved):
+                return False
+            return not entry.get("kept_in") and entry.get("folder") not in named_anew
+
+        return [
+            *filter(stays, known),
+            *given_up,
+            *with_put_aside(known, listed["folders"], newest=newest),
+        ]
 
     before, after = await _change_lost_uploads(
-        store, thread_id, metadata, change, logger
+        store, thread_id, metadata, change, logger, listed_at=listed["listed_at"]
     )
     if folders and after != before:
         logger.warning(
@@ -649,19 +650,25 @@ async def forget_given_up_uploads(
 ) -> None:
     """The Session was ended, said what was not uploaded, and runs again. What
     its home folder has is still there: that is what it says now."""
-    await _change_lost_uploads(store, thread_id, metadata, _still_there, logger)
+    await _change_lost_uploads(
+        store, thread_id, metadata, lambda known, _: _still_there(known), logger
+    )
 
 
 async def _change_lost_uploads(
     store: Any,
     thread_id: str,
     metadata: Mapping[str, Any],
-    change: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+    change: Callable[[list[dict[str, Any]], bool], list[dict[str, Any]]],
     logger: logging.Logger,
+    *,
+    listed_at: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The thread's list before and after ``change``, kept if the store answers."""
     try:
-        changed = await store.change_thread_cloud_uploads_lost(thread_id, change)
+        changed = await store.change_thread_cloud_uploads_lost(
+            thread_id, change, listed_at=listed_at
+        )
         if changed is not None:
             return changed
     except Exception:
@@ -669,7 +676,7 @@ async def _change_lost_uploads(
             "Could not record the lost uploads of thread %s", thread_id, exc_info=True
         )
     known = _lost_uploads_of(metadata)
-    return known, change(known)
+    return known, change(known, listed_at is not None)
 
 
 def _lost_uploads_of(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -2641,7 +2648,11 @@ async def end_thread_flow(
 
     async def end(row: dict[str, Any], **more: Any) -> dict[str, Any]:
         answer = await _end_thread_flow_owned(thread_id, row, **options, **more)
-        if lane == "stateless" or settle_status != "ended":
+        if (
+            lane == "stateless"
+            or settle_status != "ended"
+            or answer.get("status") == "ending"
+        ):
             return answer
         # A stateless End looks itself. Here the agent said at its last attach
         # what the home folder has.

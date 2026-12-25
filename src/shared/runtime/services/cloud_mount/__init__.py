@@ -553,8 +553,8 @@ class RcloneMountManager:
         self.lost_uploads: list[dict[str, Any]] = []
         self.uploaded_folders: list[str] = []
         #: What the home folder has of folders that are gone, whoever put it
-        #: there (``pending_uploads.put_aside_entries``). None: nobody looked.
-        self.put_aside: list[dict[str, Any]] | None = None
+        #: there (``pending_uploads.put_aside_list``). None: nobody could look.
+        self.put_aside: dict[str, Any] | None = None
 
     @property
     def active(self) -> bool:

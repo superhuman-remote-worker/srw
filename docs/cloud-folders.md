@@ -49,8 +49,9 @@ API. The answer's `lost_uploads` and the ended Session's **Cloud folders**
 list then name each file that was not uploaded. Files of a folder that was
 detached before the End are still there then: `kept_in` names the directory in
 the Session's home folder (`~/unsent-cloud-files/…`) where a resumed Session
-finds them. Nothing uploads them. An End that answered 409 may have moved such
-files already: the next End names them.
+finds them. Nothing uploads them. Of more than 64 such directories the oldest
+are one entry, which names `~/unsent-cloud-files/`. An End that answered 409 may
+have moved such files already: the next End names them.
 
 Files of a folder that is still attached can wait in the home folder, for
 example when the cloud did not answer until the Session went to sleep. They have

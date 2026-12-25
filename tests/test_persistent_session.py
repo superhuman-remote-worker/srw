@@ -2131,8 +2131,10 @@ class TestStatelessCloudMountClaimSetup:
     @pytest.mark.parametrize(
         "way", ("mounts", "mount_fails", "no_folder_left", "sidecar", "not_known")
     )
-    async def test_setup_keeps_what_the_home_folder_has(self, way):
-        """The attach says it in the Session, also when no folder came up."""
+    @pytest.mark.parametrize("moved", (False, True))
+    async def test_setup_keeps_what_the_home_folder_has(self, way, moved):
+        """The attach says it in the Session, also when no folder came up. If it
+        could not look, it says what it ``moved`` itself."""
         aside = [
             {
                 "folder": "docs",
@@ -2145,7 +2147,15 @@ class TestStatelessCloudMountClaimSetup:
             workspace_manager=SimpleNamespace(path="/workspace", backend=MagicMock())
         )
         assert session.cloud_files_put_aside is None
-        manager = MagicMock(mounts=[], put_aside=None if way == "not_known" else aside)
+        said = {"listed_at": 7, "folders": []} if moved else {"folders": aside}
+        manager = MagicMock(
+            mounts=[],
+            put_aside=None if way == "not_known" else said,
+            lost_uploads=[
+                {"folder": "team", "count": 1, "files": [], "waits": True},
+                *(aside if moved else ()),
+            ],
+        )
         manager.start_all = AsyncMock(
             side_effect=RuntimeError("no mount") if way == "mount_fails" else None
         )
@@ -2157,7 +2167,9 @@ class TestStatelessCloudMountClaimSetup:
         with patch(f"shared.runtime.services.cloud_mount.{name}", return_value=manager):
             await session._setup_cloud_mount(None if way == "no_folder_left" else cfg)
 
-        assert session.cloud_files_put_aside == (None if way == "not_known" else aside)
+        if way == "not_known":
+            said = {"listed_at": None, "folders": aside} if moved else None
+        assert session.cloud_files_put_aside == said
 
     @pytest.mark.asyncio
     async def test_exactly_rolled_back_optional_mount_degrades_stateless_setup(self):

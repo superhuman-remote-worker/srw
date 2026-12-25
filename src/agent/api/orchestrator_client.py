@@ -2328,23 +2328,25 @@ class OrchestratorClient:
         return response.status_code == 200
 
     async def report_cloud_files_put_aside(
-        self, thread_id: str, *, folders: list[dict[str, Any]], mounted: bool
-    ) -> bool | None:
-        """Report all files of detached cloud folders that the home folder has
-        (``pending_uploads.put_aside_entries``), and whether the folders of the
+        self, thread_id: str, *, put_aside: dict[str, Any], mounted: bool
+    ) -> dict[str, Any] | None:
+        """Report the files of detached cloud folders that the home folder has
+        (``pending_uploads.put_aside_list``), and whether the folders of the
         Session are up (``mounted``). Best effort: whether that is news to the
-        orchestrator, None on any failure."""
+        orchestrator (``changed``) and what it knows now (``folders``), None on
+        any failure."""
         if not self._client:
             await self.connect()
         try:
             response = await self._client.post(
                 f"{self.orchestrator_url}/api/agents/threads/{thread_id}"
                 "/cloud-files-put-aside",
-                json={"folders": folders, "mounted": mounted},
+                json={**put_aside, "mounted": mounted},
                 timeout=15.0,
             )
             if response.status_code == 200:
-                return response.json().get("changed") is True
+                answer = response.json()
+                return {name: answer[name] for name in ("changed", "folders")}
         except Exception as e:
             logger.debug("Failed to report cloud files put aside: %s", e)
         return None

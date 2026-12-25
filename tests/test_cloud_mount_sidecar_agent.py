@@ -197,7 +197,8 @@ def test_a_claim_on_sidecar_folders_says_what_the_home_folder_has(tmp_path, shel
         )
         assert watcher.put_aside is None
         watcher._install_workspace_links()
-        return watcher.put_aside
+        assert watcher.put_aside["listed_at"] > 0
+        return watcher.put_aside["folders"]
 
     assert look() == []
     place = tmp_path / "unsent-cloud-files/docs-20261225T010000Z"
@@ -529,10 +530,11 @@ async def test_an_end_names_the_files_of_an_old_client_that_it_puts_aside():
     workspace.retire = MagicMock()
     kept = {**listed, "kept_in": f"~/{place}"}
     before = {**kept, "kept_in": "~/unsent-cloud-files/docs-20261224T010000Z"}
+    put_aside = {"listed_at": 5, "folders": [before, kept]}
     workspace.stale_rclone = (
         f"__SRW_RCLONE_UPLOADS_LOST__ {json.dumps(listed)}\n"
         f'__SRW_UNSENT__ {{"folder": "docs", "at": "{place}", "files": 1}}\n'
-        f"__SRW_PUT_ASIDE__ {json.dumps([before, kept])}\n"
+        f"__SRW_PUT_ASIDE__ {json.dumps(put_aside)}\n"
     )
     with patch.object(retirement, "_build_terminal_backend", return_value=workspace):
         proof = await retirement.retire_stateless_workspace_residents(
@@ -540,7 +542,7 @@ async def test_an_end_names_the_files_of_an_old_client_that_it_puts_aside():
         )
 
     assert proof.lost_uploads == (kept,)
-    assert proof.put_aside == (before, kept)
+    assert proof.put_aside == put_aside
     assert proof.uploaded_folders == ("project",)
 
 
@@ -1053,7 +1055,8 @@ def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
         "kept_in": f"~/unsent-cloud-files/{name}",
     }
     assert files_not_uploaded(said) == [kept]
-    assert read_put_aside(said) == (None if missing == "python3" else [kept])
+    listed = read_put_aside(said)
+    assert (listed and listed["folders"]) == (None if missing == "python3" else [kept])
     if missing == "python3":
         assert b"only here" in files.values() and len(files) == 4
     else:
@@ -1065,7 +1068,8 @@ def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
 
     # The next one says what is there, whoever moved it.
     said = clean_up()
-    assert (files_not_uploaded(said), read_put_aside(said)) == ([], [kept])
+    assert files_not_uploaded(said) == []
+    assert read_put_aside(said)["folders"] == [kept]
 
     # A Delete gives the files up with the rest of the home folder.
     before = unsent.aside(tmp_path)

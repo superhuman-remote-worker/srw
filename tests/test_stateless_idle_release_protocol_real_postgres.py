@@ -10,6 +10,7 @@ are patched exactly as End's own tests patch them, and nothing calls a quiesce.
 
 import asyncio
 import json
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
@@ -1201,6 +1202,11 @@ DELETED_WITH_FILES_PUT_ASIDE = {
 }
 
 
+def listed(*entries, at=None):
+    """What a look into the home folder found, now or ``at`` a time."""
+    return {"listed_at": at or time.time_ns(), "folders": list(entries)}
+
+
 async def ended_with_files_put_aside(database, actor, monkeypatch, *, permanent=False):
     """An End (or Delete) that put a folder's files aside, and was then refused
     because another folder still uploads. Second: what ends that wait."""
@@ -1337,7 +1343,7 @@ async def with_files_put_aside(database, actor, monkeypatch, where):
         monkeypatch.setattr(
             initial, "retirement_dependencies", lambda *_: case.dependencies
         )
-        assert await record_files_put_aside(database, case.thread_id, [PUT_ASIDE])
+        assert await record_files_put_aside(database, case.thread_id, listed(PUT_ASIDE))
         if where == "asleep":
             token = (await begin_idle(database, case))["terminal_token"]
             await stop_processes(database, case, token)
@@ -1420,7 +1426,7 @@ LATER = {**PUT_ASIDE, "kept_in": "~/unsent-cloud-files/old-20261225T020000Z"}
 GIVEN_UP = {"folder": "docs", "count": 1, "files": ["a.txt"]}
 
 
-def with_residents_that_say(monkeypatch, database=None, **said):
+def with_residents_that_say(monkeypatch, database=None, put_aside=None, **said):
     """The residents stage finds this; with ``database`` a report of the agent
     (``PUT_ASIDE``) lands while it runs."""
     residents = protocol.retire_stateless_workspace_residents
@@ -1428,10 +1434,11 @@ def with_residents_that_say(monkeypatch, database=None, **said):
     async def stage(thread, *, terminal_token, **_):
         if database is not None:
             assert await record_files_put_aside(
-                database, str(thread["id"]), [PUT_ASIDE]
+                database, str(thread["id"]), listed(PUT_ASIDE)
             )
         proof = await residents(thread, terminal_token=terminal_token)
-        return replace(proof, **said)
+        found = listed(*put_aside) if isinstance(put_aside, tuple) else put_aside
+        return replace(proof, put_aside=found, **said)
 
     monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", stage)
 
@@ -1492,16 +1499,55 @@ async def test_the_home_folder_says_what_is_put_aside(database, actor, monkeypat
         ([PUT_ASIDE, LATER], True),
         ([LATER], True),
     ):
-        assert await record_files_put_aside(database, case.thread_id, found) is news
+        answer = await record_files_put_aside(database, case.thread_id, listed(*found))
+        assert answer == (news, found)
         assert await lost_uploads(database, case) == (found or None)
-    assert await record_files_put_aside(database, str(uuid4()), [LATER]) is None
+    assert await record_files_put_aside(database, str(uuid4()), listed(LATER)) is None
     after = metadata(await database.get_thread(case.thread_id))
     assert after.pop("cloud_uploads_lost")["folders"] == [LATER]
     assert after == before
 
     # The person has taken them.
-    assert await record_files_put_aside(database, case.thread_id, []) is True
+    answer = await record_files_put_aside(database, case.thread_id, listed())
+    assert answer == (True, [])
     assert metadata(await database.get_thread(case.thread_id)) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newest", (False, True))
+async def test_an_older_list_of_the_home_folder_only_adds(
+    database, actor, monkeypatch, newest
+):
+    """They can arrive in any order, and only the newest shows what is gone."""
+    case = await running_session(database, actor, monkeypatch)
+    kept = {**GIVEN_UP, "kept_in": "~/unsent-cloud-files/docs-20261225T000000Z"}
+    known = [WAITS, kept]
+    assert await database.change_thread_cloud_uploads_lost(
+        case.thread_id, lambda *_: known
+    )
+    for found, mounted, now in (
+        # The folder waits again since those files were put aside.
+        (listed(kept, at=20), False, known),
+        (listed(at=10), True, known),
+        (listed(PUT_ASIDE, at=19), True, [*known, PUT_ASIDE]),
+        # No news, but it is the newest from now on.
+        (listed(kept, PUT_ASIDE, at=40), False, [*known, PUT_ASIDE]),
+        (listed(at=39), True, [*known, PUT_ASIDE]),
+        # It moved these files and could not look.
+        ({"folders": [LATER]}, True, [*known, PUT_ASIDE, LATER]),
+    ):
+        news = now != await lost_uploads(database, case)
+        answer = await record_files_put_aside(
+            database, case.thread_id, found, mounted=mounted
+        )
+        assert answer == (news, [entry for entry in now if entry is not WAITS])
+        assert await lost_uploads(database, case) == now
+    with_residents_that_say(monkeypatch, put_aside=listed(at=41 if newest else 39))
+
+    answer = await end_resume.end(case, database)
+
+    named = {} if newest else {"lost_uploads": [*known, PUT_ASIDE, LATER]}
+    assert answer == {"status": "ended", **named}
 
 
 @pytest.mark.asyncio
@@ -1512,7 +1558,7 @@ async def test_an_end_says_what_the_home_folder_has_now(
 ):
     """None: it could not look, so what is known stays."""
     case = await running_session(database, actor, monkeypatch)
-    assert await record_files_put_aside(database, case.thread_id, [PUT_ASIDE])
+    assert await record_files_put_aside(database, case.thread_id, listed(PUT_ASIDE))
     with_residents_that_say(monkeypatch, put_aside=found)
     kept = [PUT_ASIDE] if found is None else list(found)
 
@@ -1563,7 +1609,7 @@ async def test_a_delete_asks_for_files_that_wait_for_the_next_message(
     case = await running_session(database, actor, monkeypatch)
     if where == "asleep":
         assert await database.change_thread_cloud_uploads_lost(
-            case.thread_id, lambda _: [WAITS]
+            case.thread_id, lambda *_: [WAITS]
         )
         token = (await begin_idle(database, case))["terminal_token"]
         await stop_processes(database, case, token)
@@ -1603,7 +1649,7 @@ async def test_a_delete_asks_for_every_file_that_is_not_uploaded(
     uploads = {"folder": "photos", "count": 1, "files": ["b.jpg"]}
     stage = protocol.CloudUploadsUnfinished([uploads])
     stage.lost_uploads = (WAITS, PUT_ASIDE, lost)
-    stage.put_aside = (PUT_ASIDE,)
+    stage.put_aside = listed(PUT_ASIDE)
 
     async def refuses(*_, **__):
         raise stage
@@ -1641,7 +1687,7 @@ async def test_the_refusal_of_a_busy_session_names_the_files_of_a_delete(
     """The force that stops the turn removes them, too."""
     case = await running_session(database, actor, monkeypatch)
     assert await database.change_thread_cloud_uploads_lost(
-        case.thread_id, lambda _: [WAITS, GIVEN_UP]
+        case.thread_id, lambda *_: [WAITS, GIVEN_UP]
     )
     await queue_input_behind_the_release(database, case)
 
@@ -1689,15 +1735,17 @@ async def test_the_next_run_says_what_became_of_files_that_waited(
     aside."""
     case = await running_session(database, actor, monkeypatch)
     assert await database.change_thread_cloud_uploads_lost(
-        case.thread_id, lambda _: [WAITS]
+        case.thread_id, lambda *_: [WAITS]
     )
 
     if by == "attach":
         # The cloud is silent, and its client did not start.
-        report = partial(record_files_put_aside, database, case.thread_id, list(found))
-        assert await report(mounted=False) is bool(found)
+        report = partial(
+            record_files_put_aside, database, case.thread_id, listed(*found)
+        )
+        assert await report(mounted=False) == (bool(found), list(found))
         assert await lost_uploads(database, case) == (list(found) or [WAITS])
-        assert await report(mounted=True) is not bool(found)
+        assert await report(mounted=True) == (not found, list(found))
     else:
         with_residents_that_say(monkeypatch, put_aside=found)
         named = {"lost_uploads": list(found)} if found else {}

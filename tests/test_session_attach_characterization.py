@@ -920,6 +920,9 @@ PUT_ASIDE = [
         "kept_in": "~/unsent-cloud-files/docs-20261225T010000Z",
     }
 ]
+LISTED = {"listed_at": 7, "folders": PUT_ASIDE}
+#: What the orchestrator knows after the report: a list can only add to it.
+KNOWN = [{**PUT_ASIDE[0], "folder": "old"}, *PUT_ASIDE]
 
 
 def _told_of_files_put_aside(monkeypatch) -> list[dict]:
@@ -938,34 +941,39 @@ def _told_of_files_put_aside(monkeypatch) -> list[dict]:
 @pytest.mark.parametrize(
     ("found", "answer", "said"),
     (
-        # News: the page that is open hears of it, also that they are gone.
-        (PUT_ASIDE, True, True),
-        ([], True, True),
+        # News: the page that is open hears what is known now, also that they
+        # are gone.
+        (PUT_ASIDE, {"changed": True, "folders": KNOWN}, KNOWN),
+        ([], {"changed": True, "folders": []}, []),
         # The page has it from the thread.
-        (PUT_ASIDE, False, False),
-        ([], False, False),
+        (PUT_ASIDE, {"changed": False, "folders": KNOWN}, None),
+        ([], {"changed": False, "folders": []}, None),
         # Nobody keeps it: better said here than not at all.
-        (PUT_ASIDE, None, True),
-        (PUT_ASIDE, RuntimeError("down"), True),
-        ([], None, False),
+        (PUT_ASIDE, None, PUT_ASIDE),
+        (PUT_ASIDE, RuntimeError("down"), PUT_ASIDE),
+        # An older orchestrator, and nothing to keep.
+        ([], None, None),
     ),
 )
 async def test_what_the_home_folder_has_is_kept_and_said(
-    monkeypatch, found, answer, said
+    monkeypatch, caplog, found, answer, said
 ):
     client = _client()
     client.report_cloud_files_put_aside = AsyncMock(side_effect=[answer])
     monkeypatch.setattr(pa, "_orchestrator_client", client)
     _poll(monkeypatch, _workspace())
     told = _told_of_files_put_aside(monkeypatch)
-    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", found, raising=False)
+    listed = {"listed_at": 7, "folders": found}
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", listed, raising=False)
 
     await _exact_attach(monkeypatch)
     await asyncio.gather(*pa._session_attach._report_tasks)
 
-    report = {"folders": found, "mounted": True}
-    client.report_cloud_files_put_aside.assert_awaited_once_with(TA, **report)
-    assert told == ([report] if said else [])
+    client.report_cloud_files_put_aside.assert_awaited_once_with(
+        TA, put_aside=listed, mounted=True
+    )
+    assert told == ([] if said is None else [{"folders": said, "mounted": True}])
+    assert ("did not keep where the files" in caplog.text) is (said is PUT_ASIDE)
 
 
 @pytest.mark.asyncio
@@ -974,11 +982,13 @@ async def test_a_failed_attach_reports_what_the_home_folder_has(monkeypatch, fai
     """The files were moved whether or not it comes up. No page is told of a
     Session that is not there."""
     client = _client()
-    client.report_cloud_files_put_aside = AsyncMock(return_value=True)
+    client.report_cloud_files_put_aside = AsyncMock(
+        return_value={"changed": True, "folders": KNOWN}
+    )
     monkeypatch.setattr(pa, "_orchestrator_client", client)
     _poll(monkeypatch, _workspace())
     told = _told_of_files_put_aside(monkeypatch)
-    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", PUT_ASIDE, raising=False)
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", LISTED, raising=False)
     made = FakeSession.__init__
 
     def with_a_silent_cloud(self, *args, **kwargs):
@@ -1000,7 +1010,7 @@ async def test_a_failed_attach_reports_what_the_home_folder_has(monkeypatch, fai
     await asyncio.gather(*pa._session_attach._report_tasks)
 
     client.report_cloud_files_put_aside.assert_awaited_with(
-        TA, folders=PUT_ASIDE, mounted=False
+        TA, put_aside=LISTED, mounted=False
     )
     assert told == []
 
@@ -1012,13 +1022,13 @@ async def test_a_late_answer_is_not_said_in_the_next_session(monkeypatch):
 
     async def report(*_, **__):
         await answers.wait()
-        return True
+        return {"changed": True, "folders": KNOWN}
 
     client.report_cloud_files_put_aside = AsyncMock(side_effect=report)
     monkeypatch.setattr(pa, "_orchestrator_client", client)
     _poll(monkeypatch, _workspace())
     told = _told_of_files_put_aside(monkeypatch)
-    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", PUT_ASIDE, raising=False)
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", LISTED, raising=False)
     await _exact_attach(monkeypatch)
 
     monkeypatch.setattr(pa, "_session", object())

@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -28,9 +29,11 @@ import shared.runtime.services.cloud_mount as cloud_mount
 from orchestrator.services import stateless_session_retirement
 from shared.runtime.services.cloud_mount import RcloneMountManager
 from shared.runtime.services.cloud_mount.pending_uploads import (
+    LIST_PUT_ASIDE_SHELL,
     UPLOADS_LOST,
     CloudUploadsWaiting,
     folder_uploads,
+    read_put_aside,
     read_uploads,
 )
 from tests.cloud_mount import test_rclone_mount_manager as r
@@ -265,6 +268,14 @@ async def test_the_answer_of_an_end_says_where_the_files_are_now(folder, way):
     assert manager.lost_uploads == [entry]
 
 
+def said_by(manager) -> list[dict]:
+    """The folders of a list, which has the time of its look."""
+    listed = manager.put_aside
+    assert listed.keys() == {"listed_at", "folders"}
+    assert 0 <= time.time_ns() - listed["listed_at"] < 300 * 10**9
+    return listed["folders"]
+
+
 def in_the_home_folder(name: str, *files: str, count: int | None = 0) -> dict:
     """What a claim or an End says of one directory that is there."""
     return {
@@ -289,7 +300,8 @@ async def test_each_claim_and_end_says_what_the_home_folder_has(folder, way):
             assert manager.retire_unplanned_sync([]) is True
         return manager
 
-    assert (await look()).put_aside == []
+    first = await look()
+    assert said_by(first) == []
 
     # One that is not uploaded, one that is, and two whose record is no help.
     folder.base.mkdir()
@@ -303,20 +315,22 @@ async def test_each_claim_and_end_says_what_the_home_folder_has(folder, way):
 
     (name,) = aside(folder.home)
     kept = in_the_home_folder(name, "broken.txt", "none.txt", "sub/draft.odt")
-    assert manager.put_aside == [kept]
+    assert said_by(manager) == [kept]
     # The next one moved nothing, and says it again.
     again = await look()
-    assert (again.lost_uploads, again.put_aside) == ([], [kept])
+    assert (again.lost_uploads, said_by(again)) == ([], [kept])
+    looks = [look.put_aside["listed_at"] for look in (first, manager, again)]
+    assert looks == sorted(set(looks))
 
     # The person takes one file, and then the rest.
     place = folder.home / "unsent-cloud-files" / name
     (place / "none.txt").unlink()
-    assert (await look()).put_aside == [
+    assert said_by(await look()) == [
         in_the_home_folder(name, "broken.txt", "sub/draft.odt")
     ]
     for file in ("broken.txt", "sub/draft.odt"):
         (place / file).unlink()
-    assert (await look()).put_aside == []
+    assert said_by(await look()) == []
 
 
 @pytest.mark.asyncio
@@ -343,7 +357,7 @@ async def test_only_directories_that_were_put_aside_are_said(folder):
     manager = folder.manager(folder.claiming)
     assert manager.retire_unplanned_sync([]) is True
 
-    assert manager.put_aside == [
+    assert said_by(manager) == [
         in_the_home_folder("docs-20261225T010000Z-2", "a.txt"),
         in_the_home_folder("docs-20261225T020000Z", "a.txt"),
         {
@@ -356,6 +370,53 @@ async def test_only_directories_that_were_put_aside_are_said(folder):
             "docs-20261225T080000Z", *(f"{n:03}" for n in range(100)), count=120
         ),
     ]
+
+
+@pytest.mark.parametrize("files", (1, 64, 65, 66))
+def test_a_long_list_says_that_it_is_cut(folder, files):
+    """The newest directories have no file: they do not push the others out."""
+    root = folder.home / "unsent-cloud-files"
+    for number in range(files):
+        place = root / f"docs-20261224T{number:06}Z"
+        place.mkdir(parents=True)
+        (place / "a.txt").touch()
+    for number in range(70):
+        (root / f"docs-20261225T{number:06}Z").mkdir()
+
+    manager = folder.manager(folder.claiming)
+    assert manager.retire_unplanned_sync([]) is True
+
+    named = [
+        in_the_home_folder(f"docs-20261224T{number:06}Z", "a.txt")
+        for number in range(max(0, files - 64), files)
+    ]
+    others = {**in_the_home_folder("", count=None), "folder": "unsent-cloud-files"}
+    assert said_by(manager) == ([others] if files > 64 else []) + named
+
+
+@pytest.mark.parametrize("mode", (0o000, 0o100, 0o400))
+@pytest.mark.parametrize("what", ("home", "all", "one"))
+def test_what_cannot_be_read_is_not_gone(folder, what, mode):
+    root = folder.home / "unsent-cloud-files"
+    place = root / "docs-20261225T010000Z"
+    place.mkdir(parents=True)
+    (place / "a.txt").touch()
+    script = f"{LIST_PUT_ASIDE_SHELL}_srw_list_put_aside {root}"
+    closed = {"home": folder.home, "all": root, "one": place}[what]
+    closed.chmod(mode)
+    try:
+        said = read_put_aside(folder._run(script))
+    finally:
+        closed.chmod(0o700)
+
+    if (what, mode) in {("home", 0o100), ("one", 0o400)}:
+        expected = [in_the_home_folder(place.name, "a.txt")]
+    elif what == "one" or (what, mode) == ("all", 0o400):
+        # Its name can be read.
+        expected = [in_the_home_folder(place.name, count=None)]
+    else:
+        expected = None
+    assert (said and said["folders"]) == expected
 
 
 @pytest.mark.asyncio

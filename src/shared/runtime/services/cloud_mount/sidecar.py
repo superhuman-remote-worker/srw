@@ -303,8 +303,8 @@ class SidecarMountWatcher:
         #: The folders that have nothing left to upload.
         self.uploaded_folders: list[str] = []
         #: What the home folder has of a client that ran in the workspace
-        #: (``pending_uploads.put_aside_entries``). None: nobody looked.
-        self.put_aside: list[dict[str, Any]] | None = None
+        #: (``pending_uploads.put_aside_list``). None: nobody could look.
+        self.put_aside: dict[str, Any] | None = None
 
     # ------------------------------------------------------------- the reads
 
