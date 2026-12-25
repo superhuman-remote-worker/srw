@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from orchestrator.services import thread_retirement
 from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services.job_delete_check import vm_needs_an_update
 from orchestrator.services.vm_creation_retry import VMCreationRetryService
@@ -474,6 +475,53 @@ async def test_a_pinned_job_ends_in_every_state(db, monkeypatch, tmp_path, end, 
     assert await db.get_job(job.owner) is None
     assert not job.controller.disk_present and not job.controller.vm_present
     await only_its_own_disk_went(db, UUID(job.owner), job.identity["pvc_uid"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["first", "last"])
+@pytest.mark.parametrize("ended", ["by_this_delete", "by_a_cancel"])
+async def test_a_resume_while_a_job_that_slept_is_deleted_wins(
+    db, monkeypatch, tmp_path, ended, moment
+):
+    """The Delete ends the sleep and the Job, and only then takes the kept disk.
+    ``last``: when all that it goes by has been read."""
+    job = await job_while(db, monkeypatch, "asleep", pinned=True)
+    owner = UUID(job.owner)
+    if ended == "by_a_cancel":
+        assert (await job.ends("cancel", tmp_path))["status"] == "cancelled"
+        await job.goes_on()
+    on, name = (
+        (thread_retirement, "_release_job_vm")
+        if moment == "first"
+        else (job.controller, "capture_vm_teardown_identity")
+    )
+    go_on, resumes = getattr(on, name), []
+
+    async def after_a_resume(*args, **kwargs):
+        if not resumes and await job.status() == "cancelled":
+            text = {"queued_feedback": "one more page"}
+            resumes.append(await db.queue_job_for_resume(job.owner, text))
+        return await go_on(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(on, name, after_a_resume)
+        before = await _all_admissions(db, owner)
+        told = await job.click()
+
+    assert resumes == [True] and told[0] == 409, told
+    assert await job.status() == "paused"
+    context = await job.context()
+    assert context["queued_feedback"] == "one more page"
+    assert context["vm"]["rootdisk"] == "kept" and job.controller.disk_present
+    assert await _all_admissions(db, owner) == before
+
+    # Nothing is left in the way of a Delete that a person asks for after it.
+    for _ in range(3):
+        told = await job.click()
+        if told[0] == "deleted":
+            break
+        await job.goes_on(passes=3)
+    assert told == ("deleted", "") and not job.controller.disk_present
 
 
 @pytest.mark.asyncio
