@@ -47,7 +47,7 @@ function sessionState() {
     'workspaceUpgradeInProgress', 'continueAfterUpgrade', 'rewindInFlight', 'rewindOutcomeUnknown',
     'rewindPreviewLoading', 'rewindModeAvailable', 'summarizeAvailable', 'outboxStalled',
     'draftDefaultsLoading', 'reconnectGaveUp', 'endRetryAvailable', 'cloudFoldersAgentOutdated',
-    'cloudFoldersProtected', 'workspaceUpgradeFailed']) state[key] = signal(false);
+    'cloudFoldersProtected', 'workspaceUpgradeFailed', 'vmFilesNotSaved']) state[key] = signal(false);
   for (const key of ['turns', 'visibleTurns', 'pendingAttachments', 'pendingPermissions',
     'pendingQuestions', 'tasks',
     'outbox', 'draftDatasourceIds', 'runningTools', 'cloudFolderProblems',
@@ -1614,6 +1614,22 @@ describe('the header and the input', () => {
       expect(el.querySelector('app-badge[role="button"]')).toBeNull();
       // A session that exists keeps its status dot.
       expect(el.querySelector('.status-dot')).not.toBeNull();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it.each([true, false])('says on an ended session whether the files of its VM are gone (%s)', async (gone) => {
+    const chat = sessionState() as any;
+    chat.isConnected.set(false);
+    chat.connectionState.set('disconnected');
+    chat.threadStatus.set('ended');
+    chat.vmFilesNotSaved.set(gone);
+    const fixture = await mountChat(chat, api, false);
+    try {
+      const line = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="ended-vm-files-not-saved"]');
+      expect(line?.textContent?.trim()).toBe(gone ? 'sessions.vmFilesNotSaved' : undefined);
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();
