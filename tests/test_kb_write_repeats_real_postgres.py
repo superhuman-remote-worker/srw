@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -28,7 +29,9 @@ pytest.importorskip("testcontainers.postgres")
 from orchestrator.database.migrate import run_migrations  # noqa: E402
 from orchestrator.database.postgres import PostgresDB  # noqa: E402
 from orchestrator.services import kb_materialize as km  # noqa: E402
-from orchestrator.services.kb_reindex import KbRepoRef  # noqa: E402
+from orchestrator.services.kb_reindex import KbRepoRef, note_fields  # noqa: E402
+from shared.runtime.knowledge.gardener import parse_note_md  # noqa: E402
+from shared.runtime.knowledge.note_changes import NoteChange  # noqa: E402
 from tests._forge_fake import ForgeFake, blob_id  # noqa: E402
 
 PG_IMAGE = "pgvector/pgvector:pg15"
@@ -415,3 +418,246 @@ class TestARefusedTextCanBeSentAgain:
         first = await desk.ledger.begin_knowledge_materialization(**args)
         second = await desk.ledger.begin_knowledge_materialization(**args)
         assert first["attempt_claimed"] and not second["attempt_claimed"]
+
+
+# =============================================================================
+# Every writer leaves alone what it was not asked to change
+# =============================================================================
+
+#: A ticket as people and an outside application keep it.
+TICKET = """\
+---
+# kept by the planner
+id: shopping-list
+title: Shopping   # shown on the board
+type: issue
+status: proposal
+priority: P2
+time: 18:30
+code: 007
+person: "anna"
+tags:
+  - Party  # first
+  - garden
+aliases: [ list,shop ]
+updated: 2026-12-01
+author: the-first-agent
+x-planner:
+    color: "#ff0000"
+---
+
+- [ ] Milk
+- [ ] Bread
+"""
+
+
+def rendered_by_an_older_agent(text: str, **change) -> str:
+    """What an agent image from before 2026-12-25 sends for a change: the whole
+    file, written anew from the row the index made of it."""
+    from agent.tools.knowledge.knowledge_tools import _render_note_md
+
+    row = note_fields(PATH, *parse_note_md(text))
+    body = parse_note_md(text)[1]
+    append = change.pop("append", None)
+    note = {
+        "id": SLUG,
+        "type": row["note_type"],
+        "title": row["title"],
+        "content": body.rstrip("\n") + (f"\n\n{append}" if append else ""),
+        "tags": row["tags"],
+        "status": row["status"],
+        "priority": row["priority"],
+        "created": "2026-12-25T00:00:00+00:00",
+        "modified": "2026-12-25T00:00:00+00:00",
+        "author": "the-second-agent",
+        "job": "j-2",
+        "branch": "main",
+    }
+    return _render_note_md({**note, **change})
+
+
+def changed_lines(before: str, after: str) -> tuple[list[str], list[str]]:
+    old, new = before.splitlines(), after.splitlines()
+    return [x for x in old if x not in new], [x for x in new if x not in old]
+
+
+@pytest.fixture
+def today():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+class TestEveryWriterLeavesTheRestAlone:
+    @pytest.mark.asyncio
+    async def test_a_status_from_the_cockpit_or_a_closed_ticket(self, desk, today):
+        desk.outside(TICKET)
+        result = await km.materialize_knowledge_metadata_update(
+            postgres_db=desk.ledger,
+            gitea_client=desk.forge,
+            project_id=desk.project,
+            slug=SLUG,
+            status="resolved",
+        )
+        assert result["status"] == "committed"
+        assert "content" not in result
+        assert result["replaced_blob_sha"] == blob_id(TICKET)
+        assert result["blob_sha"] == blob_id(desk.text())
+        assert result["canonical_properties"]["person"] == "anna"
+        assert changed_lines(TICKET, desk.text()) == (
+            ["status: proposal", "updated: 2026-12-01"],
+            ["status: resolved", f"updated: {today}"],
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_tag_from_the_cockpit(self, desk, today):
+        """Until 2026-12-25 this wrote ``time: 1110`` and dropped comments."""
+        desk.outside(TICKET)
+        result = await km.materialize_knowledge_metadata_update(
+            postgres_db=desk.ledger,
+            gitea_client=desk.forge,
+            project_id=desk.project,
+            slug=SLUG,
+            add_tags=["New"],
+            remove_tags=["garden"],
+        )
+        assert result["canonical_tags"] == ["party", "new"]
+        assert "blob_sha" not in result  # tags are part of the embedded text
+        assert changed_lines(TICKET, desk.text()) == (
+            ["  - garden", "updated: 2026-12-01"],
+            ["  - new", f"updated: {today}"],
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_agents_change(self, desk, today):
+        desk.outside(TICKET)
+        result = await km.materialize_knowledge_change(
+            postgres_db=desk.ledger,
+            gitea_client=desk.forge,
+            project_id=desk.project,
+            slug=SLUG,
+            change=NoteChange(append="- [ ] Apples", fields={"due": "2027-06-12"}),
+        )
+        assert result["version"] == blob_id(desk.text())
+        assert changed_lines(TICKET, desk.text()) == (
+            ["updated: 2026-12-01"],
+            [f"updated: {today}", "due: 2027-06-12", "- [ ] Apples"],
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("change", "gone", "new"),
+        [
+            ({"append": "- [ ] Apples"}, [], ["- [ ] Apples"]),
+            ({"status": "resolved"}, ["status: proposal"], ["status: resolved"]),
+            ({"priority": 0}, ["priority: P2"], ["priority: high"]),
+            ({"tags": ["party", "garden", "new"]}, [], ["  - new"]),
+        ],
+    )
+    async def test_an_older_agents_whole_file(self, desk, today, change, gone, new):
+        """It knows neither ``person`` nor ``proposal``, and says ``active``."""
+        desk.outside(TICKET)
+        result = await desk.write(
+            rendered_by_an_older_agent(TICKET, **change),
+            mode="update",
+            expected_blob_sha=blob_id(TICKET),
+        )
+        assert result["status"] == "committed"
+        before, after = changed_lines(TICKET, desk.text())
+        assert sorted(before) == sorted([*gone, "updated: 2026-12-01"])
+        assert sorted(after) == sorted([*new, f"updated: {today}"])
+
+    @pytest.mark.asyncio
+    async def test_an_older_agents_file_that_changes_nothing(self, desk):
+        desk.outside(TICKET)
+        result = await desk.write(rendered_by_an_older_agent(TICKET), mode="update")
+        assert (result["status"], result["reason"]) == ("skipped", "unchanged")
+        assert desk.text() == TICKET
+
+    @pytest.mark.asyncio
+    async def test_a_note_without_an_id_line_can_be_changed(self, desk):
+        """Most notes people write by hand; before, this was refused."""
+        desk.outside("---\ntags: [a]\n---\n# Shopping\n")
+        result = await km.materialize_knowledge_metadata_update(
+            postgres_db=desk.ledger,
+            gitea_client=desk.forge,
+            project_id=desk.project,
+            slug=SLUG,
+            add_tags=["b"],
+        )
+        assert result["canonical_tags"] == ["a", "b"]
+        assert desk.text() == "---\ntags: [a, b]\n---\n# Shopping\n"
+
+    @pytest.mark.asyncio
+    async def test_a_header_that_cannot_be_changed_is_left_as_it_is(self, desk):
+        broken = "---\nid: shopping-list\nstatus: a\nstatus: b\n---\nx\n"
+        desk.outside(broken)
+        result = await km.materialize_knowledge_metadata_update(
+            postgres_db=desk.ledger,
+            gitea_client=desk.forge,
+            project_id=desk.project,
+            slug=SLUG,
+            status="resolved",
+        )
+        assert result["reason"] == "malformed-frontmatter"
+        assert result["retry_state"] == "permanent"
+        assert desk.text() == broken
+
+
+class TestSmallChangesMeetTheNewestText:
+    async def _add(self, desk, line, **kw):
+        return await km.materialize_knowledge_change(
+            postgres_db=desk.ledger,
+            gitea_client=desk.forge,
+            project_id=desk.project,
+            slug=SLUG,
+            change=NoteChange(append=line),
+            **kw,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_line_added_while_somebody_else_writes_keeps_both(self, desk):
+        desk.outside(V1)
+        desk.forge.before_commit = lambda: desk.outside(V3)
+        assert (await self._add(desk, "Pears"))["status"] == "committed"
+        assert desk.text() == V3 + "\nPears\n"
+
+    @pytest.mark.asyncio
+    async def test_a_line_is_added_once_although_the_answer_got_lost(self, desk):
+        desk.outside(V1)
+        desk.forge.script("lose_answer")
+        assert (await self._add(desk, "Pears"))["status"] == "committed"
+        assert desk.text().count("Pears") == 1
+
+    @pytest.mark.asyncio
+    async def test_a_stuck_line_is_not_added_to_a_text_that_moved_on(self, desk):
+        desk.outside(V1)
+        desk.forge.script(*["collide"] * 5)
+        assert (await self._add(desk, "Pears"))["retry_state"] == "retryable"
+        desk.outside(V3)
+        assert [r["reason"] for r in await desk.sweep()] == ["precondition-failed"]
+        assert desk.text() == V3
+
+    @pytest.mark.asyncio
+    async def test_a_new_text_over_a_changed_note_is_refused(self, desk):
+        desk.outside(V3)
+        result = await km.materialize_knowledge_change(
+            postgres_db=desk.ledger,
+            gitea_client=desk.forge,
+            project_id=desk.project,
+            slug=SLUG,
+            change=NoteChange(content="All new."),
+            expected_blob_sha=blob_id(V1),
+        )
+        assert (result["reason"], result["retry_state"]) == (
+            "precondition-failed",
+            "permanent",
+        )
+        assert desk.text() == V3
+
+    @pytest.mark.asyncio
+    async def test_a_change_to_a_note_that_is_gone(self, desk):
+        result = await self._add(desk, "Pears")
+        assert (result["reason"], result["retry_state"]) == (
+            "canonical-file-missing",
+            "permanent",
+        )
+        assert desk.text() is None

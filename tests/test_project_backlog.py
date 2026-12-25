@@ -3,9 +3,12 @@ knowledge-base/knowledge/superpowers/specs/2026-07-26-project-backlog-pipeline-d
 """
 
 import uuid
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from tests._kb_vault import capture_vault
 
 from orchestrator.routers.project_loops import ProjectLoopsDependencies
 from orchestrator.services.project_loop_spawn import (
@@ -62,6 +65,7 @@ def _make_tools(ctx):
     with patch("agent.tools.knowledge.knowledge_tools.asyncio") as mock_asyncio:
         mock_asyncio.get_running_loop.side_effect = RuntimeError("no loop")
         tools = create_kb_tools(ctx)
+    _CONTEXTS.append(ctx)
     return {t.name: t for t in tools}
 
 
@@ -75,30 +79,31 @@ def _capture_materialize():
     """
     rendered: dict = {}
 
-    def _fake(
-        project_id,
-        slug,
-        content,
-        job_id,
-        retrieval_messages=None,
-        expected_blob_sha=None,
-        mode=None,
-    ):
-        rendered[slug] = content
-        return {"status": "committed", "path": f"knowledge/{slug}.md"}
+    @contextmanager
+    def _patched():
+        with capture_vault(_indexed_ticket) as calls:
+            yield
+            rendered.update({call["slug"]: call["content"] for call in calls})
 
-    patcher = patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file", side_effect=_fake
-    )
-    return patcher, rendered
+    return _patched(), rendered
+
+
+# The contexts tools were made for; the last one's index has the ticket.
+_CONTEXTS: list = []
+
+
+def _indexed_ticket(_slug):
+    return _CONTEXTS[-1].knowledge_store.get_note_by_slug.return_value
 
 
 @pytest.fixture(autouse=True)
 def _no_materialization_http():
     """Keep these tests off the network — kb_write/kb_update POST now."""
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
-        return_value={"status": "committed", "path": "knowledge/test.md"},
+    done = {"status": "committed", "path": "knowledge/test.md"}
+    module = "agent.tools.knowledge.knowledge_tools"
+    with (
+        patch(f"{module}._post_vault_file", return_value=done),
+        patch(f"{module}._post_vault_change", return_value=done),
     ):
         yield
 
@@ -325,14 +330,10 @@ class TestKbUpdatePriorityPreservation:
 
 
 class TestKbUpdatePriorityPreservationWithNeo4j:
-    """The kg-enabled path must also preserve priority on omission. Neo4j
-    itself has no priority property (Tasks 1-2 only added it to the pgvector
-    row), so pgvector via ks.get_note_by_slug is the only place the prior
-    value can come from — without this lookback, any kb_update that omits
-    priority on a Neo4j-backed ticket would reset it to normal.
-    """
+    """With a graph it is the same: the change goes to the file, which has the
+    priority. The graph has none."""
 
-    def test_omitted_priority_preserves_existing_high_via_pgvector_lookback(self):
+    def test_omitted_priority_preserves_existing_high(self):
         ctx = _kb_context_with_kg()
         ctx.knowledge_graph.update_note.return_value = True
         ctx.knowledge_graph.read_note.return_value = {
@@ -342,34 +343,16 @@ class TestKbUpdatePriorityPreservationWithNeo4j:
             "status": "active",
         }
         ctx.knowledge_store.get_note_by_slug = AsyncMock(
-            return_value={"priority": 0}  # pgvector's last-known value: high
+            return_value=_existing_ticket(priority=0)
         )
         tools = _make_tools(ctx)
         patcher, rendered = _capture_materialize()
         with patcher:
-            tools["kb_update"].invoke({"note": "add-dark-mode", "status": "resolved"})
-        assert "priority: high" in rendered["add-dark-mode"]
+            tools["kb_update"].invoke({"note": "n1", "status": "resolved"})
+        assert "priority: high" in rendered["n1"]
 
-    def test_lookback_failure_rejects_before_canonical_mutation(self):
-        """Fix round 1, Finding 1 repro: kg-enabled, get_note_by_slug raises,
-        existing ticket is priority=high, kb_update omits priority.
-
-        Before the fix this seeded DEFAULT_PRIORITY_RANK (normal) ahead of
-        the lookback and the except swallowed the raise, so ks.upsert_note
-        was called with priority=1 and the rewritten OKF file claimed
-        "priority: normal" -- silently clobbering "high". A failed lookback
-        must instead leave priority as None (the "unknown, don't touch"
-        sentinel COALESCE'd against the real row in knowledge_store.py), so
-        neither the DB row nor the frontmatter ever assert a guessed value.
-        """
+    def test_an_index_that_fails_is_reported_and_nothing_is_written(self):
         ctx = _kb_context_with_kg()
-        ctx.knowledge_graph.update_note.return_value = True
-        ctx.knowledge_graph.read_note.return_value = {
-            "type": "feature",
-            "title": "Add dark mode",
-            "content": "body",
-            "status": "active",
-        }
         ctx.knowledge_store.get_note_by_slug = AsyncMock(
             side_effect=Exception("pgvector hiccup")
         )
@@ -379,28 +362,9 @@ class TestKbUpdatePriorityPreservationWithNeo4j:
             result = tools["kb_update"].invoke(
                 {"note": "add-dark-mode", "status": "resolved"}
             )
-
-        assert result.startswith("Error: could not read")
+        assert result == "Error updating note: pgvector hiccup"
         assert rendered == {}
         ctx.knowledge_graph.update_note.assert_not_called()
-
-    def test_lookback_failure_is_returned_not_swallowed(self):
-        ctx = _kb_context_with_kg()
-        ctx.knowledge_graph.update_note.return_value = True
-        ctx.knowledge_graph.read_note.return_value = {
-            "type": "feature",
-            "title": "Add dark mode",
-            "content": "body",
-            "status": "active",
-        }
-        ctx.knowledge_store.get_note_by_slug = AsyncMock(
-            side_effect=Exception("pgvector hiccup")
-        )
-        tools = _make_tools(ctx)
-        result = tools["kb_update"].invoke(
-            {"note": "add-dark-mode", "status": "resolved"}
-        )
-        assert "READY/priority state" in result
 
 
 class TestKbListPriorityDisplay:

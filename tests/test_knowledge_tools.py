@@ -18,12 +18,14 @@ Covers section 13 of persistent_agent_tests.md:
 
 import os
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 
+from shared.runtime.knowledge.note_header import parse_note
 from agent.tools.knowledge.knowledge_tools import (
     KNOWLEDGE_TOOLS_METADATA,
     _post_vault_file,
@@ -35,6 +37,7 @@ from shared.runtime.services.knowledge_related import (
     RelatedNotes,
 )
 from tests._kb_context import KbMockContext
+from tests._kb_vault import capture_vault
 
 
 # =============================================================================
@@ -57,10 +60,20 @@ def _make_context(project_id=None, project_ids=None, job_id=None):
 def _make_tools(context=None):
     """Create kb tools with mocked context, patching asyncio loop."""
     ctx = context or _make_context()
+    _LAST_CONTEXT.append(ctx)
     with patch("agent.tools.knowledge.knowledge_tools.asyncio") as mock_asyncio:
         mock_asyncio.get_running_loop.side_effect = RuntimeError("no loop")
         tools = create_kb_tools(ctx)
     return tools, ctx
+
+
+# The contexts tools were made for; the last one's index knows the note a
+# captured change is about.
+_LAST_CONTEXT: list = []
+
+
+def _indexed_note(_slug):
+    return _LAST_CONTEXT[-1].knowledge_store.get_note_by_slug.return_value
 
 
 def _get_tool(tools, name):
@@ -74,6 +87,13 @@ def _get_tool(tools, name):
 def _invoke(tool_func, args):
     """Invoke a langchain tool with args dict."""
     return tool_func.invoke(args)
+
+
+def _read_and_update(tools, args):
+    """``kb_update`` after ``kb_read``, which a new ``content`` needs."""
+    read = _invoke(_get_tool(tools, "kb_read"), {"note": args["note"]})
+    assert not read.startswith("Error"), read
+    return _invoke(_get_tool(tools, "kb_update"), args)
 
 
 def _invoke_unvalidated(tool_func, **kwargs):
@@ -111,9 +131,15 @@ def _no_materialization_http():
     the call patch over this with ``_capture_materialize``; ``TestPostVaultFile``
     holds its own module-level reference and is unaffected.
     """
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
-        return_value={"status": "committed", "path": "knowledge/test.md"},
+    done = {"status": "committed", "path": "knowledge/test.md"}
+    with (
+        patch(
+            "agent.tools.knowledge.knowledge_tools._post_vault_file", return_value=done
+        ),
+        patch(
+            "agent.tools.knowledge.knowledge_tools._post_vault_change",
+            return_value=done,
+        ),
     ):
         yield
 
@@ -122,40 +148,18 @@ def _capture_materialize(result=None):
     """Patch the server-side materialisation seam and record what it was sent.
 
     Returns ``(patcher, calls)``; use ``with patcher:`` around the invocation.
-    ``calls`` collects one ``{project_id, slug, content, job_id,
-    retrieval_messages}`` dict per POST, which is the whole payload the
-    orchestrator endpoint receives. Patching here rather than at ``httpx``
-    keeps every tool test off the network while still asserting the exact
-    request.
+    ``calls`` collects one dict per write (``tests._kb_vault``); its ``content``
+    is the note's whole file afterwards, also when the tool sent a change.
     """
     calls: list = []
 
-    def _fake(
-        project_id,
-        slug,
-        content,
-        job_id,
-        retrieval_messages=None,
-        expected_blob_sha=None,
-        mode=None,
-    ):
-        calls.append(
-            {
-                "project_id": project_id,
-                "slug": slug,
-                "content": content,
-                "job_id": job_id,
-                "retrieval_messages": retrieval_messages,
-                "expected_blob_sha": expected_blob_sha,
-                "mode": mode,
-            }
-        )
-        return dict(result or {"status": "committed", "path": f"knowledge/{slug}.md"})
+    @contextmanager
+    def _patched():
+        with capture_vault(_indexed_note, result) as made:
+            yield
+            calls.extend(made)
 
-    patcher = patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file", side_effect=_fake
-    )
-    return patcher, calls
+    return _patched(), calls
 
 
 def _fake_http(status_code=200, body=None, raises=None):
@@ -435,14 +439,7 @@ class TestKbUpdate:
         ctx.knowledge_graph.update_note.return_value = True
         ctx.knowledge_graph.read_note.return_value = {"title": "T", "content": "x"}
 
-        with patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {
-                    "note": "n1",
-                    "content": "new body",
-                },
-            )
+        _read_and_update(tools, {"note": "n1", "content": "new body"})
         ctx.knowledge_graph.update_note.assert_called_once()
 
     def test_error_when_note_not_found(self):
@@ -461,16 +458,15 @@ class TestKbUpdate:
         ctx.knowledge_graph.update_note.return_value = True
         ctx.knowledge_graph.read_note.return_value = {"title": "T", "content": "x"}
 
-        with patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            result = _invoke(
-                _get_tool(tools, "kb_update"),
-                {
-                    "note": "n1",
-                    "content": "new",
-                    "status": "resolved",
-                    "add_tags": ["a", "b"],
-                },
-            )
+        result = _read_and_update(
+            tools,
+            {
+                "note": "n1",
+                "content": "new",
+                "status": "resolved",
+                "add_tags": ["a", "b"],
+            },
+        )
         assert "content replaced" in result
         assert "status → resolved" in result
         # The resulting list, not a count: with remove_tags/set_tags in play a
@@ -611,24 +607,58 @@ class TestKbRead:
         assert "From the vault" in result and "not found" not in result
         ctx.knowledge_store.get_note_by_slug.assert_called_once()
 
-    def test_read_does_not_touch_store_when_graph_has_the_note(self):
+    def test_the_index_is_read_first_and_the_graph_adds_the_links(self):
+        """The graph keeps an agent's old text when somebody else changed the
+        note since; an agent that read it there would write that text back."""
         tools, ctx = _make_tools()
         ctx.knowledge_graph.read_note.return_value = {
             "id": "g",
             "title": "Graph",
             "type": "learning",
             "status": "active",
-            "content": "c",
-            "relationships": [],
+            "content": "the text from before",
+            "relationships": [{"type": "SUPPORTS", "target": "b", "target_title": "B"}],
             "incoming_relationships": [],
         }
-        _invoke(_get_tool(tools, "kb_read"), {"note": "g"})
-        ctx.knowledge_store.get_note_by_slug.assert_not_called()
+        ctx.knowledge_store.get_note_by_slug.return_value = _existing_note(
+            note_id="g", content="the text of the file"
+        )
+        out = _invoke(_get_tool(tools, "kb_read"), {"note": "g"})
+        assert "the text of the file" in out
+        assert "the text from before" not in out
+        assert "**SUPPORTS**" in out
 
+    def test_a_graph_that_is_down_costs_only_the_links(self):
+        tools, ctx = _make_tools()
+        ctx.knowledge_graph.read_note.side_effect = RuntimeError("neo4j down")
+        ctx.knowledge_store.get_note_by_slug.return_value = _existing_note(
+            content="the text"
+        )
+        assert "the text" in _invoke(_get_tool(tools, "kb_read"), {"note": "n1"})
 
-# =============================================================================
-# 13.6b: _index_readiness_notice — wedged vs rebuilding (WP4, decision H4)
-# =============================================================================
+    def test_a_notes_own_fields_are_shown(self):
+        tools, ctx = _make_tools()
+        ctx.knowledge_graph.read_note.return_value = None
+        ctx.knowledge_store.get_note_by_slug.return_value = _existing_note(
+            properties={
+                "id": "n1",
+                "type": "decision",
+                "status": "proposal",
+                "tags": ["a"],
+                "confidence": "high",
+                "job": "j-1",
+                "due": "2027-06-12",
+                "aliases": ["en eins"],
+                "x-planner": {"color": "red"},
+                "long": "x" * 500,
+            },
+        )
+        out = _invoke(_get_tool(tools, "kb_read"), {"note": "n1"})
+        (line,) = [x for x in out.splitlines() if x.startswith("**Other fields:**")]
+        assert line == (
+            '**Other fields:** aliases: ["en eins"]; due: 2027-06-12; '
+            f'x-planner: {{"color": "red"}}; long: {"x" * 200}…; status: proposal'
+        )
 
 
 class TestReadinessNotice:
@@ -812,7 +842,7 @@ class TestKbList:
         pid1, pid2 = str(uuid.uuid4()), str(uuid.uuid4())
         ctx = _make_context(project_ids=[pid1, pid2])
         tools, _ = _make_tools(ctx)
-        ctx.knowledge_graph.list_notes.side_effect = [
+        ctx.knowledge_store.list_notes.side_effect = [
             [{"id": "n1", "title": "A", "type": "decision", "status": "active"}],
             [{"id": "n2", "title": "B", "type": "learning", "status": "active"}],
         ]
@@ -871,7 +901,7 @@ class TestKbList:
 
     def test_formats_with_status_icon(self):
         tools, ctx = _make_tools()
-        ctx.knowledge_graph.list_notes.return_value = [
+        ctx.knowledge_store.list_notes.return_value = [
             {
                 "id": "n1",
                 "title": "Active",
@@ -1044,7 +1074,7 @@ class TestKbGrep:
 class TestKbListVocabulary:
     def test_unfiltered_list_prefixes_tag_vocabulary(self):
         tools, ctx = _make_tools()
-        ctx.knowledge_graph.list_notes.return_value = [
+        ctx.knowledge_store.list_notes.return_value = [
             {"id": "n1", "title": "T", "type": "decision", "status": "active"}
         ]
         ctx.knowledge_store.tag_vocabulary = AsyncMock(
@@ -1052,6 +1082,18 @@ class TestKbListVocabulary:
         )
         out = _invoke(_get_tool(tools, "kb_list"), {})
         assert "**Tags:** web (12), sales (7)" in out
+
+    def test_a_list_can_be_filtered_by_own_fields(self):
+        tools, ctx = _make_tools()
+        ctx.knowledge_store.list_notes.return_value = []
+        out = _invoke(
+            _get_tool(tools, "kb_list"), {"properties": {"due": "2027-06-12"}}
+        )
+        assert "due=2027-06-12" in out
+        filters = ctx.knowledge_store.list_notes.await_args.kwargs
+        assert filters["properties"] == {"due": "2027-06-12"}
+        # The graph does not know them, so it is no stand-in here.
+        ctx.knowledge_graph.list_notes.assert_not_called()
 
     def test_filtered_list_has_no_vocabulary(self):
         tools, ctx = _make_tools()
@@ -2586,15 +2628,19 @@ def materializer():
     orchestrator commits the note and indexes it inline before answering, so
     its result dict is where ``indexed`` / ``index_reason`` come from.
     """
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._materialize_note",
+    materialize = MagicMock(
         return_value={
             "status": "committed",
             "canonical_state": "canonical",
             "indexed": True,
             "index_reason": None,
-        },
-    ) as materialize:
+        }
+    )
+    module = "agent.tools.knowledge.knowledge_tools"
+    with (
+        patch(f"{module}._materialize_note", materialize),
+        patch(f"{module}._post_vault_change", materialize),
+    ):
         yield materialize
 
 
@@ -2679,7 +2725,7 @@ def kb_update_tools(ks, materializer):
 
 @pytest.fixture
 def kb_update_tools_kgless(ks, materializer):
-    """The same, on the store-only tier (``_update_existing_kgless``)."""
+    """The same, on the store-only tier."""
     ctx = _make_context()
     ctx.knowledge_graph = None
     ctx.knowledge_store = ks
@@ -2734,9 +2780,8 @@ class TestKbRedactionMarkerGuard:
         )
         ctx.knowledge_graph.update_note.return_value = True
         tools, _ = _make_tools(ctx)
-        kb_update = _get_tool(tools, "kb_update")
-        result = _invoke(
-            kb_update,
+        result = _read_and_update(
+            tools,
             {
                 "note": "an-existing-note",
                 "content": 'The redactor prints "[REDACTED]" — see OC-05.',
@@ -2808,61 +2853,6 @@ class TestKbUpdateDoesNotWriteTheRow:
         )
         assert result.startswith("Updated **")
         assert "indexed=deferred:reindex-running" in result
-
-
-class TestKbUpdateForwardsRetrievalMessages:
-    """The markdown has nowhere to put retrieval messages, so they ride the
-    POST. kb_update rewrites the whole note; the row write that used to carry
-    them is gone, so without forwarding them here the endpoint sees nothing.
-
-    Asserted at the ``_post_vault_file`` seam — the actual request body —
-    rather than at ``_materialize_note``'s arguments."""
-
-    def _update(self, existing):
-        ctx = _make_git_context()
-        ctx.knowledge_graph.read_note.return_value = existing
-        ctx.knowledge_graph.update_note.return_value = True
-        tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
-        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "more text"},
-            )
-        return calls
-
-    def test_the_existing_notes_messages_reach_the_endpoint(self):
-        calls = self._update(_graph_existing())
-        assert calls[0]["retrieval_messages"] == ["why did we pick JWT?"]
-
-    def test_a_note_without_messages_forwards_the_leave_alone_sentinel(self):
-        # None, not [] — the better-typed way to say "no opinion", the
-        # endpoint reading it as "leave the stored value alone". Note what
-        # this does NOT prove: `existing.get(...) or []` would still not blank
-        # an earlier write's messages, because `_post_vault_file` drops an
-        # empty list from the payload exactly as it drops None. That guard is
-        # where the protection lives — see
-        # test_omits_retrieval_messages_entirely_when_there_are_none.
-        calls = self._update(_graph_existing(retrieval_messages=None))
-        assert calls[0]["retrieval_messages"] is None
-
-    def test_storeonly_path_forwards_the_leave_alone_sentinel(self):
-        # get_note_by_slug does not read the column, so this tier has no
-        # messages of its own to forward. None is what preserves them.
-        ctx = _make_gitless_context()
-        ctx.knowledge_graph = None
-        ctx.knowledge_store.get_note_by_slug = AsyncMock(
-            return_value=_existing_note(note_id="an-existing-note")
-        )
-        ctx.knowledge_store.upsert_note = AsyncMock(return_value=uuid.uuid4())
-        tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
-        with patcher:
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "x"},
-            )
-        assert calls[0]["retrieval_messages"] is None
 
 
 class TestRetireDenied:
@@ -3079,70 +3069,89 @@ class TestKbDelete:
         assert "since you read it" in result
 
 
-class TestKbUpdateForwardsCompareAndSwapToken:
-    """kb_gardening G3: every rewrite carries the blob SHA the row was indexed
-    from, so the endpoint can refuse a write that would overwrite a
-    concurrent edit — or re-create a note that was removed."""
+class TestOnlyANewTextNeedsTheVersionThatWasRead:
+    """A change meets the newest text, so nobody else's edit is lost. A whole
+    new text would overwrite it, so it goes with the version its author read:
+    not the one the index holds when it is written (§2, item 1)."""
 
-    def test_storeonly_path_sends_the_rows_blob_sha(self):
-        ctx = _make_gitless_context()
-        ctx.knowledge_graph = None
-        ctx.knowledge_store.get_note_by_slug = AsyncMock(
-            return_value=_existing_note(note_id="an-existing-note", blob_sha="a" * 40)
+    def _setup(self, *, blob_sha="a" * 40, graph=False, result=None):
+        ctx = _make_context()
+        if not graph:
+            ctx.knowledge_graph = None
+        ctx.knowledge_store.get_note_by_slug.return_value = _existing_note(
+            blob_sha=blob_sha
         )
-        ctx.knowledge_store.upsert_note = AsyncMock(return_value=uuid.uuid4())
         tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
-        with patcher:
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "x"},
-            )
-        assert calls[0]["expected_blob_sha"] == "a" * 40
+        patcher, calls = _capture_materialize(result)
 
-    def test_storeonly_path_writes_unconditionally_while_the_index_is_deferred(self):
-        # blob_sha is NULL until the inline index (or the sweep) stamps it;
-        # a rewrite then has no token to send and stays last-writer-wins.
-        ctx = _make_gitless_context()
-        ctx.knowledge_graph = None
-        ctx.knowledge_store.get_note_by_slug = AsyncMock(
-            return_value=_existing_note(note_id="an-existing-note", blob_sha=None)
-        )
-        ctx.knowledge_store.upsert_note = AsyncMock(return_value=uuid.uuid4())
-        tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
-        with patcher:
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "x"},
+        def index_now_holds(version):
+            ctx.knowledge_store.get_note_by_slug.return_value = _existing_note(
+                blob_sha=version
             )
+
+        def run(tool, **args):
+            return _invoke(_get_tool(tools, tool), {"note": "n1", **args})
+
+        return patcher, calls, index_now_holds, run
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"append": "x"},
+            {"status": "resolved"},
+            {"add_tags": ["a"]},
+            {"properties": {"due": "2027-06-12"}},
+        ],
+    )
+    def test_a_change_names_no_version_and_needs_no_reading(self, change):
+        patcher, calls, _, run = self._setup()
+        with patcher:
+            assert run("kb_update", **change).startswith("Updated **")
         assert calls[0]["expected_blob_sha"] is None
 
-    def test_graph_path_reads_the_token_from_the_row(self):
-        ctx = _make_git_context()
-        ctx.knowledge_graph.read_note.return_value = _graph_existing()
-        ctx.knowledge_graph.update_note.return_value = True
-        ctx.knowledge_store.get_note_by_slug = AsyncMock(
-            return_value=_existing_note(note_id="an-existing-note", blob_sha="b" * 40)
-        )
-        tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
+    def test_a_new_text_for_a_note_nobody_read_is_refused(self):
+        patcher, calls, _, run = self._setup()
         with patcher:
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "more text"},
-            )
-        assert calls[0]["expected_blob_sha"] == "b" * 40
+            result = run("kb_update", content="all new")
+            assert calls == []
+        assert result.startswith("Error: nothing was changed.")
+        assert 'kb_read(note="project:n1")' in result
 
-    def test_precondition_failure_tells_the_agent_to_re_read(self):
-        ctx = _make_gitless_context()
-        ctx.knowledge_graph = None
-        ctx.knowledge_store.get_note_by_slug = AsyncMock(
-            return_value=_existing_note(note_id="an-existing-note", blob_sha="a" * 40)
-        )
-        tools, _ = _make_tools(ctx)
-        patcher, _calls = _capture_materialize(
-            {
+    @pytest.mark.parametrize("graph", [False, True])
+    def test_it_goes_with_the_version_that_was_read(self, graph):
+        patcher, calls, index_now_holds, run = self._setup(graph=graph)
+        with patcher:
+            run("kb_read")
+            index_now_holds("b" * 40)  # somebody else wrote meanwhile
+            run("kb_update", content="all new")
+        assert calls[0]["expected_blob_sha"] == "a" * 40
+
+    def test_what_the_agent_wrote_itself_it_need_not_read_again(self):
+        done = {"status": "committed", "version": "c" * 40}
+        patcher, calls, _, run = self._setup(result=done)
+        with patcher:
+            run("kb_read")
+            run("kb_update", append="one more line")
+            run("kb_update", content="all new")
+            run("kb_update", content="newer still")
+        assert [c["expected_blob_sha"] for c in calls] == [None, "c" * 40, "c" * 40]
+
+    def test_adding_a_line_is_not_reading(self):
+        patcher, calls, _, run = self._setup()
+        with patcher:
+            run("kb_update", append="one more line")
+            assert "nothing was changed" in run("kb_update", content="all new")
+
+    def test_a_note_whose_index_is_still_due_has_no_version_to_send(self):
+        patcher, calls, _, run = self._setup(blob_sha=None)
+        with patcher:
+            run("kb_read")
+            assert run("kb_update", content="all new").startswith("Updated **")
+        assert calls[0]["expected_blob_sha"] is None
+
+    def test_a_refusal_tells_the_agent_to_read_again(self):
+        patcher, _, _, run = self._setup(
+            result={
                 "status": "failed",
                 "reason": "precondition-failed",
                 "canonical_state": "failed",
@@ -3150,141 +3159,98 @@ class TestKbUpdateForwardsCompareAndSwapToken:
             }
         )
         with patcher:
-            result = _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "x"},
-            )
+            run("kb_read")
+            result = run("kb_update", content="all new")
         assert result.startswith("Error:")
         assert "changed (or was removed) since you read it" in result
         assert "kb_read" in result
 
+    def test_text_and_addition_exclude_each_other(self):
+        patcher, calls, _, run = self._setup()
+        with patcher:
+            assert run("kb_update", content="a", append="b").startswith("Error:")
+        assert calls == []
 
-class TestKbUpdateKeepsTheNotesTimestamps:
-    """Every kb_update rewrites the whole file. ``created:`` is the only
-    carrier of a note's birth date — ``created_at`` is absent from
-    ``upsert_kb_note``'s ON CONFLICT list, so a row that ever lands NULL can
-    never be repaired — and stripping the line here would take it off before
-    any sweep read it."""
 
-    def _graph_ctx(self, **over):
-        ctx = _make_git_context()
-        ctx.knowledge_graph.read_note.return_value = _graph_existing(**over)
-        ctx.knowledge_graph.update_note.return_value = True
-        return ctx
+class TestOwnHeaderFields:
+    """``properties``: fields SRW does not know, on one parameter."""
 
-    def test_graph_path_carries_created_and_stamps_modified(self):
-        ctx = self._graph_ctx()
-        tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
-        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "more"},
-            )
-        content = calls[0]["content"]
-        assert f"created: {_PRIOR_CREATED}" in content
-        assert "\nmodified: " in content
-        assert f"modified: {_PRIOR_CREATED}" not in content
-
-    def test_storeonly_path_carries_created_and_stamps_modified(self):
-        ctx = _make_gitless_context()
-        ctx.knowledge_graph = None
-        ctx.knowledge_store.get_note_by_slug = AsyncMock(
-            return_value=_existing_note(
-                note_id="an-existing-note",
-                created=_PRIOR_CREATED,
-                modified=_PRIOR_CREATED,
-            )
-        )
-        ctx.knowledge_store.upsert_note = AsyncMock(return_value=uuid.uuid4())
+    def _run(self, tool, args, existing=None):
+        ctx = _make_context_no_kg()
+        ctx.knowledge_store.get_note_by_slug.return_value = existing
         tools, _ = _make_tools(ctx)
         patcher, calls = _capture_materialize()
         with patcher:
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "more"},
-            )
+            return _invoke(_get_tool(tools, tool), args), calls
+
+    def test_kb_write_puts_them_into_the_file(self):
+        _, calls = self._run(
+            "kb_write",
+            {
+                "title": "Water the plants",
+                "type": "plan",
+                "content": "x",
+                "properties": {"due": "2027-06-12", "time": "18:30", "n": [1, "a"]},
+            },
+        )
+        header, _ = parse_note(calls[0]["content"])
+        assert (header["due"], header["time"], header["n"]) == (
+            "2027-06-12",
+            "18:30",
+            [1, "a"],
+        )
+        assert "\ndue: 2027-06-12\n" in calls[0]["content"]
+
+    def test_kb_update_sets_one_and_removes_one(self):
+        existing = _existing_note(properties={"person": "anna", "time": "18:30"})
+        result, calls = self._run(
+            "kb_update",
+            {"note": "n1", "properties": {"due": "2027-06-12", "person": None}},
+            existing,
+        )
+        assert "due set, person removed" in result
+        header, _ = parse_note(calls[0]["content"])
+        assert header["due"] == "2027-06-12" and header["time"] == "18:30"
+        assert "person" not in header
+
+    @pytest.mark.parametrize(
+        "properties", [{"tags": ["ready"]}, {"Ready_At": "x"}, {"status": "done"}]
+    )
+    @pytest.mark.parametrize("tool", ["kb_write", "kb_update"])
+    def test_a_field_with_a_meaning_is_refused(self, tool, properties):
+        """``ready`` would release a ticket for work past the owner."""
+        args = {
+            "kb_write": {"title": "T", "type": "plan", "content": "x"},
+            "kb_update": {"note": "n1"},
+        }[tool]
+        existing = _existing_note() if tool == "kb_update" else None
+        result, calls = self._run(tool, {**args, "properties": properties}, existing)
+        assert result.startswith("Error: nothing was written")
+        assert next(iter(properties)) in result
+        assert calls == []
+
+
+class TestKbUpdateKeepsTheNotesTimestamps:
+    """``created:`` is the only carrier of a note's birth date — ``created_at``
+    is absent from ``upsert_kb_note``'s ON CONFLICT list, so a row that ever
+    lands NULL can never be repaired."""
+
+    def test_created_stays_and_modified_moves(self):
+        from orchestrator.services.kb_reindex import note_fields
+
+        ctx = _make_context_no_kg()
+        ctx.knowledge_store.get_note_by_slug.return_value = _existing_note(
+            created=_PRIOR_CREATED, modified=_PRIOR_CREATED
+        )
+        tools, _ = _make_tools(ctx)
+        patcher, calls = _capture_materialize()
+        with patcher:
+            _invoke(_get_tool(tools, "kb_update"), {"note": "n1", "append": "more"})
         content = calls[0]["content"]
         assert f"created: {_PRIOR_CREATED}" in content
-        assert "\nmodified: " in content
         assert f"modified: {_PRIOR_CREATED}" not in content
-
-    def test_a_datetime_created_is_serialized_not_repr_dumped(self):
-        # get_note_by_slug hands back the tz-aware datetime straight off the
-        # row, and Neo4j hands back its own DateTime — both must land as a
-        # timestamp the reindexer's YAML parse can read.
-        from datetime import datetime as _dt, timezone as _tz
-
-        ctx = self._graph_ctx(created=_dt(2025, 12, 31, 9, 0, tzinfo=_tz.utc))
-        tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
-        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "more"},
-            )
-        assert "created: 2025-12-31T09:00:00+00:00" in calls[0]["content"]
-
-    def test_a_non_stdlib_timestamp_is_serialized_through_isoformat(self):
-        # `neo4j.time.DateTime` is NOT a `datetime` subclass, so an
-        # `isinstance` check would str() it. It does have `.isoformat()`, and
-        # this stands in for it — the graph path is the one that reads it.
-        class _GraphDateTime:
-            def isoformat(self):
-                return "2025-06-01T12:00:00.123456789+00:00"
-
-            def __str__(self):  # what a naive implementation would emit
-                return "<GraphDateTime object>"
-
-        ctx = self._graph_ctx(created=_GraphDateTime())
-        tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
-        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "more"},
-            )
-        assert "created: 2025-06-01T12:00:00.123456789+00:00" in calls[0]["content"]
-        assert "GraphDateTime object" not in calls[0]["content"]
-
-        # ...and the reindexer resolves it (YAML truncates to microseconds).
-        from orchestrator.services.kb_reindex import note_fields, parse_note_md
-
-        fm, body = parse_note_md(calls[0]["content"])
-        created_at = note_fields("knowledge/n.md", fm, body)["created_at"]
-        assert created_at is not None
-        assert created_at.isoformat() == "2025-06-01T12:00:00.123456+00:00"
-
-    def test_a_note_with_no_creation_time_gains_no_created_line(self):
-        ctx = self._graph_ctx(created=None)
-        tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
-        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "more"},
-            )
-        assert "\ncreated:" not in calls[0]["content"]
-        assert "\nmodified: " in calls[0]["content"]
-
-    def test_the_timestamps_survive_the_reindexers_parse(self):
-        # The whole point: the row is rebuilt from these bytes. A format the
-        # reindexer cannot read indexes fine and silently stores NULL.
-        from orchestrator.services.kb_reindex import note_fields, parse_note_md
-
-        ctx = self._graph_ctx()
-        tools, _ = _make_tools(ctx)
-        patcher, calls = _capture_materialize()
-        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "an-existing-note", "append": "more"},
-            )
-        fm, body = parse_note_md(calls[0]["content"])
-        fields = note_fields("knowledge/an-existing-note.md", fm, body)
-        assert fields["created_at"] is not None
+        fields = note_fields("knowledge/n1.md", *parse_note(content))
         assert fields["created_at"].isoformat() == _PRIOR_CREATED
-        assert fields["modified_at"] is not None
         assert fields["modified_at"] > fields["created_at"]
 
 
@@ -3299,7 +3265,7 @@ class TestKbUpdateErrorPathsDoNotOverclaim:
         ctx.knowledge_graph.update_note.side_effect = RuntimeError("neo4j down")
         tools, _ = _make_tools(ctx)
         with patch(
-            "agent.tools.knowledge.knowledge_tools._materialize_note",
+            "agent.tools.knowledge.knowledge_tools._post_vault_change",
             return_value=materialization,
         ):
             return _invoke(
@@ -3351,6 +3317,9 @@ class TestKbUpdateMaterialization:
             "status": "active",
             "relationships": [{"type": "SUPPORTS", "target": "a"}],
         }
+        ctx.knowledge_store.get_note_by_slug.return_value = _existing_note(
+            content="old body\n\n## Relationships\n**SUPPORTS:** [a](a.md)\n"
+        )
         return ctx
 
     def test_graph_path_materializes_the_updated_note(self):
@@ -3358,11 +3327,8 @@ class TestKbUpdateMaterialization:
         tools, _ = _make_tools(ctx)
 
         patcher, calls = _capture_materialize()
-        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "n1", "content": "updated body"},
-            )
+        with patcher:
+            _read_and_update(tools, {"note": "n1", "content": "updated body"})
 
         assert len(calls) == 1
         assert calls[0]["slug"] == "n1"
@@ -3382,17 +3348,12 @@ class TestKbUpdateMaterialization:
         tools, _ = _make_tools(ctx)
 
         patcher, calls = _capture_materialize()
-        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            result = _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "n1", "content": "x"},
-            )
+        with patcher:
+            result = _read_and_update(tools, {"note": "n1", "content": "x"})
         assert [c["slug"] for c in calls] == ["n1"]
         assert "Updated" in result
 
     def test_storeonly_path_materializes_the_updated_note(self):
-        # The kg-less update path (_update_existing_kgless) — the third call
-        # site, and the one a lite tier actually takes.
         ctx = _make_gitless_context()
         ctx.knowledge_graph = None
         ctx.knowledge_store.get_note_by_slug = AsyncMock(
@@ -3412,9 +3373,8 @@ class TestKbUpdateMaterialization:
 
         patcher, calls = _capture_materialize()
         with patcher:
-            result = _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "n1", "content": "brand new body"},
+            result = _read_and_update(
+                tools, {"note": "n1", "content": "brand new body"}
             )
         assert [c["slug"] for c in calls] == ["n1"]
         assert "brand new body" in calls[0]["content"]
@@ -3427,11 +3387,8 @@ class TestKbUpdateMaterialization:
         patcher, calls = _capture_materialize(
             {"status": "failed", "reason": "commit-error"}
         )
-        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            result = _invoke(
-                _get_tool(tools, "kb_update"),
-                {"note": "n1", "content": "x"},
-            )
+        with patcher:
+            result = _read_and_update(tools, {"note": "n1", "content": "x"})
         assert len(calls) == 1
         assert result.startswith("Error: canonical knowledge write")
         ctx.knowledge_graph.update_note.assert_not_called()
@@ -3465,6 +3422,7 @@ class _GateStore:
         self._neighbours = neighbours
         self.embedding_service = SimpleNamespace(embed=self._embed)
         self.upsert_note = AsyncMock(return_value=uuid.uuid4())
+        self.get_note_by_slug = AsyncMock(return_value=None)
 
     async def _embed(self, text):
         return [0.1, 0.2, 0.3]
@@ -4429,6 +4387,8 @@ class TestKbUpdateWithoutNeo4j:
         tools, _ = _make_tools(ctx)
         patcher, calls = _capture_materialize()
         with patcher:
+            if existing and "content" in args:
+                _invoke(_get_tool(tools, "kb_read"), {"note": "n1"})
             result = _invoke(_get_tool(tools, "kb_update"), {"note": "n1", **args})
         return result, calls
 
@@ -4504,7 +4464,7 @@ class TestNotesWhoseFileNamesNoType:
         _, tools = self._tools(_existing_note(tags=["issue"], **self.UNTYPED))
         patcher, calls = _capture_materialize()
         with patcher:
-            result = _invoke(_get_tool(tools, "kb_update"), {"note": "n1", **change})
+            result = _read_and_update(tools, {"note": "n1", **change})
         assert "Updated" in result
         assert "\ntype:" not in calls[0]["content"]
         fields = _canonical_note_fields(calls)
@@ -4514,7 +4474,7 @@ class TestNotesWhoseFileNamesNoType:
         _, tools = self._tools(_existing_note(type="learning", derived_type=None))
         patcher, calls = _capture_materialize()
         with patcher:
-            _invoke(_get_tool(tools, "kb_update"), {"note": "n1", "content": "x"})
+            _read_and_update(tools, {"note": "n1", "content": "x"})
         assert "\ntype: learning\n" in calls[0]["content"]
 
     def test_a_derived_ticket_is_retired_like_the_learning_it_was(self):
@@ -4727,6 +4687,8 @@ class TestKbUpdateRoundTripsWithoutNeo4j:
         tools, _ = _make_tools(ctx)
         patcher, calls = _capture_materialize()
         with patcher:
+            if existing and "content" in args:
+                _invoke(_get_tool(tools, "kb_read"), {"note": "n1"})
             result = _invoke(_get_tool(tools, "kb_update"), {"note": "n1", **args})
         return result, calls
 
@@ -4834,7 +4796,7 @@ class TestKbUpdateRoundTripsWithoutNeo4j:
             ),
             title="Auth",
         )
-        _, calls = self._update(existing, {"status": "resolved"})
+        _, calls = self._update(existing, {"append": "And one more."})
         _, body = _rendered_and_parsed_file(calls)
         assert body.count("## Relationships") == 1
         assert "**REFERENCES:** [a](a.md), [b](b.md)" in body
@@ -4975,9 +4937,7 @@ class TestKbUpdateKeepsTheFilesLinksWithNeo4j:
         tools, _ = _make_tools(ctx)
         patcher, calls = _capture_materialize()
         with patcher:
-            result = _invoke(
-                _get_tool(tools, "kb_update"), {"note": "an-existing-note", **kw}
-            )
+            result = _read_and_update(tools, {"note": "an-existing-note", **kw})
         assert result.startswith("Updated **"), result
         _, body = _rendered_and_parsed_file(calls)
         return body

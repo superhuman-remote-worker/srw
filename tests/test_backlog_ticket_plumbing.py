@@ -17,11 +17,13 @@ each has a failure mode worth naming:
 """
 
 import uuid
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from agent.tools.knowledge.knowledge_tools import create_kb_tools
+from tests._kb_vault import capture_vault
 from agent.services.knowledge.bindings import KnowledgeBinding
 from shared.runtime_actor import (
     SENSITIVE_KNOWLEDGE_HUMAN_ROLE_POLICY,
@@ -106,6 +108,7 @@ def _authorize_from_test_actor(ctx, project_id, action):
 
 
 def _tool(ctx, name):
+    _CONTEXTS.append(ctx)
     for t in create_kb_tools(ctx):
         if t.name == name:
             return t
@@ -150,23 +153,8 @@ def canonical_writes():
     that commit — so ``upsert_note`` is never called and asserting on it
     would assert nothing.
     """
-    calls: list = []
-
-    def _record(project_id, slug, content, job_id=None, **kw):
-        calls.append({"slug": slug, "content": content})
-        return {
-            "status": "committed",
-            "canonical_state": "canonical",
-            "projection_state": "pending",
-            "retry_state": "none",
-            "indexed": True,
-        }
-
     with (
-        patch(
-            "agent.tools.knowledge.knowledge_tools._post_vault_file",
-            side_effect=_record,
-        ),
+        capture_vault(_indexed_ticket, _DONE) as calls,
         patch(
             "agent.tools.knowledge.knowledge_tools._request_runtime_actor_authorization",
             side_effect=_authorize_from_test_actor,
@@ -175,25 +163,31 @@ def canonical_writes():
         yield calls
 
 
+_DONE = {
+    "status": "committed",
+    "canonical_state": "canonical",
+    "projection_state": "pending",
+    "retry_state": "none",
+    "indexed": True,
+}
+# The contexts tools were made for; the last one's index has the ticket.
+_CONTEXTS: list = []
+
+
+def _indexed_ticket(_slug):
+    return _CONTEXTS[-1].knowledge_store.get_note_by_slug.return_value
+
+
 def _capture_materialize():
     calls: list = []
 
-    def _record(project_id, slug, content, job_id=None, **kw):
-        calls.append({"slug": slug, "content": content})
-        return {
-            "status": "committed",
-            "canonical_state": "canonical",
-            "projection_state": "pending",
-            "retry_state": "none",
-        }
+    @contextmanager
+    def _patched():
+        with capture_vault(_indexed_ticket, _DONE) as made:
+            yield
+            calls.extend(made)
 
-    return (
-        patch(
-            "agent.tools.knowledge.knowledge_tools._post_vault_file",
-            side_effect=_record,
-        ),
-        calls,
-    )
+    return _patched(), calls
 
 
 def _canonical_fields(calls):
@@ -467,12 +461,12 @@ class TestOfficerOnlyTags:
         ctx.knowledge_graph = MagicMock()
         ctx.knowledge_graph.read_note.return_value = existing
         with patch(
-            "agent.tools.knowledge.knowledge_tools._post_vault_file"
+            "agent.tools.knowledge.knowledge_tools._post_vault_change"
         ) as canonical_write:
             result = _tool(ctx, "kb_update").invoke(
                 {
                     "note": "feature-dark-mode",
-                    "content": "also change the body",
+                    "append": "also change the body",
                     "add_tags": ["ready", "parallel-safe"],
                 }
             )
@@ -551,7 +545,7 @@ class TestReadyAuthorization:
             ["ready", "category:executor"]
         )
         _tool(ctx, "kb_update").invoke(
-            {"note": "feature-dark-mode", "content": "a better description"}
+            {"note": "feature-dark-mode", "append": "a better description"}
         )
         assert "ready" in _canonical_fields(canonical_writes)["tags"]
         assert _ready_outcome(canonical_writes) is None
@@ -598,8 +592,8 @@ class TestReadyFrontmatterRoundTrip:
         assert "ready_at:" in calls[0]["content"]
 
     def test_an_unrelated_edit_carries_the_existing_authorization_forward(self):
-        # Every kb_update rewrites the whole file. Dropping ready_at here would
-        # lose the ticket's authorization on the next full vault rebuild.
+        # Dropping ready_at here would lose the ticket's authorization on the
+        # next full vault rebuild.
         ctx = _session_context()
         existing = _ticket(["ready", "category:executor"])
         existing["ready_at"] = "2026-08-15T09:00:00+00:00"
@@ -607,7 +601,7 @@ class TestReadyFrontmatterRoundTrip:
         patcher, calls = _capture_materialize()
         with patcher:
             _tool(ctx, "kb_update").invoke(
-                {"note": "feature-dark-mode", "content": "new body"}
+                {"note": "feature-dark-mode", "append": "new body"}
             )
         assert "2026-08-15T09:00:00+00:00" in calls[0]["content"]
 

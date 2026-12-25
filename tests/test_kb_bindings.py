@@ -1,6 +1,7 @@
 """Runtime tool behavior for native + datasource-backed OKF KB bindings."""
 
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -54,6 +55,19 @@ def _tools(context, **kwargs):
         side_effect=RuntimeError,
     ):
         return create_kb_tools(context, **kwargs)
+
+
+@contextmanager
+def _vault(return_value=None):
+    """The orchestrator's endpoint behind every write, as one mock: a new
+    note's file and a change to an existing one both name the project first."""
+    post = MagicMock(return_value=return_value)
+    module = "agent.tools.knowledge.knowledge_tools"
+    with (
+        patch(f"{module}._post_vault_file", post),
+        patch(f"{module}._post_vault_change", post),
+    ):
+        yield post
 
 
 def _tool(tools, name):
@@ -196,16 +210,12 @@ def test_list_routes_each_binding_and_emits_qualified_handles():
     native = _binding("project", kind="native", writable=True)
     docs = _binding("docs")
     context = _context([native, docs])
-    context.knowledge_graph.list_notes.return_value = [
-        {"id": "native-note", "title": "Native", "type": "decision", "status": "active"}
-    ]
-    context.knowledge_store.list_notes.return_value = [
-        {
-            "id": "external-note",
-            "title": "External",
-            "type": "source",
-            "status": "active",
-        }
+    notes = {
+        native.kb_id: {"id": "native-note", "title": "Native", "type": "decision"},
+        docs.kb_id: {"id": "external-note", "title": "External", "type": "source"},
+    }
+    context.knowledge_store.list_notes.side_effect = lambda kb_id, **_: [
+        {**notes[kb_id], "status": "active"}
     ]
     context.knowledge_store.get_watermark.return_value = MagicMock(
         indexed_commit="b" * 40
@@ -216,8 +226,9 @@ def test_list_routes_each_binding_and_emits_qualified_handles():
     assert "project:native-note" in result
     assert "docs:external-note" in result
     assert "[docs] @ bbbbbbbbbbbb" in result
-    context.knowledge_graph.list_notes.assert_called_once()
-    context.knowledge_store.list_notes.assert_awaited_once()
+    # The index follows the files; the graph is only asked when it is empty.
+    assert context.knowledge_store.list_notes.await_count == 2
+    context.knowledge_graph.list_notes.assert_not_called()
 
 
 def test_search_selector_scopes_ids_and_annotates_source():
@@ -340,8 +351,7 @@ def test_write_targets_only_writable_native_binding():
     context.knowledge_graph.create_note.return_value = "native-note"
     context.knowledge_store.upsert_note.return_value = uuid.uuid4()
 
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={"status": "committed", "path": "knowledge/native-note.md"},
     ):
         result = _tool(_tools(context), "kb_write").invoke(
@@ -356,8 +366,7 @@ def test_write_targets_only_writable_native_binding():
 
 def _write(context, **extra):
     """Invoke kb_write with the vault endpoint stubbed; return (result, post)."""
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={"status": "committed", "path": "knowledge/x.md"},
     ) as post:
         result = _tool(_tools(context), "kb_write").invoke(
@@ -493,8 +502,7 @@ def test_supersede_retire_under_kb_retires_in_the_target_not_the_default():
         "agent.services.knowledge.ingestion.gate_candidate",
         new=AsyncMock(return_value=verdict),
     ):
-        with patch(
-            "agent.tools.knowledge.knowledge_tools._post_vault_file",
+        with _vault(
             return_value={"status": "committed", "path": "knowledge/x.md"},
         ) as post:
             tools = _tools(
@@ -657,8 +665,7 @@ def test_no_repo_renders_permanent_and_names_target_and_alternatives():
     srw = _binding("project-c0d5edd4", kind="native", name="SRW")
     context = _context([home, srw])
     context.knowledge_graph.read_note.return_value = None
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={
             "status": "failed",
             "reason": "no-repo",
@@ -683,8 +690,7 @@ def test_permanent_failure_without_alternatives_omits_the_hint():
     home = _binding("project", kind="native", writable=True, name="Personal")
     context = _context([home])
     context.knowledge_graph.read_note.return_value = None
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={
             "status": "failed",
             "reason": "no-repo",
@@ -704,8 +710,7 @@ def test_transient_failure_keeps_the_ledger_wording():
     home = _binding("project", kind="native", writable=True, name="Personal")
     context = _context([home])
     context.knowledge_graph.read_note.return_value = None
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={"status": "failed", "reason": "commit-refused"},
     ):
         result = _tool(_tools(context), "kb_write").invoke(
@@ -723,8 +728,7 @@ def test_permanent_update_failure_names_the_targeted_knowledge_base():
     context.knowledge_graph.read_note.side_effect = _scoped_reader(
         {(str(srw.kb_id), "n"): _kb_note("n", "old")}
     )
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={
             "status": "failed",
             "reason": "no-repo",
@@ -734,7 +738,7 @@ def test_permanent_update_failure_names_the_targeted_knowledge_base():
         },
     ):
         result = _tool(_tools(context), "kb_update").invoke(
-            {"note": "project-c0d5edd4:n", "content": "new"}
+            {"note": "project-c0d5edd4:n", "append": "new"}
         )
     assert "project-c0d5edd4 — SRW" in result
     assert "will not be retried" in result
@@ -762,8 +766,7 @@ def test_permanent_delete_failure_uses_the_handle_wording_too():
         {(str(srw.kb_id), "n"): old}
     )
     context.knowledge_store.get_inbound_links.return_value = []
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={
             "status": "failed",
             "reason": "no-repo",
@@ -786,8 +789,7 @@ def test_permanent_write_failure_keeps_the_kb_argument_wording():
     srw = _binding("project-c0d5edd4", kind="native", name="SRW")
     context = _context([home, srw])
     context.knowledge_graph.read_note.return_value = None
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={
             "status": "failed",
             "reason": "no-repo",
@@ -838,12 +840,11 @@ def test_update_may_target_non_primary_native_via_handle():
             (str(home.kb_id), "n"): _kb_note("n", "Home body, must not change"),
         }
     )
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={"status": "committed", "path": "knowledge/n.md"},
     ) as post:
         result = _tool(_tools(context), "kb_update").invoke(
-            {"note": "project-c0d5edd4:n", "content": "new"}
+            {"note": "project-c0d5edd4:n", "append": "new"}
         )
     assert not result.startswith("Error:")
     assert post.call_args.args[0] == str(srw.kb_id)
@@ -868,12 +869,11 @@ def test_update_without_a_handle_still_targets_the_default_native():
     context.knowledge_graph.read_note.side_effect = _scoped_reader(
         {(str(home.kb_id), "n"): _kb_note("n", "old")}
     )
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={"status": "committed", "path": "knowledge/n.md"},
     ) as post:
         result = _tool(_tools(context), "kb_update").invoke(
-            {"note": "n", "content": "new"}
+            {"note": "n", "append": "new"}
         )
     assert post.call_args.args[0] == str(home.kb_id)
     assert "Updated **project:n**" in result
@@ -889,12 +889,11 @@ def test_update_kgless_tier_targets_the_handle_named_knowledge_base():
             (str(home.kb_id), "n"): _kb_note("n", "Home body, must not change"),
         }
     )
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={"status": "committed", "path": "knowledge/n.md"},
     ) as post:
         result = _tool(_tools(context), "kb_update").invoke(
-            {"note": "project-c0d5edd4:n", "content": "new"}
+            {"note": "project-c0d5edd4:n", "append": "new"}
         )
     assert post.call_args.args[0] == str(srw.kb_id)
     assert "Updated **project-c0d5edd4:n**" in result
@@ -904,9 +903,9 @@ def test_update_still_refuses_an_external_knowledge_base():
     home = _binding("project", kind="native", writable=True)
     docs = _binding("docs", name="Product Docs")
     context = _context([home, docs])
-    with patch("agent.tools.knowledge.knowledge_tools._post_vault_file") as post:
+    with _vault() as post:
         result = _tool(_tools(context), "kb_update").invoke(
-            {"note": "docs:n", "content": "new"}
+            {"note": "docs:n", "append": "new"}
         )
     assert result.startswith("Error:")
     assert "read-only (external)" in result
@@ -931,8 +930,7 @@ def test_delete_retires_in_the_handle_named_knowledge_base():
             (str(home.kb_id), "n"): _kb_note("n", "Home body, must not change"),
         }
     )
-    with patch(
-        "agent.tools.knowledge.knowledge_tools._post_vault_file",
+    with _vault(
         return_value={"status": "committed", "path": "knowledge/n.md"},
     ) as post:
         result = _tool(_tools(context), "kb_delete").invoke(

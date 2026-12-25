@@ -34,7 +34,7 @@ from orchestrator.services.kb_reindex import derived_note_type
 from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
 from shared.backlog_tags import OFFICER_ONLY_TAGS, normalize_tag
 from shared.runtime.knowledge.note_changes import NoteChange
-from shared.runtime.services.knowledge_store import SHOWN_NOTE_TYPE_SQL
+from shared.runtime.services.knowledge_store import SHOWN_NOTE_TYPE_SQL, json_object
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
     from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
@@ -76,8 +76,11 @@ def _with_shown_type(row: dict[str, Any]) -> dict[str, Any]:
 
     ``note_type`` is the type to show. When the note's file names none it comes
     from its tag or folder, and ``note_type_derived`` says so: such an issue is
-    in no backlog, and such a plan does not expire.
+    in no backlog, and such a plan does not expire. ``properties`` is the
+    file's whole header.
     """
+    if "properties" in row:
+        row["properties"] = json_object(row["properties"])
     derived = row.pop("derived_type", None)
     row["note_type_derived"] = derived is not None
     if derived is not None:

@@ -420,6 +420,10 @@ async def test_an_indexed_vault_gets_its_headers_once(pool):
     assert [n["id"] for n in listed] == ["plants"]
     note = await vault.store.get_note_by_slug(vault.kb, "plants")
     assert note["properties"]["x-planner"] == {"color": "red"}
+    answered = await operations.get_knowledge_note(
+        str(vault.kb), "plants", dependencies=vault.operations
+    )
+    assert answered["properties"] == note["properties"]
 
 
 @pytest.mark.asyncio

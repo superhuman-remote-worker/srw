@@ -55,6 +55,30 @@ RESERVED_FIELDS = frozenset(
 )
 
 
+#: Fields a reader gets a place of their own for.
+_SHOWN_FIELDS = RESERVED_FIELDS - {"updated", "ready_at", "job", "branch"}
+
+
+def free_fields(
+    header: Optional[Mapping[str, Any]], *, note_type: str, status: str
+) -> dict[str, Any]:
+    """What a header says beyond the fields with a meaning.
+
+    A type or status SRW has no use for is among them: such a note is read as
+    ``active``, and the word its author wrote would be seen nowhere else.
+    """
+    shown = {
+        name: value
+        for name, value in (header or {}).items()
+        if name not in _SHOWN_FIELDS
+    }
+    for name, used in (("type", note_type), ("status", status)):
+        written = (header or {}).get(name)
+        if written is not None and str(written).strip().lower() != used:
+            shown[name] = written
+    return shown
+
+
 def reserved_fields_in(properties: Optional[Mapping[str, Any]]) -> list[str]:
     """The names ``properties`` may not set, in order."""
     return sorted(
@@ -341,6 +365,7 @@ __all__ = [
     "apply_note_change",
     "changed_body",
     "derive_description",
+    "free_fields",
     "merge_relationships",
     "relationship_lines",
     "reserved_fields_in",
