@@ -43,6 +43,7 @@ from orchestrator.services.vm_provisioning_cleanup import (
     VM_IS_ASKED_AGAIN,
     VM_IS_BEING_DELETED,
     VM_IS_REPLACED,
+    VM_WITHOUT_DISK_IS_REPLACED,
 )
 from shared.operator_pause_hold import (
     HELD_FEEDBACK_REASON,
@@ -1051,6 +1052,7 @@ async def test_a_cancel_takes_the_text_of_a_hold_away(db, by, lane):
     "text",
     [
         VM_IS_REPLACED,
+        VM_WITHOUT_DISK_IS_REPLACED,
         VM_IS_ASKED_AGAIN,
         VM_CANNOT_BE_REPLACED,
         VM_CANNOT_BE_ASKED,

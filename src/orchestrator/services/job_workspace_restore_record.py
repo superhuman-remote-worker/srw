@@ -795,7 +795,7 @@ async def arm_git_rebuild_notice(
     made a new, empty volume claim for the job's lost one. For a VM the
     dispatcher calls it at every pass; the record names the disk, so each new one
     is told once. A VM job that nobody worked for yet has lost nothing, whatever its
-    status and its VMs before (:func:`_nobody_worked_there`): the disk is only
+    status and its VMs before (:func:`nobody_worked_there`): the disk is only
     written down. When :func:`vm_rebuilt_from_git` names a disk, or
     :func:`git_rebuild_expected` (with ``volume_lost``) holds and the row's
     record is not already a pending Git notice (``source == "git"`` and
@@ -809,7 +809,7 @@ async def arm_git_rebuild_notice(
     try:
         disk = vm_rebuilt_from_git(job)
         context = _context_mapping(job.get("context"))
-        if disk is not None and await _nobody_worked_there(pool, job_id, context):
+        if disk is not None and await nobody_worked_there(pool, job_id, context):
             await _record_first_disk(pool, job_id=job_id, disk=disk)
             return False
         if disk is None and not git_rebuild_expected(job, volume_lost=volume_lost):
@@ -846,17 +846,20 @@ async def arm_git_rebuild_notice(
         return False
 
 
-async def _nobody_worked_there(pool, job_id: str, context: Mapping[str, Any]) -> bool:
+async def nobody_worked_there(pool, job_id: str, context: Mapping[str, Any]) -> bool:
     """Whether nobody can have left files on the disks that the job had so far.
 
     The job was never claimed, nor was a child that works in its VM, and no person
     had access to it. A child in its parent's VM is not told of its parent's files.
     The status does not say it: a job that waits for its first agent can be
-    ``paused``, and one is ``created`` again after its scholar has worked.
+    ``paused``, and one is ``created`` again after its scholar has worked. That one
+    may be deleted since: then only the job itself says that it had one.
     """
     from orchestrator.services.job_vm_final_save import OTHER_WRITERS_SQL, claim_digest
 
-    if claim_digest(context) is not None:
+    if claim_digest(context) is not None or any(
+        context.get(key) for key in ("scholar_completed", "scholar_failed")
+    ):
         return False
     async with pool.acquire() as conn:
         others = await conn.fetchval(

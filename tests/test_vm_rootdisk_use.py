@@ -10,6 +10,7 @@ from orchestrator.services.vm_rootdisk_use import (
     names_the_disk,
     of_its_maker,
     of_the_vm_before,
+    ran_on,
     was_only_found,
 )
 
@@ -153,3 +154,25 @@ def test_a_vm_that_is_deleted_was_the_last_one():
     # It never ran on its own disk, and the one before it did on another.
     gone = _next(_kept(Y), made_by="g") | {"status": "deleted"}
     assert last_used_disk({"vm": gone}) == (Y, _kept(Y))
+
+
+@pytest.mark.parametrize(
+    ("vm", "last_vm", "ran"),
+    [
+        (_next(), None, False),
+        (_next(ssh_verified_at=1.0), None, True),
+        # The one before it was on the same disk, and ran there or did not.
+        (_next(_kept(X)), None, True),
+        (_next(_kept(X, **NOT_YET)), None, False),
+        (_next(_kept(Y)), None, False),
+        (_next(FOUND), None, False),
+        # Durable creations.
+        (_durable(X, None), None, False),
+        (_durable(X, X), _kept(X), True),
+        (_durable(X, X), _kept(X, **NOT_YET), False),
+        # There was one more before these two, and nobody knows whether it ran.
+        (_durable(X, X), _durable(X, X), True),
+    ],
+)
+def test_whether_a_vm_ran_on_the_disk(vm, last_vm, ran):
+    assert ran_on({"vm": vm, "last_vm": last_vm}, X) is ran

@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from orchestrator.services.job_workspace_restore_record import nobody_worked_there
+from orchestrator.services.vm_rootdisk_use import ran_on
 from orchestrator.services.vm_workspace_recovery_store import (
     VM_RECYCLE_SOURCES,
     VMWorkspaceRecoveryStore,
@@ -45,6 +47,10 @@ DISK_STAYS_KEY = "disk_stays"
 VM_IS_REPLACED = (
     "The VM of this job stopped answering. SRW is replacing it; the files stay on "
     "its disk."
+)
+#: The same once its disk is known to be gone.
+VM_WITHOUT_DISK_IS_REPLACED = (
+    "The VM of this job stopped answering. SRW is replacing it."
 )
 #: The same where only the guest can stop its VM (``VM_MODE=external``).
 VM_IS_ASKED_AGAIN = (
@@ -85,6 +91,7 @@ DISK_DELETE_LEFT_OPEN = {
 #: Those of them that no hold comes with. They end when the Job is cancelled.
 WHILE_THE_VM_IS_REPLACED = (
     VM_IS_REPLACED,
+    VM_WITHOUT_DISK_IS_REPLACED,
     VM_IS_ASKED_AGAIN,
     VM_CANNOT_BE_REPLACED,
     VM_CANNOT_BE_ASKED,
@@ -359,6 +366,7 @@ async def recycle_provisioning_vm(
     silence = vm.get(GUEST_SILENCE_KEY)
     updates: dict[str, Any] = {}
     wait_s = not_asked = None
+    disk_is_gone = False
     try:
         identity = await provisioner.capture_vm_teardown_identity(
             job_id, entity_type="job"
@@ -483,12 +491,13 @@ async def recycle_provisioning_vm(
                     **(
                         {"stop_without_guest": True}
                         if silence is None
-                        else {"when_silent": silent_for_long, "disk_may_be_gone": True}
+                        else {"when_silent": silent_for_long}
                     ),
+                    disk_may_be_gone=True,
                     **vm_cleanup_kwargs(cleanup),
                 )
                 disposition, wait_s = outcome.disposition, outcome.wait_s
-                not_asked = outcome.not_asked
+                not_asked, disk_is_gone = outcome.not_asked, outcome.disk_is_gone
             went = disposition == "completed" and (
                 await provisioner.rootdisk_went_with_vm("job", job_id) is True
             )
@@ -498,8 +507,14 @@ async def recycle_provisioning_vm(
                 # That was noted before the delete was sent. The next VM needs the
                 # name of that disk.
                 disposition, wait_s = DISK_STAYS_KEY, SETTLE_POLL_S
-            # The disk went with a VM that the Job has worked in.
-            lost = went and silence is not None
+            # The disk went with a VM that the Job has worked in, or with a later one
+            # that was never reached.
+            lost = went and (
+                silence is not None
+                or await _had_files(db, job_id, identity.rootdisk_pvc_uid)
+            )
+            if disposition == "completed" and lost:
+                updates = {"rootdisk": "gone"}
             if disposition == "completed" and replayed is None:
                 # Before the clean-up is closed: nothing else names the disk
                 # when the Job is deleted before it gets its next VM.
@@ -527,8 +542,6 @@ async def recycle_provisioning_vm(
                     provisioner=provisioner,
                 )
             if silence is not None:
-                if disposition == "completed" and lost:
-                    updates = {"rootdisk": "gone"}
                 stopped_outside = vm.get("stop_without_guest") or {}
                 if disposition == "guest_refused":
                     updates = {GUEST_SILENCE_KEY: {"vm_uid": identity.vm_uid}}
@@ -586,12 +599,13 @@ async def recycle_provisioning_vm(
     delay = min(60 * 2 ** min(attempts, 3), RETRY_MAX_S)
     if wait_s is not None:
         delay = min(delay, wait_s, SETTLE_POLL_S)
-    if silence is not None or disposition == DISK_STAYS_KEY:
+    if silence is not None or disposition == DISK_STAYS_KEY or disk_is_gone:
         updates |= await _tell(
             job_id,
             vm,
             disposition,
             not_asked,
+            disk_is_gone=disk_is_gone,
             db=db,
             provisioner=provisioner,
             now=now,
@@ -625,6 +639,7 @@ async def _tell(
     result: str,
     why: str | None,
     *,
+    disk_is_gone: bool,
     db: Any,
     provisioner: Any,
     now: float,
@@ -656,7 +671,11 @@ async def _tell(
         return note
     if result in {"cleanup_unavailable", "disk_goes_with_vm"}:
         return {}
-    await _say(db, job_id, silent_vm_text(provisioner))
+    await _say(
+        db,
+        job_id,
+        VM_WITHOUT_DISK_IS_REPLACED if disk_is_gone else silent_vm_text(provisioner),
+    )
     return {NOT_ASKED_KEY: None} if vm.get(NOT_ASKED_KEY) else {}
 
 
@@ -685,10 +704,23 @@ def note_that_a_disk_stays(
     }
 
 
-async def _recorded_silence(db: Any, job_id: str) -> dict[str, Any] | None:
+async def _context_of(db: Any, job_id: str) -> dict[str, Any]:
     context = (await db.get_job(job_id) or {}).get("context") or {}
-    if isinstance(context, str):
-        context = json.loads(context)
+    return json.loads(context) if isinstance(context, str) else context
+
+
+async def _had_files(db: Any, job_id: str, pvc_uid: str) -> bool:
+    """Whether somebody may have left files on this disk of the Job."""
+    context = await _context_of(db, job_id)
+    if (context.get("vm") or {}).get("workspace_storage") is not None:
+        return True  # The disk of a workspace: others may have had it before.
+    return ran_on(context, pvc_uid) and not await nobody_worked_there(
+        db, job_id, context
+    )
+
+
+async def _recorded_silence(db: Any, job_id: str) -> dict[str, Any] | None:
+    context = await _context_of(db, job_id)
     return (context.get("vm") or {}).get(GUEST_SILENCE_KEY)
 
 
