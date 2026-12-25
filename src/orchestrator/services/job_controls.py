@@ -43,10 +43,6 @@ from orchestrator.services.job_end_cleanup import (
     workspace_cleanup_in_progress,
 )
 from orchestrator.services.job_end_teardown import start_job_end_teardown
-from orchestrator.services.job_final_save import (
-    ENDED_JOB_STATUSES,
-    final_save_from_context,
-)
 from orchestrator.services.job_projection import (
     public_live_vm_status,
     public_vm_status,
@@ -1391,28 +1387,13 @@ class JobControlOperations:
     async def _refuse_during_workspace_cleanup(
         self, job_id: str, job: Mapping[str, Any]
     ) -> None:
-        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
         await refuse_during_workspace_cleanup(
             self.dependencies.store,
             job_id,
             job,
             teardown=self.dependencies.archive_and_cleanup_workspace,
+            provisioner=self.dependencies.container_provisioner,
         )
-        save = final_save_from_context(job.get("context"))
-        provisioner = self.dependencies.container_provisioner
-        if (
-            save is not None
-            and job["status"] in ENDED_JOB_STATUSES
-            and provisioner is not None
-        ):
-            # Its files are saved and its volume goes. A Resume that was accepted
-            # just before that waits by itself, at the start of its Pod.
-            state, _ = await provisioner.read_volume_claim(
-                WorkspaceOwner.job(job_id), pvc_uid=save.pvc_uid
-            )
-            if state == "deleting":
-                raise workspace_cleanup_in_progress()
 
     async def _resume_job_internal(
         self,

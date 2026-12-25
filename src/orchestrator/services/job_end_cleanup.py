@@ -32,7 +32,12 @@ from orchestrator.database.unsaved_workspace import (
     unsaved_workspace_record,
 )
 from orchestrator.services.job_end_teardown import start_job_end_teardown
+from orchestrator.services.job_final_save import (
+    ENDED_JOB_STATUSES,
+    final_save_from_context,
+)
 from orchestrator.services.job_workspace_runtime import job_needs_vm
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
 WORKSPACE_CLEANUP_IN_PROGRESS = "workspace_cleanup_in_progress"
 
@@ -91,8 +96,12 @@ async def refuse_during_workspace_cleanup(
     job: Mapping[str, Any],
     *,
     teardown: Callable[[str], Awaitable[list[str]]] | None,
+    provisioner: Any,
 ) -> None:
-    """Raise 409 while the workspace of the job's last run is still there.
+    """Raise 409 while the workspace of the job's last run is still there, or
+    the volume of its last end is being deleted (its files are saved, and
+    ``provisioner`` is asked for the claim). A job that was accepted just
+    before that waits by itself, at the start of its Pod.
 
     One that is kept because its files could not be saved has its own answer,
     and this request makes the next try to save them due now. A VM job and a
@@ -109,18 +118,21 @@ async def refuse_during_workspace_cleanup(
     if kept is not None and kept.get("let_go") is not True:
         await UnsavedWorkspaces(store).try_now(job_id)
         raise workspace_files_not_saved()
-    workspace = context.get("workspace_container")
-    if (
-        not isinstance(workspace, Mapping)
-        or not workspace.get("_runtime_incarnation")
-        or job_needs_vm(dict(job))
-        or (
-            job.get("parent_job_id")
-            and context.get("inherits_parent_workspace") is True
-        )
+    if job_needs_vm(dict(job)) or (
+        job.get("parent_job_id") and context.get("inherits_parent_workspace") is True
     ):
         return
     status = str(job.get("status") or "")
+    save = final_save_from_context(context)
+    if save is not None and status in ENDED_JOB_STATUSES and provisioner is not None:
+        claim, _ = await provisioner.read_volume_claim(
+            WorkspaceOwner.job(job_id), pvc_uid=save.pvc_uid
+        )
+        if claim == "deleting":
+            raise workspace_cleanup_in_progress()
+    workspace = context.get("workspace_container")
+    if not isinstance(workspace, Mapping) or not workspace.get("_runtime_incarnation"):
+        return
     if status in _RESUMABLE_ENDS:
         if await _cleanup_unfinished(store, job_id):
             raise workspace_cleanup_in_progress()

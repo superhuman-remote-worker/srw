@@ -845,4 +845,5 @@ def job_assignment_dependencies(
         archive_and_cleanup_workspace=(
             thread_retirement_operations(resources).archive_and_cleanup_workspace
         ),
+        container_provisioner=container_provisioner_module.container_provisioner,
     )

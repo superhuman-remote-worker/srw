@@ -80,6 +80,8 @@ class JobAssignmentDependencies:
     #: The job-end teardown, for a job whose last end nobody finished
     #: (``job_end_cleanup``).
     archive_and_cleanup_workspace: Callable[[str], Awaitable[list[str]]] | None = None
+    #: Asked whether the volume of the job's last end is being deleted.
+    container_provisioner: Any = None
 
 
 class JobAssignmentOperations:
@@ -121,6 +123,7 @@ class JobAssignmentOperations:
                 job_id,
                 job,
                 teardown=dependencies.archive_and_cleanup_workspace,
+                provisioner=dependencies.container_provisioner,
             )
             # An admin assignment is an explicit resume: it may lift the
             # operator pause hold it observed here, and only that one.
