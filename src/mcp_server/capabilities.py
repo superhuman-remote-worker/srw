@@ -562,7 +562,8 @@ _MUTATION_CAPABILITIES = (
     _mutation(
         "end_persistent_thread",
         "DELETE /api/persistent/threads/{thread_id}",
-        "ends a session; permanent=true also deletes its durable record",
+        "ends a session; permanent=true also deletes its durable record; "
+        "force=true stops a running turn and gives up files not uploaded yet",
         destructive=True,
     ),
     _mutation(

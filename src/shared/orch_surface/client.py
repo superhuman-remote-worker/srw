@@ -3608,17 +3608,21 @@ class AsyncCockpitClient:
         return resp.json()
 
     async def end_persistent_thread(
-        self, thread_id: str, permanent: bool = False
+        self, thread_id: str, permanent: bool = False, force: bool = False
     ) -> dict[str, Any]:
         """End or permanently delete a persistent thread.
 
+        ``force`` ends it in the middle of a turn, and without the files of its
+        cloud folders that are not uploaded.
+
         Returns:
-            Dict with ``status`` ('ended' or 'deleted').
+            Dict with ``status`` ('ended' or 'deleted') and, when files were
+            not uploaded, ``lost_uploads``.
         """
         resp = await self._mutation_request(
             "DELETE",
             f"/api/persistent/threads/{thread_id}",
-            params={"permanent": permanent},
+            params={"permanent": permanent, "force": force},
             timeout=SESSION_END_TIMEOUT,
         )
         resp.raise_for_status()

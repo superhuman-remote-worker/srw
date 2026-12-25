@@ -2925,7 +2925,9 @@ async def get_persistent_thread(thread_id: str) -> str:
 
 
 @mcp_tool
-async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
+async def end_persistent_thread(
+    thread_id: str, permanent: bool = False, force: bool = False
+) -> str:
     """End a session, or delete it permanently.
 
     MUTATION: If permanent=False (default), the thread is soft-ended and
@@ -2936,13 +2938,18 @@ async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
     Args:
         thread_id: Thread UUID to end or delete
         permanent: If true, permanently delete instead of soft-end
+        force: End it although its agent is working or files of a cloud folder
+            are not uploaded yet: the running turn is stopped, and what is not
+            uploaded by then is lost (the result lists these files)
 
     Returns:
         Action result with status
     """
     client = _get_client()
     try:
-        result = await client.end_persistent_thread(thread_id, permanent=permanent)
+        result = await client.end_persistent_thread(
+            thread_id, permanent=permanent, force=force
+        )
         return fmt.format_thread_action_result(
             "delete_thread" if permanent else "end_thread", thread_id, result
         )
