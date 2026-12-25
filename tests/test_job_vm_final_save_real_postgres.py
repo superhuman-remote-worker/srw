@@ -2372,6 +2372,21 @@ async def test_a_delete_asks_again_for_a_disk_that_was_gone(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+async def test_only_a_person_ends_a_recycle_whose_disk_is_gone(
+    charged_db, monkeypatch, status
+):
+    """The Job's own end puts no purge in its place. A completed one lets a Resume
+    start on a new disk without a word."""
+    db = charged_db
+    owner, controller = await _recycled_without_its_disk(
+        db, monkeypatch, status, charged=True
+    )
+    await _archive(db, controller)(str(owner))
+    assert await _vm_admissions(db, owner) == [("dispatcher_vm_recycle", None)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["paused", "failed"])
 async def test_a_delete_of_a_gone_disk_leaves_a_job_that_goes_on(
     charged_db, monkeypatch, status
@@ -2991,6 +3006,9 @@ PURGES = {
     "job_vm_final_save.admit_job_disk_purge": PERSON,
     "job_vm_final_save.free_ended_job_vm": ASKED,
     "job_vm_final_save.purge_job_vm_disk": PERSON,
+    # For a disk that is gone already
+    # (test_only_a_person_ends_a_recycle_whose_disk_is_gone).
+    "job_vm_final_save.replace_stuck_job_vm_cleanup": PERSON,
     "job_vm_without_charge.EndsWithItsVM.admit": PERSON,
     # End keeps a lasting disk. A VM that owns its disk still takes it along then:
     # that is part 2 of Task 5.11c.
