@@ -105,9 +105,9 @@ def _end_marker_app(
     calls: list[tuple] = []
     store = _MarkerStore(calls, fail=fail)
 
-    async def end(thread_id, thread, *, permanent, force, abandon_uploads, **options):
+    async def end(thread_id, thread, *, abandon_uploads, **options):
         # Only a person's forced End gives up files that are not uploaded.
-        assert abandon_uploads is force
+        assert abandon_uploads is options["force"]
         calls.append(("end", thread_id))
         return await end_thread_flow(thread_id, thread, **options)
 

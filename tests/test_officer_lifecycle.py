@@ -1415,6 +1415,36 @@ class TestEndThreadReroute:
         db.decommission_project_officer.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("force", (False, True))
+    async def test_a_delete_during_a_wake_does_not_ask_for_the_files(
+        self, db, monkeypatch, force
+    ):
+        """A yes to the files would be refused at once: the VM is not there yet."""
+        monkeypatch.setattr(
+            thread_retirement_module, "refuse_over_a_found_disk", AsyncMock()
+        )
+        waking = {"id": uuid4(), "phase": "waking", "ends": False}
+        conn = db.acquire.return_value.__aenter__.return_value
+        conn.fetchrow = AsyncMock(return_value=waking)
+        files = {"folder": "old", "count": 1, "files": ["a.odt"], "kept_in": "~/old"}
+        thread = _officer_thread(execution_lane="pinned")
+        thread["metadata"] |= {
+            "vm": {"provision_generation": str(uuid4())},
+            "cloud_uploads_lost": {"folders": [files]},
+        }
+        db.officer_jobs_in_flight = AsyncMock(return_value=[])
+        db.get_thread = AsyncMock(return_value=thread)
+
+        with pytest.raises(HTTPException) as refused:
+            await controls_composition.thread_retirement_operations(
+                orch_main.app.state.resources
+            ).end_thread_flow(THREAD_ID, thread, permanent=True, force=force)
+
+        assert refused.value.status_code == 409
+        assert refused.value.detail["code"] == "session_vm_is_starting"
+        db.begin_pinned_thread_retirement.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_direct_end_returns_post_locked_in_flight_warning_without_cleanup(
         self, db, monkeypatch
     ):
