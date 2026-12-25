@@ -337,10 +337,10 @@ async def test_restore_after_end_is_refused_while_the_old_pod_is_not_proven_gone
     assert workspace["status"] == "retiring_process_zero"
     assert workspace["_runtime_incarnation"] == case.pod_uid
 
-    # The workspace gate refuses a Session whose Pod is retiring.
+    # A Resume first finishes the End it finds, and this one cannot be finished.
     with pytest.raises(HTTPException) as refused_resume:
         await initial.resume_case(database, case, actor)
-    assert refused_resume.value.status_code == 409
+    assert refused_resume.value.status_code == 503
     assert await database.get_thread(case.thread_id) == pending
 
     passes = await ensure_passes(case, database)
