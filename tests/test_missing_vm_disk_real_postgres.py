@@ -106,14 +106,16 @@ def _said(caplog, owner):
 
 
 async def _waiting(db, monkeypatch, lane="pinned"):
-    """A Job that starts again. Its VM is gone, and its disk was kept."""
+    """A Job that starts again. An agent worked in its VM, which is gone, and its disk
+    was kept."""
     job = await _job(db, monkeypatch, "a_disk", lane)
     await _unchecked(
         db,
         "UPDATE jobs SET context=jsonb_set(context,'{last_vm,namespace}',"
-        "to_jsonb($2::text)) WHERE id=$1",
+        "to_jsonb($2::text))||$3::jsonb WHERE id=$1",
         UUID(job.owner),
         controller_module.VM_NAMESPACE,
+        json.dumps({WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY: {"version": 1}}),
     )
     # With a second Job in the test it would ask somebody else.
     job.provisioner._http_client = CLIENT(

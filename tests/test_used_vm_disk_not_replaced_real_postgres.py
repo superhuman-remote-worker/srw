@@ -515,6 +515,9 @@ async def test_no_pass_tries_the_start_of_a_session_again(db, monkeypatch):
     hosting = await _owner(db, monkeypatch, "thread")
     hosting.cluster.volume_lost(hosting.owner)
     assert not await hosting.start()
+    # Whether the kept disk is there, and then for the VM.
+    asked = list(hosting.requests)
+    assert asked == ["GET", "POST"]
     await db.execute(
         "UPDATE threads SET metadata=jsonb_set(metadata,'{config_override}',"
         '\'{"workspace":{"backend":"vm"}}\') WHERE id=$1',
@@ -529,7 +532,7 @@ async def test_no_pass_tries_the_start_of_a_session_again(db, monkeypatch):
     )
 
     suspension.restore.assert_not_awaited()
-    assert hosting.requests == ["POST"]
+    assert hosting.requests == asked
 
 
 @pytest.mark.asyncio
