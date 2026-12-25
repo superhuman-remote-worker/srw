@@ -332,6 +332,27 @@ async def test_a_kept_home_is_not_written_over_by_a_snapshot(
     assert not (home / "todos.yaml").exists()
 
 
+@pytest.mark.asyncio
+@IN_A_PROJECT
+@pytest.mark.parametrize("held", [False, True], ids=["new-pod", "same-pod"])
+async def test_a_home_with_foreign_files_is_refused_untouched(
+    tmp_path, monkeypatch, remote, library, home, project, held
+):
+    (home / "plan.md").write_text("somebody's plan\n")
+    (home / "notes").mkdir()
+    (home / "notes/a.txt").write_text("a\n")
+    before = files_in(home)
+    if held:
+        hold_snapshot(tmp_path, {"plan.md": "plan, first\n", "todos.yaml": "t\n"})
+
+    setup = Setup(monkeypatch, home, remote, library=library if project else None)
+    with pytest.raises(RuntimeError, match="is not empty"):
+        await setup.run()
+
+    assert files_in(home) == before
+    assert not (home / ".git").exists()
+
+
 # --- A crash in between ---
 
 

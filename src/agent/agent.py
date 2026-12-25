@@ -4382,8 +4382,10 @@ class UniversalAgent:
             _root_is_empty = _shell_workspace and not workspace_is_seeded(
                 self._workspace_manager.backend
             )
+            # A root that holds something else is refused as it is, before a
+            # clone, the snapshot or `git init` writes into it.
             git_mgr = None
-            if _clone_unfinished:
+            if _clone_unfinished or _root_is_empty:
                 git_mgr = self._workspace_manager.attach_job_repository()
             if git_mgr is None:
                 git_mgr = _clone_repo_with_retry(
