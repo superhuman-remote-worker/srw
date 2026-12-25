@@ -96,6 +96,11 @@ _start_retries: dict[str, int] = {}
 # Three missed answers allow one-off failures without hiding a broken check.
 WAKE_ALERT_THRESHOLD = 3
 
+# Why a worker job started, for the person's inbox.
+STARTED_BY_SCHEDULE = "Started by the officer's own schedule."
+STARTED_BY_ANSWER = "Started by an answer to one of its messages."
+STARTED_BY_REQUEST = "Started by a run request, by hand or from outside."
+
 # Why a due wake check did not fire (the automation's ``last_status``).
 SKIP_WORKER_UNFINISHED = "Skipped: the officer's worker job {job} has not ended."
 SKIP_REPLIES_WAITING = "Skipped: answers to the officer are waiting."
@@ -487,26 +492,21 @@ async def _notify_worker(
 
 
 async def notify_worker_started(
-    worker: Mapping[str, Any], job: Mapping[str, Any], text: str | None = None
+    worker: Mapping[str, Any],
+    job: Mapping[str, Any],
+    text: str | None = None,
 ) -> None:
-    """Called after commit on all three paths. Opt out before writing the inbox."""
+    """Called after commit by every path that starts a worker, with the reason
+    the person reads. Opt out before writing the inbox."""
     if not notification_service.is_available or not (
         worker.get("officer_settings") or {}
     ).get("woken", True):
         return
-    if text is None:
-        context = job.get("context") or {}
-        if isinstance(context, str):
-            context = json.loads(context)
-        text = {
-            "cron": "Started by the officer's own schedule.",
-            "officer_reply": "Started by an answer to one of its messages.",
-        }.get(
-            context.get("automation_trigger"),
-            "Started by a run request, by hand or from outside.",
-        )
     await _notify_worker(
-        notification_service.record_officer_woken, worker, job["id"], body=text
+        notification_service.record_officer_woken,
+        worker,
+        job["id"],
+        body=text or STARTED_BY_REQUEST,
     )
 
 
@@ -858,6 +858,7 @@ async def _start_pending_replies(
         await store.set_last_status(conn, worker["id"], result.detail)
         return
     after.started = result.job
+    after.start_notice = STARTED_BY_ANSWER
     # Queue removal and the new job commit together. Remove carried entries
     # from the ended job too, so a later manual resume cannot read them again.
     for answer in answers:

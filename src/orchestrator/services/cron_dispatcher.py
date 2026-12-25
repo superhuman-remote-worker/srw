@@ -192,8 +192,7 @@ class _OfficerSkip(Exception):
 async def _create_due_job(
     db: Any, conn: Any, row: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """Create the job of a due automation. An ordinary automation fires as it
-    always did. An officer's two automations follow the officer's rules
+    """Create the job of a due automation. An officer's two automations follow the officer's rules
     (``officer_loop``): a wake check does not fire while the officer is busy,
     and a worker with a schedule of its own starts through the one function
     that never runs two worker jobs side by side.
@@ -203,13 +202,6 @@ async def _create_due_job(
         skipped = await officer_loop.wake_check_may_fire(conn, row)
         if skipped is not None:
             raise _OfficerSkip(skipped)
-        # The loop can only read the check named by last_job_id. Commit the
-        # job with that pointer and the schedule. A savepoint lets the tick
-        # record a refused insert without aborting the claim transaction.
-        async with conn.transaction():
-            return await create_job_from_automation(
-                db, row, trigger_kind="cron", conn=conn
-            )
     elif role == officer_loop.ROLE_WORKER:
         # In the tick's transaction, on the worker row the tick holds. The
         # tick counts and records the fire itself (``count=False``).
@@ -219,7 +211,13 @@ async def _create_due_job(
         if not result.started:
             raise _OfficerSkip(result.detail)
         return result.job
-    return await create_job_from_automation(db, row, trigger_kind="cron")
+    # In the tick's transaction: the job commits with its automation's schedule
+    # and, for a wake check, with the pointer the officer's loop reads. The
+    # savepoint lets the tick record a refused insert without losing its claim.
+    # On a connection of its own the insert would wait for the pool while the
+    # tick holds a row that others wait for.
+    async with conn.transaction():
+        return await create_job_from_automation(db, row, trigger_kind="cron", conn=conn)
 
 
 async def _process_one_due_automation(
@@ -381,7 +379,6 @@ async def _process_one_due_automation(
                                     automation_id,
                                     next_run_at=next_run,
                                 )
-                                await officer_loop.record_wake_fire_failure(conn, row)
                             else:
                                 _fire_retries.pop(automation_id, None)
                                 await db.advance_automation_after_fire(
@@ -404,7 +401,9 @@ async def _process_one_due_automation(
     # fire (the job still runs, just without a dedicated repo). This is the
     # parity fix so cron-spawned jobs get a workspace repo like manual jobs.
     if created_job is not None and row.get("officer_role") == officer_loop.ROLE_WORKER:
-        await officer_loop.notify_worker_started(row, created_job)
+        await officer_loop.notify_worker_started(
+            row, created_job, officer_loop.STARTED_BY_SCHEDULE
+        )
     if created_job is not None and provision_repo is not None:
         try:
             await provision_repo(created_job, db)

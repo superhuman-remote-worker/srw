@@ -1480,6 +1480,23 @@ class TestOneConnectionIsEnough:
         assert len(await _jobs(db, officer.worker)) == 1
 
     @pytest.mark.asyncio
+    async def test_an_ordinary_schedule(self, db, narrow, home):
+        automation = await db.create_automation(
+            owner_id=home.owner,
+            project_id=home.project,
+            name="digest",
+            trigger_type="cron",
+            cron_expr="0 * * * *",
+            expert="developer",
+            prompt="Write the digest.",
+            next_run_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        await _due(db, str(automation["id"]))
+        assert await self._soon(cron_dispatcher._process_one_due_automation(narrow))
+        (job,) = await _jobs(db, str(automation["id"]))
+        assert job["description"] == "Write the digest."
+
+    @pytest.mark.asyncio
     async def test_as_many_starts_at_once_as_there_are_connections(self, db, pg, home):
         officers = [await _officer(db, home, name=f"officer-{n}") for n in range(3)]
         pool = PostgresDB(pg["dsn"], min_connections=3, max_connections=3)
@@ -1588,9 +1605,8 @@ class TestOfficerNotices:
                 assert notices[-1]["steps"] == 0  # high priority sends immediately
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("no_job", [False, True])
     async def test_refused_due_fires_retry_notice_and_reset_on_good_check(
-        self, db, home, feed, monkeypatch, no_job
+        self, db, home, feed, monkeypatch
     ):
         officer = await _officer(db, home)
         creator = cron_dispatcher.create_job_from_automation
@@ -1599,12 +1615,8 @@ class TestOfficerNotices:
         monkeypatch.setattr(feed, "record_officer_wake_failing", failing_record)
         for round_number in range(2):
             monkeypatch.setattr(feed, "record_officer_wake_failing", failing_record)
-            refused = (
-                AsyncMock(return_value=None)
-                if no_job
-                else AsyncMock(
-                    side_effect=HTTPException(409, "expert is gone: private error")
-                )
+            refused = AsyncMock(
+                side_effect=HTTPException(409, "expert is gone: private error")
             )
             monkeypatch.setattr(cron_dispatcher, "create_job_from_automation", refused)
             for count in range(4):
@@ -1701,9 +1713,33 @@ class TestOfficerNotices:
         assert await officer_loop.officer_pass(db) == 1
         notices = await _notices(db, home, "officer_woken")
         assert len(notices) == 3
-        assert {n["source_id"] for n in notices} == {
-            str(j["id"]) for j in await _jobs(db, officer.worker)
+        started = [str(j["id"]) for j in await _jobs(db, officer.worker)]
+        assert {n["source_id"]: n["body"] for n in notices} == {
+            started[0]: officer_loop.STARTED_BY_SCHEDULE,
+            started[1]: officer_loop.STARTED_BY_REQUEST,
+            started[2]: officer_loop.STARTED_BY_REQUEST,
         }
+
+    @pytest.mark.asyncio
+    async def test_a_start_by_an_answer_says_so(self, db, home, feed):
+        officer, job = await _reply_home(db, home)
+        await _person_reply(db, job)
+        assert await officer_loop.officer_pass(db) == 1
+        (notice,) = await _notices(db, home, "officer_woken")
+        assert notice["body"] == officer_loop.STARTED_BY_ANSWER
+
+    @pytest.mark.asyncio
+    async def test_an_archived_project_is_no_broken_check(self, db, home, feed):
+        officer = await _officer(db, home)
+        await db.execute(
+            "UPDATE projects SET status = 'archived' WHERE id = $1", UUID(home.project)
+        )
+        for _ in range(4):
+            await _due(db, officer.wake)
+            assert await cron_dispatcher._process_one_due_automation(db)
+            await officer_loop.officer_pass(db)
+        assert not await _jobs(db, officer.wake)
+        assert not await _notices(db, home, "officer_wake_failing")
 
     @pytest.mark.asyncio
     async def test_overdue_even_when_held_without_new_work(self, db, home, feed):

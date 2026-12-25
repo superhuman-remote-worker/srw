@@ -242,7 +242,7 @@ class TestProcessOneDueAutomation:
     @pytest.mark.parametrize(
         "result, counted",
         [
-            (None, True),
+            (None, False),  # the project is archived
             (RuntimeError("broken"), True),
             (cron_dispatcher._OfficerSkip("Skipped: the officer is busy."), False),
             (
@@ -253,7 +253,7 @@ class TestProcessOneDueAutomation:
             ),
         ],
     )
-    async def test_wake_fire_failure_counts_only_refusals_and_missing_jobs(
+    async def test_wake_fire_failure_counts_only_refusals(
         self, monkeypatch, result, counted
     ):
         row = {

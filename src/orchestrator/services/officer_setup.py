@@ -86,9 +86,10 @@ DEFAULT_WAKE_PROMPT = (
     "want handled, decided or looked at.\n"
     "- Something arrived that changes an item in the memory, for example a new "
     "deadline, a new request or its end.\n"
-    '- A "look again on" date in the memory is today or has passed.\n\n'
-    "An item that is already in the memory, handled or open, is no reason by "
-    "itself, however urgent it is: the officer knows about it. The same goes "
+    '- The "look again on" date of an open item in the memory is today or has '
+    "passed, or an open item has no such date.\n\n"
+    "Any other item that is already in the memory, handled or open, is no reason "
+    "by itself, however urgent it is: the officer knows about it. The same goes "
     "for a copy or a reminder that brings nothing new. Advertising, "
     "newsletters and automatic receipts are no reason either. If you are not "
     "sure about something new, wake the officer.\n\n"

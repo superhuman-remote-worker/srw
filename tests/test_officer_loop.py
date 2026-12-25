@@ -112,24 +112,6 @@ class TestReadingAWakeJob:
 
 class TestWakeNotices:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "trigger, expected",
-        [
-            ("cron", "own schedule"),
-            ("manual", "run request"),
-            ("officer_reply", "an answer"),
-        ],
-    )
-    async def test_start_notice_names_the_trigger(self, monkeypatch, trigger, expected):
-        service = MagicMock(is_available=True, record_officer_woken=AsyncMock())
-        monkeypatch.setattr(officer_loop, "notification_service", service)
-        await officer_loop.notify_worker_started(
-            {"id": "a1", "owner_id": "u1", "officer": "home"},
-            {"id": "j1", "context": {"automation_trigger": trigger}},
-        )
-        assert expected in service.record_officer_woken.call_args.kwargs["body"]
-
-    @pytest.mark.asyncio
     async def test_history_streak_keeps_its_name_and_good_answer_resets(
         self, monkeypatch
     ):
