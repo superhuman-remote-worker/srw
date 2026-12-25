@@ -244,6 +244,23 @@ async def test_the_unsent_files_of_a_dead_client_are_put_aside(folder, caplog, w
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("way", ("end", "forced_end", "delete"))
+async def test_the_answer_of_an_end_says_where_the_files_are_now(folder, way):
+    cached(folder.base, "draft.odt", dirty=True)
+    manager = folder.manager(folder.terminal)
+
+    await manager.retire_existing(
+        abandon_uploads=way != "end", put_aside=way != "delete"
+    )
+
+    entry = {"folder": "docs", "count": 1, "files": ["draft.odt"]}
+    if way != "delete":
+        (name,) = aside(folder.home)
+        entry["kept_in"] = f"~/unsent-cloud-files/{name}"
+    assert manager.lost_uploads == [entry]
+
+
+@pytest.mark.asyncio
 async def test_a_delete_puts_nothing_aside(folder, caplog):
     cached(folder.base, "draft.odt", dirty=True)
 

@@ -212,6 +212,30 @@ REMOVE_STATE_DIR_SHELL = f"""_srw_remove_state_dir() {{
 """
 
 
+def _said_of_unsent_files(output: str) -> list[dict[str, Any]]:
+    found = []
+    for line in _UNSENT_LINE.findall(str(output)):
+        try:
+            found.append(dict(json.loads(line)))
+        except (ValueError, TypeError):
+            found.append({})
+    return found
+
+
+def _say_where_they_are(lost: list[dict[str, Any]], output: str) -> None:
+    """Name in the entries of ``lost`` the directory (``kept_in``) in which the
+    home folder still has their files: the script put them aside after it had
+    listed them."""
+    for said in _said_of_unsent_files(output):
+        at = str(said.get("at") or "")
+        if not at.startswith(f"{UNSENT_FILES_DIR}/"):
+            continue
+        for entry in lost:
+            if entry["folder"] == said.get("folder") and "kept_in" not in entry:
+                entry["kept_in"] = f"~/{at[:300]}"
+                break
+
+
 def warn_of_unsent_files(thread_id: str, output: str) -> None:
     """One WARNING for each place where the script that printed ``output`` put
     unsent files, or could not (:data:`REMOVE_STATE_DIR_SHELL`)."""
@@ -220,11 +244,7 @@ def warn_of_unsent_files(thread_id: str, output: str) -> None:
         # The names come from the cloud, and the workspace printed them.
         return "".join(c if c.isprintable() else "?" for c in str(value)[:300])
 
-    for line in _UNSENT_LINE.findall(str(output)):
-        try:
-            said = dict(json.loads(line))
-        except (ValueError, TypeError):
-            said = {}
+    for said in _said_of_unsent_files(output):
         if not said.get("at"):
             logger.warning(
                 'Session %s: the unsent files of the cloud folder "%s" cannot be '
@@ -2541,7 +2561,9 @@ echo "{_OK}"
             operation=f"terminal rclone cleanup {name}",
         )
         warn_of_unsent_files(self.thread_id, output)
-        self.lost_uploads += read_uploads(output, UPLOADS_LOST)
+        lost = read_uploads(output, UPLOADS_LOST)
+        _say_where_they_are(lost, output)
+        self.lost_uploads += lost
         waiting = read_uploads(output, UPLOADS_WAITING)
         if waiting:
             raise CloudUploadsWaiting(waiting)
