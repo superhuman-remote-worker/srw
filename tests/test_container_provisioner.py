@@ -9604,8 +9604,10 @@ class TestWorkspaceNamedResourceAuthority:
         self, job_end_quiesce
     ):
         """A required capture never gets the second try, which leaves the
-        repositories out: one capture, and the release is refused."""
+        repositories out: one capture, and without a volume the release is
+        refused."""
         p, identity = self._live_release(capture=AsyncMock(return_value=False))
+        identity = replace(identity, pvc_uid=None)
 
         assert not await p.release_workspace(
             self.JOB_OWNER,
@@ -9628,8 +9630,9 @@ class TestWorkspaceNamedResourceAuthority:
         self, job_end_quiesce, saved, caplog
     ):
         """The current snapshot is of the VM that the job went on in, so this
-        container has the only copy of its own files."""
+        container, which has no volume, has the only copy of its own files."""
         p, identity = self._live_release(capture=AsyncMock(return_value=saved))
+        identity = replace(identity, pvc_uid=None)
 
         released = await p.release_workspace(
             self.JOB_OWNER,
