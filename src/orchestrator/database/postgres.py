@@ -68189,24 +68189,33 @@ class PostgresDB:
         """What is open for a repository of this Job's own.
 
         ``open``: its name in the records that ``trg_managed_job_repository_cleanup``
-        asks about. ``unnamed``: the row of the Job does not name one. Git did not
-        answer when the Job was made, or the server stopped before it wrote the name.
+        asks about. ``owners``: the Git users in those. ``marker``: what its
+        description in Git has to say. ``unnamed``: the row of the Job does not name
+        one. Git did not answer when the Job was made, or the server stopped before
+        it wrote the name.
         """
         async with self.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT j.repo_name IS NULL AS unnamed,COALESCE("
-                "(SELECT a.repo_name FROM managed_repository_authorities a "
-                "WHERE a.authority_kind='job' AND a.authority_id=j.id "
-                "AND a.status IN ('provisioning','active','revoking') "
-                "ORDER BY a.generation DESC LIMIT 1),"
-                "(SELECT i.repo_name FROM managed_repository_creation_intents i "
-                "WHERE i.authority_kind='job' AND i.authority_id=j.id "
-                "AND i.status IN ('pending','created','deleting') "
-                "ORDER BY i.generation DESC LIMIT 1)) AS open "
-                "FROM jobs j WHERE j.id=$1",
+            unnamed = await conn.fetchval(
+                "SELECT repo_name IS NULL FROM jobs WHERE id=$1", UUID(str(job_id))
+            )
+            rows = await conn.fetch(
+                "SELECT 0 AS kind,generation,repo_name,repository_owner,"
+                "NULL AS marker FROM managed_repository_authorities "
+                "WHERE authority_kind='job' AND authority_id=$1 "
+                "AND status IN ('provisioning','active','revoking') UNION ALL "
+                "SELECT 1,generation,repo_name,repository_owner,intent_marker::text "
+                "FROM managed_repository_creation_intents "
+                "WHERE authority_kind='job' AND authority_id=$1 "
+                "AND status IN ('pending','created','deleting') "
+                "ORDER BY kind,generation DESC",
                 UUID(str(job_id)),
             )
-        return dict(row) if row is not None else {"unnamed": False, "open": None}
+        return {
+            "unnamed": unnamed is True,
+            "open": rows[0]["repo_name"] if rows else None,
+            "owners": sorted({row["repository_owner"] for row in rows}),
+            "marker": next((row["marker"] for row in rows if row["marker"]), None),
+        }
 
     async def finish_managed_repository_creation_cleanup(self, intent_id: str) -> bool:
         async with self.acquire() as conn:

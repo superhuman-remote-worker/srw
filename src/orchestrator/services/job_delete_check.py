@@ -216,15 +216,30 @@ def recovery_is_paused() -> JobDeleteRefused:
     )
 
 
-def creation_has_stopped() -> JobDeleteRefused:
+def creation_has_stopped(*, let_it_end: bool) -> JobDeleteRefused:
+    """``let_it_end``: this server gives the VM of a cancelled Job not back."""
+    if let_it_end:
+        return JobDeleteRefused(
+            "job_vm_creation_stopped_let_it_end",
+            "The job was not deleted: the creation of its VM has stopped. Resume the "
+            "job, let it run to its end, then delete it. Don't cancel it: this server "
+            "can't delete it once it is cancelled.",
+        )
     return JobDeleteRefused(
         "job_vm_creation_stopped",
-        "The creation of its VM has stopped. Resume the job, then delete it when its "
-        "VM is there.",
+        "The job was not deleted: the creation of its VM has stopped. Resume the job. "
+        "When its VM is there, cancel the job, then delete it.",
     )
 
 
-def vm_comes_first() -> JobDeleteRefused:
+def vm_comes_first(*, let_it_end: bool) -> JobDeleteRefused:
+    if let_it_end:
+        return JobDeleteRefused(
+            "job_vm_not_made_let_it_end",
+            "The job was not deleted: its VM is not made yet. Let the job run to its "
+            "end, then delete it. Don't cancel it: this server can't delete it once it "
+            "is cancelled.",
+        )
     return JobDeleteRefused(
         "job_vm_not_made",
         "The job was not deleted: its VM is not made yet, and this version of SRW "
@@ -468,6 +483,8 @@ async def _with_a_charge(
         "WHERE v.request_id=r.request_id AND v.state<>'released') AS has_room,"
         # No pass goes on with such a creation.
         "r.state='attention' AS has_stopped,r.reason,r.admission_deadline,"
+        "r.controller_configuration#>>'{resource_admission,policy_digest}' IS NOT NULL "
+        "AS gets_a_charge,"
         f"{_CAN_BE_GIVEN_UP_SQL} AS can_be_given_up "
         "FROM vm_creation_retries r WHERE r.owner_kind='job' AND r.job_id=$1 "
         "ORDER BY r.created_at,r.request_id",
@@ -609,15 +626,19 @@ def _vm_is_not_made(
     job: Mapping[str, Any], context: Mapping[str, Any], row: Mapping[str, Any]
 ) -> JobDeleteRefused:
     """No Delete can take this creation back. The way out, when the Job has one."""
-    if job["execution_lane"] == "stateless" and not (
-        cancel_retention_admission_enabled()
-    ):
+    if not row["gets_a_charge"]:
         # Once it has its VM, its Delete needs an update too.
         return vm_needs_an_update()
+    # The same Jobs as in the last check of ``refuse_a_delete_that_cannot_finish``.
+    let_it_end = (
+        job["execution_lane"] == "stateless"
+        and job["parent_job_id"] is None
+        and not cancel_retention_admission_enabled()
+    )
     if not row["has_stopped"]:
         if job["status"] in _ENDED_JOB_STATUSES:
             return vm_needs_an_update()
-        return vm_comes_first()
+        return vm_comes_first(let_it_end=let_it_end)
     # What the page asks before it offers a Resume.
     request_id, deadline = str(row["request_id"]), row["admission_deadline"]
     seen = vm_creation_projection(
@@ -637,7 +658,7 @@ def _vm_is_not_made(
         }
     )
     if seen is not None and seen["resumable"]:
-        return creation_has_stopped()
+        return creation_has_stopped(let_it_end=let_it_end)
     return vm_needs_an_update()
 
 

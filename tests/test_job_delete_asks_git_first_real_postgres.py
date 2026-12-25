@@ -40,6 +40,7 @@ from tests.test_charged_vm_job_delete_real_postgres import (
 from tests.test_vm_job_delete_asks_first_real_postgres import Person
 
 GIT_AWAY = (503, "job_git_unreachable")
+GIT_NEEDS_ADMIN = (409, "job_git_needs_admin")
 KINDS = pytest.mark.parametrize("kind", ["container", "vm", "vm of the shared pool"])
 
 
@@ -98,6 +99,8 @@ async def _an_ended(db, monkeypatch, kind, *, named):
         owner, _controller, _reconciler, person = await _an_ended_job(
             db, monkeypatch, "failed", lane
         )
+        await _has_talked(db, owner)
+        person.talked = 1
     if not named:
         # ``Person`` gives every Job a repository.
         db.get_job = get_job
@@ -197,9 +200,44 @@ async def test_nothing_goes_while_git_is_away(charged_db, monkeypatch, kind, wha
 
 @pytest.mark.asyncio
 @KINDS
-@pytest.mark.parametrize("says", ["away", "silent", 500, 502, 401, 403])
+@pytest.mark.parametrize("why", ["marker", "git user"])
+async def test_a_repository_that_git_will_not_give_up_keeps_the_whole_job(
+    charged_db, monkeypatch, caplog, kind, why
+):
+    """Git answers, and the delete of the repository would fail at every click."""
+    db = charged_db
+    owner, person, git = await _an_ended(db, monkeypatch, kind, named=True)
+    name = f"job-{str(owner)[:8]}"
+    await _has_records(db, git, owner, "made")
+    if why == "marker":
+        git.repositories[name] = "The sums of the third quarter"
+    else:
+        git.client._user = "somebody"
+
+    await person.is_refused(GIT_NEEDS_ADMIN)
+    assert await person.click() == GIT_NEEDS_ADMIN
+
+    assert person.took == [] and await _conversation(db, owner) == 1
+    assert person.controller.vm_present is person.controller.disk_present
+    assert person.controller.vm_present is (kind != "container")
+    assert await db.fetchval("SELECT count(*) FROM jobs WHERE id=$1", owner) == 1
+    assert await _records(db, owner) == ["created"]
+    assert name in caplog.text and "WARNING" in caplog.text
+
+    # What an administrator does about it.
+    if why == "marker":
+        del git.repositories[name]
+    else:
+        git.client._user = "srw"
+    assert await person.click() == "deleted"
+    assert git.repositories == {} and await _records(db, owner) == ["deleted"]
+
+
+@pytest.mark.asyncio
+@KINDS
+@pytest.mark.parametrize("says", ["away", "silent", 500, 502, 301, 307, 401, 403])
 async def test_a_job_with_its_repository_waits_for_git_too(
-    charged_db, monkeypatch, kind, says
+    charged_db, monkeypatch, caplog, kind, says
 ):
     db = charged_db
     monkeypatch.setattr(gitea, "_ANSWER_SECONDS", 0.2, raising=False)
@@ -209,10 +247,14 @@ async def test_a_job_with_its_repository_waits_for_git_too(
     git.says = says
 
     began = time.monotonic()
-    await person.is_refused(GIT_AWAY)
+    # A refused login does not pass by itself, nor does another name of the repository.
+    by_itself = says in ("away", "silent", 500, 502)
+    await person.is_refused(GIT_AWAY if by_itself else GIT_NEEDS_ADMIN)
 
     # Two clicks, and Git would have said something after three seconds.
     assert time.monotonic() - began < 3
+    assert "WARNING" in caplog.text and name in caplog.text
+    assert isinstance(says, str) or str(says) in caplog.text
     assert list(git.repositories) == [name]
     git.says = "up"
     assert await person.click() == "deleted"
@@ -240,9 +282,14 @@ async def test_a_key_that_nobody_can_revoke_keeps_the_whole_job(
     db = charged_db
     owner, person, git = await _an_ended(db, monkeypatch, "container", named=False)
     await _has_records(db, git, owner, "active")
-    git.client._url, git.client._initialized = "", False
+    url, git.client._url, git.client._initialized = git.client._url, "", False
 
-    await person.is_refused(GIT_AWAY)
+    await person.is_refused(GIT_NEEDS_ADMIN)
+
+    # Set up again, and empty.
+    git.client._url, git.client._initialized = url, True
+    git.repositories.clear()
+    assert await person.click() == "deleted"
 
 
 @pytest.mark.asyncio

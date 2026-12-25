@@ -77,6 +77,9 @@ DELETE_VM_LEFT = (409, "job_vm_delete_left_open")
 IS_GIVEN_UP = (503, "job_cancelled_vm_not_given_up")
 VM_NOT_MADE = (409, "job_vm_not_made")
 CREATION_STOPPED = (409, "job_vm_creation_stopped")
+# On the shared pool, where nobody gives the VM of a cancelled Job back.
+VM_NOT_MADE_LET_IT_END = (409, "job_vm_not_made_let_it_end")
+CREATION_STOPPED_LET_IT_END = (409, "job_vm_creation_stopped_let_it_end")
 SWITCH = pytest.mark.parametrize("switch", ["false", "true"])
 
 
@@ -782,8 +785,8 @@ async def test_without_room_admission_a_first_vm_cannot_be_given_up(
     db, monkeypatch, status, switch
 ):
     """PostgreSQL knows "it was never asked for" only from a VM that waited for room.
-    A click would cancel the Job, and no later one would end it. Without the switch
-    no Delete ends either when it has its VM, so that is no way out."""
+    A click would cancel the Job, and no later one would end it. Its VM would be
+    recorded without a charge, and that has no proof either: no way out."""
     monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", switch)
     owner, person, _maintenance = await _waits_for_its_first_vm(
         db, monkeypatch, "stateless"
@@ -792,8 +795,7 @@ async def test_without_room_admission_a_first_vm_cannot_be_given_up(
     monkeypatch.delenv("VM_RESOURCE_ADMISSION_CONFIG")
     await _is_now(db, owner, status)
 
-    way_out = switch == "true" and status != "cancelled"
-    await person.is_refused(VM_NOT_MADE if way_out else VM_NEEDS_AN_UPDATE)
+    await person.is_refused(VM_NEEDS_AN_UPDATE)
 
 
 @pytest.mark.asyncio
@@ -807,11 +809,13 @@ async def test_room_admission_that_was_turned_off_gives_no_first_vm_up(
         db, monkeypatch, "stateless"
     )
     await _is_now(db, owner, status)
+    ended = status == "cancelled"
+    told = VM_NEEDS_AN_UPDATE if ended else VM_NOT_MADE_LET_IT_END
     with monkeypatch.context() as off:
         off.delenv("VM_RESOURCE_ADMISSION_CONFIG")
-        await person.is_refused(VM_NEEDS_AN_UPDATE)
+        await person.is_refused(told)
     await _by_hand(db, "UPDATE vm_resource_admission_policy SET mode='off'")
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    await person.is_refused(told)
     await _by_hand(db, "UPDATE vm_resource_admission_policy SET mode='enforce'")
 
     assert await person.click() == IS_GIVEN_UP
@@ -883,9 +887,7 @@ async def test_a_first_vm_whose_creation_has_stopped_is_not_waited_for(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("admitted", [False, True])
-@pytest.mark.parametrize(
-    "why", ["the_reason", "it_was_cancelled", "no_retries", "no_vm_is_given_back"]
-)
+@pytest.mark.parametrize("why", ["the_reason", "it_was_cancelled", "no_retries"])
 async def test_a_stopped_creation_names_no_resume_that_leads_nowhere(
     db, monkeypatch, why, admitted
 ):
@@ -901,14 +903,60 @@ async def test_a_stopped_creation_names_no_resume_that_leads_nowhere(
         )
     elif why == "it_was_cancelled":
         await _set_status(db, owner, "cancelled")
-    elif why == "no_retries":
-        monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "false")
     else:
-        monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "false")
+        monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "false")
 
     # The passes go on with one that they have to take back.
     goes_on = admitted and why == "it_was_cancelled"
     await person.is_refused(IN_USE if goes_on else VM_NEEDS_AN_UPDATE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless", "child"])
+@pytest.mark.parametrize("status", ["paused", "failed"])
+async def test_a_stopped_creation_says_when_a_cancel_would_be_the_end(
+    db, monkeypatch, lane, status
+):
+    """Only the shared pool needs the switch for the VM of a cancelled Job, and not
+    for a child Job."""
+    owner, person, _maintenance = await _its_creation_has_stopped(
+        db, monkeypatch, "pinned" if lane == "pinned" else "stateless", admitted=False
+    )
+    if lane == "child":
+        await _is_a_child(db, owner)
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", "false")
+    await _set_status(db, owner, status)
+
+    let_it_end = lane == "stateless"
+    await person.is_refused(
+        CREATION_STOPPED_LET_IT_END if let_it_end else CREATION_STOPPED
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch", ["true", "false"])
+async def test_a_stopped_creation_of_a_child_can_be_told_to_cancel(
+    charged_db, monkeypatch, switch
+):
+    """No switch decides about a child Job: it goes after a Cancel."""
+    db = charged_db
+    monkeypatch.setenv("VM_JOB_CANCEL_RETENTION_ENABLED", switch)
+    owner, controller, reconciler = await _runs(db, monkeypatch, "paused")
+    await _on(db, owner, "stateless")
+    await _is_a_child(db, owner)
+    assert (await db.cancel_stateless_job(str(owner)))[0]
+    await _background(db, controller, owner, reconciler)
+
+    person = Person(db, controller, owner, talked=1)
+    assert await person.click() == "deleted"
+    assert not controller.vm_present and not controller.disk_present
+
+
+async def _is_a_child(db, owner):
+    parent = await db.fetchval(
+        "INSERT INTO jobs(description,status) VALUES('p','processing') RETURNING id"
+    )
+    await _by_hand(db, "UPDATE jobs SET parent_job_id=$2 WHERE id=$1", owner, parent)
 
 
 async def _its_creation_has_stopped(db, monkeypatch, lane, *, admitted):
@@ -971,7 +1019,7 @@ async def test_a_job_that_has_run_cannot_give_its_next_vm_up_like_a_first_one(
         )
     await _set_status(db, owner, "paused")
 
-    await person.is_refused(VM_NEEDS_AN_UPDATE)
+    await person.is_refused(VM_NOT_MADE_LET_IT_END)
 
 
 #: What is left of a repository, a container or an IDE of the Job, or of another

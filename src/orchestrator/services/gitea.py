@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx
 
@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 #: How long somebody who deletes a job waits for Git to say anything.
 _ANSWER_SECONDS = 5.0
+#: What :meth:`GiteaClient.cannot_delete_repo` says.
+GIT_IS_AWAY = "away"
+GIT_REFUSES = "refuses"
 
 #: The largest file ``get_file_bytes`` holds in memory unless its caller asks for
 #: more. Above it the read fails, which every caller reports, instead of taking
@@ -647,22 +650,51 @@ class GiteaClient:
             pass
         return "conflict"
 
-    async def answers_for_repo(self, name: str) -> bool:
-        """Whether Git says now if it has this repository. "No" is an answer too.
+    async def cannot_delete_repo(
+        self, name: str, *, intent_marker: str | None = None
+    ) -> str | None:
+        """What a delete of this repository would fail on now. It only asks.
 
-        False: it cannot be reached, has an error of its own, refuses the login, or
-        takes too long.
+        None: nothing, also when there is no such repository. ``GIT_IS_AWAY``: nobody
+        answers in time, or Git has an error of its own. ``GIT_REFUSES``: that does not
+        pass by itself, an administrator has to do something. The log says what it is.
+
+        ``intent_marker``: the one that :meth:`delete_repo` would be called with.
         """
+        if not self._url or not self._password:
+            logger.warning("Git is not set up, so repository %s stays", name)
+            return GIT_REFUSES
         try:
             async with asyncio.timeout(_ANSWER_SECONDS):
-                if not self._initialized and not await self.ensure_initialized():
-                    return False
-                status = await self.repository_creation_intent_status(
-                    name, intent_marker=str(uuid4())
+                ready = self._initialized or await self.ensure_initialized()
+                url = self._repo_api_url(name)
+                status = (await self._get_client().get(url)).status_code
+                changed = (
+                    status == 200
+                    and intent_marker is not None
+                    and await self.repository_creation_intent_status(
+                        name, intent_marker=intent_marker
+                    )
+                    == "conflict"
                 )
-        except TimeoutError:
-            return False
-        return status != "unavailable"
+        except (TimeoutError, httpx.HTTPError) as exc:
+            logger.warning(
+                "Git did not answer for repository %s: %s", name, type(exc).__name__
+            )
+            return GIT_IS_AWAY
+        if changed:
+            logger.warning(
+                "Repository %s cannot be deleted: its description in Git is not the "
+                "one that SRW gave it",
+                name,
+            )
+            return GIT_REFUSES
+        if status in (200, 404) and ready:
+            return None
+        logger.warning("Git answered %s for repository %s", status, name)
+        # A redirect: the repository has another name or owner now.
+        refused = status in (401, 403) or 300 <= status < 400
+        return GIT_REFUSES if refused else GIT_IS_AWAY
 
     async def create_repo(self, name: str, *, intent_marker: str) -> Optional[str]:
         """Create or exactly re-adopt one durable creation intent.

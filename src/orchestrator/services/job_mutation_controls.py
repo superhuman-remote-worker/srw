@@ -30,6 +30,7 @@ from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
 )
+from orchestrator.services.gitea import GIT_IS_AWAY, GIT_REFUSES
 from orchestrator.services.job_delete_check import JobDeleteRefused, editor_is_open
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
 from orchestrator.services.job_vm_final_save import JobVMCleanupStuck, JobVMSaveDue
@@ -99,10 +100,21 @@ _CHANGED_VOLUME_DELETE_MESSAGE = (
     "This job cannot be deleted yet: {why}. An administrator has to correct or "
     "delete that claim."
 )
-_GIT_UNREACHABLE_DELETE_MESSAGE = (
-    "Git can't be reached right now, so nothing of this job was deleted. Try again in "
-    "a moment."
-)
+_GIT_KEEPS_THE_REPOSITORY = {
+    GIT_IS_AWAY: (
+        503,
+        "job_git_unreachable",
+        "Git can't be reached right now, so nothing of this job was deleted. Try again "
+        "in a moment.",
+    ),
+    GIT_REFUSES: (
+        409,
+        "job_git_needs_admin",
+        "Nothing of this job was deleted: SRW can't delete its Git repository. An "
+        "administrator has to correct that first; the log of the server names the "
+        "reason. Then delete the job again.",
+    ),
+}
 # What a Delete says as it is, also from its workspace step.
 _THIS_DELETE_STOPS = (JobCheckpointPruneNotReady, JobDeleteRefused, JobVMAuditNotReady)
 # The guest of the job's VM does not answer. The VM is stopped from outside,
@@ -645,20 +657,31 @@ class JobControlOperations:
             if name is None and not getattr(d.gitea_client, "is_configured", True):
                 return False
             name = named
-        answers = getattr(d.gitea_client, "answers_for_repo", None)
-        if (answers is None or await answers(name)) and (
-            not unnamed
-            or await d.revoke_and_delete_managed_repository(
+        why = None
+        for owner in found.get("owners") or ():
+            if owner != d.gitea_client.repository_owner:
+                d.logger.warning(
+                    "Repository %s of job %s belongs to the Git user %s, and SRW is %s "
+                    "there now",
+                    name,
+                    job_id,
+                    owner,
+                    d.gitea_client.repository_owner,
+                )
+                why = GIT_REFUSES
+        ask = getattr(d.gitea_client, "cannot_delete_repo", None)
+        if why is None and ask is not None:
+            why = await ask(name, intent_marker=found.get("marker"))
+        if why is None and unnamed:
+            gone = await d.revoke_and_delete_managed_repository(
                 d.store, d.gitea_client, name
             )
-        ):
+            why = None if gone else GIT_IS_AWAY
+        if why is None:
             return True
+        status, code, message = _GIT_KEEPS_THE_REPOSITORY[why]
         raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "job_git_unreachable",
-                "message": _GIT_UNREACHABLE_DELETE_MESSAGE,
-            },
+            status_code=status, detail={"code": code, "message": message}
         )
 
     async def delete(
