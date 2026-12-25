@@ -976,6 +976,32 @@ session.
 Put a claim or a disk back only while no VM of this Job or session is being made, for
 example after **End**. Otherwise the VM can start on it before its files are complete.
 
+## An ended Job keeps the disk of its VM
+
+**Symptom.** A Job on a VM has ended, its VM is gone, and the claim
+`agent-vm-<id of the Job>-rootdisk` is still there. The Job's page does not show
+that. The orchestrator's log names the Job in a warning, once:
+
+- `its files were saved more than an hour ago, and the snapshot store has not made
+  the copy of them that has to stay`, or
+- `Rootdisk of ended job … is kept: it is not proven that its files were saved`, or
+- `force-deleted dirty instance kind=vm … bound=<id of the Job>`.
+
+**Cause.** With a snapshot store, the disk goes only when the store has the files of the
+VM, and a copy of them that no later end of the Job replaces. With the first warning
+only that copy is missing. It is tried again, and the disk goes by itself once it is
+made. The log says why it failed (`The archive jobs/<id>/history/volume-… could not be
+kept`), for example because the store is full or refuses to write there. With the other
+two the VM went before its files were saved or copied. Nothing tries that again, and the
+disk stays.
+
+**Fix.** For the first warning, repair the store. Otherwise delete the Job, which
+deletes the disk without saving it again. The same Delete takes the Job's
+conversation, its saved files in the snapshot store, and its Git repository, or its
+branch in a shared one, so copy out first what is still needed. If Delete answers
+`409` with `job_disk_delete_needs_update`, this version of SRW can't delete that disk,
+and nothing was deleted.
+
 ## A Job or session can't be deleted: its VM was made late
 
 **Symptom.** Resume or Delete of a Job, or End or Delete of a session, answers:
