@@ -7,7 +7,7 @@ Git; virtual jobs read their own durable prefix. History stays with Git.
 from __future__ import annotations
 
 import base64
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import UUID
@@ -126,6 +126,48 @@ def _check_virtual_ref(ref: str | None) -> None:
         raise HTTPException(400, "Virtual workspace files have no Git revisions")
 
 
+def _visible_virtual_files(
+    store: Any, prefix: str, directory: str
+) -> Iterator[tuple[str, int]]:
+    """``(path in the workspace, size)`` of every file a reader may see."""
+    for entry in store.list_bounded(
+        directory, MAX_JOB_LIST_BYTES, MAX_JOB_LIST_ENTRIES
+    ):
+        if not entry.key.startswith(directory):
+            raise HTTPException(503, "Workspace storage returned an invalid path")
+        relative = entry.key[len(prefix) :]
+        if ".." in relative.split("/"):
+            raise HTTPException(503, "Workspace storage returned an invalid path")
+        try:
+            _virtual_path_syntax(relative)
+        except HTTPException:
+            continue
+        if virtual_job_file_visible(relative):
+            yield relative, entry.size
+
+
+async def list_virtual_job_tree(job_id: str) -> list[dict[str, Any]]:
+    """Every visible file of a virtual job, in the shape of a Git tree listing."""
+    prefix = _virtual_prefix(job_id)
+    return await with_virtual_workspace_store(
+        lambda store: [
+            {"type": "blob", "path": path, "size": size}
+            for path, size in _visible_virtual_files(store, prefix, prefix)
+        ]
+    )
+
+
+async def read_virtual_job_file(job_id: str, path: str) -> bytes:
+    """One visible file of a virtual job, up to :data:`MAX_JOB_FILE_BYTES`."""
+    key = _virtual_prefix(job_id) + _virtual_path(path)
+    raw = await with_virtual_workspace_store(
+        lambda store: store.get_bounded(key, MAX_JOB_FILE_BYTES)
+    )
+    if len(raw) > MAX_JOB_FILE_BYTES:
+        raise HTTPException(413, "File is too large")
+    return raw
+
+
 async def _list_virtual_files(job_id: str, path: str) -> list[dict[str, Any]]:
     path = _virtual_path(path, directory=True)
     prefix = _virtual_prefix(job_id)
@@ -134,28 +176,15 @@ async def _list_virtual_files(job_id: str, path: str) -> list[dict[str, Any]]:
     def list_files(store: Any) -> list[dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
         # Descendants are needed to omit directories containing only hidden files.
-        for entry in store.list_bounded(
-            directory, MAX_JOB_LIST_BYTES, MAX_JOB_LIST_ENTRIES
-        ):
-            if not entry.key.startswith(directory):
-                raise HTTPException(503, "Workspace storage returned an invalid path")
-            relative = entry.key[len(prefix) :]
-            if ".." in relative.split("/"):
-                raise HTTPException(503, "Workspace storage returned an invalid path")
-            try:
-                _virtual_path_syntax(relative)
-            except HTTPException:
-                continue
-            if not virtual_job_file_visible(relative):
-                continue
-            tail = entry.key[len(directory) :]
+        for relative, size in _visible_virtual_files(store, prefix, directory):
+            tail = relative[len(directory) - len(prefix) :]
             name, separator, _rest = tail.partition("/")
             child = (path + "/" if path else "") + name
             result[name] = {
                 "name": name,
                 "path": child,
                 "type": "dir" if separator else "file",
-                "size": 0 if separator else entry.size,
+                "size": 0 if separator else size,
             }
         return sorted(result.values(), key=lambda entry: entry["path"])
 
@@ -173,12 +202,7 @@ async def _read_job_bytes(
     if authorized_job is not None and uses_virtual_job_files(authorized_job):
         _check_virtual_ref(ref)
         path = _virtual_path(path)
-        key = _virtual_prefix(job_id) + path
-        raw = await with_virtual_workspace_store(
-            lambda store: store.get_bounded(key, MAX_JOB_FILE_BYTES)
-        )
-        if len(raw) > MAX_JOB_FILE_BYTES:
-            raise HTTPException(413, "File is too large")
+        raw = await read_virtual_job_file(job_id, path)
         await _check_file_source(job_id, dependencies)
         return path, raw
     if not dependencies.forge.is_initialized:

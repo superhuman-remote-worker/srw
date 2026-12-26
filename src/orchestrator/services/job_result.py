@@ -2,9 +2,10 @@
 
 One answer for the result page, for a job that waits for review and for one
 that finished long ago (knowledge-base/knowledge/features/job_result_page.md).
-It is computed when it is read: one listing of the job's repository at the
-completion commit says for every named deliverable whether it is there and how
-big it is. It gates nothing.
+It is computed when it is read: one listing of the job's files says for every
+named deliverable whether it is there and how big it is. They are read from the
+job's repository at the completion commit or, for a job without a machine of its
+own, from the workspace store as they are now. It gates nothing.
 
 The first half of the module is pure: facts in, wording-free codes out. The
 verdict never uses the agent's own estimate in its favour; an estimate of
@@ -30,12 +31,14 @@ import logging
 import math
 import re
 from bisect import bisect_left
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from orchestrator.services import job_evidence
+from fastapi import HTTPException
+
+from orchestrator.services import job_evidence, job_repo_reads
 from orchestrator.services.deliverable_gate import (
     _resolve_repo_ref,
     normalize_deliverable_path,
@@ -482,38 +485,81 @@ async def _completion_claim(
     return None
 
 
-async def _open_tree(
+@dataclass(frozen=True, slots=True)
+class _Files:
+    """The job's files. ``tree`` is ``None`` when they could not be listed."""
+
+    tree: RepositoryTree | None = None
+    read: Callable[[str], Awaitable[bytes | None]] | None = None
+    revision: str | None = None
+
+
+def _kept_in_workspace_store(job: dict[str, Any]) -> bool:
+    try:
+        return job_repo_reads.uses_virtual_job_files(job)
+    except HTTPException:  # an unreadable workspace assignment
+        return False
+
+
+async def _open_workspace_store(job_id: str) -> _Files:
+    """The files of a job that has no machine and pushes to no repository."""
+    try:
+        listing = await job_repo_reads.list_virtual_job_tree(job_id)
+    except HTTPException:
+        logger.warning("Job result: file listing failed for job %s", job_id[:8])
+        return _Files()
+
+    async def read(path: str) -> bytes | None:
+        try:
+            return await job_repo_reads.read_virtual_job_file(job_id, path)
+        except HTTPException as error:
+            if error.status_code in (404, 413):
+                raise ItemUnavailable(error.status_code, str(error.detail)) from None
+            return None
+
+    return _Files(RepositoryTree(listing), read)
+
+
+async def _open_files(
     job: dict[str, Any], manifest: dict[str, Any] | None, *, store: Any, forge: Any
-) -> tuple[str | None, str | None, RepositoryTree | None]:
-    """``(repository, revision, listing)`` at the completion commit.
+) -> _Files:
+    """The job's files, in the repository at the completion commit.
 
     The repository comes from the job row, never from the manifest. Without a
     recorded commit the job branch's head answers.
     """
+    if _kept_in_workspace_store(job):
+        return await _open_workspace_store(str(job["id"]))
     revision = (manifest or {}).get("source_revision")
     if not (isinstance(revision, str) and re.fullmatch(r"[0-9a-fA-F]{40}", revision)):
         revision = None
     if not getattr(forge, "is_initialized", False):
-        return None, revision, None
+        return _Files(revision=revision)
     try:
         repo_name, ref = await _resolve_repo_ref(job, store)
         if not repo_name or not ref:
-            return None, revision, None
+            return _Files(revision=revision)
         if revision is None:
             revision = await forge.get_branch_head_sha(
                 repo_name, ref, redact_coordinates=True
             )
         if revision is None:
-            return repo_name, None, None
+            return _Files()
         listing = await forge.list_tree(repo_name, revision)
     except Exception:  # noqa: BLE001 -- an unreachable forge is an answer here
         logger.warning(
             "Job result: repository listing failed for job %s",
             str(job.get("id") or "")[:8],
         )
-        return None, revision, None
+        return _Files(revision=revision)
+
+    async def read(path: str) -> bytes | None:
+        return await forge.get_file_bytes(
+            repo_name, path, ref=revision, redact_coordinates=True
+        )
+
     tree = RepositoryTree(listing) if isinstance(listing, list) else None
-    return repo_name, revision, tree
+    return _Files(tree, read, revision)
 
 
 def _deliverables_of(
@@ -542,9 +588,9 @@ async def build_job_result(
     payload = claim.payload
     context = job_evidence.payload_dict(job.get("context")) or {}
 
-    _, revision, tree = await _open_tree(job, manifest, store=store, forge=forge)
-    if claim.delivery_unproven:
-        tree = None
+    files = await _open_files(job, manifest, store=store, forge=forge)
+    # Without a commit there is no older state a file could come from.
+    tree = None if claim.delivery_unproven and files.revision else files.tree
     deliverables = [
         describe_deliverable(path, canonical, required, tree)
         for path, canonical, required in _deliverables_of(job, claim)
@@ -584,7 +630,7 @@ async def build_job_result(
             payload.get("reported_at"),
             job.get("completed_at"),
         ),
-        "revision": revision,
+        "revision": files.revision,
         "verdict": judge(
             deliverables=deliverables,
             evidence=evidence,
@@ -634,22 +680,18 @@ async def open_result_item(
         (KB_DELIVERABLE_PREFIX, PR_DELIVERABLE_PREFIX, CLONED_REPO_PREFIX)
     ):
         raise ItemUnavailable(404, _NOT_FOUND)
-    repo_name, revision, tree = await _open_tree(
-        job, manifest, store=store, forge=forge
-    )
-    if repo_name is None or tree is None:
-        raise ItemUnavailable(503, "The job's repository cannot be read right now")
-    stored = tree.file(canonical)
+    files = await _open_files(job, manifest, store=store, forge=forge)
+    if files.tree is None or files.read is None:
+        raise ItemUnavailable(503, "The job's files cannot be read right now")
+    stored = files.tree.file(canonical)
     if stored is None:
-        raise ItemUnavailable(404, "The file is not in the job's repository")
+        raise ItemUnavailable(404, "The file is not among the job's files")
     path, size = stored
     if (size or 0) > CONTENT_LIMIT_BYTES:
         raise ItemUnavailable(413, "The file is too large to be opened here")
-    data = await forge.get_file_bytes(
-        repo_name, path, ref=revision, redact_coordinates=True
-    )
+    data = await files.read(path)
     if data is None:
-        raise ItemUnavailable(503, "The job's repository cannot be read right now")
+        raise ItemUnavailable(503, "The job's files cannot be read right now")
     media = detect_media(data, path, image_limit=CONTENT_LIMIT_BYTES)
     return ItemContent(
         data=data,

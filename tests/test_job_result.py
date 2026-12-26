@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import itertools
 import time
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
-from orchestrator.services import job_result
+from orchestrator.services import job_repo_reads, job_result
 from orchestrator.services.job_artifacts import ItemUnavailable
 from orchestrator.services.job_result import (
     RepositoryTree,
@@ -22,6 +24,7 @@ from orchestrator.services.job_result import (
 )
 from tests._job_result_fakes import (
     HEAD,
+    JOB_ID,
     STORE,
     FakeForge,
     approved,
@@ -518,6 +521,106 @@ class TestReadingTheRepository:
             answer = await result(row, forge)
             assert answer["deliverables"][0]["status"] == "not_checked"
             assert codes(answer["verdict"]) == ["deliverable_unchecked"]
+
+
+class WorkspaceStore:
+    """The workspace store of one job; ``outage`` is what every call raises."""
+
+    def __init__(self, files: dict[str, bytes], outage: Exception | None = None):
+        self.files = {f"jobs/{JOB_ID}/{path}": data for path, data in files.items()}
+        self.outage = outage
+
+    def list_bounded(self, prefix, max_bytes, max_entries):
+        return [
+            SimpleNamespace(key=key, size=len(data))
+            for key, data in self.files.items()
+            if key.startswith(prefix)
+        ]
+
+    def get_bounded(self, key, limit):
+        return self.files[key]
+
+    async def run(self, operation):
+        if self.outage is not None:
+            raise self.outage
+        return operation(self)
+
+
+VIRTUAL = {
+    "config_override": {"workspace": {"backend": "virtual"}},
+    # Every job has a repository. This one never pushes to it.
+    "repo_name": "job-never-pushed",
+}
+
+
+class TestReadingTheWorkspaceStore:
+    """A job without a machine of its own, such as an officer's worker."""
+
+    @pytest.fixture
+    def keep(self, monkeypatch):
+        def keep(files, outage=None):
+            store = WorkspaceStore(files, outage)
+            monkeypatch.setattr(
+                job_repo_reads, "with_virtual_workspace_store", store.run
+            )
+            return store
+
+        return keep
+
+    @pytest.mark.asyncio
+    async def test_its_files_are_found_and_opened(self, keep):
+        keep({"output/report.md": b"# Report\n", "output/empty.csv": b""})
+        named = ["output/report.md", "output/empty.csv", "output/gone.md"]
+        claim = {**CLAIM, "head_commit": None, "deliverables": named}
+        job, forge = job_row(claim, **VIRTUAL), FakeForge({})
+        answer = await result(job, forge)
+        assert [(d["path"], d["status"]) for d in answer["deliverables"]] == [
+            ("output/report.md", "found"),
+            ("output/empty.csv", "empty"),
+            ("output/gone.md", "missing"),
+        ]
+        assert answer["revision"] is None
+        opened = await open_result_item(
+            job, deliverable_id("output/report.md"), store=STORE, forge=forge
+        )
+        assert opened.data == b"# Report\n"
+        assert forge.listings == forge.reads == []
+
+    @pytest.mark.asyncio
+    async def test_a_hidden_file_stays_hidden(self, keep):
+        keep({"output/.env": b"KEY=1", "output/report.md": b"x"})
+        job = job_row({**CLAIM, "deliverables": ["output/.env"]}, **VIRTUAL)
+        answer = await result(job, FakeForge({}))
+        assert answer["deliverables"][0]["status"] == "missing"
+        with pytest.raises(ItemUnavailable) as refused:
+            await open_result_item(
+                job, deliverable_id("output/.env"), store=STORE, forge=FakeForge({})
+            )
+        assert refused.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_a_store_out_of_reach_is_an_answer(self, keep):
+        keep({}, HTTPException(503, "Workspace storage is unavailable"))
+        job = job_row(CLAIM, **VIRTUAL)
+        answer = await result(job, FakeForge(REPORT))
+        assert answer["deliverables"][0]["status"] == "not_checked"
+        assert answer["deliverables"][0]["reason"] == "storage_unavailable"
+        with pytest.raises(ItemUnavailable) as refused:
+            await open_result_item(
+                job,
+                deliverable_id("output/report.md"),
+                store=STORE,
+                forge=FakeForge({}),
+            )
+        assert refused.value.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_a_job_that_got_a_machine_is_read_from_its_repository(self, keep):
+        keep({}, AssertionError("read the store"))
+        context = {"workspace_container": {"status": "released"}}
+        job = job_row(CLAIM, **VIRTUAL, context=context)
+        answer = await result(job, FakeForge(REPORT))
+        assert answer["deliverables"][0]["status"] == "found"
 
 
 class TestMoreThanFits:
