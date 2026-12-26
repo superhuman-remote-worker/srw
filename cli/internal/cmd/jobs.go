@@ -104,13 +104,14 @@ type runFlags struct {
 	wait         bool
 	timeout      time.Duration
 	interval     time.Duration
+	start        startFlags
 }
 
 func (a *App) runCommand() *cobra.Command {
 	var flags runFlags
 	command := &cobra.Command{
 		Use:   "run [TASK]",
-		Short: "Start a job",
+		Short: "Start a job, now or once at a set time",
 		Long: "Start a job with a task. The task is the argument, a file (-f), or standard\n" +
 			"input.\n\n" +
 			"With --wait, srw waits for the job and exits by its outcome, as `srw wait`\n" +
@@ -124,6 +125,11 @@ func (a *App) runCommand() *cobra.Command {
 			"home-allowed (and private and LAN addresses). Without the flag the job gets\n" +
 			"the project's default, then the installation's. Anyone may choose a narrower\n" +
 			"network than the default; only an administrator may choose a wider one.\n\n" +
+			"--at and --in plan the job instead of starting it: it starts once, at that\n" +
+			"time, and is an ordinary job from then on. --at takes a date and a clock time\n" +
+			"in --timezone, or in the time zone of your account; --in takes a delay such\n" +
+			"as 45m, 3h or 2d. srw prints when it will run. `srw get scheduledjobs` lists\n" +
+			"what is planned and `srw cancel scheduledjob/ID` cancels it.\n\n" +
 			"When the server's answer is lost, srw asks again and gets the job that was\n" +
 			"started, never a second one. A script that may run the same command again\n" +
 			"passes its own --idempotency-key: the same command with the same key gets\n" +
@@ -132,6 +138,8 @@ func (a *App) runCommand() *cobra.Command {
 		Example: "  srw run \"Summarise the open issues\" --expert scholar\n" +
 			"  srw run -f task.md -p website --autonomy full --wait --timeout 2h\n" +
 			"  git diff | srw run --expert reviewer --wait\n" +
+			"  srw run -f report.md --at 2027-01-15T15:00 --timezone Europe/Berlin\n" +
+			"  srw run \"Check the deployment again\" --in 3h\n" +
 			"  srw run -f task.md --idempotency-key \"$CI_PIPELINE_ID\"",
 		Args: func(command *cobra.Command, args []string) error {
 			if len(args) > 1 {
@@ -156,6 +164,9 @@ func (a *App) runCommand() *cobra.Command {
 	f.StringArrayVar(&flags.connectors, "connector", nil, "Connector to attach, by id (repeatable); replaces the defaults")
 	f.BoolVar(&flags.noConnectors, "no-connectors", false, "Attach no connector")
 	f.StringVar(&flags.key, "idempotency-key", "", "Repeating the command with the same key gets the same job instead of a second one (default: a new key per run)")
+	f.StringVar(&flags.start.at, "at", "", "Start the job once at this date and clock time, for example 2027-01-15T15:00")
+	f.StringVar(&flags.start.in, "in", "", "Start the job once after this delay, for example 45m, 3h or 2d")
+	f.StringVar(&flags.start.timezone, "timezone", "", "Time zone of --at, for example Europe/Berlin (default: your account's)")
 	f.BoolVar(&flags.wait, "wait", false, "Wait for the job and exit by its outcome")
 	f.DurationVar(&flags.timeout, "timeout", 0, "With --wait: give up after this long (0: never), for example 90m")
 	f.DurationVar(&flags.interval, "interval", 0, "With --wait: ask at this fixed interval instead of backing off")
@@ -181,6 +192,9 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 	}
 	if flags.noConnectors && len(flags.connectors) > 0 {
 		return exit.Usagef("give --connector or --no-connectors, not both")
+	}
+	if err := flags.start.check(changed, flags.wait); err != nil {
+		return err
 	}
 	if !flags.wait && (changed("timeout") || changed("interval")) {
 		return exit.Usagef("--timeout and --interval belong to --wait")
@@ -254,8 +268,13 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 			return err
 		}
 	}
+	if flags.start.given() {
+		return a.planJob(ctx, client, format, body, key, flags.start)
+	}
 	body["idempotency_key"] = key
-	response, err := a.createJob(ctx, client, body, key)
+	response, err := a.createWithKey(ctx, client, creation{
+		route: routes.JobCreate, body: body, key: key, what: "the job may have started", list: "srw get jobs",
+	})
 	if err != nil {
 		return err
 	}
@@ -291,13 +310,25 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 // for again; there are as many further tries.
 var createPauses = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second}
 
-// createJob starts the job. When the answer is lost, the job may be there
+// creation is a request that makes a job, or plans one, with its key.
+type creation struct {
+	route routes.Route
+	body  map[string]any
+	key   string
+	// what may have happened when the answer is lost, and the command that
+	// shows whether it did.
+	what, list string
+	// alwaysKeyed: every server that has the route takes a key.
+	alwaysKeyed bool
+}
+
+// createWithKey sends the creation. When the answer is lost, the job may be there
 // all the same: the server commits it first and sets up its repository after,
 // which on a loaded server has taken longer than the client waits. The same
 // request with the same key then gets that job. A server that does not know
 // keys would start a second one, so it is asked first.
-func (a *App) createJob(ctx context.Context, client *api.Client, body map[string]any, key string) (*api.Response, error) {
-	request := api.Request{Method: routes.JobCreate.Method, Path: routes.JobCreate.Path, Body: body, Known: true}
+func (a *App) createWithKey(ctx context.Context, client *api.Client, wanted creation) (*api.Response, error) {
+	request := api.Request{Method: wanted.route.Method, Path: wanted.route.Path, Body: wanted.body, Known: true}
 	response, err := client.Send(ctx, request)
 	var lost *exit.Error
 	if err == nil || !errors.As(err, &lost) || lost.Code != exit.Unknown {
@@ -310,13 +341,15 @@ func (a *App) createJob(ctx context.Context, client *api.Client, body map[string
 		if err := a.sleep(ctx, pause); err != nil {
 			return nil, err
 		}
-		info, err := a.serverVersion(ctx, client)
-		if err != nil {
-			continue
-		}
-		if info == nil || !info.JobIdempotencyKey {
-			lost.Hint = "the job may have started; look at `srw get jobs` before starting it again"
-			return nil, lost
+		if !wanted.alwaysKeyed {
+			info, err := a.serverVersion(ctx, client)
+			if err != nil {
+				continue
+			}
+			if info == nil || !info.JobIdempotencyKey {
+				lost.Hint = fmt.Sprintf("%s; look at `%s` before starting it again", wanted.what, wanted.list)
+				return nil, lost
+			}
 		}
 		response, err := client.Send(ctx, request)
 		var again *exit.Error
@@ -324,7 +357,7 @@ func (a *App) createJob(ctx context.Context, client *api.Client, body map[string
 			return response, err
 		}
 	}
-	lost.Hint = fmt.Sprintf("the job may have started; run the same command with --idempotency-key %s to get it, or look at `srw get jobs`", key)
+	lost.Hint = fmt.Sprintf("%s; run the same command with --idempotency-key %s to get it, or look at `%s`", wanted.what, wanted.key, wanted.list)
 	return nil, lost
 }
 
@@ -672,6 +705,9 @@ func (a *App) lifecycleCommand(verb, short, long string, route routes.Route, tex
 			if err != nil {
 				return err
 			}
+			if before, after, found := strings.Cut(args[0], "/"); verb == "cancel" && found && kindOf(before) == scheduledJob {
+				return a.cancelScheduledJob(command.Context(), client, format, after)
+			}
 			id, err := a.jobID(command.Context(), client, args[0])
 			if err != nil {
 				return err
@@ -807,8 +843,10 @@ func stillReleasing(err error, verb, id string) error {
 
 func (a *App) lifecycleCommands() []*cobra.Command {
 	return []*cobra.Command{
-		a.lifecycleCommand("cancel", "Cancel a job",
+		a.lifecycleCommand("cancel", "Cancel a job, or one that is planned",
 			"Cancel a job. It ends as cancelled.\n\n"+
+				"`srw cancel scheduledjob/ID` cancels a job that is planned for later (srw run\n"+
+				"--at, --in): it does not start. It also clears away one that could not start.\n\n"+
 				"The server releases the job's workspace before it answers, which can take a\n"+
 				"while. If it answers with an error although the job did end cancelled, srw\n"+
 				"says so and exits 0.",

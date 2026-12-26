@@ -185,7 +185,7 @@ srw cache list [flags]
 
 ## srw cancel
 
-Cancel a job.
+Cancel a job, or one that is planned.
 
 ```text
 srw cancel JOB
@@ -193,6 +193,9 @@ srw cancel JOB
 
 ```text
 Cancel a job. It ends as cancelled.
+
+`srw cancel scheduledjob/ID` cancels a job that is planned for later (srw run
+--at, --in): it does not start. It also clears away one that could not start.
 
 The server releases the job's workspace before it answers, which can take a
 while. If it answers with an error although the job did end cancelled, srw
@@ -543,10 +546,14 @@ srw get [KIND [NAME] | UID] [flags]
 ```text
 List what you can see of a kind, or show one object.
 
-Kinds: job, expert, project, workspacetemplate, connector, session (singular or plural; wt is short for
+Kinds: job, expert, project, workspacetemplate, connector, session, scheduledjob (singular or plural; wt is short for
 workspacetemplate). Experts, projects and connectors are listed as the Cockpit
 lists them, voices for live jobs among the experts with the type "voice".
 --stored shows the manifest store's view of one scope instead.
+
+Scheduled jobs are those planned to start once at a set time (srw run --at).
+The list has what is still to come and what could not start; --status planned,
+started, failed or cancelled chooses.
 
 Two older forms print JSON: `srw get UID` reads one stored resource, and
 `srw get [--kind KIND]` without a kind argument lists the stored resources of
@@ -559,7 +566,7 @@ a scope.
 | `--all` | Jobs: read every page, not only the first |
 | `--catalog` | The shared catalog |
 | `--kind string` | With no kind argument: only stored resources of this manifest kind |
-| `--limit int` | Jobs: how many to read per request, 1 to 500 (default 50) |
+| `--limit int` | Jobs, scheduled jobs: how many to read per request, 1 to 500 (default 50) |
 | `--no-headers` | Print the table without its header line |
 | `--no-trunc` | Print full ids |
 | `--origin stringArray` | Jobs: only this origin, for example user or automation (repeatable) |
@@ -567,7 +574,7 @@ a scope.
 | `--scope-kind string` | Scope kind: Account, Project or Catalog (with --scope-name) |
 | `--scope-name string` | Scope name: me, a project id, or shared (with --scope-kind) |
 | `--search string` | Jobs: only those whose task, name or id matches |
-| `--status stringArray` | Jobs: only this status (repeatable) |
+| `--status stringArray` | Jobs, scheduled jobs: only this status (repeatable) |
 | `--stored` | Show the manifest store's view of the chosen scope |
 | `--subjobs` | Jobs: also list the jobs that other jobs started |
 
@@ -578,6 +585,7 @@ Examples:
   srw get experts
   srw get project website -o yaml
   srw get wt --project website
+  srw get scheduledjobs
   srw get 0b5c2f6e-…
 ```
 
@@ -1182,7 +1190,7 @@ the resumed job itself starts again from its Git repository.
 
 ## srw run
 
-Start a job.
+Start a job, now or once at a set time.
 
 ```text
 srw run [TASK] [flags]
@@ -1206,6 +1214,12 @@ home-allowed (and private and LAN addresses). Without the flag the job gets
 the project's default, then the installation's. Anyone may choose a narrower
 network than the default; only an administrator may choose a wider one.
 
+--at and --in plan the job instead of starting it: it starts once, at that
+time, and is an ordinary job from then on. --at takes a date and a clock time
+in --timezone, or in the time zone of your account; --in takes a delay such
+as 45m, 3h or 2d. srw prints when it will run. `srw get scheduledjobs` lists
+what is planned and `srw cancel scheduledjob/ID` cancels it.
+
 When the server's answer is lost, srw asks again and gets the job that was
 started, never a second one. A script that may run the same command again
 passes its own --idempotency-key: the same command with the same key gets
@@ -1215,11 +1229,13 @@ the same job. With a server too old for keys srw does not ask again (exit
 
 | Flag | Meaning |
 |---|---|
+| `--at string` | Start the job once at this date and clock time, for example 2027-01-15T15:00 |
 | `--autonomy string` | When the job stops for a person: full, review, partial, guided, dependent |
 | `--connector stringArray` | Connector to attach, by id (repeatable); replaces the defaults |
 | `--expert string` | Expert that runs the job: a built-in name or an expert's id |
 | `-f, --file string` | Read the task from a file; - reads standard input |
 | `--idempotency-key string` | Repeating the command with the same key gets the same job instead of a second one (default: a new key per run) |
+| `--in string` | Start the job once after this delay, for example 45m, 3h or 2d |
 | `--interval duration` | With --wait: ask at this fixed interval instead of backing off |
 | `--lane string` | Execution lane: pinned or stateless |
 | `--model string` | Model for this job |
@@ -1229,6 +1245,7 @@ the same job. With a server too old for keys srw does not ask again (exit
 | `--priority int` | Priority, 0 to 10 (default 5) |
 | `-p, --project string` | Project to run the job in, by name or id |
 | `--timeout duration` | With --wait: give up after this long (0: never), for example 90m |
+| `--timezone string` | Time zone of --at, for example Europe/Berlin (default: your account's) |
 | `--wait` | Wait for the job and exit by its outcome |
 
 Examples:
@@ -1237,6 +1254,8 @@ Examples:
   srw run "Summarise the open issues" --expert scholar
   srw run -f task.md -p website --autonomy full --wait --timeout 2h
   git diff | srw run --expert reviewer --wait
+  srw run -f report.md --at 2027-01-15T15:00 --timezone Europe/Berlin
+  srw run "Check the deployment again" --in 3h
   srw run -f task.md --idempotency-key "$CI_PIPELINE_ID"
 ```
 

@@ -457,9 +457,13 @@ func TestRunWaitExitsByTheOutcomeAndPrintsTheIdFirst(t *testing.T) {
 // returned function gives the bodies received so far; it takes a lock because
 // a lost answer is nothing the test waits for.
 func lostCreations(h *harness, lost int) func() []map[string]any {
+	return lostAnswers(h, "POST /api/jobs", jobID, lost)
+}
+
+func lostAnswers(h *harness, route, id string, lost int) func() []map[string]any {
 	var mu sync.Mutex
 	var sent []map[string]any
-	h.handle("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
+	h.handle(route, func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		mu.Lock()
@@ -473,7 +477,7 @@ func lostCreations(h *harness, lost int) func() []map[string]any {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": jobID})
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
 	})
 	return func() []map[string]any {
 		mu.Lock()
