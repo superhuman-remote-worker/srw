@@ -71,9 +71,17 @@ sources, questions, state, and retrospectives. Project loops use these notes as
 a coordination surface, but only work that actually writes notes appears
 there.
 
-A session also gets up to five notes of its attached knowledge bases that
-match the user's message put into its context on each turn, without asking
-for them. Jobs do not: a job reaches the knowledge base only through its
+A session starts with the list of the notes in its attached knowledge bases,
+one line per note, and opens the ones that matter for the request. On each
+turn it also gets up to five notes that match the user's message, without
+asking for them. When a session can write notes, it writes down lasting things
+the user mentions (a decision, a new date, a correction, a contact) without
+being asked, changes the note that is already there, and says so. In the
+**Read-only** permission mode each such change waits for the user's approval.
+An expert turns the list and these writing rules off with
+`knowledge_injection.index: false`.
+
+Jobs get neither the list nor matching notes: a job reaches the knowledge base only through its
 Knowledge tools, unless its config override sets
 `knowledge_injection.enabled: true`, or its project has **Feed
 knowledge-base notes to jobs** turned on (Project → Settings, under Memory).
