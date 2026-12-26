@@ -6,10 +6,12 @@ makes one project of its own; ``close()`` ends its sessions and deletes it.
 
 import hashlib
 import json
+import os
 import secrets
 import subprocess
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -53,11 +55,27 @@ def psql(
     return done.stdout.strip()
 
 
+def new_person(name: str) -> str:
+    """A person of this run's own, for what SRW keeps per person."""
+    user, home, email = uuid.uuid4(), uuid.uuid4(), f"{name}@example.invalid"
+    psql(
+        "BEGIN;"
+        f"INSERT INTO projects (id, name, description, is_default) VALUES ('{home}', '{name}-home', 'Default project', true);"
+        "INSERT INTO users (id, display_name, email, preferred_username, keycloak_sub, is_admin, is_approved, default_project_id) "
+        f"VALUES ('{user}', 'Tessa Marlow', '{email}', '{name}', '{uuid.uuid4()}', true, true, '{home}');"
+        f"INSERT INTO project_members (project_id, user_id, role) VALUES ('{home}', '{user}', 'owner');"
+        "COMMIT;"
+    )
+    return email
+
+
 class Srw:
     def __init__(
         self, model: str, *, admin: str = "admin@localhost", config: dict | None = None
     ):
         self.run_id = "sessmem-" + secrets.token_hex(4)
+        if os.environ.get("SESSION_MEMORY_EVAL_OWN_PERSON"):
+            admin = new_person(self.run_id)
         self.model = model
         token = "ak_" + secrets.token_urlsafe(32)
         digest = hashlib.sha256(token.encode()).hexdigest()
@@ -234,7 +252,11 @@ class Srw:
         return {**result, "input_tokens": int(spent or 0)}
 
     def revoke(self) -> None:
-        psql(f"UPDATE auth_tokens SET revoked_at = now() WHERE name = '{self.run_id}';")
+        psql(
+            f"UPDATE auth_tokens SET revoked_at = now() WHERE name = '{self.run_id}';"
+            "UPDATE users SET is_admin = false, is_approved = false "
+            f"WHERE email = '{self.run_id}@example.invalid';"
+        )
 
     def close(self, revoke: bool = True) -> None:
         def end(thread: str) -> None:
@@ -280,7 +302,7 @@ def sweep() -> int:
     """End the sessions and delete the projects and experts that a killed run left behind."""
     person = Srw("none")
     # a run that is still going is younger than this
-    mine = "SELECT id FROM projects WHERE name LIKE 'sessmem-%' AND created_at < now() - interval '40 minutes'"
+    mine = "SELECT id FROM projects WHERE name LIKE 'sessmem-%' AND NOT is_default AND created_at < now() - interval '40 minutes'"
     left = psql(f"{mine};").splitlines()
     person.threads = psql(
         f"SELECT id FROM threads WHERE project_id IN ({mine});"

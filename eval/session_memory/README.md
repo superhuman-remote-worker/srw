@@ -40,5 +40,8 @@ at the end. `--config` is the config of that expert:
 A run keeps every answer it gets and asks only what is missing when it is
 started again. `--grade-only` and `--judge-only` grade stored answers again.
 
+`SESSION_MEMORY_EVAL_OWN_PERSON=1` gives the run a person of its own, for a
+cluster with personal memory switched on; that person is locked at the end.
+
 The cluster has to run this branch's agent image and orchestrator. More than
 about six sessions at once wait for each other and only make the times worse.

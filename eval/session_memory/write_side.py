@@ -83,7 +83,14 @@ class SrwPerson:
             container="pgvector",
             database="srw_vector",
         )
-        return {r["name"]: r["text"] for r in map(json.loads, rows.splitlines())}
+        own = psql(
+            "SELECT json_build_object('name', 'personal memory', 'text', content) "
+            f"FROM user_memories WHERE user_id = '{self.srw.user}';"
+            if os.environ.get("SESSION_MEMORY_EVAL_OWN_PERSON")
+            else "SELECT 1 WHERE false;"
+        )
+        found = map(json.loads, [*rows.splitlines(), *own.splitlines()])
+        return {r["name"]: r["text"] for r in found}
 
     def close(self) -> None:
         self.srw.close()
