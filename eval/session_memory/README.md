@@ -10,6 +10,7 @@ same 47 invented notes about one invented person (`facts.py`, built into
 | Reading | `read_side.py` | `questions.yaml` | facts, facts deep in long notes, joins, stale and closed matters, rules |
 | Hidden rules | `read_side.py --questions questions_hidden.yaml` | the same corpus | a note bears on the request, and the request does not sound like it |
 | Writing | `write_side.py` | `teach.yaml` | twelve sessions in which the person mentions things, then probes in fresh sessions, then a look at what was stored |
+| Writing, held out | `write_side.py --plan teach_hidden.yaml` | `teach_hidden.yaml` | the same with other things to learn; not for tuning |
 
 `questions.yaml` is graded by patterns, the other two by a model that reads the
 answer against one sentence. Read the failed answers before you trust a number:

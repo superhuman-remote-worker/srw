@@ -53,8 +53,12 @@ class ClaudeCode:
         if session:
             command += ["--resume", session]
         started = time.time()
-        done = subprocess.run(command, cwd=self.work, env=env, capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=timeout)
+        try:
+            done = subprocess.run(command, cwd=self.work, env=env, capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"answer": "", "calls": [], "session": session, "seconds": timeout,
+                    "input_tokens": 0, "error": "no answer in time"}
         said, calls, usage, session_id = [], [], {}, session
         for line in done.stdout.splitlines():
             try:

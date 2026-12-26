@@ -49,8 +49,14 @@ class Srw:
             "config": config or {}})["id"])
 
     def api(self, method: str, path: str, **kw) -> dict:
-        for attempt in range(6):
-            reply = self.http.request(method, path, **kw)
+        for _ in range(20):
+            try:
+                reply = self.http.request(method, path, **kw)
+            except httpx.TransportError as error:
+                if method != "GET" and not isinstance(error, httpx.ConnectError):
+                    raise  # it may have arrived: a second message would be a second turn
+                time.sleep(3)
+                continue
             if reply.status_code in (502, 503, 504) or "json" not in reply.headers.get("content-type", ""):
                 time.sleep(3)
                 continue
@@ -156,15 +162,20 @@ VECTOR_CONTAINER, VECTOR_DB = "pgvector", "srw_vector"
 
 
 def sweep() -> int:
-    """End the sessions and delete the projects that a killed run left behind."""
+    """End the sessions and delete the projects and experts that a killed run left behind."""
     person = Srw("none")
-    mine = "SELECT id FROM projects WHERE name LIKE 'sessmem-%'"
+    # a run that is still going is younger than this
+    mine = "SELECT id FROM projects WHERE name LIKE 'sessmem-%' AND created_at < now() - interval '40 minutes'"
     left = psql(f"{mine};").splitlines()
     person.threads = psql(f"SELECT id FROM threads WHERE project_id IN ({mine});").splitlines()
     person.close(revoke=False)
     for project in left:
         if project != person.project:
             print(person.http.delete(f"/api/projects/{project}").text[:120])
+    old = "name LIKE 'sessmem-%' AND created_at < now() - interval '40 minutes'"
+    for expert in psql(f"SELECT id FROM experts WHERE {old};").splitlines():
+        person.http.delete(f"/api/experts/{expert}")
+    psql(f"UPDATE auth_tokens SET revoked_at = now() WHERE {old} AND revoked_at IS NULL;")
     person.revoke()
     return len(left)
 

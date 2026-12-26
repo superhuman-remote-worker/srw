@@ -88,10 +88,11 @@ def main() -> None:
     parser.add_argument("--arm", choices=["claude-code", "srw"], required=True)
     parser.add_argument("--out", type=Path, required=True, help="a .json file")
     parser.add_argument("--config", default="{}", help="SRW: the config of the session expert, as JSON")
+    parser.add_argument("--plan", default="teach.yaml", help="teach.yaml or teach_hidden.yaml")
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--judge-only", action="store_true")
     args = parser.parse_args()
-    plan = yaml.safe_load((HERE / "teach.yaml").read_text())
+    plan = yaml.safe_load((HERE / args.plan).read_text())
     if args.judge_only:
         result = json.loads(args.out.read_text())
     else:
