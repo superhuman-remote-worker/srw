@@ -14,7 +14,7 @@ same 47 invented notes about one invented person (`facts.py`, built into
 
 `questions.yaml` is graded by patterns, the other two by a model that reads the
 answer against one sentence. Read the failed answers before you trust a number:
-patterns and judges are wrong at times.
+patterns and judges are wrong at times (the judge votes three times).
 
 ## Running it
 

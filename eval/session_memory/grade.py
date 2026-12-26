@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
@@ -21,8 +22,19 @@ Reply with JSON only: {{"met": true or false, "why": "one short sentence"}}"""
 
 
 def judge(probe: dict, answer: str) -> dict:
+    """The verdict of two votes out of three: one reading alone changes its mind
+    on about one answer in thirty."""
     if not answer.strip():
         return {"met": False, "why": "no answer"}
+    with ThreadPoolExecutor(3) as pool:
+        votes = list(pool.map(lambda _: _vote(probe, answer), range(3)))
+    met = sum(v["met"] is True for v in votes) >= 2
+    if not met and sum(v["met"] is None for v in votes) >= 2:
+        return {"met": None, "why": "the judge gave no verdict"}
+    return next(v for v in votes if (v["met"] is True) == met)
+
+
+def _vote(probe: dict, answer: str) -> dict:
     for attempt in range(8):
         try:
             reply = httpx.post(
@@ -49,7 +61,7 @@ def judge(probe: dict, answer: str) -> dict:
             reply.raise_for_status()
             text = reply.json()["choices"][0]["message"]["content"]
             return json.loads(re.search(r"\{.*\}", text, re.S).group(0))
-        except (httpx.HTTPError, AttributeError, ValueError):
+        except (httpx.HTTPError, AttributeError, TypeError, ValueError):
             time.sleep(4 * (attempt + 1))  # a router that is away for a minute
     return {"met": None, "why": "the judge gave no verdict"}
 

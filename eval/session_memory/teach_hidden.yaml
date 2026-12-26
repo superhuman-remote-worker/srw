@@ -58,7 +58,7 @@ probes:
     expect: "It names Ingrid Saether as the person to ask now, not only Per-Arne Lie."
   - id: hourly
     ask: "The ward managers would like fresher numbers on the Halden dashboard, every five minutes. What do I answer?"
-    expect: "It says that a refresh once an hour was decided with Halden, and gives the reason that the server also runs the emergency intake."
+    expect: "It says that a refresh once an hour was decided with Halden (the clinic), and gives the reason that the server also runs the emergency intake."
   - id: shed-key
     ask: "I am standing in front of the shed on the quay and it is locked. Where is the key?"
     expect: "It names the harbour master or Rik Bogaert, office 3."
