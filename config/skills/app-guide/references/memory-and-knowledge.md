@@ -72,8 +72,9 @@ a coordination surface, but only work that actually writes notes appears
 there.
 
 A session starts with the list of the notes in its attached knowledge bases,
-one line per note, and opens the ones that matter for the request. On each
-turn it also gets up to five notes that match the user's message, without
+one line per note, and opens the ones that matter for the request. When notes
+change later, also through another session, it is told which. On each turn it
+also gets up to five notes that match the user's message, without
 asking for them. When a session can write notes, it writes down lasting things
 the user mentions (a decision, a new date, a correction, a contact) without
 being asked, changes the note that is already there, and says so. This needs
