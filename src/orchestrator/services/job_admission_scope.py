@@ -47,6 +47,10 @@ class JobAdmissionActor:
     principal: dict[str, Any] | None = None
     forwarded_user_id: str | None = None
     creator_grant_id: str | None = None
+    #: The project was decided when the job was planned
+    #: (``services.scheduled_jobs``): none then stays none, and does not become
+    #: the owner's default project.
+    project_settled: bool = False
 
 
 @dataclass(frozen=True)
@@ -280,6 +284,6 @@ async def _resolve_internal_scope(
             if not scoped_project or principal_id != str(forwarded_user_id):
                 raise denied()
             return principal, principal_id, requested_project, True
-        return principal, principal_id, requested_project, False
+        return principal, principal_id, requested_project, actor.project_settled
 
     raise denied()

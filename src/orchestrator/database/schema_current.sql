@@ -33621,6 +33621,97 @@ COMMENT ON COLUMN public.runtime_actor_grants.refresh_rotation_required IS 'Serv
 
 
 --
+-- Name: scheduled_jobs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.scheduled_jobs (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    user_id uuid NOT NULL,
+    project_id uuid,
+    request jsonb NOT NULL,
+    start_at timestamp with time zone NOT NULL,
+    timezone text NOT NULL,
+    start_local timestamp without time zone,
+    planned_by_thread_id uuid,
+    planned_by_job_id uuid,
+    origin text NOT NULL,
+    network_ceiling text,
+    chained boolean DEFAULT false NOT NULL,
+    state text DEFAULT 'planned'::text NOT NULL,
+    next_try_at timestamp with time zone NOT NULL,
+    claimed_until timestamp with time zone,
+    attempts integer DEFAULT 0 NOT NULL,
+    first_try_at timestamp with time zone,
+    delay_notice_at timestamp with time zone,
+    status_text text,
+    job_id uuid,
+    idempotency_key text,
+    request_digest text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    settled_at timestamp with time zone,
+    CONSTRAINT scheduled_jobs_origin_check CHECK ((origin = ANY (ARRAY['user'::text, 'session'::text, 'job'::text, 'officer'::text]))),
+    CONSTRAINT scheduled_jobs_state_check CHECK ((state = ANY (ARRAY['planned'::text, 'started'::text, 'failed'::text, 'cancelled'::text])))
+);
+
+
+--
+-- Name: TABLE scheduled_jobs; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.scheduled_jobs IS 'Job requests that start once at a set time. After the start the job is an ordinary one.';
+
+
+--
+-- Name: COLUMN scheduled_jobs.request; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.scheduled_jobs.request IS 'The job request as sent. Emptied after the start: the job holds it then.';
+
+
+--
+-- Name: COLUMN scheduled_jobs.start_local; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.scheduled_jobs.start_local IS 'The clock time that was asked for, in timezone. start_at follows from it and is worked out again when zone rules change. NULL for a delay.';
+
+
+--
+-- Name: COLUMN scheduled_jobs.origin; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.scheduled_jobs.origin IS 'jobs.origin of the job, decided when it was planned.';
+
+
+--
+-- Name: COLUMN scheduled_jobs.network_ceiling; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.scheduled_jobs.network_ceiling IS 'The network of the session or job that planned it. The job never gets a wider one.';
+
+
+--
+-- Name: COLUMN scheduled_jobs.chained; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.scheduled_jobs.chained IS 'Planned by work that a planned job set off. Needs the grant for unattended work, also at the start.';
+
+
+--
+-- Name: COLUMN scheduled_jobs.claimed_until; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.scheduled_jobs.claimed_until IS 'A replica is starting it until then. After that another one may try.';
+
+
+--
+-- Name: COLUMN scheduled_jobs.attempts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.scheduled_jobs.attempts IS 'Tries so far. Also the token of the current claim.';
+
+
+--
 -- Name: schema_migrations; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -38757,6 +38848,22 @@ ALTER TABLE ONLY public.runtime_actor_grants
 
 
 --
+-- Name: scheduled_jobs scheduled_jobs_idempotency_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scheduled_jobs
+    ADD CONSTRAINT scheduled_jobs_idempotency_key UNIQUE (user_id, idempotency_key);
+
+
+--
+-- Name: scheduled_jobs scheduled_jobs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scheduled_jobs
+    ADD CONSTRAINT scheduled_jobs_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: schema_migrations schema_migrations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -41647,6 +41754,34 @@ CREATE INDEX idx_runtime_actor_grants_officer_binding ON public.runtime_actor_gr
 --
 
 CREATE INDEX idx_runtime_actor_grants_refresh_expiry ON public.runtime_actor_grants USING btree (refresh_expires_at) WHERE (revoked_at IS NULL);
+
+
+--
+-- Name: idx_scheduled_jobs_due; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_scheduled_jobs_due ON public.scheduled_jobs USING btree (next_try_at) WHERE (state = 'planned'::text);
+
+
+--
+-- Name: idx_scheduled_jobs_job; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_scheduled_jobs_job ON public.scheduled_jobs USING btree (job_id) WHERE (job_id IS NOT NULL);
+
+
+--
+-- Name: idx_scheduled_jobs_project; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_scheduled_jobs_project ON public.scheduled_jobs USING btree (project_id, start_at);
+
+
+--
+-- Name: idx_scheduled_jobs_thread; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_scheduled_jobs_thread ON public.scheduled_jobs USING btree (planned_by_thread_id, settled_at) WHERE (planned_by_thread_id IS NOT NULL);
 
 
 --
@@ -47141,6 +47276,46 @@ ALTER TABLE ONLY public.runtime_actor_grants
 
 ALTER TABLE ONLY public.runtime_actor_grants
     ADD CONSTRAINT runtime_actor_grants_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: scheduled_jobs scheduled_jobs_job_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scheduled_jobs
+    ADD CONSTRAINT scheduled_jobs_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.jobs(id) ON DELETE SET NULL;
+
+
+--
+-- Name: scheduled_jobs scheduled_jobs_planned_by_job_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scheduled_jobs
+    ADD CONSTRAINT scheduled_jobs_planned_by_job_id_fkey FOREIGN KEY (planned_by_job_id) REFERENCES public.jobs(id) ON DELETE SET NULL;
+
+
+--
+-- Name: scheduled_jobs scheduled_jobs_planned_by_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scheduled_jobs
+    ADD CONSTRAINT scheduled_jobs_planned_by_thread_id_fkey FOREIGN KEY (planned_by_thread_id) REFERENCES public.threads(id) ON DELETE SET NULL;
+
+
+--
+-- Name: scheduled_jobs scheduled_jobs_project_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scheduled_jobs
+    ADD CONSTRAINT scheduled_jobs_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
+-- Name: scheduled_jobs scheduled_jobs_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scheduled_jobs
+    ADD CONSTRAINT scheduled_jobs_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --

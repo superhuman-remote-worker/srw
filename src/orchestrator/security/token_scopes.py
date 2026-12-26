@@ -312,6 +312,7 @@ _RULES: tuple[_Rule, ...] = (
     _prefix(f"{_PROJECT}/loop", _JOBS),
     _exact("/api/automations/{automation_id}/live-sessions", _LIVE_START, "POST"),
     _prefix("/api/automations", _JOBS),
+    _prefix("/api/scheduled-jobs", _JOBS),
     _prefix("/api/bench", _JOBS),
     _prefix("/api/uploads", _JOBS),
     _prefix("/api/sudo", _JOBS),

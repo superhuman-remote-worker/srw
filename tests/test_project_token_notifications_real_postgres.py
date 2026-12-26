@@ -222,6 +222,12 @@ class World:
                 {"automation_id": self.automation[where]},
             ),
             (
+                "scheduled_job",
+                "scheduled_job",
+                request,
+                {"scheduled_job_id": request, "project_id": project, "kind": "failed"},
+            ),
+            (
                 "session_permission",
                 "permission_request",
                 request,

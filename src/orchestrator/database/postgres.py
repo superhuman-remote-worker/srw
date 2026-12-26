@@ -5335,6 +5335,7 @@ class PostgresDB:
         creator_grant_id: str | None = None,
         create_key: Any = None,
         live_voice: Mapping[str, Any] | None = None,
+        planned_by: Any = None,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -5436,6 +5437,8 @@ class PostgresDB:
             automation_id: The automation that fired this job. Only
                 ``services.automations.create_job_from_automation`` passes it;
                 no request body or tool argument reaches this parameter.
+            planned_by: The session or job that planned this job earlier
+                (``shared.network_tiers.Creator``), a limit for its network.
             officer_role: ``wake`` or ``worker`` when that automation is one
                 half of an officer, else None. Server-written, like
                 ``automation_id``.
@@ -5697,6 +5700,7 @@ class PostgresDB:
                 manifest_hosted=(execution_manifest or {}).get("harness_adapter")
                 == "generic"
                 and _workspace_contract.assigned_backend in REMOTE_WORKSPACE_BACKENDS,
+                planned_by=planned_by,
             )
             context["workspace_sources"] = {
                 **(context.get("workspace_sources") or {}),

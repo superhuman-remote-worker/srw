@@ -43,6 +43,7 @@ from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
 
+from orchestrator.database.repositories import scheduled_jobs
 from orchestrator.security.access import (
     mcp_scope_project_id,
     require_personal_scope,
@@ -453,6 +454,10 @@ def register_notification_actions(
     async def _open_automations(ctx: ActionContext) -> ActionResult:
         return _navigate("/automations")
 
+    @register_action("scheduled_job", "open")
+    async def _open_scheduled_jobs(ctx: ActionContext) -> ActionResult:
+        return _navigate("/jobs")
+
     @register_action("user_registered", "open")
     async def _open_admin_users(ctx: ActionContext) -> ActionResult:
         return _navigate("/admin/users")
@@ -585,6 +590,24 @@ def register_notification_actions(
             {"kind": "automation", "automation": {k: row.get(k) for k in keep}}
         )
 
+    @register_source_loader("scheduled_job")
+    async def _load_scheduled_job(
+        db: Any, scheduled_id: str, user: dict[str, Any]
+    ) -> dict | None:
+        row = await scheduled_jobs.get(db, scheduled_id)
+        if row is None:
+            return None
+        keep = ("id", "state", "start_at", "timezone", "status_text", "job_id")
+        return notification_jsonable(
+            {
+                "kind": "scheduled_job",
+                "scheduled_job": {
+                    **{k: row[k] for k in keep},
+                    "description": row["request"].get("description"),
+                },
+            }
+        )
+
     @register_source_loader("user")
     async def _load_user(db: Any, user_id: str, user: dict[str, Any]) -> dict | None:
         row = await db.get_user(user_id)
@@ -627,6 +650,15 @@ def register_notification_actions(
     async def _probe_automation(db: Any, automation_id: str) -> bool:
         row = await db.get_automation(automation_id)
         return True if not row else bool(row.get("enabled"))
+
+    @register_source_probe("scheduled_job")
+    async def _probe_scheduled_job(db: Any, scheduled_id: str) -> bool:
+        # Settled: started, cancelled or cleared away, or planned again.
+        row = await scheduled_jobs.get(db, scheduled_id)
+        return row is None or not (
+            row["state"] == scheduled_jobs.FAILED
+            or (row["state"] == scheduled_jobs.PLANNED and row["delay_notice_at"])
+        )
 
     @register_source_probe("user")
     async def _probe_user(db: Any, user_id: str) -> bool:

@@ -34,6 +34,7 @@ from orchestrator.routers import (
     job_lifecycle as job_lifecycle_routes,
     job_reads as job_reads_routes,
     run_records as run_record_routes,
+    scheduled_jobs as scheduled_jobs_routes,
 )
 from orchestrator.schemas.job_create import JobCreate
 from orchestrator.security import access, auth
@@ -63,8 +64,10 @@ from orchestrator.services import (
     job_workspace_authority,
     job_workspace_runtime,
     manifest_experts,
+    notification_service as notification_service_module,
     project_loop_spawn as project_loop_spawn_service,
     run_record,
+    scheduled_jobs,
     session_tool_policy,
     subjob_completion as subjob_completion_operations,
     subjob_output as subjob_output_operations,
@@ -83,6 +86,7 @@ from orchestrator.services.job_admission import JobAdmissionDependencies
 from orchestrator.services.job_admission_config import JobAdmissionConfigDependencies
 from orchestrator.services.job_admission_creation import (
     JobAdmissionCreationDependencies,
+    PlannedWork,
 )
 from orchestrator.services.job_admission_datasources import (
     JobAdmissionDatasourcesDependencies,
@@ -740,6 +744,89 @@ def _live_admission_dependencies(resources: ApplicationResources, **told: Any):
     return live_admission_dependencies(resources, **told)
 
 
+def _stored_creator_scope(
+    resources: ApplicationResources, creator_id: str
+) -> JobAdmissionScopeDependencies:
+    """The scope stage for work somebody asked for earlier: its creator is looked
+    up again instead of read from a request."""
+    from orchestrator.services.job_admission_creator import authenticate_job_creator
+
+    db = resources.postgres_db
+    return JobAdmissionScopeDependencies(
+        store=db,
+        thread_project_ids=bound(
+            thread_mount_rows.thread_project_ids,
+            preparation_composition.thread_mount_dependencies,
+            resources,
+        ),
+        revalidate_thread_project_ids=bound(
+            thread_project_authorization_service.revalidate_thread_project_ids,
+            sessions_composition.thread_project_authorization_dependencies,
+            resources,
+        ),
+        authenticate_forwarded_user=functools.partial(
+            authenticate_job_creator, creator_id, db
+        ),
+        authorize_upload_reference=uploads.authorize_upload_reference,
+    )
+
+
+async def admit_planned_job(
+    resources: ApplicationResources,
+    *,
+    command: JobCreate,
+    user_id: str,
+    planned: PlannedWork,
+) -> dict[str, Any]:
+    """Start a job that was planned (``services.scheduled_jobs``), as its owner."""
+    scope_factory = functools.partial(_stored_creator_scope, resources, user_id)
+    # A job of a session takes its owner from the session, unchecked.
+    await scope_factory().authenticate_forwarded_user()
+    job_create_ingress.strip_raw_officer_claim_context(command)
+    return await job_admission.admit_job(
+        command=command,
+        actor=JobAdmissionActor(forwarded_user_id=user_id, project_settled=True),
+        origin="internal_rest",
+        dependencies=replace(
+            job_admission_dependencies(resources, scope_factory),
+            creation=lambda: replace(
+                job_admission_creation_dependencies(resources), planned=planned
+            ),
+            live=None,
+        ),
+    )
+
+
+def scheduled_jobs_dependencies(
+    resources: ApplicationResources, request: Request | None = None
+) -> scheduled_jobs.ScheduledJobsDependencies:
+    """For the loop, and with ``request`` for the routes."""
+    check = None
+    if request is not None:
+        check = functools.partial(
+            job_admission.check_job,
+            dependencies=job_admission_dependencies(
+                resources, lambda: job_admission_scope_dependencies(resources, request)
+            ),
+        )
+    return scheduled_jobs.ScheduledJobsDependencies(
+        store=resources.postgres_db,
+        admit=functools.partial(admit_planned_job, resources),
+        notices=notification_service_module.notification_service,
+        check=check,
+    )
+
+
+def scheduled_job_route_dependencies(
+    resources: ApplicationResources,
+) -> scheduled_jobs_routes.ScheduledJobRouteDependencies:
+    return scheduled_jobs_routes.ScheduledJobRouteDependencies(
+        store=resources.postgres_db,
+        lifecycle=job_lifecycle_route_dependencies(resources),
+        operations=functools.partial(scheduled_jobs_dependencies, resources),
+    )
+
+
 async def create_bench_job(
     resources: ApplicationResources,
     creator_id: str,
@@ -762,36 +849,15 @@ async def create_bench_job(
     """
     from functools import partial
 
-    from orchestrator.services.job_admission_creator import authenticate_job_creator
-
     job_create_ingress.strip_raw_officer_claim_context(command)
-
-    def scope_factory() -> JobAdmissionScopeDependencies:
-        db = resources.postgres_db
-        return JobAdmissionScopeDependencies(
-            store=db,
-            thread_project_ids=bound(
-                thread_mount_rows.thread_project_ids,
-                preparation_composition.thread_mount_dependencies,
-                resources,
-            ),
-            revalidate_thread_project_ids=bound(
-                thread_project_authorization_service.revalidate_thread_project_ids,
-                sessions_composition.thread_project_authorization_dependencies,
-                resources,
-            ),
-            authenticate_forwarded_user=partial(
-                authenticate_job_creator, creator_id, db
-            ),
-            authorize_upload_reference=uploads.authorize_upload_reference,
-        )
-
     return await job_admission.admit_job(
         command=command,
         actor=JobAdmissionActor(forwarded_user_id=creator_id),
         origin="internal_rest",
         dependencies=replace(
-            job_admission_dependencies(resources, scope_factory),
+            job_admission_dependencies(
+                resources, partial(_stored_creator_scope, resources, creator_id)
+            ),
             live=partial(
                 _live_admission_dependencies,
                 resources,

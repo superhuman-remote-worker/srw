@@ -140,6 +140,7 @@ async def retire_user_manifests(conn, user_id: UUID) -> bool:
         user_id,
     )
     await conn.execute("DELETE FROM srw_manifest_operations WHERE owner_id=$1", user_id)
+    await conn.execute("DELETE FROM scheduled_jobs WHERE user_id=$1", user_id)
     await conn.execute("DELETE FROM job_create_keys WHERE caller_id=$1", user_id)
     await conn.execute(
         "DELETE FROM knowledge_write_requests WHERE caller_id=$1", user_id

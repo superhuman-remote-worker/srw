@@ -16,7 +16,7 @@ from orchestrator.services.config_overrides import (
     refuse_hidden_values,
     refuse_execution_owned_workspace_keys,
 )
-from orchestrator.services.job_admission import JobAdmissionActor
+from orchestrator.services.job_admission import JobAdmissionActor, JobAdmissionOrigin
 from shared.runtime_actor import RUNTIME_ACTOR_HEADER
 from orchestrator.services.job_mutation_controls import (
     JobCancelResponse,
@@ -106,6 +106,24 @@ async def admit_job_request(
 ) -> dict[str, Any]:
     """Run the shared REST admission adapter for either mounted create route."""
 
+    actor, origin = await clean_job_request(request, job, dependencies=dependencies)
+    return await dependencies.admit_job(
+        command=job,
+        actor=actor,
+        origin=origin,
+        dependencies=dependencies.job_admission_dependencies(request),
+    )
+
+
+async def clean_job_request(
+    request: Request,
+    job: PublicJobCreateBody,
+    *,
+    dependencies: JobLifecycleRouteDependencies,
+) -> tuple[JobAdmissionActor, JobAdmissionOrigin]:
+    """Authenticate the caller of a job request and take out what only the
+    server may write. A job for now and a job for later start with this."""
+
     internal_call = dependencies.is_internal_call(request)
     dependencies.strip_raw_officer_claim_context(job)
     caller: dict[str, Any] | None = None
@@ -137,16 +155,12 @@ async def admit_job_request(
         from orchestrator.services.runtime_actor import job_creator_grant
 
         creator_grant_id = await job_creator_grant(dependencies.store, request)
-    return await dependencies.admit_job(
-        command=job,
-        actor=JobAdmissionActor(
-            principal=caller,
-            creator_grant_id=creator_grant_id,
-            forwarded_user_id=request.headers.get("X-MCP-User-Id"),
-        ),
-        origin="internal_rest" if internal_call else "user_rest",
-        dependencies=dependencies.job_admission_dependencies(request),
+    actor = JobAdmissionActor(
+        principal=caller,
+        creator_grant_id=creator_grant_id,
+        forwarded_user_id=request.headers.get("X-MCP-User-Id"),
     )
+    return actor, "internal_rest" if internal_call else "user_rest"
 
 
 @router.patch("/api/jobs/{job_id}")

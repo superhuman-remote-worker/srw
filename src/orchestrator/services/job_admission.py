@@ -251,6 +251,40 @@ class JobAdmissionDependencies:
     load_expert: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None
 
 
+@dataclass(frozen=True)
+class JobAdmissionCheck:
+    """What admission worked out for a request that it did not carry out."""
+
+    user_id: str | None
+    principal: dict[str, Any] | None
+    project_id: str | None
+    workspace_backend: str | None
+
+
+async def check_job(
+    *,
+    command: JobCreate,
+    actor: JobAdmissionActor,
+    origin: JobAdmissionOrigin,
+    dependencies: JobAdmissionDependencies,
+) -> JobAdmissionCheck:
+    """Refuse what :func:`admit_job` would refuse now, and create nothing.
+
+    The one thing it cannot know is the network, which the INSERT's transaction
+    decides. A live job is not possible here: its admission opens a session.
+    Changes ``command`` like an admission does.
+    """
+    result = await _admit(
+        command=command,
+        actor=actor,
+        origin=origin,
+        dependencies=replace(dependencies, live=None),
+        check_only=True,
+    )
+    assert isinstance(result, JobAdmissionCheck)
+    return result
+
+
 async def admit_job(
     *,
     command: JobCreate,
@@ -259,6 +293,21 @@ async def admit_job(
     dependencies: JobAdmissionDependencies,
 ) -> dict[str, Any]:
     """Create admitted work from an authenticated, marker-sanitized command."""
+    result = await _admit(
+        command=command, actor=actor, origin=origin, dependencies=dependencies
+    )
+    assert isinstance(result, dict)
+    return result
+
+
+async def _admit(
+    *,
+    command: JobCreate,
+    actor: JobAdmissionActor,
+    origin: JobAdmissionOrigin,
+    dependencies: JobAdmissionDependencies,
+    check_only: bool = False,
+) -> dict[str, Any] | JobAdmissionCheck:
     # What the caller sent, before the stages below fill the command in.
     sent = request_body(command) if command.idempotency_key else None
     create_key: JobCreateKey | None = None
@@ -418,6 +467,13 @@ async def admit_job(
             ticket_ready_at=officer.ticket_ready_at,
             dependencies=dependencies.delivery(),
         )
+        if check_only:
+            return JobAdmissionCheck(
+                user_id=scope.user_id,
+                principal=scope.principal,
+                project_id=str(config.project_id) if config.project_id else None,
+                workspace_backend=config.requested_workspace_backend,
+            )
         result = await create_admitted_job(
             command=command,
             inputs=JobAdmissionCreationInputs(

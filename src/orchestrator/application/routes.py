@@ -98,6 +98,7 @@ from orchestrator.routers import (
     provider_catalog as provider_catalog_routes,
     run_queue_admin as run_queue_admin_routes,
     run_records as run_record_routes,
+    scheduled_jobs as scheduled_jobs_routes,
     shared_browser_router,
     ssh_access as ssh_access_routes,
     subscription_management as subscription_management_routes,
@@ -383,6 +384,9 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     app.state.job_lifecycle_route_dependencies_factory = (
         lambda: jobs_composition.job_lifecycle_route_dependencies(resources)
     )
+    app.state.scheduled_job_route_dependencies_factory = (
+        lambda: jobs_composition.scheduled_job_route_dependencies(resources)
+    )
     app.state.thread_lifecycle_dependencies_factory = (
         lambda: controls_composition.thread_lifecycle_dependencies(resources)
     )
@@ -489,6 +493,7 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(graph_router)
     app.include_router(uploads_router)
     app.include_router(automations_router)
+    app.include_router(scheduled_jobs_routes.router)
     app.include_router(canvases_router)
     app.include_router(internal_canvases_router)
     app.include_router(wopi_router)
