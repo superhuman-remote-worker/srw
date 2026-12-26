@@ -7,6 +7,7 @@ import {
   effect,
   inject,
   input,
+  linkedSignal,
   output,
   signal,
   untracked,
@@ -14,6 +15,7 @@ import {
   WritableSignal,
 } from '@angular/core';
 import {NgTemplateOutlet} from '@angular/common';
+import {toSignal} from '@angular/core/rxjs-interop';
 import {forkJoin, Observable, of, tap, timeout} from 'rxjs';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -41,19 +43,25 @@ import {AppToastService} from '../../ui/toast';
 import {JobDiffReviewComponent} from '../job-diff-review/job-diff-review.component';
 import {JobResultContentService} from './job-result-content.service';
 import {JobResultDeskComponent} from './job-result-desk.component';
-import {JobResultTaskComponent} from './job-result-task.component';
+import {JobResultExcerptComponent} from './job-result-excerpt.component';
 import {
   checkCounts,
   codeSpans,
+  COULD_NOT_DO_PART,
   DeskItem,
   deskItems,
+  headline,
+  headlineParts,
+  listed,
+  problemCount,
   resultPhase,
   reviewCounts,
   repeatsSummary,
   statedReason,
+  summaryLead,
+  taskLead,
   taskText,
   verdictLines,
-  verdictParagraphs,
   verdictTitleKey,
 } from './job-result-presentation';
 import {
@@ -273,7 +281,7 @@ export function deliverableFilePath(deliverable: string): string | null {
     AppConfirmNameDialogComponent,
     JobDiffReviewComponent,
     JobResultDeskComponent,
-    JobResultTaskComponent,
+    JobResultExcerptComponent,
     MarkdownComponent,
     NgTemplateOutlet,
     VMCreationWaitComponent,
@@ -353,279 +361,205 @@ export function deliverableFilePath(deliverable: string): string | null {
 
             @if (task(); as text) {
               <section class="part part--task" aria-labelledby="result-task" data-testid="result-task">
-                <h2 id="result-task">{{ 'jobResult.part.task' | transloco }}</h2>
-                <app-job-result-task [text]="text" />
+                <app-job-result-excerpt [text]="text" [(open)]="taskOpen" [moreLabel]="'jobResult.task.more' | transloco" [lessLabel]="'jobResult.task.less' | transloco">
+                  <h2 id="result-task">{{ 'jobResult.part.task' | transloco }}</h2>
+                  <p class="task-text">{{ taskOpen() ? text : taskLead(text) }}</p>
+                </app-job-result-excerpt>
               </section>
             }
 
-            <section class="part" aria-labelledby="result-result">
-              <h2 id="result-result">{{ (freezeType() ? 'jobResult.part.status' : 'jobResult.part.result') | transloco }}</h2>
-              @if (freezeType() === 'vm_upgrade_required') {
-                <div class="verdict" data-state="look" data-testid="review-vm-upgrade">
-                  <app-icon class="verdict-mark" size="lg">terminal</app-icon>
-                  <div>
-                    <h3 class="verdict-title">{{ 'jobReview.vmUpgrade.title' | transloco }}</h3>
-                    <p class="verdict-line">{{ 'jobReview.vmUpgrade.reason' | transloco }}</p>
-                    @if (stopCommand(); as command) {
-                      <code class="command">{{ command }}</code>
+            <section class="part part--result" [attr.aria-label]="(freezeType() ? 'jobResult.part.status' : 'jobResult.part.result') | transloco">
+              <div class="outcome" [class.outcome--beside]="hasRows()">
+                <div class="outcome-main">
+                  @if (freezeType() === 'vm_upgrade_required') {
+                    <div class="verdict" data-state="look" data-testid="review-vm-upgrade">
+                      <app-icon class="verdict-mark" size="lg">terminal</app-icon>
+                      <div>
+                        <h2 class="verdict-title">{{ 'jobReview.vmUpgrade.title' | transloco }}</h2>
+                        <p class="verdict-line">{{ 'jobReview.vmUpgrade.reason' | transloco }}</p>
+                        @if (stopCommand(); as command) {
+                          <code class="command">{{ command }}</code>
+                        }
+                        <p class="verdict-line">{{ 'jobReview.vmUpgrade.hint' | transloco }}</p>
+                        @if (waitsFor() === 'decision') {
+                          <app-button variant="primary" size="sm" (clicked)="openRequest()" data-testid="review-open-request">{{ 'jobs.action.approveRequest' | transloco }}</app-button>
+                        }
+                      </div>
+                    </div>
+                  } @else if (freezeType() === 'phase_boundary') {
+                    <div class="verdict" data-state="pause" data-testid="review-phase-boundary">
+                      <app-icon class="verdict-mark" size="lg">pause</app-icon>
+                      <div>
+                        <h2 class="verdict-title">{{ 'jobResult.pause.title' | transloco }}</h2>
+                        <p class="verdict-line">{{ 'jobResult.pause.text' | transloco }}</p>
+                      </div>
+                    </div>
+                  } @else if (handedIn()) {
+                    @if (resultFailed()) {
+                      <p class="stale" role="alert">
+                        {{ 'jobResult.failed.stale' | transloco }}
+                        <button type="button" class="link" (click)="refresh()">{{ 'jobResult.viewer.retry' | transloco }}</button>
+                      </p>
                     }
-                    <p class="verdict-line">{{ 'jobReview.vmUpgrade.hint' | transloco }}</p>
-                    @if (waitsFor() === 'decision') {
-                      <app-button variant="primary" size="sm" (clicked)="openRequest()" data-testid="review-open-request">{{ 'jobs.action.approveRequest' | transloco }}</app-button>
-                    }
-                  </div>
-                </div>
-              } @else if (freezeType() === 'phase_boundary') {
-                <div class="verdict" data-state="pause" data-testid="review-phase-boundary">
-                  <app-icon class="verdict-mark" size="lg">pause</app-icon>
-                  <div>
-                    <h3 class="verdict-title">{{ 'jobResult.pause.title' | transloco }}</h3>
-                    <p class="verdict-line">{{ 'jobResult.pause.text' | transloco }}</p>
-                  </div>
-                </div>
-              } @else if (handedIn()) {
-                @if (resultFailed()) {
-                  <p class="stale" role="alert">
-                    {{ 'jobResult.failed.stale' | transloco }}
-                    <button type="button" class="link" (click)="refresh()">{{ 'jobResult.viewer.retry' | transloco }}</button>
-                  </p>
-                }
-                <div class="verdict" [attr.data-state]="underway() ? 'pause' : verdictState()" data-testid="result-verdict">
-                  <app-icon class="verdict-mark" size="lg">{{ verdictIcon() }}</app-icon>
-                  <div>
-                    <h3 class="verdict-title">{{ verdictTitle() | transloco }}</h3>
-                    @if (hasWhy()) {
-                      <ng-container [ngTemplateOutlet]="why" />
-                    }
-                    @if (phase() === 'working' && sentFeedback(); as text) {
-                      <p class="verdict-line">{{ 'jobResult.decision.sent' | transloco }}</p>
-                      <blockquote class="sent">{{ text }}</blockquote>
-                    } @else {
-                      @if (notDone()) {
-                        <p class="verdict-line" data-source="agent" data-testid="task-not-done"><span data-tone="problem">{{ 'jobReview.taskNotDone' | transloco }}</span></p>
-                      }
-                      @for (group of paragraphs(); track group.source) {
-                        <p class="verdict-line" [attr.data-source]="group.source">
-                          @for (line of group.lines; track line.key) {
-                            <span [attr.data-tone]="line.tone">{{ 'jobResult.' + line.key | transloco: line.params }}</span>{{ ' ' }}
+                    <div class="verdict" [attr.data-state]="underway() ? 'pause' : verdictState()" data-testid="result-verdict">
+                      <app-icon class="verdict-mark" size="lg">{{ verdictIcon() }}</app-icon>
+                      <div>
+                        <h2 class="verdict-title" [attr.data-testid]="notDone() && namesProblems() ? 'task-not-done' : null">{{ headline() }}</h2>
+                        @if (hasWhy()) {
+                          <ng-container [ngTemplateOutlet]="why" />
+                        }
+                        @if (phase() === 'working' && sentFeedback(); as text) {
+                          <p class="verdict-line">{{ 'jobResult.decision.sent' | transloco }}</p>
+                          <blockquote class="sent">{{ text }}</blockquote>
+                        } @else {
+                          @if (notDone() && !namesProblems()) {
+                            <p class="verdict-line" data-testid="task-not-done"><span data-tone="problem">{{ 'jobReview.taskNotDone' | transloco }}</span></p>
                           }
-                        </p>
+                          @if (points().length) {
+                            <ul class="points">
+                              @for (line of points(); track line.key) {
+                                <li class="verdict-line" [attr.data-tone]="line.tone">{{ 'jobResult.' + line.key | transloco: line.params }}</li>
+                              }
+                            </ul>
+                          }
+                          @if (facts().length) {
+                            <p class="verdict-line">
+                              @for (line of facts(); track line.key) {
+                                <span>{{ 'jobResult.' + line.key | transloco: line.params }}</span>{{ ' ' }}
+                              }
+                            </p>
+                          }
+                        }
+                      </div>
+                    </div>
+                  } @else if (settled() && resultFailed()) {
+                    <div class="verdict" data-state="look" role="alert">
+                      <app-icon class="verdict-mark" size="lg">cloud_off</app-icon>
+                      <div>
+                        <h2 class="verdict-title">{{ 'jobResult.failed.title' | transloco }}</h2>
+                        <p class="verdict-line">{{ (retryFailed() ? 'jobResult.failed.again' : 'jobResult.failed.text') | transloco }}</p>
+                        <app-button variant="primary" size="sm" [loading]="retrying()" (clicked)="retry()" data-testid="result-retry">{{ 'jobResult.viewer.retry' | transloco }}</app-button>
+                      </div>
+                    </div>
+                  } @else if (settled()) {
+                    <div class="verdict" [attr.data-state]="failed() ? 'problem' : 'pause'">
+                      <app-icon class="verdict-mark" size="lg">{{ underway() ? 'hourglass_empty' : failed() ? 'close' : 'remove' }}</app-icon>
+                      <div>
+                        <h2 class="verdict-title">{{ 'jobResult.none.' + (underway() ? 'title' : failed() ? 'titleFailed' : 'titleEnded') | transloco }}</h2>
+                        @if (hasWhy()) {
+                          <ng-container [ngTemplateOutlet]="why" />
+                        } @else {
+                          <p class="verdict-line">{{ (underway() ? 'jobResult.none.text' : 'jobResult.none.textEnded') | transloco }}</p>
+                        }
+                      </div>
+                    </div>
+                  }
+
+                  @if (summary(); as text) {
+                    <app-job-result-excerpt class="said" [text]="text" [more]="summaryLead() !== text.trim()" [(open)]="summaryOpen" [moreLabel]="'jobResult.summary.more' | transloco" [lessLabel]="'jobResult.task.less' | transloco" data-testid="result-summary">
+                      <h3>{{ 'jobReview.sections.summary' | transloco }}</h3>
+                      @if (notDone() && !handedIn()) {
+                        <!-- Without a verdict that says it. -->
+                        <p class="verdict-line" data-testid="task-not-done"><span data-tone="problem">{{ 'jobReview.taskNotDone' | transloco }}</span></p>
                       }
+                      <markdown class="prose canvas-markdown" appWorkspaceFileLink (workspaceFileOpen)="downloadFile($event)" [data]="summaryOpen() ? text : summaryLead()"></markdown>
+                    </app-job-result-excerpt>
+                  }
+                </div>
+
+                <!-- One line each, with its count; a row opens by itself when it
+                     holds what stands against the result. -->
+                @if (hasRows()) {
+                  <div class="folds">
+                    @if (handedIn()?.checks?.length) {
+                      <details class="fold" data-testid="result-checks">
+                        <summary>
+                          <app-icon size="sm">chevron_right</app-icon>
+                          <h3>{{ 'jobResult.checks.title' | transloco }}</h3>
+                          <span class="fold-counts">
+                            @for (row of checkRow(); track row.key) {
+                              <span [attr.data-tone]="row.tone">{{ 'jobResult.' + row.key | transloco: {count: row.count} }}</span>
+                            }
+                          </span>
+                        </summary>
+                        <div class="fold-body">
+                          <ul class="checks">
+                            @for (check of handedIn()!.checks; track $index) {
+                              <li class="check" [attr.data-status]="check.status">
+                                <app-icon class="check-mark" size="md" [ariaLabel]="'jobResult.checks.' + check.status | transloco">{{ checkIcon(check.status) }}</app-icon>
+                                <div class="check-body">
+                                  <p class="check-title">{{ check.title }}@if (check.status === 'not_checked') {{{ ' ' }}<span class="check-status">{{ 'jobResult.checks.not_checked' | transloco }}</span>}</p>
+                                  @if (check.detail) {
+                                    <p class="check-detail">{{ check.detail }}</p>
+                                  }
+                                  @if (evidenceOf(check).length) {
+                                    <p class="check-links">
+                                      @for (item of evidenceOf(check); track item.id) {
+                                        <button type="button" class="link" (click)="showItem(item.id)">{{ item.name }}</button>
+                                      }
+                                    </p>
+                                  }
+                                </div>
+                              </li>
+                            }
+                          </ul>
+                        </div>
+                      </details>
+                    }
+
+                    @if (handedIn()?.review; as review) {
+                      <details class="fold" data-testid="result-review">
+                        <summary>
+                          <app-icon size="sm">chevron_right</app-icon>
+                          <h3>{{ 'jobResult.review.title' | transloco }}</h3>
+                          <span class="fold-counts">
+                            @for (row of reviewRow(); track row.key) {
+                              <span [attr.data-tone]="row.tone">{{ 'jobResult.' + row.key | transloco: {count: row.count} }}</span>
+                            }
+                          </span>
+                        </summary>
+                        <div class="fold-body">
+                          <p class="review-state">{{ (review.open_findings.length ? 'jobResult.review.open' : review.state === 'approved' ? 'jobResult.review.clean' : 'jobResult.review.returned') | transloco: {rounds: review.rounds} }}</p>
+                          @if (review.open_findings.length) {
+                            <ul class="findings">
+                              @for (finding of review.open_findings; track finding.id) {
+                                <li><strong [attr.data-blocking]="finding.blocking || null">{{ (finding.blocking ? 'jobResult.review.mustFix' : 'jobResult.review.remark') | transloco }}</strong> {{ finding.text }}</li>
+                              }
+                            </ul>
+                          }
+                        </div>
+                      </details>
+                    }
+
+                    @if (notes(); as text) {
+                      <details class="fold" data-testid="result-notes">
+                        <summary>
+                          <app-icon size="sm">chevron_right</app-icon>
+                          <h3>{{ 'jobReview.sections.agentNotes' | transloco }}</h3>
+                        </summary>
+                        <div class="fold-body">
+                          <markdown class="prose canvas-markdown" appWorkspaceFileLink (workspaceFileOpen)="downloadFile($event)" [data]="text"></markdown>
+                        </div>
+                      </details>
+                    }
+
+                    @if (handedIn()?.citations; as citations) {
+                      <div class="fold fold--flat">
+                        <h3>{{ 'jobResult.citations.title' | transloco }}</h3>
+                        <span class="fold-counts">{{ 'jobResult.citations.text' | transloco: {verified: citations.verified, total: citations.total} }}</span>
+                      </div>
                     }
                   </div>
-                </div>
-              } @else if (settled() && resultFailed()) {
-                <div class="verdict" data-state="look" role="alert">
-                  <app-icon class="verdict-mark" size="lg">cloud_off</app-icon>
-                  <div>
-                    <h3 class="verdict-title">{{ 'jobResult.failed.title' | transloco }}</h3>
-                    <p class="verdict-line">{{ (retryFailed() ? 'jobResult.failed.again' : 'jobResult.failed.text') | transloco }}</p>
-                    <app-button variant="primary" size="sm" [loading]="retrying()" (clicked)="retry()" data-testid="result-retry">{{ 'jobResult.viewer.retry' | transloco }}</app-button>
-                  </div>
-                </div>
-              } @else if (settled()) {
-                <div class="verdict" [attr.data-state]="failed() ? 'problem' : 'pause'">
-                  <app-icon class="verdict-mark" size="lg">{{ underway() ? 'hourglass_empty' : failed() ? 'close' : 'remove' }}</app-icon>
-                  <div>
-                    <h3 class="verdict-title">{{ 'jobResult.none.' + (underway() ? 'title' : failed() ? 'titleFailed' : 'titleEnded') | transloco }}</h3>
-                    @if (hasWhy()) {
-                      <ng-container [ngTemplateOutlet]="why" />
-                    } @else {
-                      <p class="verdict-line">{{ (underway() ? 'jobResult.none.text' : 'jobResult.none.textEnded') | transloco }}</p>
-                    }
-                  </div>
-                </div>
-              }
+                }
+              </div>
 
               @if (items().length) {
                 <app-job-result-desk [items]="items()" />
-              }
-
-              @if (summary(); as text) {
-                <div class="said" data-testid="result-summary">
-                  <h3>{{ 'jobReview.sections.summary' | transloco }}</h3>
-                  @if (notDone() && !handedIn()) {
-                    <!-- Without a verdict that says it. -->
-                    <p class="verdict-line" data-testid="task-not-done"><span data-tone="problem">{{ 'jobReview.taskNotDone' | transloco }}</span></p>
-                  }
-                  <markdown class="prose canvas-markdown" appWorkspaceFileLink (workspaceFileOpen)="downloadFile($event)" [data]="text"></markdown>
-                </div>
-              }
-
-              <!-- One line each, with its count; a row opens by itself when it
-                   holds what stands against the result. -->
-              @if (handedIn()?.checks?.length || handedIn()?.review || notes() || handedIn()?.citations) {
-                <div class="folds">
-                  @if (handedIn()?.checks?.length) {
-                    <details class="fold" data-testid="result-checks" [open]="hasFailedCheck()">
-                      <summary>
-                        <app-icon size="sm">chevron_right</app-icon>
-                        <h3>{{ 'jobResult.checks.title' | transloco }}</h3>
-                        <span class="fold-counts">
-                          @for (row of checkRow(); track row.key) {
-                            <span [attr.data-tone]="row.tone">{{ 'jobResult.' + row.key | transloco: {count: row.count} }}</span>
-                          }
-                        </span>
-                      </summary>
-                      <div class="fold-body">
-                        <ul class="checks">
-                          @for (check of handedIn()!.checks; track $index) {
-                            <li class="check" [attr.data-status]="check.status">
-                              <app-icon class="check-mark" size="md" [ariaLabel]="'jobResult.checks.' + check.status | transloco">{{ checkIcon(check.status) }}</app-icon>
-                              <div class="check-body">
-                                <p class="check-title">{{ check.title }}@if (check.status === 'not_checked') {{{ ' ' }}<span class="check-status">{{ 'jobResult.checks.not_checked' | transloco }}</span>}</p>
-                                @if (check.detail) {
-                                  <p class="check-detail">{{ check.detail }}</p>
-                                }
-                                @if (evidenceOf(check).length) {
-                                  <p class="check-links">
-                                    @for (item of evidenceOf(check); track item.id) {
-                                      <button type="button" class="link" (click)="showItem(item.id)">{{ item.name }}</button>
-                                    }
-                                  </p>
-                                }
-                              </div>
-                            </li>
-                          }
-                        </ul>
-                      </div>
-                    </details>
-                  }
-
-                  @if (handedIn()?.review; as review) {
-                    <details class="fold" data-testid="result-review" [open]="hasBlockingFinding()">
-                      <summary>
-                        <app-icon size="sm">chevron_right</app-icon>
-                        <h3>{{ 'jobResult.review.title' | transloco }}</h3>
-                        <span class="fold-counts">
-                          @for (row of reviewRow(); track row.key) {
-                            <span [attr.data-tone]="row.tone">{{ 'jobResult.' + row.key | transloco: {count: row.count} }}</span>
-                          }
-                        </span>
-                      </summary>
-                      <div class="fold-body">
-                        <p class="review-state">{{ (review.open_findings.length ? 'jobResult.review.open' : review.state === 'approved' ? 'jobResult.review.clean' : 'jobResult.review.returned') | transloco: {rounds: review.rounds} }}</p>
-                        @if (review.open_findings.length) {
-                          <ul class="findings">
-                            @for (finding of review.open_findings; track finding.id) {
-                              <li><strong [attr.data-blocking]="finding.blocking || null">{{ (finding.blocking ? 'jobResult.review.mustFix' : 'jobResult.review.remark') | transloco }}</strong> {{ finding.text }}</li>
-                            }
-                          </ul>
-                        }
-                      </div>
-                    </details>
-                  }
-
-                  @if (notes(); as text) {
-                    <details class="fold" data-testid="result-notes">
-                      <summary>
-                        <app-icon size="sm">chevron_right</app-icon>
-                        <h3>{{ 'jobReview.sections.agentNotes' | transloco }}</h3>
-                      </summary>
-                      <div class="fold-body">
-                        <markdown class="prose canvas-markdown" appWorkspaceFileLink (workspaceFileOpen)="downloadFile($event)" [data]="text"></markdown>
-                      </div>
-                    </details>
-                  }
-
-                  @if (handedIn()?.citations; as citations) {
-                    <div class="fold fold--flat">
-                      <h3>{{ 'jobResult.citations.title' | transloco }}</h3>
-                      <span class="fold-counts">{{ 'jobResult.citations.text' | transloco: {verified: citations.verified, total: citations.total} }}</span>
-                    </div>
-                  }
-                </div>
               }
             </section>
 
             <section class="part part--next" aria-labelledby="result-next">
               <h2 id="result-next">{{ 'jobResult.part.next' | transloco }}</h2>
-
-              <!-- The decision belongs to this part, and stays at the window's
-                   lower edge until the reader gets here: one set of buttons,
-                   always in reach. -->
-              @if (phase() === 'waiting' || restartable() || resultMessage()) {
-                <div #dock class="dock" [class.dock--open]="feedbackOpen()">
-                    @if (resultMessage()) {
-                      <p class="message" tabindex="-1" [class.error]="resultIsError()" [attr.role]="resultIsError() ? 'alert' : 'status'">{{ resultMessage() }}</p>
-                      @if (offersNext()) {
-                        <app-button variant="primary" (clicked)="goOn()" data-testid="review-next">{{ 'jobResult.decision.next' | transloco }}</app-button>
-                      }
-                    }
-                    @if (restartable() || (phase() === 'waiting' && frozenLoaded())) {
-                      @if (!canChange()) {
-                        <!-- A project viewer reads the review; approving, continuing and
-                             sending feedback need an editor (the server refuses them). -->
-                        <p class="quiet" data-testid="review-viewer-hint">{{ 'jobReview.actions.viewerHint' | transloco }}</p>
-                      } @else if (feedbackOpen()) {
-                        <div class="feedback" (keydown.escape)="closeFeedback()">
-                          <app-textarea
-                            [(value)]="feedbackText"
-                            [placeholder]="'jobReview.actions.feedbackPlaceholder' | transloco"
-                            [ariaLabel]="'jobResult.decision.requestChanges' | transloco"
-                            [rows]="3"
-                          />
-                          <div class="dock-actions">
-                            <app-button variant="ghost" (clicked)="closeFeedback()">{{ 'jobResult.decision.cancel' | transloco }}</app-button>
-                            <app-button variant="primary" [loading]="isResuming()" [disabled]="!feedbackText.trim()" (clicked)="continueWithFeedback()">
-                              {{ (isResuming() ? 'jobReview.actions.resuming' : 'jobReview.actions.continueWithFeedback') | transloco }}
-                            </app-button>
-                          </div>
-                        </div>
-                      } @else {
-                        @if (resultMessage()) {
-                          <!-- What was just said comes first. -->
-                        } @else if (mergeFirst(); as state) {
-                          <p class="dock-note dock-note--must" data-testid="review-merge-first">
-                            {{ 'jobResult.decision.' + (state === 'closed' ? 'mergeClosed' : 'mergeFirst') | transloco: {number: pullRequest()!.number} }}
-                            <button type="button" class="link" (click)="openExternal(pullRequest()!.url)">{{ 'jobResult.decision.openPullRequest' | transloco }}</button>
-                          </p>
-                        } @else {
-                          <p class="dock-note" [class.dock-note--ways]="startsOver()">{{ 'jobResult.decision.' + (needsFeedback() ? 'noteFeedback' : restartable() ? (startsOver() ? 'noteFailed' : 'noteEnded') : freezeType() ? 'noteStop' : 'note') | transloco }}</p>
-                        }
-                        <div class="dock-actions">
-                          @if (startsOver()) {
-                            <app-button variant="secondary" (clicked)="startOver()" data-testid="review-start-over">{{ 'jobResult.decision.startOver' | transloco }}</app-button>
-                          }
-                          @if (!restartable() || takesFeedback() || needsFeedback()) {
-                            <app-button [variant]="needsFeedback() || (advice() === 'changes' && !restartable()) ? 'primary' : 'secondary'" (clicked)="openFeedback()" data-testid="review-request-changes">
-                              {{ (freezeType() || restartable() ? 'jobResult.decision.giveFeedback' : 'jobResult.decision.requestChanges') | transloco }}
-                            </app-button>
-                          }
-                          @if (needsFeedback()) {
-                            <!-- The server refuses to continue without it. -->
-                          } @else if (restartable()) {
-                            <!-- Whether the same settings do better next time is not known here. -->
-                            <app-button [variant]="startsOver() ? 'secondary' : 'primary'" [loading]="isResuming()" (clicked)="continueJob()" data-testid="review-restart">
-                              {{ (isResuming() ? 'jobReview.actions.continuing' : 'jobReview.actions.continue') | transloco }}
-                            </app-button>
-                          } @else if (freezeType() === 'vm_upgrade_required') {
-                            <app-button variant="secondary" [loading]="isApproving()" (clicked)="approveStop()" data-testid="review-without-vm">
-                              {{ (isApproving() ? 'jobReview.vmUpgrade.resuming' : 'jobReview.vmUpgrade.resumeWithoutVm') | transloco }}
-                            </app-button>
-                            <app-button variant="primary" [loading]="isUpgrading()" (clicked)="upgradeToVm()">
-                              {{ (isUpgrading() ? 'jobReview.vmUpgrade.upgrading' : 'jobReview.vmUpgrade.upgradeToVm') | transloco }}
-                            </app-button>
-                          } @else if (freezeType() === 'phase_boundary') {
-                            <app-button variant="primary" [loading]="isApproving()" (clicked)="approveStop()" data-testid="review-approve-phase">
-                              {{ (isApproving() ? 'jobReview.actions.approving' : 'jobReview.actions.approvePhase') | transloco }}
-                            </app-button>
-                          } @else {
-                            <app-button [variant]="advice() === 'approve' ? 'primary' : 'secondary'" [loading]="isApproving()" (clicked)="onApprove()" (focusout)="confirmingApprove.set(false)" data-testid="review-approve">
-                              <!-- All its labels in one place: the widest sets the width, and
-                                   the second click lands where the first one did. -->
-                              <span class="labels">
-                                @for (key of approveLabels(); track key) {
-                                  <span [class.unused]="key !== approveLabel()">{{ key | transloco }}</span>
-                                }
-                              </span>
-                            </app-button>
-                          }
-                        </div>
-                      }
-                    }
-                </div>
-              }
 
               <dl class="ways">
                 @if (sourceRepositoryUrl() || deliveryBranchUrl() || pullRequest()) {
@@ -782,6 +716,93 @@ export function deliverableFilePath(deliverable: string): string | null {
               </details>
             </section>
           </article>
+
+          <!-- One set of buttons, always in reach: the window's lower edge, and
+               the page's last line for whoever gets there. -->
+          @if (phase() === 'waiting' || restartable() || resultMessage()) {
+            <div #dock class="dock">
+              <div class="dock-inner" [class.dock-inner--open]="feedbackOpen()">
+                @if (resultMessage()) {
+                  <p class="message" tabindex="-1" [class.error]="resultIsError()" [attr.role]="resultIsError() ? 'alert' : 'status'">{{ resultMessage() }}</p>
+                  @if (offersNext()) {
+                    <app-button variant="primary" (clicked)="goOn()" data-testid="review-next">{{ 'jobResult.decision.next' | transloco }}</app-button>
+                  }
+                }
+                @if (restartable() || (phase() === 'waiting' && frozenLoaded())) {
+                  @if (!canChange()) {
+                    <!-- A project viewer reads the review; approving, continuing and
+                         sending feedback need an editor (the server refuses them). -->
+                    <p class="quiet" data-testid="review-viewer-hint">{{ 'jobReview.actions.viewerHint' | transloco }}</p>
+                  } @else if (feedbackOpen()) {
+                    <div class="feedback" (keydown.escape)="closeFeedback()">
+                      <app-textarea
+                        [(value)]="feedbackText"
+                        [placeholder]="'jobReview.actions.feedbackPlaceholder' | transloco"
+                        [ariaLabel]="'jobResult.decision.requestChanges' | transloco"
+                        [rows]="3"
+                      />
+                      <div class="dock-actions">
+                        <app-button variant="ghost" (clicked)="closeFeedback()">{{ 'jobResult.decision.cancel' | transloco }}</app-button>
+                        <app-button variant="primary" [loading]="isResuming()" [disabled]="!feedbackText.trim()" (clicked)="continueWithFeedback()">
+                          {{ (isResuming() ? 'jobReview.actions.resuming' : 'jobReview.actions.continueWithFeedback') | transloco }}
+                        </app-button>
+                      </div>
+                    </div>
+                  } @else {
+                    @if (resultMessage()) {
+                      <!-- What was just said comes first. -->
+                    } @else if (mergeFirst(); as state) {
+                      <p class="dock-note dock-note--must" data-testid="review-merge-first">
+                        {{ 'jobResult.decision.' + (state === 'closed' ? 'mergeClosed' : 'mergeFirst') | transloco: {number: pullRequest()!.number} }}
+                        <button type="button" class="link" (click)="openExternal(pullRequest()!.url)">{{ 'jobResult.decision.openPullRequest' | transloco }}</button>
+                      </p>
+                    } @else {
+                      <p class="dock-note" [class.dock-note--ways]="startsOver()">{{ 'jobResult.decision.' + noteKey() | transloco: {count: problems()} }}</p>
+                    }
+                    <div class="dock-actions">
+                      @if (startsOver()) {
+                        <app-button variant="secondary" (clicked)="startOver()" data-testid="review-start-over">{{ 'jobResult.decision.startOver' | transloco }}</app-button>
+                      }
+                      @if (!restartable() || takesFeedback() || needsFeedback()) {
+                        <app-button [variant]="needsFeedback() || (advice() === 'changes' && !restartable()) ? 'primary' : 'secondary'" (clicked)="openFeedback()" data-testid="review-request-changes">
+                          {{ (freezeType() || restartable() ? 'jobResult.decision.giveFeedback' : 'jobResult.decision.requestChanges') | transloco }}
+                        </app-button>
+                      }
+                      @if (needsFeedback()) {
+                        <!-- The server refuses to continue without it. -->
+                      } @else if (restartable()) {
+                        <!-- Whether the same settings do better next time is not known here. -->
+                        <app-button [variant]="startsOver() ? 'secondary' : 'primary'" [loading]="isResuming()" (clicked)="continueJob()" data-testid="review-restart">
+                          {{ (isResuming() ? 'jobReview.actions.continuing' : 'jobReview.actions.continue') | transloco }}
+                        </app-button>
+                      } @else if (freezeType() === 'vm_upgrade_required') {
+                        <app-button variant="secondary" [loading]="isApproving()" (clicked)="approveStop()" data-testid="review-without-vm">
+                          {{ (isApproving() ? 'jobReview.vmUpgrade.resuming' : 'jobReview.vmUpgrade.resumeWithoutVm') | transloco }}
+                        </app-button>
+                        <app-button variant="primary" [loading]="isUpgrading()" (clicked)="upgradeToVm()">
+                          {{ (isUpgrading() ? 'jobReview.vmUpgrade.upgrading' : 'jobReview.vmUpgrade.upgradeToVm') | transloco }}
+                        </app-button>
+                      } @else if (freezeType() === 'phase_boundary') {
+                        <app-button variant="primary" [loading]="isApproving()" (clicked)="approveStop()" data-testid="review-approve-phase">
+                          {{ (isApproving() ? 'jobReview.actions.approving' : 'jobReview.actions.approvePhase') | transloco }}
+                        </app-button>
+                      } @else {
+                        <app-button [variant]="advice() === 'approve' ? 'primary' : 'secondary'" [loading]="isApproving()" (clicked)="onApprove()" (focusout)="confirmingApprove.set(false)" data-testid="review-approve">
+                          <!-- All its labels in one place: the widest sets the width, and
+                               the second click lands where the first one did. -->
+                          <span class="labels">
+                            @for (key of approveLabels(); track key) {
+                              <span [class.unused]="key !== approveLabel()">{{ key | transloco }}</span>
+                            }
+                          </span>
+                        </app-button>
+                      }
+                    </div>
+                  }
+                }
+              </div>
+            </div>
+          }
         </div>
       }
       <app-confirm-name-dialog
@@ -805,9 +826,11 @@ export function deliverableFilePath(deliverable: string): string | null {
       .review { display: flex; flex-direction: column; height: 100%; container: result / inline-size; background: var(--app-bg); color: var(--text-primary); }
       /* What takes the focus stays clear of the decision at the lower edge,
          which grows with the form in it (--dock-height, measured). */
-      .scroll { flex: 1; min-height: 0; overflow-y: auto; scroll-padding-bottom: calc(var(--dock-height, 64px) + 24px); }
+      .scroll { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow-y: auto; scroll-padding-bottom: calc(var(--dock-height, 64px) + 24px); }
+      /* What has the focus in the bar itself is in sight: nothing to scroll. */
+      .scroll:has(.dock :focus) { scroll-padding-bottom: 0; }
       .announce { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-      .result { display: flex; flex-direction: column; gap: 28px; max-width: 1440px; box-sizing: border-box; margin: 0 auto; padding: 24px 32px 48px; }
+      .result { display: flex; flex: 1 0 auto; flex-direction: column; gap: 24px; width: 100%; max-width: 1440px; box-sizing: border-box; margin: 0 auto; padding: 24px 32px 32px; }
 
       .empty { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; color: var(--text-muted); text-align: center; }
       /* A result that is there at once must not flash a spinner first. */
@@ -825,12 +848,29 @@ export function deliverableFilePath(deliverable: string): string | null {
 
       /* Three parts: what was asked for, what came back, what to do now. */
       .part { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-      .part > h2 { padding-top: 22px; border-top: 1px solid var(--border-hairline); }
+      .part--result, .part--next { padding-top: 22px; border-top: 1px solid var(--border-hairline); }
+      /* Nothing to go on to: only the job's details are left. */
+      .part--next:not(:has(.way)) { padding-top: 0; border-top: 0; }
+      .part--next:not(:has(.way)) > :is(h2, .ways) { display: none; }
       /* The task belongs to the title above it. */
-      .part--task { gap: 6px; margin-top: -8px; }
-      .part--task > h2 { padding-top: 0; border-top: 0; font-size: 0.9375rem; letter-spacing: -0.005em; }
-      /* Its box must not bound the decision, which sticks across the page. */
-      .part--next { display: contents; }
+      .part--task { margin-top: -6px; }
+      .part--task h2 { font-size: 0.9375rem; letter-spacing: -0.005em; }
+      .task-text { max-width: 66ch; color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .part--task app-job-result-excerpt { --excerpt-lines: 2; }
+
+      /* What came of it, and beside it what was checked. On a narrow page the
+         files come between the two: the work belongs on the first screen. */
+      .outcome { display: contents; }
+      .outcome-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+      .part--result .folds { order: 1; }
+      @container result (min-width: 1001px) {
+        .outcome { display: grid; align-items: start; gap: 40px; margin-bottom: 4px; }
+        .outcome--beside { grid-template-columns: minmax(0, 1fr) minmax(280px, 340px); }
+        .outcome .folds { margin: -9px 0; }
+        .outcome .fold:first-child { border-top: 0; }
+        .outcome .fold-counts { flex-basis: 100%; margin-left: 22px; }
+        .outcome .fold--flat .fold-counts { margin-left: 0; }
+      }
 
       .verdict { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 14px; }
       .verdict:not(:has(.verdict-line)) { align-items: center; }
@@ -838,21 +878,28 @@ export function deliverableFilePath(deliverable: string): string | null {
       .verdict[data-state='ready'] .verdict-mark { color: var(--on-success); background: var(--success); }
       .verdict[data-state='look'] .verdict-mark { color: var(--on-warning); background: var(--warning); }
       .verdict[data-state='problem'] .verdict-mark { color: var(--on-danger); background: var(--danger); }
-      .verdict-title { margin: 0 0 2px; font-size: 1.0625rem; line-height: 1.3; letter-spacing: -0.01em; }
-      .verdict-line { max-width: 90ch; color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.5; }
-      .verdict-line [data-tone='problem'], .verdict-line [data-tone='look'] { color: var(--text-primary); }
+      .verdict-title { margin-bottom: 3px; text-wrap: pretty; overflow-wrap: anywhere; }
+      .verdict-line { max-width: 66ch; overflow-wrap: anywhere; color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.5; }
+      .verdict-line [data-tone='problem'] { color: var(--text-primary); }
       .title:focus { outline: none; }
+      .points { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
+      .points .verdict-line { position: relative; padding-left: 16px; color: var(--text-primary); }
+      .points .verdict-line::before { content: ''; position: absolute; top: 0.6em; left: 2px; width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); }
+      .points [data-tone='problem']::before { background: var(--danger); }
+      .points .verdict-line:only-child { padding-left: 0; }
+      .points .verdict-line:only-child::before { display: none; }
       .sent { max-width: 72ch; margin: 6px 0 0; padding: 8px 12px; border-radius: var(--radius-control); background: var(--surface-0); color: var(--text-primary); font-size: 0.9375rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
       .reason { white-space: pre-line; overflow-wrap: anywhere; }
       .reason code { padding: 1px 4px; border-radius: var(--radius-tag); background: var(--surface-0); font-family: var(--font-mono); font-size: 0.875em; }
       .verdict app-button { margin-top: 10px; }
       .command { display: block; max-width: 72ch; box-sizing: border-box; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border-hairline); border-radius: var(--radius-tag); background: var(--surface-sunken); font-family: var(--font-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
 
-      .said { display: flex; flex-direction: column; gap: 6px; max-width: 76ch; margin-top: 8px; }
+      .said { max-width: 66ch; --excerpt-lines: 4; }
       .prose { display: block; min-width: 0; color: var(--text-primary); font-size: 0.9375rem; line-height: 1.65; }
       /* The agent's own headings stay below the page's. */
       .prose ::ng-deep :is(h1, h2, h3) { margin: 1.25em 0 0.4em; font-size: 0.9375rem; }
-      .prose ::ng-deep :is(h1, h2, h3):first-child { margin-top: 0; }
+      .prose ::ng-deep > :first-child { margin-top: 0; }
+      .prose ::ng-deep > :last-child { margin-bottom: 0; }
       .prose ::ng-deep :is(ul, ol) { padding-left: 1.25em; }
       .quiet { color: var(--text-secondary); font-size: 0.8125rem; line-height: 1.5; }
       .quiet strong { font-weight: 600; color: var(--text-primary); }
@@ -882,10 +929,10 @@ export function deliverableFilePath(deliverable: string): string | null {
       .fold summary:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; border-radius: var(--radius-tag); }
       .fold summary app-icon { align-self: center; color: var(--text-muted); }
       .fold[open] summary app-icon { transform: rotate(90deg); }
-      .fold--flat { padding-left: 24px; }
+      .fold--flat { padding-left: 22px; }
       .fold-counts { display: flex; flex-wrap: wrap; gap: 0 14px; margin-left: 8px; color: var(--text-secondary); font-size: 0.875rem; font-variant-numeric: tabular-nums; }
       .fold-counts [data-tone='problem'] { color: color-mix(in srgb, var(--danger) 65%, var(--text-primary)); font-weight: 600; }
-      .fold-body { max-width: 76ch; padding: 0 0 16px 24px; }
+      .fold-body { max-width: 76ch; padding: 0 0 16px 22px; }
 
       .ways { display: flex; flex-direction: column; gap: 14px; margin: 0; }
       .way { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 4px 16px; align-items: baseline; }
@@ -908,13 +955,8 @@ export function deliverableFilePath(deliverable: string): string | null {
       .meta-id { display: flex; flex-direction: column; max-width: 100%; }
       .workspace-contract.warning { color: color-mix(in srgb, var(--warning) 55%, var(--text-primary)); }
 
-      .dock { position: sticky; z-index: 2; bottom: 12px; display: flex; align-items: center; gap: 16px; box-sizing: border-box; padding: 12px 12px 12px 16px; border: 1px solid var(--border-hairline); border-radius: var(--radius-surface); background: var(--panel-bg); }
-      /* While it sticks, the page fades out behind it and does not show below
-         it. In its own place both are invisible: the page's color on itself. */
-      .dock::before, .dock::after { content: ''; position: absolute; right: -1px; left: -1px; pointer-events: none; }
-      .dock::before { bottom: calc(100% + 1px); height: 20px; background: linear-gradient(to top, var(--app-bg), transparent); }
-      .dock::after { top: calc(100% + 1px); height: 12px; background: var(--app-bg); }
-      .part--next > .dock { margin-top: -12px; }
+      .dock { position: sticky; z-index: 2; bottom: 0; flex: none; border-top: 1px solid var(--border-color); background: var(--panel-bg); }
+      .dock-inner { display: flex; align-items: center; gap: 16px; box-sizing: border-box; max-width: 1440px; min-height: 58px; margin: 0 auto; padding: 10px 32px; }
       .labels { display: grid; justify-items: center; }
       .labels > * { grid-area: 1 / 1; }
       .labels > .unused { visibility: hidden; }
@@ -926,23 +968,24 @@ export function deliverableFilePath(deliverable: string): string | null {
       .message { color: color-mix(in srgb, var(--success) 65%, var(--text-primary)); font-size: 0.875rem; }
       /* Actions sit right; what was just done, and going on from it, left:
          the app's toasts come up over the right corner. */
-      .dock > .dock-actions { margin-left: auto; }
+      .dock-inner > .dock-actions { margin-left: auto; }
       .message:focus { outline: none; }
       .message.error { color: color-mix(in srgb, var(--danger) 65%, var(--text-primary)); }
-      .dock--open { flex-wrap: wrap; }
+      .dock-inner--open { flex-wrap: wrap; }
 
       /* A low window: the work still starts on the first screen. */
       @media (max-height: 800px) {
-        .result { gap: 20px; padding-top: 16px; }
-        .part:not(.part--task) { gap: 12px; }
-        .part > h2 { padding-top: 16px; }
+        .result { gap: 14px; padding-top: 14px; }
+        .part { gap: 10px; }
+        .part--result, .part--next { padding-top: 14px; }
+        .outcome-main { gap: 8px; }
         .byline { margin-top: 4px; }
       }
       /* Too low for a bar over the page (a phone on its side, a large zoom):
          it stays in its own place, below the result. */
       @media (max-height: 480px) {
         .scroll { scroll-padding-bottom: 0; }
-        .part--next > .dock { position: static; }
+        .dock { position: static; }
       }
       @container result (max-width: 860px) {
         /* A wide table scrolls by itself instead of breaking its words apart. */
@@ -951,19 +994,22 @@ export function deliverableFilePath(deliverable: string): string | null {
         .link { min-height: 36px; }
       }
       @container result (max-width: 1000px) {
-        .result { padding: 24px 20px 40px; }
+        .result { padding: 24px 20px 32px; }
+        .dock-inner { padding: 10px 20px; }
       }
       @container result (max-width: 560px) {
-        .result { gap: 18px; padding: 14px 14px 32px; }
+        .result { gap: 16px; padding: 14px 14px 24px; }
+        .part--result, .part--next { padding-top: 16px; }
+        .said { --excerpt-lines: 3; }
         .verdict { gap: 10px; }
         .verdict-mark { width: 32px; height: 32px; }
         .verdict-line { font-size: 0.875rem; }
         .title { font-size: 1.375rem; }
         .way { grid-template-columns: minmax(0, 1fr); }
-        .fold-counts { flex-basis: 100%; margin-left: 24px; }
-        .part--next > .dock { bottom: 8px; flex-direction: column; align-items: stretch; gap: 8px; margin: -8px -8px 0; padding: 8px; }
+        .fold-counts { flex-basis: 100%; margin-left: 22px; }
+        .dock-inner { flex-direction: column; align-items: stretch; gap: 8px; min-height: 0; padding: 8px 14px; }
         .dock-actions:has(> :nth-child(3)) > :last-child { flex-basis: 100%; }
-        .dock > .dock-actions { margin-left: 0; }
+        .dock-inner > .dock-actions { margin-left: 0; }
         .dock-actions app-button { flex: 1; }
         /* Here the buttons share the width; reserving the widest label would stack them. */
         .labels > .unused { display: none; }
@@ -1164,20 +1210,47 @@ export class JobReviewComponent {
     if (!result) return null;
     return this.notDone() ? 'problem' : result.verdict.state;
   });
+  /** Whether the headline names what stands against the result. */
+  readonly namesProblems = computed(
+    () => this.verdictState() === 'problem' && (this.phase() === 'waiting' || this.phase() === 'done'),
+  );
+  private readonly translation = toSignal(this.transloco.selectTranslation(), {initialValue: null});
+  readonly headline = computed(() => {
+    this.translation();
+    const said = (key: string, params = {}) => this.transloco.translate(key, params);
+    const result = this.handedIn();
+    if (!result || !this.namesProblems()) return said(this.verdictTitle());
+    const lang = this.transloco.getActiveLang();
+    const parts = this.notDone() ? [COULD_NOT_DO_PART] : headlineParts(result, lang);
+    if (!parts.length) return said(this.verdictTitle());
+    const texts = parts.map(({key, params}) => said(`jobResult.${key}`, params));
+    return this.phase() === 'done'
+      ? said('jobResult.headline.done', {problems: listed(texts, lang)})
+      : headline(texts, lang, `${parts[0].params['names'] ?? ''}`);
+  });
+  /** How many things stand against the result, by the server's count. */
+  readonly problems = computed(() => {
+    const result = this.handedIn();
+    return (result && problemCount(result)) || (this.notDone() ? 1 : 0);
+  });
   private readonly lines = computed(() => {
     const result = this.handedIn();
     return result
       ? verdictLines(result, this.transloco.getActiveLang(), this.pullRequest()?.number)
       : [];
   });
-  readonly paragraphs = computed(() => verdictParagraphs(this.lines()));
+  /** What to look at, one by one, and what is only said. */
+  readonly points = computed(() => this.lines().filter((line) => line.tone !== 'plain'));
+  readonly facts = computed(() => this.lines().filter((line) => line.tone === 'plain'));
+  readonly hasRows = computed(() => {
+    const result = this.handedIn();
+    return !!(result?.checks.length || result?.review || result?.citations || this.notes());
+  });
   readonly checkRow = computed(() => checkCounts(this.handedIn()?.checks ?? []));
-  readonly hasFailedCheck = computed(() => this.checkRow().some((row) => row.tone === 'problem'));
   readonly reviewRow = computed(() => {
     const review = this.handedIn()?.review;
     return review ? reviewCounts(review) : [];
   });
-  readonly hasBlockingFinding = computed(() => this.reviewRow().some((row) => row.tone === 'problem'));
   /**
    * The pull request that stands in the way of an approval, by its live state.
    * The server refuses to complete a job whose pull request is not merged,
@@ -1216,6 +1289,11 @@ export class JobReviewComponent {
     }
   });
   readonly summary = computed(() => this.handedIn()?.summary || this.frozenData()?.summary || null);
+  readonly summaryLead = computed(() => summaryLead(this.summary() ?? ''));
+  /** Another text starts cut again. */
+  readonly taskOpen = linkedSignal<string | null, boolean>({source: this.task, computation: () => false});
+  readonly summaryOpen = linkedSignal<string | null, boolean>({source: this.summary, computation: () => false});
+  protected readonly taskLead = taskLead;
   readonly notes = computed(() => this.handedIn()?.notes || this.frozenData()?.notes || null);
   readonly isLoading = signal(false);
   readonly isApproving = signal(false);
@@ -1227,6 +1305,14 @@ export class JobReviewComponent {
   readonly offersNext = computed(
     () => this.hasNext() && !!this.resultMessage() && !this.resultIsError() && this.phase() !== 'waiting',
   );
+  /** What the bar says beside its buttons. */
+  readonly noteKey = computed(() => {
+    if (this.needsFeedback()) return 'noteFeedback';
+    if (this.restartable()) return this.startsOver() ? 'noteFailed' : 'noteEnded';
+    if (this.freezeType()) return 'noteStop';
+    const problems = this.problems();
+    return problems ? `noteProblem_${problems === 1 ? 'one' : 'other'}` : 'note';
+  });
   readonly confirmingApprove = signal(false);
   readonly approveLabel = computed(() => {
     if (this.isApproving()) return 'jobReview.actions.approving';
@@ -1524,7 +1610,7 @@ export class JobReviewComponent {
     if (!this.settled()) return;
     if (this.announceNext && this.resultOf === this.reading) {
       this.announceNext = false;
-      const verdict = this.handedIn() ? this.transloco.translate(this.verdictTitle()) : '';
+      const verdict = this.handedIn() ? this.headline() : '';
       this.announcement.set([this.title(), verdict].filter(Boolean).join('. '));
     }
     if (this.opened()) return;
@@ -1724,7 +1810,7 @@ export class JobReviewComponent {
       if (result.status === 'unavailable') {
         // The orchestrator says why when it knows (a contained browser
         // transport, an unreachable VM); the generic line is the last resort.
-        this.resultMessage.set(result.error || 'IDE session is currently unavailable');
+        this.resultMessage.set(result.error || this.transloco.translate('jobReview.messages.ideUnavailable'));
         this.resultIsError.set(true);
       }
       this.ideLoading.set(false);
@@ -1734,14 +1820,14 @@ export class JobReviewComponent {
   private startIde(jobId: string, again = false): void {
     this.api.startIdeSession(jobId).subscribe((startResult) => {
       if (!startResult) {
-        this.resultMessage.set('Failed to start IDE session');
+        this.resultMessage.set(this.transloco.translate('jobReview.messages.ideFailed'));
         this.resultIsError.set(true);
         this.ideLoading.set(false);
         return;
       }
       if (startResult.status === 'unavailable' || startResult.status === 'failed') {
         this.resultMessage.set(
-          startResult.error || 'Failed to start IDE session',
+          startResult.error || this.transloco.translate('jobReview.messages.ideFailed'),
         );
         this.resultIsError.set(true);
         this.ideLoading.set(false);
@@ -1797,7 +1883,7 @@ export class JobReviewComponent {
         if (this.idePollingInterval) clearInterval(this.idePollingInterval);
         this.idePollingInterval = null;
         this.ideLoading.set(false);
-        this.resultMessage.set('IDE session still restoring after 5 minutes');
+        this.resultMessage.set(this.transloco.translate('jobReview.messages.ideSlow'));
         this.resultIsError.set(true);
         return;
       }
@@ -1819,7 +1905,7 @@ export class JobReviewComponent {
           this.idePollingInterval = null;
           this.ideLoading.set(false);
           this.resultMessage.set(
-            result.error || 'Failed to prepare IDE session',
+            result.error || this.transloco.translate('jobReview.messages.ideFailed'),
           );
           this.resultIsError.set(true);
         } else if (result.status === 'available' && result.snapshot_type === 'workspace') {
@@ -2032,7 +2118,7 @@ export class JobReviewComponent {
         this.loadJob();
       } else {
         this.resultMessage.set(
-          this.transloco.translate('jobReview.messages.openCloudFolderFailed'),
+          this.transloco.translate('jobReview.messages.exportFailed'),
         );
         this.resultIsError.set(true);
       }

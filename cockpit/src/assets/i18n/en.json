@@ -5500,9 +5500,9 @@
     "openJobs": "Open jobs",
     "previous": "Previous job",
     "next": "Next job",
-    "position": "{{index}} of {{count}} waiting",
-    "waiting_one": "1 waiting",
-    "waiting_other": "{{count}} waiting"
+    "position": "Job {{index}} of {{count}}",
+    "waiting_one": "1 to review",
+    "waiting_other": "{{count}} to review"
   },
   "jobReview": {
     "empty": {
@@ -5596,8 +5596,11 @@
       "continueFailed": "The job could not be continued. {{reason}}",
       "resumedWithFeedback": "Sent. The agent continues with your feedback.",
       "resumeFailed": "Your feedback could not be sent. {{reason}}",
-      "openCloudFolderFailed": "The cloud folder could not be opened. Please try again.",
-      "reviewSessionFailed": "The review session could not be created. Please try again."
+      "reviewSessionFailed": "The review session could not be created. Please try again.",
+      "exportFailed": "The files could not be copied to the cloud folder. Please try again.",
+      "ideFailed": "The Web IDE could not be started. Please try again.",
+      "ideUnavailable": "The Web IDE is not available right now.",
+      "ideSlow": "The Web IDE is still not ready after 5 minutes. Please try again later."
     }
   },
   "jobResult": {
@@ -5624,24 +5627,39 @@
       "checking": "A second agent is checking this result",
       "stopped": "The job stopped. This is what it handed in."
     },
+    "headline": {
+      "could_not_do": "the agent says it could not do the task",
+      "deliverable_missing_one": "{{names}} is missing",
+      "deliverable_missing_other": "{{count}} deliverables are missing",
+      "deliverable_empty_one": "{{names}} is empty",
+      "deliverable_empty_other": "{{count}} deliverables are empty",
+      "check_failed_one": "a check failed",
+      "check_failed_other": "{{count}} checks failed",
+      "review_blocking_one": "a second agent found a point to fix",
+      "review_blocking_other": "a second agent found {{count}} points to fix",
+      "more_one": "there is 1 more problem",
+      "more_other": "there are {{count}} more problems",
+      "done": "Done, but {{problems}}"
+    },
     "reason": {
-      "deliverable_missing_one": "{{names}} is missing: the agent named it, but it is not in the job's files.",
-      "deliverable_missing_other": "{{count}} deliverables are missing: {{names}}.",
-      "deliverable_empty_one": "{{names}} is empty.",
-      "deliverable_empty_other": "{{count}} deliverables are empty: {{names}}.",
-      "check_failed_one": "A check failed: {{names}}.",
-      "check_failed_other": "{{count}} checks failed: {{names}}.",
-      "review_blocking_one": "The reviewing agent sent it back over one open point.",
-      "review_blocking_other": "The reviewing agent sent it back over {{count}} open points.",
+      "deliverable_missing_one": "The agent named {{names}}, but it is not in the job's files.",
+      "deliverable_missing_other": "The agent named {{count}} files that are not in the job's files: {{names}}.",
+      "deliverable_empty_one": "{{names}} has no content.",
+      "deliverable_empty_other": "{{count}} deliverables have no content: {{names}}.",
+      "check_failed_one": "Failed check: {{names}}.",
+      "check_failed_other": "{{count}} failed checks: {{names}}.",
+      "review_blocking_one": "A second agent found one point that must be fixed.",
+      "review_blocking_other": "A second agent found {{count}} points that must be fixed.",
+      "review_blocking_named": "To fix, says a second agent: {{names}}",
       "deliverable_unchecked_one": "A deliverable could not be checked because the job's files were out of reach.",
       "deliverable_unchecked_other": "{{count}} deliverables could not be checked because the job's files were out of reach.",
       "evidence_unavailable_one": "A piece of evidence could not be read: {{names}}.",
       "evidence_unavailable_other": "{{count}} pieces of evidence could not be read: {{names}}.",
-      "review_findings_one": "The reviewing agent left one remark.",
-      "review_findings_other": "The reviewing agent left {{count}} remarks.",
+      "review_findings_one": "A second agent left one remark.",
+      "review_findings_other": "A second agent left {{count}} remarks.",
       "agent_unsure_one": "The agent itself is not sure about this result.",
       "agent_unsure_other": "The agent itself is not sure about this result.",
-      "review_returned": "The reviewing agent did not accept it, but named no open point.",
+      "review_returned": "A second agent did not accept it, but named no open point.",
       "nothing_to_check_one": "The agent named no files and no checks, so there is only its summary to go by.",
       "nothing_to_check_other": "The agent named no files and no checks, so there is only its summary to go by."
     },
@@ -5649,10 +5667,11 @@
       "deliverablesAll_one": "SRW found the deliverable in the job's files.",
       "deliverablesAll_other": "SRW found all {{count}} deliverables in the job's files.",
       "deliverablesAll_two": "SRW found both deliverables in the job's files.",
-      "elsewhereMore_one": "1 more is stored elsewhere and was not checked.",
-      "elsewhereMore_other": "{{count}} more are stored elsewhere and were not checked.",
-      "elsewhere_one": "The deliverable is stored elsewhere, so SRW did not check it.",
-      "elsewhere_other": "The {{count}} deliverables are stored elsewhere, so SRW did not check them.",
+      "deliverablesSome": "SRW found {{count}} of {{total}} deliverables in the job's files.",
+      "elsewhereMore_one": "1 is stored elsewhere and was not checked.",
+      "elsewhereMore_other": "{{count}} are stored elsewhere and were not checked.",
+      "elsewhere_one": "One deliverable is stored elsewhere, so SRW did not check it.",
+      "elsewhere_other": "{{count}} deliverables are stored elsewhere, so SRW did not check them.",
       "pullRequest": "The work is in pull request #{{number}}.",
       "quotesUnconfirmed_one": "1 of {{total}} quotes is not confirmed by its source.",
       "quotesUnconfirmed_other": "{{count}} of {{total}} quotes are not confirmed by their source.",
@@ -5661,8 +5680,8 @@
       "noChecks": "The agent reports no checks."
     },
     "pause": {
-      "title": "Paused between two phases",
-      "text": "The agent finished a phase and waits for you. Continue, or tell it what to do differently first."
+      "title": "Waiting for your go-ahead",
+      "text": "The agent finished a phase. Approve to let it go on, or tell it what to do differently first."
     },
     "failed": {
       "title": "The result could not be loaded",
@@ -5770,6 +5789,9 @@
       "more": "Show the whole task",
       "less": "Show less"
     },
+    "summary": {
+      "more": "Show the whole summary"
+    },
     "next": {
       "code": "Code",
       "workspace": "Workspace",
@@ -5780,7 +5802,7 @@
       "hint": "Copies the deliverables into a cloud folder shared with the job's owner. Evidence stays here."
     },
     "review": {
-      "title": "Second review",
+      "title": "Review by a second agent",
       "count": {
         "none": "No open points",
         "returned": "Not accepted",
@@ -5807,6 +5829,8 @@
       "sent": "You asked for:",
       "next": "Review the next one",
       "note": "Approving completes the job. Requesting changes sends it back to the agent.",
+      "noteProblem_one": "One problem is open. Approving completes the job as it is.",
+      "noteProblem_other": "{{count}} problems are open. Approving completes the job as it is.",
       "noteStop": "The job waits until you decide.",
       "noteEnded": "The job has stopped. Continuing starts the agent again.",
       "noteFeedback": "The job has stopped. Give feedback to let it go on.",

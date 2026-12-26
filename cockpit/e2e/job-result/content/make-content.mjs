@@ -18,12 +18,14 @@ const shots = [
   ['phone.png', 'membership.html', 390, 844, 'light', false],
   ['full-page.png', 'membership.html', 1024, 768, 'light', true],
   ['opening-hours.png', 'opening-hours.html', 1440, 900, 'light', false],
+  // As a phone takes it: twice the pixels.
+  ['opening-hours-phone.png', 'opening-hours.html', 390, 844, 'light', true, 2],
   ['gift-option.png', 'gift-option.html', 1440, 900, 'light', false],
   ['before.png', 'membership-before.html', 1440, 900, 'light', false],
 ];
 await Promise.all(
-  shots.map(async ([file, source, width, height, colorScheme, fullPage]) => {
-    const context = await browser.newContext({viewport: {width, height}, colorScheme});
+  shots.map(async ([file, source, width, height, colorScheme, fullPage, deviceScaleFactor = 1]) => {
+    const context = await browser.newContext({viewport: {width, height}, colorScheme, deviceScaleFactor});
     const tab = await context.newPage();
     await tab.goto(page(source));
     await tab.screenshot({path: resolve(here, file), fullPage});

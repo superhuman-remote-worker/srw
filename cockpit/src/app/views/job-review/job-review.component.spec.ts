@@ -632,6 +632,26 @@ describe('JobReviewComponent delivery section', () => {
     expect(fixture.componentInstance.cloudAction()).toBe('open');
   });
 
+  it('says in the reader\'s language what went wrong with the copy and the IDE', async () => {
+    const root = await render();
+    const message = () => {
+      fixture.detectChanges();
+      return root.querySelector('.message')?.textContent?.trim();
+    };
+    api['exportJobToSharedFolder'] = vi.fn().mockReturnValue(of(null));
+    fixture.componentInstance.exportToCloud();
+    expect(message()).toBe(en.jobReview.messages.exportFailed);
+    fixture.componentInstance.openIde();
+    expect(message()).toBe('No workspace to open');
+    api['getIdeSession'].mockReturnValue(of({status: 'unavailable'}));
+    fixture.componentInstance.openIde();
+    expect(message()).toBe(en.jobReview.messages.ideUnavailable);
+    api['getIdeSession'].mockReturnValue(of({status: 'available'}));
+    api['startIdeSession'].mockReturnValue(of(null));
+    fixture.componentInstance.openIde();
+    expect(message()).toBe(en.jobReview.messages.ideFailed);
+  });
+
   it('says why the copy into the outbox failed', async () => {
     const root = await render({job_outbox: {state: 'failed', reason: 'folder_failed', detail: 'boom'}}, null);
     const state = root.querySelector('[data-outbox-state]') as HTMLElement;
@@ -666,6 +686,8 @@ describe('JobReviewComponent delivery section', () => {
         (line.textContent ?? '').replace(/\s+/g, ' ').trim(),
       );
 
+    const title = (root: HTMLElement) => root.querySelector('.verdict-title')?.textContent?.trim();
+
     it('opens on the verdict, never on the number the agent typed', async () => {
       handedIn = readyFixture as JobResult;
       frozen = {summary: 'x', confidence: 0.92};
@@ -681,12 +703,44 @@ describe('JobReviewComponent delivery section', () => {
     it('names what is missing and what failed before anything good', async () => {
       handedIn = problemFixture as JobResult;
       const root = await render();
-      const [first, second] = lines(root);
-      expect(first).toContain('handoff.md');
-      expect(second).toContain('failed');
-      expect(root.querySelector('.verdict-title')?.textContent?.trim()).toBe(
-        en.jobResult.verdict.waiting.problem,
-      );
+      expect(title(root)).toBe('handoff.md is missing, a check failed, and there is 1 more problem');
+      // Each on a line of its own, and what SRW only noticed after them.
+      const points = Array.from(root.querySelectorAll('[data-testid="result-verdict"] li')).map((line) => line.textContent?.trim());
+      expect(points).toHaveLength(5);
+      expect(points[0]).toContain('handoff.md');
+      expect(points[1]).toMatch(/^Failed check: “.+”\.$/);
+      expect(lines(root)).toHaveLength(6);
+    });
+
+    it('says of a finished job as well what is missing', async () => {
+      handedIn = {...(problemFixture as JobResult), verdict: {state: 'problem', reasons: [{code: 'check_failed', count: 1}]}};
+      expect(title(await render(undefined, OPEN_STATUS, undefined, {status: 'completed'}))).toBe('Done, but a check failed');
+    });
+
+    it('counts in the bar what is open, where the headline may be out of sight', async () => {
+      const note = (root: HTMLElement) => root.querySelector('.dock-note')?.textContent?.trim();
+      handedIn = problemFixture as JobResult;
+      expect(note(await render())).toBe('3 problems are open. Approving completes the job as it is.');
+      TestBed.resetTestingModule();
+      handedIn = readyFixture as JobResult;
+      expect(note(await render())).toBe(en.jobResult.decision.note);
+    });
+
+    it('starts the summary above the files, and shows all of it on demand', async () => {
+      handedIn = {...(readyFixture as JobResult), summary: 'The page is **done**. It has three plans. Prices come from one file.\n\n- One\n- Two'};
+      const root = await render();
+      const summary = root.querySelector('[data-testid="result-summary"]')!;
+      const desk = root.querySelector('app-job-result-desk')!;
+      expect(summary.compareDocumentPosition(desk) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      const shown = () => summary.querySelector('markdown')?.textContent?.replace(/\s+/g, ' ').trim();
+      expect(shown()).toBe('The page is done. It has three plans.');
+      expect(summary.querySelector('strong')?.textContent).toBe('done');
+
+      fixture.componentInstance.summaryOpen.set(true);
+      fixture.detectChanges();
+      await vi.waitFor(() => expect(shown()).toBe('The page is done. It has three plans. Prices come from one file. One Two'));
+      // The words are there once.
+      expect(root.textContent?.split('The page is').length).toBe(2);
     });
 
     it('reads from the task over the result to what to do now', async () => {
@@ -697,27 +751,28 @@ describe('JobReviewComponent delivery section', () => {
       });
       expect(Array.from(root.querySelectorAll('h2')).map((h) => h.textContent?.trim())).toEqual([
         en.jobResult.part.task,
-        en.jobResult.part.result,
+        en.jobResult.verdict.waiting.ready,
         en.jobResult.part.next,
       ]);
+      expect(root.querySelector(`section[aria-label="${en.jobResult.part.result}"]`)).not.toBeNull();
       expect(fixture.componentInstance.task()).toBe('Into Dutch and Danish.');
-      // Every action is in the last part.
-      const next = root.querySelector('.part--next')!;
+      // The decision is the last thing on the page.
+      const dock = root.querySelector('.scroll > :last-child')!;
       for (const action of ['review-approve', 'review-request-changes']) {
-        expect(next.querySelector(`[data-testid="${action}"]`)).not.toBeNull();
+        expect(dock.querySelector(`[data-testid="${action}"]`)).not.toBeNull();
       }
     });
 
-    it('opens a row by itself only when it holds what stands against the result', async () => {
-      const open = (root: HTMLElement) =>
-        ['result-checks', 'result-review'].map(
-          (id) => root.querySelector<HTMLDetailsElement>(`[data-testid="${id}"]`)?.open,
-        );
-      handedIn = readyFixture as JobResult;
-      expect(open(await render())).toEqual([false, false]);
-      TestBed.resetTestingModule();
+    it('keeps the rows closed: what stands against the result is in the verdict', async () => {
       handedIn = problemFixture as JobResult;
-      expect(open(await render())).toEqual([true, true]);
+      const root = await render();
+      const rows = Array.from(root.querySelectorAll<HTMLDetailsElement>('.folds details'));
+      expect(rows.length).toBeGreaterThan(1);
+      expect(rows.some((row) => row.open)).toBe(false);
+      const said = root.querySelector('[data-testid="result-verdict"]')?.textContent ?? '';
+      const blocking = handedIn.review!.open_findings.filter((finding) => finding.blocking);
+      expect(blocking).toHaveLength(1);
+      expect(said).toContain(blocking[0].text);
     });
 
     it('makes sending back the plain next step when something is missing', async () => {
@@ -1570,6 +1625,7 @@ describe('JobReviewComponent delivery section', () => {
   });
 
   describe('a task the agent could not do', () => {
+    const HEADLINE = 'The agent says it could not do the task';
     const said = (root: HTMLElement) =>
       [...root.querySelectorAll('[data-testid="task-not-done"]')].map((line) => line.textContent?.trim());
 
@@ -1580,8 +1636,8 @@ describe('JobReviewComponent delivery section', () => {
       const verdict = root.querySelector('[data-testid="result-verdict"]');
 
       expect(verdict?.getAttribute('data-state')).toBe('problem');
-      expect(verdict?.querySelector('.verdict-line')?.textContent?.trim()).toBe(en.jobReview.taskNotDone);
-      expect(said(root)).toEqual([en.jobReview.taskNotDone]);
+      expect(verdict?.querySelector('.verdict-title')?.textContent?.trim()).toBe(HEADLINE);
+      expect(said(root)).toEqual([HEADLINE]);
       expect(fixture.componentInstance.advice()).toBe('changes');
     });
 
@@ -1593,12 +1649,12 @@ describe('JobReviewComponent delivery section', () => {
       handedIn = known;
       frozen = {summary: 'No shell tool.', task_status: 'could_not_do'};
       let root = await render();
-      expect(said(root)).toEqual([en.jobReview.taskNotDone]);
+      expect(said(root)).toEqual([HEADLINE]);
       expect(root.textContent).not.toContain('could_not_do');
 
       TestBed.resetTestingModule();
       root = await render(undefined, OPEN_STATUS, undefined, {status: 'completed'});
-      expect(said(root)).toEqual([en.jobReview.taskNotDone]);
+      expect(said(root)).toEqual([`Done, but ${en.jobResult.headline.could_not_do}`]);
       expect(root.textContent).not.toContain('could_not_do');
     });
 

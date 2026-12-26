@@ -135,7 +135,7 @@ const BROKEN: ReadonlySet<DeskItem['state']> = new Set<DeskItem['state']>(['miss
   styles: `
     :host { display: block; min-width: 0; }
 
-    .desk { position: relative; display: grid; grid-template-columns: 264px minmax(0, 1fr); height: clamp(340px, 100vh - 440px, 720px); overflow: hidden; border: 1px solid var(--border-hairline); border-radius: var(--radius-surface); background: var(--panel-bg); }
+    .desk { position: relative; display: grid; grid-template-columns: 264px minmax(0, 1fr); height: clamp(340px, 100vh - 440px, 720px); overflow: hidden; border: 1px solid var(--border-color); border-radius: var(--radius-surface); background: var(--panel-bg); }
     .desk--single { grid-template-columns: minmax(0, 1fr); }
 
     .files { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border-hairline); }
@@ -169,7 +169,8 @@ const BROKEN: ReadonlySet<DeskItem['state']> = new Set<DeskItem['state']>(['miss
     .bar-facts { flex: none; color: var(--text-muted); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
     .bar-actions { display: flex; flex: none; align-items: center; gap: 2px; }
     .bar-position { min-width: 48px; color: var(--text-muted); font-size: 0.8125rem; font-variant-numeric: tabular-nums; text-align: center; }
-    .stage { flex: 1; min-height: 0; background: var(--app-bg); }
+    /* A tone of its own: neither the page nor the list, so the work stands out. */
+    .stage { flex: 1; min-height: 0; background: color-mix(in srgb, var(--surface-1) 55%, var(--surface-0)); }
 
     .full { width: 100vw; max-width: none; height: 100dvh; max-height: none; box-sizing: border-box; padding: 0; border: 0; background: var(--panel-bg); color: var(--text-primary); }
     .full[open] { display: flex; flex-direction: column; }

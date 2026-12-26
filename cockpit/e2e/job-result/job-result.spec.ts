@@ -92,8 +92,8 @@ test('a check leads to its evidence', async ({page}) => {
 test('a long task opens cut, and whole on demand', async ({page}) => {
   await openResult(page, JOB.report);
   const task = page.getByTestId('result-task');
-  await expect(task.locator('.text')).not.toBeEmpty();
-  const height = async () => (await task.locator('.text').boundingBox())!.height;
+  await expect(task.locator('.task-text')).not.toBeEmpty();
+  const height = async () => (await task.locator('.excerpt-body').boundingBox())!.height;
   const cut = await height();
   await task.getByRole('button', {name: 'Show the whole task'}).click();
   await expect.poll(height).toBeGreaterThan(cut);
@@ -101,22 +101,79 @@ test('a long task opens cut, and whole on demand', async ({page}) => {
   await expect.poll(height).toBe(cut);
   // A task that fits offers nothing more.
   await openResult(page, JOB.problem);
-  await expect(task.locator('.text')).toBeVisible();
+  await expect(task.locator('.task-text')).toBeVisible();
   await expect(task.getByRole('button')).toHaveCount(0);
 });
 
-test('the decision is in reach from the start and rests among the next steps', async ({page}) => {
+test('the summary starts above the files, and opens whole in its place', async ({page}) => {
+  await openResult(page, JOB.ready);
+  const summary = page.getByTestId('result-summary');
+  await expect(summary).toContainText('The three PDF order forms are gone.');
+  await expect(summary).not.toContainText('Prices come from');
+  await summary.getByRole('button', {name: 'Show the whole summary'}).click();
+  await expect(summary.locator('li')).toHaveCount(3);
+  await expect(page.getByText('The membership page now leads')).toHaveCount(1);
+  await summary.getByRole('button', {name: 'Show less'}).click();
+  await expect(summary.locator('li')).toHaveCount(0);
+  // A summary that is all there offers nothing more.
+  await openResult(page, JOB.report);
+  await expect(summary).toContainText('Making that field optional is the first thing to do.');
+  await expect(summary.getByRole('button')).toHaveCount(0);
+});
+
+test('a phone\'s screen is shown as wide as the phone, whatever its density', async ({page}) => {
+  await openResult(page, JOB.done);
+  await page.locator('[data-item=ev_phone]').click();
+  const picture = page.locator('.viewer .picture img');
+  await expect.poll(() => picture.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(780);
+  expect((await picture.boundingBox())!.width).toBe(390);
+  // In full screen as well; a click there shows every pixel.
+  await page.locator('.viewer .picture-button').click();
+  const full = page.locator('dialog.full .picture img');
+  await expect.poll(async () => (await full.boundingBox())!.width).toBe(390);
+  await full.click();
+  await expect.poll(async () => (await full.boundingBox())!.width).toBe(780);
+});
+
+test('what stands against the result stays in sight while the feedback is written', async ({page}) => {
+  const scrolled = () => page.locator('.scroll').evaluate((el) => el.scrollTop);
+  await openResult(page, JOB.problem);
+  await expect(page.locator('.viewer .picture img')).toBeVisible();
+  const button = page.getByTestId('review-request-changes').getByRole('button');
+  // By keyboard, and by a mouse of its own: `click()` scrolls before it clicks.
+  await button.focus();
+  expect(await scrolled()).toBe(0);
+  await button.blur();
+  const box = (await button.boundingBox())!;
+  const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+  // The app's page transition takes the clicks until it ends.
+  await expect.poll(() => page.evaluate(([x, y]) => !!document.elementFromPoint(x, y)?.closest('button'), [x, y])).toBe(true);
+  await page.mouse.click(x, y);
+  await expect(page.locator('.feedback textarea')).toBeFocused();
+  await page.keyboard.type('Please add the gift card.');
+  expect(await scrolled()).toBe(0);
+  await expect(page.getByTestId('result-verdict')).toBeInViewport({ratio: 1});
+});
+
+test('there is no heading for next steps where the page has none to offer', async ({page}) => {
+  await openResult(page, JOB.words);
+  await expect(page.getByTestId('result-details')).toBeVisible();
+  await expect(page.getByRole('heading', {name: 'Next steps'})).toHaveCount(0);
+  await openResult(page, JOB.ready);
+  await expect(page.getByRole('heading', {name: 'Next steps'})).toHaveCount(1);
+});
+
+test('the decision is in reach from the start and rests below the next steps', async ({page}) => {
   await openResult(page, JOB.ready);
   const approve = page.getByTestId('review-approve').getByRole('button');
   await expect(approve).toBeInViewport({ratio: 1});
   await expect(page.locator('#result-next')).not.toBeInViewport();
   await page.locator('.scroll').evaluate((element) => element.scrollTo(0, 9999));
   await expect(page.locator('#result-next')).toBeInViewport({ratio: 1});
-  const [heading, dock, export_] = await Promise.all(
-    [page.locator('#result-next'), page.locator('.dock'), page.getByTestId('review-export')].map((l) => l.boundingBox()),
+  const [dock, last] = await Promise.all(
+    [page.locator('.dock'), page.getByTestId('result-details')].map((l) => l.boundingBox()),
   );
-  expect(dock!.y).toBeGreaterThanOrEqual(heading!.y + heading!.height);
-  expect(dock!.y + dock!.height).toBeLessThanOrEqual(export_!.y);
+  expect(dock!.y).toBeGreaterThanOrEqual(last!.y + last!.height);
 });
 
 test('approves in two clicks and goes on to the next job', async ({page}) => {
@@ -460,7 +517,7 @@ test('an agent that could not do the task says so once, and its links save files
   );
   await openResult(page, JOB.ready);
   await expect(page.getByTestId('result-verdict')).toHaveAttribute('data-state', 'problem');
-  await expect(page.getByText('The agent says it could not do the task.')).toHaveCount(1);
+  await expect(page.getByText('The agent says it could not do the task')).toHaveCount(1);
 
   const saved = page.waitForEvent('download');
   await page.getByTestId('result-summary').getByRole('button', {name: 'the notes'}).click();

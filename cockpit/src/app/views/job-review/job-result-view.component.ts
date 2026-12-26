@@ -10,7 +10,7 @@ import {
   canvasFrameColorScheme,
 } from '../canvas/canvas-renderers.component';
 import {buildCanvasFrameWrapper, renderCanvasInteractiveHtml} from '../canvas/canvas-rendering';
-import {DeskItem, isLongCapture} from './job-result-presentation';
+import {cssWidth, DeskItem, isLongCapture} from './job-result-presentation';
 import {JobResultContentService} from './job-result-content.service';
 
 /** The browser's own bar would show the object URL's id as the file name; the
@@ -69,7 +69,7 @@ const PDF_VIEW = '#toolbar=0&navpanes=0&view=FitH';
               } @else {
               <div class="picture" [class.picture--long]="long()" [class.picture--full]="actualSize()" [attr.tabindex]="long() || actualSize() ? 0 : null">
                 <button type="button" class="picture-button" [attr.aria-label]="(expanded() ? (actualSize() ? 'jobResult.viewer.fit' : 'jobResult.viewer.actualSize') : 'jobResult.viewer.expand') | transloco" (click)="pictureClicked()">
-                  <img [src]="url()" [alt]="item().name" (load)="measured($event)" (error)="damaged.set(url())" />
+                  <img [src]="url()" [alt]="item().name" [style.width.px]="actualSize() ? null : phoneWidth()" (load)="measured($event)" (error)="damaged.set(url())" />
                 </button>
               </div>
               }
@@ -212,6 +212,14 @@ export class JobResultViewComponent {
     return natural?.url === this.url()
       ? isLongCapture(natural.width, natural.height)
       : isLongCapture(this.item().width, this.item().height);
+  });
+  /** A phone's screen has more pixels than it is wide: shown pixel by pixel, one
+   *  that scrolls would fill the stage with its first lines. */
+  readonly phoneWidth = computed(() => {
+    const natural = this.natural();
+    const width = natural?.url === this.url() ? natural.width : this.item().width;
+    const shown = cssWidth(width);
+    return this.long() && shown !== width ? shown : null;
   });
   /** Whether the item sets the stage's height on a narrow page; a long one scrolls in it. */
   readonly flows = computed(() => !this.expanded() && this.item().preview === 'image' && !this.long());

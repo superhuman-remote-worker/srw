@@ -42,6 +42,9 @@
   .today td { font-weight: 700; color: var(--deep); }
   aside { align-self: start; padding: 28px; border-radius: 18px; background: var(--deep); color: var(--on-deep); }
   aside h2 { margin: 0 0 8px; font-size: 22px; } aside p { margin: 0 0 14px; } aside p:last-child { margin: 0; }
+  .more { display: none; }
+  @media (max-width: 720px) { .more { display: block; padding: 0 6vw 48px; } .more h2 { margin: 28px 0 6px; font-size: 22px; } .more p { margin: 0; color: var(--soft); }
+    .hours { grid-template-columns: 1fr; gap: 32px; } table { font-size: 15px; } td, th { padding-right: 10px; vertical-align: top; } th { font-size: 13px; } }
 </style>
 </head>
 <body>
@@ -54,5 +57,8 @@
 <tr><td>Thursday</td><td>10:00 to 20:00</td><td>19:00</td><td>11:30, 17:00</td></tr>
 <tr><td>Friday to Sunday</td><td>9:00 to 18:00</td><td>17:00</td><td>10:30, 14:30</td></tr></table>
 <aside><h2>Over the holidays</h2><p>Closed on December 24 and 25.</p><p>Open 9:00 to 20:00 from December 26 to January 6.</p></aside></section>
+<section class="more"><h2>Before you come</h2><p>Mornings are quiet. The feeding at 11:30 fills up first, so come twenty minutes early.</p>
+<h2>Getting here</h2><p>Bus 12 stops at the door. The car park closes half an hour after the last entry.</p>
+<h2>Tickets</h2><p>Buy at the desk or on this page. Members walk straight in with their card.</p></section>
 </body>
 </html>

@@ -264,13 +264,17 @@ export function freshJobs() {
         recorded_at: '2026-12-20T09:12:00Z',
         summary: 'The opening hours are now one table with last entry and feeding times. Today is marked, and the holidays have their own box.',
         deliverables: [deliverable('hours', 'output/opening-hours.html', 'opening-hours.html', {media_type: 'text/html', preview: 'html'})],
-        evidence: [evidence('hours', 'The new page', 'opening-hours.png', {width: 1440, height: 900})],
+        evidence: [
+          evidence('hours', 'The new page', 'opening-hours.png', {width: 1440, height: 900}),
+          // Taken at twice the density, as a phone does.
+          evidence('phone', 'The whole page on a phone', 'opening-hours-phone.png', {width: 780, height: 2726}),
+        ],
         checks: [
           {title: 'Every time matches the visitor desk\'s list', status: 'passed', detail: null, evidence_ids: []},
           {title: 'Today is marked on each day of the week', status: 'passed', detail: null, evidence_ids: ['ev_hours']},
         ],
       }),
-      files: {dl_hours: 'opening-hours.html', ev_hours: 'opening-hours.png'},
+      files: {dl_hours: 'opening-hours.html', ev_hours: 'opening-hours.png', ev_phone: 'opening-hours-phone.png'},
     },
     {
       job: job(5, {title: 'Move the ticket shop to the new payment provider', description: 'The contract with the old provider ends in March. Move the ticket shop, the box office and the monthly report to the new one, without a day on which nobody can pay.'}),
