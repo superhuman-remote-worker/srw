@@ -105,6 +105,9 @@ export class AppMenuComponent {
   close(): void {
     if (!this.isOpen()) return;
     this.isOpen.set(false);
+    // reposition() may have set this by hand. If the menu opens and closes
+    // before the next render, the binding never saw it open and leaves it.
+    this.panelRef().nativeElement.removeAttribute('data-open');
     // Only what is lost with the menu is given back: an item may have moved the
     // focus on, to a field or a dialog it opened.
     const active = this.doc.activeElement;
@@ -171,7 +174,7 @@ export class AppMenuComponent {
     // [data-open] binding — so the panel can still be `display: none` (zero
     // size), which breaks width-based placement (e.g. bottom-end ends up off
     // screen). Force the open style on for measurement; the binding re-affirms
-    // it on the next tick, and close() clears it via the same binding.
+    // it on the next tick, and close() takes it off again.
     if (!panel.hasAttribute('data-open')) panel.setAttribute('data-open', '');
     const point = this.point;
     const a = point
