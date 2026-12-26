@@ -221,7 +221,7 @@ model defaults and rights of that moment.
 |---|---|
 | `GET /api/scheduled-jobs` | Lists what is still to come and what could not start, the next one first, as `scheduled_jobs` with `has_more`. Filter with `state` (can repeat), `project_id` and `limit`. |
 | `GET /api/scheduled-jobs/{id}` | Returns one, with the stored `request`. |
-| `PATCH /api/scheduled-jobs/{id}` | Changes the time (`start_at` or `start_in`, and `timezone`), the task (`description`), or both. A new time also plans one again that could not start. |
+| `PATCH /api/scheduled-jobs/{id}` | Changes the time (`start_at` or `start_in`, and `timezone`), the task (`description`), or both. A new time also plans one again that could not start, unless it would be refused for the same reason. |
 | `DELETE /api/scheduled-jobs/{id}` | Cancels it, or clears away one that could not start. |
 
 | `state` | Means |
