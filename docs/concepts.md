@@ -163,6 +163,16 @@ queue, the review, the deliverable checks and the record. A job can override
 its expert through the API. A job that starts inside a live session always
 plans in phases.
 
+A job can also be planned for later: it starts once, at the time you set, with
+the settings and rights of that moment. You plan one in the Cockpit with
+**Start later**, with `srw run --at` or `--in`, or through the
+[API](api.md#start-a-job-later). An agent plans one with the tool
+`schedule_job`, if its expert has it. A job that a session planned reports back
+to that session when it is done, unless the session said it should not. If SRW
+is down at the set time, the job starts when SRW is back, and its agent is told
+how late it is. For work that repeats, use an
+[automation](api.md#automations).
+
 Both shapes use the same experts, workspaces and connectors.
 
 ### The Canvas and the shared browser

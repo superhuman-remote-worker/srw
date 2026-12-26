@@ -237,6 +237,11 @@ choose **New Job**. **Description** is the only required field: describe what
 the agent should accomplish, optionally pick a **Project**, an expert and
 documents, then choose **Create Job**.
 
+To let it run later, turn on **Start later** first, give the date and the time,
+and choose **Plan job**. The job starts once, by itself, also when your browser
+is closed. Until then it stands under **Upcoming** on the jobs page, where you
+can change or cancel it.
+
 The job's status badge moves from **Created** (waiting for a workspace and an
 agent) to **Processing**. With the default **Review** autonomy, the agent
 stops at **Pending Review** when it believes the work is done. Open
