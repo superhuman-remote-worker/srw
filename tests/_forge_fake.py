@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import itertools
+import tarfile
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -78,12 +80,13 @@ class ForgeFake:
 
     def write_outside(self, name: str, path: str, text: str | None) -> str:
         """A commit made in the forge, not by SRW."""
-        files = self.repos[name].files
-        if text is None:
-            files.pop(path, None)
-        else:
-            files[path] = text
-        return self._land(name, "Update MEMORY.md", files)
+        return self.push(name, {path: text})
+
+    def push(self, name: str, changes: dict[str, str | None]) -> str:
+        """Several files in one such commit; None takes one out."""
+        files = {**self.repos[name].files, **changes}
+        kept = {path: text for path, text in files.items() if text is not None}
+        return self._land(name, "Update MEMORY.md", kept)
 
     def script(self, *outcomes: str) -> None:
         """Outcomes of the next commits, in order: ``ok``, ``collide`` (500,
@@ -243,14 +246,23 @@ class ForgeFake:
 
     # -- the knowledge base's calls -------------------------------------------
 
-    async def list_tree(self, repo_name, ref):
-        self.reads += 1
+    def _files_at(self, repo_name, ref) -> dict[str, str] | None:
+        """The files on the branch, or at a commit; None for an unknown one."""
         repo = self.repos.get(repo_name)
         if self.down or repo is None:
             return None
+        if ref in (None, repo.branch):
+            return repo.files
+        return next((c.files for c in repo.commits if c.sha == ref), None)
+
+    async def list_tree(self, repo_name, ref):
+        self.reads += 1
+        files = self._files_at(repo_name, ref)
+        if files is None:
+            return None
         return [
             {"path": path, "type": "blob", "sha": blob_id(text), "size": len(text)}
-            for path, text in repo.files.items()
+            for path, text in files.items()
         ]
 
     async def get_branch_head_sha(self, repo_name, branch):
@@ -258,8 +270,19 @@ class ForgeFake:
         return None if self.down or repo is None else repo.commits[-1].sha
 
     async def get_file_content(self, repo_name, path, ref=None):
-        repo = self.repos.get(repo_name)
-        return None if self.down or repo is None else repo.files.get(path)
+        return (self._files_at(repo_name, ref) or {}).get(path)
+
+    async def download_repo_archive(self, repo_name, ref, dest_path):
+        files = self._files_at(repo_name, ref)
+        if files is None:
+            return False
+        with tarfile.open(dest_path, "w:gz") as archive:
+            for path, text in files.items():
+                data = text.encode("utf-8")
+                member = tarfile.TarInfo(f"{repo_name}/{path}")
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        return True
 
     def _judge(self, repo_name, branch, message, changes) -> int:
         """One commit of several files, as Gitea's contents route judges it:
