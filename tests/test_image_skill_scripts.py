@@ -69,27 +69,27 @@ class FakeProvider:
                     failing = provider.fail_first > 0
                     if failing:
                         provider.fail_first -= 1
-                try:
-                    time.sleep(provider.delay)
-                    if failing:
-                        self.send_response(503)
-                        self.end_headers()
-                        self.wfile.write(b'{"error":{"message":"busy"}}')
-                        return
-                    data = [
-                        {"b64_json": base64.b64encode(provider.image).decode()}
-                    ] * int(body.get("n", 1))
-                    payload = json.dumps(
-                        {"data": data, "usage": {"output_tokens": 100}}
-                    ).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(payload)))
+                time.sleep(provider.delay)
+                # Before the answer goes out: with it the client may send its
+                # next request, which would otherwise count next to this one.
+                with provider.lock:
+                    provider.active -= 1
+                if failing:
+                    self.send_response(503)
                     self.end_headers()
-                    self.wfile.write(payload)
-                finally:
-                    with provider.lock:
-                        provider.active -= 1
+                    self.wfile.write(b'{"error":{"message":"busy"}}')
+                    return
+                data = [{"b64_json": base64.b64encode(provider.image).decode()}] * int(
+                    body.get("n", 1)
+                )
+                payload = json.dumps(
+                    {"data": data, "usage": {"output_tokens": 100}}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
