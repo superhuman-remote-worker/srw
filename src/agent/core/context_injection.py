@@ -68,6 +68,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 import shared.personal_memory as personal_memory
 from shared.runtime.core.context_entries import (
     INJECTION_KINDS,
+    KNOWLEDGE_INDEX_KIND,
     MEMORY_SUMMARY_KIND,
     PERSONAL_MEMORY_DIFF_SECTION,
     PERSONAL_MEMORY_KIND,
@@ -296,6 +297,9 @@ class ContextSources:
     - ``personal_memory``: the session's notes about its user as stored, read
       at turn start; None when the session may not see them now (no grant,
       a switch off, the read failed), which adds nothing.
+    - ``knowledge_index``: one line per note of the attached knowledge bases
+      (``agent.core.knowledge_index``); "" when there is none or the history
+      already holds it.
     - ``memory_summary``: the up-front memory summary (D35), loaded once per
       conversation (``agent.core.memory_summary``); "" when there is none
       or the history already holds it.
@@ -319,6 +323,7 @@ class ContextSources:
 
     charter: str = ""
     personal_memory: Optional[str] = None
+    knowledge_index: str = ""
     memory_summary: str = ""
     memory_records: Sequence[Any] = ()
     knowledge_records: Sequence[Any] = ()
@@ -588,26 +593,22 @@ def _plan_personal_memory(
     )
 
 
-def _plan_memory_summary(
-    sources: ContextSources, presence: Presence
+def _plan_once(
+    kind: str, body: str, sources: ContextSources, presence: Presence
 ) -> Optional[HumanMessage]:
-    """Once per conversation (D35): append the summary while it is absent.
+    """Once per conversation (D35): append ``body`` while the kind is absent.
 
-    Append-if-absent, never on change: the summary is computed once at
-    conversation start and stays as it was (D11). A body that differs from
-    the one in the history (memory grew, or a fresh process recomputed it)
-    appends nothing; only a compaction that removed the entry makes it
-    absent, and then the current body goes in again (D21).
+    Append-if-absent, never on change: the text is computed at conversation
+    start and stays as it was (D11). A body that differs from the one in the
+    history (memory grew, or a fresh process recomputed it) appends nothing;
+    only a compaction that removed the entry makes it absent, and then the
+    current body goes in again (D21).
     """
-    body = (sources.memory_summary or "").strip()
-    if not body or MEMORY_SUMMARY_KIND in presence.sections:
+    body = (body or "").strip()
+    if not body or kind in presence.sections:
         return None
     return make_context_entry(
-        MEMORY_SUMMARY_KIND,
-        body,
-        section=MEMORY_SUMMARY_KIND,
-        state_hash=digest(body),
-        turn=sources.turn,
+        kind, body, section=kind, state_hash=digest(body), turn=sources.turn
     )
 
 
@@ -741,7 +742,12 @@ def plan_context_entries(
     planners: Dict[str, Callable[[], Optional[HumanMessage]]] = {
         "charter": lambda: _plan_charter(sources, presence),
         "personal_memory": lambda: _plan_personal_memory(sources, presence),
-        "memory_summary": lambda: _plan_memory_summary(sources, presence),
+        KNOWLEDGE_INDEX_KIND: lambda: _plan_once(
+            KNOWLEDGE_INDEX_KIND, sources.knowledge_index, sources, presence
+        ),
+        MEMORY_SUMMARY_KIND: lambda: _plan_once(
+            MEMORY_SUMMARY_KIND, sources.memory_summary, sources, presence
+        ),
         "memory": lambda: _plan_memory(
             sources, presence, planned, model=model, max_memories=max_memories
         ),

@@ -147,6 +147,7 @@ class TestSchema:
         assert INJECTION_KINDS == (
             "charter",
             "personal_memory",
+            "knowledge_index",
             "memory_summary",
             "memory",
             "knowledge",

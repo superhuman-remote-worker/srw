@@ -2635,6 +2635,38 @@ class KnowledgeStore:
             for r in rows
         ]
 
+    async def list_note_index(
+        self, kb_id: uuid.UUID, limit: int = 400
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """``(notes, how many there are)`` for a session's index of a KB.
+
+        Notes in force only, the ones changed last first, and those that only
+        describe a document after the others. ``description`` is the note's
+        own sentence, else the start of its text.
+        """
+        rows = await self.db.fetch(
+            rf"""
+            SELECT note_id, title, count(*) OVER () AS total,
+                   COALESCE(
+                       NULLIF(btrim(description), ''),
+                       left(regexp_replace(content, '^\s*#[^\n]*\n', ''), 300)
+                   ) AS description
+            FROM knowledge_index
+            WHERE kb_id = $1 AND path IS NOT NULL
+              AND status NOT IN ('archived', 'superseded')
+            ORDER BY COALESCE({SHOWN_NOTE_TYPE_SQL}, '') = 'source',
+                     COALESCE(changed_at, modified_at) DESC NULLS LAST, note_id
+            LIMIT $2
+            """,
+            kb_id,
+            limit,
+        )
+        notes = [
+            {"id": r["note_id"], "title": r["title"], "description": r["description"]}
+            for r in rows
+        ]
+        return notes, int(rows[0]["total"]) if rows else 0
+
     async def list_notes_full(
         self,
         kb_id: uuid.UUID,

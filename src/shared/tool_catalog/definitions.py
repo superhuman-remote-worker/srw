@@ -718,13 +718,15 @@ GRAPH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
 
 # knowledge/knowledge_tools
 KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
-    # Write tools
+    # Write tools. A session keeps its notes as it goes, like its tasks and its
+    # notes about the user, so these run in every permission mode: the notes
+    # are the project's own, git keeps every version, a retired one is archived.
     "kb_write": {
         "module": "knowledge.knowledge_tools",
         "function": "kb_write",
         "description": "Create a new knowledge note (Neo4j + pgvector write-through)",
         "category": "knowledge",
-        "effect": "write",
+        "effect": "bookkeeping",
         "public_internet": False,
         "short_description": "Create a knowledge note in the project knowledge base.",
         "phases": ["strategic", "tactical"],
@@ -734,7 +736,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "kb_update",
         "description": "Update an existing knowledge note",
         "category": "knowledge",
-        "effect": "write",
+        "effect": "bookkeeping",
         "public_internet": False,
         "short_description": "Update a knowledge note (append, status, tags, links).",
         "phases": ["strategic", "tactical"],
@@ -747,7 +749,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
             "hidden from search, purged later by the grace-period lane)"
         ),
         "category": "knowledge",
-        "effect": "write",
+        "effect": "bookkeeping",
         "public_internet": False,
         "short_description": "Retire a knowledge note with a reason (archive, reversible).",
         "phases": ["strategic", "tactical"],

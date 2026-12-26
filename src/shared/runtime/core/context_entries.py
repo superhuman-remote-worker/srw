@@ -83,6 +83,9 @@ INJECTION_KINDS = (
     # The session's notes about its user (features/personal_memory.md §4.4):
     # a snapshot of the note once, then the lines added and removed.
     "personal_memory",
+    # What the attached knowledge bases hold, one line per note
+    # (agent.core.knowledge_index): once per conversation, like the summary.
+    "knowledge_index",
     "memory_summary",
     "memory",
     "knowledge",
@@ -97,6 +100,8 @@ INJECTION_KINDS = (
 ITEM_KINDS = ("memory", "knowledge", "guidance")
 # The up-front memory summary (D35): its kind and its presence section.
 MEMORY_SUMMARY_KIND = "memory_summary"
+# The index of the attached knowledge bases: its kind and its section.
+KNOWLEDGE_INDEX_KIND = "knowledge_index"
 # Personal memory: one kind, two presence sections (the snapshot, the diffs).
 PERSONAL_MEMORY_KIND = "personal_memory"
 PERSONAL_MEMORY_DIFF_SECTION = "personal_memory_diff"
@@ -481,6 +486,7 @@ __all__ = [
     "PERSONAL_MEMORY_DIFF_SECTION",
     "PERSONAL_MEMORY_KIND",
     "ITEM_KINDS",
+    "KNOWLEDGE_INDEX_KIND",
     "MEMORY_SUMMARY_KIND",
     "PERSIST_ROLE_CONTEXT",
     "SCHEMA_VERSION",

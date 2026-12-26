@@ -546,6 +546,7 @@ def _describe_update(
     tag_change: _TagResolution,
     superseded_by: Optional[str] = None,
     properties: Optional[Dict[str, Any]] = None,
+    description: Optional[str] = None,
 ) -> List[str]:
     """The human-readable change list ``kb_update`` reports.
 
@@ -558,6 +559,8 @@ def _describe_update(
         changes.append("content replaced")
     if append is not None:
         changes.append("content appended")
+    if description is not None and description.strip():
+        changes.append("description replaced")
     if status:
         changes.append(f"status → {status}")
     if superseded_by:
@@ -1410,6 +1413,25 @@ def _canonical_materialization_error(
     )
 
 
+def _old_description_notice(
+    note: Dict[str, Any], new_text: Optional[str], description: Optional[str]
+) -> str:
+    """Reminder that the lists of notes still show the sentence of the old text.
+
+    Only for a sentence somebody wrote: one that was taken from the text
+    follows a new text by itself (``apply_note_change``).
+    """
+    shown = str(note.get("description") or "").strip()
+    if not new_text or description or not shown:
+        return ""
+    if shown == _derive_description(note.get("content") or ""):
+        return ""
+    return (
+        f'\nLists of notes still describe it as: "{shown}". If that is no longer '
+        "right, call kb_update again with a new description."
+    )
+
+
 def _index_state_suffix(result: Dict[str, Any]) -> str:
     """How the tool reports whether the note is searchable yet.
 
@@ -1909,6 +1931,7 @@ def create_kb_tools(
         project_id: Optional[str] = None,
         superseded_by: Optional[str] = None,
         properties: Optional[Dict[str, Any]] = None,
+        description: Optional[str] = None,
         must_have_read: bool = False,
         only_version: Optional[str] = None,
     ) -> str:
@@ -2002,6 +2025,8 @@ def create_kb_tools(
                 fields["confidence"] = confidence
             if superseded_by is not None:
                 fields["superseded_by"] = superseded_by or None
+            if description is not None and description.strip():
+                fields["description"] = " ".join(description.split())
             if priority is not None and existing.get("type") in _TICKET_TYPES:
                 fields["priority"] = PRIORITY_WORDS[priority]
 
@@ -2072,12 +2097,14 @@ def create_kb_tools(
                 tag_change=tag_change,
                 superseded_by=superseded_by,
                 properties=properties,
+                description=description,
             )
             return (
                 f"Updated **{_updated_handle(project_id, note)}**: "
                 f"{', '.join(changes)}"
                 f"{_dropped_tag_notice(tag_change.dropped)}"
                 f" {_index_state_suffix(materialization)}"
+                f"{_old_description_notice(existing, content or append, description)}"
             )
         except Exception as e:
             logger.error(f"kb_update failed: {e}")
@@ -2597,6 +2624,7 @@ def create_kb_tools(
         set_tags: Optional[List[str]] = None,
         superseded_by: Optional[str] = None,
         properties: Optional[Dict[str, Any]] = None,
+        description: Optional[str] = None,
     ) -> str:
         """Update an existing knowledge note.
 
@@ -2628,6 +2656,8 @@ def create_kb_tools(
                 together with status="superseded". An empty string removes it.
             properties: Header fields of your own, e.g. {"due": "2027-06-12"}.
                 null removes one; fields you do not name stay.
+            description: The note in one sentence, as lists of notes show it.
+                Give a new one when the change makes the old one wrong
 
         Returns:
             Confirmation or error message
@@ -2697,6 +2727,7 @@ def create_kb_tools(
             set_tags=set_tags,
             superseded_by=superseded_by,
             properties=properties,
+            description=description,
             must_have_read=True,
         )
 
