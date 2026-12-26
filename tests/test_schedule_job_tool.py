@@ -188,7 +188,11 @@ class TestCancelling:
         assert text == f"Planned job {ROW['id']} is cancelled. It will not start."
 
     async def test_and_the_start_of_its_id(self, client, server):
-        server.on("GET", "/api/scheduled-jobs", body={"scheduled_jobs": [ROW]})
+        server.on(
+            "GET",
+            "/api/scheduled-jobs",
+            body={"scheduled_jobs": [ROW], "has_more": False},
+        )
         server.on("DELETE", f"/api/scheduled-jobs/{ROW['id']}", body=ROW)
         assert "is cancelled" in await cancel_job(client, SESSION, ROW["id"][:8])
 
