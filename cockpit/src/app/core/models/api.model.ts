@@ -2926,6 +2926,8 @@ export interface Job {
   /** After a rebuild in a VM: the snapshot store has a copy of the old files.
    *  Not in a list row. */
   workspace_saved_copy?: boolean;
+  /** Where the job's files are read from: object storage or its Git repository. */
+  file_source?: 'storage' | 'git';
   /** Whether the job plans in phases (`core/util/phases.ts`): `true` plans,
    *  works through to-dos in phases and reviews; `false` does its task
    *  directly. `null` is unknown: a job from before the setting, or one on a

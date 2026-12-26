@@ -28,6 +28,7 @@ the remote records, which is what the read-modify-write tools need, and is
 replaced by an ETag once a native WebDAV store exists.
 """
 
+import codecs
 import json
 import logging
 import os
@@ -78,6 +79,10 @@ class RcloneSizeLimitExceeded(ObjectStoreError):
         self.observed = observed
 
 
+class RcloneListingLimitExceeded(ObjectStoreError):
+    """A listing exceeded its caller's byte or entry budget."""
+
+
 class LiveRemoteCredential(Protocol):
     """A credential the store reads at every spawn instead of keeping it in
     its environment overlay: the short-lived bearer a Virtual Session's
@@ -110,6 +115,8 @@ class RcloneObjectStore(ObjectStore):
         remote_name: Internal rclone remote alias (cosmetic; default ``srw``).
         transfer_timeout / meta_timeout: Per-op subprocess timeouts.
         rclone_bin: rclone executable name/path.
+        strict_missing_errors: Only accept missing-path exit codes on listings
+            and tree deletion; do not infer absence from provider error text.
         live_credential: A credential read at every spawn (a per-call bearer),
             merged over ``config`` for the child process only; None keeps the
             remote static.
@@ -126,9 +133,11 @@ class RcloneObjectStore(ObjectStore):
         meta_timeout: int = _DEFAULT_META_TIMEOUT,
         rclone_bin: str = "rclone",
         live_credential: Optional[LiveRemoteCredential] = None,
+        strict_missing_errors: bool = False,
     ):
         if not remote_type:
             raise ValueError("RcloneObjectStore requires a remote_type")
+        self._strict_missing_errors = strict_missing_errors
         self._type = remote_type
         self._config = dict(config or {})
         self._root = root.strip("/")
@@ -248,6 +257,13 @@ class RcloneObjectStore(ObjectStore):
 
     def _is_not_found(self, proc: subprocess.CompletedProcess) -> bool:
         return bool(_NOT_FOUND_RE.search(self._stderr(proc)))
+
+    def _missing_listing(self, proc: subprocess.CompletedProcess) -> bool:
+        # An error mentioning a missing bucket or remote is not an empty
+        # workspace. Strict readers accept only rclone's missing-path codes.
+        return proc.returncode in (3, 4) or (
+            not self._strict_missing_errors and self._is_not_found(proc)
+        )
 
     def _run_cancellable_stat(
         self,
@@ -556,7 +572,7 @@ class RcloneObjectStore(ObjectStore):
         # each one costs a HEAD per entry.
         proc = self._run(["lsjson", "--no-mimetype", self._remote_path(prefix)])
         if proc.returncode != 0:
-            if proc.returncode in (3, 4) or self._is_not_found(proc):
+            if self._missing_listing(proc):
                 return []
             raise ObjectStoreError(
                 f"rclone lsjson failed for {prefix}: {self._stderr(proc)}"
@@ -591,7 +607,7 @@ class RcloneObjectStore(ObjectStore):
             ]
         )
         if proc.returncode != 0:
-            if self._is_not_found(proc):
+            if self._missing_listing(proc):
                 return []
             raise ObjectStoreError(
                 f"rclone lsjson failed for {prefix}: {self._stderr(proc)}"
@@ -609,6 +625,113 @@ class RcloneObjectStore(ObjectStore):
             if not entry.get("IsDir", False)
         ]
         return sorted(results, key=lambda info: info.key)
+
+    def list_bounded(
+        self, prefix: str, max_bytes: int, max_entries: int
+    ) -> List[ObjectInfo]:
+        """List descendants with bounded output and incremental JSON parsing."""
+        if max_bytes < 0 or max_entries < 0:
+            raise ValueError("listing limits must not be negative")
+        args = [
+            self._rclone_bin,
+            "lsjson",
+            "--recursive",
+            "--files-only",
+            "--no-modtime",
+            "--no-mimetype",
+            self._remote_path(prefix),
+        ]
+        try:
+            proc = subprocess.Popen(
+                args,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=self._spawn_env(),
+                bufsize=0,
+            )
+        except FileNotFoundError as exc:
+            raise ObjectStoreError("rclone binary not found") from exc
+        selector = selectors.DefaultSelector()
+        try:
+            assert proc.stdout is not None
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + self._meta_timeout
+            utf8 = codecs.getincrementaldecoder("utf-8")()
+            decoder = json.JSONDecoder()
+            pending = ""
+            state = "start"
+            total_bytes = count = 0
+            results = []
+            while selector.get_map() or proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ObjectStoreError("rclone lsjson timed out")
+                if not selector.get_map():
+                    time.sleep(min(remaining, 0.25))
+                    continue
+                for event, _ in selector.select(min(remaining, 0.25)):
+                    chunk = os.read(
+                        event.fileobj.fileno(), min(65536, max_bytes + 1 - total_bytes)
+                    )
+                    if not chunk:
+                        selector.unregister(event.fileobj)
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise RcloneListingLimitExceeded("Listing byte limit exceeded")
+                    pending += utf8.decode(chunk, final=not chunk)
+                    while pending.strip():
+                        pending = pending.lstrip()
+                        if state == "start" and pending[0] == "[":
+                            pending, state = pending[1:], "first"
+                        elif state in {"first", "comma"} and pending[0] == "]":
+                            pending, state = pending[1:], "done"
+                        elif state == "comma" and pending[0] == ",":
+                            pending, state = pending[1:], "entry"
+                        elif state in {"first", "entry"}:
+                            try:
+                                entry, end = decoder.raw_decode(pending)
+                            except ValueError:
+                                if chunk:
+                                    break
+                                raise ObjectStoreError(
+                                    "Invalid rclone listing JSON"
+                                ) from None
+                            count += 1
+                            if count > max_entries:
+                                raise RcloneListingLimitExceeded(
+                                    "Listing entry limit exceeded"
+                                )
+                            name = (
+                                entry.get("Path") if isinstance(entry, dict) else None
+                            )
+                            if not isinstance(name, str) or not name:
+                                raise ObjectStoreError("Invalid rclone listing entry")
+                            info = self._stat_from_entry(prefix + name, entry)
+                            if not info.is_dir:
+                                results.append(ObjectInfo(info.key, info.size))
+                            pending, state = pending[end:], "comma"
+                        else:
+                            raise ObjectStoreError("Invalid rclone listing JSON")
+            if proc.returncode in (3, 4):
+                return []
+            if proc.returncode != 0:
+                raise ObjectStoreError("rclone lsjson failed")
+            if state != "done" or pending.strip():
+                raise ObjectStoreError("Invalid rclone listing JSON")
+            return sorted(results, key=lambda info: info.key)
+        except UnicodeDecodeError as exc:
+            raise ObjectStoreError("Invalid rclone listing encoding") from exc
+        finally:
+            selector.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
 
     def delete(self, key: str) -> bool:
         proc = self._run(["deletefile", self._remote_path(key)])
@@ -660,7 +783,7 @@ class RcloneObjectStore(ObjectStore):
             ["purge", self._remote_path(prefix.rstrip("/"))],
             timeout=self._transfer_timeout,
         )
-        if proc.returncode != 0 and not self._is_not_found(proc):
+        if proc.returncode != 0 and not self._missing_listing(proc):
             raise ObjectStoreError(
                 f"rclone purge failed for {prefix}: {self._stderr(proc)}"
             )

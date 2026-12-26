@@ -158,6 +158,7 @@ def _make_mock_db(due_row: dict | None) -> MagicMock:
     helpers the dispatcher calls.
     """
     conn = MagicMock()
+    conn.execute = AsyncMock()
     conn.transaction = MagicMock(return_value=_AsyncCtx(MagicMock()))
 
     db = MagicMock()
@@ -238,6 +239,44 @@ def _make_row(
 
 
 class TestProcessOneDueAutomation:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "result, counted",
+        [
+            (None, False),  # the project is archived
+            (RuntimeError("broken"), True),
+            (cron_dispatcher._OfficerSkip("Skipped: the officer is busy."), False),
+            (
+                cron_dispatcher._OfficerSkip(
+                    cron_dispatcher.officer_loop.VAULT_PENDING
+                ),
+                True,
+            ),
+        ],
+    )
+    async def test_wake_fire_failure_counts_only_refusals(
+        self, monkeypatch, result, counted
+    ):
+        row = {
+            **_make_row(next_run_at=datetime.now(timezone.utc)),
+            "officer_role": "wake",
+        }
+        db = _make_mock_db(due_row=row)
+        db.refuse_automation_fire = AsyncMock()
+        create = (
+            AsyncMock(side_effect=result)
+            if isinstance(result, Exception)
+            else AsyncMock(return_value=result)
+        )
+        record = AsyncMock()
+        monkeypatch.setattr(cron_dispatcher, "_create_due_job", create)
+        monkeypatch.setattr(
+            cron_dispatcher.officer_loop, "record_wake_fire_failure", record
+        )
+        assert await _process_one_due_automation(db)
+        assert record.await_count == int(counted)
+        db.advance_automation_after_fire.assert_not_awaited()
+
     @pytest.mark.asyncio
     async def test_no_due_returns_false_without_side_effects(self) -> None:
         db = _make_mock_db(due_row=None)

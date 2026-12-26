@@ -397,17 +397,16 @@ srw config view
 
 ## srw cp
 
-Copy a file a job pushed to this machine.
+Copy a job file to this machine.
 
 ```text
 srw cp JOB:PATH (DEST | -)
 ```
 
 ```text
-Copy one file from a job's repository to a local file, or to standard output
-with -. Like `srw files`, it reads what the job pushed last.
-
-Files above 10 MiB are not served by this route yet.
+Copy one job file to a local file, or to standard output with -.
+Virtual jobs show current stored files (up to 50 MiB). Jobs with Git
+show their last push; their file size limit is 10 MiB.
 ```
 
 Examples:
@@ -513,15 +512,15 @@ Examples:
 
 ## srw files
 
-List the files a job pushed.
+List a job's files.
 
 ```text
 srw files JOB [PATH] [flags]
 ```
 
 ```text
-List the files in a job's repository. This is what the job pushed last, not
-its live workspace: a running job's newest files appear after its next push.
+List a job's files. Virtual jobs show their current stored files.
+Jobs with Git show the files from their last push.
 ```
 
 | Flag | Meaning |

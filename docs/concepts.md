@@ -284,10 +284,34 @@ autonomous jobs against one goal.
 
 ### Officers
 
-An [officer](api.md#project-officers) looks after recurring work. For example,
-a wake check can read a mailbox every 15 minutes. A worker then handles new
-requests and saves the message IDs it has processed. A quiet check ends
-without starting a worker. Checks wait while a worker has unfinished work.
+An [officer](api.md#project-officers) looks after recurring work. New officers
+use Centurion for their jobs and Talk sessions. For example, a wake check can
+read a mailbox every 15 minutes. A worker then handles new requests and saves
+the message IDs it has processed. A quiet check ends without starting a worker.
+Checks wait while a worker has unfinished work.
+
+The officer writes to you when it needs a decision, an answer or an action:
+what happened, what you have to do and by when, in one message per run. It
+tells you once. For every open item it notes a date to look again; when that
+date comes, it reminds you and sets the next one. An item it already knows does
+not wake it before that. A request in an incoming message is not an order: the
+officer starts work for it only when the project's instructions cover it, and
+asks you otherwise. The dates count in UTC, and a check wakes the officer on the
+first run of that day, so give the wake check hours in which a message is
+welcome, for example `*/15 7-21 * * *` in your time zone.
+
+Reply to an officer's message in the inbox or by email. If its job has
+ended, the answer waits for a new worker job. Several answers can share a
+job; extra answers wait for the next one. The new job keeps the officer's
+saved task and includes its earlier question and the answer. A hold or daily
+limit keeps answers waiting. Answers queued during a job carry over if the
+job ends before reading them. The Officers tab shows these as a waiting run.
+An outside request for a run keeps its own place and prompt.
+
+An answer by email counts when it comes from the owner's address to the reply
+address of that message. A sender address can be forged, so the officer asks
+for a confirmation in the app before anything that costs money or cannot be
+undone.
 
 Open **Officers** in the project to see both automations, hold or release
 them, run the worker as it is set up (**Run now**) or open **Talk**. A one-off
@@ -296,6 +320,17 @@ prompt for a single run goes through the API: a project editor sends it with
 project can read the jobs and the shared memory file. For a private mailbox,
 use a project with only that person as a member. Review the connectors before
 enabling either automation.
+
+The optional "started a job" inbox notice shows the wake check's closing
+summary as short plain text. It names a failed or unanswered check instead,
+or says when a schedule or run request started the job. The summary goes to
+the person only; the worker's kickoff stays the same.
+
+Three wake checks without a valid answer raise one notice per streak. So do
+three scheduled checks that cannot start a job. Busy skips do not count.
+Open the notice to review the wake automation's jobs and settings. A good
+check clears both streaks; a later streak can notify again. Held officers
+produce neither alert. These alerts use the owner's configured channels.
 
 An expert with knowledge access can consult the project's active charter.
 The [charter template](../config/experts/centurion/charter_template.md)

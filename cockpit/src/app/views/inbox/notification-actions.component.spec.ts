@@ -88,6 +88,7 @@ describe('NotificationDetailComponent — the answer of the server', () => {
     Object.assign(component, {
       acting: signal(false),
       error: signal<string | null>(null),
+      replyDelivery: signal(null),
       n: signal({id: 'row-a'}),
       messageThread: signal(null),
       actionCenter: injector.get(ActionCenterService),

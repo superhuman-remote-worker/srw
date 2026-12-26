@@ -42,6 +42,7 @@ const CATEGORY_ICON: Record<string, string> = {
   officer_woken: 'alarm_on',
   officer_still_running: 'hourglass_top',
   officer_failing: 'error',
+  officer_wake_failing: 'error',
   agent_message: 'mail',
   session_wake: 'smart_toy',
   loop_event: 'all_inclusive',
@@ -152,10 +153,17 @@ export function sudoSecondsLeft(req: SudoRequestRow, now = Date.now()): number {
 
       @if (n().body) {
         <div class="notification-body">
-          <markdown [data]="n().body"></markdown>
+          @if (n().category === 'officer_woken') {
+            <p class="plain-body">{{ n().body }}</p>
+          } @else {
+            <markdown [data]="n().body"></markdown>
+          }
         </div>
       }
 
+      @if (deliveryMessage()) {
+        <p role="status">{{ deliveryMessage() }}</p>
+      }
       @if (error()) {
         <div class="action-error">{{ error() }}</div>
       }
@@ -669,6 +677,11 @@ export class NotificationDetailComponent {
   readonly sourceMissing = signal(false);
   readonly acting = signal(false);
   readonly error = signal<string | null>(null);
+  private readonly replyDelivery = signal<{id: string; text: string} | null>(null);
+  readonly deliveryMessage = computed(() => {
+    const delivery = this.replyDelivery();
+    return delivery?.id === this.n().id ? delivery.text : null;
+  });
 
   // Sudo auto-approval rule form (the sudo pane only).
   newRulePattern = '';
@@ -746,10 +759,14 @@ export class NotificationDetailComponent {
   onAct(event: NotificationActEvent): void {
     this.acting.set(true);
     this.error.set(null);
-    this.actionCenter.act(this.n().id, event.type, event.params).subscribe({
+    this.replyDelivery.set(null);
+    const notificationId = this.n().id;
+    this.actionCenter.act(notificationId, event.type, event.params).subscribe({
       next: (res) => {
         this.acting.set(false);
         event.accepted();
+        const delivery = res.result?.['delivery_message'];
+        this.replyDelivery.set(typeof delivery === 'string' ? {id: notificationId, text: delivery} : null);
         const nav = res.result?.['navigate'];
         if (typeof nav === 'string' && nav) this.router.navigateByUrl(nav);
         else if (this.messageThread()) this.loadSource(this.n().id); // a reply extends the thread

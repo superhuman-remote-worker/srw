@@ -8,6 +8,7 @@ the file-vs-prefix distinction and missing-object signalling. Mirrors the
 paramiko-mock approach in test_workspace_backends.py.
 """
 
+import json
 import os
 import subprocess
 import time
@@ -26,6 +27,7 @@ from shared.runtime.core.backends.object_store import (  # noqa: E402
 )
 from shared.runtime.core.backends.rclone import (  # noqa: E402
     RcloneObjectStore,
+    RcloneListingLimitExceeded,
     RcloneSizeLimitExceeded,
     object_store_from_spec,
 )
@@ -55,6 +57,121 @@ def store() -> RcloneObjectStore:
 def run_mock():
     with patch("shared.runtime.core.backends.rclone.subprocess.run") as m:
         yield m
+
+
+def _write_listing_rclone(directory: Path) -> Path:
+    executable = directory / "rclone"
+    executable.write_text(
+        """#!/usr/bin/env python3
+import os
+import sys
+import time
+from pathlib import Path
+
+marker = os.environ.get('RCLONE_CONFIG_SRW_MARKER')
+if marker:
+    Path(marker).write_text(str(os.getpid()))
+mode = os.environ.get('RCLONE_CONFIG_SRW_MODE', '')
+if mode in {'bytes', 'entries'}:
+    os.write(1, b'[')
+    for _ in range(8):
+        os.write(1, b' ' * 4096 if mode == 'bytes' else
+                 b'{"Path":"file","Size":1,"IsDir":false},\\n')
+    time.sleep(60)
+else:
+    payload = os.environ.get('RCLONE_CONFIG_SRW_PAYLOAD', '[]').encode()
+    step = int(os.environ.get('RCLONE_CONFIG_SRW_CHUNK', '4096'))
+    for pos in range(0, len(payload), step):
+        os.write(1, payload[pos:pos + step])
+    if mode == 'hang':
+        os.close(1)
+        time.sleep(60)
+    sys.exit(int(os.environ.get('RCLONE_CONFIG_SRW_EXIT', '0')))
+"""
+    )
+    executable.chmod(0o755)
+    return executable
+
+
+@pytest.mark.parametrize("mode", ["bytes", "entries"])
+def test_listing_limits_stop_and_reap_an_unfinished_stream(tmp_path, mode):
+    marker = tmp_path / "pid"
+    store = RcloneObjectStore(
+        remote_type="local",
+        rclone_bin=str(_write_listing_rclone(tmp_path)),
+        config={"mode": mode, "marker": str(marker)},
+        meta_timeout=3,
+    )
+    with pytest.raises(RcloneListingLimitExceeded):
+        store.list_bounded("jobs/one/", 4096, 3)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+
+
+def test_bounded_listing_parses_utf8_and_enforces_exact_limits(tmp_path):
+    payload = json.dumps(
+        [
+            {"Path": "ü.txt", "Size": 4, "IsDir": False},
+            {"Path": "a.txt", "Size": 0, "IsDir": False},
+        ],
+        ensure_ascii=False,
+    )
+    store = RcloneObjectStore(
+        remote_type="local",
+        rclone_bin=str(_write_listing_rclone(tmp_path)),
+        config={"payload": payload, "chunk": 1},
+    )
+    size = len(payload.encode())
+    assert [(entry.key, entry.size) for entry in store.list_bounded("p/", size, 2)] == [
+        ("p/a.txt", 0),
+        ("p/ü.txt", 4),
+    ]
+    with pytest.raises(RcloneListingLimitExceeded):
+        store.list_bounded("p/", size - 1, 2)
+    with pytest.raises(RcloneListingLimitExceeded):
+        store.list_bounded("p/", size, 1)
+
+
+@pytest.mark.parametrize("code", [0, 3, 4, 1])
+def test_bounded_listing_empty_and_transport_exit_codes(tmp_path, code):
+    store = RcloneObjectStore(
+        remote_type="local",
+        rclone_bin=str(_write_listing_rclone(tmp_path)),
+        config={"payload": "[]" if code == 0 else "", "exit": code},
+        strict_missing_errors=True,
+    )
+    if code == 1:
+        with pytest.raises(ObjectStoreError):
+            store.list_bounded("p/", 1024, 10)
+    else:
+        assert store.list_bounded("p/", 1024, 10) == []
+
+
+@pytest.mark.parametrize(
+    "payload", ["[", "[{}]", '[{"Path":"a","Size":-1,"IsDir":false}]', "[],", "[{},]"]
+)
+def test_bounded_listing_rejects_malformed_output(tmp_path, payload):
+    store = RcloneObjectStore(
+        remote_type="local",
+        rclone_bin=str(_write_listing_rclone(tmp_path)),
+        config={"payload": payload},
+    )
+    with pytest.raises(ObjectStoreError):
+        store.list_bounded("p/", 1024, 10)
+
+
+def test_bounded_listing_timeout_after_stdout_closed_reaps_child(tmp_path):
+    marker = tmp_path / "pid"
+    store = RcloneObjectStore(
+        remote_type="local",
+        rclone_bin=str(_write_listing_rclone(tmp_path)),
+        config={"mode": "hang", "marker": str(marker)},
+        meta_timeout=1,
+    )
+    with pytest.raises(ObjectStoreError, match="timed out"):
+        store.list_bounded("p/", 1024, 10)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
 
 
 class TestConstruction:
@@ -781,3 +898,27 @@ class TestOpTally:
         assert store.op_stats["lsjson"][0] == 1600
         assert store.drain_op_stats().startswith("1600 ops ")
         assert store.drain_op_stats() == "none"
+
+
+@pytest.mark.parametrize("operation", ["list", "list_dir", "delete_tree"])
+def test_strict_listing_never_turns_a_missing_remote_into_empty(operation):
+    store = RcloneObjectStore(
+        remote_type="s3", root="bucket", strict_missing_errors=True
+    )
+    with patch.object(
+        store, "_run", return_value=_cp(returncode=1, stderr=b"bucket not found")
+    ):
+        with pytest.raises(ObjectStoreError):
+            getattr(store, operation)("jobs/1/")
+
+
+@pytest.mark.parametrize("operation", ["list", "list_dir"])
+@pytest.mark.parametrize("code", [3, 4])
+def test_strict_listing_accepts_missing_path_codes(operation, code):
+    store = RcloneObjectStore(
+        remote_type="s3", root="bucket", strict_missing_errors=True
+    )
+    with patch.object(
+        store, "_run", return_value=_cp(returncode=code, stderr=b"directory not found")
+    ):
+        assert getattr(store, operation)("jobs/1/") == []

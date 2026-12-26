@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Sequence
 from uuid import UUID
 
+from shared.job_file_visibility import DEFAULT_WORKSPACE_IGNORES
+
 logger = logging.getLogger(__name__)
 
 # A jobs-repo clone can outlive a single shell_run wait (hard-capped at 600s
@@ -377,16 +379,7 @@ class GitManager:
         return self._workspace_path
 
     # Default .gitignore patterns for workspace repositories
-    DEFAULT_IGNORE_PATTERNS = [
-        "*.db",
-        "*.log",
-        "__pycache__/",
-        ".DS_Store",
-        "*.pyc",
-        # Subagent spill reports (src/subagents/envelope.py) live in the parent
-        # tree but are never part of the job's deliverable.
-        ".subagents/",
-    ]
+    DEFAULT_IGNORE_PATTERNS = DEFAULT_WORKSPACE_IGNORES
 
     def init_repository(self) -> bool:
         """Initialize git repository with .gitignore.

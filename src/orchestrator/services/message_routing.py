@@ -886,19 +886,20 @@ async def record_reply_resolution(
     """
     to_state = "resolved_by_officer" if actor_kind == "officer" else "resolved_by_user"
     try:
-        route = await db.find_message_route_for_thread(
-            str(job_id), str(thread_id), open_only=True
-        )
-        if not route:
-            return None
-        return await db.transition_message_route(
-            str(route["route_id"]),
-            to_state=to_state,
-            expected_states=list(ROUTE_OPEN_STATES),
-            actor_kind=actor_kind,
-            actor_id=actor_id,
-            note=note,
-        )
+        async with db.transaction_scope():
+            route = await db.find_message_route_for_thread(
+                str(job_id), str(thread_id), open_only=True
+            )
+            if not route:
+                return None
+            return await db.transition_message_route(
+                str(route["route_id"]),
+                to_state=to_state,
+                expected_states=list(ROUTE_OPEN_STATES),
+                actor_kind=actor_kind,
+                actor_id=actor_id,
+                note=note,
+            )
     except Exception:
         logger.exception(
             "message routing: reply-resolution recording failed for job %s thread %s",

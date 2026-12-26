@@ -1618,7 +1618,7 @@ class AsyncCockpitClient:
         path: str,
         ref: str | None = None,
     ) -> dict[str, Any]:
-        """Read a file from a job's Gitea repository at any ref.
+        """Read a job file from its workspace store or committed Git branch.
 
         Args:
             job_id: Job UUID
@@ -1642,7 +1642,7 @@ class AsyncCockpitClient:
         path: str = "",
         ref: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List directory contents from a job's Gitea repository.
+        """List job files from its workspace store or committed Git branch.
 
         Args:
             job_id: Job UUID

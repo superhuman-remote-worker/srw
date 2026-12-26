@@ -377,6 +377,56 @@ async def test_the_catalogue_copies_shipped_without_phases_are_left_alone(databa
         )
 
 
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.asyncio
+async def test_only_recognised_unedited_centurion_is_exempt(database, edited):
+    from tests.test_bundled_expert_upgrades_real_postgres import _old
+
+    db = database
+    await _job_from_before_the_setting(db)
+    before = await _old(db, edited=edited)
+    assert _phases_of(before["document"]) == "<absent>"
+
+    counts = await backfill_existing_phases(db)
+
+    after = await ManifestStore(db).by_id(before["id"])
+    assert counts == {
+        "projects": 0,
+        "experts": int(edited),
+        "skipped": 0,
+        "automations": 0,
+    }
+    if edited:
+        assert _phases_of(after["document"]) is True
+        assert _phases_of(after["resolved"]) is True
+        assert (
+            _private(after["document"])["prompts"]
+            == _private(before["document"])["prompts"]
+        )
+        assert after["resource_version"] == before["resource_version"] + 1
+    else:
+        assert after["document"] == before["document"]
+        assert after["resource_version"] == before["resource_version"]
+
+
+@pytest.mark.asyncio
+async def test_startup_keeps_an_operator_centurion_then_backfills_its_phases(database):
+    from tests.test_bundled_expert_upgrades_real_postgres import _old
+
+    db = database
+    await _job_from_before_the_setting(db)
+    before = await _old(db, edited=True)
+    await seed_bundled_expert_manifests(db, CONFIG_DIR)
+    await backfill_existing_phases(db)
+
+    after = await ManifestStore(db).by_id(before["id"])
+    assert _phases_of(after["document"]) is True
+    assert (
+        _private(after["document"])["prompts"]
+        == _private(before["document"])["prompts"]
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_project_and_its_managed_children_are_rewritten_together(database):
     db = database

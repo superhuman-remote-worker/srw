@@ -23,6 +23,7 @@ export type NotificationCategory =
   | 'officer_woken'
   | 'officer_still_running'
   | 'officer_failing'
+  | 'officer_wake_failing'
   | 'agent_message'
   | 'session_wake'
   | 'loop_event'
@@ -48,6 +49,7 @@ export const KNOWN_CATEGORIES: readonly string[] = [
   'officer_woken',
   'officer_still_running',
   'officer_failing',
+  'officer_wake_failing',
   'session_wake',
   'loop_event',
   'automation_disabled',

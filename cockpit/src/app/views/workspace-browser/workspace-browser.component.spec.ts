@@ -1,7 +1,15 @@
 import {describe, expect, it, beforeAll, beforeEach, vi} from 'vitest';
 import {TestBed} from '@angular/core/testing';
 import {CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources} from '@angular/core';
-import {of} from 'rxjs';
+import {of, Subject, throwError} from 'rxjs';
+import {Pipe, PipeTransform} from '@angular/core';
+
+@Pipe({name: 'transloco', standalone: true})
+class TestTranslations implements PipeTransform {
+  transform(key: string): string {
+    return key === 'jobs.files.empty' ? 'No files here yet.' : 'Files could not be loaded. Try again.';
+  }
+}
 import {WorkspaceBrowserComponent} from './workspace-browser.component';
 import {ApiService, RepoFile} from '../../core/services/api.service';
 import {DataService} from '../../core/services/data.service';
@@ -30,7 +38,7 @@ describe('WorkspaceBrowserComponent file view', () => {
     // The vitest JIT does not see signal inputs, so the real icon button's
     // required `ariaLabel` throws; the header button is not under test.
     TestBed.overrideComponent(WorkspaceBrowserComponent, {
-      set: {imports: [], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
+      set: {imports: [TestTranslations], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
     });
   });
 
@@ -71,4 +79,28 @@ describe('WorkspaceBrowserComponent file view', () => {
 
     expect(code?.textContent).toBe('hello');
   });
+  it('distinguishes no files from an unavailable store', () => {
+    const fixture = TestBed.createComponent(WorkspaceBrowserComponent);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('No files here yet.');
+    api.listRepoContents.mockReturnValue(throwError(() => new Error('unavailable')));
+    fixture.componentInstance.loadDirectory('');
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Files could not be loaded. Try again.');
+    expect(fixture.nativeElement.textContent).not.toContain('No files here yet.');
+  });
+
+  it('ignores a late directory answer after another directory was selected', () => {
+    const old = new Subject<[]>();
+    api.listRepoContents.mockReturnValue(old);
+    const fixture = TestBed.createComponent(WorkspaceBrowserComponent);
+    fixture.detectChanges();
+    api.listRepoContents.mockReturnValue(of([{name: 'report.md', path: 'output/report.md', type: 'file', size: 6}]));
+    fixture.componentInstance.loadDirectory('output');
+    old.error(new Error('old request failed'));
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('report.md');
+    expect(fixture.nativeElement.textContent).not.toContain('Files could not be loaded.');
+  });
+
 });

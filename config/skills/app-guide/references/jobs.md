@@ -18,6 +18,24 @@ result when the job checks in or finishes. A job can use a full isolated
 workspace, lightweight cloud files, or no filesystem at all. Do not assume
 that every job has git, shell access, an IDE, or files.
 
+## Open a job's files
+
+Select the job in the workspace files panel to browse and read its files.
+Deliverables and file links in the summary, such as `output/report.md`,
+download the file. A virtual workspace shows current stored files, including
+those from finished jobs. Jobs with Git show the last push. A job that
+upgraded from virtual to a container uses that same Git view.
+
+The MCP tools `list_job_files` and `get_job_file`, and the CLI commands
+`srw files JOB` and `srw cp JOB:PATH DEST`, read the same files. Virtual
+files have no Git history, so omit `ref` for those jobs. A virtual file can
+be up to 50 MiB. Framework files stay hidden. No visible files says
+"No files here yet."; storage failure says the files could not be loaded.
+
+Virtual files remain accessible after the job ends, until the job is
+deleted. Snapshot expiry does not remove them. This needs durable object
+storage; a development workspace held only in memory cannot be opened here.
+
 ## Create a job
 
 Open **Jobs → New Job**. A session can create one for you only when its actual

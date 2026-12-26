@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import os
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -66,6 +67,21 @@ from orchestrator.services.webhook_transports import (
 from shared.content_redaction import sanitize, sanitize_text
 
 logger = logging.getLogger(__name__)
+
+
+def officer_notice_text(text: str) -> str:
+    """Plain inbox text, with secrets removed and at most 500 characters."""
+    clean = sanitize_text(text)
+    clean = " ".join(
+        "".join(
+            " " if unicodedata.category(char).startswith("C") else char
+            for char in clean
+        ).split()
+    )
+    if len(clean) > 500:
+        clean = clean[:498].rsplit(" ", 1)[0] if " " in clean[:498] else ""
+        clean = clean.rstrip() + "…"
+    return clean
 
 
 class NotificationNotFound(LookupError):
@@ -419,11 +435,12 @@ class NotificationService:
                 raise RuntimeError("NotificationService not initialized")
             return []
         try:
-            rows = await self._db.resolve_notifications_by_source(
-                source_kind=source_kind,
-                source_id=str(source_id),
-                resolved_by=resolved_by,
-            )
+            async with self._db.transaction_scope():
+                rows = await self._db.resolve_notifications_by_source(
+                    source_kind=source_kind,
+                    source_id=str(source_id),
+                    resolved_by=resolved_by,
+                )
         except Exception as e:
             logger.warning(
                 "resolve_source(%s, %s) failed: %s", source_kind, source_id, e
@@ -1197,7 +1214,13 @@ class NotificationService:
         )
 
     async def record_officer_woken(
-        self, *, user_id: str, officer: str, automation_id: str, job_id: str
+        self,
+        *,
+        user_id: str,
+        officer: str,
+        automation_id: str,
+        job_id: str,
+        body: str = "",
     ) -> RecordResult:
         """One inbox item per worker start, regardless of how it was triggered."""
         return await self.record(
@@ -1205,6 +1228,7 @@ class NotificationService:
             category="officer_woken",
             dedup_key=f"officer_woken:{job_id}",
             subject=f"Officer {officer} started a job",
+            body=officer_notice_text(body),
             source_kind="job",
             source_id=job_id,
             action_params={"job_id": job_id},
@@ -1212,6 +1236,47 @@ class NotificationService:
                 "officer": officer,
                 "automation_id": automation_id,
                 "job_id": job_id,
+            },
+        )
+
+    async def record_officer_wake_failing(
+        self,
+        *,
+        user_id: str,
+        officer: str,
+        automation_id: str,
+        problem: str,
+        streak: str,
+    ) -> RecordResult:
+        """One notice per wake problem and streak, with no raw error text."""
+        if problem == "checks":
+            body = (
+                "Three wake checks in a row ended without a valid answer. "
+                "The officer looks for itself when a check fails. "
+                "Open the wake automation and review its recent jobs, expert and model."
+            )
+        elif problem == "fires":
+            body = (
+                "Three scheduled wake checks could not start a job since the last good check. "
+                "The officer may no longer be looking. Open the wake automation. "
+                "Check its expert, model and connectors, and that its owner "
+                "is still an approved project member."
+            )
+        else:
+            raise ValueError("unknown wake problem")
+        return await self.record(
+            recipient_id=user_id,
+            category="officer_wake_failing",
+            dedup_key=f"officer_wake_failing:{automation_id}:{problem}:{streak}",
+            subject=f"Officer {officer}'s wake check needs attention",
+            body=body,
+            source_kind="officer_wake",
+            source_id=automation_id,
+            action_params={"automation_id": automation_id},
+            payload={
+                "officer": officer,
+                "automation_id": automation_id,
+                "problem": problem,
             },
         )
 

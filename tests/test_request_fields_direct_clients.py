@@ -9,6 +9,7 @@ Design: knowledge-base/knowledge/features/browser_live_talk.md §4.12.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
 import threading
@@ -305,6 +306,7 @@ class TestMessageTriage:
     def _db(self, provider, **row):
         return SimpleNamespace(
             get_default_llm_model=AsyncMock(return_value="gpt-6.2-sol-ultrafast"),
+            transaction_scope=nullcontext,
             get_system_api_key=AsyncMock(return_value="sk-triage"),
             list_models=AsyncMock(
                 return_value=[

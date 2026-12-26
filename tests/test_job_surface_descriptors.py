@@ -730,6 +730,8 @@ def test_active_runtime_config_and_cockpit_have_no_legacy_tool_names() -> None:
                 not path.is_file()
                 or path.suffix not in suffixes
                 or path.name.endswith(".spec.ts")
+                # What earlier releases shipped, kept to recognise it.
+                or path.parent.name == "upgrades"
             ):
                 continue
             text = path.read_text(encoding="utf-8")

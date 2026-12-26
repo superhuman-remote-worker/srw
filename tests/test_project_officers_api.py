@@ -293,3 +293,17 @@ async def test_talk_without_a_worker_starts_no_session(setup, officer, status):
         await mod.talk_to_officer(PROJECT, "assistant", MagicMock(), dependencies=deps)
     assert exc.value.status_code == status
     deps.create_thread.assert_not_awaited()
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_pending_answers_are_a_waiting_run(held):
+    row = {
+        "id": OWNER["id"],
+        "owner_id": OWNER["id"],
+        "project_id": PROJECT,
+        "officer": "assistant",
+        "officer_role": "worker",
+        "enabled": not held,
+        "officer_state": {"pending_replies": [{"job_id": "old"}]},
+    }
+    assert officer_setup.officer_view({"worker": row})["waiting_run"] is True

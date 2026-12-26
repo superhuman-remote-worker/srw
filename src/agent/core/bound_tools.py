@@ -36,3 +36,10 @@ def binds_todo_tool(tool_names: Any) -> bool:
 def binds_phase_tool(tool_names: Any) -> bool:
     """True when the job plans phases with ``next_phase_todos``."""
     return binds(tool_names, PHASE_TOOL)
+
+
+def binds_file_reader(tool_names: Any) -> bool:
+    """Keep phased text; otherwise name workspace files only with a reader."""
+    return any(
+        binds(tool_names, name) for name in (PHASE_TOOL, "read_file", "run_command")
+    )

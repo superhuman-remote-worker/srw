@@ -1780,9 +1780,9 @@ func (a *App) filesCommand() *cobra.Command {
 	var recursive bool
 	command := &cobra.Command{
 		Use:   "files JOB [PATH]",
-		Short: "List the files a job pushed",
-		Long: "List the files in a job's repository. This is what the job pushed last, not\n" +
-			"its live workspace: a running job's newest files appear after its next push.",
+		Short: "List a job's files",
+		Long: "List a job's files. Virtual jobs show their current stored files.\n" +
+			"Jobs with Git show the files from their last push.",
 		Example: "  srw files job/0b5c2f6e\n  srw files 0b5c2f6e output --recursive",
 		Args: func(command *cobra.Command, args []string) error {
 			if len(args) < 1 || len(args) > 2 {
@@ -1841,7 +1841,7 @@ func (a *App) filesCommand() *cobra.Command {
 				return output.Document(a.Out, format, raw)
 			}
 			if len(all) == 0 {
-				fmt.Fprintln(a.Err, "No files. A job's files appear after its first push.")
+				fmt.Fprintln(a.Err, "No files here yet.")
 				return nil
 			}
 			table := a.table()
@@ -1863,10 +1863,10 @@ func (a *App) filesCommand() *cobra.Command {
 func (a *App) cpCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "cp JOB:PATH (DEST | -)",
-		Short: "Copy a file a job pushed to this machine",
-		Long: "Copy one file from a job's repository to a local file, or to standard output\n" +
-			"with -. Like `srw files`, it reads what the job pushed last.\n\n" +
-			"Files above 10 MiB are not served by this route yet.",
+		Short: "Copy a job file to this machine",
+		Long: "Copy one job file to a local file, or to standard output with -.\n" +
+			"Virtual jobs show current stored files (up to 50 MiB). Jobs with Git\n" +
+			"show their last push; their file size limit is 10 MiB.",
 		Example: "  srw cp job/0b5c2f6e:output/report.md report.md\n  srw cp 0b5c2f6e:output/report.md - | less",
 		Args:    exactArgs(2, "a source as job/<id>:<path> and a destination (a file, a directory or -)"),
 		RunE: func(command *cobra.Command, args []string) error {

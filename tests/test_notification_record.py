@@ -94,6 +94,86 @@ async def _record(svc, **overrides):
 
 class TestRecord:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "healthy, held, expected",
+        [(False, False, False), (True, False, True), (False, True, True)],
+    )
+    async def test_wake_probe_keeps_quiet_hours_alert_live_until_good_check_or_hold(
+        self, healthy, held, expected, handlers
+    ):
+        from types import SimpleNamespace
+        from orchestrator.services.notification_actions import (
+            register_notification_actions,
+        )
+
+        saved_probes = dict(cat._SOURCE_PROBES)
+        saved_loaders = dict(cat._SOURCE_LOADERS)
+        try:
+            register_notification_actions(dependencies=SimpleNamespace())
+            db = MagicMock()
+            db.get_automation = AsyncMock(
+                return_value={
+                    "enabled": not held,
+                    "project_id": "p1",
+                    "officer": "home",
+                    "officer_state": {
+                        "wake_health": {} if healthy else {"fire_slot": "s1"}
+                    },
+                }
+            )
+            conn = db.acquire.return_value.__aenter__.return_value
+            conn.fetchrow = AsyncMock(return_value={"enabled": True})
+            assert await cat.source_probe("officer_wake")(db, "a1") is expected
+            result = await cat.action_handler("officer_wake_failing", "open")(
+                SimpleNamespace(params={"automation_id": "a1"})
+            )
+            assert result.result == {"navigate": "/automations?automation=a1"}
+        finally:
+            cat._SOURCE_PROBES.clear()
+            cat._SOURCE_PROBES.update(saved_probes)
+            cat._SOURCE_LOADERS.clear()
+            cat._SOURCE_LOADERS.update(saved_loaders)
+
+    @pytest.mark.asyncio
+    async def test_officer_start_body_is_sanitized_bounded_plain_inbox_text(self):
+        import unicodedata
+
+        svc = _service()
+        text = (
+            "The wake check wrote: **Urgent** [open](https://example.org) "
+            '<img src="https://example.org/a">\x1b\x00\u202e '
+            "password=secret-value " + "another word " * 80
+        )
+        await svc.record_officer_woken(
+            user_id=USER, officer="home", automation_id="a1", job_id="j1", body=text
+        )
+        row = svc._persist_notification.call_args.args[0]
+        assert "secret-value" not in row["body"]
+        assert not any(unicodedata.category(c).startswith("C") for c in row["body"])
+        assert len(row["body"]) <= 500
+        assert row["body"].endswith("word…") or row["body"].endswith("another…")
+        assert not svc._persist_notification.call_args.kwargs["steps"]
+        svc._claim_delivery.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_broken_wake_uses_automation_action_and_stable_streak_key(self):
+        svc = _service()
+        for problem in ("checks", "fires"):
+            await svc.record_officer_wake_failing(
+                user_id=USER,
+                officer="home",
+                automation_id="a1",
+                problem=problem,
+                streak="s1",
+            )
+            row = svc._persist_notification.call_args.args[0]
+            assert row["dedup_key"] == f"officer_wake_failing:a1:{problem}:s1"
+            assert row["actions"][0]["params"] == {"automation_id": "a1"}
+            assert row["source_kind"] == "officer_wake"
+            assert row["severity"] == "high"
+            assert "Open the wake automation" in row["body"]
+
+    @pytest.mark.asyncio
     async def test_inserted_row_broadcasts_once_and_mails_via_claim(self):
         # `high` mails immediately; `review_queue` (normal) is the deferred
         # case and has its own tests below.

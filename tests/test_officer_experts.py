@@ -67,3 +67,79 @@ def test_standing_officer_retains_its_contract_until_retirement():
     assert "<backlog_doctrine>" not in prompt()
     config.officer.enabled = True
     assert "<backlog_doctrine>" in prompt()
+
+
+def test_centurion_is_the_default_for_new_officers():
+    from orchestrator.services.officer_setup import DEFAULT_WORKER_EXPERT
+
+    assert DEFAULT_WORKER_EXPERT == "centurion"
+
+
+@pytest.mark.parametrize("role", ["worker", "session"])
+def test_stored_centurion_resolves_on_both_roles_with_its_current_assets(role):
+    from orchestrator.services.config_resolver import resolve_config
+    from orchestrator.services.manifest_experts import project_expert_resource
+    from shared.runtime.core.loader import load_config_from_resolved
+
+    document = yaml.safe_load((HERE / "config.yaml").read_text())
+    row = project_expert_resource(
+        {},
+        {
+            "id": "centurion",
+            "document": document,
+            "revision": "test",
+            "resource_version": 1,
+        },
+    )
+    blob = resolve_config(
+        base_config_name="session_base", expert_row=row, expert_type=role
+    )
+    config = load_config_from_resolved(blob)
+    tools = set(get_all_tool_names(config))
+    assert "create_job" in tools
+    assert not tools & {
+        "read_file",
+        "write_file",
+        "edit_file",
+        "cite_web",
+        "web_search",
+        "run_command",
+    }
+    if role == "worker":
+        assert {"job_complete", "send_message"} <= tools
+    assert "<backlog_doctrine>" not in get_phase_system_prompt(
+        config,
+        is_strategic=False,
+        prompt_type="interactive" if role == "session" else "strategic",
+        tool_names=sorted(tools),
+    )
+
+
+def test_centurion_registry_binds_completion_messaging_jobs_and_officer_memory():
+    from unittest.mock import MagicMock
+    from agent.tools.context import ToolContext
+    from agent.tools.registry import filter_tools_by_backend, load_tools
+    from shared.tool_catalog.definitions import PERSONAL_MEMORY_TOOL_NAMES
+    from orchestrator.services.config_resolver import resolve_config
+    from shared.runtime.core.loader import load_config_from_resolved
+
+    config = load_config_from_resolved(
+        resolve_config(base_config_name="centurion", expert_type="worker")
+    )
+    workspace = MagicMock()
+    workspace.backend.supports_shell = False
+    workspace.backend.supports_file_tools = True
+    context = ToolContext(workspace_manager=workspace, config={"agent_id": "centurion"})
+    context.officer_memory = "write"
+    # The server grant adds these names at UniversalAgent._setup_job_tools.
+    names = filter_tools_by_backend(get_all_tool_names(config), workspace.backend)
+    tools = load_tools([*names, *PERSONAL_MEMORY_TOOL_NAMES], context)
+    assert {
+        "job_complete",
+        "send_message",
+        "create_job",
+        *PERSONAL_MEMORY_TOOL_NAMES,
+    } <= {tool.name for tool in tools}
+    for tool in tools:
+        if tool.name in PERSONAL_MEMORY_TOOL_NAMES:
+            assert "this officer's shared file" in tool.description

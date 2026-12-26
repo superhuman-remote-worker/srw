@@ -1,3 +1,4 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import { NgTemplateOutlet } from '@angular/common';
 import { CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
@@ -315,6 +316,7 @@ describe('JobReviewComponent delivery section', () => {
       ),
       approveJob: vi.fn().mockReturnValue(of({ status: 'completed' })),
       resumeJob: vi.fn().mockReturnValue(of({ status: 'processing' })),
+      downloadJobFile: vi.fn(),
       getJobPullRequestStatus: vi.fn().mockReturnValue(of(liveStatus)),
       createJobReviewSession: vi.fn().mockReturnValue(of({
         job_id: JOB_ID,
@@ -1577,9 +1579,7 @@ describe('JobReviewComponent delivery section', () => {
     it('saves a file the summary links to', async () => {
       frozen = {summary: 'See [the report](output/report.md).'};
       const root = await render();
-      api['getRepoFile'].mockReturnValue(
-        of({path: 'output/report.md', content: '# Zimmer für Köln', encoding: 'utf-8', size: 17}),
-      );
+      api['downloadJobFile'].mockReturnValue(of(new Blob(['# Zimmer für Köln'])));
 
       link(root).click();
       await fixture.whenStable();
@@ -1592,35 +1592,30 @@ describe('JobReviewComponent delivery section', () => {
       frozen = {summary: 'See [the offer](repo/output/offer.docx).'};
       const root = await render();
       const bytes = [0x50, 0x4b, 0x03, 0x04, 0xff, 0x00];
-      api['getRepoFile'].mockReturnValue(of({
-        path: 'output/offer.docx',
-        content: btoa(String.fromCharCode(...bytes)),
-        encoding: 'base64',
-        size: bytes.length,
-      }));
+      api['downloadJobFile'].mockReturnValue(of(new Blob([new Uint8Array(bytes)])));
 
       link(root).click();
       await fixture.whenStable();
 
-      expect(api['getRepoFile']).toHaveBeenCalledWith(JOB_ID, 'output/offer.docx');
+      expect(api['downloadJobFile']).toHaveBeenCalledWith(JOB_ID, 'output/offer.docx');
       expect(saved.map((file) => file.download)).toEqual(['offer.docx']);
       expect(await bytesOf(saved[0].blob)).toEqual(bytes);
       expect(toast.danger).not.toHaveBeenCalled();
     });
 
     it.each([
-      ['a missing file', null],
-      ['a file the Git server sends without content', {path: 'output/big.zip', content: '', encoding: 'utf-8', size: 0}],
-    ])('says that %s could not be downloaded', async (_what, answer) => {
+      ['a missing file', 404, "output/big.zip couldn't be downloaded."],
+      ['a file the Git server sends without content', 413, "output/big.zip is too large to download here (the limit is 50 MB)."],
+    ])('says that %s could not be downloaded', async (_what, status, words) => {
       frozen = {summary: 'See [all of it](output/big.zip).'};
       const root = await render();
-      api['getRepoFile'].mockReturnValue(of(answer));
+      api['downloadJobFile'].mockReturnValue(throwError(() => new HttpErrorResponse({status})));
 
       link(root).click();
       await fixture.whenStable();
 
       expect(saved).toEqual([]);
-      expect(toast.danger).toHaveBeenCalledWith("output/big.zip couldn't be downloaded.");
+      expect(toast.danger).toHaveBeenCalledWith(words);
     });
   });
 

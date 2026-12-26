@@ -192,12 +192,14 @@ The manifest format is described in the
 | `srw wait JOB` | Waits and reports the outcome as an exit code. |
 | `srw logs JOB` | Prints what the agent did. `-f` follows a running job. |
 | `srw describe job JOB` | Status, why it stopped, the agent's task list, to-dos and the completion report. |
-| `srw files JOB` and `srw cp JOB:PATH DEST` | Lists and copies the files the job pushed. |
+| `srw files JOB` and `srw cp JOB:PATH DEST` | Lists and copies the job's files. |
 | `srw record job/JOB` | Saves the job's run record: how it ran, as the API serves it. |
 | `srw cancel`, `pause`, `resume`, `approve` | Control a job. `resume --feedback "…"` sends a job in review back to work; a job in review needs the feedback. |
 
-`files` and `cp` read what the job pushed last, not its live workspace. A
-running job's newest files appear after its next push.
+`files` and `cp` read current stored files for a virtual job. Jobs with Git
+show their last push; newer edits appear after the next push. Virtual files
+remain accessible after the job ends, until the job is deleted. Framework
+files stay hidden. An unavailable store reports an error.
 
 `srw record` checks a run record's digest and writes its bytes unchanged, so
 the file can be cited by that digest. `srw record session/ID` saves a

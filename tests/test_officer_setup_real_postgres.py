@@ -643,3 +643,50 @@ async def test_create_only_setup_cannot_overwrite_a_concurrent_setup(db, home):
     assert [r.status_code for r in results if isinstance(r, HTTPException)] == [412]
     [winner] = [r for r in results if isinstance(r, dict)]
     assert (await _rows(db, home))["worker"]["prompt"] == winner["worker"]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_a_default_change_does_not_replace_an_existing_officers_expert(db, home):
+    await _apply(db, home, OfficerSpec(worker={"expert": "general-worker"}))
+    await _apply(db, home, OfficerSpec(worker={"prompt": "Check for new work."}))
+    view = await officer_setup.get_officer(db, home.project, "assistant")
+    assert view["worker"]["expert"] == "general-worker"
+    talk = officer_setup.talk_request(view)
+    assert talk.expert == "general-worker"
+
+
+@pytest.mark.asyncio
+async def test_new_officer_talk_uses_centurion_without_the_standing_protocol(db, home):
+    view = await _apply(db, home)
+    assert view["worker"]["expert"] == "centurion"
+    talk = officer_setup.talk_request(view)
+    assert talk.expert == "centurion"
+    assert "officer" not in (talk.config_override or {})
+    assert (
+        talk._trusted_seed.metadata["officer_talk"]["automation_id"]
+        == view["worker"]["automation_id"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_existing_officer_keeps_its_stored_expert_id(db, home, monkeypatch):
+    from orchestrator.services import automations
+
+    monkeypatch.setattr(automations, "_experts_db_enabled", lambda: True)
+    expert = await db.create_expert(
+        name="house-officer",
+        display_name="House officer",
+        expert_type="session",
+        owner_id=str(home.owner["id"]),
+        config={"tools": {"workspace": []}},
+        prompts={"persona": "Our own officer."},
+    )
+    await _apply(
+        db,
+        home,
+        OfficerSpec(worker={"expert": "worker_base", "expert_id": str(expert["id"])}),
+    )
+    await _apply(db, home, OfficerSpec(worker={"prompt": "Check for new work."}))
+    row = (await _rows(db, home))["worker"]
+    assert row["expert"] == "worker_base"
+    assert str(row["expert_id"]) == str(expert["id"])

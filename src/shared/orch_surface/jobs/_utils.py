@@ -123,6 +123,12 @@ async def repo_head_line(
     the commits lookup fails, so failures degrade to naming the explicit ref
     (or to no header at all for branch-head reads) instead of raising.
     """
+    try:
+        job = await client.get_job(job_id)
+        if job.get("file_source") == "storage":
+            return "[files: current virtual workspace; no Git revision]"
+    except Exception:
+        pass  # The file read remains useful when the optional label lookup fails.
     label = f"ref '{ref}'" if ref else "repo head"
     try:
         # sha="main" is the route's sentinel for "resolve the job's branch".

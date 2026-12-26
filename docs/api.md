@@ -1077,8 +1077,9 @@ Setup, changes, hold, release and removal require project ownership or an
 administrator. A personal access token needs `admin` for those actions.
 Setup also requires the `unattended_operations` capability. A body of
 `{}` schedules a check every 15 minutes using `centurion-wake` without a
-workspace. Its worker uses `general-worker` on demand with a virtual
-workspace and a daily limit of 48 starts. For a held officer with a custom
+workspace. Its worker uses `centurion` on demand with a virtual
+workspace and a daily limit of 48 starts. Existing officers keep their expert.
+An edited Catalog Centurion stays as the operator saved it. For a held officer with a custom
 schedule and notices, use a body like this one.
 
 ```json
@@ -1107,6 +1108,17 @@ provision one for a new project, including a Project created by a manifest.
 Both automations wait until it is ready. If the project already uses an
 incompatible repository or has older notes awaiting adoption, resolve that
 conflict before setting up the officer.
+
+Replies to messages from an ended worker job queue a new worker run. The
+server identifies these jobs by `jobs.automation_id` and `jobs.officer_role`;
+client context cannot identify an officer. `waiting_run` is true for queued
+answers as well as an outside trigger. Answers wait through a hold or daily
+limit. An outside trigger and answers receive separate runs; neither replaces
+the other. The worker's saved prompt stays intact, followed by delimited
+questions and answers. Each run takes up to four answers, with 200 characters
+of subject, 2,000 of each of the thread's last three messages before the
+answer, and 5,000 of each answer. Remaining
+answers wait for another job. Deleted source jobs or messages are skipped.
 
 The file at `memory/officers/{worker_automation_id}/MEMORY.md` survives
 edits and holds. Removing the officer removes its current file after the
@@ -1450,6 +1462,38 @@ a token into a web page.
  A token without the scope, or limited to other knowledge bases, gets a plain
 text in `detail`, as everywhere.
 
+## Message reply
+
+`POST /api/jobs/{job_id}/messages/{thread_id}/reply` accepts
+`{"message": "recycled", "urgent": false}`. The job owner, a project editor
+or owner, or an administrator can reply. A running job keeps its existing
+reply delivery: a matching blocking question resumes it, an urgent reply
+uses guidance, and other replies wait for its next break. Queued replies and
+guidance not acknowledged before an officer job ends carry into a new job.
+An acknowledgement means the agent durably received the answer; it does not
+prove the agent completed the requested action.
+
+The response includes `delivery_strategy`, `sequence`, and optional plain
+`delivery_message` text. Officer reply strategies are:
+
+| Strategy | Meaning |
+|---|---|
+| `starts_officer_run` | The answer is saved for a new worker job when it is free and within its daily limit. |
+| `officer_on_hold` | The answer is saved until the officer is released. |
+| `reply_already_recorded` | This answer to this outbound message was already saved. |
+| `recorded_unverified_sender` | An email sender does not match the owner's address; the message is recorded and starts no job. |
+
+Submitting identical text from the same person for the same outbound message
+is idempotent, including after the follow-up job ends. A new outbound message
+permits that answer again. Another email with the same text is another answer;
+the same Message-ID counts once. The email
+claim, message log and pending reference commit together; the follow-up job
+and removal of its references commit together. The kickoff names the source of
+each answer: a signed-in person, or the user by email. A matching From address
+does not prove the sender, so for an answer by email the worker is told to ask
+for a confirmation in the app before anything that costs money or cannot be
+undone. Other jobs and standing officer thread routes retain their existing reply behavior.
+
 ## Your legion
 
 `GET /api/me/legion` returns in one read what the Cockpit's legion and
@@ -1579,3 +1623,52 @@ This token needs `jobs:read` and `jobs:write`.
 
 If an endpoint behaves differently from this page or the reference, please
 [open an issue](https://github.com/superhuman-remote-worker/srw/issues).
+
+
+## Job files
+
+`GET /api/jobs/{id}/repo/contents?path=output` lists a job's files.
+`GET /api/jobs/{id}/repo/file?path=output/report.md` reads one file as
+`{path, content, encoding, size}`. `encoding` is `utf-8` for text or
+`base64` for binary data. Text sizes keep the existing character count;
+binary sizes count bytes. Listings keep `{name, path, type, size}` entries.
+The existing job access and project scope rules apply to both routes.
+
+The job's workspace selects the source; the job's `file_source` names it
+(`storage` or `git`). A virtual job reads current files
+from object storage. A job with Git reads its last pushed commit. A job that
+upgraded from virtual to a container keeps the Git view, including the files
+copied into the container. Git jobs accept `ref` as before; virtual jobs
+reject it with HTTP 400 because their files have no Git revisions.
+
+Add `download=true` to the file route for an attachment. It sends
+`application/octet-stream`, `nosniff`, a sandbox CSP and `private, no-store`.
+The Cockpit uses this for deliverables and relative summary links such as
+`[report](output/report.md)`. The files view, MCP `list_job_files` /
+`get_job_file`, and `srw files` / `srw cp` use these same routes.
+
+Virtual paths must use relative POSIX syntax, without parent segments,
+backslashes, control characters or repeated separators. Framework scratch,
+transport files, files excluded by the standard job commit rules and the usual
+names of credentials (such as `.env.production`, `*.pem` or `.aws/`) stay
+hidden. A file with a secret under another name is visible to every member
+who can read the job. Reads are capped at 50 MiB, including when a file grows during the
+read. Missing files return 404, oversized files 413, and unavailable or busy
+storage 503. An empty listing means no visible files; it does not mean storage failed.
+
+Virtual files are individual objects at
+`<VIRTUAL_WORKSPACE_RCLONE_ROOT>/jobs/<job-uuid>/<relative-path>`.
+The root comes from `virtualWorkspace.rclone.root`, or the bundled
+`garage.buckets.workspaces` bucket (`srw-workspaces` by default).
+Credentials come from deployment configuration, never the job or the request.
+Files remain after job completion, failure or cancellation, with no age-based
+expiry from SRW. External bucket lifecycle rules still apply. They are still
+available a day or a month later while the job and its durable store remain. This follows the Git file lifetime; snapshot
+retention does not shorten it. Snapshots normally use a separate bucket,
+`srw-snapshots`. Keep those storage roots separate.
+
+Deleting the job removes API access to its files. The existing job deletion
+path does not purge the virtual prefix, so orphaned objects may remain in the
+store. This read surface does not change that cleanup behavior. The development
+`memory` store has no durable files for the orchestrator to read: these routes
+report it as unavailable.

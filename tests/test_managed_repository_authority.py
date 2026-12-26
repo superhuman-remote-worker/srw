@@ -25,6 +25,7 @@ from orchestrator.services.managed_repository_authority import (
 from shared.runtime.core.managed_repository import (
     ManagedRepositoryMaterializationError,
     materialize_managed_repository_credentials,
+    runtime_project_repositories,
 )
 from shared.runtime.core.backends.remote import RemoteBackend
 
@@ -1099,3 +1100,26 @@ async def test_a_thread_without_a_managed_repository_attaches_without_git_transp
 
     assert (primary_url, rendered, credentials) == (None, None, [])
     db.reserve_managed_repository_authority.assert_not_awaited()
+
+
+@pytest.mark.parametrize("role", ["source", "reference"])
+def test_only_a_workspace_that_clones_needs_the_repository_authority(role):
+    """A Virtual or workspace-less job of a project with a managed source
+    repository is sent no key, and must still start."""
+    repository = {
+        "name": "app",
+        "role": role,
+        "is_managed": True,
+        "repo_url": "http://gitea/srw/app.git",
+        "credentials": {"token": "old"},
+    }
+    (rendered,) = runtime_project_repositories([repository], {}, clones=False)
+    assert rendered["repo_url"] == repository["repo_url"]
+    assert rendered["credentials"] is None
+    with pytest.raises(ManagedRepositoryMaterializationError) as refused:
+        runtime_project_repositories([repository], {}, clones=True)
+    assert "managed_repository_transport_mismatch" in str(refused.value)
+    (rendered,) = runtime_project_repositories(
+        [repository], {"app": "ssh://srw-repo-1/app"}, clones=True
+    )
+    assert rendered["repo_url"] == "ssh://srw-repo-1/app"

@@ -66,6 +66,15 @@ The run-now API accepts a one-off prompt. At the limit it returns 409. A held
 project officer refuses manual starts on both automations. A busy officer
 worker can keep one waiting run. A second request returns 409.
 
+An answer to an officer's message can start another worker job after its
+previous job ends. Answers queued during a job carry over if it ends before
+reading them. A hold or daily limit keeps them waiting. Several answers can
+share a job; the Officers tab shows a waiting run. An outside run request
+keeps its own prompt and runs separately. An answer by email counts too, when
+it comes from the owner's address to the message's reply address. A sender
+address can be forged, so the officer asks for a confirmation in the app
+before anything that costs money or cannot be undone.
+
 ## What the schedule creates
 
 Each fire creates a normal job with the automation's current prompt, expert,
@@ -125,6 +134,19 @@ access.
   publishing another one.
 - A high automation count produces a warning at 20. It is a recommendation,
   not a hard creation limit.
+
+## Officer notices
+
+An officer's optional start notice shows the wake check's closing summary as
+short plain text, or says that the check failed or gave no answer. A schedule
+or run request is named instead when it started the job. This text is for
+the person; it is not passed to the worker.
+
+Three wake checks without a valid answer, or three scheduled checks that
+cannot start a job, raise one alert per streak. Busy skips do not count.
+The alert opens the wake automation: review its recent jobs, expert, model,
+connectors and owner's project access. A good check resets both streaks.
+Held officers produce neither alert.
 
 ## What a session agent can do
 

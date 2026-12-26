@@ -687,9 +687,10 @@ async def get_job_file(
     file_path: str,
     ref: str | None = None,
 ) -> str:
-    """Read a specific file from the job's Gitea repo at any ref.
+    """Read a job file from its workspace store or committed Git branch.
 
-    Gitea-backed: committed state as of the worker's last phase-boundary
+    Virtual jobs show current stored files and do not accept Git refs.
+    Git-backed jobs show committed state as of the worker's last phase-boundary
     push, so mid-phase edits are not visible yet. The result is prefixed
     with the commit actually read. View files at different points in time
     using refs (branch, tag, or commit SHA) — e.g. ref="phase_2_end".
@@ -712,7 +713,7 @@ async def get_job_file(
             where = f"ref '{ref}'" if ref else "the job branch head"
             return (
                 f"File '{file_path}' not found at {where} of job {resolved}'s "
-                "repo — use list_job_files to browse what the worker has pushed."
+                "files — use list_job_files to browse available files."
             )
         return fmt.format_git_error(f"read file '{file_path}'", resolved, error)
     content = result.get("content", "")
@@ -721,6 +722,8 @@ async def get_job_file(
     # F9: the staleness header names the exact revision this answer came from.
     header = await repo_head_line(client, resolved, ref)
     prefix = f"{header}\n" if header else ""
+    if "current virtual workspace" in header:
+        ref_label = "current workspace"
     return f"{prefix}File: {file_path} (ref: {ref_label}, {size} bytes)\n---\n{content}"
 
 
@@ -737,9 +740,10 @@ async def list_job_files(
     path: str = "",
     ref: str | None = None,
 ) -> str:
-    """Browse the repository directory tree at any ref.
+    """Browse job files from the workspace store or committed Git branch.
 
-    Gitea-backed, same staleness contract as get_job_file: shows committed
+    Virtual jobs show current stored files without Git refs.
+    Git-backed jobs use the same staleness contract as get_job_file: shows committed
     state as of the worker's last phase-boundary push, prefixed with the
     commit actually read. Browse here before reading files instead of
     guessing paths into not-found errors.
@@ -765,7 +769,12 @@ async def list_job_files(
         return fmt.format_git_error(f"list files at '{path or '/'}'", resolved, error)
     header = await repo_head_line(client, resolved, ref)
     prefix = f"{header}\n" if header else ""
-    return prefix + fmt.format_file_listing(resolved, path, entries, ref=ref)
+    return prefix + fmt.format_file_listing(
+        resolved,
+        path,
+        entries,
+        ref="current workspace" if "current virtual workspace" in header else ref,
+    )
 
 
 @descriptor(

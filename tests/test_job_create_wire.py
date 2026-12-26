@@ -1047,6 +1047,7 @@ async def test_actual_create_json_keeps_row_nulls_extensions_and_serialization(
         # expert states no ``phases``, so admission writes the default.
         "config_override": {"workspace": {"backend": "sandbox"}, "phases": False},
         "workspace_contract": {"state": "unassigned"},
+        "file_source": "git",
         "existing_extension": {"nullable": None},
         "workspace_recovery": None,
         "vm_creation": None,

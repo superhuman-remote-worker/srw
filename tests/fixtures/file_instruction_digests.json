@@ -1,0 +1,102 @@
+{
+  "profiles": {
+    "file_tools": [
+      "read_file",
+      "write_file",
+      "job_complete"
+    ],
+    "shell": [
+      "run_command",
+      "job_complete"
+    ],
+    "phased": [
+      "next_phase_todos",
+      "job_complete"
+    ]
+  },
+  "digests": {
+    "file_tools": {
+      "config/templates/direct_task_instructions.md": "149a0a315c0dbf92b5a644f315203edaa6da048173948967daae0b52b44679c9",
+      "config/skills/direct-task/SKILL.md": "82e4ceafee03ac43e2e0b7b9fe313ece033b7ae55cf26129fe86e781fa8daf38",
+      "config/prompts/systemprompt.txt": "7a000fa96267b290cec997c9df4f33d84cdefe48688bbe640123db19fc7b58b2",
+      "config/prompts/systemprompt_codex_spark.txt": "0ac5c3471605d37e794a3d2c31c104c9008f2ae5d2511b3c0a2fc690ba5d28f9",
+      "config/prompts/systemprompt_deepseek.txt": "1554dcfcaaa242b6f16cf9d47a5ac967cff20535598a65f4de250730d42c1412",
+      "config/prompts/systemprompt_gemini_4_argon.txt": "9d3a88c2e5ce2b1a56c59dfd2072462f051c8531f20b2e5194a7a0839e87fe8f",
+      "config/prompts/systemprompt_gemma.txt": "17cde43e4babe74dbbbf868a864d1b2f032d8b2e1bb8f4b1bb558fe16d5afaec",
+      "config/prompts/systemprompt_glm.txt": "7677d93cb35dbe19036891f31effce350364c9e1d6f7526e1329d853381f493b",
+      "config/prompts/systemprompt_glm_5_3.txt": "4eb539af510fb87c9374fcf26caa85b711f568b378626c97a0c1fa8b1234d9f7",
+      "config/prompts/systemprompt_gpt_5.txt": "834bc0a60e3af72c0d1943d054bb74896c7a6c00d88b8cd520e0e7586aca5eb3",
+      "config/prompts/systemprompt_gpt_6_1_sol.txt": "c8e723749bcb820fb3b567c97ed56baa4dcb3b68d6290311f5471b86d32f72d9",
+      "config/prompts/systemprompt_gpt_oss.txt": "bbfa58e9501dfb7e49dc6866dfe73154c3b4d899e1efadd601ded22444f66ba3",
+      "config/prompts/systemprompt_interactive.txt": "bb0305ee48f2c9179d4d5c7ca8aa63baf44590b7a0bbead71e401492d248aa06",
+      "config/prompts/systemprompt_interactive_deepseek.txt": "fe6279753d900cb7f7c76ade5ab04e2099e8ca58cc6663e5b11cd4a814ab8266",
+      "config/prompts/systemprompt_interactive_gemini_4_argon.txt": "4d794aed191e3a13406789957808bd75f6307d4350563d66ee665a08f8ff8201",
+      "config/prompts/systemprompt_interactive_glm.txt": "fe6279753d900cb7f7c76ade5ab04e2099e8ca58cc6663e5b11cd4a814ab8266",
+      "config/prompts/systemprompt_interactive_glm_5_3.txt": "0ec6830de9b6cd68ba72d0a97f40f7957f5a15d4c30cbf8a9d32ed8c340108a9",
+      "config/prompts/systemprompt_interactive_gpt_5.txt": "2bcd9aa16e6785dd00b3f6903ead9b7a9b0233da104790e8c2e1b45b7861eba5",
+      "config/prompts/systemprompt_interactive_gpt_6_1_sol.txt": "7010ea288251c36b77402df887a66f1ddf36c6c1cc1d8d5bde073ff0c20baf22",
+      "config/prompts/systemprompt_interactive_kimi_k3.txt": "ea34c1ea47e6d977cfabb81a803309d27b97f3406d6863bf7e26fa6e2b0609b2",
+      "config/prompts/systemprompt_interactive_muse_spark_1_3.txt": "872c52bd88a45e742449ef64aadfa81542c7950b3d3f7c90b7a3e05869437729",
+      "config/prompts/systemprompt_kimi_k3.txt": "054eb61cf767ad189b85d90b545338860832262f075ff016f939dad6e18e4b8e",
+      "config/prompts/systemprompt_minimax.txt": "370bb3cc748f4d1aa09ac40294fb96a9d8665e2e8aef8d250fe1034906996300",
+      "config/prompts/systemprompt_minimax_m3.txt": "370bb3cc748f4d1aa09ac40294fb96a9d8665e2e8aef8d250fe1034906996300",
+      "config/prompts/systemprompt_muse_spark_1_3.txt": "80103727ddfe5ceeb89ab2261188c4573c6e4e8c53e42c9f1182b20c5c0a3387",
+      "config/prompts/systemprompt_subagent.txt": "70bc08a33674c72218895118f758aa1584a8b2a81c32a50821060d05f9733997"
+    },
+    "shell": {
+      "config/templates/direct_task_instructions.md": "149a0a315c0dbf92b5a644f315203edaa6da048173948967daae0b52b44679c9",
+      "config/skills/direct-task/SKILL.md": "82e4ceafee03ac43e2e0b7b9fe313ece033b7ae55cf26129fe86e781fa8daf38",
+      "config/prompts/systemprompt.txt": "7a000fa96267b290cec997c9df4f33d84cdefe48688bbe640123db19fc7b58b2",
+      "config/prompts/systemprompt_codex_spark.txt": "0ac5c3471605d37e794a3d2c31c104c9008f2ae5d2511b3c0a2fc690ba5d28f9",
+      "config/prompts/systemprompt_deepseek.txt": "1554dcfcaaa242b6f16cf9d47a5ac967cff20535598a65f4de250730d42c1412",
+      "config/prompts/systemprompt_gemini_4_argon.txt": "9d3a88c2e5ce2b1a56c59dfd2072462f051c8531f20b2e5194a7a0839e87fe8f",
+      "config/prompts/systemprompt_gemma.txt": "c8d3fd64db48f90d684d3c2b99cb3f4b08e92729c6792a555abcc90ddeb2132c",
+      "config/prompts/systemprompt_glm.txt": "7677d93cb35dbe19036891f31effce350364c9e1d6f7526e1329d853381f493b",
+      "config/prompts/systemprompt_glm_5_3.txt": "4eb539af510fb87c9374fcf26caa85b711f568b378626c97a0c1fa8b1234d9f7",
+      "config/prompts/systemprompt_gpt_5.txt": "834bc0a60e3af72c0d1943d054bb74896c7a6c00d88b8cd520e0e7586aca5eb3",
+      "config/prompts/systemprompt_gpt_6_1_sol.txt": "c8e723749bcb820fb3b567c97ed56baa4dcb3b68d6290311f5471b86d32f72d9",
+      "config/prompts/systemprompt_gpt_oss.txt": "bbfa58e9501dfb7e49dc6866dfe73154c3b4d899e1efadd601ded22444f66ba3",
+      "config/prompts/systemprompt_interactive.txt": "870d70362ad2dab4b600d5fc75c1efadba00e6cc89cdbd74221a7bb23d248055",
+      "config/prompts/systemprompt_interactive_deepseek.txt": "e55b76bbffc0e26c2b58cc309239faac236a7f02a3cb6a42372e63c185d47463",
+      "config/prompts/systemprompt_interactive_gemini_4_argon.txt": "a370808968ecfc2468f226b2105b3f3f2d9e5ae97206228dd581684ec374a25d",
+      "config/prompts/systemprompt_interactive_glm.txt": "e55b76bbffc0e26c2b58cc309239faac236a7f02a3cb6a42372e63c185d47463",
+      "config/prompts/systemprompt_interactive_glm_5_3.txt": "2898a5df03cf669129e2fcbb38af33c30e47636bb2a734e7afe0478cac12316f",
+      "config/prompts/systemprompt_interactive_gpt_5.txt": "2e53d03f83f18a829e836dfe29aad8bd9949773997cb2e761e43d81dad82aab7",
+      "config/prompts/systemprompt_interactive_gpt_6_1_sol.txt": "183a9641cf1ca15242071262dfa6ed6847348e097a94eadceb965c02e5aa248a",
+      "config/prompts/systemprompt_interactive_kimi_k3.txt": "a8941127c3a0bd0c81b3f2c94fae1a1e56270c76d99e7ee0355f671c090c8405",
+      "config/prompts/systemprompt_interactive_muse_spark_1_3.txt": "6479a114779f903b8de99f4a4937c14498a86be5e2c48560f7db46a35cb3e704",
+      "config/prompts/systemprompt_kimi_k3.txt": "054eb61cf767ad189b85d90b545338860832262f075ff016f939dad6e18e4b8e",
+      "config/prompts/systemprompt_minimax.txt": "370bb3cc748f4d1aa09ac40294fb96a9d8665e2e8aef8d250fe1034906996300",
+      "config/prompts/systemprompt_minimax_m3.txt": "370bb3cc748f4d1aa09ac40294fb96a9d8665e2e8aef8d250fe1034906996300",
+      "config/prompts/systemprompt_muse_spark_1_3.txt": "80103727ddfe5ceeb89ab2261188c4573c6e4e8c53e42c9f1182b20c5c0a3387",
+      "config/prompts/systemprompt_subagent.txt": "44a72b157aae2580ff0ad9d62cd21f736f90c5b3106f073842b38f4d07184e67"
+    },
+    "phased": {
+      "config/prompts/systemprompt.txt": "3e6665caf0a30002fe4852791dea6d2aa3201b995ca0c0c9bc1c3bb75b00164e",
+      "config/prompts/systemprompt_codex_spark.txt": "98167af4be2e3dd5753cfe785321fbabd44f8158ed7d113256cacf8270f14f9a",
+      "config/prompts/systemprompt_deepseek.txt": "7c27e5abddeac0914f0154f2d85fcdef0a3ca7f4dc0020771400acc3edac0f4e",
+      "config/prompts/systemprompt_gemini_4_argon.txt": "0db8fc859c15f4c740202799ecf9712b20345519f8fed1cbd461f7f4bc130e2c",
+      "config/prompts/systemprompt_gemma.txt": "82fa9af04f9f98afb7f4fd337e5072b49273e36203b9346682e6311a60cb7c03",
+      "config/prompts/systemprompt_glm.txt": "15e3c538797981b46949f3229bcb778c6515c5a4df6510427cb60e3d00642f4b",
+      "config/prompts/systemprompt_glm_5_3.txt": "b827275acfd499db696002f07a74b60adb21ba4b617344107f93437e468354f9",
+      "config/prompts/systemprompt_gpt_5.txt": "ace8ea0fc4177f9e19d77edf5a40a17c0dac4e84a8353c9259bd55033d94c33b",
+      "config/prompts/systemprompt_gpt_6_1_sol.txt": "432bcc77f2e0c16de3420334694b9ba6b231e81bfc1a68dd117528bf754068b6",
+      "config/prompts/systemprompt_gpt_oss.txt": "080b68289e1cc9977bfe9e2d219b346cdab8812c209b5160c40192c360faed83",
+      "config/prompts/systemprompt_interactive.txt": "b722acd5545b955ab597dc94137e1fdf23856784dc338de6474fc3e974cac3b8",
+      "config/prompts/systemprompt_interactive_deepseek.txt": "83966694b861ad877067e9f239ef7c13a64c23e94aea6a3b2502d4a11e8e6c32",
+      "config/prompts/systemprompt_interactive_gemini_4_argon.txt": "e98c9a5793426f1fb5d3765636785afe746a1091a1d3c0c6efd22512b8f9c1d3",
+      "config/prompts/systemprompt_interactive_glm.txt": "83966694b861ad877067e9f239ef7c13a64c23e94aea6a3b2502d4a11e8e6c32",
+      "config/prompts/systemprompt_interactive_glm_5_3.txt": "deb26895b77fd85a212035fb47448cdbad9ece3fc8ff70185d1b9b771b1a323c",
+      "config/prompts/systemprompt_interactive_gpt_5.txt": "0ac8bcc7d92c144d0361e81dd50b1df2f4802cba1b1c6fafe33bd5e9bc518c5d",
+      "config/prompts/systemprompt_interactive_gpt_6_1_sol.txt": "2410aa12e5b091fc0d8a368d4370f27a125a3f3bf06168d575fad5d698f203f5",
+      "config/prompts/systemprompt_interactive_kimi_k3.txt": "57660644e406b05b258b0934d4db37e8e559b548a363b7506da8327d8d51bcee",
+      "config/prompts/systemprompt_interactive_muse_spark_1_3.txt": "fbaa6e60d146de750e463c4a0a064399e11de34193c3d531a120ad00454c85d6",
+      "config/prompts/systemprompt_kimi_k3.txt": "81c4414fec865b4a611d0d56b76d078fb1e4a6bd1dc17c676785430ae32d325f",
+      "config/prompts/systemprompt_minimax.txt": "b38f22338d9b8cad9f2385aaf34b5006e33dcef6a3c6b32ea8c1cdd3da941d39",
+      "config/prompts/systemprompt_minimax_m3.txt": "b38f22338d9b8cad9f2385aaf34b5006e33dcef6a3c6b32ea8c1cdd3da941d39",
+      "config/prompts/systemprompt_muse_spark_1_3.txt": "d9d264abef50dcf2a1cd8ba305590f791a67fb4515945f3488a7f343cf5d006b",
+      "config/prompts/systemprompt_subagent.txt": "70bc08a33674c72218895118f758aa1584a8b2a81c32a50821060d05f9733997"
+    }
+  },
+  "baseline_commit": "7863dda6a099db8782e9b7b490598e4ddcf771db"
+}

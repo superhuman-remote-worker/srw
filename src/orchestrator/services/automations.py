@@ -307,6 +307,11 @@ async def create_job_from_automation(
             ``db.fetch_next_due_cron_automation`` or ``db.get_automation``).
         trigger_kind: "cron" today; v0.5 will pass "event" so the context
             tag can disambiguate. Stored as ``context.automation_trigger``.
+        conn: The caller's connection when it already holds a transaction.
+            Every read and write of the fire then runs on it. Borrowing a
+            second one from the pool while holding the first hangs the whole
+            process as soon as as many callers do so at once as the pool has
+            free connections.
 
     Returns:
         The created job dict (as ``db.create_job`` returns it), with at
@@ -325,6 +330,29 @@ async def create_job_from_automation(
     advance; the ``run-now`` endpoint turns it into the 409 its caller can
     actually act on.
     """
+    if conn is not None:
+        async with db.using_connection(conn):
+            return await _create_job_from_automation(
+                db,
+                automation,
+                trigger_kind=trigger_kind,
+                extra_context=extra_context,
+                conn=conn,
+            )
+    return await _create_job_from_automation(
+        db, automation, trigger_kind=trigger_kind, extra_context=extra_context
+    )
+
+
+async def _create_job_from_automation(
+    db: Any,
+    automation: dict[str, Any],
+    *,
+    trigger_kind: str,
+    extra_context: Mapping[str, Any] | None,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """The body of :func:`create_job_from_automation`."""
     project_id_for_gate = automation.get("project_id")
     if project_id_for_gate:
         project = await db.get_project(str(project_id_for_gate))
@@ -410,28 +438,29 @@ async def create_job_from_automation(
                         selection.project_override, config_override
                     )
             else:
-                candidates = await db.list_experts_visible(
-                    user_id=owner_id, project_ids=pids, expert_type="worker"
-                )
-                matches = [c for c in candidates if c["name"] == stored_expert]
-                winner = pick_expert_by_name(matches, owner_id, set(pids))
-                if winner:
-                    selection = await _resolve_worker_selection(
-                        db,
-                        owner_id=owner_id,
-                        project_id=str(project_id) if project_id else None,
-                        explicit_expert_id=str(winner["id"]),
+                async with db.transaction_scope():
+                    candidates = await db.list_experts_visible(
+                        user_id=owner_id, project_ids=pids, expert_type="worker"
                     )
-                    expert_id = str(selection.expert["id"])
-                    config_name = "worker_base"
-                    context["expert_selection"] = {
-                        "source": "legacy_name",
-                        "expert_id": expert_id,
-                    }
-                    if selection.project_override:
-                        config_override = deep_merge(
-                            selection.project_override, config_override
+                    matches = [c for c in candidates if c["name"] == stored_expert]
+                    winner = pick_expert_by_name(matches, owner_id, set(pids))
+                    if winner:
+                        selection = await _resolve_worker_selection(
+                            db,
+                            owner_id=owner_id,
+                            project_id=str(project_id) if project_id else None,
+                            explicit_expert_id=str(winner["id"]),
                         )
+                        expert_id = str(selection.expert["id"])
+                        config_name = "worker_base"
+                        context["expert_selection"] = {
+                            "source": "legacy_name",
+                            "expert_id": expert_id,
+                        }
+                        if selection.project_override:
+                            config_override = deep_merge(
+                                selection.project_override, config_override
+                            )
         except Exception as e:
             # Explicit IDs and the unpinned default contract must fail loud.
             # Only a legacy name may safely fall through to a bundled config.

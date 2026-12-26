@@ -374,6 +374,11 @@ def redact_job_config_override(
         # (GET /api/jobs/{id}/ide) says what the IDE is doing. The records of
         # the last save name the volume claim and an object in the store.
         public_context = dict(context)
+        # Read before the records below go: a job moved from Virtual to its own
+        # machine may keep the Virtual request, but its files come from Git.
+        virtual = job["workspace_contract"].get("assigned_backend") == "virtual"
+        upgraded = context.get("workspace_container") or context.get("vm")
+        job["file_source"] = "storage" if virtual and not upgraded else "git"
         for key in (
             "vm",
             "last_vm",

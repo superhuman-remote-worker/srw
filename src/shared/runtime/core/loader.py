@@ -6965,8 +6965,8 @@ def scheduled_work_system_floor(
         "Jobs you create with create_job run asynchronously; you are told "
         "when each one finishes. On each notice, decide: inspect the result now "
         "(get_job for the summary; list_job_files / "
-        "get_job_file for files the worker pushed — committed state "
-        "as of its last phase-boundary push) or note it and continue. Speak "
+        "get_job_file for job files — current stored files for virtual jobs, "
+        "the last push for Git jobs) or note it and continue. Speak "
         "to the user only when a result changes the plan or a job failed — do "
         "not narrate every completion of a fan-out. If an early result shows the "
         "batch is heading the wrong way, cancel the siblings with "
@@ -8764,7 +8764,16 @@ def serialize_resolved_config(config: AgentConfig, model: str = "") -> dict:
                 if pt == "systemprompt_subagent"
                 else prompt_resolver
             )
-            prompts[pt] = resolver.load(pt)
+            persona_type = pt
+            if (
+                pt == "persona"
+                and config.agent_id == "centurion"
+                and (config.officer.enabled or config.officer.conference)
+            ):
+                # Freeze the same standing identity the interactive renderer
+                # selects. A saved operator persona is applied above this text.
+                persona_type = "legacy_persona"
+            prompts[pt] = resolver.load(persona_type)
         except FileNotFoundError:
             prompts[pt] = None
 

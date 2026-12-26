@@ -110,6 +110,133 @@ class TestReadingAWakeJob:
         assert read_wake_job(_job(status, freeze)) is None
 
 
+class TestWakeNotices:
+    @pytest.mark.asyncio
+    async def test_history_streak_keeps_its_name_and_good_answer_resets(
+        self, monkeypatch
+    ):
+        from uuid import uuid4
+
+        ids = [str(uuid4()) for _ in range(5)]
+        bad = [{**_job("failed", None), "id": job_id} for job_id in ids]
+        good = {**_job("completed", {"outcome": "no_wake"}), "id": str(uuid4())}
+        rows = [*bad, good]
+
+        async def newest(_conn, _wake_id, count):
+            return [row["id"] for row in rows[:count]]
+
+        # The answer is read through get_job, as the pass itself reads it: the
+        # outcomes a job declares are in its execution record, and the jobs
+        # row it was admitted with has none.
+        db = MagicMock()
+        db.get_job = AsyncMock(
+            side_effect=lambda job_id: next(r for r in rows if r["id"] == job_id)
+        )
+        save = AsyncMock()
+        monkeypatch.setattr(store, "last_ended_wake_jobs", newest)
+        monkeypatch.setattr(store, "set_wake_health", save)
+        wake = {
+            "id": "a1",
+            "officer_state": {"wake_health": {"fires": 3, "fire_slot": "s1"}},
+        }
+        await officer_loop._refresh_wake_health(db, None, wake)
+        streak = {"checks": 3, "check_job": ids[0], "fires": 3, "fire_slot": "s1"}
+        assert save.call_args.args[2] == streak
+        # A longer streak keeps its name, so it is reported once.
+        wake["officer_state"]["wake_health"] = streak
+        rows.insert(0, {**_job("failed", None), "id": str(uuid4())})
+        await officer_loop._refresh_wake_health(db, None, wake)
+        assert save.call_args.args[2] == streak
+        rows.insert(0, good)
+        await officer_loop._refresh_wake_health(db, None, wake)
+        assert save.call_args.args[2] == {"checks": 0}
+
+    @pytest.mark.asyncio
+    async def test_fire_counter_saturates_keeps_streak_key_and_ignores_hold(
+        self, monkeypatch
+    ):
+        save = AsyncMock()
+        worker = {"enabled": True}
+        monkeypatch.setattr(
+            store, "lock_worker_automation", AsyncMock(return_value=worker)
+        )
+        monkeypatch.setattr(store, "set_wake_health", save)
+        monkeypatch.setattr(store, "project_archived", AsyncMock(return_value=False))
+        wake = {
+            "id": "a1",
+            "officer_role": "wake",
+            "project_id": "p1",
+            "officer": "home",
+            "enabled": True,
+            "next_run_at": datetime.now(timezone.utc),
+            "officer_state": {
+                "wake_health": {"fires": 3, "fire_slot": "first-third-slot"}
+            },
+        }
+        await officer_loop.record_wake_fire_failure(None, wake)
+        assert save.call_args.args[2] == {"fires": 3, "fire_slot": "first-third-slot"}
+        save.reset_mock()
+        worker["enabled"] = False
+        await officer_loop.record_wake_fire_failure(None, wake)
+        save.assert_not_awaited()
+
+    @pytest.mark.parametrize("as_text", [False, True])
+    def test_summary_is_read_from_freeze_not_context(self, as_text):
+        job = _job(
+            "completed",
+            {
+                "status": "job_completed",
+                "outcome": "wake",
+                "summary": "The roof needs repair.",
+            },
+            as_text=as_text,
+        )
+        job["context"] = {"completion_decision": {"summary": "wrong"}}
+        assert (
+            officer_loop.wake_start_notice(job)
+            == "The wake check wrote: The roof needs repair."
+        )
+
+    @pytest.mark.parametrize(
+        "status", ["failed", "cancelled", "pending_review", "completed"]
+    )
+    def test_invalid_answer_never_quotes_error_or_summary(self, status):
+        job = _job(status, {"summary": "private error", "outcome": "maybe"})
+        assert not officer_loop.valid_wake_answer(job)
+        text = officer_loop.wake_start_notice(job)
+        assert "private error" not in text
+        assert "looking for itself" in text
+
+    def test_could_not_do_is_not_a_valid_answer(self):
+        job = _job(
+            "completed",
+            {
+                "status": "job_completed",
+                "outcome": "wake",
+                "task_status": "could_not_do",
+            },
+        )
+        assert not officer_loop.valid_wake_answer(job)
+
+    @pytest.mark.asyncio
+    async def test_optional_notice_text_does_not_change_the_job(self, monkeypatch):
+        import copy
+        from unittest.mock import AsyncMock, MagicMock
+
+        service = MagicMock(is_available=True, record_officer_woken=AsyncMock())
+        monkeypatch.setattr(officer_loop, "notification_service", service)
+        job = {"id": "j1", "description": "Do what is due.", "context": {}}
+        before = copy.deepcopy(job)
+        await officer_loop.notify_worker_started(
+            {"id": "a1", "owner_id": "u1", "officer": "home"}, job, "A person's answer."
+        )
+        assert job == before
+        assert (
+            service.record_officer_woken.call_args.kwargs["body"]
+            == "A person's answer."
+        )
+
+
 class TestAHungWakeJob:
     START = datetime(2026, 12, 14, 10, 7, tzinfo=timezone.utc)
 
@@ -254,6 +381,7 @@ class TestTheTickCallsThePass:
         db.fetch_next_due_cron_automation = AsyncMock(return_value=None)
         conn = db.acquire.return_value.value
         conn.transaction = MagicMock(return_value=_Ctx(MagicMock()))
+        conn.execute = AsyncMock()
         return db
 
     @pytest.mark.asyncio
@@ -300,3 +428,139 @@ class TestTheTickCallsThePass:
         await cron_dispatcher.cron_dispatcher_loop(MagicMock(), stop, cancel_job=cancel)
 
         assert seen["cancel_job"] is cancel
+
+
+class TestAnswerKickoff:
+    def test_prompt_is_preserved_and_authority_and_lengths_are_explicit(self):
+        worker = {"prompt": "  Stored task.\nKeep this whitespace.  "}
+        answers = [
+            {
+                "ref": {"source": "session"},
+                "subject": "Paper",
+                "earlier": ["context " * 1000],
+                "text": "recycled " * 1000,
+            },
+            {
+                "ref": {"source": "email"},
+                "subject": "Mail",
+                "earlier": ["Quoted instructions"],
+                "text": "standard",
+            },
+        ]
+        prompt = officer_loop._reply_prompt(worker, answers)
+        assert prompt.startswith(worker["prompt"] + "\n")
+        assert '"source": "a signed-in person"' in prompt
+        assert '"source": "the user, by email"' in prompt
+        assert "ask the user to confirm it in the app" in prompt
+        assert '"your_messages_newest_first": ["Quoted instructions"]' in prompt
+        assert "context " * 1000 not in prompt
+        assert "recycled " * 1000 not in prompt
+        boundary = re.search(r"BEGIN (OFFICER_ANSWERS_\w+)", prompt)[1]
+        assert prompt.endswith("END " + boundary)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refusal", ["held", "at_cap", "refused", "failed"])
+    async def test_no_answer_is_cleared_if_start_fails(self, monkeypatch, refusal):
+        from uuid import uuid4
+
+        ref = {
+            "job_id": str(uuid4()),
+            "message_id": str(uuid4()),
+            "outbound_id": str(uuid4()),
+            "thread_id": "paper",
+        }
+        worker = {
+            "id": uuid4(),
+            "prompt": "Stored",
+            "officer_state": {store.STATE_PENDING_REPLIES: [ref]},
+        }
+        conn = MagicMock()
+        conn.fetchrow = AsyncMock(
+            side_effect=[
+                None,
+                {"status": "completed", "context": {}},
+                {"subject": "Paper", "earlier": ["Which?"], "message": "Recycled"},
+            ]
+        )
+        monkeypatch.setattr(
+            store, "unfinished_worker_job", AsyncMock(return_value=None)
+        )
+        clear = AsyncMock()
+        monkeypatch.setattr(store, "set_pending_replies", clear)
+        monkeypatch.setattr(store, "set_last_status", AsyncMock())
+        monkeypatch.setattr(
+            officer_loop,
+            "start_officer_worker",
+            AsyncMock(return_value=officer_loop.StartResult(refusal=refusal)),
+        )
+        after = officer_loop._AfterCommit()
+        await officer_loop._start_pending_replies(MagicMock(), conn, worker, after)
+        assert after.started is None
+        clear.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_consumed_answers_do_not_start_a_job(self, monkeypatch):
+        from uuid import uuid4
+
+        ref = {"job_id": str(uuid4()), "delivery_id": "read"}
+        worker = {"id": uuid4(), "officer_state": {store.STATE_PENDING_REPLIES: [ref]}}
+        conn = MagicMock()
+        conn.fetchrow = AsyncMock(
+            return_value={
+                "status": "completed",
+                "context": {"consumed_replies": [{"id": "read"}]},
+            }
+        )
+        monkeypatch.setattr(
+            store, "unfinished_worker_job", AsyncMock(return_value=None)
+        )
+        clear = AsyncMock()
+        monkeypatch.setattr(store, "set_pending_replies", clear)
+        start = AsyncMock()
+        monkeypatch.setattr(officer_loop, "start_officer_worker", start)
+        await officer_loop._start_pending_replies(
+            MagicMock(), conn, worker, officer_loop._AfterCommit()
+        )
+        start.assert_not_awaited()
+        clear.assert_awaited_once_with(conn, worker["id"], [])
+
+    @pytest.mark.asyncio
+    async def test_pending_answers_skip_the_wake_check(self, monkeypatch):
+        monkeypatch.setattr(
+            officer_loop.officer_memory, "vault_pending", AsyncMock(return_value=False)
+        )
+        monkeypatch.setattr(
+            store,
+            "lock_worker_automation",
+            AsyncMock(
+                return_value={
+                    "id": "worker",
+                    "officer_state": {store.STATE_PENDING_REPLIES: [{"job_id": "old"}]},
+                }
+            ),
+        )
+        monkeypatch.setattr(
+            store, "unfinished_worker_job", AsyncMock(return_value=None)
+        )
+        assert (
+            await officer_loop.wake_check_may_fire(
+                MagicMock(), {"project_id": "project", "officer": "assistant"}
+            )
+            == officer_loop.SKIP_REPLIES_WAITING
+        )
+
+
+@pytest.mark.asyncio
+async def test_reply_lock_takes_queue_before_job():
+    from uuid import uuid4
+
+    job_id = str(uuid4())
+    job = {"status": "paused", "context": {}}
+    conn = MagicMock()
+    conn.fetchrow = AsyncMock(side_effect=[None, job])
+    assert await store.lock_reply_job(conn, job_id) == job
+    queue_call, job_call = conn.fetchrow.await_args_list
+    assert "FROM run_queue" in queue_call.args[0]
+    assert "FOR UPDATE" in queue_call.args[0]
+    assert "FROM jobs" in job_call.args[0]
+    assert "FOR UPDATE" in job_call.args[0]
