@@ -77,7 +77,8 @@
       "set_canvas": "Present in Canvas",
       "get_canvas": "Inspect Canvas",
       "clear_canvas": "Clear Canvas",
-      "create_job": "Schedule job",
+      "create_job": "Start job",
+      "schedule_job": "Plan job",
       "notify_user": "Message the user",
       "compose_images": "Compose images",
       "rename_file": "Rename file",
@@ -947,6 +948,42 @@
     "legacyHeld": "Checking an older workspace creation; completion evidence is unavailable."
   },
   "jobs": {
+    "startLater": {
+      "open": "Start later",
+      "submit": "Plan job",
+      "date": "Date",
+      "time": "Time",
+      "timezone": "Time zone",
+      "words": "Starts once: {{time}}",
+      "incomplete": "Choose a date and a time.",
+      "past": "This time has passed. Choose a later one.",
+      "planned": "Planned: {{time}}"
+    },
+    "upcoming": {
+      "title": "Upcoming",
+      "starting": "starting now",
+      "failed": "Did not start.",
+      "delayed": "Not started yet; SRW tries again.",
+      "by": "Planned by {{name}}",
+      "byYou": "Planned by you",
+      "inSession": "in a session",
+      "inJob": "in a job",
+      "change": "Change",
+      "changeTitle": "Change planned job",
+      "planAgain": "Plan again",
+      "clear": "Clear away",
+      "cancel": "Cancel planned job",
+      "cancelTitle": "Cancel this planned job?",
+      "cancelHint": "It will not start.",
+      "keep": "Keep it",
+      "showAll": "Show all {{count}}",
+      "showFewer": "Show fewer",
+      "refused": {
+        "already_started": "It has already started. You find it in the list of jobs.",
+        "starting_now": "It is starting right now.",
+        "cancelled": "Somebody has already cancelled it."
+      }
+    },
     "liveSessions": {
       "title": "Live sessions",
       "to": "to",
@@ -1897,6 +1934,11 @@
     "dismiss": "Dismiss"
   },
   "settings": {
+    "timezone": {
+      "title": "Time zone",
+      "desc": "For the times you name, for example when a job should start later, and for the date your agents see.",
+      "label": "Your time zone"
+    },
     "title": "Settings",
     "nav": {
       "groupSettings": "Settings",
@@ -7082,6 +7124,7 @@
       "session_wake": "Session",
       "loop_event": "Loop",
       "automation_disabled": "Automation",
+      "scheduled_job": "Planned job",
       "user_registered": "New user",
       "chat_executors_unavailable": "Chat down",
       "session_permission": "Permission",
@@ -7116,6 +7159,7 @@
       "openSession": "Open session",
       "openProject": "Open project",
       "openAutomations": "Open automations",
+      "openJobs": "Open jobs",
       "openAdminUsers": "Open users",
       "openAdminCapacity": "Open capacity"
     },
@@ -7127,6 +7171,7 @@
       "value": "…"
     },
     "source": {
+      "scheduled_job": "Planned job",
       "job": "Job",
       "sudo_request": "Sudo request",
       "thread": "Session",

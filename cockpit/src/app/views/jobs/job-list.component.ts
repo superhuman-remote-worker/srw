@@ -60,6 +60,7 @@ import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
 import {jobRunsInVm, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {MultiSelectOption} from '../../ui/multi-select';
+import {UpcomingJobsComponent} from './upcoming-jobs.component';
 import {JobFilterBarComponent} from './job-filter-bar.component';
 import {JobFilterPanelComponent} from './job-filter-panel.component';
 import {JobListFooterComponent} from './job-list-footer.component';
@@ -148,6 +149,7 @@ export type {JobCloudAction};
     JobDetailPanelComponent,
     VMCreationWaitComponent,
     AppInlineEditableTextComponent,
+    UpcomingJobsComponent,
   ],
   template: `
     <div class="job-list-container">
@@ -203,6 +205,8 @@ export type {JobCloudAction};
           </app-button>
         </div>
       </div>
+
+      <app-upcoming-jobs [roles]="projectRoles()" (started)="refresh()" />
 
       <div class="filter-row">
         <app-job-filter-bar
@@ -1325,7 +1329,7 @@ export class JobListComponent implements OnInit, OnDestroy {
 
   readonly projectOptions = signal<MultiSelectOption[]>([]);
   /** The caller's role in each loaded project, for `canChange`. */
-  private readonly projectRoles = signal<ReadonlyMap<string, ProjectMemberRole>>(new Map());
+  protected readonly projectRoles = signal<ReadonlyMap<string, ProjectMemberRole>>(new Map());
 
   /** Live-refresh state (§7.5). */
   readonly livePaused = signal(false);

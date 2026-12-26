@@ -25,6 +25,11 @@ import {LatestLoad, PendingLoad, settleBeforeCreate} from '../agent-settings/set
 import {PRIORITY_LEVELS, resolveEffectiveModels} from '../agent-settings/agent-settings.types';
 import {ModelService} from '../../core/services/model.service';
 import {TranslocoPipe} from '@jsverse/transloco';
+import {StartTime} from '../../core/models/scheduled-job.model';
+import {ScheduledJobsService} from '../../core/services/scheduled-jobs.service';
+import {SettingsService} from '../../core/services/settings.service';
+import {nextFullHour} from '../../core/util/zoned-time';
+import {StartTimeFieldsComponent, startTimeProblem} from '../jobs/start-time-fields.component';
 import {AppButtonComponent} from '../../ui/button';
 import {AppIconButtonComponent} from '../../ui/icon-button';
 import {AppIconComponent} from '../../ui/icon';
@@ -41,6 +46,7 @@ import {ViewportService} from '../../core/services/viewport.service';
     ProjectNamePipe,
     SidebarToggleComponent, AgentSettingsComponent, WorkspacePickerComponent, ExpertPickerComponent,
     TranslocoPipe,
+    StartTimeFieldsComponent,
     AppButtonComponent,
     AppIconButtonComponent,
     AppIconComponent,
@@ -171,6 +177,17 @@ import {ViewportService} from '../../core/services/viewport.service';
                   </div>
                 }
 
+                @if (startLater(); as start) {
+                  <div class="start-later" id="job-start-later">
+                    <app-start-time-fields
+                      idPrefix="job-start"
+                      [start]="start"
+                      (startChange)="startLater.set($event)"
+                      [disabled]="isSubmitting()"
+                    />
+                  </div>
+                }
+
                 <div class="composer-bar">
                   <button
                     type="button"
@@ -185,7 +202,6 @@ import {ViewportService} from '../../core/services/viewport.service';
                     <span class="ctrl-label">{{ 'jobs.create.attach' | transloco }}</span>
                   </button>
                   <span class="composer-hint">{{ 'jobs.create.attachHint' | transloco }}</span>
-                  <span class="spacer"></span>
                   <app-button
                     type="button"
                     variant="ghost"
@@ -196,6 +212,19 @@ import {ViewportService} from '../../core/services/viewport.service';
                   >
                     {{ 'jobs.create.reset' | transloco }}
                   </app-button>
+                  <button
+                    type="button"
+                    class="ctrl"
+                    data-testid="job-start-later"
+                    [class.on]="startLater()"
+                    [disabled]="isSubmitting()"
+                    [attr.aria-pressed]="startLater() !== null"
+                    aria-controls="job-start-later"
+                    (click)="toggleStartLater()"
+                  >
+                    <app-icon size="sm" class="ctrl-icon">schedule</app-icon>
+                    <span>{{ 'jobs.startLater.open' | transloco }}</span>
+                  </button>
                   <!-- Not disabled while the settings check (tool preview, Expert
                        detail, connector list) loads: a click then waits for it in
                        onSubmit. Disabling here lost the click (zoneless change
@@ -212,6 +241,8 @@ import {ViewportService} from '../../core/services/viewport.service';
                       {{ 'jobs.create.uploading' | transloco }}
                     } @else if (isSubmitting()) {
                       {{ 'jobs.create.creating' | transloco }}
+                    } @else if (startLater()) {
+                      {{ 'jobs.startLater.submit' | transloco }}
                     } @else {
                       {{ 'jobs.create.submit' | transloco }}
                     }
@@ -818,8 +849,10 @@ import {ViewportService} from '../../core/services/viewport.service';
         background: var(--panel-bg);
       }
 
-      .composer-bar .spacer {
-        flex: 1;
+      .start-later {
+        padding: 12px;
+        border-top: 1px solid var(--border-color, var(--surface-1));
+        background: var(--panel-bg);
       }
 
       .composer-hint {
@@ -828,6 +861,7 @@ import {ViewportService} from '../../core/services/viewport.service';
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+        flex: 1 1 0;
         min-width: 0;
       }
 
@@ -857,6 +891,11 @@ import {ViewportService} from '../../core/services/viewport.service';
       .ctrl:focus-visible {
         outline: none;
         box-shadow: 0 0 0 3px var(--ring);
+      }
+
+      .ctrl.on {
+        color: var(--accent-color);
+        background: color-mix(in srgb, var(--accent-color) 14%, transparent);
       }
 
       .ctrl:disabled {
@@ -1140,6 +1179,10 @@ import {ViewportService} from '../../core/services/viewport.service';
         app-button.composer-reset {
           display: none;
         }
+
+        .ctrl:first-child {
+          margin-right: auto;
+        }
       }
 
       /* Narrow panel responsive overrides */
@@ -1178,6 +1221,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   readonly fileService = inject(FileHandlingService);
   readonly artifacts = inject(JobArtifactService);
   private readonly injector = inject(Injector);
+  private readonly scheduled = inject(ScheduledJobsService);
+  private readonly settingsService = inject(SettingsService);
   private readonly viewport = inject(ViewportService);
 
   @ViewChild('fileInput') fileInput!: ElementRef<HTMLInputElement>;
@@ -1331,6 +1376,15 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
 
   private uploadId: string | null = null;
   formData: JobCreateRequest = { description: '' };
+
+  /** When the job starts; null = as soon as it is created. */
+  readonly startLater = signal<StartTime | null>(null);
+
+  /** Opens on the next full hour of the person's own zone, or closes again. */
+  toggleStartLater(): void {
+    const timezone = this.settingsService.timezone();
+    this.startLater.set(this.startLater() ? null : {start_at: nextFullHour(timezone), timezone});
+  }
 
   ngAfterViewInit(): void {
     // The page has one thing to type into. On a phone, focusing it would open
@@ -1802,6 +1856,12 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
       !this.formData.description.trim() || this.isSubmitting() || this.isUploading() ||
       this.datasourceLoadError() || !this.vmSizingValid()
     ) return;
+    const start = this.startLater();
+    const wrongStart = start ? startTimeProblem(start) : null;
+    if (wrongStart) {
+      this.errorMessage.set(this.errors.translate(null, wrongStart));
+      return;
+    }
     // Before any await: the button shows its loading state at once, and a
     // second click (or Enter) is refused instead of creating a second job.
     this.isSubmitting.set(true);
@@ -1824,7 +1884,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
 
       const request = this.buildRequest();
       sent = true;
-      this.sendCreate(request);
+      if (start) this.sendPlan(request, start);
+      else this.sendCreate(request);
     } finally {
       if (!sent) this.isSubmitting.set(false);
     }
@@ -1833,15 +1894,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   private sendCreate(request: JobCreateRequest): void {
     this.api.createJob(request).subscribe({
       // Back to the list, where the new job is the first row (ApiService
-      // has already said "Job created"). The sent text is cleared first:
-      // JobArtifactService outlives this page and would put it back into the
-      // next New Job form.
-      next: () => {
-        this.isSubmitting.set(false);
-        this.formData = { description: '' };
-        this.artifacts.reset();
-        void this.router.navigate(['/jobs']);
-      },
+      // has already said "Job created").
+      next: () => this.leaveAfterCreate(),
       // The form stays mounted with every selection intact, and shows what the
       // server actually objected to — `err.message` would be Angular's
       // "Http failure response for /api/jobs: 400 Bad Request", which tells the
@@ -1851,6 +1905,26 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
         this.errorMessage.set(this.errors.translate(err, 'errors.jobs.createFailed'));
       },
     });
+  }
+
+  /** The same request, stored until its time. It then stands under "Upcoming". */
+  private sendPlan(request: JobCreateRequest, start: StartTime): void {
+    this.scheduled.plan(request, start).subscribe({
+      next: () => this.leaveAfterCreate(),
+      error: (err) => {
+        this.isSubmitting.set(false);
+        this.errorMessage.set(this.errors.translate(err, 'errors.jobs.createFailed'));
+      },
+    });
+  }
+
+  /** The sent text is cleared first: JobArtifactService outlives this page and
+   *  would put it back into the next New Job form. */
+  private leaveAfterCreate(): void {
+    this.isSubmitting.set(false);
+    this.formData = { description: '' };
+    this.artifacts.reset();
+    void this.router.navigate(['/jobs']);
   }
 
   /**
@@ -1997,6 +2071,7 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
     this.expertSelectionTouched = false;
     this.expertDetail.set(null);
     this.selectedPriority.set(5);
+    this.startLater.set(null);
     this.workspaceChoice.set({kind: 'default'});
     this.networkTier.set(null);
     this.picker?.reset();

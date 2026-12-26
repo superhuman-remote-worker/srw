@@ -46,6 +46,7 @@ const CATEGORY_ICON: Record<string, string> = {
   session_wake: 'smart_toy',
   loop_event: 'all_inclusive',
   automation_disabled: 'schedule',
+  scheduled_job: 'event_busy',
   user_registered: 'person_add',
   session_permission: 'key',
   sudo_request: 'admin_panel_settings',

@@ -16,6 +16,7 @@ import { UserService } from '../../core/services/user.service';
 import { ViewModeService } from '../../core/services/view-mode.service';
 import { ApiService } from '../../core/services/api.service';
 import { SettingsService } from '../../core/services/settings.service';
+import { browserTimezone, timezoneChoices } from '../../core/util/zoned-time';
 import { chatModelLabel, listedChatModelIds, ModelService } from '../../core/services/model.service';
 import { CapabilitiesService } from '../../core/services/capabilities.service';
 import { normalizePermissionMode } from '../../core/models/permission-mode';
@@ -228,6 +229,21 @@ const EXPIRY_OPTIONS = [
                   <app-select [value]="i18n.activeLang()" (changed)="onLanguageChange($any($event))">
                     <option value="en">English</option>
                     <option value="de-DE">Deutsch</option>
+                  </app-select>
+                </app-form-field>
+              </div>
+            </section>
+
+            <!-- Time zone -->
+            <section class="settings-section" data-testid="settings-timezone">
+              <h2 class="section-title">{{ 'settings.timezone.title' | transloco }}</h2>
+              <p class="section-desc">{{ 'settings.timezone.desc' | transloco }}</p>
+              <div class="form-block">
+                <app-form-field [label]="'settings.timezone.label' | transloco" forId="settings-timezone">
+                  <app-select inputId="settings-timezone" [value]="settingsService.timezone()" (changed)="onTimezoneChange($any($event))">
+                    @for (zone of timezones(); track zone) {
+                      <option [value]="zone">{{ zone }}</option>
+                    }
                   </app-select>
                 </app-form-field>
               </div>
@@ -3198,6 +3214,14 @@ export class SettingsComponent implements OnInit, OnDestroy {
 
   onLanguageChange(lang: SupportedLang): void {
     this.i18n.setLanguage(lang).subscribe();
+  }
+
+  readonly timezones = computed(() => timezoneChoices([this.settingsService.timezone(), browserTimezone()]));
+
+  onTimezoneChange(timezone: string): void {
+    this.settingsService.updatePreferences({timezone}).subscribe({
+      error: (err) => this.toast.danger(this.preferenceSaveError(err)),
+    });
   }
 
   // ── New chat screen (account) ──────────────────────────────────

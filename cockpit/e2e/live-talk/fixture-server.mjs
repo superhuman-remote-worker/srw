@@ -284,6 +284,8 @@ async function answerApi(req, res, method, pathname, query) {
       return json(res, 200, PROJECT);
 
     // ---- the talk's job ----
+    case '/api/scheduled-jobs':
+      return json(res, 200, {scheduled_jobs: [], has_more: false});
     case '/api/jobs':
       return json(res, 200, {jobs: [JOB], total: 1, counts: {}});
     case `/api/jobs/${JOB_ID}`:
@@ -328,7 +330,7 @@ async function answerApi(req, res, method, pathname, query) {
         },
       });
     case '/api/settings/preferences':
-      return json(res, 200, {});
+      return json(res, 200, {timezone: 'Europe/Berlin'});
     case '/api/users':
       return json(res, 200, [{id: USER_ID, display_name: 'Ada Fixture', avatar_color: '#9c2832'}]);
     case '/api/users/me/capabilities':

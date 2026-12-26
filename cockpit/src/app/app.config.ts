@@ -50,7 +50,7 @@ export function authBootstrap(
     // loadState 'failed' and the shell shows a Retry / Log out card.
     if (await userService.loadCurrentUser()) {
       userService.loadUsers();
-      settings.loadPreferences();
+      settings.loadPreferences({fillTimezone: true});
     }
     await languageLoaded;
   };

@@ -10,6 +10,8 @@ import { ApiService } from '../../core/services/api.service';
 import { CapabilitiesService } from '../../core/services/capabilities.service';
 import { ErrorMessageService } from '../../core/services/error-message.service';
 import { ModelService } from '../../core/services/model.service';
+import { ScheduledJobsService } from '../../core/services/scheduled-jobs.service';
+import { SettingsService } from '../../core/services/settings.service';
 import { SessionListService } from '../../core/services/session-list.service';
 import { UserService } from '../../core/services/user.service';
 import { JobArtifactService } from '../../core/services/job-artifact.service';
@@ -282,6 +284,8 @@ describe('JobCreateComponent project picker', () => {
         {provide: UserService, useValue: {currentUserId: signal('user-1'), currentUser: signal(null)}},
         {provide: SessionListService, useValue: {readOwn: () => of(sessions)}},
         {provide: ErrorMessageService, useValue: errors},
+        {provide: ScheduledJobsService, useValue: {plan: vi.fn()}},
+        {provide: SettingsService, useValue: {timezone: () => 'Europe/Berlin'}},
         {provide: ModelService, useValue: models},
         {provide: ViewportService, useValue: {isMobile: signal(false)}},
         {
@@ -466,6 +470,49 @@ describe('JobCreateComponent project picker', () => {
     await component.onSubmit();
 
     expect(api.createJob).not.toHaveBeenCalled();
+  });
+
+  describe('starting later', () => {
+    function planned(plan = vi.fn().mockReturnValue(of({start_local: '2099-01-15T15:00:00'}))) {
+      const made = setup(null);
+      const {component} = made;
+      TestBed.inject(ScheduledJobsService).plan = plan;
+      component.formData.description = 'Check the build';
+      return {...made, plan};
+    }
+
+    it("offers the next full hour in the person's zone, and goes back to now", () => {
+      const {component} = planned();
+      component.toggleStartLater();
+      expect(component.startLater()?.timezone).toBe('Europe/Berlin');
+      expect(component.startLater()?.start_at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:00$/);
+      component.toggleStartLater();
+      expect(component.startLater()).toBeNull();
+    });
+
+    it('stores the same request instead of creating the job', async () => {
+      const {component, api, plan, router} = planned();
+      component.startLater.set({start_at: '2099-01-15T15:00', timezone: 'Europe/Berlin'});
+      const request = component.buildRequest();
+      await component.onSubmit();
+      expect(api.createJob).not.toHaveBeenCalled();
+      expect(plan).toHaveBeenCalledWith(request, {start_at: '2099-01-15T15:00', timezone: 'Europe/Berlin'});
+      expect(router.navigate).toHaveBeenCalledWith(['/jobs']);
+      expect(component.formData.description).toBe('');
+    });
+
+    it('keeps the form when the time has passed or the server refuses', async () => {
+      const {component, plan} = planned(vi.fn().mockReturnValue(throwError(() => new Error('x'))));
+      component.startLater.set({start_at: '2020-01-15T15:00', timezone: 'Europe/Berlin'});
+      await component.onSubmit();
+      expect(plan).not.toHaveBeenCalled();
+      expect(component.errorMessage()).toBe('jobs.startLater.past');
+      component.startLater.set({start_at: '2099-01-15T15:00', timezone: 'Europe/Berlin'});
+      await component.onSubmit();
+      expect(component.errorMessage()).toBe('errors.jobs.createFailed');
+      expect(component.isSubmitting()).toBe(false);
+      expect(component.formData.description).toBe('Check the build');
+    });
   });
 
   describe('after the job is created', () => {
