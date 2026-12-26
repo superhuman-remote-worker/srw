@@ -15,8 +15,15 @@ from uuid import UUID, uuid4, uuid5
 from kubernetes.client import ApiClient
 from kubernetes.client.exceptions import ApiException
 
-from shared.vm_creation_retry import canonical_request_digest
-from shared.vm_creation_unused_grant import NOT_ATTEMPTED_REASONS
+from shared.vm_creation_retry import (
+    DISK_REFUSALS,
+    canonical_request_digest,
+)
+from shared.vm_creation_unused_grant import (
+    NOT_ATTEMPTED_REASONS,
+    RETRYABLE_NOT_ATTEMPTED_REASON,
+)
+from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.vm_creation_issuance import (
     canonical_configuration_digest,
     CREATION_INTENT_ANNOTATION,
@@ -68,6 +75,7 @@ _SAFE_CREATION_REASON_CODES = frozenset(
         "creation_carrier_deleting",
         "creation_carrier_changed",
         "retained_disk_changed",
+        DISK_UNUSABLE,
         "workspace_recovery_held",
         "workspace_attachment_unproven",
         "creation_observed_object_missing",
@@ -101,6 +109,7 @@ _SAFE_CREATION_STAGES = frozenset(
         "protocol",
         "inspect",
         "carrier_read",
+        "lost_volume",
         "prior_effects",
         "source_release",
         "effect_observation",
@@ -210,6 +219,19 @@ _SAFE_CREATION_LOCATIONS = {
 def _mark_creation_stage(stage):
     _CREATION_DIAGNOSTIC_STAGE.set(
         stage if stage in _SAFE_CREATION_STAGES else "unknown"
+    )
+
+
+def _needs_another_step(latest):
+    """Whether the creation goes on with a new effect after its latest one.
+
+    One that was sent is only observed, and a VM that is there is the last one.
+    """
+    if latest is None or latest["state"] == "rejected":
+        return True
+    return (
+        latest["state"] == "observed"
+        and latest["carrier_intent"]["effect_kind"] != "vm"
     )
 
 
@@ -497,17 +519,45 @@ class CreationActuator:
             raise CreationUnproven("creation_carrier_changed")
         return result
 
+    @staticmethod
+    def disk_name(row):
+        binding = row["request"].get("workspace_storage")
+        return (
+            storage_name(binding)
+            if binding
+            else "agent-vm-" + row["job_id"] + "-rootdisk"
+        )
+
+    async def refuse_lost_volume(self, row):
+        """No VM starts on a disk whose volume is gone; an operator may bring it back.
+
+        Before anything else of a step is looked at. ``disk()`` asks the same
+        again, up to the moment when the step is written.
+        """
+        from vm_controller.controller import _rootdisk_is_lost
+
+        pvc = await self.read("pvc", self.disk_name(row))
+        if _rootdisk_is_lost(pvc) and row["expected_pvc_uid"] in (
+            None,
+            pvc["metadata"]["uid"],
+        ):
+            raise CreationUnproven(DISK_UNUSABLE)
+
     async def disk(self, row, *, expected=None, require_attachment=True):
+        """The disk of this creation, if it is still the right one.
+
+        ``expected``: the disk is only looked at, and was recorded as this one if
+        it says so. Without it something is about to be written, and the volume
+        must be there.
+        """
+        from vm_controller.controller import _rootdisk_is_lost
+
         request = row["request"]
         binding = request.get("workspace_storage")
         from shared.vm_creation_lineage import disk_owner
 
         owner = disk_owner(request)
-        name = (
-            storage_name(binding)
-            if binding
-            else "agent-vm-" + row["job_id"] + "-rootdisk"
-        )
+        name = self.disk_name(row)
         dv, pvc = await self.read("rootdisk", name), await self.read("pvc", name)
         for obj in (dv, pvc):
             if obj is None:
@@ -519,12 +569,15 @@ class CreationActuator:
                 or str(UUID(metadata.get("uid", ""))) != metadata.get("uid")
             ):
                 raise CreationUnproven("retained_disk_changed")
+        lost = pvc is not None and _rootdisk_is_lost(pvc)
+        failed = dv is not None and dv.get("status", {}).get("phase") == "Failed"
         if dv is not None:
             meta = dv.get("metadata", {})
             labels = meta.get("labels", {})
             if (
                 meta.get("deletionTimestamp")
-                or dv.get("status", {}).get("phase") == "Failed"
+                or failed
+                and not lost
                 or labels.get("srw.io/owner-kind") != row.get("owner_kind", "job")
                 or labels.get("srw.io/owner-id") != owner
             ):
@@ -550,6 +603,14 @@ class CreationActuator:
                 for ref in meta.get("ownerReferences", [])
             ):
                 raise CreationUnproven("retained_disk_changed")
+            # CDI makes the DataVolume of a clone ``Failed`` when its volume is
+            # gone. A cancel makes no VM and needs no volume.
+            if (
+                lost
+                and row["state"] != "cancel_requested"
+                and (failed or expected is None)
+            ):
+                raise CreationUnproven(DISK_UNUSABLE)
             if self.controller._pvc_is_recovery_pinned(
                 await self.controller._active_recovery_pins(), meta["uid"]
             ):
@@ -598,7 +659,7 @@ class CreationActuator:
             ),
             None,
         )
-        _, dv, pvc = await self.disk(row, expected=disk_evidence)
+        _, dv, pvc = await self.disk(row, expected=disk_evidence or {})
         obj = dv if kind == "rootdisk" else await self.read(kind, values["object_name"])
         if obj is None or (kind == "rootdisk" and pvc is None):
             return None
@@ -937,7 +998,9 @@ class CreationActuator:
             return {
                 **base,
                 "status": "creation_attention",
-                "reason": "creation_evidence_unproven",
+                "reason": code
+                if code in DISK_REFUSALS
+                else "creation_evidence_unproven",
             }
         except Exception:
             # No API response or credential material is returned or logged.
@@ -1013,6 +1076,9 @@ class CreationActuator:
             latest = effects[-1] if effects else None
             if not vm_effect_marked:
                 vm_effect_marked = _creation_vm_effect_marker("create", latest)
+            if row["state"] == "reconciling" and _needs_another_step(latest):
+                _mark_creation_stage("lost_volume")
+                await self.refuse_lost_volume(row)
             lease = None
             if row.get("creation_carrier_uid"):
                 _mark_creation_stage("carrier_read")
@@ -1087,6 +1153,10 @@ class CreationActuator:
             # Already-issued VM observation/adoption returned above. All paths
             # below would grant a fresh effect and require authoritative absence.
             _mark_creation_stage("prepublish_absence")
+            vm_name = "agent-vm-" + row["job_id"]
+            full = {**pending, "reason": "capacity_wait"}
+            if await self.controller._previous_vm_wait(vm_name):
+                return {**full, "waits_for_vm": vm_name}
             await self.require_vm_absent(row)
             _mark_creation_stage("configuration")
             resolved = resolve_creation_configuration(self.controller, request)
@@ -1095,8 +1165,8 @@ class CreationActuator:
             ] or not _resolved_configuration_matches_frozen(resolved, row):
                 raise CreationUnproven("creation_configuration_changed")
             _mark_creation_stage("capacity")
-            if await self.controller._capacity_wait("agent-vm-" + row["job_id"]):
-                return {**pending, "reason": "capacity_wait"}
+            if wait := await self.controller._capacity_wait(vm_name):
+                return {**full, "waits_for_vm": wait.get("waits_for_vm")}
             from shared.vm_creation_attachment import attachment_effect_kinds
             from vm_controller.creation_attachment import CreationAttachment
 
@@ -1304,8 +1374,17 @@ class CreationActuator:
                     type(exc) is not CreationUnproven
                     or len(exc.args) != 1
                     or type(exc.args[0]) is not str
-                    or exc.args[0] not in NOT_ATTEMPTED_REASONS
                 ):
+                    raise
+                # PostgreSQL has a closed list of reasons for a grant that was
+                # not used. Only this one is tried again, and the next try names
+                # the lost volume.
+                reason = (
+                    RETRYABLE_NOT_ATTEMPTED_REASON
+                    if exc.args[0] == DISK_UNUSABLE
+                    else exc.args[0]
+                )
+                if reason not in NOT_ATTEMPTED_REASONS:
                     raise
                 receipt = grant.get("issuer_receipt")
                 if type(receipt) is not str:
@@ -1317,7 +1396,7 @@ class CreationActuator:
                         effect_nonce=values["effect_nonce"],
                         carrier=carrier,
                         issuer_receipt=receipt,
-                        reason=exc.args[0],
+                        reason=reason,
                     )
                 except Exception:
                     return pending

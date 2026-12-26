@@ -13,6 +13,8 @@ import {SessionListService} from '../../core/services/session-list.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {AppToastService} from '../../ui/toast';
 import {environment} from '../../core/environment';
+import en from '../../../assets/i18n/en.json';
+import de from '../../../assets/i18n/de-DE.json';
 import type {Thread} from '../../core/models/api.model';
 
 function thread(overrides: Partial<Thread> = {}): Thread {
@@ -25,8 +27,15 @@ function thread(overrides: Partial<Thread> = {}): Thread {
  * thread; none of them needs the rendered menu.
  */
 function create(
-  opts: {url?: string; connectedThreadId?: string | null; personalMemory?: boolean} = {},
+  opts: {
+    url?: string;
+    connectedThreadId?: string | null;
+    personalMemory?: boolean;
+    catalog?: unknown;
+  } = {},
 ) {
+  const translate = (key: string) =>
+    opts.catalog ? (key.split('.').reduce((at: any, part) => at?.[part], opts.catalog) ?? key) : key;
   const http = {
     delete: vi.fn((_url: string): unknown => of({status: 'ended'})),
     post: vi.fn((_url: string, _body: unknown): unknown => of({})),
@@ -56,8 +65,10 @@ function create(
       {provide: PersistentChatService, useValue: chat},
       {provide: SessionListService, useValue: sessions},
       {provide: AppToastService, useValue: toast},
-      {provide: ErrorMessageService, useValue: {translate: (_e: unknown, key: string) => key}},
-      {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+      opts.catalog
+        ? {provide: ErrorMessageService, useFactory: () => new ErrorMessageService(), deps: []}
+        : {provide: ErrorMessageService, useValue: {translate: (_e: unknown, key: string) => key}},
+      {provide: TranslocoService, useValue: {translate}},
       {
         provide: CapabilitiesService,
         useValue: {personalMemoryAvailable: signal(opts.personalMemory ?? false)},
@@ -146,6 +157,25 @@ describe('RailSessionMenuComponent', () => {
       expect(component.forceMessageKey()).toBe('sessions.confirmEndStatelessBusy');
     });
 
+    it('asks about the lost storage when only a message waits for it', async () => {
+      const refusal = () => throwError(() => ({
+        status: 409,
+        error: {detail: {code: 'stateless_end_busy', queue_state: 'queued', pending_input: true}},
+      }));
+      const {component, http} = create();
+      const gone = thread({container_lifecycle: {state: 'waking', reason_code: 'volume_replaced'}});
+      http.delete.mockReturnValueOnce(refusal());
+      component.target.set(gone);
+      await component.end();
+      expect(component.forceMessageKey()).toBe('sessions.confirmStorageReplaced');
+
+      http.delete.mockReturnValueOnce(refusal());
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(component.pendingForce()?.action).toBe('delete');
+      expect(component.forceMessageKey()).toBe('sessions.confirmStorageReplaced');
+    });
+
     it('names the files that are not uploaded, then the ones a forced End lost', async () => {
       const {component, http, toast} = create();
       const folders = [{folder: 'docs', count: 1, files: ['a.txt']}];
@@ -164,6 +194,20 @@ describe('RailSessionMenuComponent', () => {
       expect(toast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
     });
 
+    it('says where files are that an End put aside, and not after a Delete', async () => {
+      const {component, http, toast} = create();
+      const lost_uploads = [{folder: 'docs', count: 1, files: ['a.txt'], kept_in: '~/unsent-cloud-files/docs-1'}];
+      http.delete.mockReturnValueOnce(of({status: 'ended', lost_uploads}));
+      component.target.set(thread());
+      await component.end();
+      expect(toast.warning).toHaveBeenLastCalledWith('sessions.uploads.lost. sessions.uploads.keptIn', {duration: 0});
+
+      http.delete.mockReturnValueOnce(of({status: 'deleted', lost_uploads}));
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(toast.warning).toHaveBeenLastCalledWith('sessions.uploads.lost', {duration: 0});
+    });
+
     it('reports the retirement fence as retryable, not as a failure', async () => {
       const {component, http, toast} = create();
       http.delete.mockReturnValueOnce(throwError(() => ({status: 503})));
@@ -172,9 +216,42 @@ describe('RailSessionMenuComponent', () => {
       expect(toast.warning).toHaveBeenCalledWith('nav.sessionMenu.endRetryable');
       expect(toast.danger).not.toHaveBeenCalled();
     });
+
+    it.each([null, 't1'])('says why an End has not begun (open session: %s)', async (connectedThreadId) => {
+      const message = 'The session was not ended: it could not be checked whose disk its VM runs on.';
+      const refusal = {status: 503, error: {detail: {code: 'vm_check_failed', message}}};
+      const {component, http, chat, toast} = create({connectedThreadId});
+      http.delete.mockReturnValueOnce(throwError(() => refusal));
+      chat.endSession.mockRejectedValue(refusal);
+      component.target.set(thread());
+      await component.end();
+      expect(toast.warning).toHaveBeenCalledExactlyOnceWith(message);
+      expect(toast.danger).not.toHaveBeenCalled();
+    });
+
+    it('says that the files of the VM were not saved', async () => {
+      const {component, http, toast} = create();
+      http.delete.mockReturnValueOnce(of({status: 'ended', vm_files_not_saved: 'no_snapshot_store'}));
+      component.target.set(thread());
+      await component.end();
+      expect(toast.warning).toHaveBeenCalledExactlyOnceWith('sessions.vmFilesNotSaved');
+    });
   });
 
   describe('Delete', () => {
+    it('says why a Delete has not begun, and not that the session is shutting down', async () => {
+      const message = 'The session was not deleted: it could not be checked whether its VM and its disk are gone.';
+      const {component, http, toast} = create();
+      http.delete.mockReturnValueOnce(
+        throwError(() => ({status: 503, error: {detail: {code: 'vm_check_failed', message}}})),
+      );
+      component.target.set(thread());
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(toast.warning).toHaveBeenCalledExactlyOnceWith(message);
+      expect(toast.danger).not.toHaveBeenCalled();
+    });
+
     it('deletes only after the confirmation', async () => {
       const {component, http, sessions} = create();
       component.target.set(thread());
@@ -211,6 +288,7 @@ describe('RailSessionMenuComponent', () => {
       component.requestDelete();
       await component.confirmDelete();
       expect(component.pendingForce()?.action).toBe('delete');
+      expect(component.pendingForce()?.more).toEqual([]);
       expect(sessions.removeLocal).not.toHaveBeenCalled();
 
       await component.confirmForce();
@@ -218,6 +296,59 @@ describe('RailSessionMenuComponent', () => {
         `${environment.apiUrl}/persistent/threads/t1?permanent=true&force=true`,
       );
       expect(sessions.removeLocal).toHaveBeenCalledWith('t1');
+    });
+
+    it('names the files that the forced Delete of a busy session removes', async () => {
+      const {component, http} = create();
+      const folders = [{folder: 'team', count: 1, files: ['c.txt'], waits: true}];
+      http.delete.mockReturnValueOnce(
+        throwError(() => ({status: 409, error: {detail: {code: 'stateless_end_busy', folders}}})),
+      );
+      component.target.set(thread());
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
+      expect(component.pendingForce()?.more).toEqual(['sessions.uploads.later', 'sessions.confirmDeleteKeep']);
+    });
+
+    it("asks before a Delete that leaves an Officer's jobs running", async () => {
+      const {component, http, sessions} = create();
+      http.delete.mockReturnValueOnce(of({status: 'in_flight', in_flight_jobs: [{job_id: 'j-1'}]}));
+      component.target.set(thread());
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(component.forceMessageKey()).toBeNull();
+      expect(component.pendingForce()?.more).toEqual([
+        'officerCard.decommission.inFlightWarning',
+        'sessions.confirmDeleteAnyway',
+      ]);
+      expect(sessions.removeLocal).not.toHaveBeenCalled();
+    });
+
+    it('asks for files that were put aside in a question of their own', async () => {
+      const {component, http, sessions} = create();
+      const folders = [{folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'}];
+      http.delete.mockReturnValueOnce(
+        throwError(() => ({status: 409, error: {detail: {code: 'cloud_uploads_pending', folders, stopped: true}}})),
+      );
+      component.target.set(thread());
+      component.requestDelete();
+      sessions.refresh.mockClear();
+      await component.confirmDelete();
+      expect(component.forceMessageKey()).toBeNull();
+      expect(component.pendingForce()?.more).toEqual([
+        'sessions.confirmDeleteStopped',
+        'sessions.confirmDeletePutAside',
+        'sessions.confirmDeleteKeepStopped',
+        'sessions.confirmDeleteAnyway',
+      ]);
+      // The Delete has stopped the session: the rail shows it as ended.
+      expect(sessions.refresh).toHaveBeenCalledOnce();
+
+      await component.confirmForce();
+      expect(http.delete).toHaveBeenLastCalledWith(
+        `${environment.apiUrl}/persistent/threads/t1?permanent=true&force=true`,
+      );
     });
 
     it('keeps the row when the delete fails', async () => {
@@ -261,6 +392,23 @@ describe('RailSessionMenuComponent', () => {
       component.target.set(thread({status: 'ended'}));
       await component.resume();
       expect(toast.danger).toHaveBeenCalledWith('errors.sessions.resumeFailed');
+      expect(router.navigate).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['en', en, 'the disk of its VM is still being deleted'],
+      ['de-DE', de, 'Die Festplatte ihrer VM wird gerade noch gelöscht'],
+    ])('says in %s that the disk of a deleted session still goes', async (_locale, catalog, text) => {
+      const {component, http, router, toast} = create({catalog});
+      http.post.mockReturnValueOnce(
+        throwError(() => ({
+          status: 409,
+          error: {detail: {code: 'session_disk_being_deleted', message: 'the answer of the server'}},
+        })),
+      );
+      component.target.set(thread({status: 'ended'}));
+      await component.resume();
+      expect(toast.danger).toHaveBeenCalledWith(expect.stringContaining(text));
       expect(router.navigate).not.toHaveBeenCalled();
     });
 

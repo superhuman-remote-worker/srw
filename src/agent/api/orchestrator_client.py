@@ -48,6 +48,7 @@ from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
 from shared.task_status import could_not_do_reason
 from shared.workspace_upgrade import WORKSPACE_UPGRADE_SEED_CAPABILITY
 from shared import run_record_executor_identity
+from shared.worker_errors import WORKSPACE_UNAVAILABLE
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +239,7 @@ class ClaimBundleError(Exception):
         code: WorkspaceRecoveryCode | None = None,
         recovery: WorkspaceRecoveryDisposition | None = None,
         model_unavailable_message: str | None = None,
+        workspace_unavailable: bool = False,
         retry_after: float | None = None,
     ) -> None:
         self.status_code = status_code
@@ -247,6 +249,9 @@ class ClaimBundleError(Exception):
         # The orchestrator refused the turn because a configured model cannot
         # run; the user-facing text (unavailable_model_handling.md §5).
         self.model_unavailable_message = model_unavailable_message
+        # The orchestrator could not hand over the Job's container. Not a
+        # ``code``: those start the recovery of a VM.
+        self.workspace_unavailable = workspace_unavailable
         # Seconds the orchestrator asked to wait before the next claim, on a
         # 425 only (a workspace upgrade still creating its container).
         self.retry_after = retry_after
@@ -322,6 +327,15 @@ def _model_unavailable_message(response: httpx.Response) -> str | None:
     except (ValueError, TypeError, AttributeError):
         return None
     return None
+
+
+def _workspace_unavailable(response: httpx.Response) -> bool:
+    """Whether a 409 says ``{detail: {code: "workspace_unavailable"}}``."""
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(detail, dict) and detail.get("code") == WORKSPACE_UNAVAILABLE
 
 
 def _workspace_recovery_receipt(
@@ -2298,6 +2312,11 @@ class OrchestratorClient:
                 if response.status_code == 409 and recovery is None
                 else None
             ),
+            workspace_unavailable=(
+                response.status_code == 409
+                and recovery is None
+                and _workspace_unavailable(response)
+            ),
             retry_after=_too_early_retry_after(response),
         )
 
@@ -2326,6 +2345,30 @@ class OrchestratorClient:
             logger.debug("Failed to report cloud mount status: %s", e)
             return False
         return response.status_code == 200
+
+    async def report_cloud_files_put_aside(
+        self, thread_id: str, *, put_aside: dict[str, Any], mounted: bool
+    ) -> dict[str, Any] | None:
+        """Report the files of detached cloud folders that the home folder has
+        (``pending_uploads.put_aside_list``), and whether the folders of the
+        Session are up (``mounted``). Best effort: whether that is news to the
+        orchestrator (``changed``) and what it knows now (``folders``), None on
+        any failure."""
+        if not self._client:
+            await self.connect()
+        try:
+            response = await self._client.post(
+                f"{self.orchestrator_url}/api/agents/threads/{thread_id}"
+                "/cloud-files-put-aside",
+                json={**put_aside, "mounted": mounted},
+                timeout=15.0,
+            )
+            if response.status_code == 200:
+                answer = response.json()
+                return {name: answer[name] for name in ("changed", "folders")}
+        except Exception as e:
+            logger.debug("Failed to report cloud files put aside: %s", e)
+        return None
 
     def cloud_remote_token_fetcher(
         self,

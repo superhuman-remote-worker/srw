@@ -3,6 +3,7 @@
 The predecessor uses the native charged source/adoption/Ready/End fixtures. Only
 the physical stop observation and controller configuration transport are modeled;
 Resume, protected actor binding, workspace dispatch and source insertion are real.
+What SRW asks about a kept disk is answered by the controller's own handler.
 """
 
 import json
@@ -11,11 +12,17 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import asyncpg
 import pytest
 
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.vm_creation_owner_view import thread_creation_views
 from orchestrator.services.vm_idle_public import read_vm_idle_states
+from orchestrator.services.vm_kept_disk import (
+    VOLUME_MISSING,
+    VOLUME_REPLACED,
+    why_session_has_no_vm,
+)
 from orchestrator.services.vm_provisioner import VMProvisioner
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from shared.workspace_idle_policy import (
@@ -26,6 +33,7 @@ from shared.workspace_idle_policy import (
 )
 from shared.workspace_idle_store import apply_idle_transition_on_conn
 from tests.test_pinned_vm_initial_binding_real_postgres import _bind_protected_agent
+from tests.test_session_vm_never_made_real_postgres import Installation
 from tests.test_vm_creation_actuation import setup as _controller_setup
 from tests.test_vm_thread_retained_disk_purge_real_postgres import (
     _base_db,  # noqa: F401
@@ -38,10 +46,13 @@ from tests.test_vm_thread_retained_disk_purge_real_postgres import (
     settled,
     thread_schema,  # noqa: F401
 )
+from vm_controller import controller as controller_module
 
 db = _db
 pg_dsn = _pg_dsn
 controller_setup = _controller_setup
+
+SECRET = b"retained-session-resume-test"
 
 
 async def assert_predecessor_unchanged(db, case):
@@ -50,8 +61,30 @@ async def assert_predecessor_unchanged(db, case):
         assert all(row in after[table] for row in rows), table
 
 
+def with_the_kept_disk(db, monkeypatch, case, configuration, disk):
+    """The controller, which signs what it finds under the name of the disk: the
+    ``kept`` one, ``another`` one, or nothing."""
+    monkeypatch.setattr(controller_module, "VM_NAMESPACE", configuration["namespace"])
+    installation = Installation(db, monkeypatch)
+    monkeypatch.setattr(controller_module, "LIFECYCLE_HMAC_SECRET", SECRET)
+    if disk != "nothing":
+        thread_id = str(case["thread_id"])
+        installation.cluster.make_disk(thread_id, str(case["generation"]))
+        if disk == "kept":
+            claim = installation.cluster.disk(thread_id)
+            claim["metadata"]["uid"] = case["pvc_uid"]
+    return installation
+
+
 async def retained_resume(
-    db, monkeypatch, *, ready, marker, bind, observed_before_ready=False
+    db,
+    monkeypatch,
+    *,
+    ready,
+    marker,
+    bind,
+    observed_before_ready=False,
+    disk="kept",
 ):
     if observed_before_ready:
         from tests import test_vm_resource_thread_cleanup_real_postgres as first_end
@@ -118,13 +151,19 @@ async def retained_resume(
         "SELECT document FROM vm_resource_admission_policy WHERE cluster_id=$1",
         configuration["resource_admission"]["cluster_id"],
     )
+    # Without the marker no disk counts as kept, and a question would fail here.
+    controller, case["asked"] = object(), []
+    if marker:
+        installation = with_the_kept_disk(db, monkeypatch, case, configuration, disk)
+        controller = installation.provisioner._http_client
+        case["asked"] = installation.requests
     monkeypatch.setenv("VM_MODE", "same-cluster")
     monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
     monkeypatch.setenv("VM_RESOURCE_ADMISSION_CONFIG", policy)
     monkeypatch.setenv("VM_NETWORK_PROFILE_ENABLED", "false")
 
     async def resolve(_client, request, *, secret):
-        assert secret == b"retained-session-resume-test"
+        assert secret == SECRET
         return {"request": request, "controller_configuration": configuration}
 
     monkeypatch.setattr(
@@ -134,8 +173,8 @@ async def retained_resume(
     provisioner = VMProvisioner()
     provisioner._db = db
     provisioner._controller_url = "http://controller.test"
-    provisioner._http_client = object()
-    provisioner._lifecycle_hmac_secret = b"retained-session-resume-test"
+    provisioner._http_client = controller
+    provisioner._lifecycle_hmac_secret = SECRET
     suspension = WorkspaceSuspensionService()
     suspension.connect(
         db,
@@ -188,6 +227,40 @@ async def test_native_retained_resume_admits_exact_disk_after_new_actor_binding(
     assert resumed["expected_pvc_uid"] == UUID(case["pvc_uid"]), (
         "Ordinary Resume source lacks exact retained-PVC authority"
     )
+    # A VM that never ran left nothing on its disk, so nothing is asked about it.
+    # The controller still gets this disk named, and takes no other.
+    assert set(case["asked"]) == ({"GET"} if marker and ready else set())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disk", "reason"),
+    [("nothing", VOLUME_MISSING), ("another", VOLUME_REPLACED)],
+    ids=["gone", "another-disk"],
+)
+async def test_native_retained_resume_asks_for_no_vm_without_the_kept_disk(
+    db, monkeypatch, disk, reason
+):
+    case, physical, current, suspension = await retained_resume(
+        db, monkeypatch, ready=True, marker=True, bind=True, disk=disk
+    )
+    await ensure_session_workspace(
+        str(case["thread_id"]),
+        db=db,
+        provisioner=None,
+        suspension=suspension,
+        expected_runtime_generation=str(current["runtime_generation"]),
+    )
+    assert set(case["asked"]) == {"GET"}
+    assert not physical.purged
+    await assert_predecessor_unchanged(db, case)
+    assert await db.fetchval("SELECT count(*) FROM vm_creation_retries") == 1
+    assert await db.fetchval("SELECT count(*) FROM vm_creation_effects") == 3
+    assert await db.fetchval("SELECT count(*) FROM vm_resource_reservations") == 1
+    thread = await db.get_thread(str(case["thread_id"]))
+    vm = json.loads(thread["metadata"])["vm"]
+    assert why_session_has_no_vm(vm) == reason
+    assert (vm["rootdisk"], vm["rootdisk_pvc_uid"]) == ("kept", case["pvc_uid"])
 
 
 @pytest.mark.asyncio
@@ -444,6 +517,7 @@ async def test_native_retained_resume_waits_for_reciprocal_actor_binding(
         )
         == 0
     ), "Resume admitted an immutable source before its new actor was bound"
+    assert case["asked"] == [], "It waits for the actor, not for the disk"
 
 
 @pytest.mark.asyncio
@@ -1134,6 +1208,52 @@ async def test_observed_resume_vm_ended_before_adoption_hands_off_exact_new_char
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", [False, True], ids=["end", "delete"])
+async def test_an_end_before_adoption_leaves_the_record_as_it_captured_it(
+    db, monkeypatch, permanent
+):
+    """The answer to the create was lost, so the record does not name the VM."""
+    from orchestrator.services.vm_creation_retry_store import VMCreationRetryConflict
+
+    case, _, _, source, retry, _, observations, carrier = await resumed_effects(
+        db, monkeypatch
+    )
+    thread_id = str(case["thread_id"])
+    retirement = await db.begin_pinned_thread_retirement(thread_id, permanent=permanent)
+    captured = retirement["context"]["vm_creation_source"]["captured_vm"]
+    assert captured.get("vm_uid") is None
+    assert await db.authorize_pinned_thread_retirement(
+        thread_id,
+        token=retirement["token"],
+        generation=retirement["generation"],
+        settle_status="ended",
+    )
+
+    answers = []
+    for _ in range(2):  # The second one is the retry, or the replay.
+        try:
+            answers.append(
+                await retry.settle_adopted(
+                    request_id=str(source["request_id"]),
+                    carrier=carrier,
+                    observations=observations,
+                )
+            )
+        except (asyncpg.PostgresError, VMCreationRetryConflict) as refused:
+            answers.append(str(refused))
+
+    assert answers == [{"settled": True, "disposition": "retirement_handoff"}] * 2
+    thread = await db.get_thread(thread_id)
+    assert json.loads(thread["metadata"])["vm"] == captured
+    # The clean-up is admitted for the VM that the controller named.
+    named = await db.fetchval(
+        "SELECT vm_uid FROM vm_resource_thread_cleanup_authorities WHERE request_id=$1",
+        source["request_id"],
+    )
+    assert str(named) == observations["vm"]["object"]["metadata"]["uid"]
+
+
+@pytest.mark.asyncio
 async def test_native_resume_permanently_ended_before_binding_purges_exact_disk(
     db, monkeypatch
 ):
@@ -1166,11 +1286,13 @@ async def test_native_resume_permanently_ended_before_binding_purges_exact_disk(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["rootdisk", "cloud_init"])
 @pytest.mark.parametrize("permanent", [False, True])
+@pytest.mark.parametrize("volume", ["there", "lost import", "lost clone"])
 async def test_partial_resumed_creation_retains_root_and_settles_current_actor(
-    db, monkeypatch, controller_setup, stage, permanent
+    db, monkeypatch, controller_setup, stage, permanent, volume
 ):
     from copy import deepcopy
     from kubernetes.client.exceptions import ApiException
+    from tests.test_vm_creation_actuation import volume_is
     from tests.test_vm_unadmitted_waiter_end_real_postgres import (
         _current_zero_arguments,
     )
@@ -1205,6 +1327,14 @@ async def test_partial_resumed_creation_retains_root_and_settles_current_actor(
         *[item["object"] for item in observations.values()],
     ]:
         api.objects[value["kind"], value["metadata"]["name"]] = deepcopy(value)
+    if volume != "there":
+        # An End needs no volume, also when nobody can bring it back.
+        volume_is(
+            api,
+            observations["rootdisk"]["pvc"]["metadata"]["name"],
+            "Lost",
+            source=volume.removeprefix("lost "),
+        )
     deletes = []
 
     def listed(kind):

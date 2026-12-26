@@ -841,21 +841,36 @@
     "emptyFilterActive": "No active sessions.",
     "emptyFilterEnded": "No ended sessions.",
     "endedTag": "ended",
+    "vmFilesNotSaved": "The files in its VM were not saved: this installation has no snapshot store.",
     "asleepTag": "asleep",
     "untitledSession": "Untitled Session",
     "ownerTooltip": "{{ name }}'s session",
     "ownerUnknown": "Unknown user",
     "confirmDelete": "Delete this session permanently?",
-    "confirmForceDelete": "The agent is still working on a turn in this session. Delete anyway? The in-flight turn will be lost.",
+    "confirmForceDelete": "The agent is still working on a turn in this session. Delete anyway? The in-flight turn will be lost. Files that are not uploaded to your cloud are lost, too.",
     "confirmEndMidTurn": "The agent is still working on a turn. End the session anyway? The in-flight turn and any queued input will be lost.",
     "confirmEndStatelessBusy": "The agent is still finishing its current turn. End the session anyway? The unfinished turn will be stopped.",
+    "confirmStorageGone": "The storage of this workspace is gone, and a message is still waiting for it. Continue anyway? The message will be discarded.",
+    "confirmStorageReplaced": "The storage of this workspace was replaced, and a message is still waiting for it. Ask an administrator before you delete it. Continue anyway? The message will be discarded.",
     "confirmEndUploads": "These files are not uploaded to your cloud yet: {{files}}. End the session anyway? Files that are not uploaded may be lost. To keep them, cancel and end the session again in a moment.",
+    "confirmEndUploadsUnknown": "Files in your cloud folders may not be uploaded yet. End the session anyway? Files that are not uploaded may be lost. To keep them, cancel and end the session again in a moment.",
     "confirmDeleteUploads": "These files are not uploaded to your cloud yet: {{files}}. Delete the session anyway? Files that are not uploaded are lost. To keep them, cancel and delete the session again in a moment.",
+    "confirmDeleteUploadsUnknown": "Files in your cloud folders may not be uploaded yet. Delete the session anyway? Files that are not uploaded are lost. To keep them, cancel and delete the session again in a moment.",
+    "confirmDeletePutAside": "These files were not uploaded to your cloud: {{files}}. They are in {{places}} in the session's home folder, where you can copy them.",
+    "confirmDeleteGivenUp": "These files were not uploaded to your cloud, and the session will not upload them any more: {{files}}.",
+    "confirmDeleteKeep": "A delete removes these files. To keep them, cancel, and resume the session if it has ended.",
+    "confirmDeleteKeepStopped": "A delete removes these files. To keep them, cancel, and resume the session.",
+    "confirmDeleteKeepRefused": "A delete removes these files. The cluster refused this session's workspace, so it can't be resumed. Ask an administrator before you delete it.",
+    "confirmDeleteStopped": "The session has been stopped for this.",
+    "confirmDeleteAnyway": "Delete the session anyway? A turn that is running by then is stopped, and files that are not uploaded are lost.",
     "uploads": {
       "lost": "Not uploaded to your cloud when the session stopped: {{files}}",
+      "later": "Not uploaded yet: {{files}}. They are uploaded after the next message to the session once the cloud answers again.",
       "andMore": "{{list}} and {{count}} more",
       "files": "{{count}} file(s)",
-      "unknownIn": "an unknown number of files in {{folder}}"
+      "unknownIn": "an unknown number of files in {{folder}}",
+      "keptIn": "Files from {{folder}} that were not uploaded are in {{place}} in the session's home folder. Resume the session to get them.",
+      "putAside": "Files from {{folder}} that were not uploaded are in {{place}} in the session's home folder."
     },
     "turnsOne": "turn",
     "turnsMany": "turns",
@@ -1137,6 +1152,7 @@
       "resume": "Resume",
       "retryRecovery": "Retry recovery",
       "review": "Review",
+      "viewResult": "View result",
       "delete": "Delete",
       "confirmDelete": "Confirm?",
       "promote": "Promote",
@@ -1146,6 +1162,7 @@
       "resyncCloudFolder": "Re-sync cloud folder",
       "exported": "Exported",
       "approveRequest": "Approve request",
+      "openParent": "Open parent job",
       "downloadRunRecord": "Download run record"
     },
     "tooltip": {
@@ -1200,16 +1217,28 @@
         "identity": "Workspace identity could not be verified.",
         "capacity": "Waiting for workspace capacity.",
         "access": "Close active IDE or SSH access, then try again.",
-        "attention": "The workspace is waiting for a safe retry.",
-        "restoreFailed": "The saved workspace could not be restored. Continue the job to try again.",
+        "attention": "The workspace is waiting for a safe retry. If this stays, contact your administrator.",
+        "restoreFailed": "The saved workspace could not be restored. Continue, or send a message, to try again.",
         "storeUnavailable": "The snapshot store cannot be reached.",
-        "startFailed": "The workspace could not be started. Continue the job to try again.",
+        "startFailed": "The workspace could not be started. Continue, or send a message, to try again.",
+        "volumeMissing": "The storage of this workspace is gone.",
+        "volumeReplaced": "The storage of this workspace was replaced. Ask an administrator before you delete it.",
+        "volumeUnchecked": "SRW can't check yet whether the storage of this workspace is still there. It asks again until it can. If this stays, contact your administrator.",
+        "lastVolumeBusy": "The storage of the last run is still being released. The job starts by itself after that. If this stays, contact your administrator.",
+        "lastPodStopping": "The last workspace of this job has not stopped yet. The job goes on by itself after that. If this stays, contact your administrator.",
         "clusterRefused": "The cluster did not accept the workspace; SRW tries again by itself.",
         "releaseFailed": "Saving the workspace failed several times. An administrator may have to look at it; messages you send wait until it works.",
         "storeUnreachable": "The workspace could not be saved because the snapshot store cannot be reached. Please contact your administrator. Messages you send wait until the store is back.",
         "startTimedOut": "The workspace did not start in time; SRW tries again by itself.",
+        "startOverdue": "The workspace has not started in time. SRW takes it as soon as it is up. If this stays, cancel the job or end the session.",
+        "diskMissing": "The disk of the workspace cannot be found, so the workspace cannot start. Cancel the job or end the session.",
+        "diskUnusable": "The disk of this VM can't be used. It may still hold files, so it was not replaced. An operator has to look at it before the VM can start.",
+        "diskGoesWithVm": "SRW keeps this workspace running, because its disk could be deleted together with it. Please contact your administrator. Messages you send wait until this is solved.",
+        "settingsChanged": "The settings of this job changed after it started, so its workspace cannot start again. Cancel the job and create a new one.",
+        "timeLimitPassed": "The time limit of this job has passed, so its workspace cannot start again. Cancel the job and create a new one.",
         "snapshotFailed": "The files of the workspace could not be saved. SRW keeps the workspace and tries again by itself.",
-        "workspaceUnreachable": "The workspace does not answer, so its files could not be saved."
+        "workspaceUnreachable": "The workspace does not answer, so its files could not be saved.",
+        "volumeBeingDeleted": "The volume of this job is being deleted before its files were saved."
       },
       "idleAt": "May pause at",
       "nextRetry": "Next retry",
@@ -1220,10 +1249,13 @@
       "popupBlocked": "Allow popups for this site, then open the IDE again.",
       "wakeTimedOut": "The workspace is taking longer to start. Open the IDE again to check its progress.",
       "ideUnavailable": "The workspace IDE is unavailable. Try opening it again shortly.",
-      "rebuiltFromGit": "Workspace rebuilt from Git on {{time}}. Files that were never committed were not kept."
+      "rebuiltFromGit": "Workspace rebuilt from Git on {{time}}. Files that were never pushed were not carried over.",
+      "rebuiltSavedCopy": "A saved copy of the old files is in the snapshot store. It was not put back."
     },
     "ide": {
-      "fromGit": "Opened from the Git repository. Files that were never committed are missing."
+      "fromGit": "Opened from the Git repository. Files that were never pushed are missing.",
+      "copyFromGit": "Changes here are not saved, and this copy is deleted by {{time}} at the latest. To keep something in the job's repository, commit it, run “git pull --rebase --autostash” and then “git push”; or download it.",
+      "copy": "This is a copy of the job's files: changes here are not saved, and the copy is deleted by {{time}} at the latest. To keep something in the job's repository, commit it, run “git pull --rebase --autostash” and then “git push”; or download it. Files in the folder “repos” can only be downloaded."
     },
     "delegationChildren": "{{count}} children",
     "promote": {
@@ -1286,6 +1318,9 @@
       "reviewSkippedHint": "This job was set to be reviewed by a critic before it finished. That review never ran.",
       "heldForReview": "Held for review",
       "pausedReason": "Why it is paused",
+      "projectArchived": "The project of this job is archived. Unarchive the project, then continue the job.",
+      "parentStopped": "The parent job is not running at the moment. This job goes on when the parent job does.",
+      "reportParked": "The server could not process the last report of this job. An administrator has to release it first.",
       "waitingReason": "Why it is waiting",
       "loading": "Loading details…",
       "model": "Model",
@@ -1362,6 +1397,7 @@
     "kind": {
       "resource": "Waiting for this workspace's resources",
       "count": "Waiting for the VM controller's count limit",
+      "previous_vm": "Waiting for the previous VM of this workspace to shut down",
       "controller": "Waiting for the VM controller to respond",
       "unknown": "Waiting; capacity source cannot be verified"
     },
@@ -1376,6 +1412,21 @@
       "decline": "Decline",
       "accept": "Accept",
       "saveFailed": "The default could not be saved. Try again.",
+      "lastChanged": "Last changed {{when}} by {{who}}",
+      "unknownAdmin": "unknown"
+    },
+    "snapshotRetention": {
+      "title": "How long saved workspaces are kept",
+      "hint": "The period starts when the workspace was last saved or the work ended, whichever is later. 0 keeps for ever. Removed files stay in the snapshot store for seven days.",
+      "endedJobDays": "Ended Jobs (days)",
+      "endedSessionDays": "Ended Sessions (days)",
+      "endedSessionDaysHint": "An ended Session without a volume needs these files to resume.",
+      "shortenJobs": "At the next cleanup, saved workspaces of ended Jobs that are older than {{days}} days are deleted.",
+      "shortenJobsOne": "At the next cleanup, saved workspaces of ended Jobs that are older than 1 day are deleted.",
+      "shortenSessions": "At the next cleanup, saved workspaces of ended Sessions that are older than {{days}} days are deleted.",
+      "shortenSessionsOne": "At the next cleanup, saved workspaces of ended Sessions that are older than 1 day are deleted.",
+      "invalid": "Enter a whole number from 0 to 3650.",
+      "saveFailed": "The period could not be saved. Try again.",
       "lastChanged": "Last changed {{when}} by {{who}}",
       "unknownAdmin": "unknown"
     },
@@ -3320,6 +3371,7 @@
       "waiting": "Queued · {{count}}",
       "paused": "Queue paused · {{count}}",
       "resume": "Resume queue",
+      "resumeAsleep": "The workspace is asleep. Send a message to wake it.",
       "starting": "Starting…",
       "held": "Waiting for the next step",
       "preparing": "Preparing the next step",
@@ -5397,36 +5449,35 @@
     }
   },
   "jobReviewPage": {
-    "title": "Job Review",
+    "title": "Review",
     "refresh": "Refresh",
     "loading": "Loading...",
-    "empty": "No jobs awaiting review.",
+    "empty": "Nothing is waiting for your review",
     "listAriaLabel": "Jobs awaiting review",
-    "pendingBadge": "Pending review",
-    "timeNow": "now"
+    "emptyHint": "When a job finishes and needs your decision, its result opens here.",
+    "openJobs": "Open jobs",
+    "previous": "Previous job",
+    "next": "Next job",
+    "position": "{{index}} of {{count}} waiting",
+    "waiting_one": "1 waiting",
+    "waiting_other": "{{count}} waiting"
   },
   "jobReview": {
     "empty": {
       "selectJob": "Select a job to review",
-      "notFound": "Job not found",
-      "notPending": "This job is not awaiting review."
+      "notFound": "Job not found"
     },
     "loading": "Loading...",
     "sections": {
-      "job": "Job",
-      "summary": "Summary",
-      "confidence": "Confidence",
-      "deliverables": "Deliverables",
-      "agentNotes": "Agent Notes",
-      "delivery": "Delivery"
+      "job": "Job details",
+      "summary": "Summary from the agent",
+      "agentNotes": "Notes from the agent"
     },
     "meta": {
       "jobId": "Job ID",
       "created": "Created: {{date}}"
     },
-    "summaryEmpty": "No summary provided",
     "taskNotDone": "The agent says it could not do the task.",
-    "noFrozenData": "No frozen job data available",
     "links": {
       "sourceRepository": "Source repository",
       "branch": "Branch {{branch}}",
@@ -5442,9 +5493,8 @@
       "openIde": "Open in Web IDE",
       "openCloudFolder": "Open cloud folder"
     },
-    "cloudFolderDisclaimer": "Preview — results are copied to a shared cloud folder you can browse. Use the feedback box below to request changes; edits made directly in this folder won't reach the agent and will be replaced when the job continues.",
+    "cloudFolderDisclaimer": "The results are copied into this shared folder. Edits made there do not reach the agent and are replaced when the job continues.",
     "outbox": {
-      "delivered": "{{count}} file(s) in the job's cloud folder.",
       "failed": "The copy into the job's cloud folder failed: {{reason}}.",
       "unshared": {
         "no_account": "It isn't shared with you yet: sign in to the cloud once, then re-sync.",
@@ -5458,7 +5508,9 @@
         "file_missing": "a file it should copy is missing",
         "copy_failed": "the files could not be copied",
         "owner_unavailable": "the job or its owner is gone"
-      }
+      },
+      "delivered_one": "1 file in the job's cloud folder.",
+      "delivered_other": "{{count}} files in the job's cloud folder."
     },
     "projectFolder": {
       "nothingToReview": "No changes to the project folder copy to review.",
@@ -5468,23 +5520,24 @@
     },
     "reviewSessionHint": "Starts a read-only session in a fresh sandbox checkout of the delivered branch with this job's model, project, and connectors. Job-only workspace and tool settings are not copied.",
     "vmUpgrade": {
-      "title": "Sudo Required",
-      "reason": "The agent attempted a privileged command in a hardened container:",
-      "hint": "Upgrade to a VM for full sudo access (gated by the approval system), or resume without a VM (the agent will adapt).",
-      "upgrading": "Upgrading...",
-      "upgradeToVm": "Upgrade to VM",
-      "resuming": "Resuming...",
-      "resumeWithoutVm": "Resume without VM"
+      "title": "The agent needs admin rights",
+      "reason": "It tried to run this command, which its workspace does not allow:",
+      "hint": "Move the job to a virtual machine, where the agent can ask for admin rights, or continue without them and the agent looks for another way.",
+      "upgrading": "Moving...",
+      "upgradeToVm": "Move to a VM",
+      "resuming": "Continuing...",
+      "resumeWithoutVm": "Continue without a VM"
     },
     "actions": {
-      "confirmApprove": "Confirm Approve?",
+      "continuing": "Continuing...",
+      "continue": "Continue",
+      "confirmApprove": "Click again to approve",
       "approving": "Approving...",
       "approve": "Approve",
       "approvePhase": "Approve and continue",
-      "orContinueFeedback": "or continue with feedback",
-      "feedbackPlaceholder": "Write feedback or additional instructions for the agent...",
-      "resuming": "Resuming...",
-      "continueWithFeedback": "Continue with Feedback",
+      "feedbackPlaceholder": "What should be different? The agent continues with this.",
+      "resuming": "Sending...",
+      "continueWithFeedback": "Send to the agent",
       "viewerHint": "Only the job's owner and project editors can approve this job, continue it or send feedback.",
       "exportingToCloud": "Exporting...",
       "exportToCloud": "Export to cloud",
@@ -5493,16 +5546,233 @@
       "preparingReviewSession": "Preparing review session..."
     },
     "messages": {
-      "approved": "Job approved successfully.",
-      "approveFailed": "Failed to approve job. Check console for details.",
-      "upgradeInitiated": "VM upgrade initiated. The job will resume once the VM is ready.",
-      "upgradeFailed": "Failed to upgrade to VM. Check console for details.",
-      "continuing": "Job continuing. Agent will resume execution.",
-      "continueFailed": "Failed to continue job. Check console for details.",
-      "resumedWithFeedback": "Job resumed with feedback. Agent will continue working.",
-      "resumeFailed": "Failed to resume job. Check console for details.",
-      "openCloudFolderFailed": "Failed to open cloud folder. Check console for details.",
-      "reviewSessionFailed": "Failed to create the review session. Check console for details."
+      "approved": "Approved. The job is complete.",
+      "approveFailed": "The job could not be approved. {{reason}}",
+      "upgradeInitiated": "The job moves to a VM and continues there once it is ready.",
+      "upgradeFailed": "The job could not be moved to a VM. {{reason}}",
+      "continuing": "The agent continues.",
+      "continueFailed": "The job could not be continued. {{reason}}",
+      "resumedWithFeedback": "Sent. The agent continues with your feedback.",
+      "resumeFailed": "Your feedback could not be sent. {{reason}}",
+      "openCloudFolderFailed": "The cloud folder could not be opened. Please try again.",
+      "reviewSessionFailed": "The review session could not be created. Please try again."
+    }
+  },
+  "jobResult": {
+    "queued": "Waiting for an agent",
+    "byline": {
+      "finished": "Handed in {{date}}",
+      "created": "Started {{date}}",
+      "expert": "by {{name}}",
+      "project": "in {{name}}"
+    },
+    "verdict": {
+      "waiting": {
+        "ready": "Ready for review",
+        "look": "Needs a closer look",
+        "problem": "Something is missing or failed"
+      },
+      "done": {
+        "ready": "Done, no known problems",
+        "look": "Done, with open points",
+        "problem": "Done, but something is missing or failed"
+      },
+      "working": "Previous result. The agent has not handed in a new one yet.",
+      "sentBack": "Sent back. Below is the result so far.",
+      "checking": "A second agent is checking this result",
+      "stopped": "The job stopped. This is what it handed in."
+    },
+    "reason": {
+      "deliverable_missing_one": "{{names}} is missing: the agent named it, but it is not in the job's files.",
+      "deliverable_missing_other": "{{count}} deliverables are missing: {{names}}.",
+      "deliverable_empty_one": "{{names}} is empty.",
+      "deliverable_empty_other": "{{count}} deliverables are empty: {{names}}.",
+      "check_failed_one": "A check failed: {{names}}.",
+      "check_failed_other": "{{count}} checks failed: {{names}}.",
+      "review_blocking_one": "The reviewing agent sent it back over one open point.",
+      "review_blocking_other": "The reviewing agent sent it back over {{count}} open points.",
+      "deliverable_unchecked_one": "A deliverable could not be checked because the job's files were out of reach.",
+      "deliverable_unchecked_other": "{{count}} deliverables could not be checked because the job's files were out of reach.",
+      "evidence_unavailable_one": "A piece of evidence could not be read: {{names}}.",
+      "evidence_unavailable_other": "{{count}} pieces of evidence could not be read: {{names}}.",
+      "review_findings_one": "The reviewing agent left one remark.",
+      "review_findings_other": "The reviewing agent left {{count}} remarks.",
+      "agent_unsure_one": "The agent itself is not sure about this result.",
+      "agent_unsure_other": "The agent itself is not sure about this result.",
+      "review_returned": "The reviewing agent did not accept it, but named no open point.",
+      "nothing_to_check_one": "The agent named no files and no checks, so there is only its summary to go by.",
+      "nothing_to_check_other": "The agent named no files and no checks, so there is only its summary to go by."
+    },
+    "fact": {
+      "deliverablesAll_one": "SRW found the deliverable in the job's files.",
+      "deliverablesAll_other": "SRW found all {{count}} deliverables in the job's files.",
+      "deliverablesAll_two": "SRW found both deliverables in the job's files.",
+      "elsewhereMore_one": "1 more is stored elsewhere and was not checked.",
+      "elsewhereMore_other": "{{count}} more are stored elsewhere and were not checked.",
+      "elsewhere_one": "The deliverable is stored elsewhere, so SRW did not check it.",
+      "elsewhere_other": "The {{count}} deliverables are stored elsewhere, so SRW did not check them.",
+      "pullRequest": "The work is in pull request #{{number}}.",
+      "quotesUnconfirmed_one": "1 of {{total}} quotes is not confirmed by its source.",
+      "quotesUnconfirmed_other": "{{count}} of {{total}} quotes are not confirmed by their source.",
+      "notChecked_one": "The agent left one point unchecked: {{names}}.",
+      "notChecked_other": "The agent left {{count}} points unchecked: {{names}}.",
+      "noChecks": "The agent reports no checks."
+    },
+    "pause": {
+      "title": "Paused between two phases",
+      "text": "The agent finished a phase and waits for you. Continue, or tell it what to do differently first."
+    },
+    "failed": {
+      "title": "The result could not be loaded",
+      "text": "Try again before you decide. The files and checks are not shown.",
+      "again": "That did not work either. Wait a moment and try again, or decide without the files and checks.",
+      "stale": "The latest state could not be loaded. What you see may be out of date."
+    },
+    "none": {
+      "title": "Nothing handed in yet",
+      "text": "This job has not reported a result. It appears here once the agent finishes.",
+      "titleEnded": "Nothing was handed in",
+      "titleFailed": "The job failed before it handed anything in",
+      "textEnded": "This job did not report a result."
+    },
+    "desk": {
+      "label": "What the job handed in",
+      "list": "Files",
+      "deliverables": "Deliverables",
+      "evidence": "Evidence",
+      "incomplete": "Something is missing here"
+    },
+    "state": {
+      "missing": "Missing",
+      "empty": "Empty",
+      "elsewhere": "Stored elsewhere",
+      "unchecked": "Not checked",
+      "unreadable": "Could not be read"
+    },
+    "item": {
+      "missing": {
+        "title": "{{name}} is missing",
+        "text": "The agent named {{path}}, but the file is not in the job's files. Request changes to have it delivered."
+      },
+      "empty": {
+        "title": "{{name}} is empty",
+        "text": "{{path}} exists but has no content."
+      },
+      "in_repository": {
+        "title": "{{name}} is in the project's repository",
+        "text": "Open the branch or the pull request to see {{path}}."
+      },
+      "knowledge_note": {
+        "title": "{{name}} is a knowledge note",
+        "text": "Find it in the project's knowledge base."
+      },
+      "pull_request": {
+        "title": "Delivered as a pull request",
+        "text": "Open it under Next steps."
+      },
+      "storage_unavailable": {
+        "title": "{{name}} was not checked",
+        "text": "The job's files are out of reach right now. Refresh to try again."
+      },
+      "unreadable": {
+        "title": "{{name}} could not be read",
+        "text": "The file changed after it was handed in, is too large, or is no longer there."
+      },
+      "folder": {
+        "title": "{{name}} is a folder with {{count}} files",
+        "text": "Open the job workspace to browse {{path}}."
+      },
+      "noPreview": {
+        "title": "No preview for this kind of file",
+        "text": "Download {{path}} to open it."
+      },
+      "too_large": {
+        "title": "{{name}} is too large to open here",
+        "text": "Open the job workspace to get {{path}}."
+      }
+    },
+    "viewer": {
+      "loading": "Loading the file",
+      "failed": "The file could not be loaded",
+      "retry": "Try again",
+      "download": "Download",
+      "expand": "View full screen",
+      "close": "Close",
+      "fit": "Fit to the window",
+      "actualSize": "Show at full size",
+      "previous": "Previous",
+      "next": "Next",
+      "position": "{{index}} of {{count}}",
+      "collected": "Added from the evidence folder",
+      "noPdf": "This browser cannot show PDF files here",
+      "damaged": "This picture cannot be shown. The file may be damaged."
+    },
+    "checks": {
+      "title": "What the agent checked",
+      "passed": "Passed",
+      "failed": "Failed",
+      "not_checked": "Not checked",
+      "count": {
+        "passed": "{{count}} passed",
+        "failed": "{{count}} failed",
+        "not_checked": "{{count}} not checked"
+      }
+    },
+    "part": {
+      "task": "Task",
+      "result": "Result",
+      "status": "Where it stands",
+      "next": "Next steps"
+    },
+    "task": {
+      "more": "Show the whole task",
+      "less": "Show less"
+    },
+    "next": {
+      "code": "Code",
+      "workspace": "Workspace",
+      "projectFolder": "Project folder"
+    },
+    "cloud": {
+      "title": "Cloud folder",
+      "hint": "Copies the deliverables into a cloud folder shared with the job's owner. Evidence stays here."
+    },
+    "review": {
+      "title": "Second review",
+      "count": {
+        "none": "No open points",
+        "returned": "Not accepted",
+        "mustFix_one": "1 point to fix",
+        "mustFix_other": "{{count}} points to fix",
+        "remark_one": "1 remark",
+        "remark_other": "{{count}} remarks"
+      },
+      "mustFix": "Must fix:",
+      "remark": "Remark:",
+      "clean": "Another agent reviewed the result. It has no open points after round {{rounds}}.",
+      "open": "Another agent reviewed the result. Open after round {{rounds}}:",
+      "returned": "Another agent sent the result back in round {{rounds}}."
+    },
+    "citations": {
+      "title": "Sources",
+      "text": "{{verified}} of {{total}} quotes were found in their source."
+    },
+    "decision": {
+      "requestChanges": "Request changes",
+      "giveFeedback": "Give feedback",
+      "cancel": "Cancel",
+      "approveAnyway": "Approve anyway",
+      "sent": "You asked for:",
+      "next": "Review the next one",
+      "note": "Approving completes the job. Requesting changes sends it back to the agent.",
+      "noteStop": "The job waits until you decide.",
+      "noteEnded": "The job has stopped. Continuing starts the agent again.",
+      "noteFeedback": "The job has stopped. Give feedback to let it go on.",
+      "noteFailed": "Continuing starts the agent again with the same settings. For other settings, start a new job with this task.",
+      "startOver": "New job with this task",
+      "mergeFirst": "Merge pull request #{{number}} before you approve.",
+      "mergeClosed": "Pull request #{{number}} was closed without being merged, so this job cannot be approved.",
+      "openPullRequest": "Open it"
     }
   },
   "jobDiffReview": {
@@ -6298,20 +6568,51 @@
       "project.not_found": "That project no longer exists.",
       "project_archived": "This project is archived. Unarchive it before creating new work.",
       "permission.denied": "You don't have permission to do that.",
+      "volume_replaced": "The storage of this workspace was replaced. Ask an administrator before you delete it.",
       "nothing_staged": "There are no staged changes left to act on — they were applied or rejected somewhere else.",
       "no_protected_mount": "This session no longer has a protected cloud mount, so its staged changes cannot be applied.",
-      "job_state_conflict": "The job's workspace changed while this request ran. Reload the job and try again.",
+      "job_state_conflict": "The job or its workspace changed while this request ran. Reload the job and look at its state before you try again.",
       "workspace_cleanup_in_progress": "The workspace of this job's last run is still being cleaned up. Try again in a minute. If it stays like this for more than half an hour, an administrator has to check the workspace.",
+      "workspace_files_not_saved": "The files of this job are not saved yet, so it was not resumed. SRW is trying again now. To resume it without them, open the job: you are asked there first.",
       "workspace_start_failed": "The job's workspace could not start, and resuming again would fail the same way. Ask an administrator to check the workspace image and settings.",
       "workspace_retirement_refused": "The workspace that did not start could not be replaced yet. Try Resume again in a minute.",
       "workspace_retirement_unavailable": "This deployment cannot replace the job's workspace.",
+      "session_was_resumed": "The session was not deleted: it was resumed in the meantime. Delete it again if it should still go.",
+      "session_disk_being_deleted": "The session cannot be resumed yet: the disk of its VM is still being deleted. Try it again in a moment.",
+      "session_vm_is_starting": "The session is waking up, and its VM has to run before the session can be ended or deleted. That can take a while when there is no room for the VM. Nothing was changed. Try again when its VM is running.",
+      "session_vm_did_not_start": "The session was neither ended nor deleted: its VM did not start, and it has to run for that. Nothing was changed. Open the session, so that SRW tries the start once more. Try again when its VM is running. If the VM does not start again, an administrator has to look at it.",
+      "session_vm_start_needs_help": "The session was neither ended nor deleted: its VM did not start, and it has to run for that. Nothing was changed. An administrator has to look at it.",
+      "session_end_left_open": "The session is already ending, and that began before its VM was there. Nothing was changed, and its disk is kept. If the session has not ended in a few minutes, an administrator has to look at it. To delete it, click Delete again when it has ended.",
+      "vm_check_failed": "It could not be checked whether the job's VM and its disk are gone, so the job was not deleted. Delete it again in a few minutes.",
       "job_workspace_kept": "This job still keeps its workspace. Cancel the job first; it can be deleted once its workspace is released, about a minute later.",
       "job_workspace_releasing": "The job's workspace is still being released. Try deleting the job again in a minute.",
+      "job_git_needs_admin": "Nothing of this job was deleted: SRW can't delete its Git repository. An administrator has to correct that first; the log of the server names the reason. Then delete the job again.",
+      "job_git_unreachable": "Git can't be reached right now, so nothing of this job was deleted. Try again in a moment.",
+      "job_running": "The job was not deleted: an agent still works on it. Cancel the job first, then delete it.",
+      "job_not_cancelled": "The job was not deleted: its VM still runs. Cancel the job first, then delete it.",
+      "vm_in_use": "The job was not deleted: its VM is being made, is still in use, or is being cleaned up. Delete the job again in a minute.",
+      "job_editor_open": "The editor of this job is open. Close it, then try again.",
+      "job_approval_pending": "The job was not deleted: its approval is still being written into its repository and its project. Delete the job again in a minute.",
+      "job_cancelled_vm_not_given_up": "The job was cancelled. Its VM was never made and is being given up. Delete the job again in a minute.",
+      "job_vm_not_made": "The job was not deleted: its VM is not made yet, and this version of SRW cannot withdraw it. The job is unchanged. Wait until the job has its VM, then cancel the job and delete it.",
+      "job_vm_not_made_let_it_end": "The job was not deleted: its VM is not made yet. Let the job run to its end, then delete it. Don't cancel it: this server can't delete it once it is cancelled.",
+      "job_vm_creation_stopped": "The job was not deleted: the creation of its VM has stopped. Resume the job. When its VM is there, cancel the job, then delete it.",
+      "job_vm_creation_stopped_let_it_end": "The job was not deleted: the creation of its VM has stopped. Resume the job, let it run to its end, then delete it. Don't cancel it: this server can't delete it once it is cancelled.",
+      "vm_recovery_paused": "The job was not deleted: the recovery of its VM is paused and does not go on by itself. Retry the recovery or, if the job has not ended, cancel the job. Then delete it.",
+      "job_vm_delete_left_open": "The job was not deleted: an earlier delete of its VM is not finished. The job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then delete the job. If the VM does not answer, this version of SRW cannot finish that: delete the job again after an update of SRW.",
+      "job_disk_delete_needs_update": "This job cannot be deleted yet: its disk was kept when its VM was stopped, and this version of SRW cannot delete such a disk. Nothing was deleted and the job is unchanged. Delete it again after an update of SRW.",
+      "job_vm_delete_needs_update": "This job cannot be deleted yet: this version of SRW cannot finish the delete of its VM. Nothing was deleted and the job is unchanged. Delete it again after an update of SRW.",
+      "job_disk_being_deleted": "The disk of this job is being deleted. Delete the job again to finish.",
+      "job_vm_not_ready": "The job was not resumed: its VM is not ready yet. If the VM is still starting, the job goes on by itself. If this lasts, cancel the job; once its VM is gone, Resume works.",
+      "job_vm_still_there": "The job was not resumed: its old VM is still there. Try again in a few minutes. If this lasts, an operator has to copy out the files that are still needed and delete the VM; then Resume works.",
+      "job_old_vm_left": "An operator has to delete the old VM of this job; then Resume works.",
+      "job_old_vm_counted": "SRW still reserves CPU and memory for the old VM of this job. An operator has to look at it; then Resume works.",
+      "job_disk_delete_left_open": "The job was not resumed: the delete of its VM is not finished. The job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then resume the job. If the VM does not answer, this version of SRW cannot finish that: try again after an update of SRW.",
       "live_talk_running": "The job's talk is still running and could not be ended. End the talk, or try deleting the job again in a few minutes.",
       "staging_missing": "The staged content is no longer available in storage, so it cannot be applied. Re-stage the changes and review them again.",
       "invalid_epoch": "This review is out of date. Reload it and decide again.",
       "completion_parked": "This job's last report could not be processed and is waiting for an administrator. It can be resumed once an administrator unparks or resolves the report.",
-      "feedback_required": "This job stopped for a review. Write feedback to say what it should change, or approve it."
+      "feedback_required": "This job stopped for a review. Open its result and give feedback to continue it."
     },
     "projects": {
       "loadFailed": "Couldn't load your projects.",
@@ -7028,7 +7329,9 @@
       "asleep": "workspace asleep",
       "waking": "workspace waking up",
       "releasing": "workspace being put to sleep",
-      "held": "workspace needs attention"
+      "held": "workspace needs attention",
+      "volume_missing": "storage of the workspace is gone",
+      "volume_replaced": "storage of the workspace was replaced"
     },
     "page": {
       "title": "Legion",

@@ -29,8 +29,8 @@ import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.co
 import {AppBadgeComponent, BadgeTone} from '../../ui/badge';
 import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
-import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
-import {jobRunsInVm, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
+import {asRecord, heldCopy, isTerminalJobStatus, jobStatusTone, pausedWait} from '../../core/util/job-status';
+import {jobRunsInVm, unsavedFilesAreKept, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
 import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
 import {networkFactOf, networkSourceKey, networkTierKey} from '../../core/util/network-tier';
@@ -403,9 +403,9 @@ export function heldForReviewReason(
 /**
  * Why a Job is paused, when the server said so: a workspace hold records its
  * cause as the row's `error_message` (e.g. the workspace ran out of memory,
- * and what the next Resume does about it). Both lanes clear the message when
- * a job runs again, so it is never a stale one. VM-creation and workspace
- * recovery messages already render above.
+ * and what the next Resume does about it). A Resume clears the message, and so
+ * do both lanes when a job runs again, so it is never a stale one. VM-creation
+ * and workspace recovery messages already render above.
  */
 export function pausedReason(
   job: Pick<JobSummary, 'status' | 'error_message' | 'vm_creation' | 'workspace_recovery'> | null,
@@ -619,7 +619,7 @@ export function failureReason(
           @if (lifecycle.next_retry_at) {
             <span>{{ 'jobs.lifecycle.nextRetry' | transloco }}: {{ lifecycle.next_retry_at | date:(lifecycle.state === 'unsaved' ? 'short' : 'mediumTime') }}</span>
           }
-          @if (lifecycle.state === 'unsaved') {
+          @if (unsavedFilesAreKept(lifecycle)) {
             <span>{{ (lifecycle.kept_until ? 'jobs.lifecycle.keptUntil' : 'jobs.lifecycle.keptForGood') | transloco: {time: (lifecycle.kept_until | date:'short')} }}</span>
           }
         </section>
@@ -627,6 +627,9 @@ export function failureReason(
       @if (job().workspace_restored_from === 'git') {
         <section class="recovery-detail" role="status">
           <span>{{ 'jobs.lifecycle.rebuiltFromGit' | transloco: {time: (job().workspace_restored_at | date:'short')} }}</span>
+          @if (data()?.detail?.workspace_saved_copy) {
+            <span>{{ 'jobs.lifecycle.rebuiltSavedCopy' | transloco }}</span>
+          }
         </section>
       }
       @if (workspaceCreation(); as creation) {
@@ -640,7 +643,15 @@ export function failureReason(
           <span>{{ failed }}</span>
         </section>
       }
-      @if (!workspaceCreation() && pausedReason(job()); as paused) {
+      @if (heldCopy(standing()); as held) {
+        <section class="recovery-detail attention held-detail">
+          <strong>{{ 'jobs.detail.pausedReason' | transloco }}</strong>
+          <span>{{ held.key | transloco }}</span>
+          @if (stoppedParent(); as parent) {
+            <a routerLink="/jobs/review" [queryParams]="{job: parent}">{{ 'jobs.action.openParent' | transloco }}</a>
+          }
+        </section>
+      } @else if (!workspaceCreation() && pausedReason(job()); as paused) {
         <section class="recovery-detail attention held-detail">
           <strong>{{ 'jobs.detail.pausedReason' | transloco }}</strong>
           <span>{{ paused }}</span>
@@ -1299,6 +1310,7 @@ export function failureReason(
 export class JobDetailPanelComponent {
   private readonly transloco = inject(TranslocoService);
   readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
+  readonly unsavedFilesAreKept = unsavedFilesAreKept;
   readonly lifecycleSince = workspaceLifecycleSince;
   readonly jobName = jobDisplayName;
   readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
@@ -1374,6 +1386,12 @@ export class JobDetailPanelComponent {
   protected readonly heldForReviewReason = heldForReviewReason;
   protected readonly failureReason = failureReason;
   protected readonly pausedReason = pausedReason;
+  protected readonly heldCopy = heldCopy;
+  /** The row of an older server does not say why the job was frozen; the full job does. */
+  protected readonly standing = computed(() => ({...this.job(), freeze_data: this.data()?.detail?.freeze_data}));
+  /** The job above this one that has to go on first. */
+  protected readonly stoppedParent = computed(() =>
+    pausedWait(this.standing()) === 'parent' ? this.job().held_by_job_id : null);
   protected readonly waitingReason = waitingReason;
   protected readonly formatUsd = formatUsd;
   protected readonly shortId = shortJobId;

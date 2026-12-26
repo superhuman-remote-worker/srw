@@ -21,6 +21,9 @@ Two things say so, written together under the job's row lock:
   (:mod:`orchestrator.database.job_end_snapshot_hold`), and every background
   path reads it. When it runs out, the clean-up deletes the workspace as it
   always did. Nothing here deletes anything.
+
+A workspace on a volume is never kept: its files stay on the volume, which
+goes only once they are saved (:mod:`orchestrator.services.job_final_save`).
 """
 
 from __future__ import annotations
@@ -31,6 +34,8 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
+
+from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 
 UNSAVED_WORKSPACE_KEY = "_unsaved_workspace"
 
@@ -108,11 +113,56 @@ def _next_try(attempts: int, now: datetime, kept_until: datetime | None) -> str 
     return None if kept_until is not None and at >= kept_until else at.isoformat()
 
 
+def _may_be_claimed_since(context: Any, moment: datetime | None) -> bool:
+    """Whether the job's last claim can be from after ``moment``.
+
+    The marker names only the end of the claim's lease, so a claim of the last
+    minutes before ``moment`` counts too. So does one whose time is unknown.
+    """
+    claim = _decoded(context).get(WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY)
+    if claim is None:
+        return False
+    try:
+        lease = claim.get("queue_leased_until") or claim["lease_expires_at"]
+        return datetime.fromisoformat(lease) > moment
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return True
+
+
 class UnsavedWorkspaces:
     """The writes of the record and of the hold it stands for."""
 
     def __init__(self, store: Any) -> None:
         self._store = store
+
+    async def may_hold_files(
+        self,
+        job_id: str,
+        context: Any,
+        runtime_incarnation: str,
+        made_at: datetime | None,
+    ) -> bool:
+        """Whether somebody may have worked in this Pod of a finished job.
+
+        Nobody has when the Pod was not ready as the job ended, and no worker
+        or agent claimed the job after the cluster made it (``made_at``). A
+        clean-up that left the Pod wrote ``retiring_process_zero`` over
+        ``ready``: that is what a second end of the same Pod finds.
+        """
+
+        if _may_be_claimed_since(context, made_at):
+            return True
+        async with self._store.acquire() as conn:
+            was_ready = await conn.fetchval(
+                "SELECT intent.lifecycle_fingerprint ->> 'runtime_status' "
+                "IN ('ready', 'retiring_process_zero') "
+                "FROM managed_repository_workspace_cleanup_intents AS intent "
+                f"WHERE intent.owner_id = $1 AND {_JOB_END_INTENT} "
+                "AND intent.runtime_incarnation = $2::uuid",
+                UUID(str(job_id)),
+                str(runtime_incarnation),
+            )
+        return was_ready is not False
 
     async def keep(
         self,
@@ -125,12 +175,17 @@ class UnsavedWorkspaces:
         False when there is nothing to keep: the job is not finished, or no
         cleanup of its end waits for this Pod, or it was let go, or the
         workspace cannot be reached and was not ready when the job ended
-        (nothing worked in it).
+        (nothing worked in it, see :meth:`may_hold_files`), or its files are on
+        a volume.
         The first call sets how long it is kept; later ones count the try and
         set the next.
         """
 
         job_uuid, runtime = UUID(str(job_id)), str(UUID(str(runtime_incarnation)))
+        if await self._store.get_job_workspace_claim(
+            str(job_uuid), runtime_incarnation=runtime
+        ):
+            return False
         async with self._store.acquire() as conn:
             async with conn.transaction():
                 job = await conn.fetchrow(
@@ -144,7 +199,8 @@ class UnsavedWorkspaces:
                     return False
                 intent = await conn.fetchrow(
                     "SELECT intent.id, intent.lifecycle_fingerprint "
-                    "->> 'runtime_status' = 'ready' AS was_ready "
+                    "->> 'runtime_status' IN ('ready', 'retiring_process_zero') "
+                    "AS was_ready "
                     "FROM managed_repository_workspace_cleanup_intents AS intent "
                     f"WHERE intent.owner_id = $1 AND {_JOB_END_INTENT} "
                     "AND intent.runtime_incarnation = $2::uuid FOR UPDATE",

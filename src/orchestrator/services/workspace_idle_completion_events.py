@@ -205,9 +205,11 @@ async def record_completion_wait_on_conn(
             source_kind="completion",
             source_id=UUID(str(command_id)),
         )
+        # The receipt has proven that the Job's agent is the delivery's agent,
+        # or that this agent has left since it reported.
         if (
             linked is None
-            or command["accepted_agent_id"] != row["assigned_agent_id"]
+            or command["accepted_agent_id"] != linked["delivery"]["agent_id"]
             or source.get("pinned_delivery_id") != str(linked["delivery"]["id"])
         ):
             return False

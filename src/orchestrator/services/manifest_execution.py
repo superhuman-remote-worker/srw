@@ -408,7 +408,6 @@ class ManifestExecutionService:
             project_id=project_id,
             job_id=job_id,
             requested_workspace_backend=backend or "sandbox",
-            execution_lane="pinned",
             harness_image=custom_image,
             datasource_ids=datasource_ids,
             datasource_policy_revisions=policy_revisions,

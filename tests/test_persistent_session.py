@@ -8,6 +8,7 @@ swap_backend(), get_workspace_content(), cleanup().
 
 import asyncio
 import os
+import re
 import threading
 import time
 import uuid
@@ -1756,7 +1757,12 @@ class TestAttachExistingWorkspaceGuard:
         assert session.workspace_manager._initialized is True
         assert (tmp_path / "upload.pdf").read_text() == "doc"
         assert (tmp_path / "output").is_dir()
-        assert not any("rm -rf" in c for c in backend.shell_calls)
+        # The clone is refused here. All it may delete is its own folder beside
+        # the root and the .git it brought, never the root or a file in it.
+        beside = f"{tmp_path.parent}/.{tmp_path.name}.srw-clone"
+        deleted = re.findall(r"rm -rf -- ([^ ;]+)", " ".join(backend.shell_calls))
+        assert set(deleted) <= {beside, '"$b"', '"$b/.git"', ".git"}
+        assert len(deleted) == " ".join(backend.shell_calls).count("rm -rf")
 
     def test_probe_failure_fails_safe_to_preserve(self, tmp_path):
         """A broken probe must NOT fall through to the destructive init."""
@@ -2120,6 +2126,50 @@ class TestStatelessCloudMountClaimSetup:
 
         assert session.cloud_mount_manager is None
         assert "ENOTCONN" in session.cloud_mount_error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "way", ("mounts", "mount_fails", "no_folder_left", "sidecar", "not_known")
+    )
+    @pytest.mark.parametrize("moved", (False, True))
+    async def test_setup_keeps_what_the_home_folder_has(self, way, moved):
+        """The attach says it in the Session, also when no folder came up. If it
+        could not look, it says what it ``moved`` itself."""
+        aside = [
+            {
+                "folder": "docs",
+                "count": 1,
+                "files": ["draft.odt"],
+                "kept_in": "~/unsent-cloud-files/docs-20261225T010000Z",
+            }
+        ]
+        session = _make_session(
+            workspace_manager=SimpleNamespace(path="/workspace", backend=MagicMock())
+        )
+        assert session.cloud_files_put_aside is None
+        said = {"listed_at": 7, "folders": []} if moved else {"folders": aside}
+        manager = MagicMock(
+            mounts=[],
+            put_aside=None if way == "not_known" else said,
+            lost_uploads=[
+                {"folder": "team", "count": 1, "files": [], "waits": True},
+                *(aside if moved else ()),
+            ],
+        )
+        manager.start_all = AsyncMock(
+            side_effect=RuntimeError("no mount") if way == "mount_fails" else None
+        )
+
+        name = "RcloneMountManager"
+        cfg = {"driver": "rclone", "mounts": []}
+        if way == "sidecar":
+            name, cfg = "sidecar.SidecarMountWatcher", {**cfg, "delivery": "sidecar"}
+        with patch(f"shared.runtime.services.cloud_mount.{name}", return_value=manager):
+            await session._setup_cloud_mount(None if way == "no_folder_left" else cfg)
+
+        if way == "not_known":
+            said = {"listed_at": None, "folders": aside} if moved else None
+        assert session.cloud_files_put_aside == said
 
     @pytest.mark.asyncio
     async def test_exactly_rolled_back_optional_mount_degrades_stateless_setup(self):

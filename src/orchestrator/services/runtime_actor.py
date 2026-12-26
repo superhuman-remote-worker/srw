@@ -1891,16 +1891,16 @@ async def slide_thread_grant_on_liveness(
         async with db.acquire() as conn:
             updated = await conn.execute(
                 """
-                UPDATE runtime_actor_grants AS grant
-                   SET last_refreshed_at = now(),
+                UPDATE runtime_actor_grants AS g
+                   SET last_maintenance_at = now(),
                        refresh_expires_at = $2
                   FROM threads AS thread
                   JOIN agents AS agent
                     ON agent.id = thread.agent_id
                    AND agent.thread_id = thread.id
-                 WHERE grant.id = $1
-                   AND grant.thread_id = thread.id
-                   AND grant.agent_id = thread.agent_id
+                 WHERE g.id = $1
+                   AND g.thread_id = thread.id
+                   AND g.agent_id = thread.agent_id
                    AND thread.id = $3::uuid
                    AND thread.execution_lane = 'pinned'
                    AND thread.status IN ('created', 'active', 'awaiting_user')
@@ -1909,8 +1909,8 @@ async def slide_thread_grant_on_liveness(
                    AND thread.runtime_generation = $5::uuid
                    AND thread.runtime_attach_token
                        IS NOT DISTINCT FROM $6::uuid
-                   AND grant.revoked_at IS NULL
-                   AND grant.refresh_expires_at > now()
+                   AND g.revoked_at IS NULL
+                   AND g.refresh_expires_at > now()
                 """,
                 row["id"],
                 next_refresh_expires_at,

@@ -1,3 +1,4 @@
+import {DOCUMENT} from '@angular/common';
 import {effect, inject, Injectable, signal} from '@angular/core';
 import {catchError, EMPTY, firstValueFrom, map, Observable, Subject, switchMap, take} from 'rxjs';
 import {TranslocoService} from '@jsverse/transloco';
@@ -23,6 +24,7 @@ export const DEFAULT_LANG: SupportedLang = 'en';
 export class I18nService {
   private readonly transloco = inject(TranslocoService);
   private readonly settings = inject(SettingsService);
+  private readonly document = inject(DOCUMENT);
 
   /** Mirrors TranslocoService.getActiveLang() — safe to read in templates. */
   readonly activeLang = signal<SupportedLang>(DEFAULT_LANG);
@@ -42,7 +44,10 @@ export class I18nService {
     });
 
     this.transloco.langChanges$.subscribe((lang) => {
-      this.activeLang.set(this.toSupported(lang) ?? DEFAULT_LANG);
+      const active = this.toSupported(lang) ?? DEFAULT_LANG;
+      this.activeLang.set(active);
+      // Screen readers choose their voice by it, browsers their hyphenation.
+      this.document.documentElement.lang = active;
     });
 
     // When preferences load (or are updated), switch to the stored language

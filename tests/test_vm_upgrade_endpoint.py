@@ -315,6 +315,41 @@ class TestUpgradeToVm:
 
 
 # =============================================================================
+# Test: the lane an upgraded job runs on, as the application binds it
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("vm_mode", "lane_enabled", "expected"),
+    [
+        ("same-cluster", True, "stateless"),
+        ("same-cluster", False, None),  # the upgrade reads None as pinned
+        ("external", True, "pinned"),
+    ],
+)
+def test_upgrade_asks_the_installs_lane_resolver(
+    monkeypatch, vm_mode, lane_enabled, expected
+):
+    """The controls carry the resolver that job admission uses, bound to the
+    install's VM mode and worker lane."""
+    import orchestrator.main as main
+    from orchestrator.application import controls
+
+    resources = main.app.state.resources
+    monkeypatch.setenv("VM_MODE", vm_mode)
+    monkeypatch.setattr(resources.settings, "stateless_worker_enabled", lane_enabled)
+
+    dependencies = controls.job_control_operations(resources).dependencies
+
+    assert (
+        dependencies.resolve_execution_lane(
+            None, default_stateless=True, needs_vm=True, needs_sandbox=False
+        )
+        == expected
+    )
+
+
+# =============================================================================
 # Test: approve endpoint with vm_upgrade_required freeze type
 # =============================================================================
 

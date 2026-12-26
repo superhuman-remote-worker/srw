@@ -1251,9 +1251,10 @@ kubectl -n srw logs <pod> -c agent --previous
 
 A container workspace keeps its Pod for as long as its Job or Session lives,
 also while it only waits for a person. With idle release on, SRW saves such a
-workspace to the snapshot store, releases its Pod, and brings the workspace
-back when the work goes on. It is off by default and it is a preview: run it
-on a test installation before you turn it on where people work.
+workspace to the snapshot store, or leaves its files on its volume, releases
+its Pod, and brings the workspace back when the work goes on. It is off by
+default and it is a preview: run it on a test installation before you turn it
+on where people work.
 
 ```yaml
 orchestrator:
@@ -1280,17 +1281,24 @@ A change of these values replaces the orchestrator Pods.
 
 **What is never released.**
 
-- A workspace with a volume (`workspace.pvcEnabled`), and a VM workspace.
+- A VM workspace.
+- A Job whose work is not finished: its last report is not finished or is
+  parked, an action on the Job still runs, or a worker still has the Job. This
+  holds with `orchestrator.completionCommandsEnabled` on or off.
 - A pinned Session, including a legacy commissioned officer or conference.
   A named officer's wake check and worker follow the ordinary Job rules.
 - A workspace with an open IDE or SSH connection, and a Job's workspace while
-  a sub-job that shares its Pod runs.
-- A workspace whose home folder is larger than `s3.snapshotMaxSizeGb`, and a
-  Session whose home folder holds an entry the snapshot cannot read.
+  a sub-job that shares its Pod has not finished, also when that sub-job is
+  paused or waits itself.
+- A workspace without a volume whose home folder is larger than
+  `s3.snapshotMaxSizeGb`, and a Session without a volume whose home folder
+  holds an entry the snapshot cannot read.
 - A Session whose page is open in a browser. The open page keeps the Session
   awake; its wait starts when the page is closed or its computer goes to
   sleep.
-- Any workspace while the snapshot store does not answer or refuses writes.
+- A Session with follow-ups that still wait to be sent.
+- Any workspace without a volume while the snapshot store does not answer or
+  refuses writes.
 
 **What a release keeps.** SRW stops the workspace's processes, saves the home
 folder (`/home/agent-host`) to the snapshot store, checks the archive, and
@@ -1298,6 +1306,9 @@ only then removes the Pod. The archive holds the home folder and nothing
 else. Running processes are not kept, and neither are packages installed
 outside the home folder. The contents of `node_modules` folders and Python
 bytecode caches are left out, as are the credential files SRW manages itself.
+For a workspace on a volume (`workspace.pvcEnabled`) nothing is copied: only
+the Pod goes, and the volume stays with every file of the home folder. What was
+installed outside the home folder is lost there too.
 
 **What brings a workspace back.**
 
@@ -1310,29 +1321,46 @@ bytecode caches are left out, as are the credential files SRW manages itself.
 
 Approve, Cancel and Delete work on a Job whose workspace is asleep, and End
 and Delete on such a Session, without starting the workspace first.
-The agent is told once that its workspace was restored, or that its processes
-were stopped while its files were kept.
+The agent is told once that its workspace was asleep or was restored, or that
+its processes were stopped while its files were kept.
 
 **The snapshot at the end of a Job.** SRW also saves a Job's home folder to
 the snapshot store when the Job completes, fails or is cancelled, with idle
-release on or off. The Job's IDE opens from that snapshot later, until
-`s3.snapshotRetentionDays` (90 by default) after the Job's end; the Job's
-panel shows the date. The snapshot of a Job that is not finished, and of a
-Session, is kept as long as the Job or Session exists. Approve of a
-Job on the default lane whose workspace still runs does not take one yet: its
-Pod is removed a few minutes later without a final snapshot. A Job that was
-asleep when it was approved keeps the snapshot of its release.
+release on or off. The Job's IDE opens from that snapshot later, until the
+period for ended Jobs is over: `s3.snapshotRetentionDays` (90 by default) after
+the Job's end, or the number of days that an admin saved in the Cockpit. The
+Job's panel shows the date. The snapshot of a Job that is not finished is kept
+whatever its age. Approve of a Job on the default lane that has no volume and
+whose workspace still runs does not take one yet: its Pod is removed a few
+minutes later without a final snapshot. A Job without a volume that was asleep
+when it was approved keeps the snapshot of its release.
 
-When that snapshot cannot be taken, SRW keeps the workspace: see
-[below](#a-finished-job-whose-files-could-not-be-saved).
+**The volume at the end of a Job.** The volume of a Job is deleted only after
+its files are in the snapshot store, however the Job ends and whether it was
+asleep or not. Where that did not happen during the end, for example because
+the Job was asleep, the orchestrator does it a little later from a small Pod
+on the volume (`workspace-save-…`), for two Jobs at a time. When a save fails,
+the volume stays and the save is tried again; see
+[The volume of an ended Job stays](../docs/troubleshooting.md#the-volume-of-an-ended-job-stays).
+Deleting the Job deletes the volume without a save. Without a configured
+snapshot store there is nowhere to save to, and the volume is deleted when the
+Job ends. `orchestrator.jobFinalSave.enabled: false` turns only the later saves
+off: a Job that ends while its Pod runs is still saved and its volume deleted, and
+the other volumes stay. Volumes that wait for a save count against
+`workspace.resourceQuota`, so while the saves are off or the store is down they can
+use it up, and new workspaces cannot start.
+
+When that snapshot of a Job without a volume cannot be taken, SRW keeps the
+workspace: see [below](#a-finished-job-whose-files-could-not-be-saved).
 
 **When a workspace comes from Git instead.** Resume of a Job that failed or
 was cancelled does not use that snapshot: the Job gets a new workspace from
-its Git repository. The IDE of an ended Job opens from the Git repository
+its Git repository, unless its volume has not been deleted yet: then it goes on
+with the files on it. The IDE of an ended Job opens from the Git repository
 when the Job has no snapshot that can be used. In both cases files that were
-never committed are missing, and SRW says so. The agent is told at the
+never pushed are missing, and SRW says so. The agent is told at the
 Resume, the Job's panel shows **Workspace rebuilt from Git on …**, the IDE
-shows **Opened from the Git repository. Files that were never committed are
+shows **Opened from the Git repository. Files that were never pushed are
 missing.**, and the API carries it in `workspace_restored_from` and
 `git_fallback` (see [API](../docs/api.md#follow-and-control-a-job)).
 
@@ -1370,7 +1398,20 @@ until a try works. A permanent Delete with force ends the Session.
   archive SRW stores; a home folder larger than that is not released. The
   bundled Garage keeps every snapshot on one volume of
   `garage.dataStorageSize` (20Gi by default): size it for the snapshots you
-  keep.
+  keep. Those of an ended Job are kept for `s3.snapshotRetentionDays` days (90
+  by default), those of an ended Session for ever, until an admin sets other
+  periods in the Cockpit. `0` keeps them for ever; in earlier versions it
+  removed them at the next clean-up. The period starts at the latest of three
+  times: when the snapshot was made, when the store got it, and the end of the
+  Job or of the Session, with the clean-up of its workspace. For a failed or
+  cancelled Job the last change of its record counts, which can be later than
+  its end. The period of Sessions also covers
+  the snapshots of Sessions on a volume or a VM. Only a Session without a volume
+  can then no longer be resumed; one on a volume comes back with its files.
+- Give each installation a bucket of its own. Snapshots of a Job that the
+  installation has no record of count as those of a deleted Job and are removed
+  after the same period, so two installations with one bucket remove each
+  other's. Those of a Session without a record stay.
 - The store's key must be allowed to read, write and delete objects and to
   list the bucket. On AWS S3 that is `s3:GetObject`, `s3:PutObject` and
   `s3:DeleteObject` on the bucket's objects and `s3:ListBucket` on the
@@ -1381,23 +1422,46 @@ until a try works. A permanent Delete with force ends the Session.
   small object, `probes/idle-release-write-check`: on a bucket with
   versioning each check leaves a version and a delete marker, and a key that
   may not delete stops every release.
-- Leave `orchestrator.completionCommandsEnabled` off. A completion command
-  does not yet wait for, or wake, a workspace that is being released.
-- With `workspace.pvcEnabled: true` new workspaces get a volume, and idle
-  release never releases those. A workspace released without a volume comes
-  back without one, also after `workspace.pvcEnabled` was turned on.
+- With `orchestrator.completionCommandsEnabled` on, a report that is parked
+  keeps its Job awake until an administrator unparks or force-resolves it.
+  Both work only while the setting is on. If you turned it off with such a
+  report left over, turn it on again to resolve it.
+- With `workspace.pvcEnabled: true` new workspaces get a volume. A workspace
+  released without a volume comes back without one, also after
+  `workspace.pvcEnabled` was turned on.
+- `workspace.idlePodReleaseSeconds` (a day) leaves the waiting Jobs on a volume
+  to idle release while that is on. A Job whose release is refused again and
+  again therefore keeps its Pod, also after a day. See
+  [A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep)
+  for how to find it.
 - If you keep volumes on, also set
   `orchestrator.workspaceCleanupReconciliationEnabled: true`. With it off,
   nothing removes a workspace Pod that is being deleted, for example by a
   node drain or an eviction. A Job that waits for a review on such a Pod
-  fails when it is resumed, and its volume is deleted with the files on it.
+  fails when it is resumed.
 
-**Switching it off.** No new release begins. A release that has begun is
-finished, or cancelled if it had not stopped anything yet. Workspaces that
-are asleep still come back.
+**Switching it off.** No new release begins. A Session's release that has begun
+is finished, or cancelled if it had not stopped anything yet; a Job's is closed
+at the Job's next wake. Workspaces that are asleep still come back.
+
+**Before you go back to an earlier version** that does not put workspaces on a
+volume to sleep, wake every one that is asleep on a volume: a Session with a
+message or an SSH connection, a Job by opening its IDE or with Resume. Then
+switch idle release off before they fall asleep again, look once more, and wake
+what is still shown as asleep or as pausing: that works with idle release off
+too. Do not end the Sessions instead: an earlier version cannot resume a Session
+that was ended while it slept on a volume. The volumes of ended Jobs that still
+wait for their save stay where they are: the earlier version neither saves nor
+deletes them. Delete of a Job that slept, or lost its Pod to
+`workspace.idlePodReleaseSeconds`, answers 503 there for as long as its claim
+`pvc-workspace-<first 12 characters of the Job's id>` exists. A Pod
+`workspace-save-<first 12 characters of the Job's id>` whose save was running
+stays there too and holds the volume; remove those Pods in the namespace of the
+workspaces with `kubectl delete pod -l srw/save-for-job`.
 
 **When something looks wrong.** See
 [A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep),
+[The storage of a workspace is gone or was replaced](../docs/troubleshooting.md#the-storage-of-a-workspace-is-gone-or-was-replaced),
 [A Job shows "Workspace start needs attention"](../docs/troubleshooting.md#a-job-shows-workspace-start-needs-attention)
 and
 [The IDE says it opened from the Git repository](../docs/troubleshooting.md#the-ide-says-it-opened-from-the-git-repository).
@@ -1408,7 +1472,9 @@ When a Job completes, fails or is cancelled, SRW saves its home folder to the
 snapshot store and deletes its workspace. If the snapshot fails twice, or the
 store does not take a small test object, or the workspace does not answer, the
 workspace is **kept**, with idle release on or off. The Job's status does not
-change and its end does not wait.
+change and its end does not wait. This is about a Job without a volume. Of a Job
+on a volume only the volume is kept, for as long as it takes: see
+[The volume of an ended Job stays](../docs/troubleshooting.md#the-volume-of-an-ended-job-stays).
 
 SRW tries again after 5 and 30 minutes, 2 and 8 hours, and then once a day,
 one workspace at a time. Once the files are saved the workspace is deleted.
@@ -2494,7 +2560,8 @@ After the upgrade:
   installed outside its home folder are not in it.
 - **The orchestrator mounts a scratch volume for snapshot archives**
   (`orchestrator.snapshotTmp.sizeLimit`), an `emptyDir` on the node's disk.
-  Its limit is the larger of 32Gi and three times `s3.snapshotMaxSizeGb`.
+  Its limit is the larger of 32Gi and three times `s3.snapshotMaxSizeGb`
+  (five times now, see below).
   Every capture and restore that runs at the same time shares it, and the
   kubelet evicts the orchestrator Pod when the volume grows past the limit.
   Raise the limit if you raised `s3.snapshotMaxSizeGb` and many Jobs end
@@ -2510,6 +2577,36 @@ After the upgrade:
   to the workspaces that exist.
 - **Idle release is off.** See
   [Idle release for container workspaces](#idle-release-for-container-workspaces-preview).
+
+### The volumes of ended Jobs are saved before they are deleted (0.6.2)
+
+The volume of an ended Job (`workspace.pvcEnabled`) is now deleted only after its
+files are in the snapshot store.
+
+After the upgrade:
+
+- **The volumes that ended Jobs still have are saved and then deleted,** two at a
+  time. A save takes one or two minutes, so 1,000 volumes take about half a day
+  to a day (estimated, not measured). A Job that has just ended does not wait for
+  them.
+- **The snapshot store needs room for all these archives.** The bundled Garage has
+  one volume of `garage.dataStorageSize` (20Gi by default). If there is not
+  enough room, set `orchestrator.jobFinalSave.enabled: false` with the upgrade: these
+  volumes stay, and their saves begin when you turn it on.
+- **The saved files are deleted after the retention time.** The archive of an ended
+  Job is kept for `s3.snapshotRetentionDays` days (90 by default) from the save on, and
+  is gone for good seven days later. Files on a volume that an earlier version left
+  behind were kept without a limit; with the defaults they are gone about 97 days after
+  the upgrade. To keep them for ever, set `s3.snapshotRetentionDays: "0"` before the
+  period ends. If an admin saved a number under **Admin → Users → How long saved
+  workspaces are kept** in the Cockpit, only that number counts: set it to 0 there.
+- **Resume of a Job that failed or was cancelled earlier starts from Git after the
+  save,** and does not put the saved files back. Take what you need out of the store
+  first: the archive is `jobs/<Job's id>/env.tar.zst` in the bucket.
+- **The scratch volume for snapshot archives may grow larger.** Its limit is the
+  larger of 32Gi and five times `s3.snapshotMaxSizeGb` (50Gi by default, before:
+  32Gi), unless `orchestrator.snapshotTmp.sizeLimit` is set. The limit reserves
+  no space on the node.
 
 ### What an upgrade leaves alone in the bundled Keycloak realm
 

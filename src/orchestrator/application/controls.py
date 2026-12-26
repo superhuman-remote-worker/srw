@@ -58,6 +58,7 @@ from orchestrator.services import (
     job_freeze_notifications as job_freeze_notification_service,
     job_mutation_controls,
     job_start_bundle,
+    job_vm_without_charge,
     job_workspace_authority,
     job_workspace_history_cleanup,
     job_workspace_runtime,
@@ -87,6 +88,7 @@ from orchestrator.services import (
     thread_rewind as thread_rewind_operations,
     thread_workspace_delivery,
     vm_provisioner as vm_provisioner_module,
+    vm_thread_legacy_absence,
     vm_workspace_policy,
     vm_workspace_recovery_store as vm_workspace_recovery_store_module,
     workspace,
@@ -104,6 +106,7 @@ from orchestrator.services.pinned_retirement import (
     PinnedRetirementDependencies,
     PinnedRetirementOperations,
 )
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.runtime.core import loader as loader_module
 
 logger = logging.getLogger(__name__)
@@ -304,6 +307,11 @@ def job_control_operations(
             get_vm_context=job_workspace_runtime.get_vm_context,
             recovery_store=vm_workspace_recovery_store_module.VMWorkspaceRecoveryStore(
                 resources.postgres_db
+            ),
+            resolve_execution_lane=bound(
+                job_workspace_runtime.resolve_requested_job_execution_lane,
+                preparation_composition.job_workspace_runtime_dependencies,
+                resources,
             ),
             job_mint_gate=connector_minted_credentials.job_mint_gate,
             archive_and_cleanup_workspace=(
@@ -538,9 +546,24 @@ def job_mutation_operations(
                     job_id,
                 )
             ),
-            archive_and_delete_workspace=functools.partial(
-                thread_retirement_operations(resources).archive_and_cleanup_workspace,
-                discard_unsaved_files=True,
+            reclaim_kept_job_volume=lambda job_id: (
+                container_provisioner_module.container_provisioner.reclaim_kept_job_volume(
+                    WorkspaceOwner.job(job_id), without_save=True
+                )
+            ),
+            job_without_failed_vm=lambda job: (
+                vm_thread_legacy_absence.job_without_failed_vm(
+                    job,
+                    store=resources.postgres_db,
+                    vm_provisioner=vm_provisioner_module.vm_provisioner,
+                )
+            ),
+            job_vm_without_charge=job_vm_without_charge.JobVMWithoutCharge(
+                resources.postgres_db,
+                vm_workspace_recovery_store_module.VMWorkspaceRecoveryStore(
+                    resources.postgres_db
+                ),
+                vm_provisioner_module.vm_provisioner,
             ),
             end_live_talks=bound(
                 live_retire.end_job_talks,
@@ -650,6 +673,7 @@ def thread_resume_operations(
             agent_provisioner=agent_provisioner_module.agent_provisioner,
             persistent_provisioner=persistent_provisioner_module.persistent_provisioner,
             container_provisioner=container_provisioner_module.container_provisioner,
+            vm_provisioner=vm_provisioner_module.vm_provisioner,
             workspace_suspension_service=workspace_suspension.workspace_suspension_service,
             main_cloud_router=resources.main_cloud_router,
             officer_conference_service=officer_conference_service,
@@ -829,4 +853,5 @@ def job_assignment_dependencies(
         archive_and_cleanup_workspace=(
             thread_retirement_operations(resources).archive_and_cleanup_workspace
         ),
+        container_provisioner=container_provisioner_module.container_provisioner,
     )

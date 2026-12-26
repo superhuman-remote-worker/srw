@@ -550,6 +550,51 @@ class TestAct:
         )
         assert outcome["notification"]["resolved_by"] == "user:" + USER
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", ["stamp", "resolve", "both"])
+    async def test_an_error_after_the_action_is_not_a_failed_action(
+        self, handlers, failing, caplog
+    ):
+        """The reply is delivered by then; a 500 would have it sent again."""
+
+        @cat.register_action("incident", "open")
+        async def _open(ctx):
+            return cat.ActionResult(result={"sequence": 2}, resolve=True)
+
+        svc = self._svc(_row())
+        lost = ConnectionError("connection lost")
+        if failing in ("stamp", "both"):
+            svc._db.stamp_notification_interacted.side_effect = lost
+        if failing in ("resolve", "both"):
+            svc._db.resolve_notification.side_effect = lost
+        with caplog.at_level("ERROR"):
+            outcome = await svc.act(
+                notification_id="n-1", user={"id": USER}, action_type="open", params={}
+            )
+        assert outcome["result"] == {"sequence": 2}
+        # One failed stamp does not keep the other one from being written.
+        svc._db.stamp_notification_interacted.assert_awaited_once()
+        svc._db.resolve_notification.assert_awaited_once()
+        shown = outcome["notification"]
+        assert shown["id"] == "n-1"
+        assert bool(shown["resolved_at"]) is (failing == "stamp")
+        assert bool(shown["interacted_at"]) is (failing == "resolve")
+        errors = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == (2 if failing == "both" else 1)
+
+    @pytest.mark.asyncio
+    async def test_an_error_of_the_action_itself_is_still_raised(self, handlers):
+        @cat.register_action("incident", "open")
+        async def _open(ctx):
+            raise ConnectionError("not delivered")
+
+        svc = self._svc(_row())
+        with pytest.raises(ConnectionError):
+            await svc.act(
+                notification_id="n-1", user={"id": USER}, action_type="open", params={}
+            )
+        svc._db.stamp_notification_interacted.assert_not_awaited()
+
 
 class TestResolveSource:
     @pytest.mark.asyncio

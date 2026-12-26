@@ -1527,7 +1527,11 @@ class UniversalAgent:
                     if decision:
                         from agent.tools.core.job import seed_final_phase_data
 
-                        seed_final_phase_data(job_id, decision)
+                        seed_final_phase_data(
+                            job_id,
+                            decision,
+                            checkpoint_values.get("completion_decision"),
+                        )
                 except Exception as e:
                     logger.warning(
                         f"[{job_id}] Completion-decision hydration failed "
@@ -4259,6 +4263,7 @@ class UniversalAgent:
                 git_remote_url=metadata.get("git_remote_url"),
                 branch_name=metadata.get("branch_name"),
                 repositories=metadata.get("repositories"),
+                resumed=resume,
             ),
             backend=workspace_backend,
         )
@@ -4298,7 +4303,14 @@ class UniversalAgent:
             except Exception as e:
                 logger.warning(f"Reattach probe failed for job {job_id}: {e}")
                 _reattached = False
-        if _reattached:
+        # A clone from an earlier try whose setup was cut off is finished with
+        # the clone below, not taken for a tree the job has worked in.
+        _clone_unfinished = bool(
+            _reattached
+            and metadata.get("git_remote_url")
+            and self._workspace_manager.setup_unfinished
+        )
+        if _reattached and not _clone_unfinished:
             logger.info(
                 f"Reattached workspace detected for job {job_id} — preserving "
                 f"existing files (no clone, no re-init)"
@@ -4373,21 +4385,25 @@ class UniversalAgent:
         # The clone comes before the phase snapshot this agent may hold: git
         # refuses a root that already has files, and what the job pushed wins
         # over the agent's own copy.
-        if resume and metadata.get("git_remote_url") and not _backend_has(".git"):
-            from agent.core.workspace import _CLONE_ATTEMPTS, _clone_repo_with_retry
+        if (
+            resume
+            and metadata.get("git_remote_url")
+            and (_clone_unfinished or not _backend_has(".git"))
+        ):
+            from agent.core.workspace import _CLONE_ATTEMPTS
 
             logger.info(f"Pod handoff: cloning workspace for job {job_id}")
-            # On an empty root a second attempt can succeed, and the phase
-            # snapshot is no substitute for what the job pushed. A root that
-            # holds the job's files refuses every clone, so one try is enough.
-            _root_is_empty = _shell_workspace and not workspace_is_seeded(
+            # On a root without the job's files a second attempt can succeed,
+            # and the phase snapshot is no substitute for what the job pushed.
+            # Other files may be there, and stay: the clone is refused if it
+            # would write over one. A root that holds the job's files refuses
+            # every clone, so one try is enough.
+            _root_is_fresh = _shell_workspace and not workspace_is_seeded(
                 self._workspace_manager.backend
             )
-            git_mgr = _clone_repo_with_retry(
-                metadata["git_remote_url"],
-                self._workspace_manager.path,
-                backend=self._workspace_manager.backend,
-                attempts=_CLONE_ATTEMPTS if _root_is_empty else 1,
+            git_mgr = self._workspace_manager.clone_job_repository(
+                attempts=_CLONE_ATTEMPTS if _root_is_fresh else 1,
+                keep_files=_root_is_fresh,
             )
             if git_mgr:
                 # Land on the branch this job owns. `create=True` because the
@@ -4402,7 +4418,6 @@ class UniversalAgent:
                 ensure_job_branch(git_mgr, metadata, job_id, create=True)
 
                 self._workspace_manager._git_manager = git_mgr
-                self._workspace_manager._initialized = True
 
                 # Clone source/reference repos if project workspace
                 if metadata.get("repositories"):
@@ -4411,6 +4426,7 @@ class UniversalAgent:
                 if _shell_workspace:
                     self._workspace_cloned_on_resume = True
                     self._add_snapshot_files_the_clone_lacks(job_id, workspace_backend)
+                self._workspace_manager.finish_setup()
 
                 self._todo_manager = TodoManager(
                     workspace=self._workspace_manager,
@@ -4422,6 +4438,8 @@ class UniversalAgent:
                 log_git_restore("UniversalAgent._setup_job_workspace", owner=job_id)
                 logger.info(f"Pod handoff complete for job {job_id}")
                 return metadata or {}
+            if _root_is_fresh and not metadata.get("repositories"):
+                self._workspace_manager.refuse_files_a_snapshot_would_replace()
             logger.warning(
                 f"Pod handoff clone failed for job {job_id}, falling through to normal init"
             )

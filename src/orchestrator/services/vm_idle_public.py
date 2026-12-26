@@ -12,6 +12,13 @@ from typing import Any
 from uuid import UUID
 
 from orchestrator.services.vm_creation_owner_view import thread_creation_is_starting
+from orchestrator.services.vm_kept_disk import (
+    VOLUME_MISSING,
+    VOLUME_REPLACED,
+    VOLUME_UNCHECKED,
+    not_there_view,
+)
+from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.workspace_idle_policy import (
     DEFAULT_WARM_SECONDS,
     IdlePolicyError,
@@ -31,7 +38,20 @@ _SAFE_REASONS = {
     "effect_unavailable",
     "phase_approval_source_changed",
     "active_workspace_access",
+    "start_timed_out",
+    "workspace_start_failed",
+    "restore_failed",
+    "disk_missing",
+    DISK_UNUSABLE,
+    "disk_goes_with_vm",
+    VOLUME_MISSING,
+    VOLUME_REPLACED,
+    VOLUME_UNCHECKED,
+    "execution_manifest_changed",
+    "job_admission_expired",
 }
+# Asleep, but not by the ordinary way: the last wake was given up.
+_FAILED_WAKE = {"workspace_start_failed", "restore_failed"}
 
 
 def _object(value: Any) -> dict[str, Any]:
@@ -62,14 +82,23 @@ def project_vm_idle_state(
         return None
     context = _object(row["context"] if owner_kind == "job" else row["metadata"])
     vm = _object(context.get("vm"))
+    ended = row["status"] in {"completed", "failed", "cancelled", "ended"}
+    if not ended and (lost := not_there_view(owner_kind, context)) is not None:
+        return lost
     if not vm:
         return None
     if (owner_kind == "thread" and row["execution_lane"] != "pinned") or (
         owner_kind == "job" and row["execution_lane"] not in {"stateless", "pinned"}
     ):
         return {"state": "unsupported", "reason_code": "unsupported_lane"}
-    if row["status"] in {"completed", "failed", "cancelled", "ended"}:
+    if ended:
         return None
+    if (
+        vm.get("status") == "failed"
+        and vm.get("error_code") == DISK_UNUSABLE
+        or row.get("vm_creation_stopped") == DISK_UNUSABLE
+    ):
+        return {"state": "wake_held", "reason_code": DISK_UNUSABLE}
 
     document = _object(row.get("workspace_idle_episode"))
     episode = None
@@ -87,11 +116,21 @@ def project_vm_idle_state(
         and episode
         and str(row.get("idle_episode_id")) == episode.episode_id
     ):
+        reason = row.get("idle_reason")
+        if phase == "suspended" and reason in _FAILED_WAKE:
+            phase = "wake_held"
         result: dict[str, Any] = {"state": phase}
+        if phase == "waking" and reason in _SAFE_REASONS:
+            # A wait that ends by itself, for example for a free machine.
+            result["reason_code"] = reason
         if phase in {"release_held", "wake_held"}:
-            reason = row.get("idle_reason")
             result["reason_code"] = (
-                reason if reason in _SAFE_REASONS else "workspace_attention"
+                # Held, this one VM may still come up; no other is started.
+                "start_overdue"
+                if reason == "start_timed_out"
+                else reason
+                if reason in _SAFE_REASONS
+                else "workspace_attention"
             )
             retry = row.get("idle_retry_after")
             if retry is not None:
@@ -273,6 +312,12 @@ async def read_vm_idle_states(
             f"SELECT owner.id,owner.status,owner.execution_lane,owner.{document},"
             f"{retirement_fields}owner.workspace_idle_episode,owner.workspace_idle_revision,"
             f"{retained_prior_episode_proof}"
+            # Why the durable creation of the current VM stopped. The kind is not
+            # a parameter: the index of the Sessions is a partial one.
+            "(SELECT retry.reason FROM vm_creation_retries retry "
+            f"WHERE retry.owner_kind='{owner_kind}' AND retry.{owner_kind}_id=owner.id "
+            "AND retry.state='attention' AND retry.provision_generation::text="
+            f"owner.{document}->'vm'->>'provision_generation') AS vm_creation_stopped,"
             "op.id AS idle_operation_id,op.phase AS idle_phase,op.episode_id AS idle_episode_id,"
             "op.reason AS idle_reason,op.retry_after AS idle_retry_after "
             f"FROM {table} owner LEFT JOIN LATERAL ("

@@ -33,7 +33,7 @@ async def _completed_lifecycle_purge(store_db, monkeypatch, *, process_zero=True
     )
     owner_id = retry["job_id"]
     await store_db.execute(
-        "UPDATE jobs SET status='pending_review',"
+        "UPDATE jobs SET status='completed',"
         "context=jsonb_set(context,'{vm,status}',"
         "'\"retiring_process_zero\"'::jsonb) WHERE id=$1",
         owner_id,
@@ -101,7 +101,7 @@ async def _completed_lifecycle_purge(store_db, monkeypatch, *, process_zero=True
         metadata={
             "scope": "job",
             "execution_lane": "pinned",
-            "job_status": "pending_review",
+            "job_status": "completed",
             "vm_status": "retiring_process_zero",
         },
     )
@@ -199,16 +199,13 @@ async def test_completed_lifecycle_vm_delete_yields_exact_physical_terminal_pack
     assert receipt["generations"] == [prior]
 
 
-@pytest.mark.asyncio
-async def test_completed_lifecycle_parent_closes_exact_unbound_approval_marker(
-    db,  # noqa: F811
-    monkeypatch,
-):
-    retry, _, _ = await _completed_lifecycle_purge(db, monkeypatch)
+async def _is_approved(db, retry, **marker):  # noqa: F811
+    """The clean-up that an approval orders, and that nobody has ticked off yet."""
     marker = {
         "version": 1,
         "source": "approve",
         "provision_generation": str(retry["provision_generation"]),
+        **marker,
     }
     await db.execute(
         "UPDATE jobs SET context=jsonb_set(context,"
@@ -216,6 +213,81 @@ async def test_completed_lifecycle_parent_closes_exact_unbound_approval_marker(
         retry["job_id"],
         json.dumps(marker),
     )
+
+
+@pytest.mark.asyncio
+async def test_the_marker_of_an_approval_does_not_hold_the_delete(db, monkeypatch):  # noqa: F811
+    """A Delete reaches the row when the VM, its disk and the repository are gone.
+    Nothing is left that the marker could stand for, and nobody can go back. What
+    holds the row is the proof itself: see the next test."""
+    retry, _, _ = await _completed_lifecycle_purge(db, monkeypatch)
+    await _is_approved(db, retry)
+
+    assert await db.delete_job(str(retry["job_id"])) is True
+
+    receipt = await db.fetchval(
+        "SELECT deletion_receipt FROM vm_job_creation_owners WHERE job_id=$1",
+        retry["job_id"],
+    )
+    receipt = json.loads(receipt) if isinstance(receipt, str) else receipt
+    assert [packet["kind"] for packet in receipt["generations"]] == ["physical_stop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("left", "why"),
+    [
+        ("vm", "active workspace authority"),
+        ("clean_up", "cleanup or access remains open"),
+        ("no_proof", "no exact terminal proof"),
+        ("kept_by_a_cancel", "active workspace authority"),
+    ],
+)
+async def test_what_an_approval_has_left_holds_the_delete(
+    db,  # noqa: F811
+    monkeypatch,
+    left,
+    why,
+):
+    retry, parent, _ = await _completed_lifecycle_purge(db, monkeypatch)
+    await _is_approved(
+        db, retry, **({"retention_policy": 4} if left == "kept_by_a_cancel" else {})
+    )
+    async with db.acquire() as conn, conn.transaction():
+        # The rows of a purge that is done cannot be changed.
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        if left == "vm":
+            await conn.execute(
+                "UPDATE jobs SET context=jsonb_set(context,'{vm,status}',"
+                "'\"retiring_process_zero\"') WHERE id=$1",
+                retry["job_id"],
+            )
+        elif left == "clean_up":
+            await conn.execute(
+                "UPDATE vm_workspace_cleanup_admissions "
+                "SET completed_at=NULL,outcome=NULL WHERE id=$1",
+                parent.admission_id,
+            )
+        elif left == "no_proof":
+            await conn.execute(
+                "DELETE FROM vm_resource_cleanup_stop_receipts "
+                "WHERE cleanup_admission_id=$1",
+                parent.admission_id,
+            )
+
+    with pytest.raises(JobVMAuditNotReady, match=why):
+        await db.delete_job(str(retry["job_id"]))
+
+    assert await db.get_job(str(retry["job_id"])) is not None
+
+
+@pytest.mark.asyncio
+async def test_completed_lifecycle_parent_closes_exact_unbound_approval_marker(
+    db,  # noqa: F811
+    monkeypatch,
+):
+    retry, _, _ = await _completed_lifecycle_purge(db, monkeypatch)
+    await _is_approved(db, retry)
     assert (
         await db.fetchval(
             "SELECT vm_job_terminal_packet_evidence($1)", retry["request_id"]
@@ -224,8 +296,6 @@ async def test_completed_lifecycle_parent_closes_exact_unbound_approval_marker(
     )
     candidates = await db.list_terminal_vm_cleanup_jobs(limit=25)
     assert str(retry["job_id"]) in {row["id"] for row in candidates}
-    with pytest.raises(JobVMAuditNotReady, match="active workspace authority"):
-        await db.delete_job(str(retry["job_id"]))
     assert await db.complete_lifecycle_terminal_vm_cleanup_marker(
         str(retry["job_id"]),
         expected_generation=str(retry["provision_generation"]),

@@ -750,6 +750,9 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: SNAPSHOT_TMPDIR
+            # Read once at startup; a change here replaces the Pod.
+            - name: JOB_FINAL_SAVE_ENABLED
+              value: {{ dig "enabled" true (.Values.orchestrator.jobFinalSave | default dict) | quote }}
             # Gitea
             - name: GITEA_URL
               valueFrom:

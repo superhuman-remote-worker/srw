@@ -1059,6 +1059,7 @@ async def test_actual_create_json_keeps_row_nulls_extensions_and_serialization(
         "workspace_restored_at": None,
         # Until when a finished job's saved files are kept.
         "snapshot_kept_until": None,
+        "workspace_saved_copy": False,
     }
     wire.db.create_job.assert_awaited_once()
     wire.provision.assert_awaited_once()

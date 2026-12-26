@@ -6,7 +6,7 @@ import {HttpTestingController, provideHttpClientTesting} from '@angular/common/h
 import {TestBed} from '@angular/core/testing';
 import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
-import {BehaviorSubject, Subject, of, throwError} from 'rxjs';
+import {BehaviorSubject, Observable, Subject, of, throwError} from 'rxjs';
 import {liveSessionFixture} from '../../core/models/fixtures/live-session.fixture';
 import {LiveSession} from '../../core/models/live-session.model';
 import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
@@ -255,6 +255,42 @@ describe('typed workspace creation on job rows', () => {
     component.resumeJob('starting');
 
     expect(api.resumeJob).not.toHaveBeenCalled();
+  });
+
+  it('says on a paused job who holds it, and offers Resume only where the server takes it', async () => {
+    const paused = (id: string, extra: Partial<JobSummary>) => job(id, {status: 'paused', ...extra});
+    const {fixture, component, api} = mountLogic({rendered: true, api: {
+      getJobsPage: vi.fn().mockReturnValue(of(page([
+        paused('held', {held_by: 'public_pause'}),
+        paused('queued', {held_by: null}),
+        paused('unknown', {held_by: 'worker_execution_outcome_unknown', error_message: 'The outcome is unknown.'}),
+        paused('parked', {held_by: 'completion_report_parked', error_message: 'An older reason.'}),
+        paused('below', {held_by: null, held_by_job_id: 'held'}),
+        paused('archived', {held_by: null, freeze_type: 'project_archived'}),
+      ]))),
+    }});
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    const rows = new Map([...(fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row)')]
+      .map((row) => [row.querySelector('.job-id')?.textContent?.trim() ?? '', row] as const)
+      .filter(([id]) => id));
+    const offers = (selector: string) => [...rows].filter(([, row]) =>
+      [...row.querySelectorAll(selector)].some((item) => item.textContent?.includes('jobs.action.resume'))).map(([id]) => id);
+    expect(offers('app-button')).toEqual(['held', 'archived']);
+    expect(offers('app-menu-item')).toEqual(['held', 'archived']);
+    for (const id of rows.keys()) component.resumeJob(id);
+    expect(vi.mocked(api.resumeJob).mock.calls.map(([id]) => id)).toEqual(['held', 'archived']);
+
+    const badges = [...rows].map(([, row]) => row.querySelector('.status-cell-inner app-badge')?.textContent?.trim());
+    expect(badges).toEqual(['jobs.status.paused', 'jobResult.queued', ...Array(4).fill('jobs.status.paused')]);
+    const text = (id: string) => rows.get(id)!.querySelector('.prompt-cell')!.textContent;
+    expect(text('unknown')).toContain('The outcome is unknown.');
+    expect(text('parked')).toContain('jobs.detail.reportParked');
+    expect(text('parked')).not.toContain('An older reason.');
+    expect(text('below')).toContain('jobs.detail.parentStopped');
+    expect(text('archived')).toContain('jobs.detail.projectArchived');
+    expect(text('queued')).not.toContain('jobs.detail.pausedReason');
   });
 
   it('names the exit code when a Job container exited before it was ready', async () => {
@@ -728,6 +764,116 @@ describe('JobListComponent — server-resolved tree', () => {
     ).toBe(giteaUrl);
   });
 
+  describe('the IDE of a sleeping VM', () => {
+    const cold = {status: 'ready', requires_activation: true, access_lease_id: 'original-lease'};
+    const active = {status: 'active', access_lease_id: 'original-lease', code_server_url: 'https://example.test/ide'};
+
+    /** One click on "Open IDE"; the VM is asleep and the server admits one lease. */
+    function clickOpen(activation: Observable<any>, poll: unknown) {
+      vi.useFakeTimers();
+      const startIdeSession = vi.fn()
+        .mockReturnValueOnce(of({status: 'restoring', access_lease_id: 'original-lease'}))
+        .mockReturnValue(activation);
+      const getIdeSession = vi.fn().mockReturnValue(of(poll));
+      const closeVmIdeLease = vi.fn(() => of(void 0));
+      const toast = {warning: vi.fn()};
+      const {fixture, component} = mountLogic({
+        api: {startIdeSession, getIdeSession, closeVmIdeLease} as Partial<ApiService>,
+        providers: [{provide: AppToastService, useValue: toast}],
+      });
+      fixture.detectChanges();
+      component.jobs.set([job('vm', {
+        status: 'waiting', workspace_lifecycle: {state: 'suspended'},
+        workspace_contract: {assigned_backend: 'vm', state: 'waiting'},
+      }) as JobSummary]);
+      const tab = {
+        opener: null, document: {title: '', body: {textContent: ''}},
+        location: {href: ''}, close: vi.fn(), closed: false,
+      };
+      const opened = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+      component.openIde('vm');
+      const done = () => {
+        fixture.destroy();
+        opened.mockRestore();
+        vi.useRealTimers();
+      };
+      return {component, fixture, opened, startIdeSession, getIdeSession, closeVmIdeLease, toast, tab, done};
+    }
+
+    it('completes cold VM IDE startup once on the original lease', async () => {
+      const {startIdeSession, getIdeSession, tab, done} = clickOpen(of(active), {status: 'restoring'});
+      try {
+        await vi.advanceTimersByTimeAsync(360_000);
+        expect(tab.close).not.toHaveBeenCalled();
+        getIdeSession.mockReturnValue(of(cold));
+        await vi.advanceTimersByTimeAsync(9000);
+        expect(startIdeSession.mock.calls).toEqual([['vm'], ['vm', 'original-lease']]);
+        expect(tab.location.href).toBe('https://example.test/ide');
+        expect(tab.close).not.toHaveBeenCalled();
+      } finally {
+        done();
+      }
+    });
+
+    it.each(['lost reply', 'closed tab'])('does not replay cold IDE activation after %s', async failure => {
+      const activation = new Subject<any>();
+      const {startIdeSession, closeVmIdeLease, toast, tab, done} = clickOpen(activation, cold);
+      try {
+        await vi.advanceTimersByTimeAsync(12_000);
+        expect(startIdeSession.mock.calls).toEqual([['vm'], ['vm', 'original-lease']]);
+        if (failure === 'closed tab') tab.closed = true;
+        activation.next(failure === 'lost reply' ? null : active);
+        await vi.advanceTimersByTimeAsync(12_000);
+        expect(startIdeSession).toHaveBeenCalledTimes(2);
+        expect(tab.location.href).toBe('');
+        expect(closeVmIdeLease).toHaveBeenCalledWith('vm', 'original-lease');
+        // Whoever closed the tab knows why there is no IDE.
+        expect(toast.warning).toHaveBeenCalledTimes(failure === 'lost reply' ? 1 : 0);
+      } finally {
+        done();
+      }
+    });
+
+    it('stops waiting after 15 minutes by the clock', async () => {
+      const {component, closeVmIdeLease, toast, tab, done} = clickOpen(of(active), {status: 'restoring'});
+      try {
+        vi.setSystemTime(Date.now() + 15 * 60_000);
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(tab.close).toHaveBeenCalledTimes(1);
+        expect(closeVmIdeLease).toHaveBeenCalledExactlyOnceWith('vm', 'original-lease');
+        expect(toast.warning).toHaveBeenCalledExactlyOnceWith(en.jobs.lifecycle.wakeTimedOut);
+        expect(component.ideLoadingJobIds().has('vm')).toBe(false);
+      } finally {
+        done();
+      }
+    });
+
+    it.each(['leaving the list', 'a second click'])('closes the waiting tab and its lease on %s', async way => {
+      const {component, fixture, opened, startIdeSession, closeVmIdeLease, toast, tab, done} =
+        clickOpen(of({status: 'restoring', access_lease_id: 'second-lease'}), {status: 'restoring'});
+      const second = {...tab, document: {title: '', body: {textContent: ''}}, close: vi.fn()};
+      try {
+        await vi.advanceTimersByTimeAsync(3000);
+        if (way === 'leaving the list') {
+          fixture.destroy();
+        } else {
+          opened.mockReturnValue(second as unknown as Window);
+          component.openIde('vm');
+        }
+        expect(tab.close).toHaveBeenCalledTimes(1);
+        expect(closeVmIdeLease).toHaveBeenCalledExactlyOnceWith('vm', 'original-lease');
+        expect(toast.warning).not.toHaveBeenCalled();
+        if (way === 'a second click') {
+          expect(startIdeSession.mock.calls).toEqual([['vm'], ['vm']]);
+          expect(second.close).not.toHaveBeenCalled();
+          expect(component.ideLoadingJobIds().has('vm')).toBe(true);
+        }
+      } finally {
+        done();
+      }
+    });
+  });
+
   it('opens a suspended VM IDE from the click and uses the admitted URL', () => {
     const startIdeSession = vi.fn().mockReturnValue(of({
       status: 'active', access_lease_id: 'lease-1',
@@ -793,6 +939,45 @@ describe('JobListComponent — server-resolved tree', () => {
         }
       },
     );
+
+    it.each([
+      ['active', []],
+      ['idle', [{status: 'restoring'}]],
+    ] as const)('says that the IDE is a copy and when it goes, until it is dismissed (%s)', (status, before) => {
+      const {component, getIdeSession} = mountIde();
+      const toasts = TestBed.inject(AppToastService);
+      for (const answer of before) getIdeSession.mockReturnValueOnce(of(answer));
+      getIdeSession.mockReturnValue(of({
+        status, code_server_url: 'u', restore_type: 'k8s_container', expires_at: '2026-12-25T18:04:59+00:00',
+      }));
+      const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+      vi.useFakeTimers();
+      try {
+        component.openIde('c');
+        vi.advanceTimersByTime(60_000);
+        expect(opened).toHaveBeenCalledExactlyOnceWith('u', '_blank');
+        expect(toasts.toasts()).toHaveLength(1);
+        const [{message, tone}] = toasts.toasts();
+        expect(tone).toBe('info');
+        expect(message).toMatch(/changes here are not saved, and the copy is deleted by Dec 25, 2026, .+ at the latest\./);
+      } finally {
+        vi.useRealTimers();
+        opened.mockRestore();
+      }
+    });
+
+    it('has no note for the IDE of the job\'s own workspace', () => {
+      const {component, getIdeSession} = mountIde();
+      getIdeSession.mockReturnValue(of({status: 'active', source: 'live_workspace', code_server_url: 'u'}));
+      const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+      try {
+        component.openIde('c');
+        expect(opened).toHaveBeenCalledExactlyOnceWith('u', '_blank');
+        expect(TestBed.inject(AppToastService).toasts()).toHaveLength(0);
+      } finally {
+        opened.mockRestore();
+      }
+    });
 
     describe('while the IDE is being prepared', () => {
       beforeEach(() => vi.useFakeTimers());
@@ -936,9 +1121,9 @@ describe('JobListComponent — server-resolved tree', () => {
     fixture.detectChanges();
     component.jobs.set([job('kept', {status: 'failed'}) as JobSummary]);
     const resume = vi.mocked(api.resumeJob);
-    resume.mockImplementation((_id, _feedback, _agent, unsaved) => {
-      unsaved?.refused?.();
-      return of(unsaved?.discard ? {status: 'queued', job_id: 'kept', agent_id: ''} : null);
+    resume.mockImplementation((_id, _feedback, _agent, options) => {
+      options?.unsaved?.();
+      return of(options?.discard ? {status: 'queued', job_id: 'kept', agent_id: ''} : null);
     });
 
     component.resumeJob('kept');
@@ -950,6 +1135,16 @@ describe('JobListComponent — server-resolved tree', () => {
     expect(resume).toHaveBeenCalledTimes(2);
     expect(resume).toHaveBeenLastCalledWith('kept', undefined, undefined, {discard: true});
     expect(component.unsavedResumeJobId()).toBeNull();
+  });
+
+  it('reads the jobs again after every Resume, refused or not', () => {
+    const {fixture, component, api} = mountLogic();
+    fixture.detectChanges();
+    component.jobs.set([job('stuck', {status: 'cancelled'}) as JobSummary]);
+    const refresh = vi.spyOn(component, 'refresh');
+    vi.mocked(api.resumeJob).mockReturnValue(of(null));
+    component.resumeJob('stuck');
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 
   it('routes paused workspace recovery through Retry and keeps Cancel available', () => {

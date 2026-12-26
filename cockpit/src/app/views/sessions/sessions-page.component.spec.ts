@@ -614,6 +614,28 @@ describe('SessionsPageComponent', () => {
             );
         });
 
+        // No turn runs there: the question must not say that one does.
+        it('asks about the lost storage when only a message waits for it', async () => {
+            const refusal = () => throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'stateless_end_busy', queue_state: 'queued', pending_input: true}},
+            }));
+            const lifecycle = {state: 'waking', since: null, reason_code: 'volume_missing'};
+            component.deleteSession(makeThread({id: 't-gone', execution_lane: 'stateless', container_lifecycle: lifecycle}));
+            mockHttp.delete.mockReturnValueOnce(refusal());
+
+            await component.confirmDelete();
+
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.forceMessageKey()).toBe('sessions.confirmStorageGone');
+
+            // The next one, of a session that works, has the usual question.
+            component.deleteSession(makeThread({id: 't-busy', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(refusal());
+            await component.confirmDelete();
+            expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
+        });
+
         it('names the files a Delete waits for, and deletes anyway only on confirm', async () => {
             const folders = [{folder: 'docs', count: 1, files: ['a.txt']}];
             component.deleteSession(makeThread({id: 't-up', execution_lane: 'stateless'}));
@@ -626,10 +648,67 @@ describe('SessionsPageComponent', () => {
             expect(component.pendingUploads()).toBe('docs/a.txt');
             expect(mockToast.danger).not.toHaveBeenCalled();
 
-            mockHttp.delete.mockReturnValueOnce(of({status: 'deleted', lost_uploads: folders}));
+            // An earlier End had put them aside, in the home folder that is gone now.
+            const lost_uploads = [{...folders[0], kept_in: '~/unsent-cloud-files/docs-1'}];
+            mockHttp.delete.mockReturnValueOnce(of({status: 'deleted', lost_uploads}));
             await component.confirmForceDelete();
             expect(mockHttp.delete.mock.calls[1][0]).toContain('/persistent/threads/t-up?permanent=true&force=true');
             expect(mockToast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
+        });
+
+        it("asks before a Delete that leaves an Officer's jobs running", async () => {
+            component.deleteSession(makeThread({id: 't-officer', execution_lane: 'pinned'}));
+            mockHttp.delete.mockReturnValueOnce(of({status: 'in_flight', in_flight_jobs: [{job_id: 'j-1'}]}));
+            await component.confirmDelete();
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.forceMessageKey()).toBeNull();
+            expect(component.pendingFiles()).toEqual([
+                'officerCard.decommission.inFlightWarning',
+                'sessions.confirmDeleteAnyway',
+            ]);
+
+            await component.confirmForceDelete();
+            expect(mockHttp.delete.mock.calls[1][0]).toContain('/persistent/threads/t-officer?permanent=true&force=true');
+        });
+
+        it('asks for files that were put aside apart from the ones that upload', async () => {
+            const folders = [
+                {folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'},
+                {folder: 'docs', count: 1, files: ['a.txt']},
+                {folder: 'team', count: 1, files: ['c.txt'], waits: true},
+            ];
+            const putAside = ['sessions.confirmDeletePutAside', 'sessions.confirmDeleteKeep'];
+            const refusal = (named: unknown[]) => throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'cloud_uploads_pending', folders: named}},
+            }));
+            component.deleteSession(makeThread({id: 't-up', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(refusal(folders));
+            await component.confirmDelete();
+            expect(component.forceMessageKey()).toBe('sessions.confirmDeleteUploads');
+            expect(component.pendingUploads()).toBe('docs/a.txt');
+            expect(component.pendingFiles()).toEqual(['sessions.uploads.later', ...putAside]);
+
+            // The upload is through, and the others are still there.
+            component.confirmForceOpen.set(false);
+            mockHttp.delete.mockReturnValueOnce(refusal([folders[0]]));
+            await component.confirmDelete();
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.forceMessageKey()).toBeNull();
+            expect(component.pendingFiles()).toEqual([...putAside, 'sessions.confirmDeleteAnyway']);
+
+            // The force that stops a turn removes them, too: this question names them.
+            const busy = (detail: object) => throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'turn_in_flight', ...detail}},
+            }));
+            for (const [detail, files] of [[{folders: [folders[0]]}, putAside], [{}, []]] as const) {
+                component.deleteSession(makeThread({id: 't-busy', execution_lane: 'stateless'}));
+                mockHttp.delete.mockReturnValueOnce(busy(detail));
+                await component.confirmDelete();
+                expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
+                expect(component.pendingFiles()).toEqual(files);
+            }
         });
 
         // Guard (holds before and after): a Delete refused because the
@@ -1045,6 +1124,21 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
             reason_code: null, next_retry_at: null, ...overrides};
     }
 
+    it('says on an ended card that the files of its VM were not saved', async () => {
+        serveThreadLists(mocks.mockHttp, [
+            makeThread({id: 't-lost', status: 'ended', vm_files_not_saved: 'no_snapshot_store'}),
+            makeThread({id: 't-ended', status: 'ended'}),
+        ]);
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        fixture.detectChanges();
+        await settle(fixture);
+        const host = fixture.nativeElement as HTMLElement;
+
+        const line = card(host, 't-lost').querySelector('[data-testid="session-vm-files-not-saved"]');
+        expect(line!.textContent!.trim()).toBe('sessions.vmFilesNotSaved');
+        expect(card(host, 't-ended').querySelector('[data-testid="session-vm-files-not-saved"]')).toBeNull();
+    });
+
     it('says an asleep session is asleep with a tag', async () => {
         serveThreadLists(mocks.mockHttp, [
             makeThread({id: 't-asleep', status: 'suspended', container_lifecycle: containerView({state: 'suspended'})}),
@@ -1075,6 +1169,8 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
                 container_lifecycle: containerView({state: 'waking', reason_code: 'cluster_refused'})}),
             makeThread({id: 't-held', status: 'suspended',
                 container_lifecycle: containerView({state: 'release_held', reason_code: 'release_failed'})}),
+            makeThread({id: 't-gone', status: 'created',
+                container_lifecycle: containerView({state: 'waking', reason_code: 'volume_missing'})}),
             makeThread({id: 't-waking-creating', status: 'created',
                 container_lifecycle: containerView({state: 'waking', reason_code: null}),
                 workspace_creation: {stage: 'scheduling', state: 'waiting_capacity',
@@ -1096,6 +1192,11 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(held.textContent).toContain('jobs.lifecycle.state.release_held');
         expect(held.textContent).toContain('jobs.lifecycle.reason.releaseFailed');
         expect(held.classList.contains('attention')).toBe(true);
+
+        // Nothing starts without its storage: the reason alone.
+        const gone = card(host, 't-gone').querySelector('[data-testid="session-container-lifecycle"]')!;
+        expect(gone.textContent!.trim()).toBe('jobs.lifecycle.reason.volumeMissing');
+        expect(gone.classList.contains('attention')).toBe(true);
 
         // The creation line wins: one line, and it is the creation's.
         const creating = card(host, 't-waking-creating');
@@ -1167,6 +1268,28 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(card(host, 't-del').classList.contains('ending')).toBe(true);
         expect(deleteButton(host, 't-del').disabled).toBe(true);
         expect(deleteButton(host, 't-del').tooltip).toBe('sessions.tooltip.delete');
+    });
+
+    it('says why a Delete has not begun, and leaves the card as it is', async () => {
+        const message = 'The session was not deleted: it could not be checked whether its VM and its disk are gone.';
+        const ended = makeThread({id: 't-vm', status: 'ended'});
+        serveThreadLists(mocks.mockHttp, [ended], [ended]);
+        mocks.mockHttp.delete.mockReturnValueOnce(throwError(() => new HttpErrorResponse({
+            status: 503,
+            error: {detail: {code: 'vm_check_failed', message}},
+        })));
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        const host = fixture.nativeElement as HTMLElement;
+        fixture.detectChanges();
+        await settle(fixture);
+
+        deleteButton(host, 't-vm').dispatchEvent(new CustomEvent('clicked'));
+        await fixture.componentInstance.confirmDelete();
+        await settle(fixture);
+
+        expect(mocks.mockToast.warning).toHaveBeenCalledExactlyOnceWith(message);
+        expect(deleteButton(host, 't-vm').disabled).toBe(false);
+        expect(deleteButton(host, 't-vm').tooltip).toBe('sessions.tooltip.delete');
     });
 
     it('polls a settled permanent Delete after one 503 until the server removes the card', async () => {

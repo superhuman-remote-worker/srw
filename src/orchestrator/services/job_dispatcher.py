@@ -32,6 +32,7 @@ from orchestrator.database.dispatch_discovery import JobDiscoveryCursor, discove
 from orchestrator.security.access import vm_workspaces_on_pod_network
 from orchestrator.services.container_provisioner import WorkspaceContainerExitedError
 from orchestrator.services.dispatch_guards import (
+    VM_ATTENTION,
     VM_CAPACITY_POLL,
     VM_GOLDEN_POLL,
     VM_HEADSCALE_POLL,
@@ -46,6 +47,7 @@ from orchestrator.services.dispatch_guards import (
     VM_READY,
     preemption_blocked_reason,
     resume_lane_applies,
+    vm_creation_was_cut_off,
     vm_provisioning_decision,
 )
 from orchestrator.services.job_workspace_authority import project_inherited_workspace
@@ -59,6 +61,10 @@ from orchestrator.services.job_workspace_runtime import job_needs_vm as _job_nee
 from orchestrator.services.job_workspace_runtime import stateless_worker_workspace_owner
 from orchestrator.services.job_workspace_runtime import (
     scholar_provision_parent_id as _scholar_provision_parent_id,
+)
+from orchestrator.services.job_workspace_restore_record import (
+    arm_git_rebuild_notice,
+    hold_restore_for_volume,
 )
 from orchestrator.services.job_workspace_wake import (
     WakeState,
@@ -76,7 +82,20 @@ from orchestrator.services.session_runtime_identity import (
     agent_sha_is_current as _agent_sha_is_current,
 )
 from orchestrator.services.vm_creation_dispatch import handle_creation_pending
-from orchestrator.services.vm_provisioning_cleanup import handle_provisioning_wait
+from orchestrator.services.vm_creation_retry_store import LastVMUnproven, NoNextVM
+from orchestrator.services.vm_kept_disk import (
+    ERROR_OF_HOLD,
+    KeptDiskNotThere,
+    KeptDiskUnchecked,
+    copy_is_being_made,
+    keep_saved_copy,
+)
+from orchestrator.services.vm_provisioning_cleanup import (
+    disk_is_proven_now,
+    handle_provisioning_wait,
+    tell_disk_is_unchecked,
+    tell_disk_is_unproven,
+)
 from orchestrator.services.vm_workspace_config import vm_provisioning_options
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
@@ -89,12 +108,17 @@ from orchestrator.services.workspace_lifecycle import (
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
+from shared.operator_pause_hold import operator_pause_hold_present
 from shared.phase_boundary_approval import phase_approval_context
 from shared.runtime.core.loader import canonical_config_name
+from shared.vm_replacement import vm_replacement_open
 from shared.workspace_contract import resolve_workspace_runtime
 from shared.workspace_contract import workspace_runtime_authority_digest
 
 logger = logging.getLogger(__name__)
+
+#: Why a Job without a VM is given up: see ``vm_creation_was_cut_off``.
+VM_CREATION_CUT_OFF = "SRW asked for the VM and got no answer"
 
 MUTATION_PREFLIGHT_LIMIT = 2
 READY_PREFLIGHT_LIMIT = 2
@@ -524,6 +548,17 @@ async def _run_preflight(
                 limit,
             )
             return
+        except NoNextVM as stopped:
+            logger.warning(
+                "Dispatcher: job %s gets no VM (%s), failing it", job_id, stopped.reason
+            )
+            await _give_up(
+                job_id,
+                _get_vm_context(await dependencies.store.get_job(job_id)),
+                stopped.reason,
+                dependencies=dependencies,
+            )
+            return
         if candidate is not None:
             state.completed[job_id] = _PreparedCandidate(
                 copy.deepcopy(candidate),
@@ -711,12 +746,96 @@ async def _dispatch_pass(
             state.tick_finished_at = time.monotonic()
 
 
+async def _give_up(
+    job_id: str,
+    vm_ctx: dict[str, Any],
+    error: str,
+    *,
+    dependencies: JobDispatchDependencies,
+) -> None:
+    """End a Job that gets no VM, and say why."""
+    if vm_ctx:
+        # The end of a VM that is gone is proven. PostgreSQL lets no other
+        # status follow, and the next VM starts from this one.
+        parked = {} if vm_ctx.get("status") == "deleted" else {"status": "failed"}
+        await dependencies.store.merge_vm_context(job_id, {**parked, "error": error})
+    await dependencies.fail_vm_parked_job(job_id, error)
+
+
+async def _ask_for_vm(
+    job_id: str,
+    job: dict[str, Any],
+    *,
+    dependencies: JobDispatchDependencies,
+    **poll: Any,
+) -> bool | dict[str, Any] | None:
+    """What ``create_vm`` says. None: nothing proves that the Job's files come along,
+    so it waits, or a person has to go on."""
+    config_override = job.get("config_override") or {}
+    if isinstance(config_override, str):
+        config_override = json.loads(config_override)
+    vm_options = await vm_provisioning_options(
+        dependencies.store, "Job", job, fallback=config_override
+    )
+    try:
+        return await dependencies.vm_provisioner.create_vm(
+            job_id=job_id,
+            agent_config=canonical_config_name(job.get("config_name", "worker_base")),
+            **vm_options,
+            description=job.get("description", ""),
+            **poll,
+        )
+    except KeptDiskNotThere as refused:
+        told = await hold_restore_for_volume(
+            dependencies.store,
+            job_id=job_id,
+            error=ERROR_OF_HOLD[refused.reason],
+            vm_disk=refused.disk.pvc_uid,
+        )
+        if told is not None:
+            logger.warning(
+                "Dispatcher: job %s gets no VM: its disk %s is not there (%s). It "
+                "is held until a person resumes it",
+                job_id,
+                refused.disk.pvc_uid,
+                refused.reason,
+            )
+    except KeptDiskUnchecked as refused:
+        await tell_disk_is_unchecked(dependencies.store, job, refused.disk.pvc_uid)
+    except LastVMUnproven as refused:
+        await tell_disk_is_unproven(dependencies.store, job, refused.reason)
+    return None
+
+
 async def _preflight_job(
     job: dict[str, Any], *, dependencies: JobDispatchDependencies, mutation: bool
 ) -> dict[str, Any] | None:
     job_id = str(job["id"])
     stateless_worker = job.get("execution_lane") == "stateless"
     if await handle_creation_pending(job, db=dependencies.store):
+        return None
+    if operator_pause_hold_present(job.get("context")):
+        # It is offered while its VM is being replaced: that goes on until the old
+        # VM is gone and its disk is free. A held job starts nothing, also when it
+        # was paused after it was read.
+        vm_ctx = _get_vm_context(job)
+        if vm_replacement_open(vm_ctx):
+            now = time.time()
+            await handle_provisioning_wait(
+                vm_provisioning_decision(
+                    vm_ctx,
+                    provision_attempts=0,
+                    max_provision_attempts=1,
+                    now=now,
+                    timeout_s=0,
+                ),
+                job_id,
+                vm_ctx,
+                db=dependencies.store,
+                provisioner=dependencies.vm_provisioner,
+                recovery_store=VMWorkspaceRecoveryStore(dependencies.store),
+                now=now,
+            )
         return None
     (
         workspace_action,
@@ -910,6 +1029,8 @@ async def _preflight_job(
     if job_workspace_needs_wake(job):
         wake = await wake_job_workspace(job_id, dependencies=dependencies, inline=True)
         if wake.state is not WakeState.READY:
+            # Held for the missing disk of its VM: before a VM on a new disk is saved.
+            await keep_saved_copy(dependencies.store, job_id, job.get("context"))
             if wake.state is WakeState.UNAVAILABLE:
                 # No status write and no failed job: the job stays queued,
                 # and nothing will wake it without a person.
@@ -951,6 +1072,14 @@ async def _preflight_job(
                 error_message=str(permission_error.detail),
             )
             return None
+        if await copy_is_being_made(dependencies.store, job_id, job.get("context")):
+            # Before its next VM: what is saved of that one replaces the archive.
+            return None
+        if await arm_git_rebuild_notice(
+            dependencies.store, job=job, path="_preflight_job"
+        ):
+            # The next pass reads the notice with the job.
+            return None
         vm_ctx = _get_vm_context(job)
         # Bounded provisioning retries. A VM that never reaches 'ready'
         # (real infra failure) must park after N attempts instead of
@@ -977,6 +1106,13 @@ async def _preflight_job(
             golden_timeout_s=golden_timeout_s,
             headscale_timeout_s=headscale_timeout_s,
         )
+        if vm_decision == VM_ATTENTION and vm_creation_was_cut_off(
+            vm_ctx, now=time.time(), timeout_s=timeout_s
+        ):
+            # The record stays: a Resume or a Delete proves first that no VM of
+            # this generation came up.
+            vm_decision = VM_PARKED
+            vm_ctx = {**vm_ctx, "error": VM_CREATION_CUT_OFF}
         if vm_decision == VM_PARK_EXHAUSTED:
             # Retries used up — park the VM context AND fail the job.
             # 'failed' is terminal for the dispatcher (VM_PARKED) and
@@ -998,11 +1134,7 @@ async def _preflight_job(
                 provision_attempts,
                 max_provision_attempts,
             )
-            await dependencies.store.merge_vm_context(
-                job_id,
-                {"status": "failed", "error": park_error},
-            )
-            await dependencies.fail_vm_parked_job(job_id, park_error)
+            await _give_up(job_id, vm_ctx, park_error, dependencies=dependencies)
             return None
         if vm_decision == VM_PROVISION:
             # VM needed but absent — never provisioned, torn down while
@@ -1031,20 +1163,10 @@ async def _preflight_job(
                     ),
                 )
                 return None
-            config_override = job.get("config_override") or {}
-            if isinstance(config_override, str):
-                config_override = json.loads(config_override)
-            vm_options = await vm_provisioning_options(
-                dependencies.store, "Job", job, fallback=config_override
-            )
-            ok = await dependencies.vm_provisioner.create_vm(
-                job_id=job_id,
-                agent_config=canonical_config_name(
-                    job.get("config_name", "worker_base")
-                ),
-                **vm_options,
-                description=job.get("description", ""),
-            )
+            ok = await _ask_for_vm(job_id, job, dependencies=dependencies)
+            if ok is None:
+                return None
+            await disk_is_proven_now(dependencies.store, job)
             protocol_pending = (
                 isinstance(ok, dict)
                 and type(ok.get("creation_retry_protocol")) is int
@@ -1109,25 +1231,22 @@ async def _preflight_job(
                     job_id,
                     {wait_anchor: time.time()},
                 )
-            config_override = job.get("config_override") or {}
-            if isinstance(config_override, str):
-                config_override = json.loads(config_override)
-            vm_options = await vm_provisioning_options(
-                dependencies.store, "Job", job, fallback=config_override
-            )
-            await dependencies.vm_provisioner.create_vm(
-                job_id=job_id,
-                agent_config=canonical_config_name(
-                    job.get("config_name", "worker_base")
-                ),
-                **vm_options,
-                description=job.get("description", ""),
-                fresh=False,
-            )
+            if (
+                await _ask_for_vm(job_id, job, dependencies=dependencies, fresh=False)
+                is None
+            ):
+                return None
             if vm_decision == VM_PREPARATION_POLL:
                 logger.info(
                     "Dispatcher: job %s waiting on workspace preparation",
                     job_id,
+                )
+            elif vm_decision == VM_CAPACITY_POLL and vm_ctx.get("waits_for_vm"):
+                logger.info(
+                    "Dispatcher: job %s waits until its older VM %s has shut down "
+                    "— polling",
+                    job_id,
+                    vm_ctx["waits_for_vm"],
                 )
             elif vm_decision == VM_CAPACITY_POLL:
                 logger.info(
@@ -1185,21 +1304,11 @@ async def _preflight_job(
                     job_id,
                     {"headscale_wait_started_at": time.time()},
                 )
-            config_override = job.get("config_override") or {}
-            if isinstance(config_override, str):
-                config_override = json.loads(config_override)
-            vm_options = await vm_provisioning_options(
-                dependencies.store, "Job", job, fallback=config_override
-            )
-            await dependencies.vm_provisioner.create_vm(
-                job_id=job_id,
-                agent_config=canonical_config_name(
-                    job.get("config_name", "worker_base")
-                ),
-                **vm_options,
-                description=job.get("description", ""),
-                fresh=False,
-            )
+            if (
+                await _ask_for_vm(job_id, job, dependencies=dependencies, fresh=False)
+                is None
+            ):
+                return None
             logger.info(
                 "Dispatcher: job %s waiting on Headscale (%s) — polling",
                 job_id,

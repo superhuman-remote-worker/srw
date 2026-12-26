@@ -63,6 +63,14 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
     | _SERVER_OWNED_REPOSITORY_CONTEXT_KEYS
     | {
         "evidence_manifest",
+        # The payload of an earlier completion, moved here by a resume. It says
+        # which files of the repository may be read as that job's evidence
+        # (services.job_evidence), so a request may not write it.
+        "last_freeze_data",
+        # What a reviewing agent said, on the target job (see the public set).
+        # An agent creates its children over the internal lane, so a seeded
+        # round would be a child's result approved by nobody.
+        "verification_rounds",
         "pull_request",
         "deliverable_contract_provenance",
         "prior_deliverable_contract",
@@ -99,6 +107,11 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
         # session service writes it, after it started the IDE pod. A seeded
         # one would aim the proxy (and its credentials) at any address.
         "ide_session",
+        # The records of the last save of an ended job's volume
+        # (services.job_final_save). A seeded one that cannot be read would
+        # stop the saves of every job.
+        "final_save",
+        "container_snapshot",
         # A path on the agent's own filesystem. The agent ignores both now;
         # a seeded one used to copy the agent's files into the workspace.
         "document_path",
@@ -145,6 +158,7 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     # creation turns the Gitea service into a confused deputy because its
     # repository/revision coordinates would otherwise arrive in caller data.
     "evidence_manifest",
+    "last_freeze_data",
     # Pull-request evidence and immutable contract provenance are minted only
     # by server-owned repository/admission paths.
     "pull_request",

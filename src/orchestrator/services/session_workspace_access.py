@@ -16,10 +16,12 @@ gives the lease back.
 
 An SSH connection to a Session whose workspace an idle release put to sleep
 wakes it (:func:`admit_session_ssh_access`): no message, no input and no
-agent turn; the scheduled ensure restores its files into a new Pod and the
+agent turn; the scheduled ensure brings its files back into a new Pod and the
 person is told to reconnect. A connection to an awake Session whose restore is
 on its way schedules that ensure again, so a restore that failed once is tried
-again. The IDE never wakes a Session.
+again. When the last wake did not find the volume the files are on, the person
+is told that instead (``volume_missing``, ``volume_replaced``); the ensure runs
+all the same, for a volume that is there again. The IDE never wakes a Session.
 
 Every decision about a pending release goes by its marker
 (``shared.session_retirement.classify_pending_retirement``), never by the
@@ -35,6 +37,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import UUID
 
+from orchestrator.services.session_workspace_view import wake_volume_reason
 from orchestrator.services.ssh_gateway_targets import (
     STATE_ENDED,
     STATE_ENDING,
@@ -161,7 +164,7 @@ def _is_container_session(
     metadata: Mapping[str, Any],
     thread_is_vm_tier: Callable[[dict, dict, dict], bool],
 ) -> bool:
-    """A stateless Session whose workspace is a Kubernetes Pod without a volume."""
+    """A stateless Session whose workspace is a Kubernetes Pod."""
     if thread.get("execution_lane") != "stateless":
         return False
     workspace = metadata.get("workspace_container")
@@ -175,25 +178,27 @@ def _is_container_session(
     binding = metadata.get("_workspace_binding")
     return isinstance(binding, Mapping) and str(
         binding.get("backing_id") or ""
-    ).startswith("k8s-pod:")
+    ).startswith(("k8s-pod:", "k8s-pvc:"))
 
 
 async def _wake(
     store: Any,
     thread_id: str,
+    workspace: Mapping[str, Any],
     schedule_stateless_workspace_ensure: Callable[[str], Any] | None,
 ) -> str:
     """Wake an asleep Session for a connection and have its workspace brought
     back; schedule the ensure also when it was awake already. Answers
-    ``waking`` then; when the wake lost (End took the Session meanwhile),
-    nothing is scheduled and the answer comes from the thread read again."""
+    ``waking`` then, or why the last wake of ``workspace`` found no volume;
+    when the wake lost (End took the Session meanwhile), nothing is scheduled
+    and the answer comes from the thread read again."""
     if not await store.wake_suspended_stateless_thread_for_access(thread_id):
         current = await store.get_thread(thread_id)
         if current is None or (current.get("status") or "") not in _AWAKE_STATUSES:
             return _session_refusal_state(current, thread_metadata_object(current))
     if schedule_stateless_workspace_ensure is not None:
         schedule_stateless_workspace_ensure(thread_id)
-    return STATE_WAKING
+    return wake_volume_reason(workspace) or STATE_WAKING
 
 
 async def admit_session_ssh_access(
@@ -215,7 +220,9 @@ async def admit_session_ssh_access(
     wakes); ``ending`` for End's pending marker; and the target read's own
     state for anything else, including a thread that is not such a Session.
     An awake Session whose restore is on its way has its ensure scheduled
-    again (single-flight) and is answered ``restoring`` as before.
+    again (single-flight) and is answered ``restoring`` as before. A wake or a
+    restore whose last pass did not find the volume is answered
+    ``volume_missing`` or ``volume_replaced`` instead.
     """
     from orchestrator.services.thread_retirement import stateless_workspace_asleep_for
 
@@ -254,7 +261,9 @@ async def admit_session_ssh_access(
         container_provisioner=container_provisioner,
     ):
         return {
-            "state": await _wake(store, thread_id, schedule_stateless_workspace_ensure)
+            "state": await _wake(
+                store, thread_id, workspace, schedule_stateless_workspace_ensure
+            )
         }
     if (
         workspace.get("status") == "ready"
@@ -279,14 +288,16 @@ async def admit_session_ssh_access(
             "lease_id": lease_id,
             "binding": container_access_binding(runtime_incarnation),
         }
-    if (
-        (thread.get("status") or "") in _AWAKE_STATUSES
-        and workspace_restore_on_its_way(workspace)
-        and schedule_stateless_workspace_ensure is not None
+    if (thread.get("status") or "") in _AWAKE_STATUSES and workspace_restore_on_its_way(
+        workspace
     ):
         # The ensure that should bring the files back may have failed, and
         # nothing runs it again until something asks; this connection does.
-        schedule_stateless_workspace_ensure(thread_id)
+        if schedule_stateless_workspace_ensure is not None:
+            schedule_stateless_workspace_ensure(thread_id)
+        volume_reason = wake_volume_reason(workspace)
+        if volume_reason is not None:
+            return {"state": volume_reason}
     return {"state": resolve_workspace_state(dict(thread), metadata)}
 
 

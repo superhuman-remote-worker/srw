@@ -36,7 +36,6 @@ from fastapi import HTTPException
 
 from shared.permission_modes import DEFAULT_PERMISSION_MODE, normalize_permission_mode
 from shared.personal_memory import GRANT_KEY
-from orchestrator.services.config_overrides import deep_merge_dicts as _deep_merge_dicts
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
 )
@@ -63,6 +62,7 @@ from orchestrator.services.stateless_workspace_gate import (
     declared_thread_workspace_backend,
     thread_metadata_object,
 )
+from orchestrator.services.transient_errors import is_outage
 from shared.backend_kinds import LITE_BACKENDS
 
 logger = logging.getLogger(__name__)
@@ -126,6 +126,20 @@ def _with_declared_lite_backend(config_override: Any, thread: Any) -> Any:
     }
 
 
+class SessionAttachUnavailable(Exception):
+    """The database or the network was away while the attach was assembled.
+
+    Nothing was decided about the session, so this is not a refusal: the
+    claim is answered with "try again" and does not count against its tries.
+    """
+
+
+def _refusal(exc: Exception) -> None:
+    """The refusal after an unexpected error, unless the error is an outage."""
+    if is_outage(exc):
+        raise SessionAttachUnavailable from exc
+
+
 async def assemble_session_attach_payload(
     thread_id: str,
     *,
@@ -149,8 +163,10 @@ async def assemble_session_attach_payload(
     state, never trusted from callers. Returns the payload dict, or ``None``
     on ANY refusal — callers must treat ``None`` as "do not attach" and must
     not distinguish refusal reasons (no enumeration oracle; details go to the
-    server log only). Call under ``postgres_db.thread_datasource_lock`` to
-    serialize with live connector-selection updates.
+    server log only). An outage is not a refusal and raises
+    ``SessionAttachUnavailable``. Call under
+    ``postgres_db.thread_datasource_lock`` to serialize with live
+    connector-selection updates.
 
     ``run_record``, when given, is filled with what the attach delivers (the
     snapshot generation and its stored blob, the delivered configuration,
@@ -187,18 +203,17 @@ async def assemble_session_attach_payload(
     postgres_db = dependencies.store
     # Orchestrator-resolved config for the warm-pool agent: this is the expert
     # delivery channel the warm path lacked (the 3-minute-stall bug). Re-resolve
-    # on every attach (no freeze). None when experts are off / resolve fails →
-    # the agent uses the config_name + config_override fallback below.
+    # on every attach (no freeze). An attach that cannot resolve it is refused.
     resolved_config: dict[str, Any] | None = None
     _sess_status: dict[str, Any] = {"_capture_manifest": True}
     try:
         _thread = await postgres_db.get_thread(thread_id)
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Session attach: failed to load thread %s; refusing (fail closed)",
             thread_id,
         )
-        return None
+        return _refusal(exc)
     if not _thread:
         logger.warning("Session attach: thread %s vanished; refusing", thread_id)
         return None
@@ -302,13 +317,13 @@ async def assemble_session_attach_payload(
             thread_id,
         )
         return None
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Session attach: access revalidation failed for thread %s; "
             "refusing (fail closed)",
             thread_id,
         )
-        return None
+        return _refusal(exc)
 
     try:
         if _thread:
@@ -337,26 +352,32 @@ async def assemble_session_attach_payload(
             "Session attach refused for thread %s: %s", thread_id, unavailable
         )
         raise
-    except Exception:
+    except Exception as exc:
+        # Whatever the cause: the grant check never ran, so nothing is delivered.
         logger.exception(
-            "Session attach: resolve failed for thread %s; using fallback", thread_id
-        )
-    # Fail closed: a resolution ERROR (experts on, resolve threw) must not deliver
-    # the unvetted config_override — the grant check never ran. The 'disabled' state
-    # (experts off) intentionally falls through to the legacy fallback below.
-    if _sess_status.get("state") == "error":
-        logger.warning(
-            "Session attach: resolve errored for thread %s; refusing (fail closed)",
+            "Session attach: resolve failed for thread %s; refusing (fail closed)",
             thread_id,
         )
+        return _refusal(exc)
+    # The resolver can also report an error without raising. With experts off
+    # it resolves and checks the base configuration (``_capture_manifest``), so
+    # an attach without a resolved configuration was never checked.
+    if resolved_config is None:
+        logger.warning(
+            "Session attach: no resolved configuration for thread %s; "
+            "refusing (fail closed)",
+            thread_id,
+        )
+        if _sess_status.get("outage"):
+            raise SessionAttachUnavailable
         return None
 
     # Control-inbox scalar persistence is first-class on ``threads``. Overlay
-    # materialized values at the final delivery edge for BOTH resolution modes
-    # so a handoff cannot resurrect an older config value. Narration remains
-    # NULL for legacy rows whose value is inherited through an expert/account
-    # layer that migration SQL cannot resolve; those rows keep the resolved
-    # value until creation/control materializes one.
+    # materialized values at the final delivery edge so a handoff cannot
+    # resurrect an older config value. Narration remains NULL for legacy rows
+    # whose value is inherited through an expert/account layer that migration
+    # SQL cannot resolve; those rows keep the resolved value until
+    # creation/control materializes one.
     interactive_scalars = {
         "permission_mode": normalize_permission_mode(
             str(_thread.get("permission_mode") or DEFAULT_PERMISSION_MODE)
@@ -364,17 +385,12 @@ async def assemble_session_attach_payload(
     }
     if _thread.get("narration_mode") is not None:
         interactive_scalars["narration_mode"] = str(_thread["narration_mode"])
-    if resolved_config is not None:
-        resolved_config = dict(resolved_config)
-        resolved_agent = dict(resolved_config.get("agent") or {})
-        resolved_interactive = dict(resolved_agent.get("interactive") or {})
-        resolved_interactive.update(interactive_scalars)
-        resolved_agent["interactive"] = resolved_interactive
-        resolved_config["agent"] = resolved_agent
-    else:
-        config_override = _deep_merge_dicts(
-            dict(config_override or {}), {"interactive": interactive_scalars}
-        )
+    resolved_config = dict(resolved_config)
+    resolved_agent = dict(resolved_config.get("agent") or {})
+    resolved_interactive = dict(resolved_agent.get("interactive") or {})
+    resolved_interactive.update(interactive_scalars)
+    resolved_agent["interactive"] = resolved_interactive
+    resolved_config["agent"] = resolved_agent
 
     try:
         runtime_actor = await mint_thread_runtime_actor(
@@ -383,13 +399,13 @@ async def assemble_session_attach_payload(
             project_ids=project_ids,
             agent_id=runtime_agent_id,
         )
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Session attach: runtime actor mint failed for thread %s; "
             "refusing (fail closed)",
             thread_id,
         )
-        return None
+        return _refusal(exc)
 
     # The session's personal memory grant: decided from the database at the
     # first attach and stored, read at every later one, so the tool list and
@@ -475,12 +491,12 @@ async def assemble_session_attach_payload(
     # snapshot all deliver it the same. Without it, no attach.
     try:
         network = await delivered_network(postgres_db, thread_id, "thread")
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Session attach: network of thread %s unreadable; refusing (fail closed)",
             thread_id,
         )
-        return None
+        return _refusal(exc)
 
     # Config/datasource/repository assembly crosses several awaits. End may
     # commit during any of them, so the response-side credential boundary owns
@@ -605,9 +621,7 @@ async def assemble_session_attach_payload(
         )
         return None
 
-    resolved_config, config_override = with_delivered_network(
-        resolved_config, config_override, network
-    )
+    resolved_config, _ = with_delivered_network(resolved_config, None, network)
     if run_record is not None:
         # The generation delivered: the snapshot row the resolution (or this
         # attach's first capture) read, else the reference the blob names.
@@ -618,9 +632,8 @@ async def assemble_session_attach_payload(
         run_record_capture.note_delivery(
             run_record,
             resolved_config=resolved_config,
-            config_override=config_override,
+            config_override=None,
             network=network,
-            stored_override=(_meta.get("config_override") or None),
         )
     return {
         "thread_id": thread_id,
@@ -645,7 +658,8 @@ async def assemble_session_attach_payload(
         # can echo this exact tuple while proving that setup never began.
         "workspace_generation": final_workspace_generation,
         "workspace_runtime_incarnation": final_workspace_runtime,
-        "config_override": None if resolved_config else config_override,
+        # Agents take it only when there is no resolved configuration.
+        "config_override": None,
         "resolved_config": resolved_config,
         "project_ids": project_ids,
         "datasources": datasources,
@@ -657,5 +671,6 @@ async def assemble_session_attach_payload(
 
 __all__ = [
     "SessionAttachPayloadDependencies",
+    "SessionAttachUnavailable",
     "assemble_session_attach_payload",
 ]

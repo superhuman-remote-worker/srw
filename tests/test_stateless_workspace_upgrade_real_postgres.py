@@ -844,8 +844,11 @@ class PastTheUpgradeGate(Exception):
 async def claim_now(database, thread_id):
     """The next claim of this Session's unit, as an executor makes it."""
     async with database.acquire() as conn:
+        # The wait passes: the whole row moves back, as if the clock had run.
         await conn.execute(
-            "UPDATE run_queue SET run_after = now() WHERE unit_id = $1::uuid",
+            "UPDATE run_queue SET run_after = LEAST(run_after, now()), "
+            "queued_at = queued_at - GREATEST(run_after - now(), interval '0') "
+            "WHERE unit_id = $1::uuid",
             thread_id,
         )
         claim = await claim_unit(
@@ -1006,7 +1009,7 @@ async def test_claims_before_ready_back_off_without_parking_the_upgrade(
             "Workspace upgrade is still creating the container",
         )
         assert float(queue["backoff"]) == pytest.approx(
-            transient_release_backoff_seconds(claim.attempts_since_completion),
+            transient_release_backoff_seconds(claim.last_wait_seconds),
             abs=1.0,
         )
     claimant.inject.assert_not_awaited()
@@ -1089,6 +1092,9 @@ async def test_a_warm_replica_releases_its_pre_ready_claim(
 from orchestrator.services.thread_retirement import end_thread_flow  # noqa: E402
 
 END_AUTHORITY_CHANGED = "Stateless retirement authority is malformed or changed"
+STILL_STARTING = (
+    "The workspace of this Session is still starting. Try again in a few minutes."
+)
 
 
 async def end(database, case, *, force, permanent=False):
@@ -1406,14 +1412,22 @@ async def test_forced_end_retires_the_upgrade_create_of_a_parked_queue(
 
 
 @pytest.mark.asyncio
-async def test_forced_end_still_refuses_a_claimed_create_without_the_upgrade_marker(
+async def test_forced_end_still_refuses_a_served_create_without_the_upgrade_marker(
     database, actor, monkeypatch
 ):
-    """Without seed_from a claimed create is a native container create with
-    queue history, which End still refuses before any effect."""
-    case = await upgraded_create(database, actor, monkeypatch, first_wait="not_ready")
-    claimant = upgrade_claimant(database, monkeypatch)
-    await back_off_before_ready(database, claimant, case.thread_id, claims=1)
+    """Without seed_from this is a native container create, which cannot have
+    served a turn before Ready: End still refuses it before any effect. One
+    that was only claimed ends (test_stateless_claimed_creation_end)."""
+    claimant = upgrade_claimant(database, monkeypatch, attach=LITE_ATTACH)
+    case = await upgraded_create(
+        database,
+        actor,
+        monkeypatch,
+        first_wait="not_ready",
+        earlier_turn=lambda thread_id: run_a_lite_turn(
+            database, thread_id, claimant=claimant
+        ),
+    )
     await database.execute(
         "UPDATE threads SET metadata = metadata #- '{workspace_container,seed_from}' "
         "WHERE id = $1::uuid",
@@ -1429,7 +1443,7 @@ async def test_forced_end_still_refuses_a_claimed_create_without_the_upgrade_mar
         END_AUTHORITY_CHANGED,
     )
     assert await retirement_state(database, case) == before
-    assert before["status"] == "created" and before["receipts"] == []
+    assert before["status"] == "awaiting_user" and before["receipts"] == []
 
 
 @pytest.mark.asyncio
@@ -1467,10 +1481,7 @@ async def test_end_refuses_while_a_pre_ready_claim_holds_the_lease(
     assert busy.value.detail["queue_state"] == "leased"
     with pytest.raises(HTTPException) as refused:
         await end(database, case, force=True)
-    assert (refused.value.status_code, refused.value.detail) == (
-        503,
-        END_AUTHORITY_CHANGED,
-    )
+    assert (refused.value.status_code, refused.value.detail) == (503, STILL_STARTING)
 
     assert await retirement_state(database, case) == before
     assert before["receipts"] == []

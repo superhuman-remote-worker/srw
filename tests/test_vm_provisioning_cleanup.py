@@ -182,6 +182,7 @@ async def test_cleanup_completes_only_definitive_outcomes(disposition):
         release_vm_captured=AsyncMock(
             return_value=VMTeardownResult(disposition, False)
         ),
+        rootdisk_went_with_vm=AsyncMock(return_value=False),
     )
     result = await recycle_provisioning_vm(
         "job-1",
@@ -252,3 +253,17 @@ async def test_cleanup_hold_failure_or_generation_change_never_releases_vm(failu
         assert (
             db.merge_vm_context_if_provision_generation.await_args.args[1] == GENERATION
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage, held", [(None, False), ({"uid": GENERATION}, True)])
+async def test_the_disk_of_a_workspace_can_have_files_of_its_owners_before(
+    storage, held
+):
+    from orchestrator.services.vm_provisioning_cleanup import _had_files
+
+    vm = {"rootdisk_pvc_uid": "disk", "ssh_verified_at": None}
+    job = {"context": {"vm": vm | {"workspace_storage": storage}}}
+    db = SimpleNamespace(get_job=AsyncMock(return_value=job))
+
+    assert await _had_files(db, GENERATION, "disk") is held

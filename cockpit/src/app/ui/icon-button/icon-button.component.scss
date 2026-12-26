@@ -25,6 +25,11 @@
 
   &:focus { outline: none; }
 
+  &:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
   &:disabled {
     cursor: not-allowed;
     opacity: 0.5;
@@ -84,11 +89,6 @@
       background: var(--surface-1);
     }
   }
-}
-
-:host.cdk-keyboard-focused .app-icon-button__btn {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--ring);
 }
 
 .app-icon-button__content {

@@ -17,6 +17,7 @@ from orchestrator.services.job_workspace_wake import (
     workspace_wake_message,
 )
 from orchestrator.services.manifest_runtime_ownership import require_srw_runtime
+from orchestrator.services.vm_provisioning_cleanup import job_waits_for_its_old_vm
 from shared.operator_pause_hold import operator_pause_lift_token
 from shared.workspace_contract import resolve_workspace_runtime
 
@@ -27,6 +28,11 @@ class JobAssignmentStore(Protocol):
     async def get_agent(self, agent_id: str) -> dict[str, Any] | None: ...
 
     async def job_has_checkpoint(self, job_id: str) -> bool: ...
+
+    async def job_vm_delete_open(self, job_id: str) -> bool: ...
+    async def job_vm_delete_left(self, job_id: str) -> bool: ...
+
+    async def ended_job_vm_cleanup_open(self, job_id: str) -> bool: ...
 
     async def claim_job_for_agent(
         self, job_id: str, agent_id: str, **kwargs: Any
@@ -74,6 +80,8 @@ class JobAssignmentDependencies:
     #: The job-end teardown, for a job whose last end nobody finished
     #: (``job_end_cleanup``).
     archive_and_cleanup_workspace: Callable[[str], Awaitable[list[str]]] | None = None
+    #: Asked whether the volume of the job's last end is being deleted.
+    container_provisioner: Any = None
 
 
 class JobAssignmentOperations:
@@ -107,11 +115,15 @@ class JobAssignmentOperations:
                 )
 
             await dependencies.guard_completion_control(job_id, source="manual_assign")
+            waits = await job_waits_for_its_old_vm(store, {**job, "id": job_id})
+            if waits is not None:
+                raise HTTPException(status_code=409, detail=waits)
             await refuse_during_workspace_cleanup(
                 store,
                 job_id,
                 job,
                 teardown=dependencies.archive_and_cleanup_workspace,
+                provisioner=dependencies.container_provisioner,
             )
             # An admin assignment is an explicit resume: it may lift the
             # operator pause hold it observed here, and only that one.
@@ -302,7 +314,8 @@ class JobAssignmentOperations:
         the workspace record is kept for the wake (moving a restore's live Pod
         out of the context is refused) and no completion-control claim is
         taken, as the Resume control does. The requested agent is not reserved,
-        and a held restore stays held: only Resume restores it again.
+        and a held restore stays held: only Resume restores it again. The same
+        holds for a job whose VM has lost its disk, also when a new VM runs.
         """
         dependencies = self.dependencies
         if dependencies.completion_commands_enabled() or job["status"] != "created":
@@ -322,7 +335,7 @@ class JobAssignmentOperations:
             "status": "queued",
             "job_id": job_id,
             "message": (
-                f"{workspace_wake_message(job, hold_reset=False)}. "
+                f"{workspace_wake_message(job, hold_reset=False).rstrip('.')}. "
                 "The requested agent was not reserved."
             ),
         }

@@ -45,13 +45,24 @@ from orchestrator.services.container_provisioner import (
     WorkspaceRuntimeAuthorityError,
 )
 from orchestrator.services.ide_proxy import contain_ide_status_for, contained_ide_status
+from orchestrator.services.job_vm_final_save import (
+    save_is_there,
+    store_is_configured,
+)
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
+    RESTORE_VOLUME_MISSING,
+    RESTORE_VOLUME_REPLACED,
+    VOLUME_NOT_CHECKED_MESSAGE,
+    VOLUME_REPLACED_MESSAGE,
+    VOLUME_UNNAMED_MESSAGE,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+    claim_of_a_held_job,
     read_restore_record,
     record_restore_attempt,
     reset_restore_hold,
 )
+from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
     RESTORE_KEY,
     WakeDependencies,
@@ -208,6 +219,15 @@ IDE_WAKE_LEASE_HOLDER = "wake"
 IDE_WORKSPACE_HELD_ERROR = (
     "The saved workspace could not be restored. Open the IDE again to retry."
 )
+#: The same when the wake did not find the volume the job's files are on, by
+#: the hold's ``last_error``: the job view's ``reason_code``, and the words.
+_IDE_VOLUME_HELD: dict[str, tuple[str, str]] = {
+    RESTORE_VOLUME_MISSING: (
+        "volume_missing",
+        "The storage of this job is gone. When the job continues, it goes on from Git.",
+    ),
+    RESTORE_VOLUME_REPLACED: ("volume_replaced", VOLUME_REPLACED_MESSAGE),
+}
 
 
 #: ``last_error`` of a failed pass of the IDE's own restore (never exception
@@ -224,6 +244,14 @@ IDE_RESTORE_HELD_ERROR = (
 IDE_BEING_REMOVED_ERROR = (
     "The previous IDE of this job is still being removed. "
     "Open it again in a few minutes."
+)
+
+#: Why the IDE of an ended job did not open while the store with its files is away.
+#: Git would open it without them, for hours. A minute, because a failed pass keeps
+#: the next one waiting for 30 seconds (``_release_ide_restore_work``).
+IDE_STORE_AWAY_ERROR = (
+    "The saved files cannot be reached right now. Open the IDE again in a minute "
+    "to retry."
 )
 
 #: The exit status of the managed Git command when its ``git fetch`` fails
@@ -355,7 +383,16 @@ def _ide_workspace_restoring() -> dict[str, Any]:
     }
 
 
-def _ide_workspace_held() -> dict[str, Any]:
+def _ide_workspace_held(last_error: str | None) -> dict[str, Any]:
+    """The IDE's answer for a job whose wake is held for ``last_error``."""
+    if last_error in _IDE_VOLUME_HELD:
+        code, error = _IDE_VOLUME_HELD[last_error]
+        return {
+            "status": "failed",
+            "code_server_url": None,
+            "code": code,
+            "error": error,
+        }
     return {
         "status": "failed",
         "code_server_url": None,
@@ -422,7 +459,7 @@ def ide_workspace_wake_state(
     """
     if job.get("status") in _FINISHED_JOB_STATUSES:
         return None
-    if not job_workspace_needs_wake(job):
+    if job_needs_vm(dict(job)) or not job_workspace_needs_wake(job):
         return None
     context = _job_context(job)
     workspace = context.get("workspace_container")
@@ -607,7 +644,9 @@ class IdeSessionService:
         if self._wake_dependencies is not None and contained_ide_status() is None:
             wake_state = ide_workspace_wake_state(job)
             if wake_state == "held":
-                return _ide_workspace_held()
+                return await self._workspace_held(
+                    job, _job_context(job)[RESTORE_KEY].get("last_error")
+                )
             if wake_state == "asleep" and not await self._job_access_lease_live(job_id):
                 return {
                     "status": "available",
@@ -1012,6 +1051,29 @@ class IdeSessionService:
             }
         return None
 
+    async def _workspace_held(
+        self, job: Mapping[str, Any], last_error: str | None
+    ) -> dict[str, Any]:
+        """The IDE's answer for a held wake. "Gone" is only said of a claim
+        that Resume looks for too: without one, Resume does not go on from Git,
+        and its words are the ones to show
+        (``JobControlOperations._volume_the_job_lost``)."""
+        if last_error == RESTORE_VOLUME_MISSING and self._container_provisioner:
+            state, claim = await claim_of_a_held_job(
+                self._container_provisioner,
+                job_id=str(job.get("id")),
+                context=_job_context(job),
+            )
+            if claim is None:
+                return {
+                    "status": "failed",
+                    "code_server_url": None,
+                    "error": VOLUME_UNNAMED_MESSAGE
+                    if state == "unnamed"
+                    else VOLUME_NOT_CHECKED_MESSAGE,
+                }
+        return _ide_workspace_held(last_error)
+
     async def _wake_workspace_to_open_ide(self, job_id: str) -> dict[str, Any] | None:
         """Open the IDE of a job whose own workspace needs the wake.
 
@@ -1043,7 +1105,9 @@ class IdeSessionService:
             # like every other status answer.
             return await self.get_session_status(job_id)
         if woken.state is WakeState.HELD:
-            return _ide_workspace_held()
+            return await self._workspace_held(
+                await self._get_job(job_id) or {}, woken.reason
+            )
         logger.info(
             "Opening the IDE of job %s did not wake its workspace (%s); "
             "the IDE goes on from its own status",
@@ -3115,10 +3179,16 @@ class IdeSessionService:
         mutation_authority: Callable[[], Awaitable[WorkspaceRuntimeAttestation]]
         | None = None,
     ) -> bool:
-        """Download S3 snapshot and extract into the IDE pod via SSH."""
-        import tempfile
+        """Download S3 snapshot and extract into the IDE pod via SSH.
 
-        from orchestrator.services.snapshot_service import snapshot_tmp_dir
+        False, and the caller may open the IDE from Git: the archive is missing or
+        broken, or could not be unpacked. Any other failed download raises
+        :class:`SnapshotStoreUnreachable`: the files are still in the store.
+        """
+        from orchestrator.services.snapshot_service import (
+            SnapshotStoreUnreachable,
+            downloaded_archive_file,
+        )
 
         async def fail(error: str) -> None:
             updates = {"status": "failed", "error": error}
@@ -3136,18 +3206,20 @@ class IdeSessionService:
             return False
 
         if not getattr(self._snapshot_service, "is_available", True):
+            if store_is_configured(self._snapshot_service):
+                await fail(IDE_STORE_AWAY_ERROR)
+                raise SnapshotStoreUnreachable(IDE_STORE_AWAY_ERROR)
             await fail("Snapshot service is unavailable")
             return False
 
-        with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst",
-            delete=True,
-            prefix=f"restore_{job_id[:8]}_",
-            dir=snapshot_tmp_dir(),
-        ) as tmp:
-            tar_path = tmp.name
-
-            ok = await self._snapshot_service.download_snapshot(job_id, tar_path)
+        with downloaded_archive_file(prefix=f"restore_{job_id[:8]}_") as tar_path:
+            try:
+                ok = await self._snapshot_service.download_snapshot(
+                    job_id, tar_path, raise_unreachable=True, raise_refused=True
+                )
+            except Exception as exc:
+                await fail(IDE_STORE_AWAY_ERROR)
+                raise SnapshotStoreUnreachable(IDE_STORE_AWAY_ERROR) from exc
             if not ok:
                 error_msg = "Failed to download snapshot"
                 logger.warning(
@@ -3421,9 +3493,7 @@ class IdeSessionService:
             restore still reported success and the agent resumed on an empty
             or half-populated tree.
         """
-        import tempfile
-
-        from orchestrator.services.snapshot_service import snapshot_tmp_dir
+        from orchestrator.services.snapshot_service import downloaded_archive_file
 
         if not self._snapshot_service:
             return False
@@ -3445,14 +3515,7 @@ class IdeSessionService:
         ):
             return False
 
-        with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst",
-            delete=True,
-            prefix=f"restore_{job_id[:8]}_",
-            dir=snapshot_tmp_dir(),
-        ) as tmp:
-            tar_path = tmp.name
-
+        with downloaded_archive_file(prefix=f"restore_{job_id[:8]}_") as tar_path:
             # Download from S3
             ok = await self._snapshot_service.download_snapshot(job_id, tar_path)
             if not ok:
@@ -3501,6 +3564,14 @@ class IdeSessionService:
                 identity = await self._vm_provisioner.capture_vm_teardown_identity(
                     job_id, entity_type="job"
                 )
+                configured = store_is_configured(self._snapshot_service)
+                if configured:
+                    await save_is_there(
+                        self._workspace_recovery_store.db,
+                        self._snapshot_service,
+                        job_id=job_id,
+                        generation=identity.provision_generation,
+                    )
                 permit = await acquire_vm_cleanup_permit(
                     self._workspace_recovery_store,
                     owner_kind="job",
@@ -3508,6 +3579,8 @@ class IdeSessionService:
                     identity=identity,
                     source="ide_session_vm_delete",
                     purge_disk=True,
+                    purges_job_disk=True,
+                    store_configured=configured,
                 )
                 if not permit.allowed:
                     return False

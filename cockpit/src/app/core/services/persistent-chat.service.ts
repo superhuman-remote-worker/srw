@@ -61,6 +61,7 @@ import {
 import { choiceBackend, choiceRequestFields } from '../../views/workspaces/workspace-template-utils';
 import { ApiService } from './api.service';
 import type { SessionQueueState, SessionUnknownToolResultDecision } from '../models/api.model';
+import { vmCheckFailedMessage, waitingMessageQuestionKey } from '../util/vm-lifecycle';
 import { ErrorMessageService } from './error-message.service';
 import { SessionSubmissions } from './session-submissions';
 import { projectSubmissions, restoredPrompt } from './submission-history';
@@ -97,9 +98,11 @@ import {
 } from '../util/cloud-mount-status';
 import {
   type CloudUploads,
+  cloudFilesPutAside,
   cloudUploadsFrom,
   cloudUploadsLost,
   cloudUploadsPending,
+  cloudUploadsQuestionKey,
   listCloudUploads,
 } from '../util/cloud-uploads';
 import {
@@ -694,6 +697,18 @@ const TURN_BOUNDARY_FRAMES = new Set([
  *  second; a swap that compacts first can take longer, hence the slack. */
 const CONFIG_UPDATE_ACK_TIMEOUT_MS = 30_000;
 
+/** Refusals of an End that has not begun: the session runs on. After any other
+ *  error it may be ending. Follows `_END_REFUSED_BEFORE_START` in
+ *  `routers/thread_lifecycle.py`, without the two "busy" codes, which
+ *  `endSession` asks about: a new code goes into both lists. */
+const END_NOT_BEGUN: ReadonlySet<unknown> = new Set([
+  'vm_check_failed',
+  'session_vm_is_starting',
+  'session_vm_did_not_start',
+  'session_vm_start_needs_help',
+  'vm_stop_needs_help',
+]);
+
 /**
  * How an `endSession` request finished, for the caller that owns navigation.
  * - `done`: the End was accepted, or there was no thread.
@@ -704,6 +719,14 @@ const CONFIG_UPDATE_ACK_TIMEOUT_MS = 30_000;
  * Any other failure still rejects.
  */
 export type EndSessionOutcome = 'done' | 'kept' | 'retryable';
+
+/** What the End of a Session answers. */
+interface EndSessionAnswer {
+  status?: unknown;
+  retirement_disposition?: unknown;
+  vm_files_not_saved?: unknown;
+  lost_uploads?: unknown;
+}
 
 /** Outcome of one `updateConfig` request — resolved, never rejected, so a
  *  caller can always settle its own optimistic state. */
@@ -1576,6 +1599,8 @@ export class PersistentChatService {
   readonly cloudFoldersProtected = signal(false);
   /** Files a forced End went on without: they were not uploaded. */
   readonly cloudUploadsLost = signal<CloudUploads[]>([]);
+  /** Files of detached folders in the home folder of a session that runs. */
+  readonly cloudFilesPutAside = signal<CloudUploads[]>([]);
   readonly cloudChangesCount = signal(0);
   readonly protectedMountName = signal<string | null>(null);
   /** ISO timestamp the current staged diff was captured at (the summary's
@@ -1656,6 +1681,8 @@ export class PersistentChatService {
    *  or a release held. Null for any other Session (a VM Session has
    *  workspaceLifecycle). */
   readonly containerLifecycle = signal<WorkspaceLifecycleView | null>(null);
+  /** The Session has ended, and the files in its VM are gone (``Thread.vm_files_not_saved``). */
+  readonly vmFilesNotSaved = signal(false);
   readonly workspaceCreation = signal<WorkspaceCreationView | null>(null);
   /** The Session read's in-place upgrade state (stateless C1; C2 shares it).
    *  Unknown phases are carried through; only `failed` is acted on here. */
@@ -2943,6 +2970,7 @@ export class PersistentChatService {
         this.cloudFoldersAgentOutdated.set(false);
         this.cloudFoldersProtected.set(false);
         this.cloudUploadsLost.set([]);
+        this.cloudFilesPutAside.set([]);
         this.cloudChangesCount.set(0);
         this.protectedMountName.set(null);
         this.cloudStagedAt.set(null);
@@ -3661,8 +3689,15 @@ export class PersistentChatService {
       }
       this.workspaceLifecycle.set(thread.workspace_lifecycle ?? null);
       this.containerLifecycle.set(thread.container_lifecycle ?? null);
+      this.vmFilesNotSaved.set(!!thread.vm_files_not_saved);
       this.workspaceCreation.set(thread.workspace_creation ?? null);
       this.workspaceUpgrade.set(thread.workspace_upgrade ?? null);
+      if (!lifecycleOnly || thread.status === 'suspended') {
+        // Before its End nothing is lost, but some files may wait for a message.
+        this.cloudUploadsLost.set(
+          cloudUploadsLost(thread.metadata).filter(({ waits }) => waits || thread.status === 'ended'),
+        );
+      }
       if (!lifecycleOnly) {
         this.threadMounts.set(Array.isArray(thread.mounts) ? thread.mounts : []);
         this.protectedSource.set(thread.protected_source ?? null);
@@ -3672,8 +3707,10 @@ export class PersistentChatService {
         this.cloudFolders.set(folders.folders);
         this.cloudFoldersAgentOutdated.set(folders.agentOutdated);
         this.cloudFoldersProtected.set(folders.protected);
-        this.cloudUploadsLost.set(
-          thread.status === 'ended' ? cloudUploadsLost(thread.metadata) : [],
+        this.cloudFilesPutAside.set(
+          thread.status === 'ended'
+            ? []
+            : cloudFilesPutAside(thread.metadata?.cloud_uploads_lost?.folders),
         );
         if (this._protectedCloud()) {
           void this.refreshCloudDiffCount();
@@ -5090,7 +5127,8 @@ export class PersistentChatService {
   /** `/done`: the owner End path the End button uses, on every session
    *  (socket or not, both lanes; it asks before stopping a turn in flight).
    *  Stays on the page. "Ending session..." is said at once and taken back
-   *  when the user declines to stop the turn: the session then runs on. */
+   *  when the user declines to stop the turn, or the server refused before the
+   *  End began: the session then runs on. */
   private async _endFromSlashCommand(): Promise<void> {
     const line = this._systemMessage('Ending session...');
     try {
@@ -5101,11 +5139,10 @@ export class PersistentChatService {
         this.error.set(this.transloco.translate('errors.sessions.endRetryable'));
       }
     } catch (err: unknown) {
-      const detail = (err as { error?: { detail?: unknown } })?.error?.detail;
+      const code = (err as { error?: { detail?: { code?: unknown } } } | null)?.error?.detail?.code;
+      if (END_NOT_BEGUN.has(code)) this.dispatch({ type: 'remove_turn', id: line });
       this.error.set(
-        typeof detail === 'string'
-          ? this.sanitizeError(detail)
-          : this.transloco.translate('errors.sessions.endFailed'),
+        vmCheckFailedMessage(err) ?? this.errors.translate(err, 'errors.sessions.endFailed'),
       );
     }
   }
@@ -6067,6 +6104,7 @@ export class PersistentChatService {
     this.threadStatus.set(null);
     this.workspaceLifecycle.set(null);
     this.containerLifecycle.set(null);
+    this.vmFilesNotSaved.set(false);
     this.workspaceCreation.set(null);
     this.workspaceUpgrade.set(null);
     this.workspaceUpgradeFailureAnnounced = null;
@@ -6091,6 +6129,7 @@ export class PersistentChatService {
       this.cloudFoldersAgentOutdated.set(false);
       this.cloudFoldersProtected.set(false);
       this.cloudUploadsLost.set([]);
+      this.cloudFilesPutAside.set([]);
       this.cloudChangesCount.set(0);
       this.protectedMountName.set(null);
       this.cloudStagedAt.set(null);
@@ -6267,7 +6306,7 @@ export class PersistentChatService {
     try {
       const qs = force ? '?force=true' : '';
       outcome = await firstValueFrom(
-        this.http.delete<{ status?: unknown; retirement_disposition?: unknown }>(
+        this.http.delete<EndSessionAnswer>(
           `${environment.apiUrl}/persistent/threads/${threadId}${qs}`,
         ),
       );
@@ -6290,7 +6329,12 @@ export class PersistentChatService {
         // any running turn; the user was told to End — don't ask about a turn.
         const proceed =
           this.workspaceUpgradeFailed() ||
-          confirm(this.transloco.translate('sessions.confirmEndStatelessBusy'));
+          confirm(
+            this.transloco.translate(
+              waitingMessageQuestionKey(err, this.containerLifecycle()) ??
+                'sessions.confirmEndStatelessBusy',
+            ),
+          );
         return proceed ? this.endSession(true) : 'kept';
       }
       const waiting = cloudUploadsPending(err);
@@ -6299,7 +6343,7 @@ export class PersistentChatService {
         // Their upload goes on, so End again later keeps them; ending
         // anyway gives them up.
         const proceed = confirm(
-          this.transloco.translate('sessions.confirmEndUploads', {
+          this.transloco.translate(cloudUploadsQuestionKey('end', waiting), {
             files: this.describeUploads(waiting),
           }),
         );
@@ -6320,12 +6364,9 @@ export class PersistentChatService {
     }
     if (!this._isCurrentConnect(threadId, generation)) return 'done';
     this.intentionalClose = false;
-    const body = outcome as {
-      status?: unknown;
-      retirement_disposition?: unknown;
-      lost_uploads?: unknown;
-    } | null;
+    const body = outcome as EndSessionAnswer | null;
     this.cloudUploadsLost.set(cloudUploadsFrom(body?.lost_uploads));
+    this.cloudFilesPutAside.set([]);
     // The owner endpoint is asynchronous for a live pinned runtime: `ending`
     // proves admission is closed, not that cleanup/staging settled. Never
     // manufacture endedAt/Resume from that acknowledgement. A terminal SSE
@@ -6335,6 +6376,7 @@ export class PersistentChatService {
       this._retireEndingControl(threadId, body.retirement_disposition);
     } else if (body?.status === 'ended') {
       this.retirementDisposition.set('ended');
+      this.vmFilesNotSaved.set(!!body.vm_files_not_saved);
       this._retireTerminalControl(threadId);
     } else if (body?.status === 'suspended') {
       this._settleSuspendedControl(threadId);
@@ -10125,6 +10167,15 @@ export class PersistentChatService {
         this.cloudFolders.set(folders.folders);
         this.cloudFoldersProtected.set(folders.protected);
         this.cloudFoldersAgentOutdated.set(folders.agentOutdated);
+        break;
+      }
+
+      case 'cloud_mount.files_put_aside': {
+        // What the home folder has of folders that were detached has changed: a
+        // message moved files there, or the person has taken them. With the
+        // folders of the set up, their files wait no longer.
+        this.cloudFilesPutAside.set(cloudFilesPutAside(params['folders']));
+        if (params['mounted'] === true) this.cloudUploadsLost.set([]);
         break;
       }
 

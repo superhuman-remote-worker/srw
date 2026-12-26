@@ -175,8 +175,17 @@ async def reclaim_stateless_workspace_history(
                     for value in (
                         absence.pod_uid,
                         absence.seed_configmap_uid,
-                        absence.pvc_uid,
                         absence.service_uid,
+                    )
+                ):
+                    return False
+                # A claim that is not the Session's own was left there.
+                if (
+                    absence.pvc_uid is not None
+                    and not await db.thread_workspace_claim_is_foreign(
+                        thread_id,
+                        pvc_uid=absence.pvc_uid,
+                        made_by=absence.pvc_made_by,
                     )
                 ):
                     return False

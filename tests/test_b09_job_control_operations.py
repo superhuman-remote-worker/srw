@@ -323,6 +323,21 @@ async def test_delete_waits_for_the_completion_teardown_it_raced():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("all_gone", [True, False])
+async def test_delete_goes_on_and_says_where_snapshots_are_left(caplog, all_gone):
+    store = _delete_store(_job_row("completed", "deleted"))
+    snapshots = SimpleNamespace(
+        is_available=True, delete_snapshot=AsyncMock(return_value=all_gone)
+    )
+    operations = _controls(store, snapshot_service=snapshots)
+
+    await operations.delete(_JOB_ID, caller=_OWNER, job=_DELETE_JOB)
+
+    store.delete_job.assert_awaited_once()
+    assert (f"jobs/{_JOB_ID}/" in caplog.text) is not all_gone
+
+
+@pytest.mark.asyncio
 async def test_delete_of_a_job_in_review_does_not_wait():
     # No completion teardown runs for a job waiting for review; its Pod stays.
     store = _delete_store(_job_row("pending_review", "ready"))
@@ -417,7 +432,7 @@ async def test_delete_of_a_finished_job_asks_after_its_teardown_and_before_the_r
     store.job_workspace_delete_blocker = AsyncMock(
         side_effect=lambda *_a: events.append("ask") or "releasing"
     )
-    cleanup = AsyncMock(side_effect=lambda *_a: events.append("workspace"))
+    cleanup = AsyncMock(side_effect=lambda *_a, **_k: events.append("workspace"))
     repository = AsyncMock(return_value=True)
     operations = _controls(
         store,
@@ -433,6 +448,7 @@ async def test_delete_of_a_finished_job_asks_after_its_teardown_and_before_the_r
     assert raised.value.status_code == 503
     assert raised.value.detail["code"] == "job_workspace_releasing"
     assert events == ["workspace", "ask"]
+    cleanup.assert_awaited_once_with(_JOB_ID, by_person=True)
     repository.assert_not_awaited()
     store.delete_job.assert_not_awaited()
 
@@ -491,7 +507,7 @@ async def test_delete_completes_the_job_workspace_history_after_its_teardown_and
     store.job_workspace_delete_blocker = AsyncMock(
         side_effect=lambda *_a: events.append("ask") or None
     )
-    cleanup = AsyncMock(side_effect=lambda *_a: events.append("workspace"))
+    cleanup = AsyncMock(side_effect=lambda *_a, **_k: events.append("workspace"))
     history = AsyncMock(side_effect=lambda *_a: events.append("history") or True)
     operations = _controls(
         store,
@@ -621,6 +637,67 @@ async def test_delete_answers_503_when_the_retry_fails_too():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", ["ready", "deleted"])
+@pytest.mark.parametrize(
+    ("outcome", "status", "code", "said"),
+    [
+        ({"wait_s": 360}, 503, "vm_stop_unproven", "in about 6 minutes to"),
+        ({"wait_s": 61}, 503, "vm_stop_unproven", "in about 2 minutes to"),
+        ({"wait_s": 0}, 503, "vm_stop_unproven", "in about 1 minute to"),
+        (
+            {"by_hand": "node_unread", "node": "node-a"},
+            503,
+            "vm_stop_unproven",
+            "whether its node node-a is still there",
+        ),
+        ({"by_hand": "start"}, 409, "vm_stop_needs_help", "virtctl start agent-vm-"),
+        (
+            {"by_hand": "node", "node": "node-a"},
+            409,
+            "vm_stop_needs_help",
+            "kubectl delete node node-a.",
+        ),
+        (
+            {"by_hand": "node_back", "node": "node-a"},
+            409,
+            "vm_stop_needs_help",
+            "again when the node is back.",
+        ),
+        ({"by_hand": "settle"}, 409, "vm_stop_needs_help", "An operator has to"),
+        ({}, 503, None, "Workspace authority retirement is incomplete"),
+    ],
+)
+async def test_delete_says_what_a_vm_that_does_not_answer_needs(
+    workspace, outcome, status, code, said
+):
+    # "deleted": the job's own teardown settled, so Delete tries a second time.
+    from orchestrator.services.vm_provisioner import (
+        VMTeardownResult,
+        VMTeardownUnproven,
+    )
+
+    store = _delete_store(_job_row("completed", workspace))
+    result = VMTeardownResult("retry_pending", False, **outcome)
+    cleanup = AsyncMock(side_effect=VMTeardownUnproven("retry_pending", result))
+    operations = _fast_wait(_controls(store, archive_and_cleanup_workspace=cleanup))
+    operations._wait_for_completion_teardown = AsyncMock(
+        return_value=workspace == "deleted"
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(_JOB_ID, caller=_OWNER, job=_DELETE_JOB)
+
+    assert cleanup.await_count == 1 + (workspace == "deleted")
+    assert raised.value.status_code == status
+    detail = raised.value.detail
+    if code is None:
+        assert detail == said
+    else:
+        assert detail["code"] == code and said in detail["message"]
+    store.delete_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_delete_answers_checkpoint_cleanup_incomplete_without_retrying_retirement():
     # The workspace already reads deleted, so a wait would answer at once and
     # run the whole retirement again, with a second strict checkpoint prune.
@@ -638,7 +715,9 @@ async def test_delete_answers_checkpoint_cleanup_incomplete_without_retrying_ret
 
     assert raised.value.status_code == 503
     assert raised.value.detail == "Job checkpoint cleanup is incomplete; retry deletion"
-    store.delete_checkpoint_thread.assert_awaited_once_with(_JOB_ID, strict=True)
+    store.delete_checkpoint_thread.assert_awaited_once_with(
+        _JOB_ID, strict=True, for_delete=True
+    )
     operations._wait_for_completion_teardown.assert_not_awaited()
     store.delete_job.assert_not_awaited()
 
@@ -667,7 +746,9 @@ async def test_delete_retry_answers_checkpoint_cleanup_incomplete():
     assert raised.value.status_code == 503
     assert raised.value.detail == "Job checkpoint cleanup is incomplete; retry deletion"
     assert cleanup.await_count == 2
-    store.delete_checkpoint_thread.assert_awaited_once_with(_JOB_ID, strict=True)
+    store.delete_checkpoint_thread.assert_awaited_once_with(
+        _JOB_ID, strict=True, for_delete=True
+    )
     store.delete_job.assert_not_awaited()
 
 
@@ -1120,6 +1201,29 @@ async def test_a_refused_resume_fails_the_job_through_the_completion_ledger(
     else:
         assert call.kwargs["message"] == message
     dependencies.store.update_job_status.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_message_of_a_refused_bind_has_no_half_credential(monkeypatch):
+    """The error is cut at 1000 characters, here in the middle of the token."""
+    from orchestrator.services import connector_bind_time, connector_credential_leases
+
+    dependencies, _message = _resume_refusal(
+        "connector_bind_refused", commands_on=True, monkeypatch=monkeypatch
+    )
+    error = "x" * 976 + " https://oauth2:9f86d081884c7d65@git.local/r failed"
+    monkeypatch.setattr(
+        connector_credential_leases,
+        "deliver_connector_leases_with",
+        AsyncMock(side_effect=connector_bind_time.BindTimeRefused(error)),
+    )
+
+    assert not await _resume(dependencies)
+
+    message = dependencies.refuse_job_start.await_args.kwargs["message"]
+    assert message.startswith("x" * 976)
+    assert "9f86" not in message
+    assert len(message) <= 1000
 
 
 @pytest.mark.asyncio

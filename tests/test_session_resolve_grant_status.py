@@ -73,3 +73,27 @@ async def test_grant_denied_records_violations_in_status():
 
     assert status["state"] == "denied"
     assert status["grant_violations"] == violations
+
+
+@pytest.mark.asyncio
+async def test_a_configuration_record_that_cannot_be_read_is_an_error():
+    """Not "no record": callers that read the state must not go on without it."""
+    status: dict = {}
+
+    with (
+        patch(
+            "orchestrator.main.app.state.resources.postgres_db",
+            fetchrow=AsyncMock(side_effect=TimeoutError),
+        ),
+        pytest.raises(TimeoutError),
+    ):
+        await session_config_resolution_module.resolve_session_config(
+            THREAD,
+            {},
+            status=status,
+            dependencies=preparation_composition.session_config_dependencies(
+                orchestrator.main.app.state.resources
+            ),
+        )
+
+    assert status["state"] == "error"

@@ -47,11 +47,11 @@ function sessionState() {
     'workspaceUpgradeInProgress', 'continueAfterUpgrade', 'rewindInFlight', 'rewindOutcomeUnknown',
     'rewindPreviewLoading', 'rewindModeAvailable', 'summarizeAvailable', 'outboxStalled',
     'draftDefaultsLoading', 'reconnectGaveUp', 'endRetryAvailable', 'cloudFoldersAgentOutdated',
-    'cloudFoldersProtected', 'workspaceUpgradeFailed']) state[key] = signal(false);
+    'cloudFoldersProtected', 'workspaceUpgradeFailed', 'vmFilesNotSaved']) state[key] = signal(false);
   for (const key of ['turns', 'visibleTurns', 'pendingAttachments', 'pendingPermissions',
     'pendingQuestions', 'tasks',
     'outbox', 'draftDatasourceIds', 'runningTools', 'cloudFolderProblems',
-    'cloudFolders', 'cloudUploadsLost']) state[key] = signal([]);
+    'cloudFolders', 'cloudUploadsLost', 'cloudFilesPutAside']) state[key] = signal([]);
   for (const key of ['turnClock', 'currentStreamingTurn', 'compaction', 'rewindPrefill', 'rewindPreview', 'pendingWorkspaceOffer',
     'currentUsage', 'queueState', 'verifiedProjectFolder', 'cloudSessionUrl', 'ncSessionFolder',
     'cloudDiffProbe', 'cloudStagedAt', 'attachmentError', 'error', 'endedAt', 'draftDefaultsError',
@@ -89,7 +89,7 @@ function sessionState() {
  *  of the first render, for a signal input this pipeline cannot bind. */
 async function mountChat(
   chat: ReturnType<typeof sessionState>, api: Record<string, unknown>, withMenu = true,
-  before?: (component: PersistentChatComponent) => void,
+  before?: (component: PersistentChatComponent) => void, toast: Record<string, unknown> = {},
 ) {
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({imports: [PersistentChatComponent], providers: [
@@ -112,7 +112,8 @@ async function mountChat(
       detachVisualizer: vi.fn(),
     }},
     {provide: VoiceCapabilitiesService, useValue: {canTranscribe: signal(false)}},
-    ...[FileHandlingService, Router, AppToastService, ErrorMessageService, SessionListService].map(provide => ({provide, useValue: {}})),
+    ...[FileHandlingService, Router, ErrorMessageService, SessionListService].map(provide => ({provide, useValue: {}})),
+    {provide: AppToastService, useValue: toast},
     CapabilitiesService,
   ]});
   TestBed.overrideComponent(PersistentChatComponent, {set: {
@@ -190,6 +191,52 @@ describe('pending VM IDE ownership on the mounted component', () => {
   beforeAll(async () => {
     HTMLElement.prototype.scrollTo = vi.fn();
     await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  it.each([
+    ['completes cold VM IDE startup once on the original session lease', true],
+    ['says that the IDE is unavailable when the second start fails', false],
+  ])('%s', async (_name, started) => {
+    const api = {
+      getThreadIdeStatus: vi.fn(() => of<any>({status: 'restoring'})),
+      getMyCapabilities: () => of(null), getSshHostKeys: () => of({hostname: 'ssh.example.test', host_keys: []}),
+      startThreadIdeSession: vi.fn()
+        .mockReturnValueOnce(of({status: 'restoring', access_lease_id: 'original-lease'}))
+        .mockReturnValue(of(started
+          ? {status: 'active', access_lease_id: 'original-lease', code_server_url: 'https://example.test/ide'}
+          : null)),
+      closeThreadIdeLease: vi.fn(() => of(void 0)),
+    };
+    const tab: any = {
+      closed: false, opener: {}, document: {title: '', body: {textContent: ''}},
+      location: {href: ''}, close: vi.fn(() => { tab.closed = true; }),
+    };
+    const opened = vi.spyOn(window, 'open').mockReturnValue(tab);
+    const toast = {warning: vi.fn()};
+    const fixture = await mountChat(sessionState(), api, false, undefined, toast);
+    vi.useFakeTimers();
+    try {
+      fixture.componentInstance.openVmCodeServer();
+      await vi.advanceTimersByTimeAsync(360_000);
+      expect(tab.close).not.toHaveBeenCalled();
+      api.getThreadIdeStatus.mockReturnValue(of({status: 'ready', requires_activation: true, access_lease_id: 'original-lease'}));
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(api.startThreadIdeSession.mock.calls).toEqual([['test-thread'], ['test-thread', 'original-lease']]);
+      if (started) {
+        expect(tab.location.href).toBe('https://example.test/ide');
+        expect(api.closeThreadIdeLease).not.toHaveBeenCalled();
+        expect(toast.warning).not.toHaveBeenCalled();
+      } else {
+        expect(tab.closed).toBe(true);
+        expect(api.closeThreadIdeLease).toHaveBeenCalledExactlyOnceWith('test-thread', 'original-lease');
+        expect(toast.warning).toHaveBeenCalledExactlyOnceWith('jobs.lifecycle.ideUnavailable');
+      }
+    } finally {
+      fixture.destroy();
+      opened.mockRestore();
+      vi.useRealTimers();
+      TestBed.resetTestingModule();
+    }
   });
 
   it('abandons the original pending lease immediately when the mounted view switches threads', async () => {
@@ -953,6 +1000,11 @@ describe('container session workspace state', () => {
       lines = statusLines(host);
       expect(lines[0]).toContain('jobs.lifecycle.state.release_held');
       expect(lines[0]).toContain('jobs.lifecycle.reason.storeUnreachable');
+
+      // Nothing starts without its storage: the reason alone.
+      chat.containerLifecycle.set(view({state: 'waking', reason_code: 'volume_missing'}));
+      fixture.detectChanges();
+      expect(statusLines(host)[0].trim()).toBe('jobs.lifecycle.reason.volumeMissing');
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();
@@ -1047,6 +1099,12 @@ describe('container session workspace state', () => {
       expect(host.querySelector('.queued-busy')).toBeNull();
       expect(host.textContent).not.toContain('chat.queue.busy');
       expect(host.textContent).not.toContain('chat.queue.wakingHint');
+
+      // A wake without its storage: nothing brings the workspace back.
+      chat.containerLifecycle.set(view({state: 'waking', reason_code: 'volume_replaced'}));
+      fixture.detectChanges();
+      expect(text('.queued-line')).toBe('chat.queue.waiting');
+      expect(host.querySelector('.queued-busy')).toBeNull();
 
       chat.queueState.set({state: 'queued', park_reason: null, parked_at: null, retryable: false,
         attempts: 0, pending_input: true, pool_stalled: true});
@@ -1557,6 +1615,22 @@ describe('the header and the input', () => {
       expect(el.querySelector('app-badge[role="button"]')).toBeNull();
       // A session that exists keeps its status dot.
       expect(el.querySelector('.status-dot')).not.toBeNull();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it.each([true, false])('says on an ended session whether the files of its VM are gone (%s)', async (gone) => {
+    const chat = sessionState() as any;
+    chat.isConnected.set(false);
+    chat.connectionState.set('disconnected');
+    chat.threadStatus.set('ended');
+    chat.vmFilesNotSaved.set(gone);
+    const fixture = await mountChat(chat, api, false);
+    try {
+      const line = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="ended-vm-files-not-saved"]');
+      expect(line?.textContent?.trim()).toBe(gone ? 'sessions.vmFilesNotSaved' : undefined);
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();
@@ -2179,7 +2253,19 @@ describe('the shared waiting list', () => {
     try {
       fixture.detectChanges();
       const el = fixture.nativeElement as HTMLElement;
-      expect(el.querySelector('[data-testid="chat-resume-queue"]')).toBeTruthy();
+      // Asleep, the server refuses to resume the queue: a message wakes the
+      // session first.
+      const resume = el.querySelector('[data-testid="chat-resume-queue"]') as HTMLElement & {disabled: boolean};
+      expect(resume.disabled).toBe(false);
+      expect(resume.getAttribute('title')).toBeNull();
+      chat.threadStatus.set('suspended');
+      fixture.detectChanges();
+      expect(resume.disabled).toBe(true);
+      expect(resume.getAttribute('title')).toBe('chat.followUp.resumeAsleep');
+      chat.threadStatus.set('active');
+      fixture.detectChanges();
+      expect(resume.disabled).toBe(false);
+      expect(resume.getAttribute('title')).toBeNull();
       const edit = vi.fn();
       fixture.componentInstance.edit.subscribe(edit);
       el.querySelector('[data-testid="chat-edit-submission"]')!.dispatchEvent(new Event('clicked'));

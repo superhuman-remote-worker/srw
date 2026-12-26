@@ -50,6 +50,21 @@ OPERATOR_PAUSE_HOLD_CONTEXT_KEY = "_operator_pause_hold"
 OPERATOR_PAUSE_HOLD_VERSION = 1
 LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY = "last_operator_pause_hold"
 
+#: The holds that a job's workspace is the reason for.
+WORKSPACE_HOLD_SOURCES = frozenset(
+    {
+        "workspace_recovery_unavailable",
+        "workspace_recovery_exhausted",
+        "workspace_disk_full",
+    }
+)
+
+#: Statuses of a job whose subjobs the dispatcher does not start.
+STOPPED_PARENT_STATUSES_SQL = "('paused', 'cancelled', 'failed')"
+#: ``held_by`` of a job whose completion report the server could not process.
+#: Only an administrator moves it on, and a Resume is refused until then.
+COMPLETION_REPORT_PARKED = "completion_report_parked"
+
 
 def operator_pause_hold_present_sql(context_expression: str = "context") -> str:
     """SQL predicate: the row carries an operator pause hold of any shape."""
@@ -86,6 +101,29 @@ def operator_pause_held_ancestor_sql(job_id_expression: str) -> str:
 )"""
 
 
+def stopped_ancestor_sql(job: str) -> str:
+    """SQL value: the nearest job above ``job`` that keeps it from starting.
+
+    The dispatcher's rule, for a reader of the row under the alias ``job``: NULL
+    for a job that does not wait to be started. Depth-capped, because the schema
+    permits a cycle of parents.
+    """
+
+    return f"""CASE WHEN {job}.status IN ('created', 'paused')
+     AND {job}.parent_job_id IS NOT NULL THEN (
+    WITH RECURSIVE above(id, depth) AS (
+        SELECT {job}.parent_job_id, 1
+        UNION ALL
+        SELECT parent.parent_job_id, above.depth + 1
+          FROM above JOIN jobs AS parent ON parent.id = above.id
+         WHERE parent.parent_job_id IS NOT NULL AND above.depth < 20
+    )
+    SELECT stopped.id FROM above JOIN jobs AS stopped ON stopped.id = above.id
+     WHERE stopped.status IN {STOPPED_PARENT_STATUSES_SQL}
+     ORDER BY above.depth LIMIT 1
+) END"""
+
+
 def operator_pause_hold_matches_sql(context_expression: str, parameter: str) -> str:
     """SQL predicate: the row's hold is exactly the one a lift token names.
 
@@ -113,6 +151,25 @@ def operator_pause_hold_lift_sql(context_expression: str) -> str:
         "|| jsonb_build_object('lifted_at', to_jsonb(now()))) "
         "ELSE '{}'::jsonb END)"
     )
+
+
+def error_message_without_hold_sql(also: tuple[str, ...] = ()) -> str:
+    """SQL value for ``jobs.error_message`` in the write that ends a hold.
+
+    A person's pause writes no text. Every other hold of a paused Job says why it
+    waits, in the same write, and that is not true any more. The hold after a lost
+    worker does so too when a person had paused the Job before. ``also`` names
+    other texts that end with the wait. Any other error stays.
+    """
+
+    source = f"context->'{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}'->>'source'"
+    ends = (
+        f"COALESCE({source},'public_pause')<>'public_pause' "
+        f"OR context ? '{WORKER_EXECUTION_HOLD_KEY}'"
+    )
+    for text in also:
+        ends += " OR error_message='" + text.replace("'", "''") + "'"
+    return f"CASE WHEN status='paused' AND ({ends}) THEN NULL ELSE error_message END"
 
 
 HELD_FEEDBACK_REASON = (
@@ -175,12 +232,13 @@ def appended_queued_feedback_sql(
 def joined_queued_feedback(queued: str, feedback: str) -> str:
     """``feedback`` after the ``queued`` text, separated as in the SQL above.
 
-    ``queued`` itself when it holds ``feedback`` as a whole part already (a
-    double click); words inside a part are no repeat.
+    ``queued`` itself when it ends with ``feedback`` as a whole text already (a
+    double click). Words inside a text are no repeat, and neither is an earlier
+    text: sent again after another one, it is what the person wants now.
     """
 
     separator = "\n\n---\n\n"
-    if f"{separator}{feedback}{separator}" in f"{separator}{queued}{separator}":
+    if f"{separator}{queued}".endswith(f"{separator}{feedback}"):
         return queued
     return f"{queued}{separator}{feedback}"
 
@@ -227,16 +285,51 @@ def explicit_resume_hold_source(context: Any) -> str | None:
     from "waiting for capacity". The value is the hold's ``source``: the
     public pause's own name, or the recovery fence that set it. A hold of an
     unexpected shape still holds (presence alone does), and reads ``unknown``.
+    The hold after a lost worker comes first: a Resume is refused while it is
+    there, also when a person had paused the job before.
     """
 
     current = _context(context)
+    if WORKER_EXECUTION_HOLD_KEY in current:
+        return WORKER_EXECUTION_HOLD_REASON
     if OPERATOR_PAUSE_HOLD_CONTEXT_KEY in current:
         marker = current[OPERATOR_PAUSE_HOLD_CONTEXT_KEY]
         source = marker.get("source") if isinstance(marker, Mapping) else None
         return source if isinstance(source, str) and source else "unknown"
-    if WORKER_EXECUTION_HOLD_KEY in current:
-        return WORKER_EXECUTION_HOLD_REASON
     return None
+
+
+def job_hold(
+    context: Any,
+    *,
+    status: Any,
+    stopped_ancestor_id: Any = None,
+    completion_report_parked: bool = False,
+) -> dict[str, Any]:
+    """``held_by`` and ``held_by_job_id``, as the job list and the progress say it.
+
+    ``held_by`` is what holds a paused job: first what a Resume is refused for,
+    then the hold that a Resume lifts. A cancel leaves that one in the row, so a
+    job of another status is not held. An installed ``srw`` takes every value for
+    "a person has to act on this job".
+
+    So the job above that the dispatcher waits for (:func:`stopped_ancestor_sql`)
+    is only named in ``held_by_job_id``, and only once nothing holds the job
+    itself. A Resume of a stateless job does start it below a stopped job that is
+    not held (:func:`operator_pause_held_ancestor_sql`), if its workspace is there.
+    """
+
+    held_by = None
+    if status == "paused":
+        held_by = (
+            COMPLETION_REPORT_PARKED
+            if completion_report_parked
+            else explicit_resume_hold_source(context)
+        )
+    return {
+        "held_by": held_by,
+        "held_by_job_id": stopped_ancestor_id if held_by is None else None,
+    }
 
 
 def public_pause_hold_current(context: dict) -> bool:
@@ -248,10 +341,8 @@ def public_pause_hold_current(context: dict) -> bool:
     command outcome is not a wait for a person, unlike
     :func:`operator_pause_hold_present`, which any shape satisfies.
 
-    The idle-owner check of the cleanup admission in
-    ``PostgresDB.prepare_managed_repository_workspace_cleanup_intent``
-    carries this same rule inline, ported unchanged from its source commit;
-    it is to be folded into this function when that branch merges.
+    The idle wait and the automatic cleanup of a job's workspace both ask this
+    (:mod:`shared.container_idle_wait`).
     """
     if not isinstance(context, dict) or WORKER_EXECUTION_HOLD_KEY in context:
         return False
@@ -301,8 +392,12 @@ def operator_pause_lift_token(job: Mapping[str, Any] | None) -> str:
 
 
 __all__ = [
+    "COMPLETION_REPORT_PARKED",
     "HELD_FEEDBACK_REASON",
+    "STOPPED_PARENT_STATUSES_SQL",
     "appended_queued_feedback_sql",
+    "error_message_without_hold_sql",
+    "job_hold",
     "joined_queued_feedback",
     "LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
     "OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
@@ -317,4 +412,5 @@ __all__ = [
     "operator_pause_lift_already_consumed",
     "operator_pause_lift_token",
     "public_pause_hold_current",
+    "stopped_ancestor_sql",
 ]

@@ -5,8 +5,11 @@ from typing import Any
 from shared.workspace_recovery import WorkspaceRecoveryCode
 
 _BUDGET_ERRORS = frozenset({"worker_retry_exhausted", "worker_retry_budget_exhausted"})
+#: The workspace of the work does not answer or is not there. An agent reports
+#: it, and a claim bundle that is refused for it says it to the worker.
+WORKSPACE_UNAVAILABLE = "workspace_unavailable"
 _WORKSPACE_ERRORS = frozenset(
-    {"workspace_unavailable", *(c.value for c in WorkspaceRecoveryCode)}
+    {WORKSPACE_UNAVAILABLE, *(c.value for c in WorkspaceRecoveryCode)}
 )
 
 

@@ -90,6 +90,8 @@ POST   /api/admin/system-settings/main_cloud/repair-thread-mounts               
 POST   /api/admin/system-settings/main_cloud/test                                       pat=admin           admin:_require_admin
 GET    /api/admin/system-settings/mcp_server_questions                                  pat=admin           admin:_require_admin
 PUT    /api/admin/system-settings/mcp_server_questions                                  pat=admin           admin:_require_admin
+GET    /api/admin/system-settings/snapshot_retention                                    pat=admin           admin:_require_admin
+PUT    /api/admin/system-settings/snapshot_retention                                    pat=admin           admin:_require_admin
 GET    /api/admin/system-settings/tts_library                                           pat=admin           admin:_require_admin
 PUT    /api/admin/system-settings/tts_library                                           pat=admin           admin:_require_admin
 GET    /api/admin/system-settings/user_experts                                          pat=admin           admin:_require_admin
@@ -137,6 +139,7 @@ POST   /api/agents/threads/{thread_id}/cloud-diff/apply                         
 POST   /api/agents/threads/{thread_id}/cloud-diff/reject                                pat=chat:write      gated:require_thread_owner
 POST   /api/agents/threads/{thread_id}/cloud-diff/restage                               pat=chat:write      gated:require_thread_owner
 GET    /api/agents/threads/{thread_id}/cloud-diff/{file_path:path}                      pat=chat:read       gated:require_thread_owner
+POST   /api/agents/threads/{thread_id}/cloud-files-put-aside                            pat=refused         internal:require_internal
 POST   /api/agents/threads/{thread_id}/cloud-mount-status                               pat=refused         internal:require_internal
 POST   /api/agents/threads/{thread_id}/cloud-stage                                      pat=refused         internal:require_internal
 PATCH  /api/agents/threads/{thread_id}/config                                           pat=refused         internal:require_internal
@@ -356,6 +359,8 @@ GET    /api/jobs/{job_id}/repo/contents                                         
 GET    /api/jobs/{job_id}/repo/diff                                                     pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/repo/file                                                     pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/repo/tags                                                     pat=jobs:read       gated:require_job_access
+GET    /api/jobs/{job_id}/result                                                        pat=jobs:read       gated:require_job_access
+GET    /api/jobs/{job_id}/result/items/{item_id}/content                                pat=jobs:read       gated:require_job_access
 POST   /api/jobs/{job_id}/resume                                                        pat=jobs:write      gated:require_internal_or_job_control
 POST   /api/jobs/{job_id}/review-session                                                pat=jobs:write      gated:require_job_access
 GET    /api/jobs/{job_id}/run-record                                                    pat=jobs:read       gated:require_job_access

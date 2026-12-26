@@ -46,7 +46,9 @@ from shared.native_workspace_first_use import mint_native_first_use_proof
 #                      same class as failed/deleted, where retrying is
 #                      pointless).
 # 69 EX_UNAVAILABLE -- broken or gone, not fixed by retrying alone: failed,
-#                      deleted, ended, never_provisioned, unreachable.
+#                      deleted, ended, never_provisioned, unreachable,
+#                      volume_missing, volume_replaced (a person has to look
+#                      for the storage first).
 # 77 EX_NOPERM      -- policy refusals: denied, vm_unsupported.
 # Pinned per state, not just to "some legal code" -- an automated retry
 # wrapper keying on the exit code would otherwise loop forever against a
@@ -66,6 +68,12 @@ REFUSAL_MESSAGES: dict[str, tuple[str, int]] = {
     "ended": ("this session has ended", 69),
     "restoring": ("workspace is still starting - reconnect in a moment", 75),
     "waking": ("workspace is waking - reconnect in a moment", 75),
+    "volume_missing": ("the storage of this workspace is gone, so it can't start", 69),
+    "volume_replaced": (
+        "the storage of this workspace was replaced - ask an administrator before "
+        "you delete it",
+        69,
+    ),
     "never_provisioned": ("this session has no workspace yet", 69),
     "vm_unsupported": ("this workspace is VM-tier - SSH access is not supported", 77),
     # These three are real, currently-written workspace_container statuses

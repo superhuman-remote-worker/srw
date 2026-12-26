@@ -27,6 +27,7 @@ from orchestrator.application import access as access_composition
 from orchestrator.application import live as live_composition
 from orchestrator.services import connector_service_images
 from orchestrator.services.connector_service_images import ServiceImageSettings
+from orchestrator.services.container_provisioner import container_provisioner
 from orchestrator.services.live.instructions import (
     LIVE_VOICE_RULES,
     MAX_BRIEFING_CHARS,
@@ -175,6 +176,10 @@ async def desk(db, gateway, monkeypatch):  # noqa: F811
         "LivePodClient",
         lambda store: LivePodClient(store, transport=httpx.MockTransport(pod)),
     )
+    # The application is built here, not started, and its start connects this. As
+    # on an installation without Kubernetes.
+    monkeypatch.setattr(container_provisioner, "_db", db)
+    monkeypatch.setattr(container_provisioner, "_k8s_available", False)
 
     def orchestrator():
         """One copy of the orchestrator; every copy has its own tasks."""

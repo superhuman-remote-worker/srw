@@ -1909,7 +1909,8 @@ class BrowserDaemon:
                 if action == "snapshot":
                     return await self._page_state(session, args)
                 if action == "screenshot":
-                    shot = await session.take_screenshot()
+                    full_page = bool(args.get("full_page"))
+                    shot = await session.take_screenshot(full_page=full_page)
                     url = await session.get_current_page_url()
                     title = await _document_title(
                         session, await session.get_current_page_title()
@@ -1920,6 +1921,9 @@ class BrowserDaemon:
                         "title": title,
                         "screenshot": base64.b64encode(shot).decode(),
                         "baton": self.hub.baton,
+                        # Said back so the agent can tell an image from before
+                        # this argument, which ignores it.
+                        **({"full_page": True} if full_page else {}),
                     }
                 if action == "click":
                     await self._click(session, int(args["ref"]))

@@ -82,7 +82,7 @@ async def test_reaper_resumes_open_purge_after_controller_child_deleted(
     _, retry, admitted, _, ids = await charged_idle_wait(db, monkeypatch, lane="pinned")
     owner_id = retry["job_id"]
     await db.execute(
-        "UPDATE jobs SET status='pending_review',"
+        "UPDATE jobs SET status='completed',"
         "context=jsonb_set(context,'{vm,status}',"
         "'\"retiring_process_zero\"'::jsonb) WHERE id=$1",
         owner_id,
@@ -156,7 +156,7 @@ async def test_reaper_resumes_open_purge_after_controller_child_deleted(
         metadata={
             "scope": "job",
             "execution_lane": "pinned",
-            "job_status": "pending_review",
+            "job_status": "completed",
             "vm_status": "retiring_process_zero",
         },
     )
@@ -208,6 +208,85 @@ async def test_reaper_resumes_open_purge_after_controller_child_deleted(
 
 
 @pytest.mark.asyncio
+async def test_a_charged_keep_gives_its_capacity_back_once_the_vm_is_gone(
+    db, monkeypatch
+):
+    """The delete was accepted, the VM left the listing, its charge is still held."""
+    _, retry, admitted, _, ids = await charged_idle_wait(db, monkeypatch, lane="pinned")
+    owner_id = retry["job_id"]
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{vm,status}',"
+        "'\"retiring_process_zero\"'::jsonb) WHERE id=$1",
+        owner_id,
+    )
+    await db.execute(
+        "INSERT INTO managed_repository_process_zero_receipts "
+        "(owner_kind,owner_id,scope,provisioner,runtime_incarnation) "
+        "VALUES('job',$1,'vm','vm',$2)",
+        owner_id,
+        ids["generation"],
+    )
+    identity = VMTeardownIdentity(ids["generation"], ids["vm_uid"], ids["pvc_uid"])
+    proof = {
+        "version": 1,
+        "kind": "vm_cleanup_physical_stop",
+        "job_id": str(owner_id),
+        "provision_generation": ids["generation"],
+        "vm_uid": ids["vm_uid"],
+        "vmi_uid": ids["vmi_uid"],
+        "launcher_uid": ids["launcher_uid"],
+        "pvc_uid": ids["pvc_uid"],
+        "vm_absent": True,
+        "vmi_absent": True,
+        "launcher_absent": True,
+        "same_generation_replacement": False,
+        "pvc_disposition": "retained",
+        "controller_authenticated": True,
+    }
+    provisioner = SimpleNamespace(
+        lifecycle_available=True,
+        capture_vm_teardown_identity=AsyncMock(return_value=identity),
+        attest_vm_cleanup_stop=AsyncMock(return_value=proof),
+        rootdisk_went_with_vm=AsyncMock(return_value=False),
+        release_vm_captured=AsyncMock(
+            side_effect=[
+                VMTeardownResult("retry_pending", False),
+                VMTeardownResult("completed", True),
+            ]
+        ),
+    )
+    manager = VMInstanceManager(
+        provisioner,
+        None,
+        None,
+        db,
+        workspace_recovery_store=VMWorkspaceRecoveryStore(db),
+    )
+    inst = Instance(
+        kind="vm",
+        id=f"agent-vm-{owner_id}",
+        bound_to=str(owner_id),
+        metadata={
+            "scope": "job",
+            "execution_lane": "pinned",
+            "job_status": "waiting_for_reply",
+        },
+    )
+
+    async def charge():
+        return await db.fetchval(
+            "SELECT state FROM vm_resource_reservations WHERE id=$1",
+            UUID(admitted["reservation_id"]),
+        )
+
+    assert await manager.delete(inst, grace_s=0) is False
+    assert await charge() == "teardown"
+    assert await manager.settle_open_deletes() == 1
+    assert await charge() == "released"
+    assert await manager.settle_open_deletes() == 0
+
+
+@pytest.mark.asyncio
 async def test_charged_open_purge_busy_before_delete_replays_exact_parent(
     db, monkeypatch
 ):
@@ -219,7 +298,7 @@ async def test_charged_open_purge_busy_before_delete_replays_exact_parent(
     _, retry, admitted, _, ids = await charged_idle_wait(db, monkeypatch, lane="pinned")
     owner_id = retry["job_id"]
     await db.execute(
-        "UPDATE jobs SET status='pending_review',"
+        "UPDATE jobs SET status='completed',"
         "context=jsonb_set(context,'{vm,status}',"
         "'\"retiring_process_zero\"'::jsonb) WHERE id=$1",
         owner_id,

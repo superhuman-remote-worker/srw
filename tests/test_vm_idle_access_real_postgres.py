@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from uuid import UUID, uuid4
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -318,90 +319,88 @@ async def test_cancel_waiting_on_writer_owner_lock_sees_committed_lease(db, path
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "kind,claim",
-    [
-        ("ide", "tab"),
-        ("ide", "operation"),
-        ("ssh", "connection"),
-        ("sftp", "connection"),
-    ],
-)
-async def test_cancel_rejection_access_read_counts_all_exact_owner_live_leases(
-    db, kind, claim
-):
-    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
-    owner, _, identity = await seed_wait(db)
-    lease_id = uuid4()
-    await db.execute(
+async def _opened(db, owner, identity, kind, claim, *, owner_kind="job"):
+    return await db.fetchval(
         "INSERT INTO vm_idle_access_leases "
-        "(id,owner_kind,owner_id,provision_generation,vm_uid,kind,claimed_by,"
+        "(owner_kind,owner_id,provision_generation,vm_uid,kind,claimed_by,"
         "expires_at,max_expires_at) VALUES "
-        "($1,'job',$2,$3,$4,$5,$6,clock_timestamp()+interval '2 minutes',"
-        "clock_timestamp()+interval '1 hour')",
-        lease_id,
+        "($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '2 minutes',"
+        "clock_timestamp()+interval '1 hour') RETURNING id",
+        owner_kind,
         owner,
         UUID(identity["generation"]),
         UUID(identity["vm_uid"]),
         kind,
         f"{uuid4()}:{claim}:{uuid4()}",
     )
-    before = await db.fetchrow(
-        "SELECT * FROM vm_idle_access_leases WHERE id=$1", lease_id
-    )
-    assert await db.has_active_job_workspace_access(str(owner)) is True
-    assert await db.has_active_job_workspace_access(str(uuid4())) is False
-    assert (
-        await db.fetchrow("SELECT * FROM vm_idle_access_leases WHERE id=$1", lease_id)
-        == before
-    )
-    assert (
-        await db.fetchval("SELECT status::text FROM jobs WHERE id=$1", owner)
-        == "waiting_for_reply"
+
+
+async def _open(db, lease_id):
+    return await db.fetchval(
+        "SELECT closed_at IS NULL FROM vm_idle_access_leases WHERE id=$1", lease_id
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("inactive", ["expired", "closed", "thread_owner"])
-async def test_cancel_rejection_access_read_does_not_count_inactive_or_other_owner_kind(
-    db, inactive
-):
+@pytest.mark.parametrize("path", ["general", "stateless_queue"])
+async def test_cancel_closes_every_connection_of_its_job(db, path):
+    """And of nobody else: a Session can have the same VM record."""
     await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
     owner, _, identity = await seed_wait(db)
-    lease_id = uuid4()
+    mine = [
+        await _opened(db, owner, identity, kind, claim)
+        for kind, claim in (("ide", "tab"), ("ssh", "c"), ("sftp", "c"))
+    ]
+    others = [
+        await _opened(db, uuid4(), identity, "ide", "tab"),
+        await _opened(db, owner, identity, "ide", "tab", owner_kind="thread"),
+    ]
+
+    if path == "general":
+        assert await db.cancel_job(str(owner))
+    else:
+        assert (await db.cancel_stateless_job(str(owner)))[0]
+
+    assert [await _open(db, lease) for lease in mine] == [False] * 3
+    assert [await _open(db, lease) for lease in others] == [True] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_that_an_open_editor_refuses_closes_nothing(db):
+    """It is one operation of the IDE as long as it is connected."""
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, _, identity = await seed_wait(db)
+    tab = await _opened(db, owner, identity, "ide", "tab")
+    write = await _opened(db, owner, identity, "ide", "operation")
+
+    assert await db.cancel_stateless_job(str(owner)) == (False, False)
+    assert not await db.cancel_job(str(owner))
+    assert await _open(db, tab) and await _open(db, write)
+
+    assert await db.job_editor_is_open(str(owner))
+    assert not await db.job_editor_is_open(str(uuid4()))
+
+    # One that ran out is connected no more.
     await db.execute(
-        "INSERT INTO vm_idle_access_leases "
-        "(id,owner_kind,owner_id,provision_generation,vm_uid,kind,claimed_by,"
-        "expires_at,max_expires_at) VALUES "
-        "($1,$2,$3,$4,$5,'ide',$6,clock_timestamp()+interval '2 minutes',"
-        "clock_timestamp()+interval '1 hour')",
-        lease_id,
-        "thread" if inactive == "thread_owner" else "job",
-        owner,
-        UUID(identity["generation"]),
-        UUID(identity["vm_uid"]),
-        f"{uuid4()}:tab",
+        "UPDATE vm_idle_access_leases SET acquired_at=now()-interval '3 minutes',"
+        "expires_at=now()-interval '1 second' WHERE id=$1",
+        write,
     )
-    if inactive == "expired":
-        await db.execute(
-            "UPDATE vm_idle_access_leases SET acquired_at=clock_timestamp()-interval '3 minutes', "
-            "expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
-            lease_id,
-        )
-    elif inactive == "closed":
-        await db.execute(
-            "UPDATE vm_idle_access_leases SET closed_at=clock_timestamp() WHERE id=$1",
-            lease_id,
-        )
-    before = await db.fetchrow(
-        "SELECT * FROM vm_idle_access_leases WHERE id=$1", lease_id
-    )
-    assert await db.has_active_job_workspace_access(str(owner)) is False
-    assert (
-        await db.fetchrow("SELECT * FROM vm_idle_access_leases WHERE id=$1", lease_id)
-        == before
-    )
+    assert (await db.cancel_stateless_job(str(owner)))[0]
+    assert not await _open(db, tab) and not await _open(db, write)
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_does_not_close_the_connection_of_a_person(db):
+    """Only a person who ends the Job does. The deadline is asked for again."""
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, _, identity = await seed_wait(db)
+    tab = await _opened(db, owner, identity, "ide", "tab")
+
+    assert await db.cancel_stateless_job(
+        str(owner), expected_execution_deadline=datetime.now(timezone.utc)
+    ) == (False, False)
+    assert await _open(db, tab)
 
 
 @pytest.mark.asyncio
@@ -724,12 +723,26 @@ async def test_job_ide_start_runtime_swap_refuses_active_url_after_transport(db)
     }
     assert (
         await db.fetchval(
-            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 AND closed_at IS NOT NULL",
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 AND claimed_by NOT LIKE '%:operation:%' AND closed_at IS NOT NULL",
             owner,
         )
         == 1
     )
     connection.run.assert_not_awaited()
+
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 "
+            "AND claimed_by LIKE '%:operation:%' AND closed_at IS NOT NULL",
+            owner,
+        )
+        == 1
+    )
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by LIKE '%:operation:%' AND closed_at IS NULL)",
+        owner,
+    )
 
 
 @pytest.mark.asyncio
@@ -1148,3 +1161,245 @@ async def test_vm_proxy_actual_route_requires_current_caller_lease(db):
             dependencies=other_deps,
         )
     assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tab_state,existing_lease,outcome",
+    [
+        ("expired", False, "success"),
+        ("closed", False, "success"),
+        ("expired", True, "success"),
+        ("closed", True, "success"),
+        ("closed", True, "failure"),
+        ("closed", True, "cancelled"),
+    ],
+)
+async def test_idle_release_waits_for_job_ide_startup_to_drain(
+    db, monkeypatch, tab_state, existing_lease, outcome
+):
+    """A pending guest mutation needs a hold independent of its browser tab."""
+    from orchestrator.routers.ide import IdeDependencies, start_ide_session
+    from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+
+    for key, value in {
+        "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
+        "VM_CREATION_RETRY_ENABLED": "true",
+        "VM_REMOTE_OPERATION_PROTOCOL_ENABLED": "true",
+        "VM_MODE": "same-cluster",
+        "VM_PERSISTENT_ROOTDISK": "true",
+    }.items():
+        monkeypatch.setenv(key, value)
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, episode, identity = await seed_wait(db)
+    entered, drain, cancelling = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def startup(*args, **kwargs):
+        entered.set()
+        try:
+            await drain.wait()
+        except asyncio.CancelledError:
+            cancelling.set()
+            await drain.wait()
+            raise
+        if outcome == "failure":
+            from orchestrator.services.vm_ide_transport import VMIDEUnavailable
+
+            raise VMIDEUnavailable("ide_service_unavailable")
+        return SimpleNamespace(
+            workspace_generation=str(kwargs["expected_generation"]),
+            vm_uid=str(kwargs["expected_vm_uid"]),
+        )
+
+    dependencies = IdeDependencies(
+        store=db,
+        ide_sessions=SimpleNamespace(),
+        ide_proxy=SimpleNamespace(),
+        vm_ide_transport=SimpleNamespace(
+            start_and_probe=AsyncMock(side_effect=startup)
+        ),
+        require_job_control=AsyncMock(
+            return_value=({"id": str(uuid4())}, await db.get_job(str(owner)))
+        ),
+    )
+    lease_id = None
+    if existing_lease:
+        from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+        lease = await VMIdleAccessStore(db).request(
+            owner_kind="job",
+            owner_id=str(owner),
+            kind="ide",
+            user_id=dependencies.require_job_control.return_value[0]["id"],
+        )
+        lease_id = str(lease["id"])
+    task = asyncio.create_task(
+        start_ide_session(
+            SimpleNamespace(), str(owner), lease_id=lease_id, dependencies=dependencies
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        update = (
+            "acquired_at=clock_timestamp()-interval '10 minutes', "
+            "expires_at=clock_timestamp()-interval '1 second'"
+            if tab_state == "expired"
+            else "closed_at=clock_timestamp()"
+        )
+        await db.execute(
+            "UPDATE vm_idle_access_leases SET "
+            + update
+            + " WHERE owner_id=$1 AND claimed_by NOT LIKE '%:operation:%'",
+            owner,
+        )
+        if outcome == "cancelled":
+            task.cancel()
+            await asyncio.wait_for(cancelling.wait(), 2)
+        operation = await VMIdleLifecycleStore(db).admit_release(
+            str(owner),
+            episode_id=episode.episode_id,
+            revision=episode.revision,
+            identity=identity,
+        )
+        assert operation is None, (
+            "Guest IDE startup still has an undrained remote mutation"
+        )
+    finally:
+        drain.set()
+        if outcome == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        else:
+            response = await asyncio.wait_for(task, 3)
+            assert response["status"] == "unavailable"
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by LIKE '%:operation:%' AND closed_at IS NULL)",
+        owner,
+    )
+    assert (
+        await VMIdleLifecycleStore(db).admit_release(
+            str(owner),
+            episode_id=episode.episode_id,
+            revision=episode.revision,
+            identity=identity,
+        )
+        is not None
+    )
+
+
+@pytest.mark.asyncio
+async def test_ide_start_refuses_guest_io_if_operation_admission_loses_tab(
+    db, monkeypatch
+):
+    from fastapi import HTTPException
+    from orchestrator.routers.ide import IdeDependencies, start_ide_session
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, _, _ = await seed_wait(db)
+    user = {"id": str(uuid4())}
+    original = VMIdleAccessStore.begin_ide_operation
+    guest_started = False
+
+    async def lose_tab(self, tab_lease_id, **kwargs):
+        assert await self.close_for_user(
+            tab_lease_id,
+            owner_kind="job",
+            owner_id=str(owner),
+            kind="ide",
+            user_id=user["id"],
+        )
+        return await original(self, tab_lease_id, **kwargs)
+
+    async def start(*args, **kwargs):
+        nonlocal guest_started
+        guest_started = True
+        raise AssertionError("Guest I/O after lost operation admission")
+
+    monkeypatch.setattr(VMIdleAccessStore, "begin_ide_operation", lose_tab)
+    deps = IdeDependencies(
+        store=db,
+        ide_sessions=object(),
+        ide_proxy=object(),
+        vm_ide_transport=SimpleNamespace(start_and_probe=start),
+        require_job_control=AsyncMock(
+            return_value=(user, await db.get_job(str(owner)))
+        ),
+    )
+    with pytest.raises(HTTPException) as refused:
+        await start_ide_session(SimpleNamespace(), str(owner), dependencies=deps)
+    assert refused.value.status_code == 409
+    assert refused.value.detail == {"code": "ide_operation_unavailable"}
+    assert guest_started is False
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1",
+            owner,
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tab_open", (True, False))
+async def test_job_ide_that_is_still_starting_keeps_its_open_tab(db, tab_open):
+    """A freshly booted VM: the start was taken, code-server is not up yet."""
+    from orchestrator.routers.ide import IdeDependencies, start_ide_session
+    from orchestrator.services.vm_ide_transport import VMIDEUnavailable
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, _, _ = await seed_wait(db)
+    user = {"id": str(uuid4())}
+    lease = await VMIdleAccessStore(db).request(
+        owner_kind="job", owner_id=str(owner), kind="ide", user_id=user["id"]
+    )
+    # Almost over: the tab polls once a minute while its page is hidden.
+    await db.execute(
+        "UPDATE vm_idle_access_leases SET "
+        "expires_at=clock_timestamp()+interval '20 seconds' WHERE id=$1",
+        lease["id"],
+    )
+
+    async def slow_start(*args, **kwargs):
+        if not tab_open:
+            await db.execute(
+                "UPDATE vm_idle_access_leases SET closed_at=clock_timestamp() WHERE id=$1",
+                lease["id"],
+            )
+        raise VMIDEUnavailable("ide_service_starting")
+
+    deps = IdeDependencies(
+        store=db,
+        ide_sessions=object(),
+        ide_proxy=object(),
+        vm_ide_transport=SimpleNamespace(start_and_probe=slow_start),
+        require_job_control=AsyncMock(
+            return_value=(user, await db.get_job(str(owner)))
+        ),
+    )
+    answer = await start_ide_session(
+        SimpleNamespace(), str(owner), lease_id=str(lease["id"]), dependencies=deps
+    )
+    row = await db.fetchrow(
+        "SELECT closed_at,expires_at>clock_timestamp()+interval '90 seconds' AS renewed "
+        "FROM vm_idle_access_leases WHERE id=$1",
+        lease["id"],
+    )
+    if tab_open:
+        assert answer == {
+            "status": "restoring",
+            "code_server_url": None,
+            "access_lease_id": str(lease["id"]),
+        }
+        assert row["closed_at"] is None and row["renewed"] is True
+    else:
+        assert answer["status"] == "unavailable"
+        assert row["closed_at"] is not None and row["renewed"] is False
+    # The hold of the start itself is over either way.
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by LIKE '%:operation:%' AND closed_at IS NULL)",
+        owner,
+    )

@@ -2,17 +2,29 @@
 
 import asyncio
 import copy
+import hashlib
+import json
 import logging
 import os
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
 import pytest_asyncio
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    IncompleteReadError,
+)
+
+from orchestrator.services import snapshot_service
+from orchestrator.services.snapshot_service import SnapshotService
+from tests.test_snapshot_service import FakeS3
 
 
 IDE_RUNTIME = "11111111-1111-4111-8111-111111111111"
@@ -291,6 +303,7 @@ async def test_vm_ide_delete_stands_down_for_workspace_recovery(
     svc._vm_provisioner.release_vm_captured = AsyncMock()
     svc._vm_provisioner.delete_vm = AsyncMock(return_value=True)
     recovery_store = MagicMock()
+    recovery_store.db.get_job = AsyncMock(return_value={"context": {}})
     recovery_store.acquire_cleanup_permit = AsyncMock(
         return_value=SimpleNamespace(
             allowed=False,
@@ -2400,12 +2413,13 @@ def _subjob_on_its_parents_workspace():
     return row
 
 
-def _vm_tier_job():
+def _vm_tier_job(**context):
     """A job after its VM upgrade, with the container it ran in before."""
     row = _waiting_job(
         ws=_asleep(),
         _workspace_contract=VM_UPGRADE_CONTRACT,
         vm={"requested": True, "upgrade_from": "container"},
+        **context,
     )
     row["config_override"] = {"workspace": {"backend": "vm"}}
     return row
@@ -2543,6 +2557,18 @@ def _calls(rec, name):
         ),
         pytest.param(_subjob_on_its_parents_workspace(), None, id="subjob"),
         pytest.param(_vm_tier_job(), None, id="vm-tier"),
+        # The predicate holds this one, but not for its old container.
+        pytest.param(
+            _vm_tier_job(
+                workspace_restore={
+                    **_hold(),
+                    "last_error": "workspace volume is gone",
+                    "vm_disk": "disk-1",
+                }
+            ),
+            None,
+            id="vm-tier-without-its-disk",
+        ),
         pytest.param(
             _waiting_job(ws=_ws("ready", pod_ip="10.0.0.9")), None, id="ready"
         ),
@@ -2648,10 +2674,13 @@ def test_the_ide_wake_state_follows_the_view_and_the_predicate(row, expected):
     if "config_override" in row:
         assert job_needs_vm(row) is True
     if expected is None and row["status"] == "pending_review":
-        # None comes from the predicate or the view, never from a guess.
-        assert not job_workspace_needs_wake(row) or (
-            container_job_lifecycle_view(row) or {}
-        ).get("state") in ("releasing", "wake_held")
+        # None comes from the VM tier, the predicate or the view, never from a guess.
+        assert (
+            job_needs_vm(row)
+            or not job_workspace_needs_wake(row)
+            or (container_job_lifecycle_view(row) or {}).get("state")
+            in ("releasing", "wake_held")
+        )
     if expected == "held":
         # Also for a deleted record with the marker: the start path retries it.
         assert container_job_lifecycle_view(row)["state"] == "wake_held"
@@ -2780,6 +2809,98 @@ async def _status_without_the_wake(svc, job_id):
         return await svc.get_session_status(job_id)
     finally:
         svc._wake_dependencies = dependencies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened", [False, True], ids=["status", "open"])
+@pytest.mark.parametrize(
+    ("last_error", "code", "words"),
+    [
+        ("workspace volume is gone", "volume_missing", "is gone"),
+        ("workspace volume was replaced", "volume_replaced", "was replaced"),
+    ],
+)
+async def test_the_ide_of_a_job_whose_storage_is_gone_says_so(
+    wake_service,
+    wake_recorders,
+    browser_ide_transport_available,
+    last_error,
+    code,
+    words,
+    opened,
+):
+    from orchestrator.services.job_workspace_wake import WakeResult, WakeState
+
+    svc = wake_service
+    hold = {**_hold(), "last_error": last_error}
+    _serve(svc, _waiting_job(ws=_asleep(), workspace_restore=hold))
+    wake_recorders.result = WakeResult(WakeState.HELD, last_error)
+    svc._container_provisioner.get_settled_workspace_suspension.return_value = {
+        "pvc_uid": "a-claim"
+    }
+
+    result = await (
+        svc.start_session(WAKE_JOB) if opened else svc.get_session_status(WAKE_JOB)
+    )
+
+    assert (result["status"], result["code"]) == ("failed", code)
+    # Opening the IDE again does not help here.
+    assert words in result["error"] and "Open the IDE again" not in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened", [False, True], ids=["status", "open"])
+@pytest.mark.parametrize(
+    ("sleep", "creation", "refusal"),
+    [
+        ({"pvc_uid": "a-claim"}, None, None),
+        ({"pvc_uid": None}, {"pvc_uid": "a-claim"}, "unnamed"),
+        # The Pod of an earlier try is still being put back to sleep.
+        (None, {"pvc_uid": "a-claim"}, None),
+        (None, {"pvc_uid": None}, "unknown"),
+        (None, None, "unknown"),
+    ],
+    ids=["sleep", "sleep without", "restore", "restore without", "nothing"],
+)
+async def test_the_ide_says_gone_only_of_storage_that_resume_looks_for(
+    wake_service,
+    wake_recorders,
+    browser_ide_transport_available,
+    sleep,
+    creation,
+    refusal,
+    opened,
+):
+    # Without a claim to look for Resume refuses, so the IDE must not send
+    # anybody there; it says what Resume says.
+    from orchestrator.services.job_controls import _volume_refusal
+    from orchestrator.services.job_workspace_wake import WakeResult, WakeState
+
+    svc = wake_service
+    last_error = "workspace volume is gone"
+    workspace = _asleep()
+    hold = {**_hold(), "last_error": last_error}
+    _serve(svc, _waiting_job(ws=workspace, workspace_restore=hold))
+    wake_recorders.result = WakeResult(WakeState.HELD, last_error)
+    read = svc._container_provisioner.get_settled_workspace_suspension
+    read.return_value = sleep
+    restores = svc._container_provisioner.get_current_workspace_creation_result
+    restores.return_value = creation
+
+    result = await (
+        svc.start_session(WAKE_JOB) if opened else svc.get_session_status(WAKE_JOB)
+    )
+
+    assert result["status"] == "failed"
+    if refusal is None:
+        assert "goes on from Git" in result["error"]
+    else:
+        assert result["error"] == _volume_refusal(refusal).detail
+        assert "code" not in result
+    assert read.await_args.args[0].id == WAKE_JOB
+    assert read.await_args.kwargs == {
+        "expected_runtime_incarnation": workspace.get("_runtime_incarnation")
+    }
 
 
 @pytest.mark.asyncio
@@ -3741,6 +3862,174 @@ async def test_the_pass_that_reaches_the_hold_ends_failed(
     assert ide_restore_records.of(IDE_JOB)["held"] is True
 
 
+IDE_FILES = b"the job's files"
+IDE_STORE_AWAY = (
+    "The saved files cannot be reached right now. Open the IDE again in a minute "
+    "to retry."
+)
+
+
+class _SavedFiles(FakeS3):
+    """The store with the archive of ``IDE_JOB``. ``refuses`` is the answer to a read
+    of ``refused`` (the end of its key), as often as ``times``."""
+
+    refuses: Exception | None = None
+    refused = ""
+    times = 99
+
+    def __init__(self, *, digest=None):
+        super().__init__()
+        self.prefix = f"jobs/{IDE_JOB}/"
+        self.store[self.prefix + "env.tar.zst"] = IDE_FILES
+        manifest = {
+            "strict_terminal": True,
+            "size_compressed_bytes": len(IDE_FILES),
+            "sha256_compressed": digest or hashlib.sha256(IDE_FILES).hexdigest(),
+        }
+        self.store[self.prefix + "manifest.json"] = json.dumps(manifest).encode()
+
+    def get_object(self, Bucket, Key):
+        if self.refuses is not None and Key.endswith(self.refused) and self.times:
+            self.times -= 1
+            raise self.refuses
+        return super().get_object(Bucket, Key)
+
+
+class _BreaksOffInTheMiddle(_SavedFiles):
+    def get_object(self, Bucket, Key):
+        found = super().get_object(Bucket, Key)
+        if Key.endswith("env.tar.zst"):
+            parts = iter([IDE_FILES[:4]])
+
+            def read(_size):
+                for part in parts:
+                    return part
+                raise IncompleteReadError(actual_bytes=4, expected_bytes=15)
+
+            found["Body"] = SimpleNamespace(read=read)
+        return found
+
+
+def _ide_with_saved_files(svc, records, monkeypatch, store):
+    """An ended job with a snapshot and a repository. Its IDE Pod is there."""
+    row = _ide_pod_job(source="snapshot", snapshot_type="pod")
+    row["context"]["snapshot"] = {"status": "available", "source_type": "pod"}
+    ide = _IdeRow(svc, records, row)
+    ide.unpacked = []
+
+    async def unpack(_host, _port, path, **_options):
+        ide.unpacked.append(Path(path).read_bytes())
+        return 0, b""
+
+    monkeypatch.setattr(
+        "orchestrator.services.ide_session.stream_extract_snapshot", unpack
+    )
+    snapshots = SnapshotService()
+    snapshots._available, snapshots._bucket, snapshots._s3 = True, "b", store
+    svc._snapshot_service = snapshots
+    svc._repair_git_after_snapshot = AsyncMock(return_value=True)
+    svc._seed_ide_profile_for_user = AsyncMock()
+    svc._wait_for_code_server = AsyncMock(return_value=True)
+    svc._restore_gitea_container = AsyncMock(return_value=True)
+    return ide
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "why",
+    [
+        "away",
+        "breaks_off",
+        "refuses",
+        "refuses_once",
+        "refuses_the_archive",
+        "away_since_start",
+        "own_disk_is_full",
+    ],
+)
+async def test_the_ide_waits_for_a_store_that_is_away(
+    service_factory,
+    ide_restore_records,
+    browser_ide_transport_available,
+    monkeypatch,
+    caplog,
+    tmp_path,
+    why,
+):
+    """From Git it would look as if the files were lost, and it would stay open for
+    hours. So it says what is wrong, and the next opening brings the files."""
+    svc = service_factory
+    store = _BreaksOffInTheMiddle() if why == "breaks_off" else _SavedFiles()
+    ide = _ide_with_saved_files(svc, ide_restore_records, monkeypatch, store)
+    if why == "away":
+        store.refuses = EndpointConnectionError(endpoint_url="http://store")
+    elif why.startswith("refuses"):
+        store.refuses = ClientError({"Error": {"Code": "503"}}, "GetObject")
+        store.times = 1 if why == "refuses_once" else 99
+        store.refused = "env.tar.zst" if why == "refuses_the_archive" else ""
+    elif why == "own_disk_is_full":
+        monkeypatch.setenv("SNAPSHOT_TMPDIR", str(tmp_path))
+        monkeypatch.setattr(
+            snapshot_service,
+            "open",
+            lambda *_: open("/dev/full", "wb", 0),
+            raising=False,
+        )
+    elif why == "away_since_start":
+        svc._snapshot_service._available = False
+        svc._snapshot_service._store_settings = {"endpoint": "http://store"}
+
+    await _ide_pass(svc, "snapshot", "pod")
+
+    assert (await svc.get_session_status(IDE_JOB)) == {
+        "status": "failed",
+        "code_server_url": None,
+        "error": IDE_STORE_AWAY,
+    }
+    svc._restore_gitea_container.assert_not_awaited()
+    assert ide.unpacked == []
+    # The limit of today counts the try. It holds nothing before that.
+    record = ide_restore_records.of(IDE_JOB)
+    assert (record["attempts"], record["held"]) == (1, False)
+
+    if why == "own_disk_is_full":
+        # The log names the disk: the file on it, and what was wrong.
+        [line] = [m for m in caplog.messages if m.startswith("S3 download failed")]
+        assert f"{tmp_path}/restore_" in line
+        assert "No space left on device" in line
+        monkeypatch.delattr(snapshot_service, "open")
+    svc._snapshot_service._available = True
+    svc._snapshot_service._s3 = _SavedFiles()
+    assert (await svc.start_session(IDE_JOB))["status"] == "restoring"
+    await svc._restore_tasks[IDE_JOB]
+
+    assert ide.unpacked == [IDE_FILES]
+    svc._restore_gitea_container.assert_not_awaited()
+    svc._container_provisioner.complete_ide_restore_work.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["missing", "no_archive", "checksum", "no_store"])
+async def test_the_ide_opens_from_git_when_the_archive_is_missing_or_broken(
+    service_factory, ide_restore_records, monkeypatch, why
+):
+    svc = service_factory
+    store = _SavedFiles(digest="0" * 64 if why == "checksum" else None)
+    if why == "missing":
+        store.store.clear()
+    elif why == "no_archive":
+        del store.store[store.prefix + "env.tar.zst"]
+    ide = _ide_with_saved_files(svc, ide_restore_records, monkeypatch, store)
+    if why == "no_store":
+        svc._snapshot_service._available = False
+
+    await _ide_pass(svc, "snapshot", "pod")
+
+    svc._restore_gitea_container.assert_awaited_once()
+    assert ide.unpacked == []
+    assert ide_restore_records.of(IDE_JOB) is None
+
+
 @pytest.mark.asyncio
 async def test_a_pass_on_a_held_record_writes_nothing(
     service_factory, ide_restore_records
@@ -3883,17 +4172,24 @@ async def test_opening_the_ide_again_retries_after_a_wake_that_cannot_restore(
 
 
 def _git_env(tmp_path):
-    """Git confined to ``tmp_path``: no user or system configuration, and no
-    search above ``tmp_path`` for a repository."""
+    """Git confined to ``tmp_path``: no user or system configuration, no
+    search above ``tmp_path`` for a repository, and nothing in the background.
+
+    A commit starts ``git maintenance run --auto --detach``, and its
+    ``maintenance.lock`` comes and goes in ``.git/objects`` while a test
+    deletes that folder. A file, because a push does not hand
+    ``GIT_CONFIG_COUNT`` on to the repository it writes to."""
     env = {
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
     }
     home = tmp_path / "home"
     home.mkdir()
+    config = tmp_path / "gitconfig"
+    config.write_text("[maintenance]\n\tauto = false\n")
     env.update(
         HOME=str(home),
         GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_GLOBAL=str(config),
         GIT_CEILING_DIRECTORIES=str(tmp_path),
     )
     return env

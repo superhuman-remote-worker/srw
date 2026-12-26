@@ -1722,8 +1722,7 @@ class TestJobMutationGates:
 
         calls: list[str] = []
 
-        async def _cleanup(jid, *, discard_unsaved_files):
-            assert discard_unsaved_files is True
+        async def _cleanup(jid, *, by_person):
             calls.append("workspace")
             return []
 
@@ -1744,6 +1743,7 @@ class TestJobMutationGates:
             side_effect=AssertionError("deletion must not perform a post-commit read")
         )
         fake_db.has_child_jobs = AsyncMock(return_value=False)
+        fake_db.job_repository_records = AsyncMock(return_value={})
         cleanup = AsyncMock(side_effect=_cleanup)
         fake_snapshot = MagicMock()
         fake_snapshot.is_available = True
@@ -1770,6 +1770,11 @@ class TestJobMutationGates:
                 "orchestrator.services.job_workspace_history_cleanup.reclaim_job_workspace_history",
                 AsyncMock(return_value=True),
             ),
+            # And its end left no volume behind.
+            patch(
+                "orchestrator.services.container_provisioner.container_provisioner.reclaim_kept_job_volume",
+                AsyncMock(return_value=True),
+            ),
         ):
             result = await delete_job(fake_request, str(job_a["id"]))
 
@@ -1777,7 +1782,7 @@ class TestJobMutationGates:
         assert result["ticket_claim_retained"] is has_claim
         assert result["ticket_rearmed"] is False
         assert ("remains durable" in result["message"]) is has_claim
-        cleanup.assert_awaited_once_with(str(job_a["id"]), discard_unsaved_files=True)
+        cleanup.assert_awaited_once_with(str(job_a["id"]), by_person=True)
         fake_snapshot.delete_snapshot.assert_awaited_once_with(str(job_a["id"]))
         fake_db.job_has_durable_ticket_claim.assert_not_awaited()
         assert calls == ["workspace", "row"]

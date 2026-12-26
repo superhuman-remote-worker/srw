@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Protocol
@@ -20,6 +21,7 @@ from fastapi import HTTPException
 from typing_extensions import NotRequired, TypedDict
 
 from shared.operator_pause_hold import operator_pause_hold_present
+from shared.pinned_vm_creation_retirement import vm_was_only_wanted
 from orchestrator.database.postgres import (
     JobCheckpointPruneBlocked,
     JobCheckpointPruneNotReady,
@@ -31,13 +33,30 @@ from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
 )
+from orchestrator.services.gitea import GIT_IS_AWAY, GIT_REFUSES
+from orchestrator.services.job_delete_check import JobDeleteRefused, editor_is_open
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
+from orchestrator.services.job_vm_final_save import JobVMCleanupStuck, JobVMSaveDue
+from orchestrator.services.vm_idle_lifecycle import (
+    JobVMStillStopping,
+    retained_terminal_rootdisk,
+)
+from orchestrator.services.vm_provisioner import VMTeardownUnproven
+from orchestrator.services.vm_provisioning_cleanup import DISK_STAYS_KEY
+from orchestrator.services.vm_thread_legacy_absence import (
+    VM_TAKES_DISK_ALONG_MESSAGE,
+    FailedVMNotSettled,
+)
 from orchestrator.services.vm_workspace_policy import vm_needs_release
 from orchestrator.services.completion_teardown_replay import (
     CancelledContainerCompletionReplay,
 )
 
 TERMINAL_VM_CLEANUP_TIMEOUT_SECONDS = 900
+#: The first pause of a clean-up that only a person can free. It doubles, up to an hour.
+STUCK_VM_CLEANUP_PAUSE_SECONDS = 60
+#: How long an agent has to answer a Cancel. It ends its work itself after 120 s.
+AGENT_STOP_SECONDS = 130
 HARNESS_PAUSE_UNSUPPORTED_DETAIL = (
     "This job's harness does not support pause; cancel it instead."
 )
@@ -88,6 +107,109 @@ _RELEASING_WORKSPACE_DELETE_MESSAGE = (
     "The job's workspace is still being released. "
     "Try deleting the job again in a minute."
 )
+_CHANGED_VOLUME_DELETE_MESSAGE = (
+    "This job cannot be deleted yet: {why}. An administrator has to correct or "
+    "delete that claim."
+)
+_GIT_KEEPS_THE_REPOSITORY = {
+    GIT_IS_AWAY: (
+        503,
+        "job_git_unreachable",
+        "Git can't be reached right now, so nothing of this job was deleted. Try again "
+        "in a moment.",
+    ),
+    GIT_REFUSES: (
+        409,
+        "job_git_needs_admin",
+        "Nothing of this job was deleted: SRW can't delete its Git repository. An "
+        "administrator has to correct that first; the log of the server names the "
+        "reason. Then delete the job again.",
+    ),
+}
+# What a Delete says as it is, also from its workspace step.
+_THIS_DELETE_STOPS = (JobCheckpointPruneNotReady, JobDeleteRefused, JobVMAuditNotReady)
+# The guest of the job's VM does not answer. The VM is stopped from outside,
+# which goes on in the background too, or somebody must do something first.
+_VM_STOP_UNPROVEN_MESSAGE = (
+    "The job's VM does not answer, so it is being stopped from outside and its disk "
+    "is deleted. Delete the job again in about {wait} to finish."
+)
+# Its VM could not be made. The wait is that of ``vm_thread_legacy_absence``.
+_VM_NEVER_MADE_MESSAGE = (
+    "The job's VM could not be created. It is being checked that nothing of it is "
+    "left. Delete the job again in about 3 minutes to finish."
+)
+_VM_STOP_NODE_UNREAD_MESSAGE = (
+    "The job's VM was stopped from outside, but it could not be checked whether its "
+    "node {node} is still there, so its stop is not proven yet. Delete the job again "
+    "in a few minutes. If this stays, the log of the VM controller names the reason."
+)
+_VM_STOP_NEEDS_HELP_MESSAGES = {
+    "start": (
+        "The job's VM is switched off, and it is not known on which node it ran, so "
+        "its stop cannot be proven. An operator has to start it once: virtctl start "
+        "agent-vm-{job_id}. As soon as the VM answers, it is stopped and its disk is "
+        "deleted. Then delete the job again."
+    ),
+    "node": (
+        "The job's VM was stopped from outside, but its node {node} does not confirm "
+        "it, so the stop cannot be proven. Delete the job again when the node is back. "
+        "If it never comes back, an operator has to remove it from the cluster: "
+        "kubectl delete node {node}. The job can be deleted some minutes after that."
+    ),
+    "node_back": (
+        "The job's VM was stopped from outside, but its node {node} does not confirm "
+        "it, so the stop cannot be proven. Delete the job again when the node is back."
+    ),
+    "settle": (
+        "The job's VM is gone, but it is not known on which node it ran, so its stop "
+        "cannot be proven and the job cannot be deleted. An operator has to settle "
+        "this first."
+    ),
+}
+
+
+def _workspace_not_released(job_id: str, exc: Exception) -> HTTPException:
+    """The answer of a Delete that could not release the job's workspace."""
+    if isinstance(exc, FailedVMNotSettled) and exc.held:
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "vm_stop_needs_help",
+                "message": VM_TAKES_DISK_ALONG_MESSAGE,
+            },
+        )
+    if isinstance(exc, FailedVMNotSettled):
+        return HTTPException(
+            status_code=503,
+            detail={"code": "vm_stop_unproven", "message": _VM_NEVER_MADE_MESSAGE},
+        )
+    if isinstance(exc, VMTeardownUnproven) and exc.by_hand == "node_unread":
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "vm_stop_unproven",
+                "message": _VM_STOP_NODE_UNREAD_MESSAGE.format(node=exc.node),
+            },
+        )
+    if isinstance(exc, VMTeardownUnproven) and exc.by_hand is not None:
+        message = _VM_STOP_NEEDS_HELP_MESSAGES[exc.by_hand].format(
+            job_id=job_id, node=exc.node
+        )
+        return HTTPException(
+            status_code=409, detail={"code": "vm_stop_needs_help", "message": message}
+        )
+    if isinstance(exc, VMTeardownUnproven) and exc.wait_s is not None:
+        minutes = max(1, -(-exc.wait_s // 60))
+        wait = "1 minute" if minutes == 1 else f"{minutes} minutes"
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "vm_stop_unproven",
+                "message": _VM_STOP_UNPROVEN_MESSAGE.format(wait=wait),
+            },
+        )
+    return HTTPException(status_code=503, detail=_incomplete_retirement_detail(exc))
 
 
 def _container_workspace_context(job: Mapping[str, Any]) -> dict[str, Any]:
@@ -181,7 +303,7 @@ class JobControlDependencies:
     completion_control: CompletionControlPort
     manifest_cancel: Callable[[str], Awaitable[bool]]
     prepare_pinned_mutation_target: Callable[..., Awaitable[Any | None]]
-    archive_and_cleanup_workspace: Callable[[str], Awaitable[None]]
+    archive_and_cleanup_workspace: Callable[..., Awaitable[None]]
     http_client_factory: Callable[..., Any]
     handle_scholar_completion: Callable[[dict[str, Any]], Awaitable[None]]
     maybe_wake_session: Callable[[str, str], Awaitable[None]]
@@ -196,9 +318,16 @@ class JobControlDependencies:
         Callable[[CancelledContainerCompletionReplay], Awaitable[bool]] | None
     ) = None
     reclaim_job_workspace_history: Callable[[str], Awaitable[bool]] | None = None
-    #: The teardown for a Delete: the workspace goes with the job, also one
-    #: that is kept because its files could not be saved.
-    archive_and_delete_workspace: Callable[[str], Awaitable[Any]] | None = None
+    #: ``ContainerProvisioner.reclaim_kept_job_volume`` without a save: False
+    #: while the volume that an ended Job kept is still there.
+    reclaim_kept_job_volume: Callable[[str], Awaitable[bool]] | None = None
+    #: ``vm_thread_legacy_absence.job_without_failed_vm``. A creation that failed
+    #: can still hold the Job's disk, and then no checkpoint is pruned.
+    job_without_failed_vm: (
+        Callable[[Mapping[str, Any]], Awaitable[Mapping[str, Any] | None]] | None
+    ) = None
+    #: ``job_vm_without_charge.JobVMWithoutCharge``
+    job_vm_without_charge: Any = None
     #: Ends the job's running talks and writes their cost, before a Delete
     #: takes the talks away with the job (services/live/retire.py).
     end_live_talks: Callable[[str], Awaitable[None]] | None = None
@@ -215,6 +344,13 @@ class JobControlOperations:
     def __init__(self, dependencies: JobControlDependencies) -> None:
         self.dependencies = dependencies
         self._terminal_vm_cleanup_cursor: str | None = None
+        # Jobs whose VM is being stopped from outside: each is warned of once.
+        self._waiting_vm_cleanups: set[str] = set()
+        # Jobs whose clean-up is stuck: the tries so far, and when the next is due.
+        self._stuck_vm_cleanups: dict[str, tuple[int, float]] = {}
+        # The agents that still work in the VM of an ended Job, each with its
+        # cancelled Job: since when, or when it was last told again.
+        self._agents_told: dict[tuple[str, str], float] = {}
 
     @property
     def commands_enabled(self) -> bool:
@@ -228,15 +364,22 @@ class JobControlOperations:
         keep snapshot and exact admission replay single-flight across replicas.
         """
         d = self.dependencies
+        await self._tell_agents_again()
+        now = time.monotonic()
+        # They do not take the places of those that can be freed.
+        paused = [job for job, (_, due) in self._stuck_vm_cleanups.items() if due > now]
+        but = {"without": paused} if paused else {}
         candidates = await d.store.list_terminal_vm_cleanup_jobs(
             limit=limit,
             after_id=self._terminal_vm_cleanup_cursor,
+            **but,
         )
         if not candidates and self._terminal_vm_cleanup_cursor is not None:
             self._terminal_vm_cleanup_cursor = None
             candidates = await d.store.list_terminal_vm_cleanup_jobs(
                 limit=limit,
                 after_id=None,
+                **but,
             )
         if not candidates:
             return 0
@@ -340,8 +483,12 @@ class JobControlOperations:
                     # A completed exact parent may have survived a crash just
                     # before marker finalization. Never restart its teardown.
                     return 1
+                ended_asleep = marker is not None and await self._ended_asleep(
+                    job_id, fresh_context.get("vm")
+                )
                 if (
                     marker is not None
+                    and not ended_asleep
                     and fresh["status"] == "completed"
                     and fresh.get("execution_lane") == "pinned"
                     and isinstance(fresh_context.get("vm"), dict)
@@ -358,7 +505,12 @@ class JobControlOperations:
                             )
                         )
                     return 0
-                if fresh["status"] == "cancelled":
+                if (
+                    fresh["status"] == "cancelled"
+                    # That one ended by itself. Nobody cancelled it, so its
+                    # children go on.
+                    and fresh.get("completion_outcome_kind") != "blocked_undelivered"
+                ):
                     if not await self.cascade_cancel_to_children(job_id):
                         return 0
                     if fresh.get("execution_lane") == "pinned":
@@ -366,6 +518,16 @@ class JobControlOperations:
                         # Checkpoint pruning precedes workspace retirement.
                         await d.store.delete_checkpoint_thread(job_id)
                 await d.archive_and_cleanup_workspace(job_id)
+                if marker is not None and (
+                    ended_asleep or vm_was_only_wanted(fresh_context.get("vm"))
+                ):
+                    # No clean-up of a VM will ever finish it: there was none, or it
+                    # had stopped before the job ended.
+                    return int(
+                        await d.store.delete_job_context_keys(
+                            job_id, ["_job_terminal_vm_cleanup"]
+                        )
+                    )
                 if (
                     marker is not None
                     and not await d.store.complete_terminal_vm_cleanup_marker(
@@ -374,10 +536,65 @@ class JobControlOperations:
                     )
                 ):
                     return 0
+                self._waiting_vm_cleanups.discard(job_id)
+                self._stuck_vm_cleanups.pop(job_id, None)
                 return 1
-        except Exception:
-            d.logger.exception("Terminal Job VM cleanup remains pending for %s", job_id)
+        except (JobVMSaveDue, FailedVMNotSettled, JobVMStillStopping) as due:
+            d.logger.info("VM of ended job %s is kept: %s", job_id, due)
+        except JobVMCleanupStuck as stuck:
+            tries, _ = self._stuck_vm_cleanups.get(job_id, (0, 0.0))
+            pause = min(STUCK_VM_CLEANUP_PAUSE_SECONDS * 2 ** min(tries, 6), 3600)
+            self._stuck_vm_cleanups[job_id] = (tries + 1, time.monotonic() + pause)
+            d.logger.log(
+                logging.INFO if tries else logging.WARNING,
+                "The VM of ended job %s is not released: %s. Make sure that nothing "
+                "works in the VM any more, then close that clean-up, and what is open "
+                "under it, in vm_workspace_cleanup_admissions (completed_at, outcome "
+                "'completed'). A VM that runs is released after that like the VM of "
+                "any ended job; one that is stopped stays until the job is deleted. "
+                "Next try in %d min",
+                job_id,
+                stuck,
+                pause // 60,
+            )
+        except Exception as exc:
+            if (
+                isinstance(exc, VMTeardownUnproven)
+                and exc.disposition == DISK_STAYS_KEY
+            ):
+                # The VM is gone. The log names its disk once (note_that_a_disk_stays).
+                return 0
+            if not isinstance(exc, VMTeardownUnproven) or (
+                exc.wait_s is None and exc.by_hand is None
+            ):
+                d.logger.exception(
+                    "Terminal Job VM cleanup remains pending for %s", job_id
+                )
+                return 0
+            # Planned: its VM is stopped from outside, and that takes a while.
+            waits = job_id in self._waiting_vm_cleanups
+            self._waiting_vm_cleanups.add(job_id)
+            d.logger.log(
+                logging.INFO if waits else logging.WARNING,
+                "The VM of job %s does not answer and its stop is not proven yet: "
+                "the clean-up goes on",
+                job_id,
+            )
         return 0
+
+    async def _ended_asleep(self, job_id: str, vm: Any) -> bool:
+        """Whether the job ended in its sleep: no VM, and its disk is kept."""
+        store = self.dependencies.store
+        if not isinstance(vm, dict) or vm.get("status") != "deleted":
+            return False
+        if vm.get("rootdisk") != "kept" or not hasattr(store, "acquire"):
+            return False
+        return await retained_terminal_rootdisk(
+            store,
+            job_id=job_id,
+            generation=vm.get("provision_generation"),
+            pvc_uid=vm.get("rootdisk_pvc_uid"),
+        )
 
     async def authorize_delete(
         self, caller: dict[str, Any], job: dict[str, Any]
@@ -418,6 +635,58 @@ class JobControlOperations:
                 return False
             await asyncio.sleep(self.delete_teardown_poll_seconds)
 
+    async def _ask_git_first(self, job_id: str, job: Mapping[str, Any]) -> bool:
+        """Raises before anything is taken from a job whose repository could not go.
+
+        A repository that the row of the job names is only asked for. It goes where
+        the rest is given up: a step before that can still refuse, and the job goes on
+        with its history then. One that the row does not name holds nothing of the job
+        and goes now. The answer: whether there is a Git to delete the first one from.
+        """
+        d = self.dependencies
+        find = getattr(d.store, "job_repository_records", None)
+        found = await find(job_id) if find is not None else {}
+        name, unnamed = found.get("open"), found.get("unnamed")
+        if name is None or not unnamed:
+            named, unnamed = job.get("repo_name"), False
+            of_the_project = job.get("project_id") and named != f"job-{job_id[:8]}"
+            if (
+                not named
+                or of_the_project
+                or (job.get("parent_job_id") and job.get("branch_name"))
+            ):
+                # Only a branch goes, and the delete does not wait for that.
+                return True
+            if name is None and not getattr(d.gitea_client, "is_configured", True):
+                return False
+            name = named
+        why = None
+        for owner in found.get("owners") or ():
+            if owner != d.gitea_client.repository_owner:
+                d.logger.warning(
+                    "Repository %s of job %s belongs to the Git user %s, and SRW is %s "
+                    "there now",
+                    name,
+                    job_id,
+                    owner,
+                    d.gitea_client.repository_owner,
+                )
+                why = GIT_REFUSES
+        ask = getattr(d.gitea_client, "cannot_delete_repo", None)
+        if why is None and ask is not None:
+            why = await ask(name, intent_marker=found.get("marker"))
+        if why is None and unnamed:
+            gone = await d.revoke_and_delete_managed_repository(
+                d.store, d.gitea_client, name
+            )
+            why = None if gone else GIT_IS_AWAY
+        if why is None:
+            return True
+        status, code, message = _GIT_KEEPS_THE_REPOSITORY[why]
+        raise HTTPException(
+            status_code=status, detail={"code": code, "message": message}
+        )
+
     async def delete(
         self,
         job_id: str,
@@ -435,6 +704,28 @@ class JobControlOperations:
                 raise HTTPException(
                     status_code=409, detail="Job has child jobs; delete them first"
                 )
+            # Before the first step: nothing is taken from a job that stays.
+            ask = getattr(store, "refuse_a_delete_that_cannot_finish", None)
+            if ask is not None:
+                await ask(job_id)
+            with_git = await self._ask_git_first(job_id, job)
+            free_vm = getattr(store, "free_job_vm_for_delete", None)
+            if free_vm is not None and await free_vm(job_id) is True:
+                job = dict(await store.get_job(job_id) or job)
+            without_charge = getattr(d, "job_vm_without_charge", None)
+            if without_charge is not None:
+                job = dict(await without_charge.begin(job) or job)
+            settle_failed_vm = getattr(d, "job_without_failed_vm", None)
+            if settle_failed_vm is not None:
+                try:
+                    settled = await settle_failed_vm(job)
+                except FailedVMNotSettled as exc:
+                    raise _workspace_not_released(job_id, exc) from exc
+                if settled is not None and settled is not job:
+                    job = dict(settled)
+                    if without_charge is not None:
+                        # That one may have found a disk that nobody knows.
+                        job = dict(await without_charge.begin(job) or job)
             if job.get("status") not in _TEARDOWN_TERMINAL_STATUSES:
                 # A job that is not finished (one waiting for review above
                 # all) keeps its workspace, and nothing below releases it for
@@ -447,7 +738,12 @@ class JobControlOperations:
                 await end_live_talks(job_id)
 
             stateless = job.get("execution_lane") == "stateless"
-            if stateless and not await store.prepare_stateless_job_for_delete(job_id):
+            with_vm = (
+                await without_charge.ends(job) if without_charge is not None else None
+            )
+            if stateless and not await store.prepare_stateless_job_for_delete(
+                job_id, **({"with_vm": with_vm} if with_vm is not None else {})
+            ):
                 raise HTTPException(
                     status_code=409,
                     detail="Stateless job changed while deletion was being prepared",
@@ -473,30 +769,41 @@ class JobControlOperations:
                             detail="Pinned Ready retained stop or Delete authority is incomplete",
                         )
 
+            job_context = job.get("context") or {}
+            if isinstance(job_context, str):
+                job_context = json.loads(job_context)
+            has_vm = bool(job_context.get("vm"))
+
             async def retire_workspace_authority() -> None:
-                await (
-                    getattr(d, "archive_and_delete_workspace", None)
-                    or d.archive_and_cleanup_workspace
-                )(job_id)
+                await d.archive_and_cleanup_workspace(
+                    job_id,
+                    by_person=True,
+                    **({"as_it_was": with_vm} if with_vm and not stateless else {}),
+                )
                 select_vm = getattr(
                     store, "quiesce_cancelled_stateless_vm_parent", None
                 )
-                if (
-                    stateless
-                    and select_vm is not None
+                if stateless and (
+                    # An open clean-up of its VM deferred the prune to here.
+                    has_vm
+                    or select_vm is not None
                     and await select_vm(job_id, retention_only=True) is True
                 ):
-                    await store.delete_checkpoint_thread(job_id, strict=True)
+                    await store.delete_checkpoint_thread(
+                        job_id, strict=True, for_delete=True
+                    )
                 if job.get("execution_lane") == "pinned":
                     # Approval writes completed directly, bypassing the
                     # best-effort prune in update_job_status. The Job remains
                     # the retry anchor until its terminal checkpoint thread
                     # is proven empty after workspace retirement.
-                    await store.delete_checkpoint_thread(job_id, strict=True)
+                    await store.delete_checkpoint_thread(
+                        job_id, strict=True, for_delete=True
+                    )
 
             try:
                 await retire_workspace_authority()
-            except JobCheckpointPruneNotReady:
+            except _THIS_DELETE_STOPS:
                 raise
             except Exception as exc:
                 # A Delete that lands while the job's own completion teardown
@@ -510,9 +817,7 @@ class JobControlOperations:
                     d.logger.warning(
                         "Workspace cleanup is incomplete for job %s: %s", job_id, exc
                     )
-                    raise HTTPException(
-                        status_code=503, detail=_incomplete_retirement_detail(exc)
-                    ) from exc
+                    raise _workspace_not_released(job_id, exc) from exc
                 d.logger.info(
                     "Job %s completion teardown settled its workspace while "
                     "Delete waited (%s); retrying retirement",
@@ -521,7 +826,7 @@ class JobControlOperations:
                 )
                 try:
                     await retire_workspace_authority()
-                except JobCheckpointPruneNotReady:
+                except _THIS_DELETE_STOPS:
                     raise
                 except Exception as retry_exc:
                     d.logger.warning(
@@ -529,10 +834,7 @@ class JobControlOperations:
                         job_id,
                         retry_exc,
                     )
-                    raise HTTPException(
-                        status_code=503,
-                        detail=_incomplete_retirement_detail(retry_exc),
-                    ) from retry_exc
+                    raise _workspace_not_released(job_id, retry_exc) from retry_exc
 
             # Everything from here on cannot be undone, and the row delete at
             # the end refuses a workspace that was not released for good.
@@ -542,10 +844,15 @@ class JobControlOperations:
             # guard's question, while the snapshot, the log archives, the
             # repository and the vector scope are all still there.
             history_complete = True
+            # A volume that the job's end kept for its save goes first: its
+            # files are given up here, with the job.
+            reclaim_volume = getattr(d, "reclaim_kept_job_volume", None)
             reclaim_history = getattr(d, "reclaim_job_workspace_history", None)
-            if reclaim_history is not None:
+            for reclaim in (reclaim_volume, reclaim_history):
+                if reclaim is None or not history_complete:
+                    continue
                 try:
-                    history_complete = await reclaim_history(job_id)
+                    history_complete = await reclaim(job_id)
                 except asyncio.TimeoutError:
                     # Its workspace lock is held elsewhere, or the database
                     # was too slow; nothing is deleted.
@@ -556,6 +863,16 @@ class JobControlOperations:
                         job_id,
                     )
                     history_complete = False
+                except RuntimeError as exc:
+                    if reclaim is not reclaim_volume:
+                        raise
+                    raise HTTPException(
+                        status_code=503,
+                        detail={
+                            "code": "job_volume_changed",
+                            "message": _CHANGED_VOLUME_DELETE_MESSAGE.format(why=exc),
+                        },
+                    ) from exc
             if not history_complete:
                 raise HTTPException(
                     status_code=503,
@@ -565,10 +882,22 @@ class JobControlOperations:
                     },
                 )
             await self._refuse_delete_of_kept_workspace(job_id)
+            if ask is not None:
+                await ask(job_id, vm_gone=True)
+            vm_proof = (
+                None if without_charge is None else await without_charge.proof(job_id)
+            )
 
             if d.snapshot_service.is_available:
                 try:
-                    await d.snapshot_service.delete_snapshot(job_id)
+                    if not await d.snapshot_service.delete_snapshot(job_id):
+                        d.logger.warning(
+                            "Not all snapshots of deleted job %s are gone from the "
+                            "store. The rest stays under jobs/%s/ until somebody "
+                            "deletes it there",
+                            job_id,
+                            job_id,
+                        )
                 except Exception as exc:
                     d.logger.warning(
                         "Snapshot cleanup failed for deleted job %s: %s", job_id, exc
@@ -591,7 +920,7 @@ class JobControlOperations:
             repo_name = job.get("repo_name")
             branch_name = job.get("branch_name")
             isolated_repo_name = f"job-{str(job.get('id') or job_id)[:8]}"
-            if repo_name or branch_name:
+            if with_git and (repo_name or branch_name):
                 if job.get("parent_job_id") and branch_name and repo_name:
                     if d.gitea_client.is_initialized:
                         await d.gitea_client.delete_branch(repo_name, branch_name)
@@ -644,6 +973,8 @@ class JobControlOperations:
             }
             if stateless:
                 delete_kwargs["prepared_stateless"] = True
+            if vm_proof is not None:
+                delete_kwargs["vm_proof"] = vm_proof
             delete_result = await store.delete_job(job_id, **delete_kwargs)
             if isinstance(delete_result, dict):
                 success = bool(delete_result.get("deleted"))
@@ -669,6 +1000,11 @@ class JobControlOperations:
             raise HTTPException(
                 status_code=503,
                 detail="Job checkpoint cleanup is incomplete; retry deletion",
+            ) from exc
+        except JobDeleteRefused as exc:
+            raise HTTPException(
+                status_code=exc.status,
+                detail={"code": exc.code, "message": exc.message},
             ) from exc
         except JobCheckpointPruneBlocked as exc:
             raise HTTPException(
@@ -769,6 +1105,47 @@ class JobControlOperations:
             )
             return False, None
 
+    async def _tell_agents_again(self) -> None:
+        """Tell the agents that hold the VM of an ended Job to stop.
+
+        The Cancel tells an agent once, and not at all one that has not said yet
+        that it works. An agent that hangs ends its work only when it was told.
+        It may work on a cancelled child whose parent ended by itself. Then this
+        is the only one that looks: the reaper just leaves that VM.
+        Never while it may still answer the time before.
+        """
+        d = self.dependencies
+        try:
+            held = [
+                (agent["agent_id"], agent["job_id"])
+                for agent in await d.store.agents_that_hold_a_cancelled_vm()
+            ]
+        except Exception as exc:
+            d.logger.warning("Nobody says who works in the VMs of ended jobs: %s", exc)
+            return
+        now = time.monotonic()
+        self._agents_told = {who: self._agents_told.get(who, now) for who in held}
+        due = [
+            who for who in held if now - self._agents_told[who] >= AGENT_STOP_SECONDS
+        ]
+        self._agents_told.update(dict.fromkeys(due, now))
+
+        async def tell(agent_id: str, job_id: str) -> None:
+            try:
+                await self._signal(
+                    job_id,
+                    agent_id,
+                    "cancel",
+                    reason="Cancelled via cockpit",
+                    timeout_seconds=5,
+                )
+            except Exception as exc:
+                d.logger.warning(
+                    "Could not tell agent %s to stop job %s: %s", agent_id, job_id, exc
+                )
+
+        await asyncio.gather(*(tell(*who) for who in due))
+
     async def cascade_cancel_to_children(self, job_id: str) -> bool:
         d = self.dependencies
         children = await d.store.get_descendant_jobs(job_id, include_cancelled=True)
@@ -787,6 +1164,9 @@ class JobControlOperations:
         async def cleanup(child: dict[str, Any]) -> bool:
             try:
                 await d.archive_and_cleanup_workspace(str(child["id"]))
+                return True
+            except (JobVMSaveDue, JobVMCleanupStuck):
+                # The child does not run any more; its VM goes later.
                 return True
             except Exception as exc:
                 d.logger.warning(
@@ -860,7 +1240,11 @@ class JobControlOperations:
         stateless_results = await asyncio.gather(
             *(cancel_stateless(c) for c in stateless), return_exceptions=True
         )
-        stateless_settled = all(result is True for result in stateless_results)
+        stateless_settled = all(
+            # That child does not run any more either.
+            result is True or isinstance(result, JobVMCleanupStuck)
+            for result in stateless_results
+        )
         d.logger.info(
             "Cascade-cancelled %s descendant(s) of job %s", len(children), job_id
         )
@@ -971,6 +1355,14 @@ class JobControlOperations:
                 job_id,
             )
 
+    async def _archive_cancelled(self, job_id: str) -> None:
+        """A VM whose save is due holds up neither the Cancel nor a Resume after
+        it: the minute pass saves it later."""
+        try:
+            await self.dependencies.archive_and_cleanup_workspace(job_id)
+        except JobVMSaveDue as due:
+            self.dependencies.logger.info("VM of ended job %s is kept: %s", job_id, due)
+
     async def wait_for_stateless_cancel_settle(
         self,
         job_id: str,
@@ -989,6 +1381,11 @@ class JobControlOperations:
                         if pending is False:
                             return True
                         if pending is not None:
+                            settle_failed_vm = getattr(d, "job_without_failed_vm", None)
+                            if settle_failed_vm is not None:
+                                await settle_failed_vm(
+                                    await d.store.get_job(job_id) or {}
+                                )
                             # An admitted VM terminal parent may still be open
                             # after its initial physical delete returned
                             # retry_pending. Replaying strict checkpoint prune
@@ -1007,7 +1404,7 @@ class JobControlOperations:
                                     await quiesce_parent(job_id)
                                 ) is True
                             if prior_vm_cleanup:
-                                await d.archive_and_cleanup_workspace(job_id)
+                                await self._archive_cancelled(job_id)
                             prior_completion_cleanup = False
                             select_completion = getattr(
                                 d.store, "cancelled_container_completion_replay", None
@@ -1036,7 +1433,9 @@ class JobControlOperations:
                                     not prior_vm_cleanup
                                     and not prior_completion_cleanup
                                 ):
-                                    await d.archive_and_cleanup_workspace(job_id)
+                                    await self._archive_cancelled(job_id)
+                            except (JobVMCleanupStuck, JobVMStillStopping):
+                                raise
                             except Exception as exc:
                                 d.logger.warning(
                                     "Workspace cleanup failed for cancelled stateless job %s: %s",
@@ -1050,6 +1449,10 @@ class JobControlOperations:
                                 ):
                                     return True
                                 settled = False
+            except (FailedVMNotSettled, JobVMStillStopping) as due:
+                d.logger.info("Cancel of job %s is not settled: %s", job_id, due)
+            except JobVMCleanupStuck:
+                raise
             except Exception:
                 d.logger.warning(
                     "Stateless cancel settle check failed for job %s; retrying",
@@ -1069,18 +1472,16 @@ class JobControlOperations:
                 status_code=400,
                 detail="Job cannot be cancelled (already completed or cancelled)",
             )
-        # A CAS refusal may be a live access fence, or that access may already
-        # have closed. Neither makes this still-live Job a terminal owner.
-        active_access = await self.dependencies.store.has_active_job_workspace_access(
-            job_id
-        )
+        if await self.dependencies.store.job_editor_is_open(job_id):
+            refused = editor_is_open()
+            raise HTTPException(
+                status_code=409,
+                detail={"code": refused.code, "message": refused.message},
+            )
+        # The editor was closed meanwhile, or the Job has changed.
         raise HTTPException(
             status_code=409,
-            detail=(
-                "Close active workspace access, then retry cancellation"
-                if active_access
-                else "Job cancellation blocked because workspace state changed"
-            ),
+            detail="Job cancellation blocked because workspace state changed",
         )
 
     async def cancel(
@@ -1151,11 +1552,16 @@ class JobControlOperations:
                             status_code=503,
                             detail="Descendant workspace authority retirement is incomplete",
                         )
-                    if not await self.wait_for_stateless_cancel_settle(job_id):
-                        d.logger.error(
-                            "Stateless cancel cleanup timed out for job %s", job_id
-                        )
                     job["status"] = "cancelled"
+                    try:
+                        if not await self.wait_for_stateless_cancel_settle(job_id):
+                            d.logger.error(
+                                "Stateless cancel cleanup timed out for job %s", job_id
+                            )
+                    except JobVMCleanupStuck:
+                        # The pass over ended Jobs says what helps.
+                        await self._finish_cancel(job_id, job)
+                        return {"status": "cancelled", "cleanup_pending": True}
                     await self._finish_cancel(job_id, job)
                     return {"status": "cancelled"}
 
@@ -1194,6 +1600,16 @@ class JobControlOperations:
                         "cancel",
                         reason="Cancelled via cockpit",
                         timeout_seconds=5,
+                    )
+                if (
+                    job.get("completion_outcome_kind") == "blocked_undelivered"
+                    # Its end wrote ``cancelled``, so this Cancel left no marker
+                    # by which the pass could tell that a person wants it.
+                    and not await self.cascade_cancel_to_children(job_id)
+                ):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Descendant workspace authority retirement is incomplete",
                     )
                 job["status"] = "cancelled"
                 await self._finish_cancel(job_id, job)

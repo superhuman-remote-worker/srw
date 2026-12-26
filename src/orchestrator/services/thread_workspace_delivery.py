@@ -844,6 +844,20 @@ async def agent_get_thread_workspace_locked(
                     WorkspaceOwner.session(thread_id),
                     expected_runtime_incarnation=expected_runtime,
                 )
+                if exact_pod_live is None and (
+                    await container_provisioner.workspace_pod_authority(
+                        WorkspaceOwner.session(thread_id),
+                        expected_runtime_incarnation=expected_runtime,
+                    )
+                    == "exact_terminal"
+                ):
+                    # A Pod being deleted (a drain, an eviction) is never
+                    # called dead by the probe, and SRW's finalizer keeps it
+                    # after its last container ended. Only the ensure takes it
+                    # away, so whoever waits here (a message, an owed cloud
+                    # upload) has to start it: by the same proof the ensure
+                    # asks for itself.
+                    exact_pod_live = False
             if exact_pod_live is True:
                 # The Kubernetes read crossed an await point while workspace
                 # lifecycle writers remained free to replace/invalidate the

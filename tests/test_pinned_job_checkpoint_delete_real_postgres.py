@@ -151,8 +151,8 @@ async def test_owner_delete_transaction_refuses_rows_written_after_strict_prune(
     job_id = await _completed_pinned_job(db)
     original_prune = db.delete_checkpoint_thread
 
-    async def prune_then_late_write(thread_id, *, strict=False):
-        result = await original_prune(thread_id, strict=strict)
+    async def prune_then_late_write(thread_id, **kwargs):
+        result = await original_prune(thread_id, **kwargs)
         await prepare_checkpoint_rows(db._pool, job_id, checkpoint_count=1)
         return result
 

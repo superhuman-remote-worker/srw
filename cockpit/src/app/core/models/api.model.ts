@@ -834,6 +834,15 @@ export interface McpServerQuestionsSetting {
   updated_by: string | null;
 }
 
+/** For how many days the saved workspace of an ended Job and of an ended
+ *  Session is kept (system setting `snapshot_retention`). 0 = for ever. */
+export interface SnapshotRetentionSettings {
+  ended_job_days: number;
+  ended_session_days: number;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
 // =============================================================================
 // API Key Models
 // =============================================================================
@@ -2430,6 +2439,8 @@ export interface Thread {
   /** A container Session's workspace: asleep, waking or a release held. Null for any
    *  other Session; a VM Session reports workspace_lifecycle. */
   container_lifecycle?: WorkspaceLifecycleView | null;
+  /** Why the files in the VM of an ended Session are gone. Absent when they are not. */
+  vm_files_not_saved?: 'no_snapshot_store' | null;
   /** Bounded progress for this exact pinned VM creation source. */
   vm_creation?: VMCreationView | null;
   workspace_creation?: WorkspaceCreationView | null;
@@ -2737,7 +2748,7 @@ export interface VMCreationView {
   reason_code: string;
   message: string;
   wait?: {
-    kind: 'resource' | 'count' | 'controller' | 'unknown';
+    kind: 'resource' | 'count' | 'previous_vm' | 'controller' | 'unknown';
     since: string | null;
     size_nonfit: boolean;
     guest_vcpus: number | null;
@@ -2819,6 +2830,10 @@ export interface Job {
   /** True for a completed job whose configured review (critic) never ran.
    *  Absent from older responses. */
   review_skipped?: boolean;
+  /** Until when the saved files of a finished job are kept; null while the job
+   *  is not finished (they are kept) and without saved files. Absent from
+   *  older responses. */
+  snapshot_kept_until?: string | null;
   /** JSONB can arrive as JSON text; normalize before reading its fields. */
   config_override?: Record<string, unknown> | string | null;
   assigned_agent_id?: string | null;
@@ -2860,6 +2875,8 @@ export interface Job {
    * JSONB-may-be-a-string caveat as `context`.
    */
   freeze_data?: Record<string, any> | string | null;
+  /** The newest open sudo or VM request, for `/inbox?sudo=<id>`. */
+  pending_approval_request_id?: string | null;
   /** Mode A diff-review state (job_cloud_export.md). NULL = no diff captured. */
   diff_status?: 'pending' | 'accepted' | 'rejected' | null;
   /** Mode A baseline commit hash for project-folder diff. Internal; only set if attached to project. */
@@ -2903,6 +2920,9 @@ export interface Job {
    *  `workspace_restored_at` is when. */
   workspace_restored_from?: 'snapshot' | 'git' | null;
   workspace_restored_at?: string | null;
+  /** After a rebuild in a VM: the snapshot store has a copy of the old files.
+   *  Not in a list row. */
+  workspace_saved_copy?: boolean;
   /** Whether the job plans in phases (`core/util/phases.ts`): `true` plans,
    *  works through to-dos in phases and reviews; `false` does its task
    *  directly. `null` is unknown: a job from before the setting, or one on a
@@ -3411,6 +3431,10 @@ export interface JobProgress {
   state: JobLivenessState;
   /** Human-readable reasons behind `state` (may be empty, never invented). */
   reasons: string[];
+  /** Who or what holds a paused job; null when nobody does. */
+  held_by?: string | null;
+  /** The stopped job above this one that it waits for. */
+  held_by_job_id?: string | null;
   /** Last observed real activity (audit/heartbeat), or null when unknown. */
   last_activity_at: string | null;
   /** When the server computed this verdict. */

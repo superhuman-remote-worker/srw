@@ -1,5 +1,6 @@
 """The idle episode of a waiting container job, kept by the lifecycle tick."""
 
+import dataclasses
 import json
 import logging
 from datetime import datetime
@@ -416,9 +417,16 @@ async def test_a_refused_transition_is_logged(db, caplog):
     assert str(job_id) in refused[0] and "invalid_idle_state" in refused[0]
 
 
-async def approve(db, monkeypatch, tmp_path, job_id, *, commands):
-    """Approve through the real job controls and completion control."""
+async def approve(db, monkeypatch, tmp_path, job_id, *, commands, teardown=None):
+    """Approve through the real job controls and completion control. Without
+    ``teardown`` the approval starts no teardown."""
     controls = await controls_for(db, monkeypatch, tmp_path)
+    if teardown is not None:
+        controls = type(controls)(
+            dataclasses.replace(
+                controls.dependencies, archive_and_cleanup_workspace=teardown
+            )
+        )
     runtime = controls.dependencies.completion_control.runtime
     runtime.dependencies.commands_enabled = lambda: commands
     controls.dependencies.forge.is_initialized = False

@@ -15,7 +15,8 @@ import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {catchError, finalize, forkJoin, of} from 'rxjs';
 import {DatePipe} from '@angular/common';
 import {ActivatedRoute, ParamMap, Router} from '@angular/router';
-import {ApiService} from '../../core/services/api.service';
+import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
+import {ideSourceNote} from '../../core/util/ide-note';
 import {LiveSessionService} from '../../core/services/live-session.service';
 import {RunRecordDownloadService} from '../../core/services/run-record-download.service';
 import {DataService} from '../../core/services/data.service';
@@ -31,6 +32,7 @@ import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.co
 import {
   JobDetailPanelComponent,
   type JobDetailState,
+  pausedReason,
   waitingReason,
 } from './job-detail-panel.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -48,10 +50,13 @@ import {ViewportService} from '../../core/services/viewport.service';
 import {
   canResumeFromJobsList,
   effectiveJobStatus,
+  heldCopy,
   isTerminalJobStatus,
+  jobBadgeKey,
   jobStatusTone as sharedJobStatusTone,
 } from '../../core/util/job-status';
 import {JobListParams} from '../../core/models/audit.model';
+import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
 import {jobRunsInVm, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {MultiSelectOption} from '../../ui/multi-select';
@@ -405,9 +410,13 @@ export type {JobCloudAction};
                         {{ 'jobs.failureReason' | transloco }}: {{ row.job.error_message }}
                       </div>
                     }
-                    @if (row.job.status === 'paused' && row.job.error_message && !row.job.vm_creation && !row.job.workspace_creation && !row.job.workspace_recovery) {
-                      <div class="job-error" [style.padding-left.px]="row.isChild ? 16 : 0" [title]="row.job.error_message">
-                        {{ 'jobs.detail.pausedReason' | transloco }}: {{ row.job.error_message }}
+                    @if (heldCopy(row.job); as held) {
+                      <div class="job-error" [style.padding-left.px]="row.isChild ? 16 : 0">
+                        {{ 'jobs.detail.pausedReason' | transloco }}: {{ held.key | transloco }}
+                      </div>
+                    } @else if (!row.job.workspace_creation && pausedReason(row.job); as paused) {
+                      <div class="job-error" [style.padding-left.px]="row.isChild ? 16 : 0" [title]="paused">
+                        {{ 'jobs.detail.pausedReason' | transloco }}: {{ paused }}
                       </div>
                     }
                     @if (!row.job.workspace_creation && waitingReason(row.job); as waiting) {
@@ -433,7 +442,7 @@ export type {JobCloudAction};
                         </app-badge>
                       } @else {
                         <app-badge [tone]="jobStatusTone(effectiveJobStatus(row.job))" size="sm">
-                          {{ 'jobs.status.' + effectiveJobStatus(row.job) | transloco }}
+                          {{ (jobBadgeKey(row.job) ?? 'jobs.status.' + effectiveJobStatus(row.job)) | transloco }}
                         </app-badge>
                       }
                       @if (row.job.status === 'waiting' && row.hasChildren) {
@@ -487,6 +496,14 @@ export type {JobCloudAction};
                         >
                           {{ 'jobs.action.review' | transloco }}
                         </app-button>
+                      } @else if (row.job.status === 'completed') {
+                        <app-button
+                          variant="ghost"
+                          size="sm"
+                          (clicked)="reviewJob(row.job.id); $event.stopPropagation()"
+                        >
+                          {{ 'jobs.action.viewResult' | transloco }}
+                        </app-button>
                       } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-button
                           variant="success"
@@ -522,12 +539,18 @@ export type {JobCloudAction};
                         <app-menu-item (activated)="goToApproveRequest(row.job)">{{ 'jobs.action.approveRequest' | transloco }}</app-menu-item>
                       } @else if (row.job.status === 'pending_review') {
                         <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.review' | transloco }}</app-menu-item>
+                      } @else if (row.job.status === 'completed') {
+                        <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.viewResult' | transloco }}</app-menu-item>
                       } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-menu-item (activated)="retryWorkspaceRecovery(row.job)">{{ 'jobs.action.retryRecovery' | transloco }}</app-menu-item>
                       } @else if (row.job.status === 'processing' && canChange(row.job)) {
                         <app-menu-item (activated)="pauseJob(row.job.id)">{{ 'jobs.action.pause' | transloco }}</app-menu-item>
                       } @else if (canChange(row.job) && canResumeFromJobsList(row.job)) {
                         <app-menu-item (activated)="resumeJob(row.job.id)">{{ 'jobs.action.resume' | transloco }}</app-menu-item>
+                      }
+                      @if (!row.job.pending_approval && isStoppedJob(row.job)) {
+                        <!-- Why it stopped, what it handed in, and the ways on. -->
+                        <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.viewResult' | transloco }}</app-menu-item>
                       }
                       @if (getWorkspaceUrl(row.job)) {
                         <app-menu-item (activated)="openWorkspace(row.job)">{{ 'jobs.action.workspace' | transloco }}</app-menu-item>
@@ -1255,6 +1278,9 @@ export type {JobCloudAction};
 export class JobListComponent implements OnInit, OnDestroy {
   readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
   readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
+  readonly pausedReason = pausedReason;
+  readonly heldCopy = heldCopy;
+  readonly jobBadgeKey = jobBadgeKey;
   readonly waitingReason = waitingReason;
   private readonly api = inject(ApiService);
   private readonly liveSessionService = inject(LiveSessionService);
@@ -1328,6 +1354,8 @@ export class JobListComponent implements OnInit, OnDestroy {
   readonly exportingJobIds = signal<Set<string>>(new Set());
   readonly ideLoadingJobIds = signal<Set<string>>(new Set());
   private idePollingIntervals = new Map<string, ReturnType<typeof setInterval>>();
+  /** The tabs that wait for the IDE of a VM, by job. */
+  private readonly vmIdeTabs = new Map<string, VmIdeTab>();
   /**
    * One idempotency key per displayed recovery operation. A transport error
    * or 409 cannot tell us whether the write committed, so the key survives
@@ -1513,6 +1541,7 @@ export class JobListComponent implements OnInit, OnDestroy {
       clearInterval(interval);
     }
     this.idePollingIntervals.clear();
+    for (const ide of this.vmIdeTabs.values()) ide.abandon();
   }
 
   /** Page 1, not paused, not already loading, and the tab is visible. */
@@ -2064,6 +2093,7 @@ export class JobListComponent implements OnInit, OnDestroy {
         if (result.code_server_url) {
           window.open(result.code_server_url, '_blank');
         }
+        this.noteIdeSource(result);
         return;
       }
 
@@ -2085,6 +2115,13 @@ export class JobListComponent implements OnInit, OnDestroy {
     });
   }
 
+  /** What the person has to know of the files in the IDE (`ideSourceNote`). It
+   *  opens in another tab, so the note stays until it is dismissed. */
+  private noteIdeSource(result: IdeSessionStatus): void {
+    const note = ideSourceNote(result, this.transloco);
+    if (note) this.toast.info(note, {duration: 0});
+  }
+
   private startIde(jobId: string, again = false): void {
     this.api.startIdeSession(jobId).subscribe((startResult) => {
       if (!startResult || startResult.status === 'unavailable' || startResult.status === 'failed') {
@@ -2097,65 +2134,29 @@ export class JobListComponent implements OnInit, OnDestroy {
     });
   }
 
-  /** A VM wake can outlast popup activation; reserve its tab in the click. */
+  /** The tab is opened in the click and waits there until the VM is awake. */
   private openVmIde(jobId: string): void {
-    const tab = window.open('', '_blank');
+    const tab = reserveVmIdeTab(this.transloco.translate('jobs.lifecycle.wakingTab'));
     if (!tab) {
       this.toast.warning(this.transloco.translate('jobs.lifecycle.popupBlocked'));
       return;
     }
-    tab.opener = null;
-    tab.document.title = this.transloco.translate('jobs.lifecycle.wakingTab');
-    tab.document.body.textContent = this.transloco.translate('jobs.lifecycle.wakingTab');
+    this.vmIdeTabs.get(jobId)?.abandon();
+    const ide = new VmIdeTab(jobId, tab, {
+      open: () => this.api.startIdeSession(jobId),
+      start: leaseId => this.api.startIdeSession(jobId, leaseId),
+      status: leaseId => this.api.getIdeSession(jobId, leaseId),
+      close: leaseId => this.api.closeVmIdeLease(jobId, leaseId),
+    }, messageKey => {
+      this.vmIdeTabs.delete(jobId);
+      this.removeIdeLoading(jobId);
+      if (messageKey) this.toast.warning(this.transloco.translate(messageKey));
+    });
+    this.vmIdeTabs.set(jobId, ide);
     const next = new Set(this.ideLoadingJobIds());
     next.add(jobId);
     this.ideLoadingJobIds.set(next);
-    this.api.startIdeSession(jobId).subscribe(result => {
-      const leaseId = result?.access_lease_id;
-      if (!result || !leaseId || result.status === 'unavailable' || result.status === 'failed') {
-        tab.close();
-        this.removeIdeLoading(jobId);
-        this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-        return;
-      }
-      if (result.status === 'active' && result.code_server_url) {
-        tab.location.href = result.code_server_url;
-        this.removeIdeLoading(jobId);
-        return;
-      }
-      let attempts = 0;
-      const prior = this.idePollingIntervals.get(jobId);
-      if (prior) clearInterval(prior);
-      const interval = setInterval(() => {
-        if (tab.closed || ++attempts > 100) {
-          clearInterval(interval);
-          this.idePollingIntervals.delete(jobId);
-          this.removeIdeLoading(jobId);
-          if (!tab.closed) {
-            tab.close();
-            this.toast.warning(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
-          }
-          this.api.closeVmIdeLease(jobId, leaseId).subscribe();
-          return;
-        }
-        this.api.getIdeSession(jobId, leaseId).subscribe(status => {
-          if (status?.status === 'active' && status.code_server_url) {
-            clearInterval(interval);
-            this.idePollingIntervals.delete(jobId);
-            this.removeIdeLoading(jobId);
-            tab.location.href = status.code_server_url;
-          } else if (!status || status.status === 'unavailable' || status.status === 'failed') {
-            clearInterval(interval);
-            this.idePollingIntervals.delete(jobId);
-            this.removeIdeLoading(jobId);
-            tab.close();
-            this.api.closeVmIdeLease(jobId, leaseId).subscribe();
-            this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-          }
-        });
-      }, 3000);
-      this.idePollingIntervals.set(jobId, interval);
-    });
+    ide.start();
   }
 
   readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
@@ -2190,6 +2191,7 @@ export class JobListComponent implements OnInit, OnDestroy {
           if (result.code_server_url) {
             window.open(result.code_server_url, '_blank');
           }
+          this.noteIdeSource(result);
         } else if (result.status === 'failed' || result.status === 'unavailable') {
           stop();
           this.removeIdeLoading(jobId);
@@ -2264,10 +2266,15 @@ export class JobListComponent implements OnInit, OnDestroy {
     this.router.navigate(['/jobs/review']);
   }
 
+  /** Ended without a result to approve: `completed` has its own button. */
+  protected isStoppedJob(job: JobSummary): boolean {
+    return job.status !== 'completed' && isTerminalJobStatus(job.status);
+  }
+
   reviewJob(jobId: string): void {
     this.data.setCurrentJob(jobId);
     this.selectedJobId.set(jobId);
-    this.router.navigate(['/jobs/review']);
+    this.router.navigate(['/jobs/review'], {queryParams: {job: jobId}});
   }
 
   /**
@@ -2317,12 +2324,9 @@ export class JobListComponent implements OnInit, OnDestroy {
     // asking for a retry, a workspace leaves attention).
     if (job && !canResumeFromJobsList(job)) return;
     this.api
-      .resumeJob(jobId, undefined, undefined, {refused: () => this.unsavedResumeJobId.set(jobId)})
-      .subscribe((result) => {
-        if (result) {
-          this.refresh();
-        }
-      });
+      .resumeJob(jobId, undefined, undefined, {unsaved: () => this.unsavedResumeJobId.set(jobId)})
+      // After a refusal too: the job may stand differently by now.
+      .subscribe(() => this.refresh());
   }
 
   /** The person gave the unsaved files up: the job starts again from Git. */

@@ -26,7 +26,14 @@ from orchestrator.services import container_lifecycle_view as view_module
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_WAITS_FOR_LAST_POD,
+    RESTORE_WAITS_FOR_LAST_VOLUME,
+)
+from orchestrator.services import job_final_save
 from orchestrator.services import job_workspace_wake as wake_module
+from orchestrator.services.ide_session import ide_workspace_wake_state
+from orchestrator.services.job_projection import redact_job_config_override
 from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
@@ -179,6 +186,77 @@ def test_a_leftover_record_shows_nothing(status, ws, record):
     assert view(job(status=status, ws=ws, _unsaved_workspace=record)) is None
 
 
+def waiting_volume(**fields):
+    """The record of an ended job's volume that waits for its save."""
+    return {
+        "state": "due",
+        "pvc_uid": "claim-uid",
+        "runtime_incarnation": POD,
+        "since": RECORDED_AT,
+        "attempts": 1,
+        "last_error": "its files could not be copied to the snapshot store",
+        "next_attempt_at": UPDATED_AT,
+        **fields,
+    }
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+@pytest.mark.parametrize(
+    ("days", "until"), [(None, None), (7, "2026-12-09T11:59:00+00:00")]
+)
+def test_a_volume_whose_save_failed_shows_like_a_kept_workspace(
+    monkeypatch, status, days, until
+):
+    monkeypatch.setattr(job_final_save, "UNSAVED_VOLUME_KEEP_DAYS", days)
+    row = job(status=status, ws=workspace("deleted"), final_save=waiting_volume())
+
+    assert view(row) == {
+        **shown("unsaved", since=RECORDED_AT, reason_code="snapshot_failed"),
+        "next_retry_at": UPDATED_AT,
+        "kept_until": until,
+    }
+
+
+@pytest.mark.parametrize(
+    "why",
+    [
+        "the snapshot store does not answer",
+        "the snapshot store takes no files",
+        "no snapshot store is configured",
+    ],
+)
+def test_a_volume_that_waits_for_its_store_shows_that(why):
+    """No try of the job is counted then."""
+    record = waiting_volume(attempts=0, next_attempt_at=None, last_error=why)
+
+    assert view(job(status="completed", final_save=record)) == {
+        **shown("unsaved", since=RECORDED_AT, reason_code="snapshot_store_unavailable"),
+        "next_retry_at": None,
+        "kept_until": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(waiting_volume(attempts=0, last_error=None), id="not-tried-yet"),
+        pytest.param(waiting_volume(state="saved"), id="saved"),
+    ],
+)
+def test_a_volume_whose_save_did_not_fail_shows_nothing(record):
+    assert view(job(status="completed", final_save=record)) is None
+
+
+def test_a_volume_that_is_being_deleted_is_not_shown_as_kept():
+    record = waiting_volume(last_error="its volume is being deleted")
+
+    assert view(job(status="completed", final_save=record)) == {
+        **shown("unsaved", since=RECORDED_AT, reason_code="volume_being_deleted"),
+        "next_retry_at": None,
+        "kept_until": None,
+    }
+
+
 #: The contract ``_upgrade_job_to_vm_internal`` writes.
 VM_UPGRADE_CONTRACT = {
     "version": 1,
@@ -258,6 +336,8 @@ def test_a_row_without_a_kubernetes_workspace_or_a_hold_never_resolves_a_contrac
     ("last_error", "reason_code"),
     [
         ("snapshot store unavailable", "snapshot_store_unavailable"),
+        ("workspace volume is gone", "volume_missing"),
+        ("workspace volume was replaced", "volume_replaced"),
         ("workspace pod was not created", "workspace_start_failed"),
         ("workspace pod failed to start", "workspace_start_failed"),
         ("workspace pod did not start in time", "workspace_start_failed"),
@@ -361,6 +441,71 @@ def test_a_released_workspace_is_suspended_since_it_was_put_to_sleep():
     assert view(job(ws=asleep(), idle_release=release_record("released"))) == shown(
         "suspended", since=SUSPENDED_AT
     )
+
+
+def test_a_workspace_that_waits_for_its_last_pod_says_so():
+    waits = {"attempts": 1, "last_error": RESTORE_WAITS_FOR_LAST_POD, "held": False}
+
+    assert view(job(ws=asleep(), workspace_restore=waits)) == shown(
+        "suspended", since=SUSPENDED_AT, reason_code="last_pod_stopping"
+    )
+
+
+def test_a_job_that_something_else_stops_does_not_wait_for_its_last_pod():
+    """The text of that reason says that the job goes on by itself."""
+    waits = {"attempts": 1, "last_error": RESTORE_WAITS_FOR_LAST_POD, "held": False}
+    asleep_only = shown("suspended", since=SUSPENDED_AT)
+
+    for hold in (
+        {"_operator_pause_hold": {"source": "public_pause"}},
+        {"_worker_execution_hold": {"version": 1}},
+    ):
+        assert view(job(ws=asleep(), workspace_restore=waits, **hold)) == asleep_only
+    below = {
+        **job(ws=asleep(), workspace_restore=waits),
+        "_stopped_ancestor_id": PARENT_ID,
+    }
+    assert view(below) == asleep_only
+    # The single job is projected from the same row.
+    single = redact_job_config_override(
+        below,
+        vm_mode=lambda: "external",
+        runtime_incarnation_key="_runtime_incarnation",
+        redact_config_override=lambda config: config,
+    )
+    assert single["workspace_lifecycle"] == asleep_only
+
+
+def test_a_job_that_waits_for_its_last_volume_says_so_until_it_has_a_workspace():
+    waits = {"attempts": 0, "last_error": RESTORE_WAITS_FOR_LAST_VOLUME, "held": False}
+
+    for ws in (None, workspace("deleted")):
+        assert view(job(ws=ws, workspace_restore=waits)) == shown(
+            "waking", reason_code="last_volume_busy"
+        )
+        # Not below a stopped job; its IDE never asks for this wait.
+        below = {**job(ws=ws, workspace_restore=waits), "_stopped_ancestor_id": "p"}
+        assert view(below) is None
+        assert ide_workspace_wake_state(job(ws=ws, workspace_restore=waits)) is None
+    assert view(job(ws=workspace("ready"), workspace_restore=waits)) is None
+    assert view(job(status="cancelled", workspace_restore=waits)) is None
+
+
+@pytest.mark.parametrize(
+    "hold",
+    [
+        {"_operator_pause_hold": {"source": "public_pause", "hold_id": "h"}},
+        {"_operator_pause_hold": {"source": "workspace_disk_full"}},
+        {"_operator_pause_hold": True},
+        {"_worker_execution_hold": {"reason": "unknown"}},
+    ],
+)
+def test_a_job_that_waits_for_a_resume_does_not_wait_for_its_last_volume(hold):
+    """The dispatcher leaves it alone, so the free volume does not start it."""
+    waits = {"attempts": 0, "last_error": RESTORE_WAITS_FOR_LAST_VOLUME, "held": False}
+
+    for ws in (None, workspace("deleted")):
+        assert view(job(ws=ws, workspace_restore=waits, **hold)) is None
 
 
 def test_a_workspace_put_to_sleep_without_a_time_has_no_since():

@@ -167,6 +167,115 @@ async def ready_pinned_thread(db, monkeypatch):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase,supplied_lease,wake_requested,expected",
+    [
+        ("releasing", False, False, "restoring"),
+        ("suspended", False, False, "restoring"),
+        ("releasing", True, False, "unavailable"),
+        ("suspended", True, False, "unavailable"),
+        ("releasing", False, True, "restoring"),
+        ("releasing", True, True, "restoring"),
+    ],
+)
+async def test_thread_ide_poll_distinguishes_admitted_release_from_requested_wake(
+    db, monkeypatch, supplied_lease, wake_requested, expected, phase
+):
+    from orchestrator.routers.thread_files import (
+        ThreadFilesDependencies,
+        get_thread_ide_status,
+    )
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    thread_id, body, identity = await ready_pinned_thread(db, monkeypatch)
+    await update_thread_status(
+        str(thread_id),
+        body,
+        dependencies=SimpleNamespace(db=db, thread_accepts_runtime=lambda _: True),
+    )
+    source = await db.fetchrow(
+        "SELECT workspace_idle_revision,workspace_idle_episode FROM threads WHERE id=$1",
+        thread_id,
+    )
+    episode = json.loads(source["workspace_idle_episode"])
+    episode["episode_id"] = str(uuid4())
+    episode["entered_at"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=16)
+    ).isoformat()
+    revision = source["workspace_idle_revision"] + 1
+    await db.execute(
+        "UPDATE threads SET workspace_idle_revision=$2,workspace_idle_episode=$3::jsonb "
+        "WHERE id=$1",
+        thread_id,
+        revision,
+        json.dumps(episode),
+    )
+    operation = await VMIdleLifecycleStore(db).admit_thread_release(
+        str(thread_id),
+        episode_id=episode["episode_id"],
+        revision=revision,
+        identity=identity,
+        turn_quiescent=True,
+    )
+    assert operation
+    # Query-only fixture: this seeds a status, never physical-stop authority.
+    await db.execute(
+        "UPDATE vm_idle_operations SET phase=$2 WHERE id=$1", operation["id"], phase
+    )
+    user = {"id": str(uuid4()), "is_approved": True}
+    lease_id = str(uuid4()) if supplied_lease else None
+    if wake_requested:
+        monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+        lease = await VMIdleAccessStore(db).request(
+            owner_kind="thread",
+            owner_id=str(thread_id),
+            kind="ide",
+            user_id=user["id"],
+        )
+        assert lease
+        if supplied_lease:
+            lease_id = str(lease["id"])
+    before = dict(
+        await db.fetchrow(
+            "SELECT * FROM vm_idle_operations WHERE id=$1", operation["id"]
+        )
+    )
+
+    async def no_guest_io(*args, **kwargs):
+        raise AssertionError("A pending status poll must not start or probe the guest")
+
+    deps = ThreadFilesDependencies(
+        store=db,
+        container_provisioner=object(),
+        vm_provisioner=object(),
+        thread_workspace_backend=lambda *_: "vm",
+        require_stateless_workspace=lambda *_: "vm",
+        require_thread_owner=AsyncMock(
+            return_value=(user, await db.get_thread(str(thread_id)))
+        ),
+        vm_ide_transport=SimpleNamespace(
+            probe=no_guest_io, start_and_probe=no_guest_io
+        ),
+    )
+    result = await get_thread_ide_status(
+        str(thread_id), SimpleNamespace(), lease_id=lease_id, dependencies=deps
+    )
+    assert result["status"] == expected
+    assert result["code_server_url"] is None
+    if expected == "unavailable":
+        assert result["code"] == "ide_access_expired"
+    assert (
+        dict(
+            await db.fetchrow(
+                "SELECT * FROM vm_idle_operations WHERE id=$1", operation["id"]
+            )
+        )
+        == before
+    )
+
+
 async def seed_profiled_ready_source(db, thread_id, identity):
     """Seed the persisted profile lineage for a suspended predecessor fixture."""
     owner = await db.fetchrow(
@@ -887,6 +996,29 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
     monkeypatch,
     second_execution,
 ):
+    await _exercise_thread_wake_and_pause_clock(db, monkeypatch, second_execution)
+
+
+@pytest.mark.asyncio
+async def test_replay_accepts_the_same_stop_with_another_guest_stop(db, monkeypatch):
+    await _exercise_thread_wake_and_pause_clock(
+        db, monkeypatch, guest_stop_changes=True
+    )
+
+
+async def _exercise_thread_wake_and_pause_clock(
+    db,
+    monkeypatch,
+    second_execution=False,
+    *,
+    ready_only=False,
+    delayed_access=False,
+    late_join_access=False,
+    upgrade_after_access=False,
+    guest_stop_changes=False,
+):
+    assert not (delayed_access and late_join_access)
+    assert not upgrade_after_access or (second_execution is True and delayed_access)
     thread_id, body, identity = await ready_pinned_thread(db, monkeypatch)
     if second_execution in {
         "profiled_allowlist_drift",
@@ -1035,7 +1167,19 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
         str(operation["id"]),
         evidence=pod_absent,
     )
-    assert await idle.complete_release(str(operation["id"]), evidence=evidence)
+    first = {**evidence, "guest_stop": "clean"} if guest_stop_changes else evidence
+    assert await idle.complete_release(str(operation["id"]), evidence=first)
+    if guest_stop_changes:
+        # The controller was restarted in between, or is an older one.
+        for replay in ({**evidence, "guest_stop": "unknown"}, evidence):
+            assert await idle.complete_release(str(operation["id"]), evidence=replay)
+        # The charge of the VM holds the digest of the first one.
+        stored = await db.fetchval(
+            "SELECT stop_evidence FROM vm_idle_operations WHERE id=$1",
+            operation["id"],
+        )
+        assert json.loads(stored) == first
+        return
     assert await idle.complete_release(str(operation["id"]), evidence=evidence)
     assert not await idle.complete_release(
         str(operation["id"]),
@@ -1475,13 +1619,24 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
         retired.end_thread_flow.assert_awaited_once()
         assert await idle.get_open_for_thread(str(thread_id)) is not None
         return
-    first, second = await asyncio.gather(
-        idle.request_thread_wake(str(thread_id), execution_requested=False),
-        idle.request_thread_wake(
-            str(thread_id),
-            execution_requested=second_execution,
+    claimant = f"{uuid4()}:delayed-public-ready"
+    access_request = idle.request_thread_wake(
+        str(thread_id),
+        execution_requested=False,
+        **(
+            {"access_kind": "ide", "access_claimant": claimant}
+            if delayed_access
+            else {}
         ),
     )
+    execution_request = idle.request_thread_wake(
+        str(thread_id), execution_requested=second_execution
+    )
+    if upgrade_after_access:
+        first = await access_request
+        second = await execution_request
+    else:
+        first, second = await asyncio.gather(access_request, execution_request)
     assert first is not None and second is not None
     assert first["wake_id"] == second["wake_id"]
     assert first["wake_generation"] == second["wake_generation"]
@@ -1567,6 +1722,48 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
         "launcher_uid": str(successor_launcher),
         "pvc_uid": identity["pvc_uid"],
     }
+    if late_join_access:
+        joined = await idle.request_thread_wake(
+            str(thread_id),
+            execution_requested=False,
+            access_kind="ide",
+            access_claimant=claimant,
+        )
+        assert joined is not None
+        assert joined["wake_id"] == latest["wake_id"]
+        assert joined["wake_generation"] == latest["wake_generation"]
+    if delayed_access or late_join_access:
+        lease = await db.fetchrow(
+            "SELECT * FROM vm_idle_access_leases WHERE owner_kind='thread' "
+            "AND owner_id=$1 AND kind='ide' AND claimed_by=$2",
+            thread_id,
+            claimant,
+        )
+        assert lease is not None and lease["wake_id"] == latest["wake_id"]
+        if late_join_access:
+            marked_at = await db.fetchval(
+                "SELECT wake_ready_at FROM vm_idle_operations WHERE id=$1",
+                latest["id"],
+            )
+            assert lease["acquired_at"] > marked_at
+            assert lease["provision_generation"] == latest["wake_generation"]
+            assert lease["vm_uid"] == successor_uid
+            await db.execute(
+                "UPDATE vm_idle_access_leases SET "
+                "expires_at=acquired_at+interval '1 microsecond' WHERE id=$1",
+                lease["id"],
+            )
+            assert await db.fetchval(
+                "SELECT expires_at<clock_timestamp() "
+                "FROM vm_idle_access_leases WHERE id=$1",
+                lease["id"],
+            )
+        else:
+            await db.execute(
+                "UPDATE vm_idle_access_leases SET acquired_at=clock_timestamp()-interval '3 minutes',"
+                "expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+                lease["id"],
+            )
     with pytest.raises(asyncpg.CheckViolationError):
         await db.execute(
             "UPDATE vm_idle_operations SET thread_wake_ready_identity=NULL WHERE id=$1",
@@ -1659,6 +1856,29 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
         assert attempts == 2
     else:
         assert await idle.finish_thread_wake(str(latest["id"]))
+    if delayed_access or late_join_access:
+        refreshed = await db.fetchrow(
+            "SELECT * FROM vm_idle_access_leases WHERE id=$1", lease["id"]
+        )
+        now = await db.fetchval("SELECT clock_timestamp()")
+        assert (
+            refreshed["id"] == lease["id"] and refreshed["wake_id"] == latest["wake_id"]
+        )
+        assert refreshed["provision_generation"] == latest["wake_generation"]
+        assert refreshed["vm_uid"] == successor_uid
+        assert (
+            now + timedelta(minutes=1)
+            < refreshed["expires_at"]
+            <= refreshed["max_expires_at"]
+        )
+        first_expiry = refreshed["expires_at"]
+        assert await idle.finish_thread_wake(str(latest["id"]))
+        assert (
+            await db.fetchval(
+                "SELECT expires_at FROM vm_idle_access_leases WHERE id=$1", lease["id"]
+            )
+            == first_expiry
+        )
     current = await db.fetchrow(
         "SELECT status,workspace_idle_revision,workspace_idle_episode "
         "FROM threads WHERE id=$1",
@@ -1672,6 +1892,8 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
     assert rebound["runtime_identity"]["runtime_generation"] == str(
         latest["wake_generation"]
     )
+    if ready_only:
+        return
     if not second_execution:
         first_access = await idle.request_thread_wake(
             str(thread_id),
@@ -2349,9 +2571,326 @@ async def test_pinned_thread_ide_start_runtime_swap_refuses_active_url(db, monke
     }
     assert (
         await db.fetchval(
-            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 AND closed_at IS NOT NULL",
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 AND claimed_by NOT LIKE '%:operation:%' AND closed_at IS NOT NULL",
             thread_id,
         )
         == 1
     )
     connection.run.assert_not_awaited()
+
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 "
+            "AND claimed_by LIKE '%:operation:%' AND closed_at IS NOT NULL",
+            thread_id,
+        )
+        == 1
+    )
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by LIKE '%:operation:%' AND closed_at IS NULL)",
+        thread_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_pinned_thread_ide_activates_original_lease_without_poll_start(
+    db, monkeypatch
+):
+    from orchestrator.routers.thread_files import (
+        ThreadFilesDependencies,
+        get_thread_ide_status,
+        start_thread_ide_session,
+    )
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+    from orchestrator.services.vm_ide_transport import VMIDEUnavailable
+    from uuid import UUID
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    thread_id, _, _ = await ready_pinned_thread(db, monkeypatch)
+    user = {"id": uuid4(), "is_approved": True}
+    lease = await VMIdleAccessStore(db).request(
+        owner_kind="thread",
+        owner_id=str(thread_id),
+        kind="ide",
+        user_id=str(user["id"]),
+    )
+    before = dict(lease)
+    started = False
+
+    async def probe(*args, **kw):
+        if not started:
+            raise VMIDEUnavailable("ide_service_not_started")
+        return SimpleNamespace(
+            workspace_generation=str(kw["expected_generation"]),
+            vm_uid=str(kw["expected_vm_uid"]),
+        )
+
+    async def start(*args, **kw):
+        nonlocal started
+        started = True
+        return await probe(*args, **kw)
+
+    transport = SimpleNamespace(
+        start_and_probe=AsyncMock(side_effect=start), probe=AsyncMock(side_effect=probe)
+    )
+    deps = ThreadFilesDependencies(
+        store=db,
+        container_provisioner=object(),
+        vm_provisioner=object(),
+        thread_workspace_backend=lambda *_: "vm",
+        require_stateless_workspace=lambda *_: "vm",
+        require_thread_owner=AsyncMock(
+            return_value=(user, await db.get_thread(str(thread_id)))
+        ),
+        vm_ide_transport=transport,
+    )
+    status = await get_thread_ide_status(
+        str(thread_id), SimpleNamespace(), lease_id=str(lease["id"]), dependencies=deps
+    )
+    assert status["status"] == "ready" and status["requires_activation"] is True
+    transport.start_and_probe.assert_not_awaited()
+    active = await start_thread_ide_session(
+        str(thread_id), SimpleNamespace(), lease_id=str(lease["id"]), dependencies=deps
+    )
+    assert active["status"] == "active" and active["access_lease_id"] == str(
+        lease["id"]
+    )
+    assert (
+        dict(
+            await db.fetchrow(
+                "SELECT * FROM vm_idle_access_leases WHERE id=$1",
+                UUID(active["access_lease_id"]),
+            )
+        )
+        == before
+    )
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 AND claimed_by NOT LIKE '%:operation:%'",
+            thread_id,
+        )
+        == 1
+    )
+
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 "
+            "AND claimed_by LIKE '%:operation:%' AND closed_at IS NOT NULL",
+            thread_id,
+        )
+        == 1
+    )
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by LIKE '%:operation:%' AND closed_at IS NULL)",
+        thread_id,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_lease", [False, True])
+async def test_thread_idle_release_waits_for_ide_startup_to_drain(
+    db, monkeypatch, existing_lease
+):
+    from orchestrator.routers.thread_files import (
+        ThreadFilesDependencies,
+        start_thread_ide_session,
+    )
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    thread_id, body, identity = await ready_pinned_thread(db, monkeypatch)
+    await update_thread_status(
+        str(thread_id),
+        body,
+        dependencies=SimpleNamespace(db=db, thread_accepts_runtime=lambda _row: True),
+    )
+    source = await db.fetchrow(
+        "SELECT workspace_idle_revision,workspace_idle_episode FROM threads WHERE id=$1",
+        thread_id,
+    )
+    episode = json.loads(source["workspace_idle_episode"])
+    episode["episode_id"] = str(uuid4())
+    episode["entered_at"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=16)
+    ).isoformat()
+    revision = source["workspace_idle_revision"] + 1
+    await db.execute(
+        "UPDATE threads SET workspace_idle_revision=$2,workspace_idle_episode=$3::jsonb WHERE id=$1",
+        thread_id,
+        revision,
+        json.dumps(episode),
+    )
+    user = {"id": str(uuid4()), "is_approved": True}
+    entered, drain = asyncio.Event(), asyncio.Event()
+
+    async def startup(*args, **kwargs):
+        entered.set()
+        await drain.wait()
+        return SimpleNamespace(
+            workspace_generation=str(kwargs["expected_generation"]),
+            vm_uid=str(kwargs["expected_vm_uid"]),
+        )
+
+    deps = ThreadFilesDependencies(
+        store=db,
+        container_provisioner=object(),
+        vm_provisioner=object(),
+        thread_workspace_backend=lambda *_: "vm",
+        require_stateless_workspace=lambda *_: "vm",
+        require_thread_owner=AsyncMock(
+            return_value=(user, await db.get_thread(str(thread_id)))
+        ),
+        vm_ide_transport=SimpleNamespace(
+            start_and_probe=AsyncMock(side_effect=startup)
+        ),
+    )
+    lease_id = None
+    if existing_lease:
+        lease = await VMIdleAccessStore(db).request(
+            owner_kind="thread",
+            owner_id=str(thread_id),
+            kind="ide",
+            user_id=user["id"],
+        )
+        lease_id = str(lease["id"])
+    task = asyncio.create_task(
+        start_thread_ide_session(
+            str(thread_id),
+            SimpleNamespace(),
+            lease_id=lease_id,
+            dependencies=deps,
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await db.execute(
+            "UPDATE vm_idle_access_leases SET acquired_at=clock_timestamp()-interval '10 minutes', "
+            "expires_at=clock_timestamp()-interval '1 second' "
+            "WHERE owner_id=$1 AND claimed_by NOT LIKE '%:operation:%'",
+            thread_id,
+        )
+        operation = await VMIdleLifecycleStore(db).admit_thread_release(
+            str(thread_id),
+            episode_id=episode["episode_id"],
+            revision=revision,
+            identity=identity,
+            turn_quiescent=True,
+        )
+        assert operation is None, "Thread IDE startup is still running"
+    finally:
+        drain.set()
+        await asyncio.wait_for(task, 3)
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by LIKE '%:operation:%' AND closed_at IS NULL)",
+        thread_id,
+    )
+    assert (
+        await VMIdleLifecycleStore(db).admit_thread_release(
+            str(thread_id),
+            episode_id=episode["episode_id"],
+            revision=revision,
+            identity=identity,
+            turn_quiescent=True,
+        )
+        is not None
+    )
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_start_refuses_guest_io_if_operation_admission_loses_tab(
+    db, monkeypatch
+):
+    from fastapi import HTTPException
+    from orchestrator.routers.thread_files import (
+        ThreadFilesDependencies,
+        start_thread_ide_session,
+    )
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    thread_id, _, _ = await ready_pinned_thread(db, monkeypatch)
+    user = {"id": str(uuid4()), "is_approved": True}
+    original = VMIdleAccessStore.begin_ide_operation
+
+    async def lose_tab(self, tab_lease_id, **kwargs):
+        assert await self.close_for_user(
+            tab_lease_id,
+            owner_kind="thread",
+            owner_id=str(thread_id),
+            kind="ide",
+            user_id=user["id"],
+        )
+        return await original(self, tab_lease_id, **kwargs)
+
+    monkeypatch.setattr(VMIdleAccessStore, "begin_ide_operation", lose_tab)
+    transport = SimpleNamespace(start_and_probe=AsyncMock())
+    deps = ThreadFilesDependencies(
+        store=db,
+        container_provisioner=object(),
+        vm_provisioner=object(),
+        thread_workspace_backend=lambda *_: "vm",
+        require_stateless_workspace=lambda *_: "vm",
+        require_thread_owner=AsyncMock(
+            return_value=(user, await db.get_thread(str(thread_id)))
+        ),
+        vm_ide_transport=transport,
+    )
+    with pytest.raises(HTTPException) as refused:
+        await start_thread_ide_session(
+            str(thread_id), SimpleNamespace(), dependencies=deps
+        )
+    assert refused.value.status_code == 409
+    assert refused.value.detail == {"code": "ide_operation_unavailable"}
+    transport.start_and_probe.assert_not_awaited()
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1",
+            thread_id,
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_that_is_still_starting_keeps_its_open_tab(db, monkeypatch):
+    from orchestrator.routers.thread_files import (
+        ThreadFilesDependencies,
+        start_thread_ide_session,
+    )
+    from orchestrator.services.vm_ide_transport import VMIDEUnavailable
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    thread_id, _, _ = await ready_pinned_thread(db, monkeypatch)
+    user = {"id": str(uuid4()), "is_approved": True}
+    deps = ThreadFilesDependencies(
+        store=db,
+        container_provisioner=object(),
+        vm_provisioner=object(),
+        thread_workspace_backend=lambda *_: "vm",
+        require_stateless_workspace=lambda *_: "vm",
+        require_thread_owner=AsyncMock(
+            return_value=(user, await db.get_thread(str(thread_id)))
+        ),
+        vm_ide_transport=SimpleNamespace(
+            start_and_probe=AsyncMock(
+                side_effect=VMIDEUnavailable("ide_service_starting")
+            )
+        ),
+    )
+    answer = await start_thread_ide_session(
+        str(thread_id), SimpleNamespace(), dependencies=deps
+    )
+    tab = await db.fetchrow(
+        "SELECT id,closed_at FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by NOT LIKE '%:operation:%'",
+        thread_id,
+    )
+    assert answer == {
+        "status": "restoring",
+        "code_server_url": None,
+        "access_lease_id": str(tab["id"]),
+    }
+    assert tab["closed_at"] is None

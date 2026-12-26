@@ -42,6 +42,8 @@ PATHS = (
     "/api/jobs/{job_id}/evidence",
     "/api/jobs/{job_id}/completion-report",
     "/api/jobs/{job_id}/evidence/{evidence_id}",
+    "/api/jobs/{job_id}/result",
+    "/api/jobs/{job_id}/result/items/{item_id}/content",
     "/api/jobs/{job_id}/subjobs",
     "/api/jobs/{job_id}/subagents",
     "/api/persistent/threads/{thread_id}/subagents",
@@ -67,7 +69,7 @@ def inspection_wire(tmp_path):
 
 
 def _inspection_wire(tmp_path):
-    from orchestrator.services import job_evidence
+    from orchestrator.services import job_evidence, job_result
 
     tmp_path.mkdir(exist_ok=True)
     wire = SimpleNamespace(
@@ -186,6 +188,7 @@ def _inspection_wire(tmp_path):
                 forge=wire.forge,
                 resolve_job_repo=wire.resolve_repo,
                 evidence=wire.evidence,
+                results=job_result,
             ),
             require_job_access=wire.guards.job_access,
         ),
@@ -221,6 +224,8 @@ async def get(wire, path, **kwargs):
         "evidence",
         "completion-report",
         "evidence/opaque",
+        "result",
+        "result/items/opaque/content",
         "subjobs",
         "subagents",
         "audit",
@@ -565,6 +570,14 @@ async def test_progress_preserves_extensions_and_honest_terminal_liveness(
         # Presence alone holds, whatever the value's shape.
         ({"_operator_pause_hold": True}, "unknown"),
         ({"_worker_execution_hold": {}}, "worker_execution_outcome_unknown"),
+        # A person's earlier pause does not hide it: a Resume is refused.
+        (
+            {
+                "_operator_pause_hold": {"source": "public_pause", "hold_id": "h"},
+                "_worker_execution_hold": {},
+            },
+            "worker_execution_outcome_unknown",
+        ),
         ('{"_operator_pause_hold": {"source": "operator"}}', "operator"),
         ({"queued_feedback": "x"}, None),
         (None, None),
@@ -575,10 +588,78 @@ async def test_progress_says_when_a_job_waits_for_an_explicit_resume(
 ):
     """A paused job without a hold is picked up again by the dispatcher, so
     only this field tells "waiting for a person" from "waiting for capacity"."""
-    inspection_wire.job["context"] = context
+    inspection_wire.job.update(status="paused", context=context)
     response = await get(inspection_wire, f"{JOB_PATH}/progress")
     assert response.status_code == 200, response.text
     assert response.json()["held_by"] == held_by
+    assert response.json()["held_by_job_id"] is None
+    # A cancel leaves the hold in the row, and nothing is held any more.
+    for status in ("created", "processing", "cancelled"):
+        inspection_wire.job["status"] = status
+        response = await get(inspection_wire, f"{JOB_PATH}/progress")
+        assert response.json()["held_by"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context", "held_by", "held_by_job_id"),
+    [
+        # ``held_by`` stays empty: an installed ``srw`` takes any value of it for
+        # "a person has to resume this job", and a Resume is not what it waits for.
+        ({}, None, PROJECT),
+        # A Resume lifts the job's own hold first.
+        ({"_operator_pause_hold": {"source": "public_pause"}}, "public_pause", None),
+    ],
+)
+async def test_progress_names_the_stopped_job_above_a_job(
+    inspection_wire, context, held_by, held_by_job_id
+):
+    inspection_wire.job.update(
+        status="paused", context=context, _stopped_ancestor_id=UUID(PROJECT)
+    )
+    payload = (await get(inspection_wire, f"{JOB_PATH}/progress")).json()
+    assert (payload["held_by"], payload["held_by_job_id"]) == (held_by, held_by_job_id)
+
+
+@pytest.mark.asyncio
+async def test_progress_says_that_the_report_of_a_job_is_parked(tmp_path):
+    """Only an administrator moves it on; a Resume is refused, whatever else holds."""
+    from dataclasses import replace
+
+    wire = _inspection_wire(tmp_path)
+    wire.job.update(
+        status="paused",
+        context={"_operator_pause_hold": {"source": "public_pause"}},
+        _stopped_ancestor_id=UUID(PROJECT),
+    )
+    wire.db.parked_completion_commands_for_jobs = AsyncMock(
+        return_value={JOB: {"command_id": THREAD, "attempts": 5, "error_code": None}}
+    )
+    dependencies = job_inspection.JobInspectionDependencies(
+        store=wire.db,
+        audit_reader=wire.audit,
+        user_visible_project_ids=AsyncMock(),
+        mcp_scope_project_id=Mock(),
+        active_job_statuses=(),
+        completion_commands_enabled=True,
+    )
+    for enabled, held_by in (
+        (True, "completion_report_parked"),
+        (False, "public_pause"),
+    ):
+        payload = await job_inspection.get_job_progress(
+            job_id=JOB,
+            authorized_job=copy.deepcopy(wire.job),
+            dependencies=replace(dependencies, completion_commands_enabled=enabled),
+        )
+        assert (payload["held_by"], payload["held_by_job_id"]) == (held_by, None)
+    # As in the job list: only a paused job is held by it.
+    payload = await job_inspection.get_job_progress(
+        job_id=JOB,
+        authorized_job={**wire.job, "status": "processing"},
+        dependencies=dependencies,
+    )
+    assert payload["held_by"] is None
 
 
 @pytest.mark.asyncio
@@ -626,6 +707,78 @@ async def test_both_rosters_publish_one_sanitized_spawn_shape(inspection_wire, a
     assert child["recovery_kind"] == "settled"
     assert "metadata" not in child
     assert "synthetic-secret" not in job.text
+
+
+@pytest.mark.asyncio
+async def test_the_error_of_a_subagent_carries_no_credential(inspection_wire):
+    """The panel lists the subagents of a job and of a session with their errors."""
+    row = {
+        "id": UUID(THREAD),
+        "parent_job_id": UUID(JOB),
+        "status": "ended",
+        "subagent_status": "error",
+        "subagent_error": "401: Incorrect API key provided: Zq81mRt5vKw0. Check it.",
+        "created_at": STAMP,
+    }
+    db = inspection_wire.db
+    for rows in (db.list_subagent_threads, db.list_session_subagent_threads):
+        rows.side_effect = None
+        rows.return_value = [row, {**row, "subagent_error": None}]
+
+    for path in (
+        f"{JOB_PATH}/subagents",
+        f"/api/persistent/threads/{THREAD}/subagents",
+    ):
+        response = await get(inspection_wire, path)
+        assert response.status_code == 200, response.text
+        assert [child["error"] for child in response.json()["subagents"]] == [
+            "401: Incorrect API key provided: [REDACTED] Check it.",
+            None,
+        ]
+
+
+@pytest.mark.asyncio
+async def test_the_error_of_a_subjob_carries_no_credential(inspection_wire):
+    """The panel lists the subjobs with their errors."""
+    raw = "clone of https://oauth2:9f86d081884c7d659a2feaa0c55ad015@git.local/r failed"
+    child = {
+        "id": UUID(THREAD),
+        "parent_job_id": UUID(JOB),
+        "depth": 0,
+        "description": "Research",
+        "status": "failed",
+        "config_name": "scholar",
+        "origin": "subjob",
+        "error_message": raw,
+        "created_at": STAMP,
+        "completed_at": STAMP,
+        "updated_at": STAMP,
+    }
+    inspection_wire.db.get_job_subjob_roster.side_effect = None
+    inspection_wire.db.get_job_subjob_roster.return_value = [
+        child,
+        {**child, "error_message": None},
+    ]
+
+    response = await get(inspection_wire, f"{JOB_PATH}/subjobs")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    stamp = body["subjobs"][0]["created_at"]
+    shown = {
+        **child,
+        "id": THREAD,
+        "parent_job_id": JOB,
+        "error_message": "clone of https://[REDACTED]@git.local/r failed",
+        "created_at": stamp,
+        "completed_at": stamp,
+        "updated_at": stamp,
+    }
+    assert body == {
+        "job_id": JOB,
+        "count": 2,
+        "subjobs": [shown, {**shown, "error_message": None}],
+    }
 
 
 @pytest.mark.asyncio

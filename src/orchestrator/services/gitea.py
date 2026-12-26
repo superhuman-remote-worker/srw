@@ -32,6 +32,16 @@ from shared.runtime.services.forge import FilesCommit
 
 logger = logging.getLogger(__name__)
 
+#: How long somebody who deletes a job waits for Git to say anything.
+_ANSWER_SECONDS = 5.0
+#: What :meth:`GiteaClient.cannot_delete_repo` says.
+GIT_IS_AWAY = "away"
+GIT_REFUSES = "refuses"
+
+#: For a copy that holds one file at a time and passes the bytes straight on,
+#: where a smaller bound would leave a deliverable behind.
+MAX_FILE_COPY_BYTES = 128 * 1024 * 1024
+
 
 class GiteaPathError(ValueError):
     """A caller-shaped repository path, git ref, or name refused at the sink.
@@ -136,9 +146,10 @@ def repository_owner_name() -> str:
     return os.environ.get("GITEA_ADMIN_USER", "srw")
 
 
-#: The largest file read into the orchestrator's memory in one piece, and the
-#: most file content one commit is built from. The process has 2 GiB for
-#: everything it does, and a read or a commit holds several copies.
+#: The largest file read into the orchestrator's memory in one piece unless its
+#: caller asks for more, and the most file content one commit is built from. The
+#: process has 2 GiB for everything it does, and a read or a commit holds several
+#: copies. Above it the read fails, which every caller reports.
 MAX_FILE_READ_BYTES = 100 * 1024 * 1024
 
 _SCP_REMOTE_RE = re.compile(
@@ -647,6 +658,52 @@ class GiteaClient:
         except (TypeError, ValueError):
             pass
         return "conflict"
+
+    async def cannot_delete_repo(
+        self, name: str, *, intent_marker: str | None = None
+    ) -> str | None:
+        """What a delete of this repository would fail on now. It only asks.
+
+        None: nothing, also when there is no such repository. ``GIT_IS_AWAY``: nobody
+        answers in time, or Git has an error of its own. ``GIT_REFUSES``: that does not
+        pass by itself, an administrator has to do something. The log says what it is.
+
+        ``intent_marker``: the one that :meth:`delete_repo` would be called with.
+        """
+        if not self._url or not self._password:
+            logger.warning("Git is not set up, so repository %s stays", name)
+            return GIT_REFUSES
+        try:
+            async with asyncio.timeout(_ANSWER_SECONDS):
+                ready = self._initialized or await self.ensure_initialized()
+                url = self._repo_api_url(name)
+                status = (await self._get_client().get(url)).status_code
+                changed = (
+                    status == 200
+                    and intent_marker is not None
+                    and await self.repository_creation_intent_status(
+                        name, intent_marker=intent_marker
+                    )
+                    == "conflict"
+                )
+        except (TimeoutError, httpx.HTTPError) as exc:
+            logger.warning(
+                "Git did not answer for repository %s: %s", name, type(exc).__name__
+            )
+            return GIT_IS_AWAY
+        if changed:
+            logger.warning(
+                "Repository %s cannot be deleted: its description in Git is not the "
+                "one that SRW gave it",
+                name,
+            )
+            return GIT_REFUSES
+        if status in (200, 404) and ready:
+            return None
+        logger.warning("Git answered %s for repository %s", status, name)
+        # A redirect: the repository has another name or owner now.
+        refused = status in (401, 403) or 300 <= status < 400
+        return GIT_REFUSES if refused else GIT_IS_AWAY
 
     async def create_repo(self, name: str, *, intent_marker: str) -> Optional[str]:
         """Create or exactly re-adopt one durable creation intent.
@@ -1553,6 +1610,7 @@ class GiteaClient:
         data: dict[str, Any],
         *,
         redact_coordinates: bool = False,
+        max_bytes: int | None = None,
     ) -> bytes | None:
         """The bytes of a file the contents route described in ``data``.
 
@@ -1572,12 +1630,13 @@ class GiteaClient:
             if redact_coordinates
             else f"{file_path} from {repo_name}"
         )
-        if size > MAX_FILE_READ_BYTES:
+        limit = MAX_FILE_READ_BYTES if max_bytes is None else max_bytes
+        if size > limit:
             logger.warning(
                 "Did not read %s: %d bytes, more than the limit of %d",
                 name,
                 size,
-                MAX_FILE_READ_BYTES,
+                limit,
             )
             return None
         resp = await self._get_client().get(
@@ -1642,6 +1701,7 @@ class GiteaClient:
         ref: str | None = None,
         *,
         redact_coordinates: bool = False,
+        max_bytes: int | None = None,
     ) -> bytes | None:
         """Read raw file content as bytes from a repository.
 
@@ -1651,8 +1711,8 @@ class GiteaClient:
 
         Returns:
             File bytes, or ``None`` if not found, failed, or larger than
-            ``MAX_FILE_READ_BYTES``. ``b""`` is an empty file, never a file
-            that could not be read.
+            ``max_bytes`` (``MAX_FILE_READ_BYTES`` unless the caller says more).
+            ``b""`` is an empty file, never a file that could not be read.
         """
         if not self._initialized:
             return None
@@ -1683,6 +1743,7 @@ class GiteaClient:
                 ref,
                 resp.json(),
                 redact_coordinates=redact_coordinates,
+                max_bytes=max_bytes,
             )
         except Exception as e:
             if redact_coordinates:
@@ -2124,11 +2185,12 @@ class GiteaClient:
                 logger.warning(f"Failed to read branch '{branch}' on {repo_name}: {e}")
             return None
 
-    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, str]] | None:
+    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, Any]] | None:
         """Recursive tree listing at a specific ref.
 
         Returns one entry per blob/tree under the ref's root, each as
-        ``{path, type, sha}``. Used by Mode A diff capture as a
+        ``{path, mode, type, size, sha}`` (``size`` in bytes, for blobs).
+        Used by Mode A diff capture as a
         replacement for Gitea 1.22's ``compare/{base}...{head}.diff``
         which returns 404 ``BaseNotExist`` for raw SHAs (only branches
         and tags work there, per gitea#19797 et al.). Tree comparison
@@ -2141,7 +2203,7 @@ class GiteaClient:
             ref: Commit SHA, branch, or tag
 
         Returns:
-            List of ``{path, type, sha}`` for every descendant, or
+            List of ``{path, mode, type, size, sha}`` for every descendant, or
             ``None`` on failure. Trees and blobs are both included;
             callers typically filter ``type == 'blob'``.
         """
@@ -2149,7 +2211,7 @@ class GiteaClient:
             return None
         client = self._get_client()
         url = self._repo_api_url(repo_name, "git", "trees", encode_repo_ref(ref))
-        out: list[dict[str, str]] = []
+        out: list[dict[str, Any]] = []
         page = 1
         per_page = 1000
         try:

@@ -44,6 +44,26 @@ def initial_vm_creation_retirement_source(context):
     return source
 
 
+#: In the record of a VM that is being made: the record of the last VM before
+#: it, whose own fields it clears. Once the creation is proven to have failed,
+#: this record is put back (``vm_thread_legacy_absence``).
+REPLACED_VM_KEY = "replaced_vm"
+
+#: A creation reserves the disk that it takes over or makes anew, until its VM
+#: is there. After a creation that failed nobody ends that, and it would refuse
+#: every later creation and clean-up.
+CREATION_SOURCES = frozenset(
+    {"controller_rootdisk_adopt", "controller_failed_dv_recreate"}
+)
+
+#: How a creation that is proven to have failed gives up the disk it reserved.
+#: The VM controller then drops its own note of the reservation.
+RESERVATION_ABANDONED = "abandoned"
+
+#: The answer to the VM controller for a reservation that the database does not
+#: have: it was restored, and the note of the controller is younger.
+RESERVATION_UNKNOWN = "cleanup_reservation_unknown"
+
 # Any of these names a VM, a retained disk or a durable creation source, so a
 # marker carrying one is never the bare legacy leftover recognized below.
 _LEGACY_FAILED_VM_AUTHORITY_FIELDS = (
@@ -61,6 +81,77 @@ _LEGACY_FAILED_VM_AUTHORITY_FIELDS = (
     "_canvas_workspace_generation",
 )
 
+#: Without any of these a record names neither a VM nor a creation.
+VM_AUTHORITY_FIELDS = (
+    "provision_generation",
+    "vm_name",
+    *_LEGACY_FAILED_VM_AUTHORITY_FIELDS,
+)
+
+#: A creation that nobody finished, if its record names no VM. Without a status
+#: it was begun; ``provisioning`` is written just before the request is sent, and
+#: ``ssh_unreachable`` when the controller then knows no VM. All three also stand
+#: for one that still goes on: whoever decides on them waits first.
+UNFINISHED_CREATION = frozenset({None, "provisioning", "ssh_unreachable"})
+
+
+def failed_vm_generation(vm) -> str | None:
+    """Return the generation of a VM creation that failed without a trace.
+
+    ``legacy_failed_vm_generation`` says how such a marker comes about. This one
+    also knows a creation that failed for a Session with an earlier VM, whose
+    disk was kept, and one that was never finished (``UNFINISHED_CREATION``). A
+    record at rest (``deleted``, and its disk kept) is not one: the next VM starts
+    on that disk.
+    """
+    if not isinstance(vm, Mapping) or vm.get("status") not in UNFINISHED_CREATION | {
+        "failed",
+        "deleted",
+        "retiring_process_zero",
+    }:
+        return None
+    if (
+        vm.get("identity_authenticated") is True
+        or any(
+            vm.get(field) is not None for field in _LEGACY_FAILED_VM_AUTHORITY_FIELDS
+        )
+        or (
+            vm.get("status") == "deleted"
+            and vm.get("rootdisk") == "kept"
+            and vm.get(REPLACED_VM_KEY) is None
+        )
+    ):
+        return None
+    generation = vm.get("provision_generation")
+    try:
+        canonical = str(UUID(str(generation)))
+    except (TypeError, ValueError):
+        return None
+    return canonical if canonical == generation else None
+
+
+def vm_was_only_wanted(vm) -> bool:
+    """Whether this record says that a VM is to be made, and none was ever begun.
+
+    So it is after an upgrade from a container, until the dispatcher asks for the
+    VM; ``failed`` when it gave up before that. There is nothing to stop, and
+    PostgreSQL never lets such a record go. ``ONLY_WANTED_VM_SQL`` is the same.
+    """
+    return (
+        isinstance(vm, Mapping)
+        and vm.get("requested") is True
+        and vm.get("status") in (None, "failed")
+        and not any(key in vm for key in VM_AUTHORITY_FIELDS)
+    )
+
+
+#: ``vm_was_only_wanted`` for the ``context`` of a Job.
+ONLY_WANTED_VM_SQL = (
+    "(context #> '{vm,requested}'='true'::jsonb "
+    "AND COALESCE(context #>> '{vm,status}','failed')='failed' "
+    f"AND NOT context->'vm' ?| ARRAY[{','.join(map(repr, VM_AUTHORITY_FIELDS))}])"
+)
+
 
 def legacy_failed_vm_generation(vm) -> str | None:
     """Return the generation of a VM marker the legacy create path left behind.
@@ -72,23 +163,36 @@ def legacy_failed_vm_generation(vm) -> str | None:
     Retirement cannot settle such a marker, so it must first be proven to have
     nothing behind it; that proof first claims the generation
     (``retiring_process_zero``). Recognizing the shape grants nothing itself.
+    A marker that names an earlier VM or a kept disk is not such a leftover.
     """
-    if not isinstance(vm, Mapping) or vm.get("status") not in {
-        "failed",
-        "deleted",
-        "retiring_process_zero",
-    }:
+    if not isinstance(vm, Mapping) or (
+        vm.get("rootdisk") == "kept" or vm.get(REPLACED_VM_KEY) is not None
+    ):
         return None
-    if vm.get("identity_authenticated") is True or vm.get("rootdisk") == "kept":
-        return None
-    if any(vm.get(field) is not None for field in _LEGACY_FAILED_VM_AUTHORITY_FIELDS):
-        return None
-    generation = vm.get("provision_generation")
+    return failed_vm_generation(vm)
+
+
+def disk_without_a_vm(vm) -> bool:
+    """Whether this record says that there is a disk, and no VM.
+
+    So it is once a creation is proven to have failed, if its record names no VM
+    before it: an older version wrote it, or nobody knows whose the disk is. The
+    disk is the only thing left that an End keeps and a Delete takes.
+    """
+    if (
+        not isinstance(vm, Mapping)
+        or (vm.get("status"), vm.get("rootdisk")) != ("deleted", "kept")
+        or vm.get("vm_uid") is not None
+        or vm.get("identity_authenticated") is True
+        or vm.get("creation_request_id") is not None
+    ):
+        return False
     try:
-        canonical = str(UUID(str(generation)))
-    except (TypeError, ValueError):
-        return None
-    return canonical if canonical == generation else None
+        UUID(str(vm.get("provision_generation")))
+        UUID(str(vm.get("rootdisk_pvc_uid")))
+    except ValueError:
+        return False
+    return True
 
 
 def pre_registration_vm_agent_zero_source(context):

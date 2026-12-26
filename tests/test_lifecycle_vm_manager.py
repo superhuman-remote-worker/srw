@@ -73,6 +73,8 @@ def _make_manager(
         )
     )
     provisioner.revalidate_vm_teardown_identity = AsyncMock(return_value="matched")
+    provisioner.vm_takes_its_disk = AsyncMock(return_value=False)
+    provisioner.rootdisk_went_with_vm = AsyncMock(return_value=False)
     provisioner.delete_vm_captured = AsyncMock(
         return_value=VMTeardownResult("completed", True)
     )
@@ -441,6 +443,19 @@ class TestListInstances:
         assert ids == ["j-ready"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("identified", [False, True])
+    async def test_skips_a_vm_that_was_never_made(self, identified):
+        # It is being proven gone (vm_thread_legacy_absence): there is no VM.
+        vm = {
+            "status": "retiring_process_zero",
+            "provision_generation": "7c1f4b1e-5f39-4a0c-9d5c-0d6d3c1f6a11",
+            "vm_uid": "a VM" if identified else None,
+        }
+        jobs = [{"id": "j-never", "status": "failed", "context": {"vm": vm}}]
+        mgr, *_ = _make_manager(job_rows=jobs)
+        assert len(await mgr.list_instances()) == identified
+
+    @pytest.mark.asyncio
     async def test_skips_failed_provisioning_vm(self):
         # 'failed' is a provisioning failure the dispatcher parks (does NOT
         # hot-retry). It must not surface to the reconciler, else is_healthy=False
@@ -670,9 +685,10 @@ class TestStatelessVMLifecycleRefusal:
         provisioner.release_vm_captured.assert_awaited_once_with(
             "thread-stateless",
             provisioner.capture_vm_teardown_identity.return_value,
-            purge_disk=True,
+            purge_disk=False,
             entity_type="thread",
             capture_snapshot=False,
+            record_deleted_status=False,
         )
 
     @pytest.mark.asyncio
@@ -686,7 +702,8 @@ class TestStatelessVMLifecycleRefusal:
         report = await InstanceLifecycleReconciler([mgr]).tick()
 
         assert report["vm"]["reaped"] == 1
-        snapshot.capture_vm_snapshot.assert_awaited_once()
+        # Nobody ever claimed it, so its disk holds nothing to save.
+        snapshot.capture_vm_snapshot.assert_not_awaited()
         provisioner.release_vm_captured.assert_awaited_once_with(
             "job-stateless",
             provisioner.capture_vm_teardown_identity.return_value,
@@ -1075,8 +1092,13 @@ class TestDelete:
     @pytest.mark.asyncio
     async def test_job_vm_uses_exact_retirement_release(self):
         mgr, provisioner, *_ = _make_manager()
-        inst = Instance(kind="vm", id="x", bound_to="job-1", metadata={"scope": "job"})
-        await mgr.delete(inst, grace_s=0)
+        inst = Instance(
+            kind="vm",
+            id="x",
+            bound_to="job-1",
+            metadata={"scope": "job", "job_status": "completed"},
+        )
+        assert await mgr.delete(inst, grace_s=0) is True
         provisioner.capture_vm_teardown_identity.assert_awaited_once_with(
             "job-1", entity_type="job"
         )
@@ -1090,24 +1112,53 @@ class TestDelete:
 
     @pytest.mark.asyncio
     async def test_thread_vm_uses_exact_retirement_release(self):
+        """The VM of an ended Session goes. Its disk stays for a Resume."""
         mgr, provisioner, *_ = _make_manager()
         inst = Instance(
             kind="vm",
             id="x",
             bound_to="thread-1",
-            metadata={"scope": "thread"},
+            metadata={"scope": "thread", "thread_status": "ended"},
         )
-        await mgr.delete(inst, grace_s=0)
+        assert await mgr.delete(inst, grace_s=0) is True
         provisioner.capture_vm_teardown_identity.assert_awaited_once_with(
             "thread-1", entity_type="thread"
         )
         provisioner.release_vm_captured.assert_awaited_once_with(
             "thread-1",
             provisioner.capture_vm_teardown_identity.return_value,
-            purge_disk=True,
+            purge_disk=False,
             entity_type="thread",
             capture_snapshot=False,
+            record_deleted_status=False,
         )
+
+    @pytest.mark.asyncio
+    async def test_owner_that_has_not_ended_keeps_its_disk(self):
+        """Also when the status is unknown: only an ended owner is purged."""
+        for metadata in (
+            {"scope": "job", "job_status": "waiting_for_reply"},
+            {"scope": "job"},
+        ):
+            mgr, provisioner, *_ = _make_manager()
+            inst = Instance(kind="vm", id="x", bound_to="job-1", metadata=metadata)
+            assert await mgr.delete(inst, grace_s=0) is True
+            kwargs = provisioner.release_vm_captured.await_args.kwargs
+            assert kwargs["purge_disk"] is False
+            assert kwargs["record_deleted_status"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["delete", "give_up"])
+    async def test_refused_delete_says_so(self, action):
+        store = MagicMock()
+        store.acquire_cleanup_permit = AsyncMock(
+            return_value=CleanupPermit(allowed=False, reason="job_not_reapable")
+        )
+        mgr, provisioner, _, _, db = _make_manager(workspace_recovery_store=store)
+        inst = Instance(kind="vm", id="x", bound_to="job-1", metadata={"scope": "job"})
+        assert await getattr(mgr, action)(inst, grace_s=0) is False
+        provisioner.release_vm_captured.assert_not_awaited()
+        db.merge_vm_context_if_provision_generation.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_drain_dispatches_through_delete(self):
@@ -1531,15 +1582,35 @@ class TestIsDirty:
         assert await mgr.is_dirty(inst) is False
 
     @pytest.mark.asyncio
-    async def test_terminal_job_with_snapshot_is_clean(self):
+    @pytest.mark.parametrize(
+        ("decision", "saved", "reachable", "dirty"),
+        [
+            ("purge", True, False, False),
+            ("purge", False, True, False),
+            # Nothing to save, but only give_up frees a VM that does not answer.
+            ("purge", False, False, True),
+            ("save", False, True, True),
+            (None, None, True, True),
+        ],
+    )
+    async def test_ended_job_is_clean_when_its_disk_may_go(
+        self, decision, saved, reachable, dirty
+    ):
         mgr, *_ = _make_manager()
+        mgr._tcp_probe = AsyncMock(return_value=reachable)
         inst = Instance(
             kind="vm",
             id="x",
             bound_to="j1",
-            metadata={"job_status": "completed", "snapshot_status": "available"},
+            metadata={
+                "scope": "job",
+                "job_status": "completed",
+                "ssh_host": "10.0.0.5",
+                "disk_decision": decision,
+                "disk_saved": saved,
+            },
         )
-        assert await mgr.is_dirty(inst) is False
+        assert await mgr.is_dirty(inst) is dirty
 
     @pytest.mark.asyncio
     async def test_job_without_snapshot_is_dirty(self):
@@ -1603,7 +1674,15 @@ class TestAttemptCounter:
             metadata={"scope": "job", "snapshot_attempts": 2},
         )
         await mgr.record_attempt(inst)
-        db.merge_vm_context.assert_awaited_once_with("j1", {"snapshot_attempts": 3})
+        # What the tries after an earlier end left goes with it.
+        db.merge_vm_context.assert_awaited_once_with(
+            "j1",
+            {
+                "snapshot_attempts": 3,
+                "snapshot_attempts_claim": None,
+                "save_retry_at": None,
+            },
+        )
 
     @pytest.mark.asyncio
     async def test_record_attempt_increments_thread_vm_context(self):
@@ -1652,6 +1731,8 @@ class TestGiveUp:
             purge_disk=False,
             entity_type="job",
             capture_snapshot=False,
+            record_deleted_status=False,
+            stop_without_guest=True,
         )
 
     @pytest.mark.asyncio
@@ -1665,6 +1746,8 @@ class TestGiveUp:
             purge_disk=False,
             entity_type="thread",
             capture_snapshot=False,
+            record_deleted_status=False,
+            stop_without_guest=True,
         )
 
     @pytest.mark.asyncio
@@ -1672,19 +1755,42 @@ class TestGiveUp:
         """The GC sweep finds kept disks by this key, so a give_up that forgets
         to write it leaks 20 Gi until the controller's age backstop fires."""
         mgr, _, _, _, db = _make_manager()
-        db.merge_vm_context = AsyncMock(return_value=True)
         inst = Instance(kind="vm", id="x", bound_to="j1", metadata={"scope": "job"})
-        await mgr.give_up(inst, grace_s=0)
-        db.merge_vm_context.assert_awaited_with("j1", {"rootdisk": "kept"})
+        assert await mgr.give_up(inst, grace_s=0) is True
+        db.merge_vm_context_if_provision_generation.assert_awaited_once_with(
+            "j1",
+            "00000000-0000-4000-8000-000000000001",
+            {
+                "status": "deleted",
+                "rootdisk": "kept",
+                "rootdisk_pvc_uid": "rootdisk-uid-1",
+            },
+        )
 
     @pytest.mark.asyncio
-    async def test_drain_still_purges(self):
+    async def test_give_up_records_nothing_before_the_vm_is_gone(self):
+        mgr, provisioner, _, _, db = _make_manager()
+        provisioner.release_vm_captured.return_value = VMTeardownResult(
+            "retry_pending", False
+        )
+        inst = Instance(kind="vm", id="x", bound_to="j1", metadata={"scope": "job"})
+        assert await mgr.give_up(inst, grace_s=0) is False
+        db.merge_vm_context_if_provision_generation.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_drain_still_purges_for_an_ended_owner(self):
         """Version drift wants a fresh image anyway — keeping the old disk
         would defeat the drain."""
         mgr, provisioner, *_ = _make_manager()
-        inst = Instance(kind="vm", id="x", bound_to="j1", metadata={"scope": "job"})
+        inst = Instance(
+            kind="vm",
+            id="x",
+            bound_to="j1",
+            metadata={"scope": "job", "job_status": "completed"},
+        )
         await mgr.drain(inst, grace_s=0)
-        provisioner.release_vm_captured.assert_awaited_once()
+        kwargs = provisioner.release_vm_captured.await_args.kwargs
+        assert kwargs["purge_disk"] is True
 
 
 class TestSnapshotResetsAttempts:
@@ -1777,6 +1883,8 @@ class TestChurnRegression:
             purge_disk=False,
             entity_type="job",
             capture_snapshot=False,
+            record_deleted_status=False,
+            stop_without_guest=True,
         )
         assert report["vm"]["reap_forced"] == 1
 
@@ -1800,6 +1908,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -1849,6 +1958,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -1901,6 +2011,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -1950,6 +2061,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         parent = CleanupPermit(allowed=True, admission_id=uuid4())
         store.resume_open_lifecycle_vm_delete = AsyncMock(return_value=parent)
         mgr, provisioner, _, _, _ = _make_manager(workspace_recovery_store=store)
@@ -2018,6 +2130,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -2066,6 +2179,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -2105,6 +2219,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         original = CleanupPermit(allowed=True, admission_id=uuid4())
         store.resume_open_lifecycle_vm_delete = AsyncMock(return_value=original)
         mgr, provisioner, _, _, _ = _make_manager(workspace_recovery_store=store)
@@ -2151,6 +2266,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -2467,6 +2583,8 @@ class TestKeptDiskSweep:
         conn = db.acquire.return_value.__aenter__.return_value
         conn.fetch.side_effect = None
         conn.fetch.return_value = [{**job, "vm_context": job["context"]["vm"]}]
+        # Without a store the disk may go, so only the marker holds it.
+        mgr._snapshot = None
 
         assert await mgr.purge_kept_disks() == 0
 
@@ -2514,6 +2632,8 @@ class TestKeptDiskSweep:
         mgr, provisioner, _, _, db = _make_manager(
             job_rows=[job], completion_commands_enabled=True
         )
+        # Without a store nothing can be saved, and the disk goes as before.
+        mgr._snapshot = None
         provisioner.release_vm_captured.return_value = VMTeardownResult(
             "retry_pending", False
         )

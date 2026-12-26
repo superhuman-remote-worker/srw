@@ -47,6 +47,7 @@ from orchestrator.services.workspace_lifecycle import WorkspaceOwner  # noqa: E4
 from orchestrator.services.vm_provisioner import (  # noqa: E402
     VMTeardownIdentity,
     VMTeardownResult,
+    vm_persistent_rootdisk_enabled,
 )
 
 
@@ -86,9 +87,11 @@ def restore_record(monkeypatch):
     """
     writes = SimpleNamespace(
         attempt=AsyncMock(return_value={}),
+        volume=AsyncMock(return_value="first"),
         success=AsyncMock(return_value=None),
     )
     monkeypatch.setattr(suspension_module, "record_restore_attempt", writes.attempt)
+    monkeypatch.setattr(suspension_module, "hold_restore_for_volume", writes.volume)
     monkeypatch.setattr(suspension_module, "record_restore_success", writes.success)
     return writes
 
@@ -783,6 +786,45 @@ class TestRestoreWorkspace:
         complete = svc._container_provisioner.complete_workspace_restore_work
         complete.assert_awaited_once()
         assert complete.await_args.kwargs["success"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_pod_on_a_foreign_volume_is_never_handed_out(self, restore_record):
+        """The last look before the job goes on. The Pod's claim is neither
+        the job's own nor one a person asked for: held, and the Pod given
+        back."""
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        claim, foreign = str(uuid4()), str(uuid4())
+        provisioner.get_settled_workspace_suspension.return_value["pvc_uid"] = claim
+        provisioner.read_volume_claim = AsyncMock(return_value=("present", claim))
+        attested = provisioner.attest_workspace_runtime.return_value
+        provisioner.attest_workspace_runtime.return_value = dataclass_replace(
+            attested, backing_id=f"k8s-pvc:test:{foreign}"
+        )
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.volume.assert_awaited_once_with(
+            svc._db, job_id="some-job-id", error="workspace volume was replaced"
+        )
+        restore_record.attempt.assert_not_awaited()
+        restore_record.success.assert_not_awaited()
+        provisioner.complete_workspace_restore_work.assert_not_awaited()
+        svc._extract_snapshot.assert_not_awaited()
+        prepared = provisioner.prepare_workspace_cleanup_intent.await_args.kwargs
+        assert prepared["target_disposition"] == "suspended"
+
+    @pytest.mark.asyncio
+    async def test_a_job_without_a_volume_needs_the_store(self):
+        svc = make_service(s3_available=False)
+        configure_job_restore(svc)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        svc._container_provisioner.create_workspace.assert_not_awaited()
+        svc._container_provisioner.read_volume_claim.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_restore_pod_creation_fails(self):
@@ -2178,13 +2220,17 @@ class TestRestoreCreation:
             "cut-off-another-pod",
         ],
     )
-    async def test_a_pod_whose_object_is_gone_is_counted_and_not_retired(
+    async def test_a_pod_whose_object_is_gone_is_counted_and_given_back(
         self, restore_record, branch, pod
     ):
-        # No cleanup settles a Pod without its process-zero receipt, which a
-        # vanished object never gives: it is counted, up to the hold.
+        # Nobody was let into the Pod of an unfinished wake, so its absence is
+        # enough. Not while another Pod has its name: counted, up to the hold.
         svc = make_service()
         provisioner = svc._container_provisioner
+        provisioner.prepare_workspace_cleanup_intent.return_value = {
+            "id": CLEANUP_ID,
+            "intent_generation": 4,
+        }
         if branch == "creation-settled":
             configure_job_restore(svc)
             if pod == "404":
@@ -2218,8 +2264,11 @@ class TestRestoreCreation:
             error="workspace pod failed to start",
             max_attempts=ANY,
         )
-        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
-        provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+        if pod is None or pod == "404":
+            assert_b_given_back(provisioner)
+        else:
+            provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+            provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2336,6 +2385,8 @@ class TestRestoreCreation:
     ):
         svc = make_service()
         provisioner = svc._container_provisioner
+        given_up = AsyncMock(return_value={"reconciliation_outcome": "aborted"})
+        provisioner.request_workspace_creation_cancellation = given_up
         if cut == "after-the-created-write":
             current = continued_job("created")
             svc._db.get_job.side_effect = [current, current]
@@ -2360,9 +2411,12 @@ class TestRestoreCreation:
             max_attempts=ANY,
         )
         provisioner.claim_workspace_restore_work.assert_not_awaited()
-        # Put back to sleep at once (no restore work was claimed) only when
-        # the projection names B and B's Pod object is still there.
-        if cut == "after-the-created-write" and pod is not None and pod.terminating:
+        # Put back to sleep at once (no restore work was claimed) when the
+        # projection names B; else B goes with its creation. Neither while
+        # another Pod has B's name.
+        lost = pod is None or pod.terminating
+        assert given_up.await_count == (1 if lost and cut == "after-the-bind" else 0)
+        if lost and cut == "after-the-created-write":
             provisioner.prepare_workspace_cleanup_intent.assert_awaited_once_with(
                 WorkspaceOwner.job("some-job-id"),
                 expected_runtime_incarnation=SUCCESSOR_RUNTIME,
@@ -2708,18 +2762,17 @@ class TestHeldRestoreGivesItsPodBack:
     @pytest.mark.parametrize(
         "pod",
         [
-            None,
             observed_pod(uid=WORKSPACE_RUNTIME),
             ApiException(status=500),
             TimeoutError("read timed out"),
         ],
-        ids=["gone", "another-pod", "api-error", "time-out"],
+        ids=["another-pod", "api-error", "time-out"],
     )
     async def test_a_held_restore_keeps_a_b_it_cannot_observe(
         self, restore_record, pod, caplog
     ):
-        # A cleanup settles only on B's process-zero receipt, which a vanished
-        # object never gives; a read the API could not answer proves nothing.
+        # Another Pod has B's name, or the API could not answer, which proves
+        # nothing.
         caplog.set_level(logging.INFO, logger=suspension_module.__name__)
         svc = make_service()
         configure_job_restore(svc)
@@ -2846,7 +2899,7 @@ class TestHeldRestoreGivesItsPodBack:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "case",
-        ["below-the-limit", "projection-names-a", "nothing-bound", "pod-gone"],
+        ["below-the-limit", "projection-names-a", "nothing-bound", "another-pod"],
     )
     async def test_a_creation_that_gives_no_settled_pod_keeps_it_otherwise(
         self, restore_record, case
@@ -2872,10 +2925,10 @@ class TestHeldRestoreGivesItsPodBack:
             if case == "nothing-bound"
             else open_restore_reservation()
         )
-        if case == "pod-gone":
+        if case == "another-pod":
             provisioner.read_workspace_pod.side_effect = [
                 observed_pod(phase="Pending"),
-                None,
+                observed_pod(uid=WORKSPACE_RUNTIME),
             ]
         else:
             provisioner.read_workspace_pod.return_value = observed_pod(phase="Pending")
@@ -2927,8 +2980,11 @@ class TestRetireHeldRestorePod:
         ],
         ids=["ready", "not-ready", "work-failed", "creation-open"],
     )
-    async def test_the_held_restores_pod_is_given_back(self, status, creation):
+    @pytest.mark.parametrize("gone", [False, True], ids=["there", "gone"])
+    async def test_the_held_restores_pod_is_given_back(self, status, creation, gone):
         svc, provisioner = self._svc(held_job(status), creation=creation)
+        if gone:
+            provisioner.read_workspace_pod.return_value = None
         provisioner.prepare_workspace_cleanup_intent.return_value = {
             "id": CLEANUP_ID,
             "intent_generation": 4,
@@ -2969,7 +3025,6 @@ class TestRetireHeldRestorePod:
             ),
             (held_job(), restore_reservation_of_b(operation_kind="create"), None),
             (held_job(), None, observed_pod(uid=WORKSPACE_RUNTIME)),
-            (held_job(), None, "gone"),
             (held_job(), None, ApiException(status=500)),
         ],
         ids=[
@@ -2983,7 +3038,6 @@ class TestRetireHeldRestorePod:
             "reservation-of-another-pod",
             "not-a-restore",
             "another-pod",
-            "pod-gone",
             "api-error",
         ],
     )
@@ -2991,12 +3045,10 @@ class TestRetireHeldRestorePod:
         svc, provisioner = self._svc(
             job,
             creation=None if creation == {} else creation,
-            pod=pod if pod != "gone" else None,
+            pod=pod,
         )
         if creation == {}:
             provisioner.get_current_workspace_creation_result.return_value = None
-        if pod == "gone":
-            provisioner.read_workspace_pod.return_value = None
 
         assert await svc.retire_held_restore_pod("some-job-id") is False
 
@@ -3770,6 +3822,11 @@ def make_vm_service(*, host="100.64.0.235", port=22):
     vm_prov.capture_vm_teardown_identity = AsyncMock(return_value=identity)
     vm_prov.attest_workspace_runtime = AsyncMock(return_value=attestation)
     vm_prov.revalidate_vm_teardown_identity = AsyncMock(return_value="matched")
+    vm_prov.rootdisk_went_with_vm = AsyncMock(return_value=False)
+    # As the real one answers for a VM made under the setting of now.
+    vm_prov.vm_takes_its_disk = AsyncMock(
+        side_effect=lambda *_: not vm_persistent_rootdisk_enabled()
+    )
 
     async def release_vm_captured(
         owner_id,
@@ -4048,6 +4105,65 @@ class TestThreadTierIsExplicit:
         ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["job", "thread"])
+@pytest.mark.parametrize("says", ["goes", "unknown", "raises", "stays"])
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize("setting", [True, False], ids=["lasting", "not_lasting"])
+async def test_a_suspend_never_takes_the_only_copy_of_the_files(
+    monkeypatch, caplog, owner, says, saved, setting
+):
+    """The setting says nothing about a VM that was made under the other one,
+    whether its disk goes with it or stands alone. The ordinary save leaves out
+    ``repos/`` and the Git objects, so only the whole one is enough."""
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", str(setting).lower())
+    monkeypatch.setenv("VM_REMOTE_OPERATION_PROTOCOL_ENABLED", "true")
+    svc, vm_prov = make_vm_service(**({"host": "100.64.1.9"} if owner == "job" else {}))
+    vm_prov.vm_takes_its_disk = AsyncMock(
+        **(
+            {"side_effect": RuntimeError("no answer")}
+            if says == "raises"
+            else {"return_value": {"goes": True, "stays": False}.get(says)}
+        )
+    )
+
+    save = svc._snapshot_service.capture_vm_snapshot = AsyncMock(return_value=saved)
+    if owner == "job":
+        svc._db.get_job = AsyncMock(
+            return_value=TestVmJobSuspendRidesThePersistentRootdisk()._vm_job()
+        )
+        suspend, delete = svc.suspend_workspace, vm_prov.delete_vm
+        merge = svc._db.merge_vm_context_if_provision_generation
+    else:
+        svc._db.get_thread = AsyncMock(return_value=make_vm_thread())
+        suspend, delete = svc.suspend_thread_workspace, vm_prov.delete_thread_vm
+        merge = svc._db.merge_thread_vm_context_if_provision_generation
+
+    with caplog.at_level("INFO"):
+        done = await suspend("an-owner")
+
+    assert done is (saved or says == "stays")
+    if done:
+        # Without the setting nobody wants the disk of a Job that is saved whole.
+        purged = owner == "job" and not setting and says != "stays"
+        delete.assert_awaited_once_with("an-owner", purge_disk=purged)
+        record = merge.await_args.args[2]
+        assert record["status"] == "suspended"
+        assert record.get("rootdisk") == (None if purged else "kept")
+    else:
+        delete.assert_not_awaited()
+        assert merge.await_args.args[2] == {
+            "status": "ready",
+            "_suspend_remote_io_closed": None,
+        }
+        [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert "keeping workspace alive" in warning.getMessage()
+    assert save.await_args.kwargs.get("strict_terminal", False) is (says != "stays")
+    vm_prov.vm_takes_its_disk.assert_awaited_once_with(
+        "an-owner", vm_prov.capture_vm_teardown_identity.return_value
+    )
+
+
 class TestVmSuspendRidesThePersistentRootdisk:
     """VM session suspend used to be fail-closed on a snapshot that can never
     succeed: capture_vm_snapshot SSHes from the orchestrator, a VM workspace is
@@ -4104,6 +4220,25 @@ class TestVmSuspendRidesThePersistentRootdisk:
         ) in svc._db.merge_thread_vm_context_if_provision_generation.await_args_list:
             merged.update(call.args[2])
         assert merged.get("rootdisk") == "kept"
+
+    @pytest.mark.asyncio
+    async def test_suspend_does_not_call_a_disk_kept_that_the_vm_owned(
+        self, monkeypatch
+    ):
+        """A VM from before the setting. Its restore must extract the snapshot."""
+        monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
+        svc, vm_prov = make_vm_service()
+        svc._db.get_thread = AsyncMock(return_value=make_vm_thread())
+        vm_prov.rootdisk_went_with_vm = AsyncMock(return_value=True)
+
+        await svc.suspend_thread_workspace("tid-vm")
+
+        merged = {}
+        for (
+            call
+        ) in svc._db.merge_thread_vm_context_if_provision_generation.await_args_list:
+            merged.update(call.args[2])
+        assert merged["rootdisk"] is None
 
     @pytest.mark.asyncio
     async def test_stopped_vm_projection_failure_stays_suspending(self, monkeypatch):

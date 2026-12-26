@@ -15,6 +15,12 @@ from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
     WorkspaceTeardownIdentity,
 )
+from orchestrator.services.job_vm_final_save import (
+    FreedJobVM,
+    JobVMSaveDue,
+    free_ended_job_vm,
+    only_the_archive_has_the_vm,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
     CleanupPermit,
     bind_vm_cleanup_permit,
@@ -36,6 +42,8 @@ from orchestrator.services.workspace_suspension import (
 from orchestrator.services.completion_teardown_replay import (
     CancelledContainerCompletionReplay,
 )
+
+VM_SAVE_IS_DUE = "vm kept, save is due"
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,19 +162,23 @@ async def run_completion_workspace_teardown(
                 NAMESPACE_URL, f"completion-cleanup:{job_id}"
             )
 
+        def _pvc_uuid(pvc_uid: Any) -> UUID | None:
+            try:
+                return UUID(str(pvc_uid)) if pvc_uid is not None else None
+            except (TypeError, ValueError, AttributeError):
+                return None
+
+        def _cleanup_request_id(resource: str, pvc_uid: UUID | None) -> UUID:
+            return uuid5(cleanup_request_namespace, f"{resource}:{pvc_uid or 'none'}")
+
         async def _admit_destructive_cleanup(
             pvc_uid: Any,
             *,
             resource: str,
             intent: Mapping[str, Any],
         ) -> Any:
-            try:
-                parsed_pvc_uid = UUID(str(pvc_uid)) if pvc_uid is not None else None
-            except (TypeError, ValueError, AttributeError):
-                parsed_pvc_uid = None
-            request_id = uuid5(
-                cleanup_request_namespace, f"{resource}:{parsed_pvc_uid or 'none'}"
-            )
+            parsed_pvc_uid = _pvc_uuid(pvc_uid)
+            request_id = _cleanup_request_id(resource, parsed_pvc_uid)
             resource_intent = {
                 **intent,
                 "owner_kind": "job",
@@ -240,11 +252,10 @@ async def run_completion_workspace_teardown(
                         admission_id, outcome=outcome
                     )
 
-        async def _release_captured_vm(intent: Mapping[str, Any]) -> Any:
-            from orchestrator.services.vm_provisioner import (
-                VMTeardownIdentity,
-                VMTeardownResult,
-            )
+        async def _release_captured_vm(
+            intent: Mapping[str, Any], *, keep_disk: bool
+        ) -> FreedJobVM:
+            from orchestrator.services.vm_provisioner import VMTeardownIdentity
 
             generation = intent.get("provision_generation")
             vm_uid = intent.get("vm_uid")
@@ -326,7 +337,7 @@ async def run_completion_workspace_teardown(
                         is not True
                     ):
                         raise RuntimeError("retained terminal proof incomplete")
-                    return VMTeardownResult("completed", True)
+                    return FreedJobVM("completed")
                 if (
                     await prepare_vm_cleanup_resource(
                         recovery_store,
@@ -360,7 +371,7 @@ async def run_completion_workspace_teardown(
                         is not True
                     ):
                         raise RuntimeError("retained terminal proof incomplete")
-                return outcome
+                return FreedJobVM(outcome.disposition, outcome)
             if (
                 not isinstance(ssh_host_key_fingerprint, str)
                 or not ssh_host_key_fingerprint.startswith("SHA256:")
@@ -378,6 +389,21 @@ async def run_completion_workspace_teardown(
                 pvc_uid=rootdisk_uid,
             ):
                 raise RuntimeError("terminal_retention_unknown: exact rootdisk held")
+            if not await recovery_store.cleanup_was_admitted(
+                owner_kind="job",
+                owner_id=UUID(job_id),
+                request_id=_cleanup_request_id("vm", _pvc_uuid(rootdisk_uid)),
+            ):
+                return await free_ended_job_vm(
+                    postgres_db,
+                    recovery_store,
+                    vm_provisioner,
+                    job_id=job_id,
+                    identity=identity,
+                    keep_disk=keep_disk,
+                )
+            # The version before this one admitted the purge of this VM here, and
+            # may have sent it. It goes on under its own request.
             cleanup = await _admit_destructive_cleanup(
                 rootdisk_uid,
                 resource="vm",
@@ -387,23 +413,31 @@ async def run_completion_workspace_teardown(
                     "vm_uid": vm_uid or "",
                 },
             )
-            replayed = completed_cleanup_outcome(cleanup)
-            if replayed is not None:
-                outcome = VMTeardownResult(replayed, replayed == "completed")
-                if replayed == "completed":
+            disposition = completed_cleanup_outcome(cleanup)
+            if disposition is not None:
+                if disposition == "completed":
                     await _complete_destructive_cleanup(cleanup, "completed")
-            else:
-                outcome = await vm_provisioner.release_vm_captured(
-                    job_id,
-                    identity,
-                    ssh_host=ssh_host,
-                    ssh_port=ssh_port,
-                    purge_disk=True,
-                    **vm_cleanup_kwargs(cleanup),
-                )
-                if outcome.disposition in {"completed", "identity_superseded"}:
-                    await _complete_destructive_cleanup(cleanup, outcome.disposition)
-            return outcome
+                return FreedJobVM(disposition)
+            outcome = await vm_provisioner.release_vm_captured(
+                job_id,
+                identity,
+                ssh_host=ssh_host,
+                ssh_port=ssh_port,
+                purge_disk=True,
+                **vm_cleanup_kwargs(cleanup),
+            )
+            if outcome.disposition in {"completed", "identity_superseded"}:
+                await _complete_destructive_cleanup(cleanup, outcome.disposition)
+            return FreedJobVM(outcome.disposition, outcome)
+
+        async def _archive_workspace() -> list[str]:
+            """The archive route. A VM that is still to be saved is no failure:
+            no clean-up is open for it, and somebody else tries again."""
+            try:
+                return list(await _archive_and_cleanup_workspace(job_id))
+            except JobVMSaveDue as due:
+                logger.info("VM of ended job %s is kept: %s", job_id, due)
+                return [*due.actions, VM_SAVE_IS_DUE]
 
         async def _capture_kubernetes_teardown_detail(
             runtime: Any,
@@ -515,6 +549,9 @@ async def run_completion_workspace_teardown(
                     "on_snapshot_captured": files.saved,
                     "keep_unsaved": files.keep,
                 }
+                if only_the_archive_has_the_vm(current_job):
+                    # Beside the archive of the VM that this Job went on in.
+                    snapshot_kwargs["history_only"] = True
             released = await container_provisioner.release_workspace(
                 WorkspaceOwner.job(job_id),
                 teardown_identity=teardown_identity,
@@ -550,6 +587,11 @@ async def run_completion_workspace_teardown(
             )
             if disposition == "identity_superseded":
                 await _complete_destructive_cleanup(cleanup, disposition)
+            elif disposition == "matched" and await files.runs_on_with_its_volume(
+                container_provisioner
+            ):
+                await _complete_destructive_cleanup(cleanup, KEPT)
+                return KEPT
             return disposition
 
         try:
@@ -705,28 +747,8 @@ async def run_completion_workspace_teardown(
             )
             teardown_dispositions: list[str] = []
             retry_reasons: list[str] = []
-            if use_identity_fenced_vm_teardown:
-                try:
-                    if teardown_intent is None:
-                        raise RuntimeError("VM teardown intent is missing identity")
-                    vm_intent = (
-                        teardown_intent.get("vm")
-                        if teardown_intent.get("kind") == "vm_and_kubernetes"
-                        else teardown_intent
-                    )
-                    if not isinstance(vm_intent, Mapping):
-                        raise RuntimeError("VM teardown intent is missing identity")
-                    outcome = await _release_captured_vm(vm_intent)
-                    teardown_dispositions.append(outcome.disposition)
-                    if outcome.disposition == "completed":
-                        cleanup_actions.append("vm released")
-                    elif outcome.disposition != "identity_superseded":
-                        retry_reasons.append(
-                            "captured VM teardown remains " + outcome.disposition
-                        )
-                except Exception as exc:
-                    retry_reasons.append(f"captured VM teardown failed: {exc}")
-
+            # The old container of an upgraded Job first, the VM last: both
+            # archives have the same name, and the later work is in the VM.
             if use_uid_fenced_kubernetes_teardown:
                 try:
                     if teardown_intent is None:
@@ -758,6 +780,39 @@ async def run_completion_workspace_teardown(
                 except Exception as exc:
                     retry_reasons.append(f"captured Kubernetes teardown failed: {exc}")
 
+            if use_identity_fenced_vm_teardown:
+                try:
+                    if teardown_intent is None:
+                        raise RuntimeError("VM teardown intent is missing identity")
+                    vm_intent = (
+                        teardown_intent.get("vm")
+                        if teardown_intent.get("kind") == "vm_and_kubernetes"
+                        else teardown_intent
+                    )
+                    if not isinstance(vm_intent, Mapping):
+                        raise RuntimeError("VM teardown intent is missing identity")
+                    freed = await _release_captured_vm(
+                        vm_intent,
+                        keep_disk=bool(retry_reasons) or KEPT_ACTION in cleanup_actions,
+                    )
+                    teardown_dispositions.append(freed.disposition)
+                    if freed.disposition == "completed":
+                        cleanup_actions.append(
+                            "vm compute released; rootdisk retained"
+                            if freed.disk_kept
+                            else "vm released"
+                        )
+                    elif freed.disposition != "identity_superseded":
+                        retry_reasons.append(
+                            "captured VM teardown remains " + freed.disposition
+                        )
+                except JobVMSaveDue as due:
+                    # The command is done: a retry would hold the ones after it.
+                    logger.info("VM of ended job %s is kept: %s", job_id, due)
+                    cleanup_actions.append(VM_SAVE_IS_DUE)
+                except Exception as exc:
+                    retry_reasons.append(f"captured VM teardown failed: {exc}")
+
             # A composite must give each captured side one independent chance
             # to converge.  Unknown beats superseded so the exact old
             # counterpart remains recoverable; once both sides are terminal,
@@ -776,16 +831,29 @@ async def run_completion_workspace_teardown(
                 or unreachable_workspace_kept
             ):
                 from orchestrator.services.vm_legacy_completion_cleanup import (
+                    borrows_its_workspace,
+                    has_vm_record,
+                    is_over,
                     routes_terminal_vm_to_archive,
                 )
 
                 legacy_job = (
                     await postgres_db.get_job(job_id) if effect_runner is None else None
                 )
-                if effect_runner is None and routes_terminal_vm_to_archive(legacy_job):
-                    # Archive already admits exact VM authority. A broad legacy
-                    # owner claim here would block that normal admission.
-                    cleanup_actions = await _archive_and_cleanup_workspace(job_id)
+                if has_vm_record(legacy_job):
+                    # The archive route admits the exact clean-up of the VM. A
+                    # broad claim of the owner would refuse it, for good.
+                    if not (
+                        borrows_its_workspace(legacy_job)
+                        or routes_terminal_vm_to_archive(legacy_job)
+                    ):
+                        raise RuntimeError(
+                            "the VM of a child job is freed by the next clean-up "
+                            "pass, in a few minutes"
+                            if is_over(legacy_job)
+                            else "the VM of the job is still in use"
+                        )
+                    cleanup_actions = await _archive_workspace()
                     return {
                         "actions": list(cleanup_actions),
                         "teardown_disposition": _disposition(cleanup_actions),
@@ -804,8 +872,12 @@ async def run_completion_workspace_teardown(
                 one_end = (
                     effect_runner is not None or cancelled_container_replay is not None
                 )
+                if one_end and (replayed or "").startswith("superseded_before_issue:"):
+                    # The clean-up of a VM took this claim over, and that VM is
+                    # not the Job's any more.
+                    raise RuntimeError("legacy VM cleanup supersession changed")
                 if replayed in (None, KEPT) or not one_end:
-                    cleanup_actions = await _archive_and_cleanup_workspace(job_id)
+                    cleanup_actions = await _archive_workspace()
                 if replayed is None:
                     await _complete_destructive_cleanup(
                         cleanup, _disposition(cleanup_actions)

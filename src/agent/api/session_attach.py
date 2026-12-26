@@ -649,6 +649,44 @@ class SessionAttachCoordinator:
                 raise
             raise outcome from ending
 
+    def _report_files_put_aside(self, thread_id: str, *, tell: bool) -> None:
+        """Have the orchestrator keep which files of detached cloud folders this
+        attach found in the home folder, in the background; with ``tell`` the
+        open page hears of it when that is news. What cannot be kept now, the
+        next attach or End finds again. Never raises."""
+        session = self._session
+        put_aside = getattr(session, "cloud_files_put_aside", None)
+        client = self._client
+        if not isinstance(put_aside, dict) or client is None:
+            return
+        mounted = not getattr(session, "cloud_mount_error", None)
+
+        async def send() -> None:
+            try:
+                known = await client.report_cloud_files_put_aside(
+                    str(thread_id), put_aside=put_aside, mounted=mounted
+                )
+            except Exception:
+                known = None
+            if known is None:
+                folders = put_aside["folders"]
+                known = {"changed": bool(folders), "folders": folders}
+                if folders:
+                    self._logger.warning(
+                        "The orchestrator did not keep where the files of a "
+                        "detached cloud folder are (thread=%s)",
+                        thread_id,
+                    )
+            if known["changed"] and tell and self._session is session:
+                self._ports.broadcast(
+                    "cloud_mount.files_put_aside",
+                    {"folders": known["folders"], "mounted": mounted},
+                )
+
+        task = asyncio.create_task(send(), name="cloud-files-put-aside-report")
+        self._report_tasks.add(task)
+        task.add_done_callback(self._report_tasks.discard)
+
     async def _report_sidecar_mounts(
         self, watcher: Any, report: list[dict[str, Any]]
     ) -> None:
@@ -1383,8 +1421,7 @@ class SessionAttachCoordinator:
         # Apply config overrides, project_ids, and datasources from thread metadata
         if not config_override:
             config_override = (workspace_override or {}).get("config_override")
-        if resolved_config is None:
-            resolved_config = (workspace_override or {}).get("resolved_config")
+        polled_config = (workspace_override or {}).get("resolved_config")
         if not project_ids:
             project_ids = (workspace_override or {}).get("project_ids") or []
         cloud_mount_cfg = (
@@ -1483,6 +1520,12 @@ class SessionAttachCoordinator:
                     raise ProtectedCloudUnavailable(
                         "protected-cloud workspace revalidation failed"
                     )
+
+        # The last read has the newest checked configuration. Without its answer
+        # the one an earlier read of this attach brought counts, never the flat
+        # copy alone: that one still has what the check struck out.
+        if resolved_config is None:
+            resolved_config = polled_config or _rc
 
         # config_override is final here (request > workspace_override > ws_info)
         # and caller-authored on every one of those routes. Strip loader-owned
@@ -2267,6 +2310,7 @@ class SessionAttachCoordinator:
                 "cloud_mount.error",
                 {"message": self._session.cloud_mount_error, "degraded": True},
             )
+        self._report_files_put_aside(thread_id, tell=True)
         # The watcher stays on the session when a protected session runs
         # without its cloud (decision 42): its state is reported all the same.
         sidecar_mounts = (
@@ -2428,6 +2472,8 @@ class SessionAttachCoordinator:
 
         failed_session = self._session
         if failed_session is not None:
+            # They were moved whether or not the attach came up.
+            self._report_files_put_aside(thread_id, tell=False)
             tool_context = getattr(failed_session, "tool_context", None)
             if tool_context is not None:
                 tool_context.citation_event_callback = None

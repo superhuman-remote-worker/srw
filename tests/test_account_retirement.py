@@ -98,5 +98,10 @@ async def test_account_retirement_ends_sessions_ahead_of_their_permanent_delete(
     await ar._delete_sessions({"user_id": "u1"}, deps)
 
     end_thread_flow.assert_awaited_once_with(
-        "t1", thread, permanent=True, force=True, abandon_uploads=True
+        "t1",
+        thread,
+        permanent=True,
+        force=True,
+        leave_another_claim=True,
+        abandon_uploads=True,
     )

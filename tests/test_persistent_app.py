@@ -7408,6 +7408,30 @@ class TestHandlePersistentWebsocketReadiness:
             current_lease.reset(lease_context)
 
     @pytest.mark.asyncio
+    async def test_the_error_of_a_turn_leaves_without_a_credential(self):
+        """The two frames that the chat shows, and the row it reads later."""
+        from agent.api import persistent_app as pa
+
+        conn = SimpleNamespace(save_thread_message=AsyncMock())
+        session = SimpleNamespace(turn_count=5, postgres_conn=conn)
+        with (
+            patch("agent.api.persistent_app._session", session),
+            patch("agent.api.persistent_app._session_identity._thread_id", "t-1"),
+            patch("agent.api.persistent_app._turn_event_open", True),
+            patch("agent.api.persistent_app._broadcast") as broadcast,
+        ):
+            await pa._loop_on_error(
+                "401: Incorrect API key provided: Zq81mRt5vKw0. Check it.", turn_id=5
+            )
+
+        shown = "401: Incorrect API key provided: [REDACTED] Check it."
+        assert [call.args for call in broadcast.call_args_list] == [
+            ("error", {"message": shown, "turn_id": 5}),
+            ("turn.error", {"message": shown, "turn_id": 5}),
+        ]
+        assert conn.save_thread_message.await_args.kwargs["content"] == shown
+
+    @pytest.mark.asyncio
     async def test_error_keeps_tool_effect_identity_until_queue_disposition(self):
         from agent.api import persistent_app as pa
 

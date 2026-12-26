@@ -43,6 +43,7 @@ from orchestrator.services.session_cloud_preparation import (
     ensure_new_outbox_folder,
     outbox_selected,
 )
+from orchestrator.services.session_class_policy import require_stateless_end_workspace
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_admission import (
     protected_cloud_marker_state,
@@ -50,14 +51,28 @@ from orchestrator.services.session_runtime_admission import (
     thread_runtime_authority,
     thread_runtime_refusal_detail,
 )
+from orchestrator.services.session_vm_final_save import (
+    DISK_IS_BEING_DELETED,
+    its_disk_is_in_the_way,
+    why_it_is_held,
+)
+from orchestrator.services.snapshot_retention import SessionArchiveExpired
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
-from orchestrator.services.thread_retirement import ThreadRetirementOperations
+from orchestrator.services.thread_retirement import (
+    CLOUD_UPLOADS_LOST_KEY,
+    ThreadRetirementOperations,
+    cloud_uploads_pending,
+    forget_given_up_uploads,
+    refused_on_its_volume,
+)
 from orchestrator.services.vm_thread_initial import (
     session_vm_failed_message,
     session_vm_failure,
 )
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.runtime.core.loader import canonical_config_name
 from shared.thread_rewind import UnsafeRewind
+from shared.workspace_disk import SavedVolumeUnproven, volume_from_backing
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +83,7 @@ class ThreadResumeDependencies:
     agent_provisioner: Any
     persistent_provisioner: Any
     container_provisioner: Any
+    vm_provisioner: Any
     workspace_suspension_service: Any
     main_cloud_router: Any
     officer_conference_service: Any
@@ -273,6 +289,16 @@ async def thread_config_drift(
     )
 
 
+def _gate_before_resume(
+    thread: dict[str, Any], gate: Callable[..., Any]
+) -> Callable[..., Any]:
+    if thread.get("status") == "ended" and (
+        "_stateless_workspace_retirement_pending" in thread_metadata_object(thread)
+    ):
+        return require_stateless_end_workspace
+    return gate
+
+
 async def resume_thread(
     thread_id: str,
     user: dict[str, Any],
@@ -342,8 +368,10 @@ async def resume_thread(
     if execution_lane == LANE_STATELESS:
         # Resume is topology-neutral for a queue-served thread: validate the
         # workspace/class before mutating, then reset lifecycle state without
-        # binding or provisioning a dedicated agent below.
-        _require_stateless_workspace(thread)
+        # binding or provisioning a dedicated agent below. An End that is not
+        # finished left its workspace retiring: Resume finishes it first, under
+        # the End's own gate, and asks this one then.
+        _gate_before_resume(thread, _require_stateless_workspace)(thread)
     elif execution_lane != LANE_PINNED:
         # Unknown future lanes must never inherit either current control plane.
         raise HTTPException(
@@ -388,7 +416,8 @@ async def resume_thread(
                 status_code=409,
                 detail={
                     "code": "session_ending",
-                    "message": (
+                    "message": why_it_is_held(thread)
+                    or (
                         "This session is still finishing protected runtime "
                         "cleanup. Resume becomes available after settlement."
                     ),
@@ -504,13 +533,21 @@ async def resume_thread(
                 locked_thread = await postgres_db.get_thread(thread_id)
                 if not locked_thread:
                     raise HTTPException(status_code=404, detail="Thread not found")
-                _require_stateless_workspace(locked_thread)
+                _gate_before_resume(locked_thread, _require_stateless_workspace)(
+                    locked_thread
+                )
                 locked_metadata = thread_metadata_object(locked_thread)
                 if locked_thread.get("status") != "ended":
                     raise HTTPException(
                         status_code=409,
                         detail="Thread lifecycle changed before resume",
                     )
+                # What an End that this Resume has to finish did not upload was
+                # not said yet: the next End says it.
+                uploads_were_said = (
+                    "_stateless_workspace_retirement_pending" not in locked_metadata
+                    and bool(locked_metadata.get(CLOUD_UPLOADS_LOST_KEY))
+                )
                 if "_stateless_workspace_retirement_pending" in locked_metadata:
                     try:
                         marker = _stateless_retirement_marker(locked_thread)
@@ -528,11 +565,22 @@ async def resume_thread(
                 # in-progress markers. Legacy/pre-protocol rows may be ended
                 # while a Ready workspace and shell still exist; reopening one
                 # without a terminal ACK would bypass the lifecycle fence.
-                await _reconcile_stateless_thread_retirement(
-                    thread_id,
-                    force=True,
-                    permanent=False,
-                )
+                try:
+                    await _reconcile_stateless_thread_retirement(
+                        thread_id,
+                        force=True,
+                        permanent=False,
+                    )
+                except HTTPException as refused:
+                    detail = refused.detail
+                    if (
+                        isinstance(detail, dict)
+                        and detail.get("code") == "cloud_uploads_pending"
+                    ):
+                        raise cloud_uploads_pending(
+                            detail["folders"], resumes=True
+                        ) from refused
+                    raise
                 locked_thread = await postgres_db.get_thread(thread_id)
                 if not locked_thread:
                     raise HTTPException(status_code=404, detail="Thread not found")
@@ -542,10 +590,9 @@ async def resume_thread(
                         status_code=503,
                         detail="Stateless workspace retirement remains incomplete",
                     )
+                _require_stateless_workspace(locked_thread)
                 settled = locked_metadata.get("_stateless_workspace_retirement_settled")
                 if isinstance(settled, dict) and "initial_creation" in settled:
-                    from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
                     if not await container_provisioner.validate_retained_initial_workspace_storage(
                         WorkspaceOwner.session(thread_id)
                     ):
@@ -571,18 +618,96 @@ async def resume_thread(
                         status_code=409,
                         detail=(
                             "The cluster refused this Session's workspace, so it "
-                            "can't be resumed; start a new Session"
+                            "can't be resumed. Its files are still on its storage. "
+                            "Ask an administrator before you delete it."
+                            if refused_on_its_volume(locked_metadata)
+                            else "The cluster refused this Session's workspace, so "
+                            "it can't be resumed; start a new Session"
                         ),
                     )
-                if not await postgres_db.resume_thread(thread_id):
+                saved_volume = volume_from_backing(
+                    settled.get("backing_id") if isinstance(settled, dict) else None
+                )
+                if saved_volume is not None:
+                    # Resumed without its volume, the Session would come back
+                    # empty, or wait for files that are gone. Ended while it
+                    # was awake, it takes the claim of its name: a restore
+                    # from a backup gives that a new UID. Ended from its
+                    # sleep, only the same claim proves which files it gets.
+                    namespace, saved_volume_uid = saved_volume
+                    (
+                        saved_volume_state,
+                        other_claim,
+                    ) = await container_provisioner.read_saved_volume(
+                        WorkspaceOwner.session(thread_id),
+                        pvc_uid=(
+                            saved_volume_uid
+                            if settled.get("snapshot_restore_required") is True
+                            else None
+                        ),
+                        namespace=namespace,
+                    )
+                    if other_claim is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "The storage of this Session was replaced, so it "
+                                "can't be resumed. Ask an administrator before "
+                                "you delete it."
+                            ),
+                        )
+                    if saved_volume_state == "missing":
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "The storage of this Session is gone, so it can't "
+                                "be resumed; start a new Session"
+                            ),
+                        )
+                    if saved_volume_state != "present":
+                        raise HTTPException(
+                            status_code=503,
+                            detail=(
+                                "The storage of this Session could not be checked. "
+                                "Try again."
+                            ),
+                        )
+                try:
+                    resumed = await postgres_db.resume_thread(thread_id)
+                except SessionArchiveExpired as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "session_archive_expired",
+                            "message": (
+                                "This Session's saved files were deleted after "
+                                "the retention period, so it can't be resumed; "
+                                "start a new Session"
+                            ),
+                        },
+                    ) from exc
+                if not resumed:
                     raise HTTPException(
                         status_code=409,
                         detail=(
                             "Thread could not be resumed while workspace cleanup is active"
                         ),
                     )
+                if uploads_were_said:
+                    await forget_given_up_uploads(
+                        postgres_db, thread_id, locked_metadata, logger
+                    )
                 thread = await postgres_db.get_thread(thread_id) or locked_thread
                 metadata = thread_metadata_object(thread)
+        except SavedVolumeUnproven as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "SRW can't confirm that the files of this Session are on its "
+                    "storage, so it can't be resumed. Ask an administrator before "
+                    "you delete it."
+                ),
+            ) from exc
         except asyncio.TimeoutError as exc:
             raise HTTPException(
                 status_code=503,
@@ -604,6 +729,8 @@ async def resume_thread(
                     "retry_after": pending_fence["gc_after"].isoformat(),
                 },
             )
+        if await its_disk_is_in_the_way(dependencies.vm_provisioner, thread):
+            raise HTTPException(status_code=409, detail=dict(DISK_IS_BEING_DELETED))
         from orchestrator.services.vm_thread_retained_resume import (
             VmUpgradeDiskPurged,
         )

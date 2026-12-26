@@ -535,22 +535,6 @@ async def archive_and_cleanup_workspace(*args: Any, **kwargs: Any) -> Any:
     ).archive_and_cleanup_workspace(*args, **kwargs)
 
 
-async def detach_agent_session(*args: Any, **kwargs: Any) -> Any:
-    return await thread_retirement_module.detach_agent_session(
-        *args,
-        **kwargs,
-        dependencies=controls_composition.thread_retirement_operations(
-            main.app.state.resources
-        ).dependencies,
-    )
-
-
-async def release_thread_resources(*args: Any, **kwargs: Any) -> Any:
-    return await controls_composition.thread_retirement_operations(
-        main.app.state.resources
-    ).release_thread_resources(*args, **kwargs)
-
-
 async def suspend_thread_resources(*args: Any, **kwargs: Any) -> Any:
     return await controls_composition.thread_retirement_operations(
         main.app.state.resources

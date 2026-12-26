@@ -20,6 +20,7 @@ from orchestrator.services.thread_retirement import archive_and_cleanup_workspac
 from orchestrator.services.vm_provisioner import VMTeardownResult
 from orchestrator.services.vm_workspace_policy import vm_needs_release
 from orchestrator.services.vm_workspace_recovery_store import acquire_vm_cleanup_permit
+from shared.vm_creation_issuance import canonical_configuration_digest
 from tests.test_vm_ready_purge_cancel_replay_real_postgres import (  # noqa: F401
     _base_db,
     _db_fixture,
@@ -29,6 +30,7 @@ from tests.test_vm_ready_purge_cancel_replay_real_postgres import (  # noqa: F40
     _resume_db,
     db as _ready_db,
     enabled,
+    own_db,
     pg_dsn,
     postgres_db_fixture,
     pre_ssh_schema,
@@ -36,15 +38,49 @@ from tests.test_vm_ready_purge_cancel_replay_real_postgres import (  # noqa: F40
     resume_schema,
     whole_schema,
     ready_source,
+    upgrade_to_today,
 )
 
 
 db = _ready_db
 
 
-async def failed_ready(db, *, legacy=True):
+async def _unchecked(db, *statements):
+    """Writes that no trigger judges: the state another history leaves."""
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        for statement, *arguments in statements:
+            await conn.execute(statement, *arguments)
+
+
+async def failed_ready(db, *, legacy=True, lane="stateless", charged=True):
+    """An ended Job whose VM came from the durable creation."""
     state = await ready_source(db)
     owner = UUID(state["job_id"])
+    if not charged:
+        # As without ``vm.resourceAdmission``.
+        configuration = json.loads(
+            await db.fetchval(
+                "SELECT controller_configuration FROM vm_creation_retries "
+                "WHERE job_id=$1",
+                owner,
+            )
+        ) | {"version": 1}
+        del configuration["resource_admission"]
+        await _unchecked(
+            db,
+            (
+                "DELETE FROM vm_resource_reservations WHERE id=$1",
+                UUID(state["reservation_id"]),
+            ),
+            (
+                "UPDATE vm_creation_retries SET controller_configuration=$2::jsonb,"
+                "controller_configuration_digest=$3 WHERE job_id=$1",
+                owner,
+                json.dumps(configuration),
+                canonical_configuration_digest(configuration),
+            ),
+        )
     await db.execute(
         "UPDATE jobs SET status='failed',context=context-'_stateless_cancel_cleanup_pending' "
         "WHERE id=$1",
@@ -55,6 +91,16 @@ async def failed_ready(db, *, legacy=True):
         "attempts_since_completion=0,lease_token=5 WHERE unit_id=$1",
         owner,
     )
+    if lane == "pinned":
+        await _unchecked(
+            db,
+            ("DELETE FROM run_queue WHERE unit_id=$1", owner),
+            (
+                "UPDATE jobs SET execution_lane='pinned',"
+                "lease_expires_at=clock_timestamp() WHERE id=$1",
+                owner,
+            ),
+        )
     if legacy:
         request, digest = legacy_completion_cleanup_identity(owner)
         state["legacy"] = await state["recovery"].acquire_cleanup_permit(
@@ -81,10 +127,11 @@ async def exact_cleanup(state):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
 async def test_stuck_legacy_parent_transfers_to_exact_cleanup_without_physical_completion(
-    db,
+    db, lane
 ):
-    state = await failed_ready(db)
+    state = await failed_ready(db, lane=lane)
     before = dict(
         await db.fetchrow(
             "SELECT * FROM vm_workspace_cleanup_admissions WHERE id=$1",
@@ -121,6 +168,74 @@ async def test_stuck_legacy_parent_transfers_to_exact_cleanup_without_physical_c
         == "teardown"
     )
     assert await exact_cleanup(state) == permit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_a_vm_without_a_charge_transfers_too(db, lane):
+    state = await failed_ready(db, lane=lane, charged=False)
+
+    permit = await exact_cleanup(state)
+
+    assert permit.allowed, permit.reason
+    assert await db.fetchval(
+        "SELECT outcome FROM vm_workspace_cleanup_admissions WHERE id=$1",
+        state["legacy"].admission_id,
+    ) == ("superseded_before_issue:" + permit.parent_cleanup["request_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purge_disk", [True, False], ids=["purge", "keep"])
+async def test_the_old_claim_does_not_take_an_unsaved_disk(db, purge_disk):
+    """The purge is refused for its files, and only the claim goes: it would hold
+    the Job as long as its save fails. The keep goes on."""
+    state = await failed_ready(db)
+    owner = UUID(state["job_id"])
+    await db.execute(
+        "UPDATE jobs SET context=context||"
+        '\'{"_workspace_dispatch_authority":{"version":1}}\' WHERE id=$1',
+        owner,
+    )
+
+    permit = await acquire_vm_cleanup_permit(
+        state["recovery"],
+        owner_kind="job",
+        owner_id=state["job_id"],
+        identity=state["identity"],
+        source="job_terminal_vm_release",
+        purge_disk=purge_disk,
+        ended_owner_only=True,
+        purges_job_disk=purge_disk,
+    )
+
+    old = await db.fetchrow(
+        "SELECT completed_at,outcome FROM vm_workspace_cleanup_admissions WHERE id=$1",
+        state["legacy"].admission_id,
+    )
+    if purge_disk:
+        assert (permit.allowed, permit.reason) == (False, "disk_not_saved")
+        assert old["outcome"].startswith("superseded_before_issue:")
+        assert (
+            await db.fetchval(
+                "SELECT state FROM vm_resource_reservations WHERE id=$1",
+                UUID(state["reservation_id"]),
+            )
+            == "active"
+        )
+        assert (
+            await db.fetchval(
+                "SELECT count(*) FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_id=$1 AND source='job_terminal_vm_release'",
+                owner,
+            )
+            == 0
+        )
+        # The clean-up after the save is the ordinary one.
+        assert (await exact_cleanup(state)).allowed
+    else:
+        assert permit.allowed, permit.reason
+        assert permit.parent_cleanup["intent"]["purge_disk"] is False
+        assert old["outcome"].startswith("superseded_before_issue:")
 
 
 @pytest.mark.asyncio
@@ -189,7 +304,9 @@ async def test_fresh_legacy_completion_uses_real_archive_exact_parent_without_se
         "cancelled",
         "paused",
         "generation",
-        "container",
+        "agent",
+        "vm_before",
+        "charge_lost",
         "storage",
         "pending_resume",
         "ready_late",
@@ -204,7 +321,23 @@ async def test_uncertain_or_nonordinary_legacy_authority_never_moves(db, fault):
     owner = UUID(state["job_id"])
     if fault in {"cancelled", "paused"}:
         await db.execute("UPDATE jobs SET status=$2 WHERE id=$1", owner, fault)
-    elif fault in {"generation", "container", "storage", "pending_resume"}:
+    elif fault == "agent":
+        await db.execute(
+            "WITH new AS (INSERT INTO agents(config_name,hostname,status) "
+            "VALUES('worker_base','other','ready') RETURNING id) "
+            "UPDATE jobs SET assigned_agent_id=new.id FROM new WHERE jobs.id=$1",
+            owner,
+        )
+    elif fault == "charge_lost":
+        await _unchecked(
+            db,
+            (
+                "UPDATE vm_resource_reservations SET vm_uid=gen_random_uuid(),"
+                "request_id=gen_random_uuid() WHERE id=$1",
+                UUID(state["reservation_id"]),
+            ),
+        )
+    elif fault in {"generation", "vm_before", "storage", "pending_resume"}:
         context = json.loads(
             await db.fetchval("SELECT context FROM jobs WHERE id=$1", owner)
         )
@@ -214,11 +347,8 @@ async def test_uncertain_or_nonordinary_legacy_authority_never_moves(db, fault):
             state["identity"] = replace(
                 state["identity"], provision_generation=str(uuid4())
             )
-        elif fault == "container":
-            context["workspace_container"] = {
-                "status": "deleted",
-                "provisioner": "docker",
-            }
+        elif fault == "vm_before":
+            context["last_vm"] = {"status": "deleted"}
         elif fault == "storage":
             context["vm"]["workspace_storage"] = {}
         else:
@@ -352,6 +482,21 @@ async def test_duplicate_callers_converge_on_one_successor(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("charged", [True, False])
+async def test_a_cancelled_job_with_a_record_of_its_creation_stays(db, charged):
+    """What becomes of its disk is asked in the same way everywhere."""
+    state = await failed_ready(db, charged=charged)
+    await db.execute(
+        "UPDATE jobs SET status='cancelled' WHERE id=$1", UUID(state["job_id"])
+    )
+
+    permit = await exact_cleanup(state)
+
+    assert not permit.allowed
+    assert "counts as one with a charge" in permit.held_by
+
+
+@pytest.mark.asyncio
 async def test_owner_recheck_after_lock_wait_refuses_new_cancel(db):
     import asyncio
 
@@ -393,7 +538,8 @@ async def test_delayed_supersession_caller_replays_existing_exact_successor(db):
 
 @pytest.mark.asyncio
 async def test_native_settlement_then_repeated_archive_and_public_delete(
-    db, monkeypatch
+    own_db,  # noqa: F811 - imported fixture
+    monkeypatch,
 ):
     from contextlib import asynccontextmanager
     from orchestrator.services.job_mutation_controls import JobControlOperations
@@ -403,6 +549,7 @@ async def test_native_settlement_then_repeated_archive_and_public_delete(
         _VMTeardownProbe,
     )
 
+    db = own_db
     state = await failed_ready(db)
     permit = await exact_cleanup(state)
     assert permit.allowed
@@ -413,6 +560,7 @@ async def test_native_settlement_then_repeated_archive_and_public_delete(
         provisioner="vm",
         runtime_incarnation=state["generation"],
     )
+    await upgrade_to_today(db)
     monkeypatch.setenv("VM_MODE", "same-cluster")
     provisioner = VMProvisioner()
     provisioner._db = db

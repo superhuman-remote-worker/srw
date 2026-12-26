@@ -190,7 +190,9 @@ def _subjob_dependencies(tree: list[dict]) -> subjob_output.SubjobOutputDependen
     forge.list_tree = AsyncMock(return_value=tree)
     forge.list_contents = AsyncMock(return_value=[])
     forge.get_commits = AsyncMock(return_value=[])
-    forge.get_file_bytes = AsyncMock(side_effect=lambda _r, path, ref: path.encode())
+    forge.get_file_bytes = AsyncMock(
+        side_effect=lambda _r, path, ref, max_bytes: path.encode()
+    )
     forge.change_files = AsyncMock(return_value=True)
     return subjob_output.SubjobOutputDependencies(store=store, forge=forge)
 
@@ -223,10 +225,13 @@ async def test_a_graft_names_the_files_that_do_not_fit_one_commit():
         f["path"].split("/", 2)[2]: base64.b64decode(f["content_b64"]).decode()
         for f in dependencies.forge.change_files.await_args.args[2]
     }
-    notice = files.pop("FILES_LEFT_OUT.txt")
+    notice = files.pop("NOT_COPIED-child-01.md")
     assert files == {"a.md": "output/a.md", "half.bin": "output/half.bin"}
     assert "subjob/child" in notice
-    assert "- output/film.mp4\n- output/one_more.md\n" in notice
+    assert (
+        f"- output/film.mp4 ({limit + 1} bytes)\n- output/one_more.md (1 bytes)\n"
+        in notice
+    )
 
 
 @pytest.mark.asyncio

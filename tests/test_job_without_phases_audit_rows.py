@@ -24,7 +24,7 @@ import pytest
 
 from agent.core import archiver as archiver_module
 from agent.core.archiver import LLMArchiver, declare_job_phases
-from agent.tools.core.job import _final_phase_data, _missing_deliverable_refused
+from agent.tools.core.job import _final_phase_data, _deliverable_problem_refused
 from tests._job_without_phases_harness import (
     DIRECT_TASK_TOOLS,
     JOB_ID,
@@ -39,10 +39,10 @@ from tests.test_archiver_pg import FakeWriter
 @pytest.fixture(autouse=True)
 def _clean_process_caches():
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
     yield
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
 
 
 @pytest.fixture

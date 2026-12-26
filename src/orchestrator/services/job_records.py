@@ -41,6 +41,7 @@ from typing import Any
 import yaml
 
 from orchestrator.services.job_delivery import parse_job_pull_request
+from shared.content_redaction import sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -443,7 +444,7 @@ def render_job_record(
         lines += ["", "## Merge notes", ""]
         lines += [f"- {note}" for note in merge_notes]
     if error:
-        lines += ["", "## Error", "", str(error)[:_ERROR_LIMIT]]
+        lines += ["", "## Error", "", sanitize_text(str(error), limit=_ERROR_LIMIT)]
     return "\n".join(lines) + "\n"
 
 
@@ -531,7 +532,7 @@ async def write_loop_retro(
                 delivery_notes=[str(note) for note in (merge_notes or [])],
                 changes=changes,
                 error=(
-                    str(error)[:_ERROR_LIMIT]
+                    sanitize_text(str(error), limit=_ERROR_LIMIT)
                     if (failed or outcome_kind == "blocked_undelivered") and error
                     else None
                 ),
@@ -613,7 +614,7 @@ async def write_job_record(
                 delivery_notes=[],
                 changes=changes,
                 error=(
-                    str(error)[:_ERROR_LIMIT]
+                    sanitize_text(str(error), limit=_ERROR_LIMIT)
                     if status
                     in {
                         "failed",

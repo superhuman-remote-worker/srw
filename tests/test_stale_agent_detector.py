@@ -65,6 +65,15 @@ def _mock_db(shutdown_event: asyncio.Event, stall_return: int = 0):
     db.recover_expired_lease_jobs = AsyncMock(return_value=LeaseRecoveryBatch())
     db.gc_offline_agents = AsyncMock(return_value=0)
     db.release_stale_cloud_baseline_seeds = AsyncMock(return_value=[])
+
+    @asynccontextmanager
+    async def acquire():
+        # No session's delete was accepted and is still open.
+        conn = AsyncMock()
+        conn.fetch.return_value = []
+        yield conn
+
+    db.acquire = MagicMock(side_effect=acquire)
     return db
 
 
@@ -1215,6 +1224,7 @@ async def test_non_sandbox_recovery_uses_the_captured_vm_actuator(monkeypatch, b
         "ssh_host": "192.0.2.44",
         "ssh_port": 22,
         "purge_disk": True,
+        "stop_without_guest": True,
         "entity_type": "thread",
         "capture_snapshot": False,
     }

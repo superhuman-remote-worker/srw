@@ -17,6 +17,7 @@ import pytest
 
 import orchestrator.main as main
 from orchestrator.routers import job_controls as routes
+from orchestrator.services import job_controls as job_controls_service
 from orchestrator.services.job_controls import (
     JobControlDependencies,
     JobControlOperations,
@@ -96,7 +97,9 @@ def _operations(
             recovery_store=MagicMock(
                 unresolved_participation=AsyncMock(return_value=None),
                 retry_paused=AsyncMock(),
+                withdraw_unsent_job_vm_delete=AsyncMock(return_value=False),
             ),
+            resolve_execution_lane=MagicMock(return_value=None),
             archive_and_cleanup_workspace=archive_and_cleanup_workspace,
         )
     )
@@ -234,6 +237,7 @@ async def test_resume_without_vm_records_sticky_denial_and_dispatches(
     tmp_path: Path,
 ) -> None:
     connection = AsyncMock()
+    connection.execute.return_value = "UPDATE 1"
 
     @asynccontextmanager
     async def acquire():
@@ -251,10 +255,10 @@ async def test_resume_without_vm_records_sticky_denial_and_dispatches(
         denied=True,
     )
 
-    sql, payload, observed_job_id = connection.execute.await_args.args
+    sql, payload, observed_job_id, expected = connection.execute.await_args.args
     assert "freeze_data = NULL" in sql
     assert "status = 'paused'" in sql
-    assert observed_job_id == JOB_ID
+    assert (observed_job_id, expected) == (JOB_ID, "paused")
     merged = json.loads(payload)
     assert merged["sudo_denial"]["denied"] is True
     assert merged["sudo_denial"]["decided_by"] == "alice"
@@ -282,6 +286,54 @@ async def test_internal_resume_refuses_terminal_job_before_control_claim(
     assert not await operations.internal_resume_job(JOB_ID, "try again")
     control.guard.assert_not_awaited()
     store.queue_job_for_resume.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["releasing", "suspended", "waking"])
+async def test_internal_stateless_reply_reserves_retained_wake_before_queue_resume(
+    tmp_path: Path,
+    phase: str,
+) -> None:
+    job = {
+        "id": JOB_ID,
+        "status": "waiting_for_reply",
+        "execution_lane": "stateless",
+        "context": {"vm": {"status": "suspended"}},
+        "freeze_data": {"route_id": REQUEST_ID},
+    }
+    store = MagicMock()
+    store.get_job = AsyncMock(return_value=job)
+    store.queue_stateless_job_for_resume = AsyncMock(return_value=True)
+    operations = _operations(tmp_path, store=store)
+
+    with patch(
+        "orchestrator.services.vm_idle_lifecycle.VMIdleLifecycleStore"
+    ) as idle_class:
+        idle = idle_class.return_value
+        idle.schema_available = AsyncMock(return_value=True)
+        idle.get_open_for_owner = AsyncMock(
+            return_value={"id": REQUEST_ID, "phase": phase}
+        )
+        idle.request_wake = AsyncMock(return_value={"id": REQUEST_ID, "phase": phase})
+        assert await operations.internal_resume_job(
+            JOB_ID,
+            "Use a comma.",
+            reason="Answer to the original blocking question.",
+            expected_status="waiting_for_reply",
+            expected_route_id=REQUEST_ID,
+        )
+
+    idle.request_wake.assert_awaited_once_with(
+        JOB_ID,
+        execution_requested=True,
+        context_merge={
+            "queued_feedback": "Use a comma.",
+            "queued_feedback_reason": "Answer to the original blocking question.",
+        },
+        expected_route_id=REQUEST_ID,
+    )
+    store.queue_stateless_job_for_resume.assert_not_awaited()
+    operations.dependencies.trigger_dispatch.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -380,6 +432,10 @@ async def test_resume_joins_idle_vm_wake_before_missing_workspace_shed(
     monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
     store = MagicMock()
     store.prepare_stateless_job_for_workspace_resume = AsyncMock(return_value=True)
+    store.ended_job_vm_cleanup_open = AsyncMock(return_value=False)
+    # Its sleep is not held for a missing disk.
+    conn = store.acquire.return_value.__aenter__.return_value
+    conn.fetchval = AsyncMock(return_value=None)
     operations = _operations(tmp_path, store=store)
     job = {
         **_frozen_job(execution_lane="stateless"),
@@ -508,6 +564,7 @@ async def test_concurrent_resume_of_the_same_hold_is_idempotent(
     store.get_job = AsyncMock(
         return_value={**_operator_paused_job(), "context": refreshed_context}
     )
+    store.ended_job_vm_cleanup_open = AsyncMock(return_value=False)
     operations = _operations(tmp_path, store=store, completion_commands_enabled=True)
     request = job_controls_module.JobResumeRequest(feedback=feedback)
 
@@ -525,6 +582,43 @@ async def test_concurrent_resume_of_the_same_hold_is_idempotent(
                 request=request,
             )
         assert raised.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pending", "said"),
+    [
+        ("_stateless_cancel_cleanup_pending", "workspace_cleanup_in_progress"),
+        ("_stateless_delete_pending", "cleanup is already in progress"),
+    ],
+)
+async def test_a_resume_that_loses_against_a_cancel_says_so(
+    tmp_path: Path, pending, said
+) -> None:
+    """The Cancel or Delete came after the checks and before the queue write.
+    The hold that both lifted does not make it a second click."""
+    job = {**_operator_paused_job(), "execution_lane": "stateless"}
+    store = MagicMock()
+    store.queue_stateless_job_for_resume = AsyncMock(return_value=False)
+    store.job_vm_delete_left = AsyncMock(return_value=False)
+    store.ended_job_vm_cleanup_open = AsyncMock(return_value=False)
+    store.get_job = AsyncMock(
+        return_value={
+            **job,
+            "status": "cancelled",
+            "context": {
+                "last_operator_pause_hold": {"hold_id": "hold-1"},
+                pending: True,
+            },
+        }
+    )
+    operations = _operations(tmp_path, store=store)
+
+    with pytest.raises(HTTPException) as refused:
+        await operations.resume_job_internal(JOB_ID, user={"id": "user-a"}, job=job)
+
+    assert refused.value.status_code == 409
+    assert said in str(refused.value.detail)
 
 
 @pytest.mark.asyncio
@@ -581,7 +675,7 @@ async def test_public_vm_delete_stands_down_before_recovery_owned_cleanup(
             return_value=None,
         ),
         patch(
-            "orchestrator.services.job_controls.acquire_vm_cleanup_permit",
+            "orchestrator.services.job_vm_final_save.acquire_vm_cleanup_permit",
             new_callable=AsyncMock,
         ) as acquire,
     ):
@@ -667,12 +761,12 @@ async def test_public_vm_delete_unallocated_job_keeps_ordinary_cleanup_path(
     operations.dependencies.recovery_store.db = SimpleNamespace(acquire=scope)
     with (
         patch(
-            "orchestrator.services.job_controls.acquire_vm_cleanup_permit",
+            "orchestrator.services.job_vm_final_save.acquire_vm_cleanup_permit",
             new_callable=AsyncMock,
             return_value=SimpleNamespace(allowed=True, completed_outcome=None),
         ) as acquire,
         patch(
-            "orchestrator.services.job_controls.complete_vm_cleanup_permit",
+            "orchestrator.services.job_vm_final_save.complete_vm_cleanup_permit",
             new_callable=AsyncMock,
         ) as complete,
     ):
@@ -714,7 +808,7 @@ async def test_public_vm_delete_retains_cleanup_permit_on_ambiguous_outcome(
             return_value=None,
         ),
         patch(
-            "orchestrator.services.job_controls.acquire_vm_cleanup_permit",
+            "orchestrator.services.job_vm_final_save.acquire_vm_cleanup_permit",
             new_callable=AsyncMock,
         ) as acquire,
     ):
@@ -948,9 +1042,14 @@ async def _approve_plain(
         connection = AsyncMock()
 
         @asynccontextmanager
+        async def transaction():
+            yield
+
+        @asynccontextmanager
         async def acquire():
             yield connection
 
+        connection.transaction = transaction
         store = MagicMock()
         store.acquire = acquire
         store.get_job_deliverable_contract = AsyncMock(return_value=None)
@@ -1035,7 +1134,13 @@ async def test_approve_of_a_released_job_starts_no_teardown(
 
 def _approval_authority(execute: AsyncMock, *, commands: bool) -> dict:
     """The store and control whose status update runs through ``execute``."""
-    connection = MagicMock(execute=execute, fetchrow=execute)
+
+    async def run(sql: str, *args):
+        if sql.startswith("SELECT"):  # the locks of queue and job, before the update
+            return {"id": JOB_ID}
+        return await execute(sql, *args)
+
+    connection = MagicMock(execute=run, fetchrow=run)
 
     @asynccontextmanager
     async def acquire():
@@ -1210,7 +1315,10 @@ async def test_upgrade_to_vm_commits_contract_before_dispatch(
     sql = connection.fetchrow.await_args.args[0]
     assert "assignment_source" in connection.fetchrow.await_args.args[5]
     assert "status = 'paused', freeze_data = NULL" in sql
-    assert "execution_lane = 'pinned'" in sql
+    # A pinned Job stays pinned; nobody asks which lane could serve the VM.
+    assert "execution_lane = $7::text" in sql
+    assert connection.fetchrow.await_args.args[7] == "pinned"
+    operations.dependencies.resolve_execution_lane.assert_not_called()
     operations.dependencies.trigger_dispatch.assert_called_once_with()
     operations.dependencies.resolve_job_notifications.assert_awaited_once_with(
         JOB_ID,
@@ -1442,6 +1550,7 @@ async def test_resume_maps_a_workspace_authority_race_to_409_without_db_text(
             "managed_repository_workspace_authority_envelope_immutable"
         )
     )
+    store.get_job_workspace_claim = AsyncMock(return_value=None)
     operations = _operations(tmp_path, store=store)
     operations.dependencies.resume_missing_workspace.return_value = "container"
 
@@ -1469,6 +1578,7 @@ async def test_resume_leaves_other_check_violations_to_the_app_handlers(
     store.prepare_stateless_job_for_workspace_resume = AsyncMock(
         side_effect=_authority_violation("project_deletion_in_progress")
     )
+    store.get_job_workspace_claim = AsyncMock(return_value=None)
     operations = _operations(tmp_path, store=store)
     operations.dependencies.resume_missing_workspace.return_value = "container"
 
@@ -1478,6 +1588,47 @@ async def test_resume_leaves_other_check_violations_to_the_app_handlers(
             user={"id": "user-a"},
             job=_frozen_job(execution_lane="stateless"),
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize("after", ["the_controller", "the_cluster"])
+async def test_a_job_that_was_cancelled_while_its_resume_waited_is_not_queued(
+    tmp_path: Path, monkeypatch, lane, after
+) -> None:
+    """Both answer with the Job as it is now, which is not the one resumed."""
+
+    job = _frozen_job(execution_lane=lane)
+    cancelled = {**job, "status": "cancelled"}
+    store = MagicMock()
+    store.get_job = AsyncMock(return_value=cancelled)
+    store.get_job_workspace_claim = AsyncMock(return_value=None)
+    store.ended_job_vm_cleanup_open = AsyncMock(return_value=False)
+    store.shed_workspace_context = AsyncMock(return_value=True)
+    store.prepare_stateless_job_for_workspace_resume = AsyncMock(return_value=True)
+    store.queue_job_for_resume = AsyncMock(return_value=True)
+    operations = _operations(tmp_path, store=store)
+    operations.dependencies.resume_missing_workspace.return_value = "container"
+    if after == "the_controller":
+        monkeypatch.setattr(
+            job_controls_service,
+            "job_without_failed_vm",
+            AsyncMock(return_value=cancelled),
+        )
+    else:
+        operations.dependencies.prepare_job_workspace_runtime.side_effect = (
+            lambda _job: ("proceed", cancelled, None)
+        )
+
+    with pytest.raises(HTTPException) as refused:
+        await operations.resume_job_internal(JOB_ID, user={"id": "user-a"}, job=job)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail == job_controls_service.JOB_STATE_CONFLICT_DETAIL
+    store.shed_workspace_context.assert_not_called()
+    store.prepare_stateless_job_for_workspace_resume.assert_not_called()
+    store.queue_job_for_resume.assert_not_called()
+    operations.dependencies.trigger_dispatch.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1648,6 +1799,7 @@ def _job_whose_workspace_is_gone(
 
 def _resume_of_a_missing_workspace(tmp_path: Path, missing: str = "container"):
     store = MagicMock()
+    store.get_job_workspace_claim = AsyncMock(return_value=None)
     store.shed_workspace_context = AsyncMock(return_value=True)
     store.queue_job_for_resume = AsyncMock(return_value=True)
     operations = _operations(tmp_path, store=store)
@@ -1688,9 +1840,13 @@ async def test_resume_of_a_job_whose_workspace_is_gone_arms_the_git_notice(
         "message": "No live container workspace — queued for re-provisioning",
         "job_id": JOB_ID,
     }
-    store.shed_workspace_context.assert_awaited_once_with(JOB_ID, "workspace_container")
+    store.shed_workspace_context.assert_awaited_once_with(
+        JOB_ID, "workspace_container", expected_status="paused"
+    )
     store.queue_job_for_resume.assert_awaited_once()
-    success.assert_awaited_once_with(store, job_id=JOB_ID, source="git")
+    success.assert_awaited_once_with(
+        store, job_id=JOB_ID, source="git", disk=None, saved_copy=False
+    )
     assert _git_restore_lines(caplog) == [
         f"git_restore_used path=JobControlOperations._resume_job_internal "
         f"owner={JOB_ID}"
@@ -1778,7 +1934,9 @@ async def test_resume_of_a_cancelled_job_whose_volume_went_with_it_arms_the_git_
     assert (
         store.queue_job_for_resume.await_args.kwargs["expected_status"] == "cancelled"
     )
-    success.assert_awaited_once_with(store, job_id=JOB_ID, source="git")
+    success.assert_awaited_once_with(
+        store, job_id=JOB_ID, source="git", disk=None, saved_copy=False
+    )
 
 
 @pytest.mark.asyncio
@@ -1800,5 +1958,7 @@ async def test_resume_of_a_vm_job_arms_no_git_notice(
         )
 
     assert result["status"] == "queued"
-    store.shed_workspace_context.assert_awaited_once_with(JOB_ID, "vm")
+    store.shed_workspace_context.assert_awaited_once_with(
+        JOB_ID, "vm", expected_status="paused"
+    )
     success.assert_not_awaited()

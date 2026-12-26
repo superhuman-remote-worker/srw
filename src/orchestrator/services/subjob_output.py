@@ -24,6 +24,10 @@ from orchestrator.services.gitea import MAX_FILE_READ_BYTES
 
 logger = logging.getLogger(__name__)
 
+#: How much one graft copies. Every file is in memory at once, as base64 in one
+#: request. What does not fit is left on the subjob's branch and named in a note.
+GRAFT_LIMIT_BYTES = MAX_FILE_READ_BYTES
+
 
 class SubjobOutputStore(Protocol):
     async def get_job(self, job_id: str) -> dict[str, Any] | None: ...
@@ -52,7 +56,12 @@ class SubjobOutputForge(Protocol):
     ) -> list[dict[str, Any]] | None: ...
 
     async def get_file_bytes(
-        self, repo_name: str, path: str, *, ref: str | None = None
+        self,
+        repo_name: str,
+        path: str,
+        *,
+        ref: str | None = None,
+        max_bytes: int = ...,
     ) -> bytes | None: ...
 
     async def change_files(
@@ -192,19 +201,12 @@ async def graft_subjob_output(
     if tree_result is None and completion_command_id is not None:
         raise RuntimeError("could not read the subjob tree for durable graft")
     tree = tree_result or []
-    output_blobs: list[str] = []
-    left_out: list[str] = []
-    total_bytes = 0
-    for entry in tree:
-        if entry.get("type") != "blob" or not entry["path"].startswith("output/"):
-            continue
-        size = int(entry.get("size") or 0)
-        if total_bytes + size > MAX_FILE_READ_BYTES:
-            left_out.append(entry["path"])
-            continue
-        total_bytes += size
-        output_blobs.append(entry["path"])
-    if not output_blobs and not left_out:
+    output_blobs = [
+        (entry["path"], entry.get("size") or 0)
+        for entry in tree
+        if entry.get("type") == "blob" and entry["path"].startswith("output/")
+    ]
+    if not output_blobs:
         await store.update_job_merge_status(job_id, merge_status="skipped")
         return {"status": "skipped", "reason": "no-output"}
 
@@ -214,8 +216,17 @@ async def graft_subjob_output(
     dest = f"outputs/{ordinal}-{config_name}-{short_id}"
 
     files: list[dict[str, Any]] = []
-    for path in output_blobs:
-        data = await forge.get_file_bytes(repo_name, path, ref=subjob_branch)
+    left_out: list[tuple[str, int]] = []
+    copied = 0
+    for path, size in output_blobs:
+        if copied + size > GRAFT_LIMIT_BYTES:
+            # Not a failed read: it would never fit, however often it is retried.
+            # Decided by size alone, so a repeat of the command decides the same.
+            left_out.append((path, size))
+            continue
+        data = await forge.get_file_bytes(
+            repo_name, path, ref=subjob_branch, max_bytes=GRAFT_LIMIT_BYTES
+        )
         if data is None:
             logger.warning("Graft %s: failed to read %s; aborting graft", job_id, path)
             if completion_command_id is not None:
@@ -223,30 +234,30 @@ async def graft_subjob_output(
             await store.update_job_merge_status(job_id, merge_status="graft-failed")
             return {"status": "error", "reason": "read-failed", "path": path}
         rel = path[len("output/") :]
+        copied += size
         files.append(
             {
                 "path": f"{dest}/{rel}",
                 "content_b64": base64.b64encode(data).decode("ascii"),
             }
         )
-
+    file_count = len(files)
     if left_out:
-        # Decided by size alone, so a repeat of the command decides the same.
         logger.warning(
-            "Graft %s: %d file(s) are too large for one commit and stay on %s",
+            "Graft %s: %d file(s) over the size limit stay on %s",
             job_id,
             len(left_out),
             subjob_branch,
         )
-        notice = (
-            "These files are too large to be copied here. "
-            f"They are on the branch {subjob_branch} of this repository:\n\n"
-            + "".join(f"- {path}\n" for path in left_out)
+        note = (
+            "These files of the subjob were too large to copy here. They are on "
+            f"the branch `{subjob_branch}` of this repository:\n\n"
+            + "".join(f"- {path} ({size} bytes)\n" for path, size in left_out)
         )
         files.append(
             {
-                "path": f"{dest}/FILES_LEFT_OUT.txt",
-                "content_b64": base64.b64encode(notice.encode("utf-8")).decode("ascii"),
+                "path": f"{dest}/NOT_COPIED-{short_id}.md",
+                "content_b64": base64.b64encode(note.encode("utf-8")).decode("ascii"),
             }
         )
 
@@ -277,7 +288,7 @@ async def graft_subjob_output(
         "Grafted subjob %s/%s output (%d files) to %s:%s",
         short_id,
         config_name,
-        len(files),
+        file_count,
         base_branch,
         dest,
     )
@@ -286,7 +297,8 @@ async def graft_subjob_output(
         "base_branch": base_branch,
         "output_path": dest,
         "ordinal": ordinal,
-        "files": len(files),
+        "files": file_count,
+        **({"left_out": [path for path, _ in left_out]} if left_out else {}),
     }
 
 

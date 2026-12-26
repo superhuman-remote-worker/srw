@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 from uuid import UUID
 
+from shared.workspace_disk import volume_uid_from_backing
+
 
 CLAIM_RETIREMENT_KEY = "_stateless_claim_retirement"
 WORKSPACE_RETIREMENT_PENDING_KEY = "_stateless_workspace_retirement_pending"
@@ -746,8 +748,9 @@ async def keep_input_behind_idle_release_on_conn(
     )
 
 
-def stateless_retirement_release_authorized(metadata: Any) -> dict[str, Any]:
-    """Return exact terminal authority only when external cleanup may begin."""
+def stateless_retirement_past_residents(metadata: Any) -> dict[str, Any]:
+    """Return exact terminal authority whose residents are retired: the End can
+    go on without a person, its shell stage included."""
 
     marker = stateless_retirement_authority(metadata)
     if marker is None:
@@ -756,6 +759,13 @@ def stateless_retirement_release_authorized(metadata: Any) -> dict[str, Any]:
         raise RuntimeError("terminal claimant is not quiesced")
     if marker["resident_cleanup_required"] and not marker["residents_retired"]:
         raise RuntimeError("workspace residents are not retired")
+    return marker
+
+
+def stateless_retirement_release_authorized(metadata: Any) -> dict[str, Any]:
+    """Return exact terminal authority only when external cleanup may begin."""
+
+    marker = stateless_retirement_past_residents(metadata)
     if marker["shell_retirement_required"] and not marker["remote_retired"]:
         raise RuntimeError("workspace shell is not retired")
     return marker
@@ -841,10 +851,14 @@ def stateless_settled_retirement_authority(
         retained = unpublished.get("retained")
         restored = unpublished.get("restored")
         # A refused restore's files wait in the snapshot of the Pod it
-        # replaces, whose binding the Session keeps.
+        # replaces, or on that Pod's volume; the Session keeps the binding.
+        # Which claim it was, the database checks against ``restored``.
         if restored is not None:
+            volume_uid = volume_uid_from_backing(backing_id)
             expected_backing = (
                 f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+                if volume_uid is None
+                else f"k8s-pvc:{unpublished['namespace']}:{volume_uid}"
             )
         elif retained is not None:
             expected_backing = (
@@ -1388,6 +1402,7 @@ __all__ = [
     "set_idle_release_wake_on_conn",
     "stateless_stop_markers",
     "stateless_retirement_authority",
+    "stateless_retirement_past_residents",
     "stateless_retirement_release_authorized",
     "stateless_settled_retirement_authority",
     "unresolved_claim_losses",

@@ -394,7 +394,9 @@ async def test_the_observed_operator_hold_is_lifted_with_the_join(
         await conn.execute(
             "UPDATE jobs SET context=context || "
             "jsonb_build_object('_operator_pause_hold', "
-            "jsonb_build_object('hold_id', 'seen-hold')) WHERE id=$1",
+            "jsonb_build_object('hold_id', 'seen-hold', "
+            "'source', 'workspace_disk_full')), "
+            "error_message='The disk is full.' WHERE id=$1",
             job_id,
         )
     ops = _ops(tmp_path, db, provider)
@@ -408,7 +410,9 @@ async def test_the_observed_operator_hold_is_lifted_with_the_join(
     )
 
     assert answer["status"] == "queued"
-    context = _context(await _job_row(db, job_id))
+    row = await _job_row(db, job_id)
+    context = _context(row)
+    assert row["error_message"] is None
     assert "_operator_pause_hold" not in context
     assert context["last_operator_pause_hold"]["hold_id"] == "seen-hold"
     assert context["queued_feedback"].endswith(SECOND)

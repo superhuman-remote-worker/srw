@@ -28,6 +28,7 @@ THREAD = "11111111-1111-4111-8111-111111111111"
 GENERATION = "22222222-2222-4222-8222-222222222222"
 TOKEN = "33333333-3333-4333-8333-333333333333"
 OPERATION = "44444444-4444-4444-8444-444444444444"
+IDENTITY = SimpleNamespace(provision_generation="66666666-6666-4666-8666-666666666666")
 POD = {
     "pod_name": "srw-agent-s-1",
     "pod_uid": "55555555-5555-4555-8555-555555555555",
@@ -36,7 +37,14 @@ POD = {
 }
 
 
-def _operations(store: MagicMock) -> PinnedRetirementOperations:
+def _operations(
+    store: MagicMock, *, takes_its_disk=False
+) -> PinnedRetirementOperations:
+    vm_provisioner = MagicMock()
+    vm_provisioner.vm_takes_its_disk = AsyncMock(return_value=takes_its_disk)
+    store.get_thread = AsyncMock(
+        return_value={"id": THREAD, "metadata": {"vm": vars(IDENTITY)}}
+    )
     return PinnedRetirementOperations(
         PinnedRetirementDependencies(
             store=store,
@@ -44,7 +52,7 @@ def _operations(store: MagicMock) -> PinnedRetirementOperations:
             persistent_provisioner=MagicMock(),
             container_provisioner=MagicMock(),
             docker_provisioner=MagicMock(),
-            vm_provisioner=MagicMock(),
+            vm_provisioner=vm_provisioner,
             recovery_store=MagicMock(),
             session_router=MagicMock(),
             resolve_protected_reader_backend=AsyncMock(),
@@ -120,7 +128,7 @@ async def test_a_suspend_without_an_open_idle_operation_keeps_the_end_permit(
     store.fetchval = AsyncMock(return_value=False)
 
     permit = await _operations(store)._admit_vm_cleanup(
-        THREAD, object(), purge_disk=False, retirement=_retirement()
+        THREAD, IDENTITY, purge_disk=False, retirement=_retirement()
     )
 
     assert permit is permits.end
@@ -146,7 +154,7 @@ async def test_an_end_never_asks_for_the_idle_permit(permits, retirement, monkey
 
     await _operations(store)._admit_vm_cleanup(
         THREAD,
-        object(),
+        IDENTITY,
         purge_disk=bool(retirement["permanent"]),
         retirement=retirement,
     )
@@ -173,11 +181,62 @@ async def test_a_refused_idle_permit_holds_the_stop(permits, monkeypatch):
     assert permits.calls["end"] == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [True, None])
+async def test_the_last_question_before_the_stop_is_whether_the_disk_stays(
+    permits, answer
+):
+    store = MagicMock()
+    store.fetchval = AsyncMock(return_value=True)
+    operations = _operations(store, takes_its_disk=answer)
+    identity = object()
+
+    assert (
+        await operations._admit_vm_cleanup(
+            THREAD, identity, purge_disk=False, retirement=_retirement()
+        )
+        is None
+    )
+
+    asked = operations.dependencies.vm_provisioner.vm_takes_its_disk
+    asked.assert_awaited_once_with(THREAD, identity)
+    # Nothing was admitted that would have to be finished.
+    assert permits.calls == {"idle": [], "end": []}
+
+
+@pytest.mark.asyncio
+async def test_an_end_goes_on_when_the_disk_stays(permits):
+    """Otherwise it saves the files first: ``test_session_end_saves_its_vm_*``."""
+    store = MagicMock()
+    operations = _operations(store)
+
+    permit = await operations._admit_vm_cleanup(
+        THREAD,
+        IDENTITY,
+        purge_disk=False,
+        retirement=_retirement(settle_status="ended"),
+    )
+
+    assert permit is permits.end
+    asked = operations.dependencies.vm_provisioner.vm_takes_its_disk
+    asked.assert_awaited_once_with(THREAD, IDENTITY)
+
+
+VM = {
+    "provision_generation": "88888888-8888-4888-8888-888888888888",
+    "vm_uid": "99999999-9999-4999-8999-999999999999",
+    "pvc_uid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+}
+
+
 def _operation() -> dict:
     return {
         "id": OPERATION,
+        "owner_kind": "thread",
         "owner_id": THREAD,
         "release_kind": "pinned_thread",
+        "admitted_at": None,
+        **VM,
         "thread_runtime_generation": GENERATION,
         "thread_retirement_token": TOKEN,
         "thread_agent_stop_verified_at": None,
@@ -217,6 +276,7 @@ def _service(*, funnel: list[str], actuator: bool, thread_after: str):
     )
     provisioner = MagicMock()
     provisioner.attest_vm_idle_stop = AsyncMock(return_value={"kind": "stop"})
+    provisioner.vm_takes_its_disk = AsyncMock(return_value=False)
     service = VMIdleLifecycleService(
         db, provisioner, MagicMock(), thread_retirement=thread_retirement
     )
@@ -251,6 +311,29 @@ async def test_release_drives_the_actuator_when_the_funnel_waits_for_zero():
     service.store.complete_release.assert_awaited_once_with(
         OPERATION, evidence={"kind": "stop"}
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [True, None])
+async def test_release_stops_nothing_while_the_vm_may_take_its_disk(answer):
+    service, pinned, thread_retirement = _service(
+        funnel=[], actuator=True, thread_after="awaiting_user"
+    )
+    service.provisioner.vm_takes_its_disk.return_value = answer
+
+    assert not await service._release_thread(_operation(), current=lambda: True)
+
+    owner, identity = service.provisioner.vm_takes_its_disk.await_args.args
+    assert owner == THREAD
+    assert (
+        identity.provision_generation,
+        identity.vm_uid,
+        identity.rootdisk_pvc_uid,
+    ) == tuple(VM.values())
+    # Neither the agent nor the VM.
+    thread_retirement.end_thread_flow.assert_not_awaited()
+    pinned.recover_captured_process_zero.assert_not_awaited()
+    service.store.complete_release.assert_not_awaited()
 
 
 @pytest.mark.asyncio

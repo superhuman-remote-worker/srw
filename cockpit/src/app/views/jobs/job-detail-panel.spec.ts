@@ -275,7 +275,7 @@ describe('workspace lifecycle detail', () => {
   it('shows the held reason', () => {
     const text = renderLifecycle({state: 'wake_held', reason_code: 'restore_failed'});
     expect(text).toContain('Workspace start needs attention');
-    expect(text).toContain('The saved workspace could not be restored. Continue the job to try again.');
+    expect(text).toContain('The saved workspace could not be restored. Continue, or send a message, to try again.');
   });
 
   it('shows the other two held reasons and the generic text for an unknown one', () => {
@@ -283,7 +283,7 @@ describe('workspace lifecycle detail', () => {
       .toContain('The snapshot store cannot be reached.');
     TestBed.resetTestingModule();
     expect(renderLifecycle({state: 'wake_held', reason_code: 'workspace_start_failed'}))
-      .toContain('The workspace could not be started. Continue the job to try again.');
+      .toContain('The workspace could not be started. Continue, or send a message, to try again.');
     TestBed.resetTestingModule();
     expect(renderLifecycle({state: 'wake_held', reason_code: 'not_a_known_code'}))
       .toContain('The workspace is waiting for a safe retry.');
@@ -304,6 +304,13 @@ describe('workspace lifecycle detail', () => {
     expect(forGood).toContain('The workspace does not answer');
     expect(forGood).toContain('kept until you delete the job');
     expect(forGood).not.toContain('Next retry');
+  });
+
+  it('does not say that files are kept while their volume is being deleted', () => {
+    const text = renderLifecycle({state: 'unsaved', reason_code: 'volume_being_deleted', kept_until: null});
+    expect(text).toContain('Files not saved');
+    expect(text).toContain('is being deleted before its files were saved');
+    expect(text).not.toContain('is kept');
   });
 
   it('shows nothing extra without a since time', () => {
@@ -328,7 +335,7 @@ describe('workspace rebuilt from Git', () => {
   afterEach(() => TestBed.resetTestingModule());
 
   // The panel reads the list row, which says where the workspace came from.
-  function renderRestored(job: Partial<JobSummary>): HTMLElement {
+  function renderRestored(job: Partial<JobSummary>, detail: Partial<Job> | null = null): HTMLElement {
     TestBed.configureTestingModule({
       imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
         langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
@@ -345,7 +352,9 @@ describe('workspace rebuilt from Git', () => {
       workspace_contract: {assigned_backend: 'sandbox', state: 'waiting'},
       ...job,
     } as JobSummary)});
-    Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+    Object.defineProperty(fixture.componentInstance, 'data', {
+      value: signal(detail && {loading: false, detail: {id: 'job-rebuilt', ...job, ...detail}}),
+    });
     fixture.detectChanges();
     return fixture.nativeElement as HTMLElement;
   }
@@ -359,7 +368,7 @@ describe('workspace rebuilt from Git', () => {
       workspace_restored_at: '2026-12-07T10:00:00Z',
     }));
     expect(text).toContain('Workspace rebuilt from Git on');
-    expect(text).toContain('Files that were never committed were not kept.');
+    expect(text).toContain('Files that were never pushed were not carried over.');
     const time = formatDate('2026-12-07T10:00:00Z', 'short', 'en-US').replace(/\s+/g, ' ');
     expect(text).toContain(`Workspace rebuilt from Git on ${time}.`);
   });
@@ -372,13 +381,31 @@ describe('workspace rebuilt from Git', () => {
     expect(fact(renderRestored({snapshot_kept_until: null}))).toBeUndefined();
   });
 
+  it.each([true, false, undefined])('says whether the old files were saved: %s', saved => {
+    const text = textOf(renderRestored({
+      workspace_restored_from: 'git',
+      workspace_restored_at: '2026-12-07T10:00:00Z',
+    }, {workspace_saved_copy: saved}));
+    expect(text).toContain('Workspace rebuilt from Git on');
+    expect(text.includes('A saved copy of the old files is in the snapshot store. It was not put back.'))
+      .toBe(saved === true);
+  });
+
   it('shows nothing for a snapshot restore', () => {
     const text = textOf(renderRestored({
       workspace_restored_from: 'snapshot',
       workspace_restored_at: '2026-12-07T10:00:00Z',
     }));
     expect(text).not.toContain('Workspace rebuilt from Git on');
-    expect(text).not.toContain('Files that were never committed were not kept.');
+    expect(text).not.toContain('Files that were never pushed were not carried over.');
+  });
+
+  it.each([['en', en], ['de-DE', de]])('says the same of the IDE that opened from Git (%s)', (_lang, {jobs}) => {
+    expect(jobs.lifecycle.rebuiltFromGit).toMatch(/pushed|gepusht/);
+    expect(jobs.ide.fromGit).toMatch(/pushed|gepusht/);
+    expect(jobs.ide.fromGit).not.toMatch(/commit/);
+    // The next sentence may be that a copy was saved.
+    expect(jobs.lifecycle.rebuiltFromGit).not.toMatch(/not kept/);
   });
 
   it('shows the line beside the lifecycle block, not inside it', () => {
@@ -631,7 +658,7 @@ describe('paused reason', () => {
     });
     afterEach(() => TestBed.resetTestingModule());
 
-    it('shows the cause and what Resume does on the panel', () => {
+    const panelText = (job: Partial<JobSummary>, data: unknown) => {
       TestBed.configureTestingModule({
         imports: [
           JobDetailPanelComponent,
@@ -652,17 +679,40 @@ describe('paused reason', () => {
           description: 'Transcribe the talk',
           status: 'paused',
           created_at: '2026-11-20T08:00:00Z',
-          error_message: reason,
+          ...job,
         } as unknown as JobSummary),
       });
-      Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+      Object.defineProperty(fixture.componentInstance, 'data', {value: signal(data)});
 
       fixture.detectChanges();
 
-      const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
+      return (fixture.nativeElement as HTMLElement).textContent ?? '';
+    };
+
+    it('shows the cause and what Resume does on the panel', () => {
+      const text = panelText({error_message: reason}, null);
       expect(text).toContain('Why it is paused');
       expect(text).toContain('workspace ran out of memory (limit 4 GiB)');
       expect(text).toContain("Resume raises the job's memory limit to 8 GiB.");
+    });
+
+    it.each([
+      ['its project was archived', {freeze_type: 'project_archived'}, en.jobs.detail.projectArchived],
+      ['its last report is parked', {held_by: 'completion_report_parked'}, en.jobs.detail.reportParked],
+      ['its parent is stopped', {held_by: null, held_by_job_id: 'parent-1'}, en.jobs.detail.parentStopped],
+    ] as [string, Partial<JobSummary>, string][])('says why a job is paused: %s', (_what, held, why) => {
+      const text = panelText({error_message: reason, ...held}, null);
+      expect(text).toContain('Why it is paused');
+      expect(text).toContain(why);
+      expect(text).not.toContain(reason);
+      expect(text.includes(en.jobs.action.openParent)).toBe('held_by_job_id' in held);
+      TestBed.resetTestingModule();
+      expect(panelText({...held, status: 'processing'}, null)).not.toContain('Why it is paused');
+    });
+
+    it('reads an archived project from the full job where the row has no field for it', () => {
+      const detail = {freeze_data: JSON.stringify({freeze_type: 'project_archived'})};
+      expect(panelText({}, {loading: true, detail})).toContain(en.jobs.detail.projectArchived);
     });
   });
 });

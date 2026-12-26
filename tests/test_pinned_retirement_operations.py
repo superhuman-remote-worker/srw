@@ -392,6 +392,7 @@ async def test_vm_recovery_stops_exact_pod_before_releasing_captured_vm(
         ssh_host="vm.internal",
         ssh_port=22,
         purge_disk=True,
+        stop_without_guest=True,
         entity_type="thread",
         capture_snapshot=False,
     )
@@ -456,6 +457,7 @@ async def test_idle_soft_retirement_stops_captured_pod_before_vm_effect() -> Non
             "runtime_retirement_permanent": False,
         }
     )
+    store.fetchval = AsyncMock(return_value=True)
     actor = MagicMock()
     actor.is_available = True
 
@@ -467,6 +469,14 @@ async def test_idle_soft_retirement_stops_captured_pod_before_vm_effect() -> Non
         events.append("vm_stop")
         return VMTeardownResult("completed", True)
 
+    async def merge_vm(_thread, _generation, updates):
+        events.append(updates)
+        return True
+
+    async def complete(*_args):
+        events.append("clean_up_closed")
+
+    store.merge_thread_vm_context_if_provision_generation = merge_vm
     actor.delete_agent_pod_exact = AsyncMock(side_effect=delete_pod)
     actor.agent_pod_authority = AsyncMock(
         side_effect=["exact_terminal", "exact_absent"]
@@ -475,6 +485,7 @@ async def test_idle_soft_retirement_stops_captured_pod_before_vm_effect() -> Non
     vm = MagicMock()
     vm.lifecycle_available = True
     vm.release_vm_captured = AsyncMock(side_effect=release_vm)
+    vm.rootdisk_went_with_vm = AsyncMock(return_value=False)
     operations = _operations(
         store=store,
         agent_provisioner=actor,
@@ -497,7 +508,7 @@ async def test_idle_soft_retirement_stops_captured_pod_before_vm_effect() -> Non
         patch.object(
             PinnedRetirementOperations,
             "_complete_vm_cleanup",
-            AsyncMock(),
+            complete,
         ),
         patch.object(
             PinnedRetirementOperations,
@@ -510,7 +521,14 @@ async def test_idle_soft_retirement_stops_captured_pod_before_vm_effect() -> Non
             cleanup_agent_pod=True,
             stop_agent_before_workspace=True,
         )
-    assert events == ["agent_stop", "vm_stop"]
+    # An open clean-up is repeated after a crash, a closed one is not. So the
+    # disk is recorded first.
+    assert events == [
+        "agent_stop",
+        "vm_stop",
+        {"rootdisk": "kept"},
+        "clean_up_closed",
+    ]
     actor.delete_agent_pod_exact.assert_awaited_once_with(
         "srw-agent-pinned",
         expected_pod_uid="55555555-5555-4555-8555-555555555555",

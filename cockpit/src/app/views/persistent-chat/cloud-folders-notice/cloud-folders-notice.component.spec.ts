@@ -1,4 +1,5 @@
 import { Component, Input, ɵresolveComponentResources } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { TranslocoPipe, TranslocoTestingModule } from '@jsverse/transloco';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -227,7 +228,7 @@ describe('CloudFoldersNoticeComponent', () => {
       ],
     });
     TestBed.overrideComponent(CloudFoldersNoticeComponent, {
-      set: { styleUrl: undefined, styles: [''], imports: [TranslocoPipe, IconStub] },
+      set: { styleUrl: undefined, styles: [''], imports: [NgTemplateOutlet, TranslocoPipe, IconStub] },
     });
     await TestBed.compileComponents();
     fixture = TestBed.createComponent(CloudFoldersNoticeComponent);
@@ -287,6 +288,65 @@ describe('CloudFoldersNoticeComponent', () => {
     expect(text).toContain('docs: 1 more file(s)');
     expect(text).toContain('an unknown number of files in home');
     expect(root.querySelector('.cfn')?.classList.contains('cfn--ok')).toBe(false);
+  });
+
+  it('says that files are uploaded after the next message, folded too', async () => {
+    const later = { folder: 'docs', count: 1, files: ['a.txt'], waits: true as const };
+    const gone = { folder: 'photos', count: 1, files: ['b.jpg'] };
+    for (const folded of [false, true]) {
+      const root = await render({ problems: [], lostUploads: [later], folded });
+      expect(text(root.querySelector<HTMLElement>('[data-testid="cloud-uploads-later"]')!)).toBe(
+        'Not uploaded yet: docs/a.txt. They are uploaded after the next message to the session once the cloud answers again.',
+      );
+      expect(root.querySelector('[data-testid="cloud-uploads-lost"]')).toBeNull();
+      expect(root.querySelector('.cfn')?.classList.contains('cfn--ok')).toBe(false);
+      TestBed.resetTestingModule();
+    }
+    const both = await render({ problems: [], lostUploads: [later, gone] });
+    expect([...both.querySelectorAll<HTMLElement>('li')].map(text)).toEqual(['photos/b.jpg']);
+  });
+
+  it('says where the home folder still has files of a detached folder', async () => {
+    const root = await render({
+      problems: [],
+      lostUploads: [
+        { folder: 'docs', count: 1, files: ['a.txt'], keptIn: '~/unsent-cloud-files/docs-1' },
+        { folder: 'photos', count: 1, files: ['b.jpg'] },
+      ],
+    });
+    const kept = [...root.querySelectorAll<HTMLElement>('[data-testid="cloud-uploads-kept"]')].map(text);
+    expect(kept).toEqual([
+      "Files from docs that were not uploaded are in ~/unsent-cloud-files/docs-1 in the session's home folder. Resume the session to get them.",
+    ]);
+  });
+
+  it('says in a running session where the files of a detached folder are, folded too', async () => {
+    const putAside = [
+      { folder: 'docs', count: 3, files: ['a.txt', 'sub/b.txt'], keptIn: '~/unsent-cloud-files/docs-1' },
+      { folder: 'home', count: null, files: [], keptIn: '~/unsent-cloud-files/home-1' },
+    ];
+    for (const folded of [false, true]) {
+      const root = await render({ problems: [], putAside, folded });
+      const said = [...root.querySelectorAll<HTMLElement>('[data-testid="cloud-files-put-aside"]')].map(text);
+      expect(said).toEqual([
+        "Files from docs that were not uploaded are in ~/unsent-cloud-files/docs-1 in the session's home folder.",
+        "Files from home that were not uploaded are in ~/unsent-cloud-files/home-1 in the session's home folder.",
+      ]);
+      const names = [...root.querySelectorAll<HTMLElement>('li')].map(text);
+      expect(names).toEqual(['docs/a.txt', 'docs/sub/b.txt', 'docs: 1 more file(s)', 'an unknown number of files in home']);
+      // The session has not ended, and it is no state that is all right.
+      expect(root.querySelector('[data-testid="cloud-uploads-lost"]')).toBeNull();
+      expect(root.querySelector('.cfn')?.classList.contains('cfn--ok')).toBe(false);
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('uses the words of an End for it, without the way back to a session that runs', () => {
+    for (const { sessions } of [en, de]) {
+      const { keptIn, putAside } = sessions.uploads;
+      expect(keptIn.startsWith(`${putAside} `)).toBe(true);
+      expect(putAside.match(/\./g)).toHaveLength(1);
+    }
   });
 
   it('says when the agent is too old to manage the folders', async () => {

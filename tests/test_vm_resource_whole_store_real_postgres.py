@@ -164,7 +164,9 @@ async def waiter(
     lane="pinned",
     request_options=None,
     execution_resolved=None,
+    prepare=None,
 ):
+    """``prepare(job, proposal)`` runs before the request is admitted."""
     config = whole_launcher_configuration()
     config.update(namespace="workers", storage_class="local")
     resource = config["resource_admission"]
@@ -193,6 +195,8 @@ async def waiter(
             user_id,
         )
         await db.execute("UPDATE jobs SET user_id=$2 WHERE id=$1", job, user_id)
+    if prepare is not None:
+        await prepare(job, proposal)
     async with db.acquire() as conn, conn.transaction():
         return await VMCreationRetryStore(
             db, _resource_waiter_writer=store

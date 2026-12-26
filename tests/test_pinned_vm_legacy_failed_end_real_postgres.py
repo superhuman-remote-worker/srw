@@ -8,6 +8,7 @@ its protection finalizer (vault issue
 """
 
 import json
+import time
 from uuid import UUID, uuid4
 
 import pytest
@@ -314,6 +315,7 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
+    from fastapi import HTTPException
     from orchestrator import main
     from orchestrator.application import controls
     from orchestrator.services import agent_provisioner as agent_module
@@ -346,7 +348,7 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     )
     controller = SimpleNamespace(
         lifecycle_available=True,
-        prove_legacy_thread_vm_absent=AsyncMock(return_value=True),
+        prove_legacy_vm_absent=AsyncMock(return_value="gone"),
     )
     monkeypatch.setattr(vm_module, "vm_provisioner", controller)
     monkeypatch.setattr(legacy, "_first_seen", {})
@@ -364,7 +366,7 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     assert not await detector.retire_orphaned_pinned_runtime(
         candidate, dependencies=dependencies
     )
-    controller.prove_legacy_thread_vm_absent.assert_not_awaited()
+    controller.prove_legacy_vm_absent.assert_not_awaited()
     assert (await db.get_thread(thread_id))["runtime_retirement_token"] is None
     assert not detector._offline_retirement_backoff
 
@@ -372,11 +374,33 @@ async def test_offline_retirement_proves_the_vm_absent_then_releases_the_pod(
     legacy._first_seen[(thread_id, generation)] -= (
         legacy.LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS
     )
+    # That creation began as long ago.
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,provisioned_at}',"
+        "to_jsonb($2::int)) WHERE id=$1",
+        current["id"],
+        int(time.time()) - 3600,
+    )
+    # A person who ends it reads what helps, if waiting does not.
+    controller.prove_legacy_vm_absent.side_effect = legacy.VMTakesDiskAlong
+    with pytest.raises(HTTPException) as refused:
+        await dependencies.thread_retirement_operations().end_thread_flow(
+            thread_id,
+            dict(await db.get_thread(thread_id)),
+            permanent=False,
+            force=True,
+        )
+    assert refused.value.status_code == 409
+    assert refused.value.detail["reason"] == "legacy_vm_absence_pending"
+    assert "An operator has to" in refused.value.detail["message"]
+    assert (await db.get_thread(thread_id))["runtime_retirement_token"] is None
+    controller.prove_legacy_vm_absent.side_effect = None
+    controller.prove_legacy_vm_absent.reset_mock()
     assert await detector.retire_orphaned_pinned_runtime(
         candidate, dependencies=dependencies
     )
-    controller.prove_legacy_thread_vm_absent.assert_awaited_once_with(
-        thread_id, provision_generation=generation
+    controller.prove_legacy_vm_absent.assert_awaited_once_with(
+        thread_id, entity_type="thread", provision_generation=generation
     )
     pending = await db.get_thread(thread_id)
     assert pending["runtime_retirement_token"] is not None

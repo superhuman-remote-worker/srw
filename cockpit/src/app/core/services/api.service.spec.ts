@@ -58,6 +58,16 @@ describe('ApiService.createJob public wire contract', () => {
     await expect(pending).resolves.toEqual(response);
   });
 
+  it.each(['job', 'session'])('posts an IDE activation with the original %s lease', async (kind) => {
+    const pending = firstValueFrom(kind === 'job' ? api.startIdeSession('owner', 'original-lease') : api.startThreadIdeSession('owner', 'original-lease'));
+    const request = httpMock.expectOne(item => item.url.endsWith('/owner/ide'));
+    expect(request.request.method).toBe('POST');
+    expect(request.request.params.get('lease_id')).toBe('original-lease');
+    expect(request.request.body).toEqual({});
+    request.flush({status: 'active', access_lease_id: 'original-lease'});
+    await expect(pending).resolves.toMatchObject({access_lease_id: 'original-lease'});
+  });
+
   it('propagates structured refusal details without retrying or replacing them', async () => {
     const detail = {code: 'contract_conflict', message: 'Review the contract', paths: ['output/report.txt']};
     const pending = firstValueFrom(api.createJob({description: 'Rejected draft', datasource_ids: []}));
@@ -67,6 +77,38 @@ describe('ApiService.createJob public wire contract', () => {
     request.flush({detail}, {status: 409, statusText: 'Conflict'});
     await rejected;
     httpMock.expectNone((item) => item.url.endsWith('/jobs'));
+  });
+});
+
+describe('ApiService job decisions', () => {
+  it.each([
+    ['approveJob', 'approve', (api: ApiService, options: object) => api.approveJob('job-1', undefined, options)],
+    ['resumeJob', 'resume', (api: ApiService, options: object) => api.resumeJob('job-1', undefined, undefined, options)],
+    ['upgradeJobToVm', 'upgrade-to-vm', (api: ApiService, options: object) => api.upgradeJobToVm('job-1', options)],
+  ] as const)('%s hands the refusal to who asked for it, else says it in a toast', async (_name, path, send) => {
+    const toast = {success: vi.fn(), danger: vi.fn()};
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      ApiService, provideHttpClient(), provideHttpClientTesting(),
+      {provide: AppToastService, useValue: toast},
+      {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+      {provide: ErrorMessageService, useValue: {translate: (error: HttpErrorResponse) => error.error.detail}},
+    ]});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const http = TestBed.inject(HttpTestingController);
+    const answer = (options: object) => {
+      const pending = firstValueFrom(send(TestBed.inject(ApiService), options));
+      http.expectOne((item) => item.url.endsWith(`/jobs/job-1/${path}`))
+        .flush({detail: 'Merge it first.'}, {status: 403, statusText: 'Forbidden'});
+      return pending;
+    };
+    const refused = vi.fn();
+    await expect(answer({refused})).resolves.toBeNull();
+    expect(refused).toHaveBeenCalledWith('Merge it first.');
+    expect(toast.danger).not.toHaveBeenCalled();
+
+    await expect(answer({})).resolves.toBeNull();
+    expect(toast.danger).toHaveBeenCalledWith('Merge it first.');
   });
 });
 
@@ -82,24 +124,34 @@ describe('ApiService.resumeJob with files that are not saved', () => {
     ]});
     const api = TestBed.inject(ApiService);
     const http = TestBed.inject(HttpTestingController);
-    const refused = vi.fn();
+    const unsaved = vi.fn();
     const answers: unknown[] = [];
 
-    api.resumeJob('job-1', undefined, undefined, {refused}).subscribe((answer) => answers.push(answer));
+    api.resumeJob('job-1', undefined, undefined, {unsaved}).subscribe((answer) => answers.push(answer));
     const first = http.expectOne((item) => item.url.endsWith('/jobs/job-1/resume'));
     expect(first.request.body).toEqual({});
     first.flush({detail: {code: 'workspace_files_not_saved', message: 'Not saved'}}, {status: 409, statusText: 'Conflict'});
-    expect(refused).toHaveBeenCalledTimes(1);
+    expect(unsaved).toHaveBeenCalledTimes(1);
     expect(error).not.toHaveBeenCalled();
 
-    api.resumeJob('job-1', undefined, undefined, {discard: true, refused}).subscribe((answer) => answers.push(answer));
+    api.resumeJob('job-1', undefined, undefined, {discard: true, unsaved}).subscribe((answer) => answers.push(answer));
     const second = http.expectOne((item) => item.url.endsWith('/jobs/job-1/resume'));
     expect(second.request.body).toEqual({discard_unsaved_files: true});
     second.flush({detail: 'Workspace cleanup is still pending'}, {status: 409, statusText: 'Conflict'});
-    expect(refused).toHaveBeenCalledTimes(1);
+    expect(unsaved).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledTimes(1);
     expect(answers).toEqual([null, null]);
     http.verify();
+  });
+});
+
+describe('the texts of a refused Resume', () => {
+  it.each([['en', en], ['de-DE', de]])('ask for nothing that cannot be done (%s)', (_lang, texts) => {
+    // A job cancelled after a phase is refused too, and cannot be approved.
+    expect(texts.errors.code.feedback_required).not.toMatch(/approve|genehmig/i);
+    // For a person, who has no request body.
+    expect(texts.errors.code.workspace_files_not_saved).toBeTruthy();
+    expect(texts.errors.code.workspace_files_not_saved).not.toContain('discard_unsaved_files');
   });
 });
 
@@ -119,10 +171,10 @@ describe('ApiService.resumeJob while the last workspace is cleaned up', () => {
     ]});
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const http = TestBed.inject(HttpTestingController);
-    const refused = vi.fn();
+    const unsaved = vi.fn();
     const answers: unknown[] = [];
 
-    TestBed.inject(ApiService).resumeJob('job-1', 'go on', undefined, {refused})
+    TestBed.inject(ApiService).resumeJob('job-1', 'go on', undefined, {unsaved})
       .subscribe((answer) => answers.push(answer));
     http.expectOne((item) => item.url.endsWith('/jobs/job-1/resume')).flush(
       {detail: {code: 'workspace_cleanup_in_progress', message: 'server text'}},
@@ -130,7 +182,7 @@ describe('ApiService.resumeJob while the last workspace is cleaned up', () => {
     );
 
     expect(answers).toEqual([null]);
-    expect(refused).not.toHaveBeenCalled();
+    expect(unsaved).not.toHaveBeenCalled();
     expect(danger).toHaveBeenCalledTimes(1);
     expect(danger.mock.calls[0][0]).toContain(sentence);
     http.verify();

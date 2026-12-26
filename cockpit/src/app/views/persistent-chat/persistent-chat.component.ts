@@ -71,7 +71,9 @@ import {ToolCardView} from '../../core/models/tool-card.model';
 import {buildDelegateBatchMembers, DelegateBatchMember} from '../../core/models/delegate-batch.model';
 import {toolCardViewFromEvent} from '../../core/tools/tool-card-adapters';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
-import {workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
+import {lostUploadsMessage} from '../../core/util/cloud-uploads';
+import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
+import {vmCheckFailedMessage, workspaceLifecycleReasonKey, workspaceLifecycleSince, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {I18nService} from '../../core/services/i18n.service';
 import {FileHandlingService} from '../../core/services/file-handling.service';
@@ -124,16 +126,6 @@ interface Suggestion {
     icon: string;
     en: string;
     de: string;
-}
-
-interface PendingVmIdeOpen {
-    threadId: string;
-    tab: Window;
-    leaseId: string | null;
-    timer: ReturnType<typeof setInterval> | null;
-    state: 'pending' | 'abandoned' | 'handedOff';
-    leaseCloseRequested: boolean;
-    applyLifecycle: ReturnType<PersistentChatService['captureWorkspaceLifecycleUpdate']>;
 }
 
 const HELP_COMMAND = '/help';
@@ -1444,10 +1436,13 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
       <!-- A VM Session's lifecycle, else a container Session's (asleep,
            waking, release held). Only the container line says since when
            and, while asleep with no message waiting, how to bring it back;
-           the VM line is as it was. -->
+           the VM line is as it was. Without its storage nothing starts: the
+           reason alone. -->
       @if (statusLifecycle(); as lifecycle) {
         <div class="vm-lifecycle" role="status">
-          {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
+          @if (!storageLost(lifecycle)) {
+            {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
+          }
           @if (!chat.workspaceLifecycle()) {
             @if (lifecycleSince(lifecycle); as since) {
               · {{ 'jobs.lifecycle.since' | transloco: {time: (since | date:'shortTime')} }}
@@ -1457,7 +1452,8 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             · {{ 'jobs.lifecycle.idleAt' | transloco }} {{ lifecycle.idle_expires_at | date:'shortTime' }}
           }
           @if (lifecycle.reason_code) {
-            · {{ lifecycleReasonKey(lifecycle.reason_code) | transloco }}
+            @if (!storageLost(lifecycle)) { · }
+            {{ lifecycleReasonKey(lifecycle.reason_code) | transloco }}
           }
           @if (lifecycle.next_retry_at) {
             · {{ 'jobs.lifecycle.nextRetry' | transloco }} {{ lifecycle.next_retry_at | date:'shortTime' }}
@@ -1502,6 +1498,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         [protectedCloud]="chat.cloudFoldersProtected()"
         [agentOutdated]="chat.cloudFoldersAgentOutdated()"
         [lostUploads]="chat.cloudUploadsLost()"
+        [putAside]="chat.cloudFilesPutAside()"
         (showReview)="showCloudReview()"
       />
 
@@ -2453,6 +2450,11 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               <div class="resume-eyebrow">{{ 'chat.ended.eyebrow' | transloco }}</div>
               <h3 class="resume-title">{{ 'chat.ended.title' | transloco }}</h3>
               <p class="resume-text">{{ 'chat.ended.body' | transloco }}</p>
+              @if (chat.vmFilesNotSaved()) {
+                <p class="resume-text" data-testid="ended-vm-files-not-saved">
+                  {{ 'sessions.vmFilesNotSaved' | transloco }}
+                </p>
+              }
             </div>
             <div class="resume-actions">
               <app-button variant="primary"
@@ -3685,18 +3687,20 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     /** The status line's lifecycle: a VM Session's, else a container
      *  Session's. The VM gates (IDE, SSH, menus) read the VM one alone. */
     readonly statusLifecycle = computed(() => this.chat.workspaceLifecycle() ?? this.chat.containerLifecycle());
+    readonly storageLost = workspaceStorageLost;
     /** A container Session's workspace is asleep or on its way back, so a
      *  message waits for it rather than for an agent. */
-    readonly containerWaking = computed(() => !this.chat.workspaceLifecycle() &&
+    readonly containerWaking = computed(() => !this.chat.workspaceLifecycle() && !this.containerHeld() &&
         ['suspended', 'waking'].includes(this.chat.containerLifecycle()?.state ?? ''));
-    /** A container Session's idle release is held: a message waits until the
-     *  release works, and the status line gives the reason. */
+    /** A container Session's idle release is held, or its storage is lost: a
+     *  message waits until that is over, and the status line gives the reason. */
     readonly containerHeld = computed(() => !this.chat.workspaceLifecycle() &&
-        this.chat.containerLifecycle()?.state === 'release_held');
+        (this.chat.containerLifecycle()?.state === 'release_held' ||
+            workspaceStorageLost(this.chat.containerLifecycle())));
     readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
     readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
     private idePollingTimer: ReturnType<typeof setInterval> | null = null;
-    private pendingVmIdeOpen: PendingVmIdeOpen | null = null;
+    private pendingVmIdeOpen: VmIdeTab | null = null;
     private vmIdeOpenDestroyed = false;
     private idePollingAttempts = 0;
 
@@ -3716,9 +3720,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         effect(() => {
             const connected = this.chat.isConnected();
             const threadId = this.chat.threadId();
-            if (this.pendingVmIdeOpen && this.pendingVmIdeOpen.threadId !== threadId) {
-                this.abandonVmIdeOpen(this.pendingVmIdeOpen);
-            }
+            if (this.pendingVmIdeOpen?.ownerId !== threadId) this.pendingVmIdeOpen?.abandon();
             if (connected && threadId) {
                 this.startIdePolling(threadId);
             } else {
@@ -4153,7 +4155,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // Don't disconnect — keep session alive across navigation
         this.stopIdePolling();
         this.vmIdeOpenDestroyed = true;
-        if (this.pendingVmIdeOpen) this.abandonVmIdeOpen(this.pendingVmIdeOpen);
+        this.pendingVmIdeOpen?.abandon();
         if (this.startupTickInterval) {
             clearInterval(this.startupTickInterval);
             this.startupTickInterval = null;
@@ -5164,95 +5166,23 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     openVmCodeServer(): void {
         const threadId = this.chat.threadId();
         if (!threadId || this.vmIdeOpenDestroyed) return;
-        const tab = window.open('', '_blank');
+        const tab = reserveVmIdeTab(this.transloco.translate('jobs.lifecycle.wakingTab'));
         if (!tab) {
             this.toast.warning(this.transloco.translate('jobs.lifecycle.popupBlocked'));
             return;
         }
-        tab.opener = null;
-        tab.document.title = this.transloco.translate('jobs.lifecycle.wakingTab');
-        tab.document.body.textContent = this.transloco.translate('jobs.lifecycle.wakingTab');
-        if (this.pendingVmIdeOpen) this.abandonVmIdeOpen(this.pendingVmIdeOpen);
-        const attempt: PendingVmIdeOpen = {
-            threadId, tab, leaseId: null, timer: null, state: 'pending',
-            leaseCloseRequested: false,
-            applyLifecycle: this.chat.captureWorkspaceLifecycleUpdate(threadId),
-        };
-        this.pendingVmIdeOpen = attempt;
-        // Keep the response callback after abandonment: the server may already
-        // have admitted a lease whose exact ID we still need to close.
-        this.api.startThreadIdeSession(threadId).subscribe(result => {
-            const leaseId = result?.access_lease_id;
-            attempt.leaseId = leaseId ?? null;
-            if (!this.isCurrentVmIdeOpen(attempt, result)) {
-                this.abandonVmIdeOpen(attempt);
-                return;
-            }
-            if (!result || !leaseId || result.status === 'unavailable') {
-                this.abandonVmIdeOpen(attempt);
-                this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-                return;
-            }
-            if (result.status === 'active' && result.code_server_url) {
-                this.handOffVmIdeOpen(attempt, result.code_server_url);
-                return;
-            }
-            let attempts = 0;
-            attempt.timer = setInterval(() => {
-                if (!this.isCurrentVmIdeOpen(attempt)) {
-                    this.abandonVmIdeOpen(attempt);
-                    return;
-                }
-                if (++attempts > 100) {
-                    this.abandonVmIdeOpen(attempt);
-                    this.toast.warning(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
-                    return;
-                }
-                this.api.getThreadIdeStatus(threadId, leaseId).subscribe(status => {
-                    if (!this.isCurrentVmIdeOpen(attempt, status)) {
-                        this.abandonVmIdeOpen(attempt);
-                        return;
-                    }
-                    if (status?.status === 'active' && status.code_server_url) {
-                        this.handOffVmIdeOpen(attempt, status.code_server_url);
-                    } else if (!status || status.status === 'unavailable' || status.status === 'failed') {
-                        this.abandonVmIdeOpen(attempt);
-                        this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-                    }
-                });
-            }, 3000);
-        });
-    }
-
-    private isCurrentVmIdeOpen(attempt: PendingVmIdeOpen, status?: IdeSessionStatus | null): boolean {
-        return attempt.state === 'pending' && !this.vmIdeOpenDestroyed
-            && this.pendingVmIdeOpen === attempt && !attempt.tab.closed
-            && attempt.applyLifecycle(status?.workspace_lifecycle);
-    }
-
-    private abandonVmIdeOpen(attempt: PendingVmIdeOpen): void {
-        if (attempt.state === 'handedOff') return;
-        if (attempt.state === 'pending') {
-            attempt.state = 'abandoned';
-            if (!attempt.tab.closed) attempt.tab.close();
-        }
-        if (attempt.timer) clearInterval(attempt.timer);
-        attempt.timer = null;
-        if (this.pendingVmIdeOpen === attempt) this.pendingVmIdeOpen = null;
-        if (attempt.leaseId && !attempt.leaseCloseRequested) {
-            attempt.leaseCloseRequested = true;
-            this.api.closeThreadIdeLease(attempt.threadId, attempt.leaseId).subscribe();
-        }
-    }
-
-    private handOffVmIdeOpen(attempt: PendingVmIdeOpen, url: string): void {
-        attempt.state = 'handedOff';
-        if (attempt.timer) clearInterval(attempt.timer);
-        attempt.timer = null;
-        this.pendingVmIdeOpen = null;
-        // The Ready popup now owns its transport and lease independently of
-        // the Session view. Navigation must not revoke that active IDE tab.
-        attempt.tab.location.href = url;
+        this.pendingVmIdeOpen?.abandon();
+        const applyLifecycle = this.chat.captureWorkspaceLifecycleUpdate(threadId);
+        this.pendingVmIdeOpen = new VmIdeTab(threadId, tab, {
+            open: () => this.api.startThreadIdeSession(threadId),
+            start: leaseId => this.api.startThreadIdeSession(threadId, leaseId),
+            status: leaseId => this.api.getThreadIdeStatus(threadId, leaseId),
+            close: leaseId => this.api.closeThreadIdeLease(threadId, leaseId),
+        }, messageKey => {
+            this.pendingVmIdeOpen = null;
+            if (messageKey) this.toast.warning(this.transloco.translate(messageKey));
+        }, answer => applyLifecycle(answer?.workspace_lifecycle));
+        this.pendingVmIdeOpen.start();
     }
 
     /**
@@ -5313,7 +5243,9 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         try {
             outcome = await this.chat.endSession();
         } catch (e: any) {
-            this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
+            const notBegun = vmCheckFailedMessage(e);
+            if (notBegun) this.toast.warning(notBegun);
+            else this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
             this.isDisconnecting.set(false);
             return;
         }
@@ -5329,8 +5261,8 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         }
         const lost = this.chat.cloudUploadsLost();
         if (lost.length) {
-            const files = this.chat.describeUploads(lost);
-            this.toast.warning(this.transloco.translate('sessions.uploads.lost', {files}), {duration: 0});
+            const message = lostUploadsMessage('end', lost, (key, params) => this.transloco.translate(key, params));
+            this.toast.warning(message, {duration: 0});
         }
         // Leaving destroys this component, so clearing the flag is normally
         // moot — but a guard can refuse the navigation, and then the header

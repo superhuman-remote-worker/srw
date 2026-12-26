@@ -385,6 +385,38 @@ class TestRedaction:
             if needle in secret:
                 assert needle not in out
 
+    @pytest.mark.parametrize("scheme", ["Bearer", "bearer", "Basic", "token"])
+    def test_an_authorization_header_loses_its_token(self, mod, scheme):
+        """Not only the word before it: any opaque value, also without a prefix."""
+        out = mod.redact(f"sent Authorization: {scheme} Zq81mRt5vKw0/x+y= to git.local")
+        assert "Zq81" not in out
+        assert out.startswith("sent Authorization: ")
+        assert out.endswith(" to git.local")
+
+    def test_a_presigned_link_opens_nothing(self, mod):
+        """Whoever has the link has the file, until the link expires."""
+        out = mod.redact(
+            "GET https://s3.local/srw/jobs/1/home.tar.zst?X-Amz-Expires=3600"
+            "&X-Amz-Credential=AKIDEXAMPLE%2F20261225%2Fs3&X-Amz-Date=20261225T0400Z"
+            "&X-Amz-SignedHeaders=host"
+            "&X-Amz-Signature=5d41402abc4b2a76b9719d911017c592 403"
+        )
+        assert out == (
+            "GET https://s3.local/srw/jobs/1/home.tar.zst?X-Amz-Expires=3600"
+            f"&X-Amz-Credential={mod._REDACTED}&X-Amz-Date=20261225T0400Z"
+            f"&X-Amz-SignedHeaders=host&X-Amz-Signature={mod._REDACTED} 403"
+        )
+
+    def test_a_presigned_link_of_a_session_opens_nothing(self, mod):
+        out = mod.redact(
+            "https://s3.local/a?X-Amz-Credential=AKIDEXAMPLE%2Fs3"
+            "&X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE"
+            "&X-Amz-Signature=5d41402abc4b2a76b9719d911017c592 403"
+        )
+        assert out.startswith("https://s3.local/a?") and out.endswith(" 403")
+        for secret in ("AKIDEXAMPLE", "FwoGZXIvYXdz", "5d41402abc4b"):
+            assert secret not in out
+
     def test_non_secret_text_untouched(self, mod):
         msg = "job job-123 completed in 4200ms with status ok"
         assert mod.redact(msg) == msg

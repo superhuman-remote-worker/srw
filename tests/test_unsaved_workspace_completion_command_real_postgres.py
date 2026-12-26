@@ -47,6 +47,7 @@ from tests.test_job_end_snapshot_hold_real_postgres import (
     sweep_sees_only,
 )
 from tests.test_job_resume_during_workspace_creation_real_postgres import _ops
+from tests.test_job_workspace_wake_real_postgres import running_volume_job
 from tests.test_unsaved_workspace_real_postgres import (
     _schema_applied,  # noqa: F401
     context_of,
@@ -92,10 +93,14 @@ class Store(S36Snapshots):
         return await super().capture_vm_snapshot(job_id, ssh_host, ssh_port, **kwargs)
 
 
-async def reporting_job(db, monkeypatch, *, lane="pinned", end="completed"):
+async def reporting_job(
+    db, monkeypatch, *, lane="pinned", end="completed", volume=False
+):
     """A running job whose agent has just reported its end, and the finalizer
     that works its command: the status write, then the workspace."""
-    w = await waiting_pod_job(db)
+    w = await (running_volume_job if volume else waiting_pod_job)(
+        db, *((monkeypatch,) if volume else ())
+    )
     sweep_sees_only(monkeypatch, db, w)
     w.snapshots = Store(db)
     monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
@@ -322,6 +327,59 @@ async def test_a_workspace_that_does_not_answer_is_kept_too(db, monkeypatch):
     await is_done_and_kept(db, w, "workspace_unreachable")
     # Nothing was admitted to be deleted.
     assert await admissions(db, w) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fails", ["store_down", "capture", "no_answer", "silent_during_the_save"]
+)
+async def test_on_a_volume_the_command_is_done_and_the_volume_waits(
+    db, monkeypatch, tmp_path, fails
+):
+    """The volume keeps the files without the Pod: nobody has to unpark the
+    command, and the job goes on with them."""
+    w = await reporting_job(db, monkeypatch, end="failed", volume=True)
+    if fails != "store_down":
+        w.snapshots.comes_back()
+    w.snapshots.captures_fail = fails in ("capture", "silent_during_the_save")
+    ops = with_commands_on(_ops(tmp_path, db, w.provisioner), db)
+
+    async def not_ready(owner):
+        raise WorkspaceRuntimeAuthorityError("workspace Pod is not ready")
+
+    with monkeypatch.context() as patch:
+        if fails == "no_answer":
+            patch.setattr(w.provisioner, "attest_workspace_runtime", not_ready)
+        elif fails == "silent_during_the_save":
+            # Nothing proves that its repository credentials are out of use.
+            patch.setattr(
+                w.provisioner,
+                "_retire_managed_repository_agents",
+                AsyncMock(return_value=False),
+            )
+        await let_it_run(db, w)
+
+    assert await command(db, w) == {"state": "done", "error_code": None}
+    assert w.alerts == [] and len(w.outputs) == 1
+    if fails in ("no_answer", "silent_during_the_save"):
+        assert w.outputs[0]["teardown_disposition"] == "kept" and is_there(w)
+        with pytest.raises(HTTPException) as refused:
+            await resume(ops, db, w)
+        assert refused.value.detail["code"] == "workspace_cleanup_in_progress"
+        # The clean-up goes on with the Pod once it answers.
+        await job_ended_an_hour_ago(db, w)
+        await sweep(w)
+    else:
+        assert w.outputs[0]["teardown_disposition"] == "completed"
+    context = await context_of(db, w)
+    assert UNSAVED_WORKSPACE_KEY not in context
+    assert set(w.cluster.resources) == {"pvc"}
+    assert (context["final_save"]["state"], context["final_save"]["pvc_uid"]) == (
+        "due",
+        w.claim,
+    )
+
+    assert (await resume(ops, db, w))["status"] == "queued"
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,8 @@ import pytest
 
 from orchestrator.services.session_workspace_view import (
     REASON_START_TIMED_OUT,
+    REASON_VOLUME_MISSING,
+    REASON_VOLUME_REPLACED,
     projected_idle_release,
     session_container_lifecycle,
 )
@@ -256,6 +258,76 @@ def test_an_awake_session_whose_restore_is_on_its_way_is_waking(status, workspac
 def test_an_awake_session_with_an_asleep_record_and_nothing_armed_is_waking():
     # The admission woke it; its ensure has not armed the restore yet.
     assert session_container_lifecycle(_row("active", ASLEEP)) == _view("waking")
+
+
+def _without_its_volume(status="active", **missing):
+    """Woken, but the volume of the Pod that was released (A) is gone."""
+    return _row(
+        status,
+        {
+            **ASLEEP,
+            "_runtime_incarnation": POD_A,
+            "restore_volume_missing": {"replaces_uid": POD_A, "at": T1} | missing,
+        },
+    )
+
+
+@pytest.mark.parametrize("status", AWAKE_STATUSES)
+def test_a_wake_whose_volume_is_gone_is_waking_with_the_reason(status):
+    assert REASON_VOLUME_MISSING == "volume_missing"
+    assert session_container_lifecycle(_without_its_volume(status)) == _view(
+        "waking", reason_code="volume_missing"
+    )
+
+
+def test_another_claim_with_the_name_of_the_volume_has_its_own_reason():
+    assert REASON_VOLUME_REPLACED == "volume_replaced"
+    replaced = _without_its_volume(other_claim_uid=POD_B)
+    assert session_container_lifecycle(replaced) == _view(
+        "waking", reason_code="volume_replaced"
+    )
+    for unreadable in (None, "", 7):
+        assert session_container_lifecycle(
+            _without_its_volume(other_claim_uid=unreadable)
+        ) == _view("waking", reason_code="volume_missing")
+
+
+def test_a_missing_volume_is_not_shown_for_another_pod_or_another_state():
+    assert session_container_lifecycle(
+        _without_its_volume(replaces_uid=POD_B)
+    ) == _view("waking")
+    assert session_container_lifecycle(_without_its_volume(replaces_uid=None)) == _view(
+        "waking"
+    )
+    assert session_container_lifecycle(
+        _row("active", {**ASLEEP, "restore_volume_missing": "gone"})
+    ) == _view("waking")
+    # Asleep again, or on its way back: it is not what the person waits for.
+    asleep = session_container_lifecycle(_without_its_volume("suspended"))
+    assert (asleep["state"], asleep["reason_code"]) == ("suspended", None)
+    # A restore armed for another Pod than the one the record names.
+    armed = json.loads(_without_its_volume()["metadata"])["workspace_container"]
+    armed["_runtime_creation"] = _restore_creation(replaces_uid=POD_B)
+    assert session_container_lifecycle(_row("active", armed)) == _view("waking")
+
+
+@pytest.mark.parametrize("cleared", [False, True])
+@pytest.mark.parametrize(
+    ("other", "reason"),
+    [({}, "volume_missing"), ({"other_claim_uid": POD_B}, "volume_replaced")],
+)
+def test_an_armed_restore_whose_volume_is_gone_says_so_before_a_refusal(
+    cleared, other, reason
+):
+    armed = json.loads(_without_its_volume(**other)["metadata"])["workspace_container"]
+    armed["_runtime_creation"] = _restore_creation(replaces_uid=POD_A)
+    armed["restore_refusals"] = {"count": 2, "replaces_uid": POD_A, "last_at": T1}
+    if cleared:
+        armed.update(status="deleted", _runtime_incarnation=None)
+
+    assert session_container_lifecycle(_row("active", armed)) == _view(
+        "waking", reason_code=reason
+    )
 
 
 @pytest.mark.parametrize(

@@ -79,10 +79,15 @@ class _PoolDB:
     _emit_workspace_recovery_cancel = staticmethod(
         PostgresDB._emit_workspace_recovery_cancel
     )
+    _access_goes_with_the_job_on_conn = staticmethod(
+        PostgresDB._access_goes_with_the_job_on_conn
+    )
+    _end_the_sleep_on_conn = PostgresDB._end_the_sleep_on_conn
     _queue_job_for_resume_on_conn = PostgresDB._queue_job_for_resume_on_conn
     _completion_resume_blocked_on_conn = PostgresDB._completion_resume_blocked_on_conn
     _UNSTICK_REVIEWING_SQL = PostgresDB._UNSTICK_REVIEWING_SQL
     _UNSTICK_REVIEWING_WALLCLOCK_SQL = PostgresDB._UNSTICK_REVIEWING_WALLCLOCK_SQL
+    get_job = PostgresDB.get_job
 
     def __init__(self, pool) -> None:
         self.pool = pool

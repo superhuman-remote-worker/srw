@@ -464,8 +464,6 @@ def _attach_dependencies(thread, *, resolved, tier="no-internet"):
 
     async def resolve_session_config(_thread, _meta, *, config_override, status):
         if resolved is None:
-            # Experts off: the agent gets the flat override.
-            status["state"] = "disabled"
             return None
         status["state"] = "ok"
         return deepcopy(resolved)
@@ -527,7 +525,7 @@ async def test_a_session_attach_delivers_the_rows_network():
 
 
 @pytest.mark.asyncio
-async def test_a_session_attach_with_experts_off_carries_it_in_its_override():
+async def test_a_session_attach_without_a_resolved_configuration_is_refused():
     from orchestrator.services.session_attach_payload import (
         assemble_session_attach_payload,
     )
@@ -537,8 +535,7 @@ async def test_a_session_attach_with_experts_off_carries_it_in_its_override():
         config_override={"network": FORGED},
         dependencies=_attach_dependencies(_attach_thread(), resolved=None),
     )
-    assert payload["resolved_config"] is None
-    assert payload["config_override"]["network"] == OFFLINE
+    assert payload is None
 
 
 @pytest.mark.asyncio

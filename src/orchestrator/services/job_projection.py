@@ -27,13 +27,20 @@ from orchestrator.database.workspace_start_retry import WORKSPACE_START_RETRY_KE
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
+from orchestrator.services.job_final_save import CONTAINER_SNAPSHOT_KEY, FINAL_SAVE_KEY
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
     RESTORE_KEY,
+    old_files_are_saved,
     workspace_restored_from,
 )
-from orchestrator.services.snapshot_retention import snapshot_kept_until
+from orchestrator.services.snapshot_retention import (
+    SETTING_COLUMN,
+    ended_job_days,
+    snapshot_kept_until,
+)
 from orchestrator.services.vm_creation_progress import vm_creation_projection
+from shared.content_redaction import sanitize_data, sanitize_text
 from shared.hidden_credentials import hide_transport_credentials
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
@@ -61,6 +68,38 @@ def public_snapshot_record(snapshot: Any) -> Any:
         for key, value in snapshot.items()
         if key not in SNAPSHOT_CAPTURE_KEYS
     }
+
+
+#: The ``context`` records in which the server keeps the text of a failure it
+#: also wrote to ``error_message``: the retried infrastructure failure, the
+#: hold of a pause, the last tripped recovery, the freeze before the last
+#: resume and the delivery of the job's files.
+_FAILURE_RECORD_KEYS = (
+    "infra_transient",
+    "_operator_pause_hold",
+    "_lease_recovery_last_trip",
+    "last_freeze_data",
+    "job_outbox",
+)
+
+
+def shown_error(error: Any) -> Any:
+    """The error of a job as people and agents see it: a failed push or a
+    provider's answer can quote a credential. The row keeps the text as it is;
+    ``None`` stays ``None``."""
+    return sanitize_text(error) if isinstance(error, str) else error
+
+
+def shown_error_record(record: Any) -> Any:
+    """:func:`shown_error` for a structured record, in its JSONB form."""
+    if not isinstance(record, str):
+        return sanitize_data(record).value
+    try:
+        parsed = json.loads(record)
+    except (json.JSONDecodeError, TypeError):
+        return sanitize_text(record)
+    clean = sanitize_data(parsed)
+    return json.dumps(clean.value) if clean.redacted else record
 
 
 class JobCloudBackend(Protocol):
@@ -249,6 +288,12 @@ def redact_job_config_override(
     """Strip credentials and private workspace lease identity from a job."""
 
     job = dict(job)
+    if "error_message" in job:
+        job["error_message"] = shown_error(job["error_message"])
+    if job.get("error_details"):
+        job["error_details"] = shown_error_record(job["error_details"])
+    if job.get("freeze_data"):
+        job["freeze_data"] = shown_error_record(job["freeze_data"])
     # Read before anything is stripped: the view compares the Pod a release
     # record names with the workspace's, both of which go below. It holds
     # only its state, a time and a fixed reason code. A list row carries no
@@ -267,12 +312,17 @@ def redact_job_config_override(
         else (job.get("workspace_restored_from"), job.get("workspace_restored_at"))
     )
     kept_until = (
-        snapshot_kept_until(job) if "context" in job else job.get("snapshot_kept_until")
+        snapshot_kept_until(job, ended_job_days(job))
+        if "context" in job
+        else job.get("snapshot_kept_until")
     )
+    job.pop(SETTING_COLUMN, None)
     # get_job loads native idle authority for approval's route-load fence; it
     # is not part of the public Job projection.
     job.pop("workspace_idle_episode", None)
     job.pop("workspace_idle_revision", None)
+    # Read by the view above and by the job's progress, which says who holds it.
+    job.pop("_stopped_ancestor_id", None)
     if (
         not isinstance(job.get("workspace_contract"), dict)
         or "state" not in job["workspace_contract"]
@@ -290,6 +340,9 @@ def redact_job_config_override(
     job["workspace_restored_from"] = restored_from
     job["workspace_restored_at"] = restored_at
     job["snapshot_kept_until"] = kept_until
+    if "context" in job:
+        # Not in a list row, which has no context.
+        job["workspace_saved_copy"] = old_files_are_saved(job["context"])
     job = redact_nested_workspace_state(
         job, field="context", runtime_incarnation_key=runtime_incarnation_key
     )
@@ -318,7 +371,8 @@ def redact_job_config_override(
         # key; the restore record is shown as workspace_lifecycle. The IDE's
         # record names its Pod, its host key and its address, and the IDE's
         # own restore record is internal: the IDE status
-        # (GET /api/jobs/{id}/ide) says what the IDE is doing.
+        # (GET /api/jobs/{id}/ide) says what the IDE is doing. The records of
+        # the last save name the volume claim and an object in the store.
         public_context = dict(context)
         for key in (
             "vm",
@@ -336,6 +390,8 @@ def redact_job_config_override(
             RESTORE_KEY,
             "ide_session",
             IDE_RESTORE_KEY,
+            FINAL_SAVE_KEY,
+            CONTAINER_SNAPSHOT_KEY,
             # Shown as workspace_creation and workspace_lifecycle; both name
             # internal identities.
             WORKSPACE_START_RETRY_KEY,
@@ -346,6 +402,9 @@ def redact_job_config_override(
             public_context["snapshot"] = public_snapshot_record(
                 public_context["snapshot"]
             )
+        for key in _FAILURE_RECORD_KEYS:
+            if key in public_context:
+                public_context[key] = shown_error_record(public_context[key])
         # A row from before managed repositories had credential-free URLs
         # holds the Git server's password in ``git_remote_url``.
         public_context = strip_url_userinfo(public_context)

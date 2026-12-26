@@ -59,6 +59,7 @@ from orchestrator.services.session_runtime_identity import (
 )
 from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from shared.runtime.core.loader import canonical_config_name
+from shared.session_submission_guard import PENDING_STATES
 from shared.thread_presence import promote_expired_stateless_pauses
 
 logger = logging.getLogger(__name__)
@@ -542,12 +543,14 @@ async def thread_permission_notify_sweeper(
 
 
 # The stateless Sessions whose Pod the container idle release may save and
-# retire: waiting longer than the wait period, with a ready emptyDir Pod and
-# no pending release, or with a pending idle release to retry. Officer and
-# conference Sessions, volume-backed workspaces and Sessions set to "Never
-# auto-suspend" are never listed as candidates for a new release. A release
-# that has begun is listed whatever the Session's settings, class or backing
-# say now: it must be finished or given back. With the feature switched off
+# retire: waiting longer than the wait period, with a ready Pod (its home
+# folder on a volume or not) and no pending release, or with a pending idle
+# release to retry. Officer and conference Sessions and Sessions set to "Never
+# auto-suspend" are never listed as candidates for a new release, nor are
+# Sessions with a pending follow-up ($6): asleep, they would refuse the message
+# that wakes them and the follow-ups' own Resume. A release that has begun is
+# listed whatever the Session's settings, class, backing or follow-ups say
+# now: it must be finished or given back. With the feature switched off
 # ($5 false) only the pending releases are listed: the switch means "begin no
 # new release". Pending releases come first on every pass (a release that has
 # begun is retried every time, and new releases are begun only in the slots
@@ -573,7 +576,8 @@ SELECT t.id::text,
           AND COALESCE(t.metadata->'config_override'->'officer'->>'enabled', 'false') <> 'true'
           AND COALESCE(t.metadata->'config_override'->'officer'->>'conference', 'false') <> 'true'
           AND t.metadata->'workspace_container'->>'provisioner' = 'k8s'
-          AND t.metadata->'_workspace_binding'->>'backing_id' LIKE 'k8s-pod:%'
+          AND t.metadata->'_workspace_binding'->>'backing_id'
+                LIKE ANY (ARRAY['k8s-pod:%', 'k8s-pvc:%'])
           AND COALESCE(
                 NULLIF(t.metadata->'config_override'->'headless'->>'attention_sleep_minutes', '')::int,
                 NULLIF(u.settings->'persistent_agent'->>'headless_attention_sleep_minutes', '')::int,
@@ -583,7 +587,9 @@ SELECT t.id::text,
           AND t.awaiting_user_since < now() - make_interval(secs => $1::int)
           AND t.metadata->'workspace_container'->>'status' = 'ready'
           AND COALESCE(t.metadata->'workspace_container'->'_snapshot_restore_required', 'false'::jsonb) <> 'true'::jsonb
-          AND NOT (t.metadata ? '_stateless_workspace_retirement_pending'))
+          AND NOT (t.metadata ? '_stateless_workspace_retirement_pending')
+          AND NOT EXISTS (SELECT FROM thread_submissions s
+                           WHERE s.thread_id = t.id AND s.state = ANY($6::text[])))
       OR (t.status = 'suspended'
           AND t.metadata->'_stateless_workspace_retirement_pending' = 'true'::jsonb
           AND t.metadata->'_stateless_claim_retirement'->>'disposition' = 'suspended')
@@ -653,6 +659,7 @@ async def _due_idle_release_rows(
         int(default_attention_minutes),
         [str(thread_id) for thread_id in offered],
         bool(begin_new),
+        list(PENDING_STATES),
     )
     return [(str(row[0]), bool(row[1]), bool(row[2])) for row in rows]
 

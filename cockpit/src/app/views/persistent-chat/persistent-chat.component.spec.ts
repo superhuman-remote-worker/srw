@@ -686,7 +686,6 @@ describe('disconnectAndLeave', () => {
             chat: {
                 endSession: vi.fn(endSession),
                 cloudUploadsLost: signal<unknown[]>([]),
-                describeUploads: () => 'docs/a.txt',
             },
             router: {navigate},
             toast: {danger, warning},
@@ -722,6 +721,20 @@ describe('disconnectAndLeave', () => {
         expect(isDisconnecting()).toBe(false);
     });
 
+    it('says why an End has not begun, in the words of the API', async () => {
+        const message = 'The session was not ended: it could not be checked whose disk its VM runs on.';
+        const {host, isDisconnecting, navigate, danger, warning} = makeHost(() =>
+            Promise.reject({status: 503, error: {detail: {code: 'vm_check_failed', message}}}),
+        );
+
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+
+        expect(warning).toHaveBeenCalledExactlyOnceWith(message);
+        expect(danger).not.toHaveBeenCalled();
+        expect(navigate).not.toHaveBeenCalled();
+        expect(isDisconnecting()).toBe(false);
+    });
+
     it('leaves after an accepted End', async () => {
         const done = makeHost(() => Promise.resolve('done'));
         await PersistentChatComponent.prototype.disconnectAndLeave.call(done.host);
@@ -737,6 +750,15 @@ describe('disconnectAndLeave', () => {
         await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
         expect(warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
         expect(navigate).toHaveBeenCalledWith(['/sessions']);
+    });
+
+    it('says where the home folder still has files of a detached folder', async () => {
+        const {host, warning} = makeHost(() => Promise.resolve('done'));
+        host.chat.cloudUploadsLost.set([
+            {folder: 'docs', count: 1, files: ['a.txt'], keptIn: '~/unsent-cloud-files/docs-1'},
+        ]);
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+        expect(warning).toHaveBeenCalledWith('sessions.uploads.lost. sessions.uploads.keptIn', {duration: 0});
     });
 
     it.each([0, 409, 503, 500])('keeps failed End visible and retryable for HTTP %s', async (status) => {

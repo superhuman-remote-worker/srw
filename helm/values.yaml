@@ -615,10 +615,38 @@ orchestrator:
   # restores running at the same time share it, so the limit must be larger
   # than s3.snapshotMaxSizeGb times the number that run at once. When the
   # volume grows past the limit, the kubelet evicts the orchestrator Pod.
-  # Empty (the default): the larger of 32Gi and three times
-  # s3.snapshotMaxSizeGb. A value set here is used as given.
+  # Empty (the default): the larger of 32Gi and five times
+  # s3.snapshotMaxSizeGb, which has room for two saves of ended jobs
+  # (jobFinalSave) and three other snapshots at once. A value set here is
+  # used as given. The limit reserves no space on the node.
   snapshotTmp:
     sizeLimit: ""
+  # -- Save the files of an ended job on a volume (workspace.pvcEnabled)
+  # before the volume is deleted. When a job completes, fails or is
+  # cancelled, its volume goes only after its home folder is in the snapshot
+  # store. Where that did not happen during the end, the orchestrator does it
+  # from a small Pod on the volume (workspace-save-<job>), for two jobs at a
+  # time. A save that fails is tried again, after 1 minute at first and after
+  # at most 6 hours (24 hours when only an operator can help: the files do
+  # not fit into s3.snapshotMaxSizeGb, or the workspace image cannot be
+  # pulled), and the volume stays until one works. Deleting the job deletes
+  # the volume without a save. Without a configured snapshot store there is
+  # nowhere to save to, and the volume is deleted when the job ends.
+  #
+  # The first start with this version also saves and then deletes the
+  # volumes that jobs which ended earlier still have. A save takes one or two
+  # minutes, so 1000 of them take about half a day to a day (estimated, not
+  # measured); a job that has just ended does not wait for them. The store
+  # needs room for the archives of all of them, and it keeps each only for
+  # s3.snapshotRetentionDays days ("0": for ever): after that the files are
+  # gone.
+  #
+  # Off: nothing is saved later. A job that ends while its Pod runs is still
+  # saved and its volume deleted; the volumes of the others stay until this is
+  # on again or the job is deleted. Volumes that stay count against
+  # workspace.resourceQuota.
+  jobFinalSave:
+    enabled: true
   # -- Health probes of the orchestrator. Each probe calls GET /api/health.
   # The liveness probe restarts the orchestrator after failureThreshold
   # failures in a row, which stops every running job, so it waits about a
@@ -643,12 +671,24 @@ orchestrator:
   # Session on the stateless lane has waited for its person that long, its
   # home folder is saved to the snapshot store and checked, and its Pod is
   # released. The workspace is restored when the job continues, or when the
-  # Session gets a message or an SSH connection. An open IDE or SSH
-  # connection keeps a workspace from being released. A workspace with a
-  # volume, a pinned Session and a workspace larger than s3.snapshotMaxSizeGb
-  # are never released this way. Off: no new release is begun; a release
-  # that has already begun is finished, or cancelled if it had not stopped
-  # anything yet, and workspaces already released still come back.
+  # Session gets a message or an SSH connection. For a workspace on a volume
+  # (workspace.pvcEnabled) nothing is copied: only its Pod goes, and the
+  # volume stays. An open IDE or SSH connection keeps a workspace from being
+  # released. So does unfinished work of a job, with completionCommandsEnabled
+  # on or off: its last report is not finished or is parked, an action on it
+  # still runs, or a worker still has it. A pinned Session, a Session with
+  # follow-ups that still wait to be sent, and a workspace without a volume
+  # that is larger than s3.snapshotMaxSizeGb are never released this way.
+  # Off: no new release is begun. A Session's release that has already begun
+  # is finished, or cancelled if it had not stopped anything yet; a job's is
+  # closed at the job's next wake. Workspaces already released still come
+  # back.
+  # While it is on, workspace.idlePodReleaseSeconds leaves the waiting jobs on
+  # a volume to it. A job whose release is refused again and again keeps its
+  # Pod then, also after that time; the orchestrator logs the reason ("Idle
+  # release of job <id>: ..."). Only a job that this release
+  # cannot take at all keeps the timer: its Pod is not ready, was made by an
+  # older version, or the job runs in a VM now.
   # When the cluster refuses the Pod of a Session that is being woken (for
   # example because a ResourceQuota is used up), the Session stays awake and
   # shown as starting, and the Pod is asked for again after a pause that
@@ -657,11 +697,8 @@ orchestrator:
   # permanently only after a Resume, once the cluster accepts its Pod again.
   # A Session resumed while the cluster still refuses its Pod can be neither
   # ended nor deleted until the cluster accepts the Pod.
-  # A workspace released this way has no volume and comes back without one,
-  # also after workspace.pvcEnabled was turned on (see the comment there).
-  # Do not turn it on together with completionCommandsEnabled: a completion
-  # command does not yet wait for, or wake, a workspace that is being
-  # released.
+  # A workspace released without a volume comes back without one, also after
+  # workspace.pvcEnabled was turned on (see the comment there).
   containerIdleRelease:
     enabled: false
     # -- Minutes a waiting job's or Session's workspace stays warm after the
@@ -3728,7 +3765,8 @@ workspace:
   # is saved. After this many days it is deleted unsaved. 0 keeps it until the
   # Job is deleted. A kept workspace goes on using its CPU, memory and disk,
   # so a store that stays broken fills the cluster. Without a snapshot store
-  # nothing is kept.
+  # nothing is kept. Of a Job on a volume the volume is kept instead, without a
+  # limit in days (orchestrator.jobFinalSave).
   unsavedKeepDays: 7
   # -- Access mode for the shared workspace PVC. Production uses
   # ReadWriteMany (Longhorn). Single-node clusters with RWO-only storage
@@ -3747,8 +3785,10 @@ workspace:
   #
   # Reclaim is asymmetric, and that is the part to internalize before flipping
   # this on:
-  #   * job PVCs are reclaimed on terminal status (completed/failed/cancelled)
-  #     and retained across idle reap / suspend / restore;
+  #   * job PVCs are reclaimed on terminal status (completed/failed/cancelled),
+  #     once the files on them are in the snapshot store
+  #     (orchestrator.jobFinalSave), and retained across idle release /
+  #     suspend / restore;
   #   * session PVCs are reclaimed ONLY when the `threads` row is hard-deleted.
   #     An `ended` thread is still resumable (sessions end on an idle timeout
   #     routinely), so its two claims outlive its pods. Turning this on makes
@@ -3764,32 +3804,42 @@ workspace:
   # lifecycle's give-up removed its old one) keeps the storage it was saved
   # with, whatever this value says now:
   #   * turning it off does not move workspaces that have a volume into the
-  #     snapshot store: they keep their claims until the job ends or the
-  #     Session is deleted, and idle release never releases them. The
-  #     workspace ResourceQuota (resourceQuota) is rendered only while this
-  #     value is true, so those claims are no longer capped;
+  #     snapshot store: they keep their claims until the job has ended and
+  #     its files are saved, or the Session is deleted. Idle release releases
+  #     only the Pod of such a workspace. The workspace ResourceQuota
+  #     (resourceQuota) is rendered only while this value is true, so those
+  #     claims are no longer capped;
   #   * turning it on does not give workspaces without a volume one: they
   #     come back without one, from the snapshot store if idle release or an
   #     End saved them there, and with an empty home if their Pod died.
   # A workspace with a volume that comes back while this value is false gets
   # its claim back. What happens when that claim cannot be used depends on
   # how the workspace comes back:
-  #   * a Session resumed after an End that came after its first start, or
+  #   * a Session resumed after an End that came while its workspace ran, or
   #     re-created after its Pod died, and a job given a new Pod after
   #     idlePodReleaseSeconds or the lifecycle's give-up removed its old one:
-  #     the claim is taken back by name and must still have the storage class
-  #     in ephemeralStorageClass, or the workspace is not started. If the claim
-  #     is gone, a new, empty one is made (pvcSize, or the size its
-  #     WorkspaceTemplate sets), and the orchestrator logs a WARNING;
-  #   * a workspace restored from a suspension, a held job that is recovered
-  #     after its Pod died, and a Session that was ended before its first
-  #     start had finished: the exact claim it was saved with is required,
-  #     whatever its storage class. If that claim is gone or was replaced (a
-  #     claim restored from a backup has a new UID and counts as replaced),
-  #     the workspace does not come back: a restore stays waiting, a held
-  #     job's Resume answers 409, a Session ended during its first start
-  #     answers 503 on Resume, and no new claim is made. To clear it, cancel
-  #     the job, or delete the Session permanently and start a new one.
+  #     the claim is taken back by name (also one restored from a backup) and
+  #     must still have the storage class in ephemeralStorageClass, or the
+  #     workspace is not started. If the claim is gone, the Session's Resume
+  #     answers 409; in the other cases a new, empty one is made (pvcSize, or
+  #     the size its WorkspaceTemplate sets), and the orchestrator logs a
+  #     WARNING;
+  #   * a workspace restored from a suspension (also of a Session that was
+  #     ended while it was asleep), a held job that is recovered after its Pod
+  #     died, and a Session that was ended before its first start had
+  #     finished: the exact claim it was saved with is required, whatever its
+  #     storage class. If that claim is gone or was replaced (a claim restored
+  #     from a backup has a new UID and counts as replaced), the workspace
+  #     does not come back and no new claim is made: a wake stays waiting and
+  #     the Session or the job says that its storage is gone or was replaced.
+  #     Resume of an ended Session then answers 409, and that of a Session
+  #     ended during its first start 503. Resume of the held job goes on from
+  #     its Git repository when a person asks for it and the claim is gone,
+  #     and answers 409 while another claim has the name. Otherwise cancel
+  #     the job, or end or delete the Session and start a new one; after a
+  #     restore from a backup copy the files out of the restored claim first.
+  #     While another claim has the name, deleting the Session answers 409: an
+  #     operator removes that claim first.
   # Pinned Sessions (Sessions with their own agent Pod instead of the
   # stateless executors, see agent.stateless) are the exception for now:
   # this value decides for them each time a Pod is made. While it is false,
@@ -3825,7 +3875,9 @@ workspace:
   # for this long gives up its workspace Pod; its PVC keeps the files, and the
   # next resume or dispatch recreates the Pod on the same claim. 0 disables.
   # Needs orchestrator.workspaceCleanupReconciliationEnabled, like every
-  # automatic workspace cleanup.
+  # automatic workspace cleanup. While orchestrator.containerIdleRelease is
+  # on, that release takes these jobs, and this one only those it cannot take
+  # (see there).
   idlePodReleaseSeconds: 86400
   # -- Capacity guard for PVC-backed workspaces (Phase 3a). Renders a
   # namespaced ResourceQuota keyed on `ephemeralStorageClass` that caps BOTH the
@@ -4885,15 +4937,20 @@ notifications:
 # =============================================================================
 s3:
   endpoint: ""
+  # Each installation needs a bucket of its own: the clean-up takes the archive
+  # of a Job it has no record of for a deleted Job's, and removes it.
   bucket: "srw-snapshots"
   region: "us-east-1"
   # Largest compressed snapshot archive, in GiB, as a whole number. The
   # orchestrator uses at most 100. The orchestrator's snapshot temp volume is
   # sized from it unless orchestrator.snapshotTmp.sizeLimit is set.
   snapshotMaxSizeGb: "10"
-  # Days the snapshot of a finished Job is kept, counted from the Job's end.
-  # The snapshot of a Job that is not finished, and of a Session, is kept as
-  # long as the Job or Session exists, whatever its age.
+  # Days the archive of an ended Job is kept, counted from the Job's end, as a
+  # whole number up to 3650. The default until an admin saves a number in the
+  # Cockpit, which then counts. "0" keeps the archives for ever; in earlier
+  # versions it removed them at the next clean-up. The archive of a Job that is
+  # not finished is kept whatever its age, and those of ended Sessions for ever
+  # until an admin sets a period for them.
   snapshotRetentionDays: "90"
   # Fail-closed policy (opt-in). Default false = the orchestrator logs one loud
   # startup warning if either object-store seam is unconfigured, then runs
@@ -5229,8 +5286,11 @@ vmController:
   persistentRootdisk:
     enabled: false
     # Orphan backstop for disks whose entity row the orchestrator no longer
-    # knows (a DB reset). OFF by default: the controller has no DB, so it
-    # cannot tell a leaked disk from a long-suspended session's workspace.
+    # knows (a DB reset). OFF by default. The controller has no DB, so it asks
+    # the orchestrator before each delete. The disk of a Job goes only when the
+    # Job has ended and its files were saved. The disk of a session stays until
+    # the session is deleted, also when it has ended or sleeps. A refused disk
+    # stays, with one line in the controller's log.
     gc:
       enabled: false
       orphanHours: 72

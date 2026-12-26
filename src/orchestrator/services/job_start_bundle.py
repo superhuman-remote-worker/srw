@@ -72,6 +72,7 @@ from orchestrator.services.manifest_execution_snapshot import (
 )
 from shared.backend_kinds import LITE_BACKENDS
 from shared.connectors.builtin import needs_knowledge_profile
+from shared.content_redaction import sanitize_text
 from orchestrator.services.model_availability import (
     WHERE_JOB,
     ModelUnavailable,
@@ -973,11 +974,12 @@ async def build_job_start_request(
                 # one that failed for good fails the job with its reason.
                 logger.warning("Dispatch: job %s connector binds: %s", job_id, exc)
                 if isinstance(exc, connector_bind_time.BindTimeRefused):
+                    reason = sanitize_text(str(exc), limit=1000)
                     if persist_dispatch_state:
                         await postgres_db.update_job_status(
-                            job_id, status="failed", error_message=str(exc)[:1000]
+                            job_id, status="failed", error_message=reason
                         )
-                    return _refused("connector_bind_refused", str(exc)[:1000])
+                    return _refused("connector_bind_refused", reason)
                 return None
 
         # What the job is told about its project-folder copy follows the

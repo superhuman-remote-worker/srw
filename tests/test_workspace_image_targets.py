@@ -72,7 +72,7 @@ CONTRACT_BINARIES = (
     "git",
     "ssh-agent",
     "ssh-add",
-    "ssh-keygen",
+    "/usr/bin/ssh-keygen",
     "code-server",
     "rclone",
     "fusermount3",

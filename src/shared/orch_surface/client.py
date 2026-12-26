@@ -1772,6 +1772,21 @@ class AsyncCockpitClient:
         return resp.json()
 
     @_create_retry_decorator()
+    async def get_job_result(self, job_id: str) -> dict[str, Any]:
+        """Get what a job handed in, as the server found it.
+
+        Args:
+            job_id: Job UUID
+
+        Returns:
+            Dict with the verdict and its reasons, deliverables, evidence, the
+            agent's checks, and the reviewer's open findings
+        """
+        resp = await self._client.get(f"/api/jobs/{job_id}/result")
+        resp.raise_for_status()
+        return resp.json()
+
+    @_create_retry_decorator()
     async def get_job_completion_report(self, job_id: str) -> dict[str, Any]:
         """Get the server-recorded completion report for a job.
 
@@ -3593,17 +3608,22 @@ class AsyncCockpitClient:
         return resp.json()
 
     async def end_persistent_thread(
-        self, thread_id: str, permanent: bool = False
+        self, thread_id: str, permanent: bool = False, force: bool = False
     ) -> dict[str, Any]:
         """End or permanently delete a persistent thread.
 
+        ``force`` ends it in the middle of a turn, and without the files of its
+        cloud folders that are not uploaded. A permanent delete is refused
+        without it while the session's record names such files.
+
         Returns:
-            Dict with ``status`` ('ended' or 'deleted').
+            Dict with ``status`` ('ended' or 'deleted') and, when files were
+            not uploaded, ``lost_uploads``.
         """
         resp = await self._mutation_request(
             "DELETE",
             f"/api/persistent/threads/{thread_id}",
-            params={"permanent": permanent},
+            params={"permanent": permanent, "force": force},
             timeout=SESSION_END_TIMEOUT,
         )
         resp.raise_for_status()

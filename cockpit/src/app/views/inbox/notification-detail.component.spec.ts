@@ -103,9 +103,9 @@ describe('a refused notification action', () => {
     return fixture.componentInstance.error();
   }
 
-  it('says why a job cannot be resumed yet', () => {
-    expect(errorAfter({code: 'workspace_cleanup_in_progress', message: 'server text'}))
-      .toBe(translate('errors.code.workspace_cleanup_in_progress'));
+  it.each(['workspace_cleanup_in_progress', 'workspace_files_not_saved'])('says why a job cannot be resumed yet: %s', (code) => {
+    expect(translate(`errors.code.${code}`)).not.toBe(`errors.code.${code}`);
+    expect(errorAfter({code, message: 'server text'})).toBe(translate(`errors.code.${code}`));
   });
 
   it('shows a plain sentence as it is, and a general one without any', () => {

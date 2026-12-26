@@ -238,18 +238,21 @@ def _recover(db, job, runner, provisioner, *, probe, dispatch):
         cleanup_service=provisioner,
         trigger_dispatch=dispatch,
         probe=probe,
+        workspace_has_ended=AsyncMock(return_value=True),
         completion_command_id=runner.command_id,
         completion_finalizing_by=runner.owner,
     )
 
 
-def _job_controls(db, tmp_path, provider):
-    """The public job controls with completion commands on."""
+def _job_controls(db, tmp_path, provider, *, commands_on=True):
+    """The public job controls. Completion commands are off in the chart."""
 
-    operations = _operations(tmp_path, store=db, completion_commands_enabled=True)
+    operations = _operations(
+        tmp_path, store=db, completion_commands_enabled=commands_on
+    )
     runtime_boundary = SimpleNamespace(
         dependencies=SimpleNamespace(
-            commands_enabled=lambda: True, logger=operations.dependencies.logger
+            commands_enabled=lambda: commands_on, logger=operations.dependencies.logger
         ),
         control=lambda: CompletionControl(db, AsyncMock()),
     )

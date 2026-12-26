@@ -12,6 +12,10 @@ Architecture:
   - ``history/<ts>/`` holds the last ``SNAPSHOT_KEEP_GENERATIONS`` prior
     canonical generations (§C3 no-clobber: the canonical write is staged,
     verified, then promoted — never overwritten in place)
+  - ``history/container-<ts>/`` holds the container of a Job that went on in a
+    VM. It is not pruned
+  - ``history/volume-<claim uid>/`` holds what was on a Job's volume that is
+    gone. The newest ``KEPT_VOLUME_COPIES`` stay, and those that the Job names
 
 Selection logic:
   - S3_ENDPOINT configured → S3 features enabled
@@ -20,15 +24,18 @@ Selection logic:
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import shlex
 import tempfile
+import threading
 import unicodedata
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -42,8 +49,9 @@ from orchestrator.services.managed_repository_process_retirement import (
     strip_checkout_tokens_command,
 )
 from orchestrator.services.snapshot_retention import (
-    snapshot_retention_days,
-    snapshot_retention_start,
+    SYSTEM_SETTING_KEY,
+    settings_from_row,
+    unreadable_periods,
 )
 from orchestrator.services.subprocess_effect import (
     SubprocessOutputLimit,
@@ -56,6 +64,23 @@ logger = logging.getLogger(__name__)
 
 SnapshotCaptureAuthority = Callable[[], Awaitable[bool]]
 
+
+@dataclass(slots=True)
+class CaptureReport:
+    """What one capture did, for a caller to whom its yes or no is not enough."""
+
+    #: The generation under ``history/`` that a ``history_only`` capture stored.
+    generation: str | None = None
+    #: The archive is of an earlier try of the same command: nothing was read now.
+    was_there_already: bool = False
+    #: Why it failed, in the words of the snapshot's record.
+    error: str | None = None
+    #: The largest archive that is stored, when this one was larger.
+    over_limit_bytes: int | None = None
+    #: The archive was good, and the store did not take it.
+    store_refused: bool = False
+
+
 # The error a capture's record keeps when the capture stopped because its
 # authority said no: another action took over the workspace. Shown by
 # GET /api/jobs/{id}/snapshot.
@@ -65,6 +90,27 @@ CAPTURE_STOPPED_ERROR = (
 # The error of a capture or upload that timed out: the timeout itself carries
 # no text.
 CAPTURE_TIMED_OUT_ERROR = "The snapshot did not finish in time."
+
+# How much longer than configured the snapshot of an End may take. Only the
+# background End raises it, for its own attempt (``stale_agent_detector``): a
+# home folder that is too large for the usual limit gets through at some point.
+SNAPSHOT_LIMIT_FACTOR: ContextVar[float] = ContextVar(
+    "snapshot_limit_factor", default=1.0
+)
+SNAPSHOT_LIMIT_CEILING_S = 3600.0
+
+
+def snapshot_limit_seconds(name: str) -> float:
+    """The limit in the environment variable ``name``, 300 without one; a
+    raised one ends at an hour, or at the configured limit if that is longer."""
+    try:
+        configured = max(0.01, float(os.environ.get(name, "300")))
+    except ValueError:
+        configured = 300.0
+    return min(
+        configured * SNAPSHOT_LIMIT_FACTOR.get(),
+        max(configured, SNAPSHOT_LIMIT_CEILING_S),
+    )
 
 
 def _failure_text(exc: BaseException) -> str:
@@ -129,6 +175,9 @@ STORE_WRITE_PROBE_KEY = "probes/idle-release-write-check"
 STORE_CHECK_CONNECT_TIMEOUT_S = 5
 STORE_CHECK_READ_TIMEOUT_S = 10
 STORE_CHECK_TOTAL_ATTEMPTS = 2  # one retry
+
+#: How many copies of volumes that are gone a Job has at most, besides those it names.
+KEPT_VOLUME_COPIES = 3
 
 DEFAULT_BLOB_READ_MAX_BYTES = 64 * 1024 * 1024
 MAX_SNAPSHOT_MANIFEST_BYTES = 16 * 1024 * 1024
@@ -262,6 +311,26 @@ def snapshot_tmp_dir() -> str | None:
             path,
         )
     return None
+
+
+@contextlib.contextmanager
+def downloaded_archive_file(prefix: str = "restore_") -> Iterator[str]:
+    """The path of an empty file for an archive on its way. It is gone after the block.
+
+    A copy that fails removes its file. ``NamedTemporaryFile`` of Python 3.11
+    then removes it once more, and its FileNotFoundError takes the place of the real
+    error, of a cancellation or of the caller's answer.
+    """
+
+    handle, path = tempfile.mkstemp(
+        suffix=".tar.zst", prefix=prefix, dir=snapshot_tmp_dir()
+    )
+    os.close(handle)
+    try:
+        yield path
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
 
 
 def _tool_error_lines(stderr_tail: bytes, *, limit: int = 2048) -> str:
@@ -759,6 +828,7 @@ class SnapshotService:
         # re-probe can build the client again; None when S3 is unconfigured.
         self._store_settings: Optional[dict[str, str]] = None
         self._reprobe_failures: int = 0
+        self._tidying: set[asyncio.Task[None]] = set()
 
     @property
     def is_available(self) -> bool:
@@ -832,9 +902,12 @@ class SnapshotService:
                 e,
             )
 
-    async def _probe_store(self) -> None:
-        """Build the data client, ensure the bucket, build the store-check
-        client, then publish both; raises."""
+    async def _probe_store(self, *, in_background: bool = False) -> None:
+        """Ensure the bucket, then publish the data client and the store-check
+        client; raises. The start of the orchestrator waits for it, so the
+        store-check client asks: a store that never answers would hold the data
+        client for minutes. Only ``in_background`` the data client creates a
+        missing bucket, because a slow store can need longer for that."""
         settings = self._store_settings or {}
         store = {
             "endpoint_url": settings["endpoint"],
@@ -842,16 +915,6 @@ class SnapshotService:
             "aws_secret_access_key": settings["secret_key"],
             "region_name": settings["region"],
         }
-        client = boto3.client(
-            "s3",
-            **store,
-            config=BotoConfig(
-                signature_version="s3v4",
-                retries={"max_attempts": 3, "mode": "standard"},
-            ),
-        )
-        # Ensure bucket exists (auto-create for dev)
-        await _joined_blocking_call(self._ensure_bucket, client)
         # Building a client sends nothing to the store.
         check_client = boto3.client(
             "s3",
@@ -866,6 +929,17 @@ class SnapshotService:
                 },
             ),
         )
+        client = boto3.client(
+            "s3",
+            **store,
+            config=BotoConfig(
+                signature_version="s3v4",
+                retries={"max_attempts": 3, "mode": "standard"},
+            ),
+        )
+        # Ensure bucket exists (auto-create for dev)
+        creator = {"creator": client} if in_background else {}
+        await _joined_blocking_call(self._ensure_bucket, check_client, **creator)
         # The clients first: a reader that sees is_available uses them at once.
         self._s3_check = check_client
         self._s3 = client
@@ -888,7 +962,7 @@ class SnapshotService:
         if self._store_settings is None:
             return False
         try:
-            await self._probe_store()
+            await self._probe_store(in_background=True)
         except Exception as e:
             self._reprobe_failures += 1
             level = (
@@ -910,15 +984,16 @@ class SnapshotService:
         self._reprobe_failures = 0
         return True
 
-    def _ensure_bucket(self, client: Any = None) -> None:
-        """Create the bucket if it doesn't exist (synchronous, run in thread)."""
+    def _ensure_bucket(self, client: Any = None, *, creator: Any = None) -> None:
+        """Create the bucket if it doesn't exist, with ``creator`` if there is
+        one (synchronous, run in thread)."""
         s3 = client if client is not None else self._s3
         try:
             s3.head_bucket(Bucket=self._bucket)
         except ClientError as e:
             error_code = e.response.get("Error", {}).get("Code", "")
             if error_code in ("404", "NoSuchBucket"):
-                s3.create_bucket(Bucket=self._bucket)
+                (creator or s3).create_bucket(Bucket=self._bucket)
                 logger.info("Created S3 bucket: %s", self._bucket)
             else:
                 raise
@@ -938,6 +1013,9 @@ class SnapshotService:
         publication_authority: Optional[SnapshotCaptureAuthority] = None,
         capture_token: Optional[str] = None,
         previously_available: bool = False,
+        history_only: bool = False,
+        keep_generation: bool = True,
+        report: Optional[CaptureReport] = None,
     ) -> bool:
         """Upload a snapshot tarball + manifest to S3.
 
@@ -960,6 +1038,12 @@ class SnapshotService:
         this capture's. ``previously_available`` is what the capture saw
         before its ``capturing``; the earlier snapshot is handed back only
         while the canonical archive has not been replaced.
+
+        ``history_only``: only the ``history/`` generation is written. The
+        canonical archive and the entity's record stay as they are.
+        Without ``keep_generation`` only the canonical archive is written, for
+        a caller that reads it back and calls :meth:`keep_archive_of_volume`
+        before it gives up the files. ``report`` is filled in.
 
         Args:
             job_id: Job or thread UUID.
@@ -984,6 +1068,11 @@ class SnapshotService:
                 publication_authority, entity_type=entity_type, entity_id=job_id
             ):
                 error = None
+            if report is not None:
+                report.error = CAPTURE_STOPPED_ERROR if error is None else error
+                report.store_refused = error is not None
+            if history_only:
+                return False
             if error is not None or capture_token is not None:
                 await self._record_capture_failure(
                     job_id,
@@ -1124,39 +1213,44 @@ class SnapshotService:
                 # 3 and 4 remains possible; that residual one-op gap is
                 # fail-safe (verify_snapshot's deep hash catches a
                 # tar/manifest mismatch) and recoverable from the
-                # history/<ts>/ generation just written.
+                # history/<ts>/ generation just written, or without one
+                # (``keep_generation``) from the files, which its caller
+                # still has.
                 ts = (
                     _terminal_generation_name(terminal_generation)
                     if terminal_generation is not None
-                    else self._history_generation_stamp(manifest, staging_uuid)
+                    else ("container-" if history_only else "")
+                    + self._history_generation_stamp(manifest, staging_uuid)
                 )
                 history_prefix = f"{prefix}/history/{ts}"
                 copy_source = {"Bucket": self._bucket, "Key": staging_key}
 
-                await _joined_blocking_call(
-                    self._s3.copy,
-                    copy_source,
-                    self._bucket,
-                    f"{history_prefix}/env.tar.zst",
-                )
-                await _joined_blocking_call(
-                    self._s3.put_object,
-                    Bucket=self._bucket,
-                    Key=f"{history_prefix}/manifest.json",
-                    Body=manifest_bytes,
-                    ContentType="application/json",
-                )
-                canonical_replaced = True
-                await _joined_blocking_call(
-                    self._s3.copy, copy_source, self._bucket, canonical_key
-                )
-                await _joined_blocking_call(
-                    self._s3.put_object,
-                    Bucket=self._bucket,
-                    Key=f"{prefix}/manifest.json",
-                    Body=manifest_bytes,
-                    ContentType="application/json",
-                )
+                if keep_generation or history_only:
+                    await _joined_blocking_call(
+                        self._s3.copy,
+                        copy_source,
+                        self._bucket,
+                        f"{history_prefix}/env.tar.zst",
+                    )
+                    await _joined_blocking_call(
+                        self._s3.put_object,
+                        Bucket=self._bucket,
+                        Key=f"{history_prefix}/manifest.json",
+                        Body=manifest_bytes,
+                        ContentType="application/json",
+                    )
+                if not history_only:
+                    canonical_replaced = True
+                    await _joined_blocking_call(
+                        self._s3.copy, copy_source, self._bucket, canonical_key
+                    )
+                    await _joined_blocking_call(
+                        self._s3.put_object,
+                        Bucket=self._bucket,
+                        Key=f"{prefix}/manifest.json",
+                        Body=manifest_bytes,
+                        ContentType="application/json",
+                    )
             finally:
                 # Staging is single-use scaffolding: gone whether promote
                 # succeeded or failed. On the failure path this also
@@ -1169,9 +1263,15 @@ class SnapshotService:
             # already-durable promote — the new snapshot (canonical + its
             # own history generation) is safe regardless of whether old
             # generations get swept this round or the next.
-            if terminal_generation is None:
+            if terminal_generation is None and (keep_generation or history_only):
                 try:
-                    await self._prune_history(prefix, self._keep_generations())
+                    await self._prune_history(
+                        prefix,
+                        self._keep_generations(),
+                        spare=await self._container_generation(job_id, entity_type)
+                        if history_only
+                        else None,
+                    )
                 except Exception:
                     logger.exception(
                         "History prune failed for %s %s (canonical + new "
@@ -1184,6 +1284,12 @@ class SnapshotService:
             # authority changed during S3 settlement.
             if publication_authority is not None and not await publication_authority():
                 return await record_failure(None)
+
+            if history_only:
+                logger.info("Snapshot stored as %s", history_prefix)
+                if report is not None:
+                    report.generation = ts
+                return True
 
             # Update entity context
             outcome = {
@@ -1394,28 +1500,38 @@ class SnapshotService:
         *,
         max_bytes: int,
         raise_unreachable: bool = False,
+        raise_refused: bool = False,
     ) -> bool:
         """Stream one S3 object to disk with a hard cap and owned cleanup.
 
         With ``raise_unreachable`` a store that cannot be reached
         (:func:`snapshot_store_unreachable`) raises
         :class:`SnapshotStoreUnreachable` instead of returning False; the
-        partial file is removed either way.
+        partial file is removed either way. A cancelled download ends with its
+        next megabyte: it does not go on to the end of a file that a slow store
+        still sends.
+
+        With ``raise_refused`` False means that the object is missing or too large.
+        Everything else is raised: a read that the store refused, a disk of our own
+        that is full.
         """
 
         if not self._available or not key or max_bytes <= 0:
             return False
+        nobody_waits = threading.Event()
 
         def _download() -> bool:
             try:
                 response = self._s3.get_object(Bucket=self._bucket, Key=key)
-            except ClientError:
+            except ClientError as exc:
+                if raise_refused and _store_refused_read(exc):
+                    raise
                 return False
             body = response["Body"]
             total = 0
             try:
                 with open(local_path, "wb") as output:
-                    while True:
+                    while not nobody_waits.is_set():
                         chunk = body.read(_BLOB_STREAM_CHUNK_BYTES)
                         if not chunk:
                             return True
@@ -1423,16 +1539,26 @@ class SnapshotService:
                         if total > max_bytes:
                             raise ValueError("S3 object exceeds download cap")
                         output.write(chunk)
+                return False
             finally:
                 close = getattr(body, "close", None)
                 if callable(close):
                     close()
 
+        download = asyncio.create_task(_joined_blocking_call(_download))
         try:
-            return bool(await _joined_blocking_call(_download))
+            try:
+                return bool(await asyncio.shield(download))
+            except asyncio.CancelledError:
+                nobody_waits.set()
+                with contextlib.suppress(BaseException):
+                    await download
+                raise
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
-                logger.warning("S3 download failed for %s: %s", key, exc)
+                logger.warning(
+                    "S3 download failed for %s to %s: %s", key, local_path, exc
+                )
             try:
                 os.unlink(local_path)
             except FileNotFoundError:
@@ -1443,6 +1569,8 @@ class SnapshotService:
                 raise SnapshotStoreUnreachable(
                     f"snapshot store unreachable reading {key}"
                 ) from exc
+            if raise_refused and not isinstance(exc, ValueError):
+                raise
             return False
 
     async def delete_blob(self, key: str) -> bool:
@@ -1511,6 +1639,9 @@ class SnapshotService:
         terminal_created_at: Optional[str] = None,
         expected_runtime_incarnation: Optional[str] = None,
         capture_authority: Optional[SnapshotCaptureAuthority] = None,
+        history_only: bool = False,
+        keep_generation: bool = True,
+        report: Optional[CaptureReport] = None,
     ) -> bool:
         """Capture a VM environment snapshot via SSH tar and upload to S3.
 
@@ -1525,6 +1656,10 @@ class SnapshotService:
             source_type: "vm" or "pod".
             agent_config: Agent config name for manifest.
             entity_type: S3 prefix namespace ("jobs" or "threads").
+            history_only: Store it beside the entity's current snapshot, which
+                is of something else. Nothing is written to its record.
+            keep_generation: As in :meth:`upload_snapshot`.
+            report: Filled in with what this capture did.
 
         Returns:
             True if capture + upload succeeded.
@@ -1561,8 +1696,11 @@ class SnapshotService:
                 entity_type=entity_type,
                 expected_runtime_incarnation=expected_runtime_incarnation,
                 expected_host_key_fingerprint=expected_host_key_fingerprint,
+                history_only=history_only,
             )
             if reconciled:
+                if report is not None:
+                    report.was_there_already = True
                 return True
 
         if strict_terminal and not _valid_ssh_sha256_fingerprint(
@@ -1574,7 +1712,7 @@ class SnapshotService:
                 entity_type.rstrip("s"),
                 job_id,
             )
-            if await _may_record_failure(
+            if not history_only and await _may_record_failure(
                 capture_authority, entity_type=entity_type, entity_id=job_id
             ):
                 await self._set_snapshot_context(
@@ -1602,15 +1740,28 @@ class SnapshotService:
                 ssh_host,
                 ssh_port,
             )
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "capture_skipped",
-                    "error": "unroutable tailnet target from orchestrator",
-                },
-                entity_type=entity_type,
-            )
+            if not history_only:
+                await self._set_snapshot_context(
+                    job_id,
+                    {
+                        "status": "capture_skipped",
+                        "error": "unroutable tailnet target from orchestrator",
+                    },
+                    entity_type=entity_type,
+                )
             return False
+
+        if (
+            entity_type == "jobs"
+            and source_type == "vm"
+            and not history_only
+            and self._db is not None
+        ):
+            # This archive replaces the one before, which may be all that is left of
+            # another disk.
+            from orchestrator.services.vm_kept_disk import copy_is_being_made
+
+            await copy_is_being_made(self._db, job_id, before_a_save=True)
 
         # Remembered before "capturing" overwrites it: a re-capture that
         # fails or stops hands an existing snapshot back rather than bury it
@@ -1631,8 +1782,21 @@ class SnapshotService:
         # did not land stops the capture before the SSH read: its outcome
         # could not be written, and the store must not change under a record
         # that still names the earlier archive.
-        capture_token = uuid.uuid4().hex
-        if not await self._set_snapshot_context(
+        capture_token = None if history_only else uuid.uuid4().hex
+
+        async def record_failure(error: str) -> None:
+            if report is not None:
+                report.error = error
+            if not history_only:
+                await self._record_capture_failure(
+                    job_id,
+                    error,
+                    entity_type=entity_type,
+                    previously_available=had_available_snapshot,
+                    capture_token=capture_token,
+                )
+
+        if not history_only and not await self._set_snapshot_context(
             job_id,
             {
                 "status": "capturing",
@@ -1741,12 +1905,12 @@ class SnapshotService:
                     # A strict capture keeps repos/, where a token-in-URL
                     # clone holds its token in .git/config: strip it first.
                     # Three captures reach here without the job quiesce: a
-                    # stateless Session's End, a Session's idle release and
-                    # a job's end with completion commands on (S36). At a
-                    # job's own end and its idle release the quiesce
-                    # stripped already, and this strip finds nothing. A
-                    # failed strip exits before tar starts, and the capture
-                    # fails as for a failed archive.
+                    # stateless Session's End, a Session's idle release and,
+                    # with completion commands on (S36), the end of a job
+                    # without a volume. Every other end of a job and its idle
+                    # release ran it, and this strip finds nothing. A failed
+                    # strip exits before tar starts, and the capture fails as
+                    # for a failed archive.
                     tar_cmd = (
                         f"{strip_checkout_tokens_command()} "
                         f"|| exit {CHECKOUT_TOKEN_STRIP_FAILED_STATUS}; {tar_cmd}"
@@ -1792,13 +1956,7 @@ class SnapshotService:
             # Run SSH tar → local file
             max_size = _snapshot_archive_max_bytes()
             if capture_authority is not None and not await capture_authority():
-                await self._record_capture_failure(
-                    job_id,
-                    CAPTURE_STOPPED_ERROR,
-                    entity_type=entity_type,
-                    previously_available=had_available_snapshot,
-                    capture_token=capture_token,
-                )
+                await record_failure(CAPTURE_STOPPED_ERROR)
                 return False
             process = await create_owned_subprocess_exec(
                 *ssh_cmd,
@@ -1806,18 +1964,11 @@ class SnapshotService:
                 stderr=asyncio.subprocess.PIPE,
             )
             stderr_task = asyncio.create_task(_read_stream_tail(process.stderr))
-            timeout_env = (
+            capture_timeout_s = snapshot_limit_seconds(
                 "STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S"
                 if strict_terminal
                 else "SNAPSHOT_CAPTURE_TIMEOUT_S"
             )
-            try:
-                capture_timeout_s = max(
-                    0.01,
-                    float(os.environ.get(timeout_env, "300")),
-                )
-            except (TypeError, ValueError):
-                capture_timeout_s = 300.0
             capture_deadline = asyncio.get_running_loop().time() + capture_timeout_s
 
             total_bytes = 0
@@ -1848,14 +1999,12 @@ class SnapshotService:
                             entity_type=entity_type,
                             entity_id=job_id,
                         )
-                        await self._record_capture_failure(
-                            job_id,
+                        if report is not None and not stopped:
+                            report.over_limit_bytes = max_size
+                        await record_failure(
                             CAPTURE_STOPPED_ERROR
                             if stopped
-                            else "Snapshot exceeds size limit",
-                            entity_type=entity_type,
-                            previously_available=had_available_snapshot,
-                            capture_token=capture_token,
+                            else "Snapshot exceeds size limit"
                         )
                         return False
                     # In a worker thread: a write to a busy disk can block for
@@ -1917,13 +2066,7 @@ class SnapshotService:
                 stopped = not await _may_record_failure(
                     capture_authority, entity_type=entity_type, entity_id=job_id
                 )
-                await self._record_capture_failure(
-                    job_id,
-                    CAPTURE_STOPPED_ERROR if stopped else failure,
-                    entity_type=entity_type,
-                    previously_available=had_available_snapshot,
-                    capture_token=capture_token,
-                )
+                await record_failure(CAPTURE_STOPPED_ERROR if stopped else failure)
                 return False
             if strict_terminal:
                 if total_bytes == 0:
@@ -1941,7 +2084,14 @@ class SnapshotService:
                 verify_stderr_task = asyncio.create_task(
                     _read_stream_tail(verify_process.stderr)
                 )
-                await asyncio.wait_for(verify_process.wait(), timeout=120)
+                # What the reading left of the limit; a short limit was never
+                # one for the check.
+                await asyncio.wait_for(
+                    verify_process.wait(),
+                    timeout=max(
+                        120.0, capture_deadline - asyncio.get_running_loop().time()
+                    ),
+                )
                 verify_stderr = await verify_stderr_task
                 if verify_process.returncode != 0:
                     raise RuntimeError(
@@ -2020,6 +2170,9 @@ class SnapshotService:
                 publication_authority=capture_authority,
                 capture_token=capture_token,
                 previously_available=had_available_snapshot,
+                **({"history_only": True} if history_only else {}),
+                **({} if keep_generation else {"keep_generation": False}),
+                **({} if report is None else {"report": report}),
             )
             # Record the work-marker (turn count at capture) into the workspace
             # context so the lifecycle reaper's is_dirty can tell whether new
@@ -2047,13 +2200,7 @@ class SnapshotService:
             stopped = not await _may_record_failure(
                 capture_authority, entity_type=entity_type, entity_id=job_id
             )
-            await self._record_capture_failure(
-                job_id,
-                CAPTURE_STOPPED_ERROR if stopped else _failure_text(e),
-                entity_type=entity_type,
-                previously_available=had_available_snapshot,
-                capture_token=capture_token,
-            )
+            await record_failure(CAPTURE_STOPPED_ERROR if stopped else _failure_text(e))
             return False
         finally:
 
@@ -2305,6 +2452,55 @@ class SnapshotService:
             logger.warning("Snapshot manifest is malformed for %s", job_id)
             return None
 
+    async def terminal_snapshot_is_stored(
+        self, owner_id: str, *, entity_type: str, terminal_generation: str
+    ) -> bool:
+        """Whether the store has the manifest of exactly this terminal snapshot,
+        the last object of its history pair. One small request on the
+        store-check client, no proof that the archive is good. A store that is
+        not configured has none; one that gives no answer raises."""
+        name = _terminal_generation_name(terminal_generation)
+        key = f"{entity_type}/{owner_id}/history/{name}/manifest.json"
+        return await self._ask_for_object(key) is not None
+
+    async def snapshot_is_stored(
+        self,
+        owner_id: str,
+        *,
+        size: int | None,
+        entity_type: str = "jobs",
+        generation: str | None = None,
+    ) -> bool:
+        """Whether the store has the current snapshot, or the one named
+        ``generation`` under ``history/``: its manifest and its archive, this
+        with ``size`` bytes if that is known. Two small requests on the
+        store-check client, no proof that the archive is good. A store that
+        is not configured has none; one that gives no answer raises."""
+        prefix = f"{entity_type}/{owner_id}"
+        if generation is not None:
+            prefix = f"{prefix}/history/{generation}"
+        archive = await self._ask_for_object(f"{prefix}/env.tar.zst")
+        return (
+            archive is not None
+            and (not size or archive.get("ContentLength") == size)
+            and await self._ask_for_object(f"{prefix}/manifest.json") is not None
+        )
+
+    async def _ask_for_object(self, key: str) -> dict[str, Any] | None:
+        """The head of one object, or None when the store does not have it."""
+        if self.needs_reprobe:
+            raise SnapshotStoreUnreachable("the store has not answered its probe")
+        if not self._available:
+            return None
+        try:
+            return await _joined_blocking_call(
+                self._check_client().head_object, Bucket=self._bucket, Key=key
+            )
+        except ClientError as exc:
+            if _snapshot_object_missing(exc):
+                return None
+            raise
+
     async def reconcile_terminal_snapshot_generation(
         self,
         job_id: str,
@@ -2313,6 +2509,7 @@ class SnapshotService:
         entity_type: str = "jobs",
         expected_runtime_incarnation: str,
         expected_host_key_fingerprint: object,
+        history_only: bool = False,
     ) -> tuple[bool, str]:
         """Prove one command-keyed strict snapshot and repair its canonical alias.
 
@@ -2320,7 +2517,8 @@ class SnapshotService:
         exist, the manifest must name the exact completion command/runtime/SSH
         key, and the archived bytes must match its digest.  A one-object crash
         residue is reported as ``partial`` so the finalizer retries capture; a
-        complete pair is safely copied over the ordinary canonical read keys.
+        complete pair is safely copied over the ordinary canonical read keys,
+        unless it is ``history_only``.
         """
 
         if not self._available:
@@ -2400,6 +2598,8 @@ class SnapshotService:
             return False, f"probe error: {exc}"
         if observed_digest != digest:
             return False, "partial: sha256 mismatch"
+        if history_only:
+            return True, "complete"
 
         # History is authoritative.  Repair a crash between history promotion
         # and the two ordinary canonical writes before teardown is authorized.
@@ -2442,6 +2642,7 @@ class SnapshotService:
         require_strict_terminal: bool = False,
         *,
         raise_unreachable: bool = False,
+        raise_refused: bool = False,
     ) -> bool:
         """Download a snapshot tarball from S3.
 
@@ -2453,6 +2654,10 @@ class SnapshotService:
             raise_unreachable: A store that cannot be reached, for the
                 manifest or the archive, raises
                 :class:`SnapshotStoreUnreachable` instead of giving False.
+            raise_refused: False is only given for an archive that is missing or
+                broken; any other error is raised as it is. Needs
+                ``raise_unreachable``. The restore of a job does not ask for it:
+                it counts a refused read as a failed try (ruling W4-27).
 
         Returns:
             True if download succeeded.
@@ -2495,6 +2700,7 @@ class SnapshotService:
                 dest_path,
                 max_bytes=archive_cap,
                 raise_unreachable=raise_unreachable,
+                raise_refused=raise_refused,
             ):
                 return False
             actual_size = await _joined_blocking_call(os.path.getsize, dest_path)
@@ -2545,6 +2751,8 @@ class SnapshotService:
             succeeded = True
             return True
         except ClientError as e:
+            if raise_refused:
+                raise
             logger.error("Failed to download snapshot for job %s: %s", job_id, e)
             return False
         finally:
@@ -2713,6 +2921,161 @@ class SnapshotService:
 
         return True, "ok"
 
+    async def keep_archive_of_volume(
+        self, job_id: str, pvc_uid: str, *, checksum_sha256: str
+    ) -> bool:
+        """Copy the Job's own archive to ``history/volume-<pvc_uid>/``, inside
+        the store, for a caller that has read it back as ``checksum_sha256`` and
+        gives up the volume, or the disk of a VM. The next end of the Job
+        replaces its own archive, and only this copy still has the files that
+        were on that volume. Each volume has one, and no number of later archives
+        pushes it out, but newer copies do (:meth:`_remove_older_copies`). It is
+        made once, however often it is asked for. False: it is not there, or the
+        store does not answer (:meth:`_check_client`). Never raises."""
+        if not self._available:
+            return False
+        prefix = f"jobs/{job_id}"
+        generation = f"volume-{pvc_uid}"
+        kept = f"{prefix}/history/{generation}"
+
+        async def manifest_of(archive: str) -> bytes | None:
+            return await self.get_blob(
+                f"{archive}/manifest.json",
+                max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES,
+                raise_unreachable=True,
+                store_check=True,
+            )
+
+        try:
+            manifest_bytes, there = [await manifest_of(of) for of in (prefix, kept)]
+            manifest = json.loads(manifest_bytes or b"null")
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("checksum_sha256") != checksum_sha256
+            ):
+                return False
+
+            async def is_stored() -> bool:
+                return await self.snapshot_is_stored(
+                    job_id,
+                    size=manifest.get("size_compressed_bytes"),
+                    generation=generation,
+                )
+
+            # The manifest is written last: with it the archive is complete.
+            if there == manifest_bytes and await is_stored():
+                return True
+            # As in upload_snapshot: the managed copy, for more than 5 GB.
+            await _joined_blocking_call(
+                self._s3.copy,
+                {"Bucket": self._bucket, "Key": f"{prefix}/env.tar.zst"},
+                self._bucket,
+                f"{kept}/env.tar.zst",
+            )
+            await _joined_blocking_call(
+                self._s3.put_object,
+                Bucket=self._bucket,
+                Key=f"{kept}/manifest.json",
+                Body=manifest_bytes,
+                ContentType="application/json",
+            )
+            if not await is_stored():
+                return False
+            if await manifest_of(prefix) is None:
+                # The Job or its snapshot was deleted meanwhile. That waits for no
+                # copy, and nothing else would ever find this one.
+                await self._remove_copy(kept, ("manifest.json", "env.tar.zst"))
+                return False
+        except Exception as e:
+            logger.info("The archive %s could not be kept: %s", kept, e)
+            return False
+        # Whoever asked for the copy does not wait for this.
+        tidying = asyncio.create_task(self._remove_older_copies(job_id))
+        self._tidying.add(tidying)
+        tidying.add_done_callback(self._tidying.discard)
+        return True
+
+    async def _remove_older_copies(self, job_id: str) -> None:
+        """Of the ``volume-`` copies of a Job, keep the newest ``KEPT_VOLUME_COPIES``
+        and every one whose volume is named in the Job's row, whatever its age: the
+        page or the agent may speak of it. Never raises. What stays because of an
+        error is tried again after the next copy."""
+        history = f"jobs/{job_id}/history/"
+        try:
+            copies: dict[str, dict[str, datetime]] = {}
+            stored = await self._objects_under(f"{history}volume-")
+            for key, stored_at in stored.items():
+                generation, name = key[len(history) :].split("/", 1)
+                copies.setdefault(generation, {})[name] = stored_at
+            # The manifest is written last: without one it is half a copy.
+            whole = [
+                objects["manifest.json"]
+                for objects in copies.values()
+                if {"manifest.json", "env.tar.zst"} <= objects.keys()
+            ]
+            if len(whole) <= KEPT_VOLUME_COPIES:
+                return
+            oldest_to_keep = sorted(whole, reverse=True)[KEPT_VOLUME_COPIES - 1]
+            job = await self._db.get_job(job_id)
+            if job is None:
+                return
+            names = json.dumps(job.get("context"), default=str)
+            for generation, objects in copies.items():
+                if (
+                    max(objects.values()) >= oldest_to_keep
+                    or generation.removeprefix("volume-") in names
+                ):
+                    continue
+                # The manifest first: what is left then is half a copy.
+                await self._remove_copy(
+                    f"{history}{generation}", sorted(objects, reverse=True)
+                )
+        except Exception:
+            logger.warning(
+                "The older copies of the volumes of job %s could not be removed. It "
+                "is tried again after its next copy",
+                job_id,
+                exc_info=True,
+            )
+
+    async def _remove_copy(self, kept: str, names: Iterable[str]) -> None:
+        for name in names:
+            await _joined_blocking_call(
+                self._s3.delete_object, Bucket=self._bucket, Key=f"{kept}/{name}"
+            )
+        logger.info("Removed the copy %s", kept)
+
+    async def verified_history_checksum(
+        self, owner_id: str, generation: str, *, entity_type: str = "jobs"
+    ) -> str | None:
+        """The checksum of the archive ``history/<generation>/`` after it was
+        read back as a whole, or None when it is not there, not complete, not
+        what its manifest says, or when the store gives no answer. Never
+        raises: like :meth:`verify_snapshot` it stands before the delete of a
+        volume."""
+        if not self._available:
+            return None
+        prefix = f"{entity_type}/{owner_id}/history/{generation}"
+        try:
+            manifest = json.loads(
+                await self.get_blob(
+                    f"{prefix}/manifest.json", max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES
+                )
+                or b"null"
+            )
+            checksum = (
+                manifest.get("checksum_sha256") if isinstance(manifest, dict) else None
+            )
+            if not checksum:
+                return None
+            stored = await _joined_blocking_call(
+                self._streaming_sha256_from_s3, f"{prefix}/env.tar.zst"
+            )
+        except Exception as e:
+            logger.info("The archive %s could not be read back: %s", prefix, e)
+            return None
+        return checksum if stored == checksum else None
+
     # =========================================================================
     # Delete / GC
     # =========================================================================
@@ -2729,53 +3092,48 @@ class SnapshotService:
         prefix = f"{entity_type}/{job_id}/"
 
         try:
-            # List all objects under the job prefix
-            paginator = self._s3.get_paginator("list_objects_v2")
-            pages = paginator.paginate(Bucket=self._bucket, Prefix=prefix)
+            if entity_type == "jobs" and self._db is not None:
+                from orchestrator.services.vm_kept_disk import forget_copies
 
-            objects_to_delete = []
-            for page in await _joined_blocking_call(lambda: list(pages)):
-                for obj in page.get("Contents", []):
-                    objects_to_delete.append({"Key": obj["Key"]})
+                # First: nobody may be told of a copy that is gone.
+                await forget_copies(self._db, job_id)
 
-            if not objects_to_delete:
-                return True
-
-            # Delete in batches of 1000 (S3 limit)
-            for i in range(0, len(objects_to_delete), 1000):
-                batch = objects_to_delete[i : i + 1000]
-                deleted = await _joined_blocking_call(
-                    self._s3.delete_objects,
-                    Bucket=self._bucket,
-                    Delete={"Objects": batch},
-                )
-                if not isinstance(deleted, dict) or deleted.get("Errors"):
+            # S3-compatible stores provide strongly consistent LIST after
+            # DELETE. Prove the terminal prefix is empty before allowing its
+            # ownership row/tombstone to disappear. The second list can find a
+            # copy that was still being made (keep_archive_of_volume): it goes too.
+            deleted = 0
+            for tries_left in (2, 1, 0):
+                keys = list(await self._objects_under(prefix))
+                if not keys:
+                    break
+                if not tries_left:
                     logger.error(
-                        "Snapshot prefix delete reported per-object failures for %s %s",
+                        "Snapshot prefix remained non-empty after delete for %s %s",
                         entity_type.rstrip("s"),
                         job_id,
                     )
                     return False
-
-            # S3-compatible stores provide strongly consistent LIST after
-            # DELETE. Prove the terminal prefix is empty before allowing its
-            # ownership row/tombstone to disappear.
-            verify_pages = self._s3.get_paginator("list_objects_v2").paginate(
-                Bucket=self._bucket,
-                Prefix=prefix,
-            )
-            remaining = [
-                obj
-                for page in await _joined_blocking_call(lambda: list(verify_pages))
-                for obj in page.get("Contents", [])
-            ]
-            if remaining:
-                logger.error(
-                    "Snapshot prefix remained non-empty after delete for %s %s",
-                    entity_type.rstrip("s"),
-                    job_id,
-                )
-                return False
+                # Delete in batches of 1000 (S3 limit)
+                for i in range(0, len(keys), 1000):
+                    answer = await _joined_blocking_call(
+                        self._s3.delete_objects,
+                        Bucket=self._bucket,
+                        Delete={
+                            "Objects": [{"Key": key} for key in keys[i : i + 1000]]
+                        },
+                    )
+                    if not isinstance(answer, dict) or answer.get("Errors"):
+                        logger.error(
+                            "Snapshot prefix delete reported per-object failures "
+                            "for %s %s",
+                            entity_type.rstrip("s"),
+                            job_id,
+                        )
+                        return False
+                deleted += len(keys)
+            if not deleted:
+                return True
 
             # Clear snapshot context
             await self._set_snapshot_context(
@@ -2784,7 +3142,7 @@ class SnapshotService:
 
             logger.info(
                 "Deleted %d snapshot objects for %s %s",
-                len(objects_to_delete),
+                deleted,
                 entity_type.rstrip("s"),
                 job_id,
             )
@@ -2883,12 +3241,16 @@ class SnapshotService:
     async def run_gc(self) -> dict[str, int]:
         """Run snapshot garbage collection.
 
-        1. List all job snapshots in S3
-        2. Cross-reference with job records in PostgreSQL
-        3. Apply the retention (``snapshot_retention``: counted from the
-           job's end; an unfinished job's and a pinned snapshot stay)
-        4. Move expired snapshots to gc/pending_delete/
+        1. Read for how many days an admin wants archives kept
+        2. List the archives of Jobs and of Sessions in S3
+        3. Claim each one that is older than its period in its owner's row
+           (counted from the end; that of an unfinished Job and a pinned one
+           stay)
+        4. Move the claimed ones to gc/pending_delete/
         5. Purge items in pending_delete/ older than 7 days
+
+        In doubt an archive stays. Without a readable setting nothing is moved,
+        only purged.
 
         Returns:
             Dict with counts: soft_deleted, purged, errors.
@@ -2896,14 +3258,30 @@ class SnapshotService:
         if not self._available or not self._db:
             return {"soft_deleted": 0, "purged": 0, "errors": 0}
 
-        retention_days = snapshot_retention_days()
         grace_days = 7
         now = datetime.now(timezone.utc)
         stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
 
         try:
             # Phase 1: Soft-delete expired snapshots
-            await self._gc_soft_delete(now, retention_days, stats)
+            try:
+                row = await self._db.get_system_setting(SYSTEM_SETTING_KEY)
+                retention = settings_from_row(row)
+            except Exception:
+                # Never the default instead: the admin may have said "for ever".
+                logger.exception(
+                    "Snapshot GC could not read how long snapshots are kept; "
+                    "nothing is removed in this pass"
+                )
+                stats["errors"] += 1
+            else:
+                if unreadable := unreadable_periods(row):
+                    logger.warning(
+                        "Snapshot GC cannot read %s as it was saved: nothing is "
+                        "removed by it until it is saved again",
+                        ", ".join(unreadable),
+                    )
+                await self._gc_soft_delete(now, retention, stats)
 
             # Phase 2: Purge items past the grace period
             await self._gc_purge(now, grace_days, stats)
@@ -2923,57 +3301,125 @@ class SnapshotService:
         return stats
 
     async def _gc_soft_delete(
-        self, now: datetime, retention_days: int, stats: dict[str, int]
+        self, now: datetime, retention: Mapping[str, int], stats: dict[str, int]
     ) -> None:
-        """Move expired snapshots to gc/pending_delete/."""
-        cutoff = now - timedelta(days=retention_days)
+        """Move expired snapshots to gc/pending_delete/ (0 days: keep them)."""
+        for entity_type, days in (
+            ("jobs", retention["ended_job_days"]),
+            ("threads", retention["ended_session_days"]),
+        ):
+            if days <= 0:
+                continue
+            try:
+                stored = await self._objects_under(f"{entity_type}/")
+            except ClientError as e:
+                logger.error("GC listing failed: %s", e)
+                stats["errors"] += 1
+                continue
+            cutoff = now - timedelta(days=days)
+            found: dict[str, list[str]] = {}
+            for key, stored_at in stored.items():
+                # Only <kind>/<id>/manifest.json with its archive beside it, not
+                # those of phases/ and history/
+                parts = key.split("/")
+                if (
+                    len(parts) != 3
+                    or parts[2] != "manifest.json"
+                    or f"{entity_type}/{parts[1]}/env.tar.zst" not in stored
+                ):
+                    continue
+                try:
+                    outcome = await self._gc_expire_snapshot(
+                        parts[1],
+                        entity_type=entity_type,
+                        stored_at=stored_at,
+                        now=now,
+                        cutoff=cutoff,
+                    )
+                    found.setdefault(outcome, []).append(parts[1])
+                except Exception as e:
+                    logger.warning(
+                        "GC error for %s %s: %s", entity_type.rstrip("s"), parts[1], e
+                    )
+                    stats["errors"] += 1
+            stats["soft_deleted"] += len(found.get("removed", []))
+            if ownerless := found.get("ownerless"):
+                logger.warning(
+                    "Archives under %s/ that are older than the period but stay, "
+                    "because this database has no such Session: %d",
+                    entity_type,
+                    len(ownerless),
+                )
+            if staying := found.get("stays"):
+                # One of them can carry a claim whose move never came, and the
+                # period is longer now or the work went on. Not a claim younger
+                # than this pass: that is another replica's, which moves it.
+                try:
+                    await self._db.unmark_snapshots_expired(
+                        staying, entity_type=entity_type, expired_before=now
+                    )
+                except Exception as e:
+                    logger.warning("GC could not take back old claims: %s", e)
+                    stats["errors"] += 1
 
-        # List all job snapshot manifests
-        try:
-            paginator = self._s3.get_paginator("list_objects_v2")
-            pages = paginator.paginate(Bucket=self._bucket, Prefix="jobs/")
+    async def _gc_expire_snapshot(
+        self,
+        entity_id: str,
+        *,
+        entity_type: str,
+        stored_at: datetime | None,
+        now: datetime,
+        cutoff: datetime,
+    ) -> str:
+        """Move one snapshot to gc/pending_delete/ if it may go.
 
-            for page in await _joined_blocking_call(lambda: list(pages)):
-                for obj in page.get("Contents", []):
-                    key = obj["Key"]
-                    # Only check top-level manifests (not phase sub-manifests)
-                    if not key.endswith("/manifest.json") or "/phases/" in key:
-                        continue
+        Its own age counts first: ended work whose last snapshot was removed can
+        have a new one. ``stored_at`` is when the store got the manifest: an End
+        that took weeks finishes with an archive that carries its first day.
 
-                    # Extract job_id from key: jobs/<uuid>/manifest.json
-                    parts = key.split("/")
-                    if len(parts) < 3:
-                        continue
-                    job_id = parts[1]
+        Returns:
+            "removed"; "stays" if it is too young or its row does not allow it;
+            "ownerless", "unclear" or "unfinished", which also leave it there.
+        """
+        manifest = await self.get_manifest(entity_id, entity_type=entity_type)
+        created_at = (manifest or {}).get("created_at")
+        if not created_at or not stored_at:
+            return "unclear"
+        made_at = datetime.fromisoformat(created_at)
+        if max(made_at, stored_at) > cutoff:
+            return "stays"
 
-                    try:
-                        job = await self._db.get_job(job_id)
-                        if job:
-                            start = snapshot_retention_start(job)
-                        else:
-                            # The job is gone and left its snapshot behind:
-                            # its age is all there is to count from.
-                            manifest = await self.get_manifest(job_id)
-                            created_at = (manifest or {}).get("created_at")
-                            start = (
-                                datetime.fromisoformat(created_at)
-                                if created_at
-                                else None
-                            )
-                        if start is None or start > cutoff:
-                            continue
+        if entity_type == "threads":
+            if not await self._db.get_thread(entity_id):
+                return "ownerless"
+        elif not await self._db.get_job(entity_id):
+            moved = await self._soft_delete_snapshot(
+                entity_id, entity_type=entity_type, made_at=made_at
+            )
+            return "removed" if moved else "unfinished"
 
-                        # Soft-delete: move to gc/pending_delete/
-                        await self._soft_delete_snapshot(job_id, now)
-                        stats["soft_deleted"] += 1
+        async def claim() -> bool:
+            return await self._db.mark_snapshot_expired(
+                entity_id, entity_type=entity_type, cutoff=cutoff, expired_at=now
+            )
 
-                    except Exception as e:
-                        logger.warning("GC error for job %s: %s", job_id, e)
-                        stats["errors"] += 1
+        async def give_back() -> None:
+            await self._db.unmark_snapshots_expired(
+                [entity_id], entity_type=entity_type, expired_at=now
+            )
 
-        except ClientError as e:
-            logger.error("GC listing failed: %s", e)
-            stats["errors"] += 1
+        # The row says the snapshot is gone before the first object moves, and
+        # the row alone decides whether it may go.
+        if not await claim():
+            return "stays"
+        moved = await self._soft_delete_snapshot(
+            entity_id,
+            entity_type=entity_type,
+            made_at=made_at,
+            still_expired=claim,
+            give_back=give_back,
+        )
+        return "removed" if moved else "unfinished"
 
     async def _gc_purge(
         self, now: datetime, grace_days: int, stats: dict[str, int]
@@ -3011,49 +3457,109 @@ class SnapshotService:
             logger.error("GC purge failed: %s", e)
             stats["errors"] += 1
 
-    async def _soft_delete_snapshot(self, job_id: str, now: datetime) -> None:
-        """Move a job's snapshots from jobs/ to gc/pending_delete/."""
-        src_prefix = f"jobs/{job_id}/"
-        dst_prefix = f"gc/pending_delete/{job_id}/"
+    async def _objects_under(self, prefix: str) -> dict[str, datetime | None]:
+        """The keys under ``prefix`` and when the store got each object."""
+        paginator = self._s3.get_paginator("list_objects_v2")
+        pages = paginator.paginate(Bucket=self._bucket, Prefix=prefix)
+        return {
+            obj["Key"]: obj.get("LastModified")
+            for page in await _joined_blocking_call(lambda: list(pages))
+            for obj in page.get("Contents", [])
+        }
+
+    async def _soft_delete_snapshot(
+        self,
+        entity_id: str,
+        *,
+        entity_type: str,
+        made_at: datetime,
+        still_expired: Callable[[], Awaitable[bool]] | None = None,
+        give_back: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
+        """Move an entity's snapshots to gc/pending_delete/; True once all are
+        there, in a folder named after ``made_at``: an archive that was removed
+        earlier keeps its own days.
+
+        ``still_expired`` is asked before anything is deleted. A move can take
+        minutes, and work that was resumed meanwhile may have stored a new
+        snapshot under the same names: then the rest stays. ``give_back`` is
+        called whenever the move ends and the archive is still in its place.
+        """
+        src_prefix = f"{entity_type}/{entity_id}/"
+        # Those of Jobs were there first, without their kind in the name.
+        dst_prefix = (
+            "gc/pending_delete/"
+            + (f"{entity_id}/" if entity_type == "jobs" else src_prefix)
+            + f"{made_at.astimezone(timezone.utc):%Y%m%dT%H%M%S.%fZ}/"
+        )
+        # The archive and its manifest go last and in one request: the next pass
+        # finds an interrupted move by them, and until then nothing is lost.
+        archive = [f"{src_prefix}env.tar.zst", f"{src_prefix}manifest.json"]
+        in_place = True
 
         try:
-            paginator = self._s3.get_paginator("list_objects_v2")
-            pages = paginator.paginate(Bucket=self._bucket, Prefix=src_prefix)
-
-            for page in await _joined_blocking_call(lambda: list(pages)):
-                for obj in page.get("Contents", []):
-                    src_key = obj["Key"]
-                    dst_key = src_key.replace(src_prefix, dst_prefix, 1)
-
-                    # Copy to gc/ (managed: `copy_object` stops at 5 GiB)
+            keys = await self._objects_under(src_prefix)
+            for group in [*([key] for key in keys if key not in archive), archive]:
+                for src_key in group:
+                    # The managed copy: copy_object fails above 5 GiB.
                     await _joined_blocking_call(
                         self._s3.copy,
                         {"Bucket": self._bucket, "Key": src_key},
                         self._bucket,
-                        dst_key,
+                        src_key.replace(src_prefix, dst_prefix, 1),
                     )
-
-                    # Delete original
-                    await _joined_blocking_call(
-                        self._s3.delete_object,
-                        Bucket=self._bucket,
-                        Key=src_key,
+                if still_expired is not None and not await still_expired():
+                    logger.info(
+                        "Soft-delete of %s %s stopped: its row does not allow it "
+                        "any more",
+                        entity_type.rstrip("s"),
+                        entity_id,
                     )
+                    return False
+                in_place = group is not archive
+                answer = await _joined_blocking_call(
+                    self._s3.delete_objects,
+                    Bucket=self._bucket,
+                    Delete={"Objects": [{"Key": key} for key in group]},
+                )
+                if answer.get("Errors"):
+                    raise RuntimeError(f"the store kept {answer['Errors']}")
 
-            # Update job context
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "gc_deleted",
-                    "gc_deleted_at": now.isoformat(),
-                },
+            logger.info(
+                "Soft-deleted snapshot for %s %s", entity_type.rstrip("s"), entity_id
             )
-
-            logger.info("Soft-deleted snapshot for job %s", job_id)
+            return True
 
         except ClientError as e:
-            logger.error("Soft-delete failed for job %s: %s", job_id, e)
+            if _snapshot_object_missing(e):
+                # Another replica moves it too and was faster. The record is as
+                # much its own, so it is not given back here.
+                in_place = False
+                logger.info(
+                    "Soft-delete of %s %s stopped: somebody else moved it first",
+                    entity_type.rstrip("s"),
+                    entity_id,
+                )
+                return False
+            logger.error(
+                "Soft-delete failed for %s %s: %s",
+                entity_type.rstrip("s"),
+                entity_id,
+                e,
+            )
             raise
+        finally:
+            if in_place and give_back is not None:
+                try:
+                    await give_back()
+                except Exception as e:
+                    logger.warning(
+                        "Snapshot of %s %s is still there, but its record says it "
+                        "was removed: %s",
+                        entity_type.rstrip("s"),
+                        entity_id,
+                        e,
+                    )
 
     # =========================================================================
     # Storage Stats
@@ -3332,8 +3838,23 @@ class SnapshotService:
         except Exception:
             logger.warning("Failed to delete staging object %s (non-fatal)", key)
 
-    async def _prune_history(self, prefix: str, keep: int) -> None:
-        """Delete all but the newest ``keep`` generations under ``{prefix}/history/``.
+    async def _container_generation(
+        self, entity_id: str, entity_type: str
+    ) -> str | None:
+        """The generation that holds the container a Job had before its VM, by
+        the Job's record. It was read back; a newer one need not be good."""
+        if entity_type != "jobs" or self._db is None:
+            return None
+        context = (await self._db.get_job(entity_id) or {}).get("context") or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+        return (context.get("container_snapshot") or {}).get("generation")
+
+    async def _prune_history(
+        self, prefix: str, keep: int, *, spare: str | None = None
+    ) -> None:
+        """Delete all but the newest ``keep`` generations under
+        ``{prefix}/history/``, and never ``spare``.
 
         Each generation is named ``<ts>`` (see
         ``_history_generation_stamp``) and holds exactly ``env.tar.zst`` +
@@ -3342,23 +3863,31 @@ class SnapshotService:
         only after a successful promote; the caller treats this as
         best-effort — a prune failure must never undo an already-durable
         capture.
+
+        ``container-`` generations hold the container that a Job had before its
+        VM, and nothing else does. They are counted on their own, so that the
+        newest one always stays. ``completion-`` and ``volume-`` generations all
+        stay: later archives do not replace them (:meth:`_remove_older_copies`).
+        They go with the others when the owner's period is over.
         """
         history_prefix = f"{prefix}/history/"
         paginator = self._s3.get_paginator("list_objects_v2")
         pages = paginator.paginate(Bucket=self._bucket, Prefix=history_prefix)
 
-        generations: set[str] = set()
+        generations: dict[bool, set[str]] = {False: set(), True: set()}
         for page in await _joined_blocking_call(lambda: list(pages)):
             for obj in page.get("Contents", []):
                 rest = obj["Key"][len(history_prefix) :]
                 generation = rest.split("/", 1)[0]
-                if generation and not generation.startswith("completion-"):
-                    generations.add(generation)
+                if generation and not generation.startswith(("completion-", "volume-")):
+                    generations[generation.startswith("container-")].add(generation)
 
-        if len(generations) <= keep:
-            return
-
-        stale = sorted(generations)[: len(generations) - keep]
+        stale = [
+            generation
+            for group in generations.values()
+            for generation in sorted(group, reverse=True)[keep:]
+            if generation != spare
+        ]
         for generation in stale:
             for name in ("env.tar.zst", "manifest.json"):
                 key = f"{history_prefix}{generation}/{name}"

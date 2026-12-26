@@ -18,8 +18,6 @@ from decimal import (
 )
 from typing import Any, Literal
 
-from kubernetes.utils.quantity import parse_quantity
-
 
 DECIMAL_PRECISION = 50
 SIGNED_BIGINT_MAX = 2**63 - 1
@@ -91,6 +89,9 @@ def parse_kubernetes_quantity(
     for ``Quantity`` fields, while integers and ``Decimal`` remain convenient
     for fixtures and dynamic-client adapters.
     """
+
+    # Here, so that the database layer imports without the Kubernetes client.
+    from kubernetes.utils.quantity import parse_quantity
 
     original = _original_text(value)
     if original is None:

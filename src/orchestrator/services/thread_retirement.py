@@ -6,28 +6,32 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from functools import partial
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Literal
-from uuid import UUID, uuid5
+from uuid import UUID
 
 from fastapi import HTTPException
 import httpx
 
 from orchestrator.database.postgres import (
+    CloudFilesNotUploaded,
     OfficerPostLifecycleConflict,
     SessionMemoryEffectsPending,
 )
+from orchestrator.database.session_end_snapshot_hold import session_end_snapshot_name
 from orchestrator.database.unsaved_workspace import unsaved_workspace_record
 from orchestrator.services import (
     officer_post_lifecycle as officer_post_lifecycle_service,
 )
 from orchestrator.services.cloud import SessionFolderHandle
 from orchestrator.services.cloud.errors import FeatureNotAvailable
+from orchestrator.services.cloud_mount_sidecar import recorded_sidecar_plan
 from orchestrator.services.cloud_stage_authority import (
     _capture_cloud_stage_authority,
     _retirement_stage_event_from_receipt as retirement_stage_event_from_receipt,
@@ -44,7 +48,19 @@ from orchestrator.services.managed_repository_authority import (
 from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from orchestrator.services.pinned_k8s_effect import PINNED_AUTHORITY_FINALIZER
 from orchestrator.services.session_provisioner import ensure_session_workspace
-from orchestrator.services.session_runtime_admission import thread_runtime_authority
+from orchestrator.services.session_vm_disk_delete import (
+    is_what_was_looked_at,
+    leave_a_found_disk,
+    refuse_over_a_found_disk,
+    vm_changed_meanwhile,
+    wait_for_the_vm_of_a_found_disk,
+    wait_for_the_vm_of_a_wake,
+)
+from orchestrator.services.session_workspace_view import (
+    REASON_VOLUME_REPLACED,
+    released_pod_of_a_wake,
+)
+from orchestrator.services.snapshot_service import snapshot_limit_seconds
 from orchestrator.services.stateless_workspace_gate import (
     declared_thread_workspace_backend,
     stateless_session_workspace_check,
@@ -62,15 +78,63 @@ from orchestrator.services.unsaved_workspace import (
     release_finished_job_workspace,
 )
 from orchestrator.services.vm_thread_legacy_absence import (
+    VM_TAKES_DISK_ALONG_MESSAGE,
+    job_without_failed_vm,
     settle_legacy_failed_vm_absence,
 )
+from orchestrator.services.job_vm_final_save import (
+    JobVMCleanupStuck,
+    JobVMSaveDue,
+    admit_job_disk_purge,
+    free_ended_job_vm,
+    only_the_archive_has_the_vm,
+    purge_job_vm_disk,
+    replace_stuck_job_vm_cleanup,
+    say_that_a_disk_is_left,
+)
+from orchestrator.services.job_delete_check import (
+    first_vm_is_given_up,
+    has_no_charge,
+    vm_in_use,
+    vm_was_never_sent_for,
+)
+from orchestrator.services.session_vm_final_save import (
+    SessionDiskStillGoes,
+    SessionVMSaveDue,
+    a_person_ends_it,
+    delete_the_archive_of_the_end,
+    accepted_deletes,
+    give_the_files_up,
+    held_as,
+    held_end,
+    why_it_is_held,
+)
+from orchestrator.services.vm_provisioner import VMTeardownUnproven
+from orchestrator.services.vm_rootdisk_use import was_only_found
 from orchestrator.services.vm_workspace_recovery_store import (
+    VM_RECYCLE_SOURCES,
+    WAITING_JOB_STATUSES,
     acquire_vm_cleanup_permit,
     vm_cleanup_kwargs,
     completed_cleanup_outcome,
     complete_vm_cleanup_permit,
 )
 from shared.pinned_session_identity import PinnedSessionBinding
+from shared.run_queue import STATE_LEASED, queue_state_for
+from shared.runtime.services.cloud_mount import (
+    UNSENT_FILES_DIR,
+    mount_state_name,
+    mount_state_names,
+)
+from shared.runtime.services.cloud_mount.pending_uploads import with_put_aside
+from shared.vm_resource_admission import ResourceAdmissionError
+from shared.workspace_disk import (
+    RESTORE_VOLUME_MISSING_KEY,
+    volume_from_backing,
+    volume_uid_from_backing,
+)
+
+_ROW_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,6 +423,18 @@ def idle_release_stop_reason(thread: Mapping[str, Any] | None) -> str:
     return "person_acted"
 
 
+class SessionFilesLost(HTTPException):
+    """End's refusal once the Pod of a Session without a volume is gone, or has
+    stopped, and no snapshot of its home folder is recorded or, before the
+    clean-up, in the store. No later End finds the files either; only a Delete
+    gets past it."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            503, detail="Required emptyDir snapshot was not durably captured"
+        )
+
+
 def session_workspace_lifecycle_busy() -> HTTPException:
     """End's retryable refusal while other work owns the Session's workspace.
 
@@ -376,6 +452,19 @@ def session_workspace_lifecycle_busy() -> HTTPException:
     )
 
 
+def session_is_ending() -> HTTPException:
+    """Permanent delete's retryable refusal while an End of the Session goes on
+    and its workspace is being cleaned up at this moment."""
+    return HTTPException(
+        409,
+        detail={
+            "code": "session_is_ending",
+            "message": "This session is ending. Delete it again in a minute.",
+        },
+        headers={"Retry-After": "5"},
+    )
+
+
 def final_memory_extraction_pending() -> HTTPException:
     """Permanent delete's retryable refusal while the last turn's memory is saved."""
     return HTTPException(
@@ -388,78 +477,307 @@ def final_memory_extraction_pending() -> HTTPException:
     )
 
 
-#: ``threads.metadata`` key: the files a forced End gave up, by folder.
+#: ``threads.metadata`` key: the files that were not uploaded, by folder: an
+#: End gave them up, or they were put aside in the home folder.
 CLOUD_UPLOADS_LOST_KEY = "cloud_uploads_lost"
 
 
-def cloud_uploads_pending(folders: list[dict[str, Any]]) -> HTTPException:
-    """End waits: files written to a cloud folder are not uploaded yet."""
+def refused_on_its_volume(metadata: Mapping[str, Any]) -> bool:
+    """The cluster refused the Pod of a Resumed Session, and that has ended
+    (``retained``): it cannot be resumed again, and the files of its earlier run
+    are still on its volume."""
+    settled = metadata.get("_stateless_workspace_retirement_settled")
+    refused = settled.get("unpublished_creation") if isinstance(settled, dict) else None
+    return isinstance(refused, dict) and "retained" in refused
+
+
+def cloud_uploads_pending(
+    uploading: list[dict[str, Any]],
+    *,
+    resumes: bool = False,
+    record: list[dict[str, Any]] | None = None,
+    stopped: bool = False,
+    resumable: bool = True,
+) -> HTTPException:
+    """End waits: files written to a cloud folder are not uploaded yet. A
+    Resume (``resumes``) first finishes the End it finds, and waits with it.
+
+    A Delete also asks for the files on the thread's ``record``: it would remove
+    them, and to wait changes nothing. ``stopped``: this Delete ended the Session
+    to learn what is not uploaded. ``resumable``: to resume the Session is a way
+    to keep them (not so: :func:`refused_on_its_volume`)."""
+    asked = _asked_for(record or [], uploading)
+    message = ["The session has been stopped for this."] if stopped else []
+    if uploading or not asked:
+        message.append(
+            "This session was ended, and files in a cloud folder are not uploaded "
+            "yet. Resume it again in a moment. To resume it without these files, "
+            "end it first with force=true: they are listed then and may be lost."
+            if resumes
+            else "Files in a cloud folder are not uploaded yet. Try again in a "
+            "moment, or end the session anyway with force=true: files that "
+            "are not uploaded by then are listed and may be lost."
+        )
+    if asked:
+        message.append(
+            _what_a_delete_removes(asked, stopped=stopped, resumable=resumable)
+        )
+        message.append(
+            "To delete the session anyway, use force=true. A turn that is running "
+            "by then is stopped, and files that are not uploaded are lost."
+        )
     return HTTPException(
         status_code=409,
         detail={
             "code": "cloud_uploads_pending",
-            "message": (
-                "Files in a cloud folder are not uploaded yet. Try again in a "
-                "moment, or end the session anyway with force=true: files that "
-                "are not uploaded by then are listed and may be lost."
-            ),
-            "folders": folders,
+            "message": " ".join(message),
+            "folders": [*asked, *uploading],
+            **({"stopped": True} if stopped else {}),
+            **({} if resumable else {"resumable": False}),
         },
     )
+
+
+def _asked_for(
+    record: list[dict[str, Any]], uploading: Any = ()
+) -> list[dict[str, Any]]:
+    """The thread's record as a Delete asks for it: files in the home folder
+    (``kept_in``), files that the next message uploads (``waits``), and files
+    that nothing uploads any more (``given_up``). A folder that uploads again
+    is not asked for twice."""
+    names = {entry["folder"] for entry in uploading}
+    return [
+        entry
+        if entry.get("kept_in") or entry.get("waits")
+        else {**entry, "given_up": True}
+        for entry in record
+        if entry.get("kept_in") or entry.get("folder") not in names
+    ]
+
+
+def _what_a_delete_removes(
+    asked: list[dict[str, Any]], *, stopped: bool = False, resumable: bool = True
+) -> str:
+    message: list[str] = []
+    ways: list[str] = []
+    waits = any(entry.get("waits") for entry in asked)
+    if waits and resumable:
+        message.append(
+            "Files in a cloud folder are not uploaded yet: they are uploaded after "
+            "the next message to the session once the cloud answers again."
+        )
+        ways.append("send that message")
+    places = [entry["kept_in"] for entry in asked if entry.get("kept_in")]
+    if places:
+        named = ", ".join(places) if len(places) <= 3 else f"~/{UNSENT_FILES_DIR}"
+        message.append(
+            f"Files of a cloud folder that were not uploaded are in {named} in "
+            "the session's home folder."
+        )
+        ways.append("copy them")
+    if ways and resumable:
+        resume = "resume the session" + ("" if stopped else " if it has ended")
+        message.append(
+            "A permanent delete removes them. To keep them, "
+            f"{resume}, and {' or '.join(ways)}."
+        )
+    if any(entry.get("given_up") for entry in asked) or (waits and not resumable):
+        message.append(
+            "Some files were not uploaded, and the session will not upload them any "
+            "more."
+        )
+    if not resumable:
+        message.append(
+            "A permanent delete removes them. The cluster refused this session's "
+            "workspace, so it can't be resumed. Ask an administrator before you "
+            "delete it."
+        )
+    return " ".join(message)
+
+
+def _files_of_a_busy_session(
+    metadata: Mapping[str, Any], message: str = "", *, resumable: bool = True
+) -> dict[str, Any]:
+    """What the refusal of a Delete over a turn says of files that were not
+    uploaded: one ``force`` stops the turn and removes them."""
+    asked = _asked_for(_lost_uploads_of(metadata))
+    if not asked:
+        return {"message": message} if message else {}
+    said = [message] if message else []
+    said.append(_what_a_delete_removes(asked, resumable=resumable))
+    return {
+        "message": " ".join(said),
+        "folders": asked,
+        **({} if resumable else {"resumable": False}),
+    }
+
+
+def _turn_in_flight(metadata: Mapping[str, Any] | None = None) -> HTTPException:
+    """End waits for the turn of a pinned Session. ``metadata``: a Delete also
+    names the files it would remove."""
+    message = (
+        "The agent is mid-turn on this session. Retry with force=true to end it anyway."
+    )
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "turn_in_flight",
+            **_files_of_a_busy_session(metadata or {}, message),
+        },
+    )
+
+
+async def _officer_jobs_in_flight(
+    thread: Mapping[str, Any], *, store: Any
+) -> list[dict[str, Any]]:
+    """The jobs over which the stand-down of an Officer asks first."""
+    override = thread_metadata_object(thread).get("config_override") or {}
+    officer = override.get("officer") or {}
+    if (
+        thread.get("project_id") is None
+        or not isinstance(officer, Mapping)
+        or officer.get("enabled") not in (True, "true", "True", 1)
+    ):
+        return []
+    return await store.officer_jobs_in_flight(
+        str(thread["project_id"]), str(thread["id"])
+    )
+
+
+def _officer_jobs_and_files(
+    jobs: list[dict[str, Any]], metadata: Mapping[str, Any]
+) -> dict[str, Any]:
+    """A Delete's question about the Officer's jobs also names the files it
+    would remove: one ``force`` answers both."""
+    answer = officer_post_lifecycle_service.officer_in_flight_decommission_response(
+        {"in_flight_jobs": jobs}
+    )
+    files = _files_of_a_busy_session(metadata, answer["warning"])
+    return {**answer, "warning": files["message"], "folders": files["folders"]}
+
+
+def _put_aside(folders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The files that were put aside in the home folder."""
+    return [entry for entry in folders if entry.get("kept_in")]
+
+
+def _still_there(folders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The files that were not uploaded and that the home folder still has: put
+    aside, or in the cache of a folder whose next client uploads them."""
+    return [entry for entry in folders if entry.get("kept_in") or entry.get("waits")]
 
 
 async def _record_lost_uploads(
     store: Any,
     thread_id: str,
     metadata: Mapping[str, Any],
+    said: Any,
     *,
-    terminal_token: int,
-    folders: list[dict[str, Any]],
+    uploaded: tuple[str, ...] | None = None,
     logger: logging.Logger,
-) -> None:
-    """Keep the files this End did not upload on the thread, or drop an
-    earlier End's list. The folders are stopped already, so a store that
-    does not answer is logged and never fails the End."""
-    if not folders and not metadata.get(CLOUD_UPLOADS_LOST_KEY):
-        return
-    record = (
-        {
-            "terminal_token": terminal_token,
-            "at": datetime.now(timezone.utc).isoformat(),
-            "folders": folders,
-        }
-        if folders
-        else None
+) -> list[dict[str, Any]]:
+    """Add what the residents' stage ``said`` was not uploaded (its proof, or
+    its refusal) to the thread's list, and return that. What an earlier try or
+    an idle release stopped is on it already, and nothing names it again: a file
+    that was given up stays until a person resumes the ended Session
+    (:func:`forget_given_up_uploads`), or its folder says that it uploaded
+    everything after all (``uploaded``; None: the stage did not come through).
+    What the home folder has is named as long as it is there: the stage says all
+    of it. If it could not look, or somebody has looked since, it only adds.
+    The folders are stopped already, so a store that does not answer is logged
+    and never fails the End."""
+    folders = list(said.lost_uploads)
+    given_up = [entry for entry in folders if not entry.get("kept_in")]
+    # A folder that is given up a second time has one entry.
+    named_anew = mount_state_names(entry["folder"] for entry in given_up)
+    named_anew |= mount_state_names(uploaded or ())
+    # Nothing waits any more in a folder that was detached and put aside.
+    moved = mount_state_names(entry["folder"] for entry in _put_aside(folders))
+    listed = said.put_aside or {"listed_at": None, "folders": _put_aside(folders)}
+
+    def change(known: list[dict[str, Any]], newest: bool) -> list[dict[str, Any]]:
+        looked_at_all = uploaded is not None and newest
+
+        def stays(entry: dict[str, Any]) -> bool:
+            folder = mount_state_name(entry.get("folder") or "")
+            if entry.get("waits") and (looked_at_all or folder in moved):
+                return False
+            return not entry.get("kept_in") and folder not in named_anew
+
+        return [
+            *filter(stays, known),
+            *given_up,
+            *with_put_aside(known, listed["folders"], newest=newest),
+        ]
+
+    before, after = await _change_lost_uploads(
+        store, thread_id, metadata, change, logger, listed_at=listed["listed_at"]
     )
-    if folders:
+    if folders and after != before:
         logger.warning(
-            "End of thread %s went on without %s upload(s) of %d cloud folder(s)",
+            "The workspace of thread %s stopped %d cloud folder(s) without %s of "
+            "their upload(s)",
             thread_id,
-            sum(entry.get("count") or 0 for entry in folders),
             len(folders),
+            sum(entry.get("count") or 0 for entry in folders),
         )
+    return after
+
+
+async def forget_given_up_uploads(
+    store: Any, thread_id: str, metadata: Mapping[str, Any], logger: logging.Logger
+) -> None:
+    """The Session was ended, said what was not uploaded, and runs again. What
+    its home folder has is still there: that is what it says now."""
+    await _change_lost_uploads(
+        store, thread_id, metadata, lambda known, _: _still_there(known), logger
+    )
+
+
+async def _change_lost_uploads(
+    store: Any,
+    thread_id: str,
+    metadata: Mapping[str, Any],
+    change: Callable[[list[dict[str, Any]], bool], list[dict[str, Any]]],
+    logger: logging.Logger,
+    *,
+    listed_at: int | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The thread's list before and after ``change``, kept if the store answers."""
     try:
-        await store.merge_thread_cloud_metadata(
-            thread_id, {CLOUD_UPLOADS_LOST_KEY: record}
+        changed = await store.change_thread_cloud_uploads_lost(
+            thread_id, change, listed_at=listed_at
         )
+        if changed is not None:
+            return changed
     except Exception:
         logger.warning(
             "Could not record the lost uploads of thread %s", thread_id, exc_info=True
         )
+    known = _lost_uploads_of(metadata)
+    return known, change(known, listed_at is not None)
 
 
-def _lost_uploads_of(
-    metadata: Mapping[str, Any], terminal_token: int
-) -> list[dict[str, Any]]:
-    """What the End of this token did not upload."""
+def _lost_uploads_of(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What was given up since the Session was last resumed, and what its home
+    folder has."""
     record = metadata.get(CLOUD_UPLOADS_LOST_KEY)
-    if (
-        not isinstance(record, Mapping)
-        or record.get("terminal_token") != terminal_token
-        or not isinstance(record.get("folders"), list)
-    ):
+    if not isinstance(record, Mapping) or not isinstance(record.get("folders"), list):
         return []
     return list(record["folders"])
+
+
+def _names_lost_uploads(
+    lost: list[dict[str, Any]] | None, *, permanent: bool
+) -> dict[str, Any]:
+    """What the answer of an End or a Delete says of them."""
+    if permanent:
+        # The home folder goes, too: no place is left, and nothing waits.
+        lost = [
+            {k: said for k, said in entry.items() if k not in ("kept_in", "waits")}
+            for entry in lost or ()
+        ]
+    return {"lost_uploads": lost} if lost else {}
 
 
 async def stateless_workspace_asleep_for(
@@ -547,20 +865,21 @@ async def _restore_need_not_finish_before_end(
     permanent: bool,
     container_provisioner: Any,
 ) -> bool:
-    """A Session whose files wait in its snapshot that End need not restore.
+    """A Session whose files wait in its snapshot, or on its volume, that End
+    need not restore.
 
     Two shapes, both with the restore marker, no creation armed, and any
     pending retirement marker naming the same Pod:
 
     - asleep (:func:`stateless_workspace_asleep_for`): End and Delete retire
       the Pod as an absent Pod; its snapshot is the release's.
-    - a permanent Delete of a Session without a volume (``k8s-pod:``
-      backing) whose restore into a new Pod has not finished: ``restoring``
-      (the Pod is published, its files are not extracted), or ``ready`` with
-      the marker, which a restore published before 2026-09-26 could leave and
-      nothing now completes. The Delete gives the snapshot up and retires
-      that Pod as any other live Pod. The caller holds the lifecycle lock, so
-      no restore is running beside it.
+    - a permanent Delete of a Session whose restore into a new Pod has not
+      finished: ``restoring`` (the Pod is published, its files are not
+      extracted, or its volume is not attested), or ``ready`` with the
+      marker, which a restore published before 2026-09-26 could leave and
+      nothing now completes. The Delete gives the files up and retires that
+      Pod as any other live Pod. The caller holds the lifecycle lock, so no
+      restore is running beside it.
 
     Every other shape with the marker is restored first, as before.
     """
@@ -574,9 +893,110 @@ async def _restore_need_not_finish_before_end(
         return False
     if permanent and workspace.get("status") in {"restoring", "ready"}:
         backing = binding.get("backing_id") if isinstance(binding, Mapping) else None
-        return isinstance(backing, str) and backing.startswith("k8s-pod:")
+        return isinstance(backing, str) and backing.startswith(("k8s-pod:", "k8s-pvc:"))
     return await stateless_workspace_asleep_for(
         thread_id, workspace, runtime, container_provisioner=container_provisioner
+    )
+
+
+def _restore_stopped_without_its_volume(workspace: Any) -> str | None:
+    """The released Pod whose restore waits for a volume that is gone.
+
+    The restore is armed and asked for no Pod, and its missing volume is
+    recorded (:meth:`~orchestrator.database.postgres.PostgresDB.
+    record_stateless_restore_volume_missing`); Begin checks the same again
+    under the row lock.
+    """
+
+    if not isinstance(workspace, Mapping):
+        return None
+    creation = workspace.get("_runtime_creation")
+    missing = workspace.get(RESTORE_VOLUME_MISSING_KEY)
+    if (
+        not isinstance(creation, Mapping)
+        or not isinstance(missing, Mapping)
+        or creation.get("mode") != "restore"
+        or creation.get("attempted") is not False
+        or not isinstance(creation.get("replaces_uid"), str)
+        or missing.get("replaces_uid") != creation["replaces_uid"]
+    ):
+        return None
+    return creation["replaces_uid"]
+
+
+def _soft_end_of_a_pod_already_retired(metadata: Mapping[str, Any]) -> bool:
+    """A soft End without its volume that was cut off before its first proof.
+
+    It names the released Pod, which an earlier sleep or End retired, so a
+    Delete cannot retire that Pod again before this End is finished.
+    """
+
+    marker = metadata.get("_stateless_claim_retirement")
+    workspace = metadata.get("workspace_container")
+    binding = metadata.get("_workspace_binding")
+    return bool(
+        isinstance(marker, Mapping)
+        and marker.get("permanent") is False
+        and marker.get("remote_retired") is False
+        and isinstance(marker.get("runtime_incarnation"), str)
+        and isinstance(workspace, Mapping)
+        and workspace.get("status") == "deleted"
+        and workspace.get("_runtime_incarnation") is None
+        and "_runtime_creation" not in workspace
+        and isinstance(binding, Mapping)
+        and volume_from_backing(binding.get("backing_id")) is not None
+    )
+
+
+async def _refused_restore_ended_without_its_volume(
+    thread_id: str, metadata: Mapping[str, Any], *, container_provisioner: Any
+) -> str | None:
+    """The released Pod of a finished End through a refused restore, when the
+    volume its files were on is gone: nothing is left to resume."""
+
+    settled = metadata.get("_stateless_workspace_retirement_settled")
+    if not isinstance(settled, Mapping):
+        return None
+    volume = volume_from_backing(settled.get("backing_id"))
+    if volume is None:
+        return None
+    namespace, pvc_uid = volume
+    if (
+        await container_provisioner.saved_volume_state(
+            WorkspaceOwner.session(thread_id), pvc_uid=pvc_uid, namespace=namespace
+        )
+        != "missing"
+    ):
+        return None
+    return settled["unpublished_creation"]["restored"]["replaces_uid"]
+
+
+async def _refuse_a_delete_over_another_claim(
+    thread_id: str, metadata: Mapping[str, Any], *, container_provisioner: Any
+) -> None:
+    """Refuse while a claim that is not the Session's own has its name.
+
+    No Delete takes it away: after a restore from a backup the files may be in
+    it. 409, not a retryable 503: only an operator who takes that claim away
+    helps. A wake that stopped because its claim was gone says from now on
+    that it was replaced, as the refusal does.
+    """
+
+    owner = WorkspaceOwner.session(thread_id)
+    if await container_provisioner.another_claim(owner) is None:
+        return
+    released = released_pod_of_a_wake(metadata.get("workspace_container") or {})
+    if released is not None:
+        await container_provisioner.restore_volume_is_present(owner, str(released))
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": REASON_VOLUME_REPLACED,
+            "message": (
+                "The storage of this workspace was replaced. "
+                "Ask an administrator before you delete it."
+            ),
+        },
     )
 
 
@@ -602,6 +1022,24 @@ def _ends_a_refused_restore(metadata: Mapping[str, Any]) -> bool:
     return False
 
 
+async def _turn_waits_for_the_start(store: Any, thread_id: str) -> bool:
+    """Whether a claim holds the queue of a Session whose workspace is not Ready.
+    It is given back within minutes, and the same End can go through then."""
+    async with store.acquire() as conn:
+        queue = await queue_state_for(conn, unit_id=thread_id)
+    return queue is not None and queue["state"] == STATE_LEASED
+
+
+def _workspace_still_starting() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail=(
+            "The workspace of this Session is still starting. "
+            "Try again in a few minutes."
+        ),
+    )
+
+
 def _restore_not_ready_for_retirement() -> HTTPException:
     """End's retryable refusal while a creation or restore is not exactly Ready."""
     return HTTPException(
@@ -620,6 +1058,7 @@ async def reconcile_stateless_thread_retirement(
     permanent: bool,
     dependencies: ThreadRetirementDependencies,
     ahead_of_permanent_delete: bool = False,
+    leave_another_claim: bool = False,
     abandon_uploads: bool = False,
     disposition: Literal["ended", "suspended"] = "ended",
     store_answers: Callable[[], Awaitable[bool]] | None = None,
@@ -637,15 +1076,17 @@ async def reconcile_stateless_thread_retirement(
     Pod (never forced, never permanent) up to the point where its processes
     are stopped: Begin answers ``busy`` with a reason instead of raising; the
     preflight drives no creation or restore; before the resident stage the
-    release asks ``store_answers`` whether the snapshot store answers and
+    release asks ``store_answers`` whether the snapshot store answers,
     ``pod_attests`` whether the Pod is the exact live one the marker names,
-    and goes on only through
+    and the Pod whether its cloud folders have files left to upload, and goes
+    on only through
     :meth:`~orchestrator.database.postgres.PostgresDB.mark_stateless_thread_idle_release_process_stage`
-    (a no from either cancels the release, which leaves the Session as it
-    was; a refused cancel ends the pass without the mark). A retry past the
-    mark asks neither. After the shell stage it returns ``quiesced`` with the marker's
-    token, Pod UID and host key; the caller captures, verifies, settles and
-    finishes. The release block and End's finish never run for it.
+    (a no from any of them cancels the release, which leaves the Session as
+    it was; a refused cancel ends the pass without the mark). A retry past
+    the mark asks none of them. After the shell stage it returns ``quiesced``
+    with the marker's token, Pod UID and host key; the caller captures,
+    verifies, settles and finishes. The release block and End's finish never
+    run for it.
 
     Only a soft End a person asked for ends a woken Session whose restore
     Pod the cluster refused through that refusal, keeping its snapshot. A
@@ -659,7 +1100,8 @@ async def reconcile_stateless_thread_retirement(
     them and records which ones (:func:`_record_lost_uploads`). It is what a
     person's forced End asks for, never what ``force`` alone means: the
     system retries an End with ``force`` too, and must not drop files nobody
-    gave up.
+    gave up. A Delete that can still be refused so has only ended the Session:
+    Resume and End go on from there, as after a refused End.
     """
 
     if disposition not in ("ended", "suspended"):
@@ -688,6 +1130,7 @@ async def reconcile_stateless_thread_retirement(
         retire_stateless_session_shell,
         retire_stateless_workspace_residents,
         verify_stateless_workspace_residents_retired,
+        workspace_uploads_refusal,
     )
     from shared.session_retirement import (
         mark_session_claim_eviction_requested,
@@ -725,24 +1168,40 @@ async def reconcile_stateless_thread_retirement(
     initial_creation = None
     retained_startup_attention = None
     unpublished_creation = None
+    volume_missing_for = None
+    soft_end_first = False
     preflight_thread = await postgres_db.get_thread(thread_id)
     if preflight_thread is None:
         return {"state": "missing"}
     preflight_metadata = thread_metadata_object(preflight_thread)
+    if permanent and not leave_another_claim:
+        # Before anything is written: nothing is stopped or discarded for it.
+        await _refuse_a_delete_over_another_claim(
+            thread_id, preflight_metadata, container_provisioner=container_provisioner
+        )
     if permanent and _ends_a_refused_restore(preflight_metadata):
         # A soft End already ended the refused restore without a Pod. The Pod
         # it replaced cannot yet be retired for a permanent Delete (its
         # terminal reclaim needs a runtime the End's marker does not name),
         # and no ensure path is left: waiting does not help, only a Resume
-        # does. Refuse before Begin writes anything.
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "This Session was ended while the cluster refused its "
-                "workspace. Resume it, and delete it once its workspace runs "
-                "again."
-            ),
+        # does. Refuse before Begin writes anything. With its volume gone no
+        # Resume helps either: Begin then names the Pod it replaced.
+        volume_missing_for = await _refused_restore_ended_without_its_volume(
+            thread_id,
+            preflight_metadata,
+            container_provisioner=container_provisioner,
         )
+        if volume_missing_for is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This Session was ended while the cluster refused its "
+                    "workspace. Resume it, and delete it once its workspace runs "
+                    "again."
+                ),
+            )
+    if permanent and _soft_end_of_a_pod_already_retired(preflight_metadata):
+        soft_end_first = True
     if (
         not idle_release
         and not permanent
@@ -947,7 +1406,29 @@ async def reconcile_stateless_thread_retirement(
                 preflight_thread.get("status") != "ended"
                 and post_restore_required is True
             )
-            if (
+            volume_missing_for = _restore_stopped_without_its_volume(
+                preflight_workspace
+            )
+            if volume_missing_for is not None:
+                # No restore can bring this Session back, and none asked for a
+                # Pod: it ends as from its sleep. A creation that a pass began
+                # before the volume went is given up first.
+                given_up = (
+                    await container_provisioner.request_workspace_creation_cancellation(
+                        WorkspaceOwner.session(thread_id),
+                        target_disposition="deleted",
+                        reclaim_shared_resources=False,
+                        snapshot_restore_required=True,
+                    )
+                )
+                if (
+                    isinstance(given_up, dict)
+                    and given_up.get("reconciliation_outcome") != "aborted"
+                ):
+                    # Its last call to the cluster is not over for sure yet.
+                    raise _restore_not_ready_for_retirement()
+                soft_end_first = permanent
+            elif (
                 creation_refusal is not None
                 or not isinstance(preflight_workspace, dict)
                 or preflight_workspace.get("status") != "ready"
@@ -955,12 +1436,49 @@ async def reconcile_stateless_thread_retirement(
                 or post_restore_malformed
                 or post_restore_pending
             ):
+                if await _turn_waits_for_the_start(postgres_db, thread_id):
+                    raise _workspace_still_starting()
                 raise _restore_not_ready_for_retirement()
+
+    # The files put aside were on it.
+    volume_is_gone = volume_missing_for is not None
+    if soft_end_first:
+        # The released Pod was retired once, keeping its volume. A soft End
+        # names it again, and the Delete goes on from that End as from any
+        # other.
+        await reconcile_stateless_thread_retirement(
+            thread_id,
+            force=force,
+            permanent=False,
+            dependencies=dependencies,
+            ahead_of_permanent_delete=True,
+        )
+        volume_missing_for = None
+        preflight_metadata = thread_metadata_object(
+            await postgres_db.get_thread(thread_id) or {}
+        )
 
     if retained_startup_attention is not None and permanent:
         raise HTTPException(
             status_code=409,
             detail="Retained startup attention supports normal soft End only",
+        )
+
+    refused_on_volume = refused_on_its_volume(preflight_metadata) or (
+        unpublished_creation is not None and "retained" in unpublished_creation
+    )
+
+    def _uploads_may_refuse() -> bool:
+        # A Delete whose person was not asked yet about files that are not
+        # uploaded, and can still keep the Session then. A workspace that never
+        # started has none, nor has one whose volume is gone. A Resumed Session
+        # whose Pod was refused still has the volume of its earlier run.
+        return (
+            permanent
+            and not abandon_uploads
+            and not volume_is_gone
+            and initial_creation is None
+            and (unpublished_creation is None or refused_on_volume)
         )
 
     async def _begin_retirement(*, requested_force: bool) -> dict[str, Any]:
@@ -993,14 +1511,41 @@ async def reconcile_stateless_thread_retirement(
                     if unpublished_creation is not None
                     else {}
                 ),
+                **(
+                    {"volume_missing_for": volume_missing_for}
+                    if volume_missing_for is not None
+                    else {}
+                ),
+                **({"uploads_may_refuse": True} if _uploads_may_refuse() else {}),
             )
+        except CloudFilesNotUploaded as exc:
+            raise cloud_uploads_pending(
+                [],
+                record=exc.folders,
+                stopped=stopped_for_the_question,
+                resumable=not refused_on_volume,
+            ) from exc
         except RuntimeError as exc:
+            # The answer is the same for every reason. The store's texts are
+            # fixed; the few that name a row lose its id here.
+            logger.warning(
+                "Stateless retirement of thread %s was refused: %s",
+                thread_id,
+                _ROW_ID.sub("<id>", str(exc)),
+            )
+            if (
+                initial_creation is not None or unpublished_creation is not None
+            ) and await _turn_waits_for_the_start(postgres_db, thread_id):
+                raise _workspace_still_starting() from exc
             raise HTTPException(
                 status_code=503,
                 detail="Stateless retirement authority is malformed or changed",
             ) from exc
 
+    # A Session that runs is ended to learn what is not uploaded.
+    stopped_for_the_question = False
     closure = await _begin_retirement(requested_force=force)
+    stopped_for_the_question = permanent and preflight_thread.get("status") != "ended"
     state = str(closure.get("state") or "")
     if state == "missing":
         return {"state": "missing"}
@@ -1009,7 +1554,17 @@ async def reconcile_stateless_thread_retirement(
     if state == "busy":
         raise HTTPException(
             status_code=409,
-            detail={"code": "stateless_end_busy", **closure},
+            detail={
+                "code": "stateless_end_busy",
+                **closure,
+                **(
+                    _files_of_a_busy_session(
+                        preflight_metadata, resumable=not refused_on_volume
+                    )
+                    if permanent
+                    else {}
+                ),
+            },
         )
     if state in {
         "incompatible",
@@ -1094,21 +1649,39 @@ async def reconcile_stateless_thread_retirement(
                         status_code=503,
                         detail="Settled workspace permanent cleanup is incomplete",
                     )
-        return {
-            "state": "settled",
-            "thread": await postgres_db.get_thread(thread_id),
-            "closure": closure,
-        }
+        ended = await postgres_db.get_thread(thread_id)
+        result = {"state": "settled", "thread": ended, "closure": closure}
+        if permanent:
+            # The End named them, perhaps to nobody. This takes the volume.
+            result["lost_uploads"] = _lost_uploads_of(
+                thread_metadata_object(ended or {})
+            )
+        return result
     if state != "closed":
         raise HTTPException(
             status_code=503,
             detail="Stateless retirement could not close its queue",
         )
-    if closure.get("retry") and closure.get("permanent") is not permanent:
-        raise HTTPException(
-            status_code=409,
-            detail="A different stateless retirement intent is still pending",
-        )
+
+    def _refuse_another_intent() -> None:
+        # A soft End does not take a Delete back. Begin already made a soft
+        # End the Delete's, wherever it stopped, unless its workspace never
+        # started or the clean-up works on its Pod right now.
+        if closure.get("retry") and closure.get("permanent") is not permanent:
+            if permanent:
+                raise session_is_ending()
+            raise HTTPException(
+                status_code=409,
+                detail="A different stateless retirement intent is still pending",
+            )
+
+    # Until its residents are retired, such a Delete is an End.
+    if (
+        not _uploads_may_refuse()
+        or not closure.get("resident_cleanup_required")
+        or closure.get("resident_acknowledged")
+    ):
+        _refuse_another_intent()
 
     raw_terminal_token = closure.get("terminal_token")
     if raw_terminal_token is None:
@@ -1215,10 +1788,13 @@ async def reconcile_stateless_thread_retirement(
             raise HTTPException(
                 503, "Refused workspace retirement settlement remains incomplete"
             )
+        ended = await postgres_db.get_thread(thread_id)
         return {
             "state": "settled",
-            "thread": await postgres_db.get_thread(thread_id),
+            "thread": ended,
             "closure": closure,
+            # Its earlier run left them on the volume.
+            "lost_uploads": _lost_uploads_of(thread_metadata_object(ended or {})),
         }
     if initial_creation is not None:
         # No Ready binding ever existed. The captured initial creation may skip
@@ -1339,15 +1915,47 @@ async def reconcile_stateless_thread_retirement(
         ):
             return {"state": "cancelled", "reason": idle_release_stop_reason(current)}
         if pending.get("process_stage_started") is not True:
-            # Before the mark: the snapshot store must answer, and the Pod
-            # must be the exact live one the marker names. Otherwise the
-            # release gives itself back; a refused cancel (End or Delete took
-            # the release over) ends the pass too. Neither reaches the mark.
-            give_back = None
+            # Before the mark: the snapshot store must answer, the Pod must be
+            # the exact live one the marker names, and its cloud folders must
+            # have uploaded their files. Otherwise the release gives itself
+            # back; a refused cancel (End or Delete took the release over)
+            # ends the pass too. Neither reaches the mark.
+            current_metadata = thread_metadata_object(current)
+            pod_is_dead = False
+
+            async def cloud_mount(thread=current):
+                return await _build_agent_cloud_mount(
+                    thread,
+                    mount_rows=await postgres_db.list_thread_mounts(thread_id),
+                    metadata=thread_metadata_object(thread),
+                    terminal_retirement_token=terminal_token,
+                )
+
             if not await store_answers():
                 give_back = "store_unreachable"
             elif not await pod_attests():
                 give_back = "pod_not_live"
+            else:
+                # A Session on a volume sleeps also after its Pod died. That
+                # Pod cannot answer, and it uploads nothing any more.
+                binding = current_metadata.get("_workspace_binding") or {}
+                pod_is_dead = (
+                    volume_uid_from_backing(binding.get("backing_id")) is not None
+                    and await container_provisioner.workspace_pod_authority(
+                        WorkspaceOwner.session(thread_id),
+                        expected_runtime_incarnation=pending["runtime_incarnation"],
+                    )
+                    == "exact_terminal"
+                )
+                # A write may still follow this answer: the strict check of
+                # the resident stage stays.
+                give_back = (
+                    None
+                    if pod_is_dead
+                    else await workspace_uploads_refusal(
+                        current, terminal_token=terminal_token, cloud_mount=cloud_mount
+                    )
+                )
             if give_back is not None:
                 if await postgres_db.cancel_stateless_thread_idle_release(
                     thread_id, terminal_token=terminal_token, reason=give_back
@@ -1368,6 +1976,21 @@ async def reconcile_stateless_thread_retirement(
                         await postgres_db.get_thread(thread_id)
                     ),
                 }
+            # A client in the workspace keeps such files in the home folder, on
+            # the volume. The caches of the Pod's own sidecars went with it.
+            if pod_is_dead and any(
+                mount.get("access") != "read_only"
+                for mount in (recorded_sidecar_plan(current_metadata) or {}).get(
+                    "mounts"
+                )
+                or ()
+            ):
+                logger.warning(
+                    "Session %s falls asleep after its workspace stopped by "
+                    "itself: files of its cloud folder that were not uploaded "
+                    "yet may be lost",
+                    thread_id,
+                )
 
     terminal_cloud_mount_cfg: dict[str, Any] | None = None
     if closure.get("resident_cleanup_required") and not closure.get(
@@ -1420,15 +2043,26 @@ async def reconcile_stateless_thread_retirement(
                     terminal_token=terminal_token,
                     cloud_mount_cfg=terminal_cloud_mount_cfg,
                     abandon_uploads=abandon_uploads,
+                    # A Delete gives them up with the home folder, once a
+                    # folder that still uploads cannot refuse it any more.
+                    put_aside=not abandon_uploads
+                    or not (permanent or ahead_of_permanent_delete),
                 )
-            except CloudUploadsUnfinished as exc:
-                logger.info(
-                    "End of thread %s waits for uploads of %d cloud folder(s)",
-                    thread_id,
-                    len(exc.folders),
-                )
-                raise cloud_uploads_pending(exc.folders) from exc
             except ShellRetirementUnavailable as exc:
+                lost_so_far = await _record_lost_uploads(
+                    postgres_db, thread_id, metadata, exc, logger=logger
+                )
+                if isinstance(exc, CloudUploadsUnfinished):
+                    logger.info(
+                        "End of thread %s waits for uploads of %d cloud folder(s)",
+                        thread_id,
+                        len(exc.folders),
+                    )
+                    raise cloud_uploads_pending(
+                        exc.folders,
+                        record=lost_so_far if permanent else None,
+                        stopped=stopped_for_the_question,
+                    ) from exc
                 cause = exc.__cause__
                 logger.warning(
                     "Stateless terminal cleanup remains pending: thread=%s "
@@ -1450,8 +2084,8 @@ async def reconcile_stateless_thread_retirement(
                 postgres_db,
                 thread_id,
                 metadata,
-                terminal_token=terminal_token,
-                folders=list(proof.lost_uploads),
+                proof,
+                uploaded=proof.uploaded_folders,
                 logger=logger,
             )
             # The resident protocol's final command independently proves the
@@ -1509,6 +2143,7 @@ async def reconcile_stateless_thread_retirement(
                 detail="Workspace resident runtime authority changed or is ambiguous",
             )
         closure = await _begin_retirement(requested_force=True)
+        _refuse_another_intent()
 
     if closure.get("shell_retirement_required") and not closure.get(
         "remote_acknowledged"
@@ -1677,6 +2312,97 @@ async def reconcile_stateless_thread_retirement(
             detail="Stateless snapshot proof is malformed",
         )
     snapshot_already_captured = raw_snapshot_proof is True
+
+    def _terminal_snapshot_generation() -> str:
+        """The name under which this End stores its snapshot, and finds it."""
+        ended_at = current.get("ended_at")
+        runtime = str(runtime_incarnation)
+        fingerprint = str(marker.get("host_key_fingerprint") or "")
+        workspace_generation = release_authority.get("workspace_generation")
+        namespace = workspace.get("namespace")
+        try:
+            thread_uuid = UUID(thread_id)
+            runtime_uuid = UUID(runtime)
+            generation_uuid = UUID(workspace_generation)
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Required snapshot identity is malformed",
+            ) from exc
+        if (
+            str(thread_uuid) != thread_id
+            or str(runtime_uuid) != runtime
+            or str(generation_uuid) != workspace_generation
+            or type(closure.get("terminal_token")) is not int
+            or terminal_token <= 0
+            or current.get("status") != "ended"
+            or not isinstance(ended_at, datetime)
+            or ended_at.tzinfo is None
+            or ended_at.utcoffset() is None
+            or not fingerprint.startswith("SHA256:")
+            or len(fingerprint) > 128
+            or any(char.isspace() for char in fingerprint)
+            or not isinstance(namespace, str)
+            or not namespace
+            or ":" in namespace
+            or backing_id != f"k8s-pod:{namespace}:{runtime}"
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="Required snapshot identity is malformed",
+            )
+        return session_end_snapshot_name(
+            thread_uuid, terminal_token=terminal_token, runtime_incarnation=runtime
+        )
+
+    async def _snapshot_ack() -> bool:
+        return await postgres_db.mark_stateless_thread_snapshot_restore_required(
+            thread_id,
+            terminal_token=terminal_token,
+            expected_runtime_incarnation=str(runtime_incarnation),
+            expected_host_key_fingerprint=marker.get("host_key_fingerprint"),
+            expected_workspace_generation=release_authority.get("workspace_generation"),
+            expected_backing_id=backing_id,
+        )
+
+    async def _record_stored_snapshot() -> None:
+        """The Pod can give no snapshot any more. An End that was cut off may
+        have stored one: record it. Only a store that has none proves a loss."""
+        if workspace.get("_runtime_incarnation") != runtime_incarnation:
+            # The clean-up has settled this Pod: nothing can be recorded.
+            raise SessionFilesLost()
+        generation = _terminal_snapshot_generation()
+        try:
+            stored, answer = await asyncio.wait_for(
+                dependencies.snapshot_service.reconcile_terminal_snapshot_generation(
+                    thread_id,
+                    terminal_generation=generation,
+                    entity_type="threads",
+                    expected_runtime_incarnation=str(runtime_incarnation),
+                    expected_host_key_fingerprint=marker.get("host_key_fingerprint"),
+                ),
+                timeout=snapshot_limit_seconds("STATELESS_TERMINAL_RELEASE_TIMEOUT_S"),
+            )
+        except asyncio.TimeoutError:
+            stored, answer = False, "timed out"
+        if stored is not True:
+            if answer == "missing":
+                raise SessionFilesLost()
+            logger.warning(
+                "The snapshot of thread %s could not be looked up in the store: %s",
+                thread_id,
+                answer,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Required emptyDir snapshot could not be looked up in the store",
+            )
+        if not await _snapshot_ack():
+            raise HTTPException(
+                status_code=503,
+                detail="Stateless snapshot proof could not be recorded",
+            )
+
     if runtime_authority in {"replacement", "unknown"}:
         raise HTTPException(
             status_code=503,
@@ -1684,10 +2410,7 @@ async def reconcile_stateless_thread_retirement(
         )
     if runtime_authority == "exact_absent":
         if requires_snapshot and not snapshot_already_captured:
-            raise HTTPException(
-                status_code=503,
-                detail="Required emptyDir snapshot was not durably captured",
-            )
+            await _record_stored_snapshot()
         if permanent:
             cleanup_intent = (
                 await container_provisioner.prepare_workspace_cleanup_intent(
@@ -1733,12 +2456,9 @@ async def reconcile_stateless_thread_retirement(
         if runtime_authority == "exact_terminal":
             if requires_snapshot and not snapshot_already_captured:
                 # An emptyDir whose runtime is already terminal cannot be
-                # archived now. Do not destroy its object or clear retirement
-                # authority without a previously committed snapshot proof.
-                raise HTTPException(
-                    status_code=503,
-                    detail="Required emptyDir snapshot was not durably captured",
-                )
+                # archived now. Do not clear retirement authority without the
+                # proof of a snapshot; without one the clean-up has the object.
+                await _record_stored_snapshot()
             # Persist disposition and exact captured resource identities before
             # any Kubernetes effect. Permanent End cannot reuse preserve-only
             # authority to reclaim PVC/Service state.
@@ -1802,49 +2522,8 @@ async def reconcile_stateless_thread_retirement(
             terminal_snapshot_generation = None
             terminal_snapshot_created_at = None
             if requires_snapshot and not snapshot_already_captured:
-                ended_at = current.get("ended_at")
-                workspace_generation = release_authority.get("workspace_generation")
-                namespace = workspace.get("namespace")
-                try:
-                    thread_uuid = UUID(thread_id)
-                    runtime_uuid = UUID(expected_runtime)
-                    generation_uuid = UUID(workspace_generation)
-                except (TypeError, ValueError, AttributeError) as exc:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Required snapshot identity is malformed",
-                    ) from exc
-                if (
-                    str(thread_uuid) != thread_id
-                    or str(runtime_uuid) != expected_runtime
-                    or str(generation_uuid) != workspace_generation
-                    or type(closure.get("terminal_token")) is not int
-                    or terminal_token <= 0
-                    or current.get("status") != "ended"
-                    or not isinstance(ended_at, datetime)
-                    or ended_at.tzinfo is None
-                    or ended_at.utcoffset() is None
-                    or not expected_fingerprint
-                    or not expected_fingerprint.startswith("SHA256:")
-                    or len(expected_fingerprint) > 128
-                    or any(char.isspace() for char in expected_fingerprint)
-                    or not isinstance(namespace, str)
-                    or not namespace
-                    or ":" in namespace
-                    or backing_id != f"k8s-pod:{namespace}:{expected_runtime}"
-                ):
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Required snapshot identity is malformed",
-                    )
-                terminal_snapshot_generation = str(
-                    uuid5(
-                        thread_uuid,
-                        "srw:session-end-terminal-snapshot:v1:"
-                        f"{terminal_token}:{expected_runtime}",
-                    )
-                )
-                terminal_snapshot_created_at = ended_at.isoformat()
+                terminal_snapshot_generation = _terminal_snapshot_generation()
+                terminal_snapshot_created_at = current["ended_at"].isoformat()
 
             # Capture the exact physical identity before the archive. For a
             # required emptyDir snapshot, release_workspace claims the cleanup
@@ -1891,18 +2570,6 @@ async def reconcile_stateless_thread_retirement(
                         detail="Live workspace cleanup authority is incomplete",
                     )
 
-            async def _snapshot_ack() -> bool:
-                return (
-                    await postgres_db.mark_stateless_thread_snapshot_restore_required(
-                        thread_id,
-                        terminal_token=terminal_token,
-                        expected_runtime_incarnation=expected_runtime,
-                        expected_host_key_fingerprint=expected_fingerprint,
-                        expected_workspace_generation=workspace_generation,
-                        expected_backing_id=backing_id,
-                    )
-                )
-
             try:
                 released = await asyncio.wait_for(
                     container_provisioner.release_workspace(
@@ -1927,8 +2594,8 @@ async def reconcile_stateless_thread_retirement(
                         strict=True,
                         teardown_identity=teardown_identity,
                     ),
-                    timeout=float(
-                        os.environ.get("STATELESS_TERMINAL_RELEASE_TIMEOUT_S", "300")
+                    timeout=snapshot_limit_seconds(
+                        "STATELESS_TERMINAL_RELEASE_TIMEOUT_S"
                     ),
                 )
             except asyncio.TimeoutError as exc:
@@ -1970,7 +2637,7 @@ async def reconcile_stateless_thread_retirement(
         "state": "settled",
         "thread": current,
         "closure": closure,
-        "lost_uploads": _lost_uploads_of(metadata, terminal_token),
+        "lost_uploads": _lost_uploads_of(metadata),
     }
 
 
@@ -2056,7 +2723,9 @@ async def end_thread_flow(
     retiring_agent_response_pending: bool = False,
     require_physical_agent_stop: bool = False,
     ahead_of_permanent_delete: bool = False,
+    leave_another_claim: bool = False,
     abandon_uploads: bool = False,
+    by_a_person: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> dict[str, Any]:
     """Join an active Session creator before admitting a fresh physical End.
@@ -2065,7 +2734,15 @@ async def end_thread_flow(
     follow (account retirement): it never ends a refused restore through the
     refusal. ``abandon_uploads`` is a person's forced End: it goes on without
     the cloud uploads that do not finish and names them (both: see
-    :func:`reconcile_stateless_thread_retirement`).
+    :func:`reconcile_stateless_thread_retirement`). Without it, a Delete that
+    has not begun is refused while the home folder has files of a cloud folder
+    that were not uploaded.
+    ``leave_another_claim`` is for a Delete whose refusal nobody would read
+    (account retirement, the detector's retry of one that has begun): a volume
+    claim that has the Session's name but is not its own does not stop it. The
+    claim stays either way.
+    ``by_a_person`` is for the End that its owner asks for, now or once more while it
+    is open (:func:`session_vm_final_save.how_it_may_stop`).
     """
     options = dict(
         permanent=permanent,
@@ -2085,11 +2762,27 @@ async def end_thread_flow(
         retiring_agent_response_pending=retiring_agent_response_pending,
         require_physical_agent_stop=require_physical_agent_stop,
         ahead_of_permanent_delete=ahead_of_permanent_delete,
+        leave_another_claim=leave_another_claim,
         abandon_uploads=abandon_uploads,
+        by_a_person=by_a_person,
         dependencies=dependencies,
     )
     store = dependencies.store
     lane = thread.get("execution_lane")
+
+    async def end(row: dict[str, Any], **more: Any) -> dict[str, Any]:
+        answer = await _end_thread_flow_owned(thread_id, row, **options, **more)
+        if (
+            lane == "stateless"
+            or settle_status != "ended"
+            or answer.get("status") not in {"ended", "deleted"}
+        ):
+            return answer
+        # A stateless End looks itself. Here the agent said at its last attach
+        # what the home folder has.
+        lost = _lost_uploads_of(thread_metadata_object(row))
+        return {**answer, **_names_lost_uploads(lost, permanent=permanent)}
+
     workspace = thread_metadata_object(thread).get("workspace_container")
     physical_workspace = (
         isinstance(workspace, Mapping) and workspace.get("provisioner") == "k8s"
@@ -2109,7 +2802,7 @@ async def end_thread_flow(
         )
         or already_authorized
     ):
-        return await _end_thread_flow_owned(thread_id, thread, **options)
+        return await end(thread)
     try:
         generation = str(UUID(str(thread.get("runtime_generation") or "")))
     except ValueError as exc:
@@ -2165,14 +2858,64 @@ async def end_thread_flow(
                     409, "Thread runtime identity changed while waiting for End"
                 )
             admission_started = True
-            return await _end_thread_flow_owned(
-                thread_id, fresh, _workspace_lock_held=True, **options
-            )
+            return await end(fresh, _workspace_lock_held=True)
     except TimeoutError as exc:
         if admission_started:
             # A cleanup timeout after durable Begin is not a rejected End.
             raise
         raise session_workspace_lifecycle_busy() from exc
+
+
+def _end_is_open(thread: Mapping[str, Any] | None) -> bool:
+    """An End has begun and is not done. A Delete cannot take its place."""
+    thread = thread or {}
+    context = thread.get("runtime_retirement_context") or {}
+    if isinstance(context, str):
+        context = json.loads(context)
+    return (
+        thread.get("runtime_retirement_token") is not None
+        and not thread.get("runtime_retirement_permanent")
+        and context.get("settle_status") == "ended"
+    )
+
+
+def _end_was_left_in_its_sleep(thread: Mapping[str, Any] | None) -> bool:
+    """Before SRW could finish the End of a sleeping Session, it stayed open."""
+    return (thread or {}).get("status") == "suspended" and _end_is_open(thread)
+
+
+def _was_resumed() -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "session_was_resumed",
+            "message": "The session was not deleted: it was resumed in the "
+            "meantime. Delete it again if it should still go.",
+        },
+    )
+
+
+def _is_of_this_life(thread: Mapping[str, Any], life: str) -> None:
+    """A Delete is for the Session as it was when the Delete began. A Resume makes a
+    new life. An End of that one still saves its files, and nobody has deleted it."""
+    if str(thread.get("runtime_generation")) != life:
+        raise _was_resumed()
+
+
+async def _delete_comes_after_its_end(store: Any, thread_id: str, life: str) -> bool:
+    """That End is authorized, so it is finished first. From now on it saves nothing,
+    and the detector goes on with both. False: there is no such End, or no VM."""
+    thread = await store.get_thread(thread_id)
+    if (
+        thread is None
+        or not _end_is_open(thread)
+        or thread.get("runtime_retirement_authorized_at") is None
+    ):
+        return False
+    _is_of_this_life(thread, life)
+    return await give_the_files_up(
+        store, thread, str(thread["runtime_retirement_token"]), then_delete=True
+    )
 
 
 async def _end_thread_flow_owned(
@@ -2196,7 +2939,10 @@ async def _end_thread_flow_owned(
     retiring_agent_response_pending: bool = False,
     require_physical_agent_stop: bool = False,
     ahead_of_permanent_delete: bool = False,
+    leave_another_claim: bool = False,
     abandon_uploads: bool = False,
+    by_a_person: bool = False,
+    only_this_life: str | None = None,
     dependencies: ThreadRetirementDependencies,
     _workspace_lock_held: bool = False,
 ) -> dict[str, Any]:
@@ -2211,7 +2957,9 @@ async def _end_thread_flow_owned(
     transaction's orphan-only branch; the explicit project endpoint requires
     that its expected thread still holds the post. ``include_officer_handoff``
     is an internal response bridge for that endpoint, never a public request
-    field.
+    field. ``only_this_life`` is the generation that a Delete, or an End that goes
+    before it, is for. Unlike ``expected_runtime_generation`` it says nothing about
+    the agent, which an End takes away.
     """
 
     postgres_db = dependencies.store
@@ -2283,18 +3031,211 @@ async def _end_thread_flow_owned(
     stateless = thread.get("execution_lane") == "stateless"
     initial_status = thread.get("status")
     initial_stateless_authority: dict[str, Any] | None = None
+    # A Delete that has begun already knows which disk it takes.
+    asks_for_the_disk = (
+        permanent
+        and not stateless
+        and not (
+            thread.get("runtime_retirement_permanent") is True
+            and thread.get("runtime_retirement_authorized_at") is not None
+        )
+    )
 
+    if asks_for_the_disk and not leave_another_claim:
+        # Before anything is written: nothing is stopped or discarded for it.
+        await refuse_over_a_found_disk(
+            thread_id, store=postgres_db, vm_provisioner=vm_provisioner
+        )
+    if thread_metadata_object(thread).get("vm") and (
+        asks_for_the_disk
+        or not (permanent or stateless)
+        and settle_status == "ended"
+        and thread.get("runtime_retirement_token") is None
+    ):
+        # Before anything is written, too.
+        await wait_for_the_vm_of_a_wake(
+            thread_id, store=postgres_db, deleting=permanent
+        )
+
+    async def _a_turn_runs() -> bool:
+        return bool(
+            expected_runtime_generation is None
+            and not (
+                thread.get("runtime_retirement_token") is not None
+                and thread.get("runtime_retirement_authorized_at") is not None
+            )
+            and await _thread_turn_in_flight(thread)
+            and not await _exact_stopped_pinned_agent_for_normal_end(
+                thread, dependencies=dependencies
+            )
+        )
+
+    if asks_for_the_disk and not force and not abandon_uploads:
+        # They are on that disk. The answer to this question stops a turn, too.
+        not_uploaded = _lost_uploads_of(thread_metadata_object(thread))
+        if not_uploaded:
+            if await _a_turn_runs():
+                raise _turn_in_flight(thread_metadata_object(thread))
+            jobs = await _officer_jobs_in_flight(thread, store=postgres_db)
+            if jobs:
+                return _officer_jobs_and_files(jobs, thread_metadata_object(thread))
+            raise cloud_uploads_pending([], record=not_uploaded)
+    if permanent and not stateless:
+        life = expected_runtime_generation or str(thread.get("runtime_generation"))
+        if expected_runtime_generation is None and (
+            thread.get("status") == "ended" or _end_is_open(thread)
+        ):
+            # Only a Resume makes a new life of that one. A sleep that comes to its end
+            # makes one too, so a Delete that met a sleep is not bound to it.
+            only_this_life = life
+        held = await postgres_db.get_thread(thread_id)
+        token = held_end(held)
+        if token or held is not None and only_this_life is not None:
+            _is_of_this_life(held, life)
+        if token and await give_the_files_up(
+            postgres_db, held, token, then_delete=True
+        ):
+            # What an End or a sleep has begun cannot become a Delete. So that is
+            # finished first, without a save. The detector goes on with both.
+            ended: dict[str, Any] = {}
+            try:
+                ended = await _end_thread_flow_owned(
+                    thread_id,
+                    held,
+                    permanent=False,
+                    force=True,
+                    settle_status=str(held_as(held)),
+                    only_this_life=life,
+                    dependencies=dependencies,
+                    _workspace_lock_held=_workspace_lock_held,
+                )
+            except HTTPException as exc:
+                if exc.status_code != 503:
+                    raise
+            if ended.get("status") != held_as(held):
+                return {
+                    "status": "ending",
+                    "retirement_disposition": "ended",
+                    "retirement_permanent": True,
+                }
+            thread = await postgres_db.get_thread(thread_id)
+            if thread is None:
+                return {"status": "deleted"}
+            initial_status = thread.get("status")
+            # The Delete is for that Session. A Resume has made another one.
+            accepted = await accepted_deletes(postgres_db, thread_id)
+            if not accepted:
+                now = await postgres_db.get_thread(thread_id)
+                if now is None:
+                    return {"status": "deleted"}
+                if not now.get("runtime_retirement_permanent"):
+                    raise _was_resumed()
+                # The detector, or another click, has begun the Delete meanwhile.
+                return {
+                    "status": "ending",
+                    "retirement_disposition": "ended",
+                    "retirement_permanent": True,
+                }
+            expected_runtime_generation = accepted[0]["expected_runtime_generation"]
+            expected_agent_id = accepted[0]["expected_agent_id"]
+            expected_attach_token = accepted[0]["expected_attach_token"]
+    if (
+        (by_a_person or ahead_of_permanent_delete)
+        and settle_status == "ended"
+        and not stateless
+    ):
+        held = await postgres_db.get_thread(thread_id)
+        if held_as(held) == "suspended":
+            # A sleep that is held at its VM comes first. Whoever asks for the End is
+            # told what it waits for, and may let that VM go as at an End.
+            asleep = await _end_thread_flow_owned(
+                thread_id,
+                held,
+                permanent=False,
+                force=True,
+                settle_status="suspended",
+                ahead_of_permanent_delete=ahead_of_permanent_delete,
+                by_a_person=by_a_person,
+                dependencies=dependencies,
+                _workspace_lock_held=_workspace_lock_held,
+            )
+            if asleep.get("status") != "suspended":
+                return asleep
+            thread = await postgres_db.get_thread(thread_id) or thread
+            initial_status = thread.get("status")
+    if (
+        not permanent
+        and not stateless
+        and (
+            ahead_of_permanent_delete
+            # A person's. One that the server or the agent begins has stopped the
+            # runtime already: it is held at its VM (``save_before_the_end``).
+            or expected_runtime_generation is None
+            and thread.get("runtime_retirement_token") is None
+        )
+    ):
+        await wait_for_the_vm_of_a_found_disk(
+            thread_id,
+            store=postgres_db,
+            vm_provisioner=vm_provisioner,
+            ending=not ahead_of_permanent_delete,
+        )
     if not stateless and permanent:
+        life = expected_runtime_generation or str(thread.get("runtime_generation"))
+        goes_on_later = {
+            "status": "ending",
+            "retirement_disposition": "ended",
+            "retirement_permanent": True,
+        }
         terminal_join = await postgres_db.reserve_pinned_thread_idle_terminal_end(
             thread_id,
         )
+        ends_first = terminal_join == "vm_is_starting"
+        if ends_first:
+            await wait_for_the_vm_of_a_wake(thread_id, store=postgres_db, deleting=True)
+        elif terminal_join == "held":
+            ends_first = _end_was_left_in_its_sleep(
+                await postgres_db.get_thread(thread_id)
+            )
+        if ends_first:
+            # The next VM runs and is not ready, or an End was begun and left. The End
+            # goes first: it stops the VM and keeps the disk, which this Delete takes.
+            try:
+                await _end_thread_flow_owned(
+                    thread_id,
+                    await postgres_db.get_thread(thread_id) or thread,
+                    permanent=False,
+                    force=True,
+                    only_this_life=life,
+                    dependencies=dependencies,
+                    _workspace_lock_held=_workspace_lock_held,
+                )
+            except HTTPException:
+                # It waits for a save, for example, that this Delete makes needless.
+                if not await _delete_comes_after_its_end(postgres_db, thread_id, life):
+                    raise
+                return goes_on_later
+            thread = await postgres_db.get_thread(thread_id)
+            if thread is None:
+                return {"status": "deleted"}
+            _is_of_this_life(thread, life)
+            if thread.get("status") == "ended":
+                # A Resume from here on makes a Session that nobody deleted.
+                initial_status = "ended"
+                expected_runtime_generation = str(thread["runtime_generation"])
+                expected_agent_id = str(thread.get("agent_id") or "")
+                expected_attach_token = str(thread.get("runtime_attach_token") or "")
+                terminal_join = (
+                    await postgres_db.reserve_pinned_thread_idle_terminal_end(thread_id)
+                )
+            else:
+                terminal_join = "held"
         if terminal_join == "waiting_for_release":
-            return {
-                "status": "ending",
-                "retirement_disposition": "ended",
-                "retirement_permanent": True,
-            }
+            return goes_on_later
         if terminal_join in {"wake_won", "held"}:
+            # Somebody else can be at that End just now, such as the detector.
+            if await _delete_comes_after_its_end(postgres_db, thread_id, life):
+                return goes_on_later
             raise HTTPException(
                 status_code=409,
                 detail={"code": "pinned_idle_terminal_join_held"},
@@ -2406,31 +3347,11 @@ async def _end_thread_flow_owned(
                 )
 
     if not stateless:
-        if (
-            not force
-            and expected_runtime_generation is None
-            and not (
-                thread.get("runtime_retirement_token") is not None
-                and thread.get("runtime_retirement_authorized_at") is not None
-            )
-            and await _thread_turn_in_flight(thread)
-            and not await _exact_stopped_pinned_agent_for_normal_end(
-                thread, dependencies=dependencies
-            )
-        ):
+        if not force and await _a_turn_runs():
             # Fast observational no-op for the common non-force refusal.  The
             # locked post-Begin probe below still catches a turn admitted in
             # the narrow interval before the token closes durable admission.
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "turn_in_flight",
-                    "message": (
-                        "The agent is mid-turn on this session. Retry with "
-                        "force=true to end it anyway."
-                    ),
-                },
-            )
+            raise _turn_in_flight()
         if expected_runtime_generation is not None:
             pre_begin = await postgres_db.get_thread(thread_id)
             identity_mismatch = bool(
@@ -2465,6 +3386,8 @@ async def _end_thread_flow_owned(
                     or str(pending_context.get("settle_status") or "") != settle_status
                 )
             if identity_mismatch:
+                if permanent and pre_begin is not None:
+                    _is_of_this_life(pre_begin, expected_runtime_generation)
                 raise HTTPException(
                     status_code=409,
                     detail={"code": "pinned_runtime_identity_mismatch"},
@@ -2477,6 +3400,8 @@ async def _end_thread_flow_owned(
                 "expected_attach_token": expected_attach_token,
                 "require_agent_offline": require_expected_agent_offline,
             }
+        elif only_this_life is not None:
+            begin_identity = {"expected_runtime_generation": only_this_life}
         # Only an orchestrator that lost the runtime names a cause. It is
         # written once into the immutable context; a person's End writes none
         # and a later End reusing a pending token inherits the first Begin's.
@@ -2486,27 +3411,39 @@ async def _end_thread_flow_owned(
         # Begin could retire. Prove that generation empty and drop the marker
         # first; until then End refuses rather than strand the agent Pod.
         legacy_vm_thread = await postgres_db.get_thread(thread_id)
-        if (
-            isinstance(legacy_vm_thread, Mapping)
-            and await settle_legacy_failed_vm_absence(
+        looked_at: Mapping[str, Any] | None = None
+        if isinstance(legacy_vm_thread, Mapping):
+            absence = await settle_legacy_failed_vm_absence(
                 legacy_vm_thread,
                 store=postgres_db,
                 vm_provisioner=vm_provisioner,
                 logger=logger,
             )
-            == "pending"
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "pinned_retirement_conflict",
-                    "reason": "legacy_vm_absence_pending",
-                    "message": (
-                        "SRW is still making sure that the failed VM of this "
-                        "session is gone. End the session again in a few minutes."
-                    ),
-                },
-            )
+            if absence in ("pending", "held"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "pinned_retirement_conflict",
+                        "reason": "legacy_vm_absence_pending",
+                        "message": (
+                            VM_TAKES_DISK_ALONG_MESSAGE
+                            if absence == "held"
+                            else (
+                                "SRW is still making sure that the failed VM of this "
+                                "session is gone. End the session again in a few "
+                                "minutes."
+                            )
+                        ),
+                    },
+                )
+            if asks_for_the_disk:
+                # That proof keeps a disk that it finds, and a VM that was still being
+                # made is on record now.
+                looked_at = await (
+                    leave_a_found_disk
+                    if leave_another_claim
+                    else refuse_over_a_found_disk
+                )(thread_id, store=postgres_db, vm_provisioner=vm_provisioner)
         retirement = await _begin_pinned_thread_retirement(
             thread_id,
             permanent=permanent,
@@ -2518,6 +3455,12 @@ async def _end_thread_flow_owned(
             return {"status": "deleted"}
         if state == "settled" and not permanent:
             return {"status": settle_status}
+        if retirement.get("reason") == "session_vm_is_starting":
+            await wait_for_the_vm_of_a_wake(thread_id, store=postgres_db)
+        if retirement.get("reason") == "generation_changed" and (
+            permanent or only_this_life is not None
+        ):
+            raise _was_resumed()
         if state != "pending":
             raise HTTPException(
                 status_code=409,
@@ -2553,6 +3496,9 @@ async def _end_thread_flow_owned(
             )
         require_physical_agent_stop = idle_stop is not None
         already_authorized = retirement.get("authorized_at") is not None
+        if by_a_person and thread_metadata_object(thread).get("vm"):
+            # Before the lock: the detector may be at work on this End just now.
+            await a_person_ends_it(postgres_db, thread_id, str(retirement["token"]))
 
         async def _abort_hidden_preflight() -> str:
             """Resolve this request's pre-authorization marker exactly.
@@ -2611,6 +3557,16 @@ async def _end_thread_flow_owned(
                 response["retiring_agent_exit_authorized"] = True
                 response["session_runtime_retirement_token"] = str(retirement["token"])
             return response
+
+        if (
+            looked_at is not None
+            and not already_authorized
+            and not is_what_was_looked_at(looked_at, retirement.get("context"))
+        ):
+            # Nobody has asked whose the disk of this VM is.
+            if await _abort_hidden_preflight() == "authorized":
+                return _ending_response(retry_after_ms=250)
+            raise vm_changed_meanwhile(thread_id)
 
         if expected_runtime_generation is not None:
             captured = retirement.get("context") or {}
@@ -2691,16 +3647,7 @@ async def _end_thread_flow_owned(
                             "code": "pinned_retirement_preflight_recovery_required"
                         },
                     )
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "turn_in_flight",
-                        "message": (
-                            "The agent is mid-turn on this session. Retry with "
-                            "force=true to end it anyway."
-                        ),
-                    },
-                )
+                raise _turn_in_flight()
 
             authoritative_thread = await postgres_db.get_thread(thread_id)
             if authoritative_thread is None:
@@ -2774,6 +3721,15 @@ async def _end_thread_flow_owned(
             authoritative_thread = (
                 await postgres_db.get_thread(thread_id) or authoritative_thread
             )
+            if ahead_of_permanent_delete:
+                # The account goes, so nobody comes back for the files of a VM that is
+                # still there, and nobody could answer a hold.
+                await give_the_files_up(
+                    postgres_db,
+                    authoritative_thread,
+                    str(retirement["token"]),
+                    then_delete=False,
+                )
 
             runtime_exposed = _retirement_context_runtime_exposed(retirement)
             local_quiescence = _retirement_has_exact_local_quiescence(
@@ -2910,10 +3866,12 @@ async def _end_thread_flow_owned(
                             ),
                         },
                     )
+                held_message = why_it_is_held(authoritative_thread)
                 return {
                     "status": "ending",
                     "retirement_disposition": settle_status,
                     "retirement_permanent": bool(permanent),
+                    **({"message": held_message} if held_message else {}),
                 }
 
             if require_physical_agent_stop and local_runtime_quiesced:
@@ -3134,6 +4092,9 @@ async def _end_thread_flow_owned(
                         raise RuntimeError(
                             "The old virtual workspace's cleanup remains retryable"
                         )
+                    await delete_the_archive_of_the_end(
+                        postgres_db, snapshot_service, thread_id
+                    )
                     await _delete_auxiliary_state(authoritative_thread)
                     await postgres_db.delete_thread(
                         thread_id,
@@ -3162,10 +4123,25 @@ async def _end_thread_flow_owned(
                         )
             except HTTPException:
                 raise
+            except SessionVMSaveDue as exc:
+                # It has told the log what an operator has to know.
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "pinned_retirement_retry_pending",
+                        "message": str(exc),
+                    },
+                ) from exc
             except Exception as exc:
-                logger.exception(
-                    "Pinned retirement remains retryable for thread %s", thread_id
-                )
+                if isinstance(exc, SessionDiskStillGoes):
+                    logger.info(
+                        "Session %s has ended when the disk of its VM is gone",
+                        thread_id,
+                    )
+                else:
+                    logger.exception(
+                        "Pinned retirement remains retryable for thread %s", thread_id
+                    )
                 raise HTTPException(
                     status_code=503,
                     detail={
@@ -3217,7 +4193,7 @@ async def _end_thread_flow_owned(
                 try:
                     from shared.session_retirement import (
                         stateless_retirement_authority,
-                        stateless_retirement_release_authorized,
+                        stateless_retirement_past_residents,
                         stateless_settled_retirement_authority,
                     )
 
@@ -3229,7 +4205,7 @@ async def _end_thread_flow_owned(
                         and "_stateless_workspace_retirement_pending" in fresh_metadata
                         and "retained_startup_attention" not in expected_marker
                     ):
-                        expected_marker = stateless_retirement_release_authorized(
+                        expected_marker = stateless_retirement_past_residents(
                             fresh_metadata
                         )
                 except RuntimeError as exc:
@@ -3290,12 +4266,14 @@ async def _end_thread_flow_owned(
                 force=force,
                 permanent=permanent,
                 ahead_of_permanent_delete=ahead_of_permanent_delete,
+                leave_another_claim=leave_another_claim,
                 abandon_uploads=abandon_uploads,
             )
             if result.get("state") == "missing":
                 return {"status": "deleted"}
-            lost = result.get("lost_uploads")
-            lost_uploads = {"lost_uploads": lost} if lost else {}
+            lost_uploads = _names_lost_uploads(
+                result.get("lost_uploads"), permanent=permanent
+            )
 
             # These side effects are serialized after the fresh-state check;
             # a stale End can no longer mutate a thread that End->Resume reopened.
@@ -3363,12 +4341,21 @@ async def _end_thread_flow_owned(
                         )
                         or (str(terminal_backing_id or "").startswith("k8s-pod:"))
                     )
+                    # A Session on a volume keeps its files there: its mark of
+                    # sleep names no snapshot.
+                    and volume_uid_from_backing(terminal_backing_id) is None
                 )
                 if terminal_snapshot_exists and not snapshot_service.is_available:
                     raise HTTPException(
                         status_code=503,
                         detail="Terminal workspace snapshot cleanup is unavailable",
                     )
+                # The files were on a volume, so the Delete goes on. An archive
+                # from before stays without a record, and the clean-up takes
+                # none of those.
+                store_was_silent = not snapshot_service.is_available and getattr(
+                    snapshot_service, "needs_reprobe", False
+                )
                 if (
                     snapshot_service.is_available
                     and not await snapshot_service.delete_snapshot(
@@ -3432,6 +4419,14 @@ async def _end_thread_flow_owned(
                     await postgres_db.delete_thread(thread_id)
                 except SessionMemoryEffectsPending as exc:
                     raise final_memory_extraction_pending() from exc
+                if store_was_silent:
+                    logger.warning(
+                        "Session %s was deleted while the snapshot store did not "
+                        "answer: archives of it may still be in the bucket under "
+                        "threads/%s/, and nothing removes them any more",
+                        thread_id,
+                        thread_id,
+                    )
                 return {"status": "deleted", **lost_uploads}
             return {"status": "ended", **lost_uploads}
     except asyncio.TimeoutError as exc:
@@ -3441,682 +4436,673 @@ async def _end_thread_flow_owned(
         ) from exc
 
 
-async def archive_and_cleanup_workspace(
-    entity_id: str,
-    entity_type: str = "jobs",
+async def _release_retained_job_vm(
+    job_id: str,
+    vm_ctx: Mapping[str, Any],
+    identity: Any,
+    retaining: Any | None,
     *,
-    reclaim_volume: bool = True,
-    discard_unsaved_files: bool = False,
+    marked: bool,
+    by_person: bool,
     dependencies: ThreadRetirementDependencies,
-) -> list[str]:
-    """Retire workspace compute under its admitted storage policy.
+) -> None:
+    """Release a VM whose disk has an owner of its own, and keep that disk.
 
-    Centralized cleanup for job completion, cancellation, cascade cleanup and
-    thread end. Provisioners handle snapshot-before-delete where required.
-    Typed never-Ready VM Cancel retention skips snapshot capture, keeps the
-    exact rootdisk and releases compute; permanent Delete needs separate
-    durable purge authority.
-
-    Args:
-        entity_id: Job or thread UUID.
-        entity_type: "jobs" or "threads".
-        reclaim_volume: Threads only — whether the workspace PVC dies with the
-            pod. The caller owns this decision because "release a thread's
-            workspace" covers two different intents: a thread whose status is
-            ``ended`` is still RESUMABLE (``resume_thread`` requires exactly
-            that status, and the agent's idle-archive sets it automatically
-            after 30 idle minutes), so tearing its volume down would silently
-            destroy a workspace the user can still reopen. Only a genuine
-            permanent delete passes True. Job storage policy is selected from
-            its cleanup authority, including typed VM Cancel retention.
-        discard_unsaved_files: Jobs only — True when a person deletes the
-            job. Otherwise a container workspace whose files could not be
-            saved is kept (``unsaved_workspace``) and this returns normally.
-
-    Returns:
-        List of action descriptions for logging.
+    ``retaining`` is the typed admission of a Cancel, a retained Resume or a
+    retained workspace. Without it the durable storage reservation keeps the disk.
     """
-
     postgres_db = dependencies.store
-    container_provisioner = dependencies.container_provisioner
     vm_provisioner = dependencies.vm_provisioner
     recovery_store = dependencies.recovery_store
-    docker_provisioner = dependencies.docker_provisioner
-    _get_container_context = dependencies.get_container_context
+    if by_person:
+        # What the reaper only planned must not hold this one.
+        await recovery_store.withdraw_unsent_job_vm_delete(job_id, identity)
+    cleanup = retaining
+    if cleanup is None:
+        cleanup = await acquire_vm_cleanup_permit(
+            recovery_store,
+            owner_kind="job",
+            owner_id=job_id,
+            identity=identity,
+            source="job_terminal_vm_release",
+            purge_disk=False,
+        )
+    if not cleanup.allowed:
+        if cleanup.held_by is not None:
+            raise JobVMCleanupStuck(cleanup.held_by)
+        raise RuntimeError("job VM cleanup held for workspace recovery")
+    if marked and not await postgres_db.bind_terminal_vm_cleanup_admission(
+        job_id,
+        expected_generation=identity.provision_generation,
+        admission_id=cleanup.admission_id,
+        pvc_uid=identity.rootdisk_pvc_uid,
+    ):
+        raise RuntimeError("terminal Job VM cleanup admission changed")
+    outcome = None
+    disposition = completed_cleanup_outcome(cleanup)
+    if disposition is None:
+        outcome = await vm_provisioner.release_vm_captured(
+            job_id,
+            identity,
+            ssh_host=vm_ctx.get("ssh_host"),
+            ssh_port=vm_ctx.get("ssh_port"),
+            purge_disk=False,
+            **({"capture_snapshot": False} if retaining is not None else {}),
+            **({"stop_without_guest": True} if by_person else {}),
+            **vm_cleanup_kwargs(cleanup),
+        )
+        disposition = outcome.disposition
+        if disposition in {"completed", "identity_superseded"}:
+            await complete_vm_cleanup_permit(
+                recovery_store,
+                cleanup,
+                outcome=disposition,
+                provisioner=vm_provisioner,
+            )
+    if disposition != "completed":
+        raise VMTeardownUnproven(str(disposition), outcome)
+
+
+async def _has_no_charge(store: Any, job_id: str) -> bool:
+    async with store.acquire() as conn:
+        return await has_no_charge(conn, job_id)
+
+
+async def _creation_is_open(store: Any, job_id: str, generation: Any) -> bool:
+    async with store.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM vm_creation_retries WHERE owner_kind='job' "
+            "AND job_id=$1::uuid AND provision_generation::text=$2 "
+            "AND resolved_at IS NULL)",
+            job_id,
+            str(generation),
+        )
+
+
+async def _release_job_vm(
+    job: Mapping[str, Any],
+    raw_context: Any,
+    *,
+    by_person: bool,
+    as_it_was: Any = None,
+    keep_disk: bool,
+    dependencies: ThreadRetirementDependencies,
+) -> list[str]:
+    """Release the VM of an ended Job, and its disk under the Job's policy.
+
+    ``keep_disk`` and ``as_it_was``: see ``free_ended_job_vm``.
+    """
+    entity_id = str(job["id"])
+    postgres_db = dependencies.store
+    vm_provisioner = dependencies.vm_provisioner
+    recovery_store = dependencies.recovery_store
     _get_vm_context = dependencies.get_vm_context
     _vm_needs_release = dependencies.vm_needs_release
-
     actions: list[str] = []
+    files_are_gone = False
 
-    if entity_type == "threads":
-        thread = await postgres_db.get_thread(entity_id)
-        if not thread:
+    sleeps = getattr(postgres_db, "job_vm_sleep_is_open", None)
+    if (
+        isinstance(raw_context, dict)
+        and raw_context.get("vm")
+        and sleeps is not None
+        and await sleeps(entity_id) is True
+    ):
+        # Its sleep has the VM: it still stops, or its start is given back.
+        if by_person:
+            raise vm_in_use("sleep")
+        from orchestrator.services.vm_idle_lifecycle import JobVMStillStopping
+
+        raise JobVMStillStopping("it still stops or starts for the sleep of the job")
+
+    settled = await job_without_failed_vm(
+        job, store=postgres_db, vm_provisioner=vm_provisioner
+    )
+    if settled is not job:
+        actions.append("vm that was never made settled")
+        if settled is None:
             return actions
-        metadata = thread.get("metadata") or {}
-        if isinstance(metadata, str):
-            try:
-                metadata = json.loads(metadata)
-            except (json.JSONDecodeError, TypeError):
-                metadata = {}
-        ws_ctx = metadata.get("workspace_container") or {}
-        vm_ctx = metadata.get("vm") or {}
-
-        # Workspace container cleanup (snapshot + delete)
-        if ws_ctx.get("status") not in ("deleted", "deleting", "released", None):
-            if ws_ctx.get("provisioner") == "docker":
-                released = await docker_provisioner.release_thread_workspace(entity_id)
-                if not released:
-                    raise RuntimeError(
-                        "Docker thread workspace authority retirement is incomplete"
-                    )
-                actions.append("docker thread workspace authority retired")
-            elif container_provisioner.is_available:
-                # reclaim_volume=False snapshots + deletes the pod but KEEPS the
-                # PVC, so a resumable `ended` thread comes back to its own files
-                # instead of an empty volume (see the docstring above).
-                teardown_identity = (
-                    await container_provisioner.capture_terminal_workspace_identity(
-                        WorkspaceOwner.session(entity_id)
-                    )
-                )
-                released = await container_provisioner.release_workspace(
-                    WorkspaceOwner.session(entity_id),
-                    reclaim_volume=reclaim_volume,
-                    teardown_identity=teardown_identity,
-                    strict=True,
-                )
-                if not released:
-                    raise RuntimeError(
-                        "Kubernetes thread workspace exact teardown is incomplete"
-                    )
-                actions.append(
-                    "k8s thread workspace released"
-                    + ("" if reclaim_volume else " (volume kept)")
-                )
-
-        # VM cleanup (snapshot + delete)
-        if _vm_needs_release(vm_ctx):
-            if vm_provisioner.lifecycle_available:
-                teardown_identity = await vm_provisioner.capture_vm_teardown_identity(
-                    entity_id,
-                    entity_type="thread",
-                )
-                cleanup = await acquire_vm_cleanup_permit(
-                    recovery_store,
-                    owner_kind="thread",
-                    owner_id=entity_id,
-                    identity=teardown_identity,
-                    source="thread_terminal_vm_release",
-                    purge_disk=True,
-                )
-                if not cleanup.allowed:
-                    raise RuntimeError("thread VM cleanup held for workspace recovery")
-                disposition = completed_cleanup_outcome(cleanup)
-                if disposition is None:
-                    outcome = await vm_provisioner.release_vm_captured(
-                        entity_id,
-                        teardown_identity,
-                        ssh_host=vm_ctx.get("ssh_host"),
-                        ssh_port=vm_ctx.get("ssh_port"),
-                        entity_type="thread",
-                        purge_disk=True,
-                        **vm_cleanup_kwargs(cleanup),
-                    )
-                    disposition = outcome.disposition
-                    if disposition in {"completed", "identity_superseded"}:
-                        await complete_vm_cleanup_permit(
-                            recovery_store,
-                            cleanup,
-                            outcome=disposition,
-                        )
-                if disposition != "completed":
-                    raise RuntimeError(
-                        "Thread VM exact teardown remains " + str(disposition)
-                    )
-                actions.append("thread vm released")
-
-    else:
-        job = await postgres_db.get_job(entity_id)
-        if not job:
-            return actions
+        job = {**settled, "id": entity_id}
         raw_context = job.get("context") or {}
         if isinstance(raw_context, str):
-            try:
-                raw_context = json.loads(raw_context)
-            except (TypeError, ValueError):
-                raw_context = {}
-        if (
-            job.get("parent_job_id")
-            and isinstance(raw_context, dict)
-            and raw_context.get("inherits_parent_workspace") is True
-        ):
-            # Inherited subjobs carry a diagnostic copy of the root runtime,
-            # but the stable Pod/VM/Docker owner remains the root job. A child
-            # terminal transition owns only its worktree/claim—not namespace-
-            # wide credential retirement or compute deletion.
-            actions.append("inherited workspace retained by root owner")
-            return actions
-        ws_ctx = _get_container_context(job)
-        vm_ctx = _get_vm_context(job)
-        terminal_marker = (
-            raw_context.get("_job_terminal_vm_cleanup")
-            if isinstance(raw_context, dict)
-            else None
-        )
-        pinned_ready_cancel = bool(
-            job.get("status") == "cancelled"
-            and job.get("execution_lane") == "pinned"
-            and isinstance(terminal_marker, dict)
-            and terminal_marker.get("retention_policy") == 4
-        )
-        if pinned_ready_cancel and (
-            not isinstance(vm_ctx, dict) or vm_ctx.get("workspace_storage") is not None
-        ):
-            raise RuntimeError("pinned Ready Cancel retention identity remains held")
+            raw_context = json.loads(raw_context)
 
-        never_issued_terminal = False
-        if (
-            job.get("status") == "cancelled"
-            and isinstance(raw_context, dict)
-            and raw_context.get("_vm_job_retained_resume") is not None
-        ):
-            from orchestrator.services.vm_job_retained_resume import (
-                settle_retained_no_compute,
-            )
+    vm_ctx = _get_vm_context(job)
+    if (
+        not by_person
+        and vm_ctx
+        and vm_ctx.get("status") == "deleted"
+        and was_only_found(vm_ctx)
+    ):
+        # Its VM was never made. A Cancel may have settled that a moment ago.
+        say_that_a_disk_is_left(entity_id, vm_ctx["rootdisk_pvc_uid"])
+    terminal_marker = (
+        raw_context.get("_job_terminal_vm_cleanup")
+        if isinstance(raw_context, dict)
+        else None
+    )
+    pinned_ready_cancel = bool(
+        job.get("status") == "cancelled"
+        and job.get("execution_lane") == "pinned"
+        and isinstance(terminal_marker, dict)
+        and terminal_marker.get("retention_policy") == 4
+    )
+    if pinned_ready_cancel and (
+        not isinstance(vm_ctx, dict) or vm_ctx.get("workspace_storage") is not None
+    ):
+        raise RuntimeError("pinned Ready Cancel retention identity remains held")
 
-            absent = await settle_retained_no_compute(postgres_db, entity_id)
-            if absent is False:
-                raise RuntimeError("retained VM Resume terminal remains held")
-            if absent is True:
-                never_issued_terminal = True
-                actions.append("retained vm Resume source absent")
-        if (
-            not never_issued_terminal
-            and job.get("status") == "cancelled"
-            and job.get("execution_lane") == "stateless"
-            and isinstance(raw_context, dict)
-            and raw_context.get("_stateless_cancel_cleanup_pending") is True
-            and isinstance(vm_ctx, dict)
-            and vm_ctx.get("status") == "waiting_creation_configuration"
-            and vm_ctx.get("preparation_request") is None
-            and vm_ctx.get("vm_uid") is None
-            and vm_ctx.get("rootdisk_pvc_uid") is None
-        ):
-            # No controller probe can prove this pre-configuration negative.
-            # The store commits the exact source and parent under the normal
-            # recovery locks; any ambiguity leaves the Cancel marker intact.
-            await recovery_store.settle_never_issued_job_terminal(
-                entity_id,
-                provision_generation=vm_ctx.get("provision_generation"),
-            )
+    never_issued_terminal = False
+    if (
+        job.get("status") == "cancelled"
+        and isinstance(raw_context, dict)
+        and raw_context.get("_vm_job_retained_resume") is not None
+    ):
+        from orchestrator.services.vm_job_retained_resume import (
+            settle_retained_no_compute,
+        )
+
+        absent = await settle_retained_no_compute(postgres_db, entity_id)
+        if absent is False:
+            raise RuntimeError("retained VM Resume terminal remains held")
+        if absent is True:
             never_issued_terminal = True
-            actions.append("never-issued vm generation settled")
+            actions.append("retained vm Resume source absent")
+    if (
+        not never_issued_terminal
+        and job.get("status") == "cancelled"
+        and job.get("execution_lane") == "stateless"
+        and isinstance(raw_context, dict)
+        and raw_context.get("_stateless_cancel_cleanup_pending") is True
+        and isinstance(vm_ctx, dict)
+        and vm_was_never_sent_for(vm_ctx)
+    ):
+        # No controller probe can prove this pre-configuration negative.
+        # The store commits the exact source and parent under the normal
+        # recovery locks; any ambiguity leaves the Cancel marker intact.
+        generation = vm_ctx.get("provision_generation")
+        try:
+            await recovery_store.settle_never_issued_job_terminal(
+                entity_id, provision_generation=generation
+            )
+        except ResourceAdmissionError as exc:
+            if by_person and await _creation_is_open(
+                postgres_db, entity_id, generation
+            ):
+                # The next pass over the waiting creations gives it up.
+                raise first_vm_is_given_up() from exc
+            raise
+        never_issued_terminal = True
+        actions.append("never-issued vm generation settled")
 
-        # A controller may have stopped the VM and marked its context deleting
-        # before the parent admission/compute charge committed. Replay that
-        # same exact terminal admission until authenticated absence settles it.
-        pending_terminal_vm_cleanup = False
-        if vm_ctx and not never_issued_terminal and not _vm_needs_release(vm_ctx):
-            async with postgres_db.acquire() as conn:
-                pending_terminal_vm_cleanup = bool(
-                    await conn.fetchval(
-                        "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
-                        "WHERE owner_kind='job' AND owner_id=$1::uuid "
-                        "AND source='job_terminal_vm_release' "
-                        "AND pvc_uid::text IS NOT DISTINCT FROM $2::text "
-                        "AND completed_at IS NULL)",
-                        entity_id,
-                        vm_ctx.get("rootdisk_pvc_uid"),
-                    )
+    # A controller may have stopped the VM and marked its context deleting
+    # before the parent admission/compute charge committed. Replay that
+    # same exact terminal admission until authenticated absence settles it.
+    pending_terminal_vm_cleanup = False
+    # Its VM is gone and so is the disk that SRW's own clean-up was to keep.
+    disk_is_gone = bool(
+        by_person
+        and vm_ctx
+        and vm_ctx.get("status") == "deleted"
+        and vm_ctx.get("rootdisk", "") in (None, "gone")
+        and vm_ctx.get("workspace_storage") is None
+    )
+    if vm_ctx and not never_issued_terminal and not _vm_needs_release(vm_ctx):
+        async with postgres_db.acquire() as conn:
+            pending_terminal_vm_cleanup = bool(
+                await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                    "WHERE owner_kind='job' AND owner_id=$1::uuid "
+                    "AND source=ANY($3::text[]) "
+                    "AND pvc_uid::text IS NOT DISTINCT FROM $2::text "
+                    "AND completed_at IS NULL)",
+                    entity_id,
+                    vm_ctx.get("rootdisk_pvc_uid"),
+                    ["job_terminal_vm_release"]
+                    + ["lifecycle_vm_delete", *VM_RECYCLE_SOURCES] * disk_is_gone,
+                )
+            )
+
+    if not never_issued_terminal and (
+        _vm_needs_release(vm_ctx) or pending_terminal_vm_cleanup
+    ):
+        if vm_provisioner.lifecycle_available:
+            teardown_identity = await vm_provisioner.capture_vm_teardown_identity(
+                entity_id
+            )
+            retaining = None
+            if pinned_ready_cancel or (
+                (
+                    job.get("status") == "cancelled"
+                    or raw_context.get("_vm_job_retained_resume") is not None
+                )
+                and job.get("execution_lane") == "stateless"
+                and not job.get("parent_job_id")
+                and vm_ctx.get("workspace_storage") is None
+                # What keeps the disk of a cancelled Job stands on its charge.
+                and not await _has_no_charge(postgres_db, entity_id)
+            ):
+                from orchestrator.services.vm_job_retained_resume import (
+                    acquire_retained_terminal_cleanup,
                 )
 
-        # VM cleanup (snapshot + delete)
-        if not never_issued_terminal and (
-            _vm_needs_release(vm_ctx) or pending_terminal_vm_cleanup
-        ):
-            if vm_provisioner.lifecycle_available:
-                teardown_identity = await vm_provisioner.capture_vm_teardown_identity(
-                    entity_id
+                retaining = await acquire_retained_terminal_cleanup(
+                    recovery_store,
+                    vm_provisioner,
+                    job_id=entity_id,
+                    identity=teardown_identity,
                 )
-                retaining = None
-                if pinned_ready_cancel or (
-                    (
-                        job.get("status") == "cancelled"
-                        or raw_context.get("_vm_job_retained_resume") is not None
-                    )
-                    and job.get("execution_lane") == "stateless"
-                    and not job.get("parent_job_id")
-                    and vm_ctx.get("workspace_storage") is None
-                ):
-                    from orchestrator.services.vm_job_retained_resume import (
-                        acquire_retained_terminal_cleanup,
-                    )
+                if retaining is not None and not retaining.allowed:
+                    raise RuntimeError("job VM cancel retention remains held")
+                if pinned_ready_cancel and retaining is None:
+                    raise RuntimeError("pinned Ready Cancel retention remains held")
+            if (
+                retaining is None
+                and vm_ctx.get("workspace_storage") is not None
+                # The context is a hint; only the durable reservation can
+                # authorize keeping this rootdisk after terminal compute.
+                and await vm_provisioner._storage_context(entity_id) is None
+            ):
+                raise RuntimeError("VM retained storage authority is unavailable")
+            from orchestrator.services.vm_idle_lifecycle import (
+                retained_terminal_rootdisk,
+            )
 
-                    retaining = await acquire_retained_terminal_cleanup(
+            if await retained_terminal_rootdisk(
+                postgres_db,
+                job_id=entity_id,
+                generation=teardown_identity.provision_generation,
+                pvc_uid=teardown_identity.rootdisk_pvc_uid,
+            ):
+                raise RuntimeError(
+                    "terminal VM rootdisk belongs to idle review release"
+                )
+            if retaining is None and vm_ctx.get("workspace_storage") is None:
+                if disk_is_gone:
+                    await replace_stuck_job_vm_cleanup(
+                        postgres_db,
                         recovery_store,
-                        vm_provisioner,
                         job_id=entity_id,
                         identity=teardown_identity,
+                        as_it_was=as_it_was,
                     )
-                    if retaining is not None and not retaining.allowed:
-                        raise RuntimeError("job VM cancel retention remains held")
-                    if pinned_ready_cancel and retaining is None:
-                        raise RuntimeError("pinned Ready Cancel retention remains held")
-                purge_disk = True
-                if retaining is not None:
-                    purge_disk = False
-                elif vm_ctx.get("workspace_storage") is not None:
-                    # The context is a hint; only the durable reservation can
-                    # authorize keeping this rootdisk after terminal compute.
-                    if await vm_provisioner._storage_context(entity_id) is None:
-                        raise RuntimeError(
-                            "VM retained storage authority is unavailable"
-                        )
-                    purge_disk = False
-                from orchestrator.services.vm_idle_lifecycle import (
-                    retained_terminal_rootdisk,
-                )
-
-                if await retained_terminal_rootdisk(
+                elif by_person:
+                    # What the reaper has begun for this VM goes on in this one.
+                    await recovery_store.take_back_job_vm_cleanup(
+                        entity_id, teardown_identity
+                    )
+                freed = await free_ended_job_vm(
                     postgres_db,
+                    recovery_store,
+                    vm_provisioner,
                     job_id=entity_id,
-                    generation=teardown_identity.provision_generation,
-                    pvc_uid=teardown_identity.rootdisk_pvc_uid,
-                ):
-                    raise RuntimeError(
-                        "terminal VM rootdisk belongs to idle review release"
-                    )
-                cleanup = retaining
-                if cleanup is None:
-                    cleanup = await acquire_vm_cleanup_permit(
-                        recovery_store,
-                        owner_kind="job",
-                        owner_id=entity_id,
-                        identity=teardown_identity,
-                        source="job_terminal_vm_release",
-                        purge_disk=purge_disk,
-                    )
-                if not cleanup.allowed:
-                    raise RuntimeError("job VM cleanup held for workspace recovery")
-                marker = (
-                    raw_context.get("_job_terminal_vm_cleanup")
-                    if isinstance(raw_context, dict)
-                    else None
+                    identity=teardown_identity,
+                    by_person=by_person,
+                    as_it_was=as_it_was,
+                    keep_disk=keep_disk,
                 )
-                if (
-                    marker is not None
-                    and not await postgres_db.bind_terminal_vm_cleanup_admission(
-                        entity_id,
-                        expected_generation=teardown_identity.provision_generation,
-                        admission_id=cleanup.admission_id,
-                        pvc_uid=teardown_identity.rootdisk_pvc_uid,
-                    )
-                ):
-                    raise RuntimeError("terminal Job VM cleanup admission changed")
-                disposition = completed_cleanup_outcome(cleanup)
-                if disposition is None:
-                    outcome = await vm_provisioner.release_vm_captured(
-                        entity_id,
-                        teardown_identity,
-                        ssh_host=vm_ctx.get("ssh_host"),
-                        ssh_port=vm_ctx.get("ssh_port"),
-                        purge_disk=purge_disk,
-                        **(
-                            {"capture_snapshot": False} if retaining is not None else {}
-                        ),
-                        **vm_cleanup_kwargs(cleanup),
-                    )
-                    disposition = outcome.disposition
-                    if disposition in {"completed", "identity_superseded"}:
-                        await complete_vm_cleanup_permit(
-                            recovery_store,
-                            cleanup,
-                            outcome=disposition,
-                            provisioner=vm_provisioner,
-                        )
-                if disposition != "completed":
-                    raise RuntimeError("VM exact teardown remains " + str(disposition))
+                if freed.disposition != "completed":
+                    raise VMTeardownUnproven(freed.disposition, freed.outcome)
+                files_are_gone = not freed.disk_kept
+                actions.append(
+                    "vm compute released; rootdisk retained"
+                    if freed.disk_kept
+                    else "vm released"
+                )
+            else:
+                await _release_retained_job_vm(
+                    entity_id,
+                    vm_ctx,
+                    teardown_identity,
+                    retaining,
+                    marked=isinstance(raw_context, dict)
+                    and raw_context.get("_job_terminal_vm_cleanup") is not None,
+                    by_person=by_person,
+                    dependencies=dependencies,
+                )
+                files_are_gone = retaining is None
                 actions.append(
                     "vm compute released; rootdisk retained"
                     if retaining is not None
                     else "vm released"
                 )
 
-        if (
-            job.get("execution_lane") == "stateless"
-            and raw_context.get("_stateless_delete_pending") is True
-            and raw_context.get("_vm_job_retained_resume") is not None
-            and isinstance(terminal_marker, dict)
+    if (
+        job.get("execution_lane") == "stateless"
+        and raw_context.get("_stateless_delete_pending") is True
+        and raw_context.get("_vm_job_retained_resume") is not None
+        and isinstance(terminal_marker, dict)
+    ):
+        # Delete may reach a completed retained continuation before the
+        # ordinary approval reaper. Close only that bound, settled compute
+        # permit before purging its disk and retiring the audit owner.
+        if not await postgres_db.complete_terminal_vm_cleanup_marker(
+            entity_id,
+            expected_generation=terminal_marker.get("provision_generation"),
         ):
-            # Delete may reach a completed retained continuation before the
-            # ordinary approval reaper. Close only that bound, settled compute
-            # permit before purging its disk and retiring the audit owner.
-            if not await postgres_db.complete_terminal_vm_cleanup_marker(
-                entity_id,
-                expected_generation=terminal_marker.get("provision_generation"),
+            raise RuntimeError("retained VM Delete terminal marker remains held")
+
+    if (
+        job.get("execution_lane") == "stateless"
+        and raw_context.get("_stateless_delete_pending") is True
+    ) or (
+        job.get("execution_lane") == "pinned"
+        and raw_context.get("_pinned_retained_delete_pending") is True
+    ):
+        from orchestrator.services.vm_job_retained_disk_purge import (
+            acquire_job_retained_disk_purge,
+            execute_job_retained_disk_purge,
+        )
+
+        from orchestrator.services.vm_job_retained_resume import (
+            complete_retained_cancel,
+            retained_delete_identity,
+        )
+
+        if raw_context.get("_vm_job_retained_resume") is not None:
+            if not await complete_retained_cancel(
+                postgres_db, entity_id, clear_pending=False
             ):
-                raise RuntimeError("retained VM Delete terminal marker remains held")
+                raise RuntimeError("retained VM Delete terminal remains held")
+        identity = (
+            await vm_provisioner.capture_vm_teardown_identity(entity_id)
+            if job.get("execution_lane") == "pinned"
+            else await retained_delete_identity(postgres_db, entity_id)
+        )
+        if identity is None and vm_ctx:
+            identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
+        purge = (
+            None
+            if identity is None
+            else await acquire_job_retained_disk_purge(
+                recovery_store, job_id=entity_id, identity=identity
+            )
+        )
+        if job.get("execution_lane") == "pinned" and purge is None:
+            raise RuntimeError("pinned Ready retained disk Delete remains held")
+        if purge is not None:
+            await execute_job_retained_disk_purge(
+                recovery_store,
+                vm_provisioner,
+                job_id=entity_id,
+                identity=identity,
+                permit=purge,
+            )
+            actions.append("retained vm rootdisk permanently deleted")
 
+    if (
+        by_person
+        and (vm_ctx or raw_context.get("last_vm"))
+        and vm_provisioner.lifecycle_available
+    ):
+        fresh = await postgres_db.get_job(entity_id) or {}
+        # Also a disk whose VM is gone, saved or not. The clean-up above may
+        # have kept it a moment ago.
+        vm_ctx = _get_vm_context(fresh)
         if (
-            job.get("execution_lane") == "stateless"
-            and raw_context.get("_stateless_delete_pending") is True
-        ) or (
-            job.get("execution_lane") == "pinned"
-            and raw_context.get("_pinned_retained_delete_pending") is True
+            not _vm_needs_release(vm_ctx)
+            and vm_ctx.get("workspace_storage") is None
+            and (
+                vm_ctx.get("rootdisk") == "kept"
+                or vm_ctx.get("status") == "deleted"
+                and (
+                    "rootdisk" not in vm_ctx
+                    and await recovery_store.recycle_kept_disk(
+                        entity_id, vm_ctx.get("rootdisk_pvc_uid")
+                    )
+                    or await recovery_store.delete_vm_left_open(
+                        entity_id, vm_ctx.get("rootdisk_pvc_uid")
+                    )
+                )
+            )
         ):
-            from orchestrator.services.vm_job_retained_disk_purge import (
-                acquire_job_retained_disk_purge,
-                execute_job_retained_disk_purge,
+            identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
+            permit, retained = await admit_job_disk_purge(
+                recovery_store,
+                job_id=entity_id,
+                identity=identity,
+                with_job=True,
+                as_it_was=as_it_was,
             )
-
-            from orchestrator.services.vm_job_retained_resume import (
-                complete_retained_cancel,
-                retained_delete_identity,
+            if not permit.allowed:
+                raise RuntimeError("kept Job VM rootdisk purge remains held")
+            disposition = await purge_job_vm_disk(
+                recovery_store,
+                vm_provisioner,
+                job_id=entity_id,
+                identity=identity,
+                permit=permit,
+                retained=retained,
             )
-
-            if raw_context.get("_vm_job_retained_resume") is not None:
-                if not await complete_retained_cancel(
-                    postgres_db, entity_id, clear_pending=False
-                ):
-                    raise RuntimeError("retained VM Delete terminal remains held")
-            identity = (
-                await vm_provisioner.capture_vm_teardown_identity(entity_id)
-                if job.get("execution_lane") == "pinned"
-                else await retained_delete_identity(postgres_db, entity_id)
+            if disposition != "completed":
+                raise RuntimeError(
+                    "kept Job VM rootdisk purge remains " + str(disposition)
+                )
+            actions.append("kept vm rootdisk permanently deleted")
+        elif fresh.get("status") in WAITING_JOB_STATUSES:
+            # Its VM is gone and its files are given up, so it must not start
+            # again. PostgreSQL also lets the row go only then. The Delete prunes
+            # the checkpoints itself, when all of the workspace is gone.
+            # False: somebody else has ended it meanwhile. A Resume that came after
+            # this clean-up took the files is too late: the Job would go on without
+            # them, and nobody would be told.
+            await postgres_db.cancel_job(
+                entity_id,
+                prune_checkpoints=False,
+                for_delete=True,
+                as_it_was=None if files_are_gone else as_it_was,
             )
-            if identity is None and vm_ctx:
-                identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
-            purge = (
-                None
-                if identity is None
-                else await acquire_job_retained_disk_purge(
-                    recovery_store, job_id=entity_id, identity=identity
-                )
-            )
-            if job.get("execution_lane") == "pinned" and purge is None:
-                raise RuntimeError("pinned Ready retained disk Delete remains held")
-            if purge is not None:
-                await execute_job_retained_disk_purge(
-                    recovery_store,
-                    vm_provisioner,
-                    job_id=entity_id,
-                    identity=identity,
-                    permit=purge,
-                )
-                actions.append("retained vm rootdisk permanently deleted")
-
-        if (
-            ws_ctx
-            and set(ws_ctx) <= {"error", "status"}
-            and isinstance(ws_ctx.get("error"), str)
-        ):
-            # The cluster refused the Pod, so the Job holds only that error and
-            # its creation (with any PVC) waits for the sweep. Settle it here;
-            # the reconciliation proves the Pod absent first. A PVC it just
-            # deleted can stay Terminating for a moment, so try a few times.
-            for attempt in range(3):
-                if attempt:
-                    await asyncio.sleep(2)
-                cancelled = (
-                    await container_provisioner.request_workspace_creation_cancellation(
-                        WorkspaceOwner.job(entity_id),
-                        target_disposition="deleted",
-                        reclaim_shared_resources=True,
-                    )
-                )
-                if (
-                    cancelled is None
-                    or cancelled.get("reconciliation_outcome") == "aborted"
-                ):
-                    break
-            if cancelled is not None:
-                if cancelled.get("reconciliation_outcome") != "aborted":
-                    raise RuntimeError(
-                        "Refused Kubernetes workspace creation is still settling"
-                    )
-                actions.append("refused k8s workspace creation settled")
-
-        # Workspace container cleanup (snapshot + delete)
-        if ws_ctx and ws_ctx.get("status") not in (
-            "deleted",
-            "deleting",
-            "released",
-            None,
-        ):
-            if ws_ctx.get("provisioner") == "docker":
-                released = await docker_provisioner.release_workspace(entity_id)
-                if not released:
-                    raise RuntimeError(
-                        "Docker workspace authority retirement is incomplete"
-                    )
-                actions.append("docker workspace authority retired")
-            else:
-                owner = WorkspaceOwner.job(entity_id)
-                runtime = ws_ctx.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
-                replay = (
-                    await container_provisioner.replay_terminal_workspace_cleanup(
-                        owner, expected_runtime_incarnation=str(runtime)
-                    )
-                    if runtime is not None
-                    else None
-                )
-                if replay is not None:
-                    released = replay.settled
-                elif (
-                    discard_unsaved_files
-                    and unsaved_workspace_record(raw_context) is not None
-                ):
-                    # A person deletes the job with the files that could not
-                    # be saved: no other try.
-                    released = await discard_unsaved_workspace(
-                        container_provisioner, postgres_db, entity_id, str(runtime)
-                    )
-                elif (
-                    # ``ws_ctx`` is the job's row as this teardown read it.
-                    # The idle snapshot is the last whole copy; this Pod is
-                    # only partly restored.
-                    ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
-                ):
-                    released = await container_provisioner.release_workspace(
-                        owner,
-                        teardown_identity=(
-                            await container_provisioner.capture_terminal_workspace_identity(
-                                owner
-                            )
-                        ),
-                        strict=True,
-                        capture_snapshot=False,
-                        require_snapshot=False,
-                    )
-                else:
-                    outcome = await release_finished_job_workspace(
-                        container_provisioner,
-                        postgres_db,
-                        entity_id,
-                        None
-                        if runtime is None or discard_unsaved_files
-                        else str(runtime),
-                    )
-                    if outcome == KEPT:
-                        # The job's end is done; the lifecycle tick saves the
-                        # files later, or its time runs out.
-                        actions.append(KEPT_ACTION)
-                        return actions
-                    released = outcome == RELEASED
-                if not released:
-                    raise RuntimeError(
-                        "Kubernetes workspace exact teardown is incomplete"
-                    )
-                actions.append("k8s workspace released")
-
     return actions
 
 
-async def detach_agent_session(
-    thread_id: str,
-    timeout: float = 150.0,
+async def _release_job_container(
+    entity_id: str,
+    job: Mapping[str, Any],
     *,
+    by_person: bool = False,
     dependencies: ThreadRetirementDependencies,
-) -> bool:
-    """Ask the thread's live agent to terminate its session, and wait.
+) -> list[str]:
+    """Release the workspace container of an ended Job, saved first.
 
-    Gives the agent the chance to run its full terminate path — final
-    memory capture (memory_bugs.md B11) and the workspace git push —
-    BEFORE ``_release_thread_resources`` tears down the workspace and
-    pod. Without this, the user-facing DELETE deleted the pod outright
-    and the session's final extraction died with it (the agent kept
-    heartbeating through the grace period, then got SIGKILLed).
+    ``by_person``: see :func:`archive_and_cleanup_workspace`. The old container
+    of an upgraded Job is not saved then: its files go with the Job.
+    """
+    ws_ctx = dependencies.get_container_context(job)
+    container_provisioner = dependencies.container_provisioner
+    docker_provisioner = dependencies.docker_provisioner
+    actions: list[str] = []
 
-    Best-effort by design: returns False (and never raises) when the
-    thread has no bound agent, the agent isn't serving a session, or the
-    call fails — teardown then proceeds exactly as before. The read
-    timeout is sized to the persistent auxiliary extraction budget
-    (auxiliary.timeout=120s) plus git-push headroom; unreachable pods
-    fail in seconds via the connect timeout, and an already-terminated
-    agent answers "already_idle" instantly.
+    if (
+        ws_ctx
+        and set(ws_ctx) <= {"error", "status"}
+        and isinstance(ws_ctx.get("error"), str)
+    ):
+        # The cluster refused the Pod, so the Job holds only that error and
+        # its creation (with any PVC) waits for the sweep. Settle it here;
+        # the reconciliation proves the Pod absent first. A PVC it just
+        # deleted can stay Terminating for a moment, so try a few times.
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(2)
+            cancelled = (
+                await container_provisioner.request_workspace_creation_cancellation(
+                    WorkspaceOwner.job(entity_id),
+                    target_disposition="deleted",
+                    reclaim_shared_resources=True,
+                )
+            )
+            if (
+                cancelled is None
+                or cancelled.get("reconciliation_outcome") == "aborted"
+            ):
+                break
+        if cancelled is not None:
+            if cancelled.get("reconciliation_outcome") != "aborted":
+                raise RuntimeError(
+                    "Refused Kubernetes workspace creation is still settling"
+                )
+            actions.append("refused k8s workspace creation settled")
+
+    # Workspace container cleanup (snapshot + delete)
+    if ws_ctx and ws_ctx.get("status") not in (
+        "deleted",
+        "deleting",
+        "released",
+        None,
+    ):
+        if ws_ctx.get("provisioner") == "docker":
+            released = await docker_provisioner.release_workspace(entity_id)
+            if not released:
+                raise RuntimeError(
+                    "Docker workspace authority retirement is incomplete"
+                )
+            actions.append("docker workspace authority retired")
+        else:
+            owner = WorkspaceOwner.job(entity_id)
+            runtime = ws_ctx.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+            replay = (
+                await container_provisioner.replay_terminal_workspace_cleanup(
+                    owner, expected_runtime_incarnation=str(runtime)
+                )
+                if runtime is not None
+                else None
+            )
+            vm_archive = only_the_archive_has_the_vm(job)
+            if replay is not None:
+                released = replay.settled
+            elif by_person and unsaved_workspace_record(job.get("context")) is not None:
+                # A person deletes the job with the files that could not be
+                # saved: no other try.
+                released = await discard_unsaved_workspace(
+                    container_provisioner, dependencies.store, entity_id, str(runtime)
+                )
+            elif (
+                # ``ws_ctx`` is the job's row as this teardown read it. The idle
+                # snapshot is the last whole copy; this Pod is only partly
+                # restored.
+                ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+                or (by_person and vm_archive)
+            ):
+                released = await container_provisioner.release_workspace(
+                    owner,
+                    teardown_identity=(
+                        await container_provisioner.capture_terminal_workspace_identity(
+                            owner
+                        )
+                    ),
+                    strict=True,
+                    capture_snapshot=False,
+                    require_snapshot=False,
+                )
+            else:
+                # Where the current archive holds the VM the job went on in, the
+                # container's goes beside that one.
+                outcome = await release_finished_job_workspace(
+                    container_provisioner,
+                    dependencies.store,
+                    entity_id,
+                    None if runtime is None or by_person else str(runtime),
+                    history_only=vm_archive,
+                )
+                if outcome == KEPT:
+                    # The job's end is done with it; the lifecycle tick saves the
+                    # files later, or its time runs out.
+                    actions.append(KEPT_ACTION)
+                    return actions
+                released = outcome == RELEASED
+            if not released:
+                raise RuntimeError("Kubernetes workspace exact teardown is incomplete")
+            actions.append("k8s workspace released")
+    return actions
+
+
+async def archive_and_cleanup_workspace(
+    job_id: str,
+    *,
+    by_person: bool = False,
+    as_it_was: Any = None,
+    dependencies: ThreadRetirementDependencies,
+) -> list[str]:
+    """Retire a Job's workspace compute under its admitted storage policy.
+
+    Centralized cleanup for job completion, cancellation and cascade cleanup.
+    Provisioners handle snapshot-before-delete where required. Typed
+    never-Ready VM Cancel retention skips snapshot capture, keeps the exact
+    rootdisk and releases compute; permanent Delete needs separate durable
+    purge authority.
+
+    Not for a Session: End and Delete of one go through ``pinned_retirement``
+    or ``reconcile_stateless_thread_retirement``.
+
+    A container workspace without a volume whose files could not be saved is
+    kept (``unsaved_workspace``), and this returns normally.
+
+    Args:
+        job_id: Job UUID.
+        by_person: A person deletes the Job for good. A VM whose guest does not
+            answer is then stopped from outside, and no save holds the Job.
+        as_it_was: That Delete is refused when the Job was resumed since
+            (``job_vm_without_charge.AsItWas``).
+
+    Returns:
+        List of action descriptions for logging.
     """
 
-    postgres_db = dependencies.store
-    logger = dependencies.logger
-    _thread_uses_pinned_execution = dependencies.thread_uses_pinned_execution
-
+    actions: list[str] = []
+    job = await dependencies.store.get_job(job_id)
+    if not job:
+        return actions
+    raw_context = job.get("context") or {}
+    if isinstance(raw_context, str):
+        try:
+            raw_context = json.loads(raw_context)
+        except (TypeError, ValueError):
+            raw_context = {}
+    if (
+        job.get("parent_job_id")
+        and isinstance(raw_context, dict)
+        and raw_context.get("inherits_parent_workspace") is True
+    ):
+        # Inherited subjobs carry a diagnostic copy of the root runtime,
+        # but the stable Pod/VM/Docker owner remains the root job. A child
+        # terminal transition owns only its worktree/claim—not namespace-
+        # wide credential retirement or compute deletion.
+        actions.append("inherited workspace retained by root owner")
+        return actions
+    # The old container of an upgraded Job goes first and the VM last. Both
+    # archives have the same name, and the later work is in the VM: the
+    # upgrade copies nothing. Each side gets a try of its own.
+    failures: list[Exception] = []
     try:
-        thread = await postgres_db.get_thread(thread_id)
-        runtime_authority = thread_runtime_authority(thread)
-        if runtime_authority is None or not _thread_uses_pinned_execution(thread):
-            return False
-        binding = await postgres_db.get_pinned_session_binding(
-            thread_id,
-            expected_runtime_generation=runtime_authority.generation,
-        )
-        # 'session' is the heartbeat status of an agent serving a live
-        # session — anything else (ready/offline/busy) either has nothing
-        # to capture or is unreachable, so skip fast and let the normal
-        # teardown run.
-        if binding is None or binding.agent_status != "session":
-            return False
-        url = f"http://{binding.pod_ip}:{binding.pod_port}/session/detach"
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout, connect=3.0)
-        ) as client:
-            resp = await client.post(
-                url,
-                json={
-                    "session_identity_fingerprint": (
-                        binding.session_identity_fingerprint
-                    )
-                },
-            )
-        if resp.status_code == 200:
-            logger.info(
-                "Thread %s: agent detach completed before teardown",
-                thread_id,
-            )
-            return True
-        logger.warning(
-            "Thread %s: pre-teardown detach returned %s — proceeding",
-            thread_id,
-            resp.status_code,
-        )
-        return False
-    except Exception as e:
-        logger.warning(
-            "Thread %s: pre-teardown detach failed (%s: %s) — proceeding",
-            thread_id,
-            type(e).__name__,
-            e,
-        )
-        return False
-
-
-async def release_thread_resources(
-    thread_id: str,
-    *,
-    reclaim_volume: bool = False,
-    require_workspace_retirement: bool = False,
-    dependencies: ThreadRetirementDependencies,
-) -> None:
-    """Release a thread's workspace container/VM and agent pod.
-
-    Centralized so the user-facing DELETE, the agent-facing status flip,
-    and the orphan reaper share one teardown sequence. Each step swallows
-    its own exception — a failure in snapshotting must not block the
-    agent-pod delete and vice versa, otherwise resources leak.
-
-    ``reclaim_volume`` decides whether the workspace PVC dies with the pod, and
-    defaults to False because most callers here do NOT mean "destroy this
-    user's data". A thread reaching ``ended`` is resumable — ``resume_thread``
-    accepts exactly that status, the idle-archive writes it after 30 idle
-    minutes, and the orphan sweeper writes it whenever an agent pod merely goes
-    offline. With PVC-backed session workspaces, reclaiming on those paths would
-    permanently delete a workspace the user can still reopen, so only the
-    permanent-delete branch of ``end_thread`` passes True. The safe default also
-    means a future caller that forgets the argument leaks a volume (recoverable)
-    rather than destroying one (not).
-    """
-
-    agent_provisioner = dependencies.agent_provisioner
-    persistent_provisioner = dependencies.persistent_provisioner
-    logger = dependencies.logger
-    _detach_agent_session = partial(detach_agent_session, dependencies=dependencies)
-    _archive_and_cleanup_workspace = partial(
-        archive_and_cleanup_workspace, dependencies=dependencies
-    )
-
-    # Let a live session agent terminate cleanly (final memory capture +
-    # git push) while its workspace still exists. No-op in seconds for
-    # agent-initiated endings (already terminated → "already_idle") and
-    # for the orphan reaper (agent not in 'session' status).
-    await _detach_agent_session(thread_id)
-
-    workspace_error: Exception | None = None
-    try:
-        await _archive_and_cleanup_workspace(
-            thread_id, entity_type="threads", reclaim_volume=reclaim_volume
+        actions += await _release_job_container(
+            job_id, job, by_person=by_person, dependencies=dependencies
         )
     except Exception as exc:
-        workspace_error = exc
-        logger.exception("Workspace cleanup failed for thread %s", thread_id)
-
-    # BOTH provisioners, not either/or: a thread can have pods from both over
-    # its lifetime — pool pods (agent_provisioner) from normal attach, and a
-    # dedicated persistent-<tid> pod + PVC from the officer watchdog's respawn
-    # path. The old elif skipped the persistent cleanup whenever the pool
-    # provisioner was available, leaking a 10Gi PVC per respawned officer on
-    # retirement (k3d smoke, open item 7). Both deletes are idempotent no-ops
-    # when nothing matches.
+        failures.append(exc)
     try:
-        if agent_provisioner.is_available:
-            await agent_provisioner.delete_agent_pod_by_thread(thread_id)
-    except Exception:
-        logger.exception("Agent pod cleanup failed for thread %s", thread_id)
-    try:
-        if persistent_provisioner.is_available:
-            await persistent_provisioner.delete_agent_pod(thread_id)
-            # The pod is stateless and always goes; its PVC is the workspace
-            # itself, so it follows the same rule as the container workspace
-            # above — an `ended` thread is RESUMABLE (idle-archive and the
-            # orphan sweeper both write that status without any user intent to
-            # destroy data), and only a permanent delete reclaims the volume.
-            # Deleting it unconditionally here meant an idle timeout or a mere
-            # agent-pod crash wiped the workspace of any thread served by this
-            # provisioner (magic-link wake, officer-watchdog respawn). The cost
-            # is that the retirement leak noted above now drains on the
-            # permanent delete rather than on every end — the right way round:
-            # a leaked volume is recoverable, a deleted one is not.
-            if reclaim_volume:
-                await persistent_provisioner.delete_agent_pvc(thread_id)
-    except Exception:
-        logger.exception("Persistent pod cleanup failed for thread %s", thread_id)
+        actions += await _release_job_vm(
+            {**job, "id": job_id},
+            raw_context,
+            by_person=by_person,
+            as_it_was=as_it_was,
+            # The archive of a container that is still to be saved will replace
+            # the one of the VM.
+            keep_disk=(bool(failures) or KEPT_ACTION in actions) and not by_person,
+            dependencies=dependencies,
+        )
+    except Exception as exc:
+        failures.append(exc)
+    if len(failures) > 1:
+        stuck = any(isinstance(failure, JobVMCleanupStuck) for failure in failures)
+        raise (JobVMCleanupStuck if stuck else RuntimeError)(
+            "; ".join(map(str, failures))
+        ) from failures[-1]
+    if failures:
+        if isinstance(failures[0], JobVMSaveDue):
+            failures[0].actions = actions
+        raise failures[0]
 
-    # The supported End path must not report a terminal transition while a
-    # static workspace can still hold a live repo-scoped ssh-agent, or while a
-    # Pod/VM delete has not proved the captured compute incarnation gone.  The
-    # background orphan path retains its historical best-effort behavior so a
-    # failed snapshot cannot block unrelated agent-pod cleanup; its error stays
-    # visible for lifecycle reconciliation.
-    if require_workspace_retirement and workspace_error is not None:
-        raise workspace_error
+    return actions
 
 
 async def suspend_thread_resources(
@@ -4216,10 +5202,10 @@ async def suspend_thread_resources_inner(
         "workspace alive (reconciler will reap) but deleting the agent pod",
         thread_id,
     )
-    # Pods from BOTH provisioners (see _release_thread_resources), but NOT the
-    # persistent PVC: suspend serves resumable threads, and for a dedicated
-    # pod that PVC is the workspace itself. It is reclaimed at retirement by
-    # the release path.
+    # Pods from BOTH provisioners: a thread can have a pool pod from a normal
+    # attach and a dedicated persistent one from the officer watchdog's respawn.
+    # But NOT the persistent PVC: suspend serves resumable threads, and for a
+    # dedicated pod that PVC is the workspace itself.
     try:
         if agent_provisioner.is_available:
             await agent_provisioner.delete_agent_pod_by_thread(thread_id)
@@ -4239,32 +5225,12 @@ class ThreadRetirementOperations:
     dependencies: ThreadRetirementDependencies
 
     async def archive_and_cleanup_workspace(
-        self,
-        entity_id: str,
-        entity_type: str = "jobs",
-        *,
-        reclaim_volume: bool = True,
-        discard_unsaved_files: bool = False,
+        self, job_id: str, *, by_person: bool = False, as_it_was: Any = None
     ) -> list[str]:
         return await archive_and_cleanup_workspace(
-            entity_id,
-            entity_type,
-            reclaim_volume=reclaim_volume,
-            discard_unsaved_files=discard_unsaved_files,
-            dependencies=self.dependencies,
-        )
-
-    async def release_thread_resources(
-        self,
-        thread_id: str,
-        *,
-        reclaim_volume: bool = False,
-        require_workspace_retirement: bool = False,
-    ) -> None:
-        await release_thread_resources(
-            thread_id,
-            reclaim_volume=reclaim_volume,
-            require_workspace_retirement=require_workspace_retirement,
+            job_id,
+            by_person=by_person,
+            as_it_was=as_it_was,
             dependencies=self.dependencies,
         )
 
@@ -4302,10 +5268,8 @@ __all__ = [
     "ThreadRetirementDependencies",
     "ThreadRetirementOperations",
     "archive_and_cleanup_workspace",
-    "detach_agent_session",
     "end_thread_flow",
     "idle_release_stop_reason",
-    "release_thread_resources",
     "reconcile_stateless_thread_retirement",
     "stateless_retirement_marker",
     "suspend_thread_resources",

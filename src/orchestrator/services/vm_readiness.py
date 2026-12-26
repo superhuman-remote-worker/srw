@@ -24,6 +24,7 @@ from orchestrator.services.ide_settings import (
 )
 from orchestrator.services.ssh_helpers import wait_for_agent_ssh
 from orchestrator.services.ssh_helpers import pinned_agent_ssh_command
+from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY
 from orchestrator.services.subprocess_effect import (
     communicate_bounded,
     create_owned_subprocess_exec,
@@ -720,6 +721,8 @@ class VMReadinessService:
                 "active_pod_uid": active_pod_uid,
                 "ssh_ready_source": "provisioner_probe",
                 "ssh_verified_at": verified_at,
+                # A VM of the owner runs on it now.
+                ROOTDISK_FOUND_KEY: None,
                 "ssh_registration_id": registration_id,
                 "ssh_probe_error": None,
                 "recovering": False,

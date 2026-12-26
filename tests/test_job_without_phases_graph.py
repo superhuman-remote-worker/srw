@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from agent.tools.core.job import _final_phase_data, _missing_deliverable_refused
+from agent.tools.core.job import _final_phase_data, _deliverable_problem_refused
 from shared.runtime.services.guardrails import format_nudge
 from tests._job_without_phases_harness import (
     PHASE_SKILL,
@@ -45,10 +45,10 @@ from tests._job_without_phases_harness import (
 @pytest.fixture(autouse=True)
 def _clean_process_caches():
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
     yield
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
 
 
 def _assert_ended_out_of_phase_zero(out) -> None:

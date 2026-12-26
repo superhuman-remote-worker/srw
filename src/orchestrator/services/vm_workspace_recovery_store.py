@@ -8,14 +8,17 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
+
+import asyncpg
 
 from orchestrator.services.vm_workspace_recovery_telemetry import (
     VMWorkspaceRecoveryTelemetry,
     workspace_recovery_telemetry,
 )
+from shared.pinned_vm_creation_retirement import RESERVATION_UNKNOWN
 from shared.vm_resource_admission import ResourceAdmissionError
 from shared.vm_provisioning_phases import rebind_recovered_provisioning
 from shared.worker_queue import (
@@ -336,6 +339,131 @@ class RecoveryClaim:
     node_key: str | None = None
 
 
+# A lifecycle clean-up may take the VM of a Job that waits or has ended, and
+# its disk only once the Job has ended.
+_ENDED_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_REAPABLE_JOB_STATUSES = _ENDED_JOB_STATUSES | {
+    "paused",
+    "pending_review",
+    "reviewing",
+    "waiting_for_reply",
+}
+# No agent works on it. A person can delete such a Job without cancelling it first.
+WAITING_JOB_STATUSES = frozenset(
+    {"created", "paused", "pending_review", "reviewing", "waiting_for_reply"}
+)
+#: None of this Job's VMs was ever charged, for a SELECT from ``jobs``. Its records
+#: say so, not the setting. A creation that is still on its way to a charge, and
+#: the disk of a workspace of its own, count as one.
+JOB_WITHOUT_CHARGE_SQL = """(
+    NOT EXISTS(SELECT 1 FROM vm_job_creation_owners o WHERE o.job_id=jobs.id)
+    AND NOT EXISTS(SELECT 1 FROM vm_creation_retries r WHERE r.job_id=jobs.id)
+    AND NOT COALESCE(jobs.context,'{}'::jsonb)
+        ?| ARRAY['_vm_creation_pending','_vm_job_retained_resume']
+    AND COALESCE(jobs.context #>> '{vm,creation_request_id}',
+                 jobs.context #>> '{last_vm,creation_request_id}',
+                 jobs.context #>> '{vm,workspace_storage}',
+                 jobs.context #>> '{last_vm,workspace_storage}') IS NULL)"""
+#: A pinned agent works on the Job, for a SELECT from ``jobs``. One that died keeps
+#: its row for days, with the Job in it.
+_AGENT_WORKS_SQL = (
+    "EXISTS(SELECT 1 FROM agents a WHERE a.current_job_id={0}.id "
+    "AND a.status NOT IN ('offline','failed'))"
+)
+AGENT_WORKS_SQL = _AGENT_WORKS_SQL.format("jobs")
+_VM_NAME_SQL = (
+    "COALESCE({0}.context->'vm'->>'vm_name',{0}.context->'vm'->>'name',"
+    "{0}.context->'vm'->>'ssh_host')"
+)
+#: ``child`` works in the VM of ``jobs``, as in ``OTHER_WRITERS_SQL``.
+CHILD_IN_JOB_VM_SQL = f"""child.parent_job_id=jobs.id
+      AND (child.context->>'inherits_parent_workspace'='true'
+           OR {_VM_NAME_SQL.format("child")}={_VM_NAME_SQL.format("jobs")})"""
+#: An ended Job without a charge in whose VM somebody still works whose Job was
+#: cancelled, for a SELECT from ``jobs``: its own pinned agent, or who has a child
+#: that shares the VM. With a charge the clean-up of a Cancel stops the agent itself.
+CANCELLED_AGENT_WORKS_SQL = f"""(jobs.status IN ('completed','failed','cancelled')
+    AND ((jobs.status='cancelled' AND {AGENT_WORKS_SQL})
+        OR EXISTS(SELECT 1 FROM jobs child WHERE {CHILD_IN_JOB_VM_SQL}
+            AND child.status='cancelled' AND ({_AGENT_WORKS_SQL.format("child")}
+                OR EXISTS(SELECT 1 FROM run_queue q WHERE q.unit_id=child.id
+                    AND q.unit_kind='worker_batch' AND q.state='leased'))))
+    AND {JOB_WITHOUT_CHARGE_SQL})"""
+#: The Job of ``jobs`` works in a VM, its own or that of its parent.
+WORKS_IN_A_VM_SQL = (
+    "EXISTS(SELECT 1 FROM jobs owner WHERE owner.id=CASE "
+    "WHEN jobs.context->>'inherits_parent_workspace'='true' "
+    "THEN jobs.parent_job_id ELSE jobs.id END "
+    "AND jsonb_typeof(owner.context->'vm')='object')"
+)
+#: Why the VM of an ended Job may not go: a child that runs works in it, or an
+#: agent whose Job was cancelled has not stopped yet.
+CHILD_USES_VM = "child_uses_vm"
+AGENT_USES_VM = "agent_uses_vm"
+# The process stop of a clean-up has begun. It is claimed under the owner's row
+# lock before anything is sent, so another status proves that nothing was.
+RETIRING_VM_STATUSES = frozenset({"retiring_process_zero", "deleting", "deleted"})
+# The clean-ups that give a VM back so that its Job gets a new one on the same
+# disk. The second is from the recovery of an older version: PostgreSQL does not
+# let a Delete purge a disk that was kept under it.
+VM_RECYCLE_SOURCES = ("dispatcher_vm_recycle", "legacy_vm_recovery_release")
+# During an update an orchestrator of that older version may still be at it, and it
+# ends what it began. So its clean-up is only taken over or back when it is older
+# than this. {0} is the row of the clean-up.
+_RECYCLE_WAS_LEFT_SQL = (
+    f"({{0}}.source<>'{VM_RECYCLE_SOURCES[1]}' "
+    "OR {0}.admitted_at<clock_timestamp()-interval '15 minutes')"
+)
+# PostgreSQL lets the Delete of a Job purge a disk only when each clean-up that
+# kept it had one of these sources (vm_job_disk_keep_sources).
+KEEPS_THAT_DELETE_ACCEPTS = (
+    "dispatcher_vm_recycle",
+    "legacy_vm_recovery_release",
+    "lifecycle_vm_reap",
+    "lifecycle_vm_delete",
+    "job_terminal_vm_release",
+    "public_vm_delete",
+)
+# The dispatcher does not repeat a recycle any more: its Job has ended, the VM's
+# record says that it is done, or an older version put that record aside.
+_RECYCLE_LEFT_OPEN_SQL = (
+    "({0}.status::text=ANY({1}::text[]) OR ({0}.context->'vm'->>'status'='deleted' "
+    "AND {0}.context->'vm'->>'retirement_cleanup_pending' IS DISTINCT FROM 'true') "
+    "OR ({0}.id IS NOT NULL "
+    "AND {0}.context->'vm'->>'provision_generation' IS NULL))"
+)
+
+
+_JOB_VM_IS_CHARGED_SQL = (
+    "EXISTS(SELECT 1 FROM vm_resource_reservations r "
+    "JOIN vm_creation_retries c USING(request_id) "
+    "WHERE c.job_id=jobs.id AND r.state<>'released')"
+)
+
+
+def _lifecycle_owner_refusal(
+    owner_kind: str, owner: Any, *, ended_only: bool
+) -> str | None:
+    """Why a lifecycle clean-up may not take this locked owner's VM now.
+
+    A Session is only cleaned up once it has ended: a resumed one is active,
+    and then waits for the person after every turn. ``ended_only`` is a purge.
+    """
+    if owner_kind == "thread":
+        return None if owner["status"] == "ended" else "thread_not_reapable"
+    # Paused, unassigned and not frozen: the dispatcher owns it.
+    dispatchable = (
+        owner["status"] == "paused"
+        and owner["assigned_agent_id"] is None
+        and owner["freeze_data"] is None
+    )
+    if owner["status"] not in _REAPABLE_JOB_STATUSES or dispatchable:
+        return "job_not_reapable"
+    if ended_only and owner["status"] not in _ENDED_JOB_STATUSES:
+        return "job_not_ended"
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class CleanupPermit:
     allowed: bool
@@ -347,6 +475,8 @@ class CleanupPermit:
     creation_disposition: Mapping[str, Any] | None = None
     # Set when admission used a reviewed successor instead of the asked ID.
     request_id: UUID | None = None
+    # An older version's open clean-up refuses this one, and why it stays.
+    held_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,12 +642,16 @@ async def acquire_vm_cleanup_permit(
     identity: Any,
     source: str,
     purge_disk: bool,
+    ended_owner_only: bool = False,
+    purges_job_disk: bool = False,
+    store_configured: bool = True,
     _conn: Any = None,
     _purge_successor: tuple[str, UUID] | None = None,
 ) -> CleanupPermit:
     """Admit one exact VM/PVC cleanup intent through recovery authority.
 
     ``_purge_successor`` is only for ``acquire_pinned_thread_retirement_cleanup_permit``.
+    The other arguments are those of ``acquire_cleanup_permit_on_conn``.
     """
 
     canonical_owner, pvc_uid, request_id, intent_digest, resource_intent = (
@@ -539,6 +673,10 @@ async def acquire_vm_cleanup_permit(
     )
     if _purge_successor is not None:
         arguments["purge_successor"] = _purge_successor
+    if ended_owner_only:
+        arguments["ended_owner_only"] = True
+    if purges_job_disk:
+        arguments |= {"purges_job_disk": True, "store_configured": store_configured}
     if _conn is None:
         permit = await recovery_store.acquire_cleanup_permit(**arguments)
     else:
@@ -547,7 +685,6 @@ async def acquire_vm_cleanup_permit(
         _conn is None
         and owner_kind == "job"
         and source == "job_terminal_vm_release"
-        and purge_disk is True
         and not permit.allowed
         and permit.reason == "workspace_cleanup_already_admitted"
     ):
@@ -560,9 +697,13 @@ async def acquire_vm_cleanup_permit(
                 recovery_store,
                 owner_id=canonical_owner,
                 identity=identity,
+                purge_disk=purge_disk,
+                ended_owner_only=ended_owner_only,
+                purges_job_disk=purges_job_disk,
+                store_configured=store_configured,
             )
-        except (ResourceAdmissionError, ValueError, TypeError):
-            return permit
+        except (ResourceAdmissionError, ValueError, TypeError) as exc:
+            return replace(permit, held_by=getattr(exc, "held_by", None))
     bound = bind_vm_cleanup_permit(
         permit,
         request_id=getattr(permit, "request_id", None) or request_id,
@@ -683,6 +824,19 @@ def vm_cleanup_request_identity(
     )
 
 
+def _old_vm_recovery(
+    job_id: str, identity: Any
+) -> tuple[UUID, UUID | None, UUID, str, dict[str, Any]]:
+    """What an older version admitted to replace the silent VM of a Job."""
+    return vm_cleanup_request_identity(
+        owner_kind="job",
+        owner_id=job_id,
+        identity=identity,
+        source="legacy_vm_recovery_release",
+        purge_disk=False,
+    )
+
+
 async def _vm_cleanup_resource_scope(conn, recovery_store, permit):
     """Lock the genuine owner/source before selecting its installed resource policy."""
     proof = getattr(permit, "parent_cleanup", None)
@@ -711,7 +865,6 @@ async def _vm_cleanup_resource_scope(conn, recovery_store, permit):
     try:
         owner_id = UUID(intent["owner_id"])
         generation = UUID(intent["provision_generation"])
-        pvc_uid = UUID(intent["pvc_uid"])
     except (KeyError, TypeError, ValueError, AttributeError):
         raise ResourceAdmissionError("resource_cleanup_identity_unproven") from None
     preliminary = await conn.fetchrow(
@@ -725,6 +878,11 @@ async def _vm_cleanup_resource_scope(conn, recovery_store, permit):
     configuration = _json(preliminary["controller_configuration"])
     if not isinstance(configuration, dict) or configuration.get("version") != 3:
         return None
+    try:
+        # A clean-up that kept no disk, or found none, names none.
+        pvc_uid = UUID(intent["pvc_uid"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ResourceAdmissionError("resource_cleanup_identity_unproven") from None
     from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
     from orchestrator.services.vm_resource_job_runtime import (
         installed_job_resource_store,
@@ -768,29 +926,82 @@ async def _vm_cleanup_resource_scope(conn, recovery_store, permit):
     return resource, retry, job, cleanup, proof
 
 
+_NAME_THE_VM_SQL = (
+    "UPDATE {0} SET {1}=jsonb_set({1},'{{vm}}',{1}->'vm'||jsonb_build_object("
+    "'vm_uid',$3::text,'rootdisk_pvc_uid',$4::text,'identity_authenticated',TRUE,"
+    "'identity_provision_generation',$2::text)) "
+    "WHERE id=$1 AND {2} AND {1}->'vm'->>'provision_generation'=$2 AND ("
+    "{1}->'vm'->>'identity_authenticated' IS DISTINCT FROM 'true' "
+    "OR {1}->'vm'->>'identity_provision_generation' IS DISTINCT FROM $2 "
+    "OR (({1}->'vm'->>'vm_uid' IS NULL OR {1}->'vm'->>'rootdisk_pvc_uid' IS NULL) "
+    "AND COALESCE({1}->'vm'->>'vm_uid',$3)=$3 "
+    "AND COALESCE({1}->'vm'->>'rootdisk_pvc_uid',$4)=$4))"
+)
+
+
+async def _name_the_vm(conn: Any, permit: Any, intent: Mapping[str, Any]) -> None:
+    """Write into the owner's record which VM and disk an admitted clean-up is for.
+
+    The record does not say it when the answer to the create was lost. Once the VM is
+    gone nobody can say it any more, and a clean-up goes on only for exactly the VM
+    that it was admitted for. A record that names them, or is of another creation,
+    stays as it is.
+
+    So does that of a Session that is being ended. Its End goes by what it captured
+    when it began, and PostgreSQL refuses it once the record differs from that.
+
+    And so does one that still calls the VM alive although its processes are proven
+    gone: PostgreSQL refuses the names there.
+    """
+    names = (intent.get("vm_uid"), intent.get("pvc_uid"))
+    record = {
+        "job": ("jobs", "context", "TRUE"),
+        "thread": ("threads", "metadata", "runtime_retirement_token IS NULL"),
+    }.get(intent.get("owner_kind"))
+    if not all(names) or record is None or completed_cleanup_outcome(permit):
+        return
+    try:
+        # A savepoint: the refusal would end the caller's transaction as well.
+        async with conn.transaction():
+            await conn.execute(
+                _NAME_THE_VM_SQL.format(*record),
+                UUID(intent["owner_id"]),
+                intent["provision_generation"],
+                *names,
+            )
+    except asyncpg.CheckViolationError as refusal:
+        if refusal.constraint_name != "managed_repository_vm_retirement_is_absorbing":
+            raise
+
+
 async def prepare_vm_cleanup_resource(recovery_store, permit, *, _conn=None):
-    """Fence a charged ordinary cleanup before its external delete effect."""
+    """What an admitted clean-up needs before its external delete effect: the owner's
+    record names the VM, and a charged one is fenced."""
     proof = getattr(permit, "parent_cleanup", None)
     if not isinstance(proof, Mapping) or not isinstance(proof.get("intent"), Mapping):
         return None
     if _conn is not None:
-        scope = await _vm_cleanup_resource_scope(_conn, recovery_store, permit)
-        if scope is None:
-            return None
-        resource, retry, job, cleanup, intent = scope
-        return await resource.mark_cleanup_teardown_on_conn(
-            _conn,
-            retry=retry,
-            job=job,
-            cleanup=cleanup,
-            intent=intent,
-        )
-    async with recovery_store.db.acquire() as conn, conn.transaction():
-        return await prepare_vm_cleanup_resource(
-            recovery_store,
-            permit,
-            _conn=conn,
-        )
+        await _name_the_vm(_conn, permit, proof["intent"])
+        return await _fence_vm_cleanup_charge(_conn, recovery_store, permit)
+    async with recovery_store.db.acquire() as conn:
+        # Not in one transaction: the fence takes the owner's locks before its row.
+        await _name_the_vm(conn, permit, proof["intent"])
+        async with conn.transaction():
+            return await _fence_vm_cleanup_charge(conn, recovery_store, permit)
+
+
+async def _fence_vm_cleanup_charge(conn, recovery_store, permit):
+    scope = await _vm_cleanup_resource_scope(conn, recovery_store, permit)
+    if scope is None:
+        return None
+    resource, retry, job, cleanup, intent = scope
+    return await resource.mark_cleanup_teardown_on_conn(
+        conn,
+        retry=retry,
+        job=job,
+        cleanup=cleanup,
+        intent=intent,
+    )
 
 
 async def complete_vm_cleanup_permit(
@@ -870,7 +1081,15 @@ async def complete_vm_cleanup_permit(
                 "public.valid_vm_thread_nonquota_cleanup_source(a,source))) "
                 "OR EXISTS(SELECT 1 FROM vm_resource_cleanup_stop_receipts s "
                 "JOIN vm_resource_reservations r ON r.id=s.reservation_id "
-                "WHERE s.cleanup_admission_id=$1 AND r.state='released')",
+                "WHERE s.cleanup_admission_id=$1 AND r.state='released') "
+                # The charge of a VM that never had a machine has no receipt.
+                "OR EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions c "
+                "JOIN vm_creation_retries n ON n.owner_kind='job' "
+                "AND n.job_id=c.owner_id "
+                "JOIN vm_resource_reservations r ON r.request_id=n.request_id "
+                "WHERE c.id=$1 AND c.owner_kind='job' AND r.state='released' "
+                "AND r.release_evidence->>'kind'='exact_cleanup_unbound_absent' "
+                "AND r.release_evidence->>'cleanup_admission_id'=c.id::text)",
                 admission_id,
             ):
                 return
@@ -1729,6 +1948,9 @@ class VMWorkspaceRecoveryStore:
         parent_provision_generation: str | None = None,
         expected_vm_uid: str | None = None,
         purge_successor: tuple[str, UUID] | None = None,
+        ended_owner_only: bool = False,
+        purges_job_disk: bool = False,
+        store_configured: bool = True,
     ) -> CleanupPermit:
         """Serialize destructive admission with recovery and its exact disk pin."""
         async with self.db.acquire() as conn:
@@ -1746,6 +1968,9 @@ class VMWorkspaceRecoveryStore:
                     parent_provision_generation=parent_provision_generation,
                     expected_vm_uid=expected_vm_uid,
                     purge_successor=purge_successor,
+                    ended_owner_only=ended_owner_only,
+                    purges_job_disk=purges_job_disk,
+                    store_configured=store_configured,
                 )
 
     async def resume_open_lifecycle_vm_delete(
@@ -1849,19 +2074,662 @@ class VMWorkspaceRecoveryStore:
                 request_id=request_id,
                 source="lifecycle_vm_delete",
                 intent_digest=intent_digest,
+                ended_owner_only=True,
             )
 
-    async def has_open_lifecycle_vm_delete(self, owner_id: UUID) -> bool:
+    async def has_open_lifecycle_vm_delete(
+        self, owner_id: UUID, *, owner_kind: str = "job"
+    ) -> bool:
         """Read-only selector before an authenticated external identity capture."""
         async with self.db.acquire() as conn:
             return bool(
                 await conn.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
-                    "WHERE owner_kind='job' AND owner_id=$1 "
+                    "WHERE owner_kind=$2 AND owner_id=$1 "
                     "AND source='lifecycle_vm_delete' AND completed_at IS NULL)",
                     owner_id,
+                    owner_kind,
                 )
             )
+
+    async def open_lifecycle_vm_deletes(self) -> list[Any]:
+        """Every unfinished lifecycle delete with its owner's present state.
+
+        And every unfinished recycle that the dispatcher does not repeat: of a Job
+        that has ended or has no record of a VM, or of a VM whose record says already
+        that it is gone.
+
+        Without an owner row nothing can be proven any more; the orphan sweep
+        takes such a VM.
+        """
+        async with self.db.acquire() as conn:
+            return await conn.fetch(
+                "SELECT a.id,a.source,a.owner_kind,a.owner_id::text AS owner_id,"
+                "a.pvc_uid::text AS pvc_uid,"
+                "COALESCE(j.status::text,t.status::text) AS owner_status,"
+                "COALESCE(j.context->'vm',t.metadata->'vm')->>'status' AS vm_status,"
+                "j.context->'vm'->>'provision_generation' AS job_vm_generation,"
+                "j.context->'vm'->>'retirement_last_result' AS job_vm_result,"
+                "a.admitted_at<clock_timestamp()-interval '1 hour' AS lasts "
+                "FROM vm_workspace_cleanup_admissions a "
+                "LEFT JOIN jobs j ON a.owner_kind='job' AND j.id=a.owner_id "
+                "LEFT JOIN threads t ON a.owner_kind='thread' AND t.id=a.owner_id "
+                "WHERE (a.source='lifecycle_vm_delete' OR (a.source=ANY($1::text[]) "
+                f"AND {_RECYCLE_LEFT_OPEN_SQL.format('j', '$2')})) "
+                "AND a.completed_at IS NULL AND a.parent_admission_id IS NULL "
+                "AND COALESCE(j.id,t.id) IS NOT NULL "
+                "ORDER BY a.admitted_at LIMIT 100",
+                list(VM_RECYCLE_SOURCES),
+                sorted(_ENDED_JOB_STATUSES),
+            )
+
+    async def job_vm_processes_stopped(self, job_id: str, generation: str) -> bool:
+        """Whether there is a receipt that the processes in this VM have stopped.
+
+        That does not say that the VM is gone: its delete is sent after the receipt.
+        """
+        async with self.db.acquire() as conn:
+            return (
+                await conn.fetchval(
+                    "SELECT public.managed_repository_process_zero_receipt_exists("
+                    "'job',$1,'vm','vm',$2)",
+                    UUID(job_id),
+                    generation,
+                )
+                is True
+            )
+
+    async def job_vm_is_charged(self, job_id: str) -> bool:
+        """Whether CPU and memory are still reserved for a VM of this Job."""
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                f"SELECT {_JOB_VM_IS_CHARGED_SQL} FROM jobs WHERE id=$1", UUID(job_id)
+            )
+
+    async def open_job_vm_recycle(self, job_id: str) -> Any | None:
+        async with self.db.acquire() as conn:
+            return await conn.fetchrow(
+                "SELECT id,source,pvc_uid::text AS pvc_uid "
+                "FROM vm_workspace_cleanup_admissions WHERE owner_kind='job' "
+                "AND owner_id=$1 AND source=ANY($2::text[]) "
+                "AND completed_at IS NULL AND parent_admission_id IS NULL",
+                UUID(job_id),
+                list(VM_RECYCLE_SOURCES),
+            )
+
+    async def recycle_kept_disk(self, job_id: str, pvc_uid: Any) -> bool:
+        """Whether the last clean-up of this Job's disk was a finished recycle.
+
+        An older version did not say in the VM's record that the disk is kept.
+        """
+        async with self.db.acquire() as conn:
+            return (
+                await conn.fetchval(
+                    "SELECT source='dispatcher_vm_recycle' "
+                    "FROM vm_workspace_cleanup_admissions WHERE owner_kind='job' "
+                    "AND owner_id=$1 AND pvc_uid::text=$2 AND outcome='completed' "
+                    "AND parent_admission_id IS NULL "
+                    "ORDER BY completed_at DESC LIMIT 1",
+                    UUID(job_id),
+                    pvc_uid,
+                )
+                is True
+            )
+
+    async def delete_vm_left_open(self, job_id: str, pvc_uid: Any) -> bool:
+        """Whether "delete VM" of this disk died before its clean-up was closed."""
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind='job' AND owner_id=$1 AND pvc_uid::text=$2 "
+                "AND source='public_vm_delete' AND parent_admission_id IS NULL "
+                "AND completed_at IS NULL)",
+                UUID(job_id),
+                pvc_uid,
+            )
+
+    async def take_over_job_vm_recycle(
+        self,
+        admission_id: UUID,
+        job_id: str,
+        identity: Any,
+        *,
+        any_vm: bool = False,
+        current: bool = False,
+    ) -> CleanupPermit | None:
+        """The open recycle of exactly this VM, when the dispatcher has left it.
+
+        One from the recovery of an older version becomes the dispatcher's in the
+        same transaction, so that a Delete may purge the disk later. None when it
+        is of another VM or is done, when its Job goes on, or when that older version
+        may still be at it. Raises with the reason when it may not go on now.
+
+        ``any_vm``: the Job's record does not say which VM it is of, and the caller
+        has proven that none is left. Not while a charge of the Job is open: only the
+        exact clean-up gives that back.
+
+        ``current``: it is of the Job's current VM, so the dispatcher may go on with it
+        too.
+        """
+        async with self.db.acquire() as conn, conn.transaction():
+            # The lock order of admission: owner, disk, owner row, admission.
+            for lock_key in (
+                f"workspace-recovery:job:{job_id}",
+                f"workspace-recovery-pvc:{identity.rootdisk_pvc_uid}",
+            ):
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lock_key
+                )
+            if not await conn.fetchval(
+                f"SELECT ({_RECYCLE_LEFT_OPEN_SQL.format('jobs', '$2')} "
+                "OR $4::text=jobs.context->'vm'->>'provision_generation') "
+                f"AND (NOT $3 OR NOT {_JOB_VM_IS_CHARGED_SQL}) "
+                "FROM jobs WHERE id=$1 FOR UPDATE",
+                UUID(job_id),
+                sorted(_ENDED_JOB_STATUSES),
+                any_vm,
+                identity.provision_generation if current else None,
+            ):
+                return None
+            asked = {
+                source: vm_cleanup_request_identity(
+                    owner_kind="job",
+                    owner_id=job_id,
+                    identity=identity,
+                    source=source,
+                    purge_disk=False,
+                )
+                for source in VM_RECYCLE_SOURCES
+            }
+            source = await conn.fetchval(
+                "SELECT a.source FROM vm_workspace_cleanup_admissions a "
+                "JOIN unnest($2::text[],$3::uuid[],$4::text[]) AS r(source,request_id,"
+                "digest) ON a.source=r.source AND ($5 OR a.request_id=r.request_id "
+                "AND a.intent_digest=r.digest) WHERE a.id=$1 AND a.completed_at IS NULL "
+                f"AND {_RECYCLE_WAS_LEFT_SQL.format('a')} FOR UPDATE OF a",
+                admission_id,
+                list(asked),
+                [identities[2] for identities in asked.values()],
+                [identities[3] for identities in asked.values()],
+                any_vm,
+            )
+            if source is None:
+                return None
+            if any_vm or source != VM_RECYCLE_SOURCES[0]:
+                await conn.execute(
+                    "DELETE FROM vm_workspace_cleanup_admissions WHERE id=$1",
+                    admission_id,
+                )
+            permit = await acquire_vm_cleanup_permit(
+                self,
+                owner_kind="job",
+                owner_id=job_id,
+                identity=identity,
+                source=VM_RECYCLE_SOURCES[0],
+                purge_disk=False,
+                _conn=conn,
+            )
+            if not permit.allowed:
+                # Nothing changes: without an open one nobody remembers the disk.
+                raise WorkspaceRecoveryControlConflict(
+                    "vm_recycle_refused", str(permit.reason)
+                )
+            return permit
+
+    async def has_old_vm_recovery(self, job_id: str, identity: Any) -> bool:
+        """See :meth:`take_over_old_vm_recovery`. Not one that may still go on."""
+        owner_id, _pvc_uid, request_id, _digest, _intent = _old_vm_recovery(
+            job_id, identity
+        )
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a "
+                "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
+                f"AND completed_at IS NULL AND {_RECYCLE_WAS_LEFT_SQL.format('a')})",
+                owner_id,
+                request_id,
+            )
+
+    async def take_over_old_vm_recovery(
+        self, job_id: str, identity: Any, *, vm_updates: Mapping[str, Any], reason: str
+    ) -> bool:
+        """Take back the recovery that an older version left open for this VM.
+
+        That version replaced the silent VM of a Job under a source that no pass
+        finishes, so the Job stood still. The caller goes on with it under its own
+        source; ``vm_updates`` and the ``reason`` on the Job's page are written in
+        the same transaction.
+
+        False when there is none, when the Job does not wait any more or has
+        another VM, or when a child or a proof refers to it.
+        """
+        owner_id, pvc_uid, request_id, intent_digest, _intent = _old_vm_recovery(
+            job_id, identity
+        )
+        try:
+            async with self.db.acquire() as conn, conn.transaction():
+                # The lock order of admission: owner, disk, owner row, admission.
+                for lock_key in (
+                    f"workspace-recovery:job:{owner_id}",
+                    f"workspace-recovery-pvc:{pvc_uid}",
+                ):
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        lock_key,
+                    )
+                if not await conn.fetchval(
+                    "SELECT TRUE FROM jobs WHERE id=$1 AND status='paused' "
+                    "AND context->'vm'->>'provision_generation'=$2 "
+                    "AND context->'vm'->>'vm_uid'=$3 FOR UPDATE",
+                    owner_id,
+                    identity.provision_generation,
+                    identity.vm_uid,
+                ) or not await conn.fetchval(
+                    "DELETE FROM vm_workspace_cleanup_admissions a "
+                    "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
+                    "AND intent_digest=$3 AND parent_admission_id IS NULL "
+                    "AND completed_at IS NULL AND NOT EXISTS(SELECT 1 "
+                    "FROM vm_workspace_cleanup_admissions WHERE parent_admission_id=a.id) "
+                    "RETURNING TRUE",
+                    owner_id,
+                    request_id,
+                    intent_digest,
+                ):
+                    return False
+                await conn.execute(
+                    "UPDATE jobs SET context=jsonb_set(context,'{vm}',"
+                    "context->'vm'||$2::jsonb),error_message=$3,"
+                    "updated_at=clock_timestamp() WHERE id=$1",
+                    owner_id,
+                    json.dumps(dict(vm_updates)),
+                    reason,
+                )
+                return True
+        except asyncpg.IntegrityConstraintViolationError:
+            return False
+
+    async def only_other_vms_are_silent(
+        self, job_id: str, since: float, *, tried_since: float
+    ) -> bool:
+        """Whether the VM of another Job is silent too, and none has answered.
+
+        Then the fault may be the network and not the VM. Only what is recorded
+        counts. Another VM is silent when its last try was, and that was after
+        ``tried_since``: its next one may only be due later. One that was already
+        stopped from outside is not asked any more. An answer counts since
+        ``since``, and so does a VM that became ready over SSH.
+        """
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id<>$1 AND status='paused' "
+                "AND (context->'vm'->'guest_silence'->>'last')::float8>=$4::float8 "
+                "AND context->'vm'->'stop_without_guest'->>'generation' "
+                "IS DISTINCT FROM context->'vm'->>'provision_generation') "
+                "AND NOT EXISTS(SELECT 1 FROM jobs WHERE id<>$1 "
+                "AND ((context->'vm'->>'guest_answered_at')::float8>$2::float8 "
+                "OR context->'vm'->>'ssh_verified_at' COLLATE \"C\">$3)) "
+                "AND NOT EXISTS(SELECT 1 FROM threads "
+                "WHERE metadata->'vm'->>'ssh_verified_at' COLLATE \"C\">$3)",
+                UUID(str(job_id)),
+                since,
+                datetime.fromtimestamp(since, timezone.utc).isoformat(),
+                tried_since,
+            )
+
+    async def withdraw_unsent_job_vm_delete(self, job_id: str, identity: Any) -> bool:
+        """Take back the unsent lifecycle delete of exactly this VM of a Job.
+
+        For whoever decides anew about the VM: a person who deletes it, and the
+        reaper that gives it up. So nobody asks whether it may still go on.
+        """
+        for purge_disk in (False, True):
+            cleanup = await self.open_lifecycle_vm_delete(
+                owner_kind="job",
+                owner_id=UUID(str(job_id)),
+                identity=identity,
+                purge_disk=purge_disk,
+            )
+            if cleanup is not None:
+                return await self.withdraw_unsent_lifecycle_vm_delete(
+                    cleanup.admission_id, purge_disk=purge_disk, decided_anew=True
+                )
+        return False
+
+    async def withdraw_unsent_lifecycle_vm_delete(
+        self,
+        admission_id: UUID,
+        *,
+        purge_disk: bool,
+        store_configured: bool = True,
+        decided_anew: bool = False,
+    ) -> bool:
+        """Take back an admitted lifecycle delete that was never sent. Or the
+        purge at the end of a Job (``job_terminal_vm_release``) under the same
+        conditions, unless a person's Delete of this end asked for it.
+
+        Its owner went on: it runs again, or it only waits while the record is
+        a purge. An open record blocks access to the VM and every other
+        clean-up of the owner, and a purge would later take newer work. The row
+        is removed, not completed, because the same VM's next clean-up has the
+        same request ID and would read a completed row as already done.
+
+        Or its owner is a Job that has ended. Then a purge is taken back while
+        the files are not proven saved, because it would never go on, and a keep
+        always: it is from when the Job waited, and a Delete of the Job does not
+        accept a disk that was kept under this source.
+
+        A purge of a Session's disk is always taken back: only a person's Delete
+        takes that, and it does not come this way.
+
+        False when the clean-up may still go on, or when something was sent or
+        recorded for it: the VM retires, it was stopped from outside, or the
+        controller holds a child of it. For an owner that has not ended also
+        when its compute charge was given back. An ended one gives it back
+        with every admission, before anything is sent.
+        """
+        async with self.db.acquire() as conn, conn.transaction():
+            selected = await conn.fetchrow(
+                "SELECT owner_kind,owner_id,pvc_uid,source FROM "
+                "vm_workspace_cleanup_admissions WHERE id=$1 AND source IN "
+                "('lifecycle_vm_delete','job_terminal_vm_release') "
+                "AND parent_admission_id IS NULL AND completed_at IS NULL",
+                admission_id,
+            )
+            if selected is None:
+                return False
+            end_of_job = selected["source"] == "job_terminal_vm_release"
+            owner_kind, owner_id = selected["owner_kind"], selected["owner_id"]
+            # The lock order of admission: owner, disk, owner row, admission.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                f"workspace-recovery:{owner_kind}:{owner_id}",
+            )
+            if selected["pvc_uid"] is not None:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                    f"workspace-recovery-pvc:{selected['pvc_uid']}",
+                )
+            owner = await conn.fetchrow(
+                "SELECT status::text AS status,assigned_agent_id,freeze_data,"
+                "context->'vm' AS vm,context FROM jobs WHERE id=$1 FOR UPDATE"
+                if owner_kind == "job"
+                else "SELECT status::text AS status,metadata->'vm' AS vm "
+                "FROM threads WHERE id=$1 FOR UPDATE",
+                owner_id,
+            )
+            if owner is None:
+                return False
+            ended_job = owner_kind == "job" and owner["status"] in _ENDED_JOB_STATUSES
+            if decided_anew or (owner_kind == "thread" and purge_disk):
+                may_go_on = False
+            elif ended_job:
+                may_go_on = purge_disk and (
+                    await self._unsaved_job_disk(
+                        conn, owner_id, store_configured=store_configured
+                    )
+                    is None
+                )
+            else:
+                may_go_on = (
+                    _lifecycle_owner_refusal(owner_kind, owner, ended_only=purge_disk)
+                    is None
+                )
+            if may_go_on:
+                return False
+            vm = _json(owner["vm"])
+            if not isinstance(vm, dict) or vm.get("status") in RETIRING_VM_STATUSES:
+                return False
+            outside = vm.get("stop_without_guest")
+            if end_of_job:
+                from orchestrator.services.job_vm_final_save import given_up_by_person
+
+                if given_up_by_person(_json(owner["context"]) or {}):
+                    return False
+            elif (
+                (ended_job or decided_anew)
+                and isinstance(outside, dict)
+                and outside.get("generation") == vm.get("provision_generation")
+            ):
+                return False
+            if await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                "WHERE parent_admission_id=$1) OR (NOT $3::bool AND EXISTS(SELECT 1 "
+                "FROM vm_resource_reservations WHERE vm_uid::text=$2 "
+                "AND state='teardown'))",
+                admission_id,
+                vm.get("vm_uid"),
+                ended_job or decided_anew,
+            ):
+                return False
+            if end_of_job:
+                # The next clean-up of this end is bound to the marker anew.
+                await conn.execute(
+                    "UPDATE jobs SET context=context "
+                    "#- '{_job_terminal_vm_cleanup,admission_id}' WHERE id=$1 AND "
+                    "context->'_job_terminal_vm_cleanup'->>'admission_id'=$2",
+                    owner_id,
+                    str(admission_id),
+                )
+            return bool(
+                await conn.fetchval(
+                    "DELETE FROM vm_workspace_cleanup_admissions "
+                    "WHERE id=$1 AND completed_at IS NULL RETURNING TRUE",
+                    admission_id,
+                )
+            )
+
+    async def take_back_session_vm_cleanup(
+        self, admission_id: UUID, *, keep_for: Any = None
+    ) -> bool:
+        """Take back the reaper's open clean-up of a Session's VM that may retire.
+
+        For a person who deletes the Session: what was done so far is in the
+        VM's own record and in the receipt of its stop, and the Delete goes on
+        from there. And for a purge from an older version, which no person asked
+        for. ``keep_for`` is the identity of its VM: the keep of that VM then
+        takes the purge's place in the same transaction. The two share their
+        request ID, and without either nobody would remember the disk.
+
+        False when nothing is open, or when the controller asked for its part of
+        a purge: it has the order for the disk, so the purge is finished first.
+        """
+        async with self.db.acquire() as conn, conn.transaction():
+            selected = await conn.fetchrow(
+                "SELECT owner_id,pvc_uid FROM vm_workspace_cleanup_admissions "
+                "WHERE id=$1 AND owner_kind='thread' AND source='lifecycle_vm_delete' "
+                "AND parent_admission_id IS NULL AND completed_at IS NULL",
+                admission_id,
+            )
+            if selected is None:
+                return False
+            # The lock order of admission: owner, disk, owner row, admission.
+            lock_keys = [f"workspace-recovery:thread:{selected['owner_id']}"]
+            if selected["pvc_uid"] is not None:
+                lock_keys.append(f"workspace-recovery-pvc:{selected['pvc_uid']}")
+            for lock_key in lock_keys:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lock_key
+                )
+            await conn.fetchrow(
+                "SELECT id FROM threads WHERE id=$1 FOR UPDATE", selected["owner_id"]
+            )
+            if not await conn.fetchval(
+                "DELETE FROM vm_workspace_cleanup_admissions a "
+                "WHERE id=$1 AND completed_at IS NULL AND NOT EXISTS(SELECT 1 "
+                "FROM vm_workspace_cleanup_admissions WHERE parent_admission_id=a.id) "
+                "RETURNING TRUE",
+                admission_id,
+            ):
+                return False
+            if keep_for is not None:
+                owner_id, pvc_uid, request_id, intent = lifecycle_vm_cleanup_identity(
+                    owner_kind="thread",
+                    owner_id=str(selected["owner_id"]),
+                    identity=keep_for,
+                    source="delete",
+                    purge_disk=False,
+                )
+                permit = await self.acquire_cleanup_permit_on_conn(
+                    conn,
+                    owner_kind="thread",
+                    owner_id=owner_id,
+                    pvc_uid=pvc_uid,
+                    request_id=request_id,
+                    source="lifecycle_vm_delete",
+                    intent_digest=cleanup_intent_digest(intent),
+                )
+                if not permit.allowed:
+                    # Nothing changes, and the purge is not sent either.
+                    raise WorkspaceRecoveryControlConflict(
+                        "session_keep_refused",
+                        f"The disk of this session cannot be kept now: {permit.reason}",
+                    )
+            return True
+
+    async def take_back_job_vm_cleanup(
+        self, job_id: str, identity: Any, *, _conn: Any = None
+    ) -> bool:
+        """Take back what the dispatcher, the reaper, the minute pass or "delete
+        VM" has open for this VM.
+
+        For a person who deletes the Job for good, and also when it has begun.
+        What was done so far is in the VM's own record and in the receipt of its
+        stop, and the person's clean-up goes on from there. PostgreSQL does not
+        let a Delete purge a disk that the reaper's own clean-up kept.
+
+        A Job that only waits has not ended, but the person has decided about it.
+        It can still be resumed or started until the person's clean-up is
+        admitted. Its VM is retiring by then, so it gets no farther than a new
+        recycle, and the next Delete takes that back too.
+
+        False when nothing is open, when a child of the controller or a proof
+        refers to it, or when an older version may still be at it. Also for a
+        cancelled Job of the shared pool with a charge: PostgreSQL admits no new
+        clean-up there but the one that keeps the disk, so the open one is
+        finished first.
+        """
+        if _conn is None:
+            async with self.db.acquire() as conn:
+                return await self.take_back_job_vm_cleanup(job_id, identity, _conn=conn)
+        conn, owner_id = _conn, UUID(str(job_id))
+        requests = []
+        for purge_disk in (False, True):
+            _owner, pvc_uid, request_id, intent = lifecycle_vm_cleanup_identity(
+                owner_kind="job",
+                owner_id=str(owner_id),
+                identity=identity,
+                source="delete",
+                purge_disk=purge_disk,
+            )
+            requests.append((request_id, cleanup_intent_digest(intent)))
+        # A Job that has ended is kept under the source of its own clean-up.
+        requests += [
+            vm_cleanup_request_identity(
+                owner_kind="job",
+                owner_id=job_id,
+                identity=identity,
+                source=source,
+                purge_disk=False,
+            )[2:4]
+            for source in ("job_terminal_vm_release", *VM_RECYCLE_SOURCES)
+        ]
+        # "Delete VM" on a guest that does not answer. The Delete of the Job stops
+        # such a VM from outside.
+        requests.append(
+            vm_cleanup_request_identity(
+                owner_kind="job",
+                owner_id=job_id,
+                identity=identity,
+                source="public_vm_delete",
+                purge_disk=True,
+            )[2:4]
+        )
+        try:
+            async with conn.transaction():
+                # The lock order of admission: owner, disk, owner row, admission.
+                for lock_key in (
+                    f"workspace-recovery:job:{owner_id}",
+                    f"workspace-recovery-pvc:{pvc_uid}",
+                ):
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        lock_key,
+                    )
+                may_go = await conn.fetchval(
+                    "SELECT status::text=ANY($2) AND NOT "
+                    "(status::text='cancelled' AND execution_lane='stateless' "
+                    f"AND NOT {JOB_WITHOUT_CHARGE_SQL}) "
+                    "FROM jobs WHERE id=$1 FOR UPDATE",
+                    owner_id,
+                    sorted(_ENDED_JOB_STATUSES | WAITING_JOB_STATUSES),
+                )
+                if may_go is not True:
+                    return False
+                admission_id = await conn.fetchval(
+                    "SELECT a.id FROM vm_workspace_cleanup_admissions a "
+                    "JOIN unnest($2::uuid[],$3::text[]) AS r(request_id,digest) "
+                    "ON a.request_id=r.request_id AND a.intent_digest=r.digest "
+                    "WHERE a.owner_kind='job' AND a.owner_id=$1 "
+                    "AND a.parent_admission_id IS NULL AND a.completed_at IS NULL "
+                    f"AND {_RECYCLE_WAS_LEFT_SQL.format('a')} FOR UPDATE OF a",
+                    owner_id,
+                    [request_id for request_id, _digest in requests],
+                    [digest for _request_id, digest in requests],
+                )
+                if admission_id is None:
+                    return False
+                # The person's clean-up is bound to the marker anew.
+                await conn.execute(
+                    "UPDATE jobs SET context=context "
+                    "#- '{_job_terminal_vm_cleanup,admission_id}' WHERE id=$1 AND "
+                    "context->'_job_terminal_vm_cleanup'->>'admission_id'=$2",
+                    owner_id,
+                    str(admission_id),
+                )
+                await conn.execute(
+                    "DELETE FROM vm_workspace_cleanup_admissions WHERE id=$1",
+                    admission_id,
+                )
+                return True
+        except asyncpg.IntegrityConstraintViolationError:
+            # A child or a proof refers to it.
+            return False
+
+    async def open_lifecycle_vm_delete(
+        self, *, owner_kind: str, owner_id: UUID, identity: Any, purge_disk: bool
+    ) -> CleanupPermit | None:
+        """The open keep or purge of exactly this VM, if there is one.
+
+        A keep and a purge of one VM share their request ID; only the recorded
+        intent tells them apart. Never issues an admission.
+        """
+        parsed_owner, pvc_uid, request_id, intent = lifecycle_vm_cleanup_identity(
+            owner_kind=owner_kind,
+            owner_id=str(owner_id),
+            identity=identity,
+            source="delete",
+            purge_disk=purge_disk,
+        )
+        async with self.db.acquire() as conn:
+            admission_id = await conn.fetchval(
+                "SELECT id FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind=$1 AND owner_id=$2 AND request_id=$3 "
+                "AND source='lifecycle_vm_delete' AND intent_digest=$4 "
+                "AND pvc_uid IS NOT DISTINCT FROM $5 "
+                "AND parent_admission_id IS NULL AND completed_at IS NULL",
+                owner_kind,
+                parsed_owner,
+                request_id,
+                cleanup_intent_digest(intent),
+                pvc_uid,
+            )
+        if admission_id is None:
+            return None
+        return bind_vm_cleanup_permit(
+            CleanupPermit(allowed=True, admission_id=admission_id),
+            request_id=request_id,
+            intent=intent,
+        )
 
     async def acquire_cancelled_container_completion_replay(
         self, replay: Any
@@ -2035,6 +2903,138 @@ class VMWorkspaceRecoveryStore:
         )
         return True
 
+    async def cleanup_was_admitted(
+        self, *, owner_kind: str, owner_id: UUID, request_id: UUID
+    ) -> bool:
+        """Whether this request was admitted before, open or completed."""
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind=$1 AND owner_id=$2 AND request_id=$3)",
+                owner_kind,
+                owner_id,
+                request_id,
+            )
+
+    async def open_job_terminal_keep(self, job_id: str, identity: Any) -> bool:
+        """An open ``job_terminal_vm_release`` of exactly this VM keeps its disk.
+
+        A keep and a purge have the same request ID; only the recorded intent
+        tells them apart. Asking for the other one is refused.
+        """
+        return (
+            await self._open_job_terminal_release(job_id, identity, purge_disk=False)
+            is not None
+        )
+
+    async def open_job_terminal_purge(self, job_id: str, identity: Any) -> UUID | None:
+        """The open ``job_terminal_vm_release`` that takes the disk of this VM."""
+        return await self._open_job_terminal_release(job_id, identity, purge_disk=True)
+
+    async def _open_job_terminal_release(
+        self, job_id: str, identity: Any, *, purge_disk: bool
+    ) -> UUID | None:
+        owner_id, _pvc_uid, request_id, intent_digest, _ = vm_cleanup_request_identity(
+            owner_kind="job",
+            owner_id=job_id,
+            identity=identity,
+            source="job_terminal_vm_release",
+            purge_disk=purge_disk,
+        )
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT id FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
+                "AND intent_digest=$3 AND completed_at IS NULL",
+                owner_id,
+                request_id,
+                intent_digest,
+            )
+
+    async def withdraw_unsent_job_terminal_purge(
+        self,
+        job_id: str,
+        identity: Any,
+        *,
+        store_configured: bool,
+        decided_anew: bool = False,
+    ) -> bool:
+        """Take back the open purge of the end of this Job when it may not go on.
+
+        It was granted before the Job went on, by a Delete that was refused, or by
+        a version that did not ask for the proof.
+        """
+        admission_id = await self.open_job_terminal_purge(job_id, identity)
+        if admission_id is None:
+            return False
+        try:
+            return await self.withdraw_unsent_lifecycle_vm_delete(
+                admission_id,
+                purge_disk=True,
+                store_configured=store_configured,
+                decided_anew=decided_anew,
+            )
+        except asyncpg.ForeignKeyViolationError:
+            # The stop of the VM is recorded for it, so it was sent.
+            return False
+
+    @staticmethod
+    async def _child_uses_job_vm(conn: Any, job_id: UUID) -> bool:
+        """Whether a child that has not ended works in the VM of this locked Job."""
+        from orchestrator.services.job_vm_final_save import OTHER_WRITERS_SQL
+
+        others = await conn.fetchval(
+            f"SELECT {OTHER_WRITERS_SQL} FROM jobs WHERE id=$1", job_id
+        )
+        return bool((_json(others) or {}).get("running"))
+
+    @staticmethod
+    async def _unsaved_job_disk(
+        conn: Any, job_id: UUID, *, store_configured: bool
+    ) -> str | None:
+        """Why the disk of this locked Job may not go. Without a Job it may."""
+        from orchestrator.services.job_vm_final_save import (
+            OTHER_WRITERS_SQL,
+            job_disk_decision,
+        )
+
+        job = await conn.fetchrow(
+            f"SELECT status::text AS status,context,{OTHER_WRITERS_SQL} AS others "
+            "FROM jobs WHERE id=$1",
+            job_id,
+        )
+        if job is None:
+            return None
+        if job["status"] not in _ENDED_JOB_STATUSES:
+            return "job_not_ended"
+        decision = job_disk_decision(
+            _json(job["context"]) or {},
+            store_configured=store_configured,
+            others=job["others"],
+        )
+        return None if decision == "purge" else "disk_not_saved"
+
+    @staticmethod
+    async def _disk_delete_was_asked_for(
+        conn: Any, job_id: UUID, pvc_uid: UUID | None
+    ) -> bool:
+        """Whether somebody ordered the controller to delete exactly this disk.
+
+        Such an order has no clean-up of its own and looks like the controller's
+        own sweep: a person deletes a retained workspace, or the operator's VM
+        gate deletes its test Job. Both are recorded before they are sent.
+        """
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM srw_workspace_instances "
+                "WHERE pvc_uid=$2 AND status='Deleting') OR EXISTS(SELECT 1 "
+                "FROM jobs WHERE id=$1 AND context->"
+                "'vm_workspace_recovery_gate_purge'->'uids'->>'pvc'=$2)",
+                job_id,
+                str(pvc_uid),
+            )
+        )
+
     async def acquire_cleanup_permit_on_conn(
         self,
         conn: Any,
@@ -2050,9 +3050,29 @@ class VMWorkspaceRecoveryStore:
         parent_provision_generation: str | None = None,
         expected_vm_uid: str | None = None,
         purge_successor: tuple[str, UUID] | None = None,
+        ended_owner_only: bool = False,
+        purges_job_disk: bool = False,
+        store_configured: bool = True,
         _retained_purge_bootstrap: Any = None,
     ) -> CleanupPermit:
         """Serialize destructive admission with recovery and its exact disk pin.
+
+        A ``lifecycle_vm_*`` source acts on a listing that is minutes old once a
+        save has run, so the locked owner is read again: a Job that runs or is
+        about to, and a Session that has not ended, keep their VM. With
+        ``ended_owner_only`` (the end of a Job, or a purge of its disk) the Job
+        must have ended, and no child may work in its VM any more; that is asked
+        for every source.
+
+        ``purges_job_disk``: this clean-up deletes the disk of a Job and is not
+        a person's delete. A new one is refused until the files are proven
+        saved (``job_vm_final_save``); an open one was granted under this rule
+        and is only repeated. ``store_configured`` is False when there is no
+        snapshot store at all.
+
+        The controller's own sweep never takes the disk of a Session that still
+        exists, ended or asleep: only a person's Delete does, and that comes
+        with its parent. An open one from before this rule is only repeated.
 
         ``purge_successor`` is ``(keep_digest, successor_request_id)``: when
         ``request_id`` already holds exactly that keep admission for this owner,
@@ -2122,12 +3142,24 @@ class VMWorkspaceRecoveryStore:
                         "Canonical workspace ownership changed during cleanup admission.",
                     )
                 owner_id = canonical_owner
-        if owner_kind == "job" and source.startswith("lifecycle_vm_"):
+        if owner_kind == "job" and (
+            source.startswith("lifecycle_vm_") or ended_owner_only
+        ):
             # The idle releaser owns the exact agent-first, then VM-stop path.
             # Share its Job row lock so a cleanup admitted first is seen by
             # nomination, and nomination first makes ordinary cleanup stand
             # down even when it is replaying an earlier request ID.
-            await conn.fetchrow("SELECT id FROM jobs WHERE id=$1 FOR UPDATE", owner_id)
+            current = await conn.fetchrow(
+                "SELECT status::text AS status,assigned_agent_id,freeze_data "
+                "FROM jobs WHERE id=$1 FOR UPDATE",
+                owner_id,
+            )
+            if current is not None:
+                refusal = _lifecycle_owner_refusal(
+                    "job", current, ended_only=ended_owner_only
+                )
+                if refusal is not None:
+                    return CleanupPermit(allowed=False, reason=refusal)
             if (
                 await conn.fetchval(
                     "SELECT to_regclass('public.pinned_job_deliveries') IS NOT NULL"
@@ -2151,9 +3183,16 @@ class VMWorkspaceRecoveryStore:
                     "SELECT id FROM jobs WHERE id=$1 FOR UPDATE", owner_id
                 )
             elif owner_kind == "thread":
-                await conn.fetchrow(
-                    "SELECT id FROM threads WHERE id=$1 FOR UPDATE", owner_id
+                session = await conn.fetchrow(
+                    "SELECT status::text AS status FROM threads WHERE id=$1 FOR UPDATE",
+                    owner_id,
                 )
+                if source.startswith("lifecycle_vm_") and session is not None:
+                    refusal = _lifecycle_owner_refusal(
+                        "thread", session, ended_only=ended_owner_only
+                    )
+                    if refusal is not None:
+                        return CleanupPermit(allowed=False, reason=refusal)
             if await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
                 "WHERE owner_kind=$1 AND owner_id=$2 AND closed_at IS NULL "
@@ -2210,7 +3249,11 @@ class VMWorkspaceRecoveryStore:
             and await conn.fetchval(
                 "SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' "
                 "AND owner_id=$1 AND ($2::uuid IS NULL OR pvc_uid=$2) "
-                "AND storage_disposition='retention_unknown' LIMIT 1",
+                "AND (storage_disposition='retention_unknown' "
+                # The Job ended in its sleep, and has had no VM since.
+                "OR phase='superseded' AND reason IS DISTINCT FROM 'disk_goes_with_vm' "
+                "AND provision_generation::text=(SELECT context #>> "
+                "'{vm,provision_generation}' FROM jobs WHERE id=$1)) LIMIT 1",
                 owner_id,
                 pvc_uid,
             )
@@ -2403,6 +3446,20 @@ class VMWorkspaceRecoveryStore:
                 ),
                 request_id=admitted_request_id,
             )
+        if (
+            owner_kind == "job"
+            and ended_owner_only
+            and await self._child_uses_job_vm(conn, owner_id)
+        ):
+            return CleanupPermit(allowed=False, reason=CHILD_USES_VM)
+        if (
+            owner_kind == "job"
+            and ended_owner_only
+            and await conn.fetchval(
+                f"SELECT {CANCELLED_AGENT_WORKS_SQL} FROM jobs WHERE id=$1", owner_id
+            )
+        ):
+            return CleanupPermit(allowed=False, reason=AGENT_USES_VM)
         active_cleanup = await conn.fetchrow(
             "SELECT id FROM vm_workspace_cleanup_admissions "
             "WHERE ((owner_kind=$1 AND owner_id=$2) "
@@ -2460,6 +3517,22 @@ class VMWorkspaceRecoveryStore:
                 pvc_uid=pvc_uid,
             )
             return permit
+        if owner_kind == "job" and purges_job_disk:
+            refusal = await self._unsaved_job_disk(
+                conn, owner_id, store_configured=store_configured
+            )
+            if refusal is not None and not (
+                source == "controller_rootdisk_delete"
+                and await self._disk_delete_was_asked_for(conn, owner_id, pvc_uid)
+            ):
+                return CleanupPermit(allowed=False, reason=refusal)
+        if (
+            owner_kind == "thread"
+            and source == "controller_rootdisk_delete"
+            and parent_id is None
+            and session is not None
+        ):
+            return CleanupPermit(allowed=False, reason="session_not_deleted")
         admission_id = uuid4()
         await conn.execute(
             "INSERT INTO vm_workspace_cleanup_admissions "
@@ -2967,7 +4040,12 @@ class VMWorkspaceRecoveryStore:
             or row["request_id"] != request_id
             or row["intent_digest"] != intent_digest
         ):
-            return CleanupPermit(allowed=False, reason="cleanup_reservation_changed")
+            return CleanupPermit(
+                allowed=False,
+                reason=RESERVATION_UNKNOWN
+                if row is None
+                else "cleanup_reservation_changed",
+            )
         if row["completed_at"] is not None:
             return CleanupPermit(
                 allowed=False,

@@ -242,6 +242,16 @@ def asleep_workspace() -> dict[str, Any]:
     }
 
 
+def without_its_volume(**found: str) -> dict[str, Any]:
+    """A Session's workspace that a wake did not find the volume of."""
+    metadata = asleep_workspace()
+    metadata["workspace_container"].update(
+        _runtime_incarnation="pod-a",
+        restore_volume_missing={"replaces_uid": "pod-a", **found},
+    )
+    return metadata
+
+
 def waking_workspace() -> dict[str, Any]:
     return {
         "workspace_container": {

@@ -1642,11 +1642,11 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     "browser_screenshot": {
         "module": "research.browser_direct",
         "function": "browser_screenshot",
-        "description": "Take a screenshot of the current page. Always returns an image regardless of multimodal setting.",
+        "description": "Take a screenshot of the current page. Always returns an image regardless of multimodal setting. save_as also saves it as a PNG in the workspace; full_page captures the whole page.",
         "category": "browser_direct",
         "effect": "read",
         "public_internet": False,
-        "short_description": "Take full screenshot of current page.",
+        "short_description": "Take a screenshot of the current page, optionally saved to a file.",
         "phases": ["tactical"],
     },
     "browser_back": {

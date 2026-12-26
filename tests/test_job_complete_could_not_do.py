@@ -324,9 +324,9 @@ class TestWhoReadsIt:
         assert "has completed and is awaiting review." in body
 
     def test_the_report_and_its_text_carry_it(self):
-        report = _completion_report_payload({"freeze_data": self.REVIEW}, {})
+        report = _completion_report_payload({"freeze_data": self.REVIEW}, {}, [])
         assert report["task_status"] == "could_not_do"
-        done = _completion_report_payload({"freeze_data": {"summary": "Done."}}, {})
+        done = _completion_report_payload({"freeze_data": {"summary": "Done."}}, {}, [])
         assert "task_status" not in done
         assert "the agent could not do the task" in format_frozen_job("j1", self.REVIEW)
 

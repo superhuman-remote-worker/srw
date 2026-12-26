@@ -186,16 +186,18 @@ every request creates a job. An installation that does not list
 
 | Request | Does |
 |---|---|
-| `GET /api/jobs` | Lists the jobs you can see. Filter with `status`, `origin` or `project_id` (each can repeat); `search` matches the task text, the name and the start of the ID. |
-| `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). `model` and `model_source` name the model it runs on, `expert_display_name` its expert, and `admission_model_notices` the default models its creation skipped. `review_skipped` is `true` for a completed job that was set to be reviewed by a critic and never was, for example because it was approved by hand before a critic started. The complete configuration the job was admitted with, `resolved_config`, can be several hundred kilobytes and is left out; add `?include=resolved_config` to get it (without credentials). |
+| `GET /api/jobs` | Lists the jobs you can see. Filter with `status`, `origin` or `project_id` (each can repeat); `search` matches the task text, the name and the start of the ID. Each job has `held_by` and `held_by_job_id`, as in its progress below, and `freeze_type`, the kind of stop it is at (for example `project_archived`) or `null`. |
+| `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). `model` and `model_source` name the model it runs on, `expert_display_name` its expert, and `admission_model_notices` the default models its creation skipped. `review_skipped` is `true` for a completed job that was set to be reviewed by a critic and never was, for example because it was approved by hand before a critic started. `pending_approval_request_id` is the open request for a root command or a VM that the job waits for, or `null`. The complete configuration the job was admitted with, `resolved_config`, can be several hundred kilobytes and is left out; add `?include=resolved_config` to get it (without credentials). |
 | `GET /api/jobs/{id}/run-record` | Downloads the job's run record: its configuration, each start's software and connectors, and what the model received, as one JSON document with a digest. See [Reproducing a job](reproducing-a-job.md). |
-| `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` is `null` unless the job waits for an explicit resume (for example after a pause); a `paused` job without it is picked up again by itself. `tasks` is the list of steps the agent keeps for itself (`id`, `description`, `status`, `priority`, `notes`, `created_at`, `completed_at`), current while the job runs and empty for a job that keeps none. |
+| `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` says what holds a `paused` job, and is `null` for any other. `completion_report_parked`: the server could not process the job's last report, and a resume is refused until an administrator releases it. `worker_execution_outcome_unknown`: a command was interrupted and nobody knows whether it finished, so a resume is refused. Any other value, such as `public_pause`, waits for a resume. `held_by_job_id` is the parent job (or one further up) that is paused, failed or cancelled; this job goes on when that one does. It is only given for a `created` or `paused` job, and only when `held_by` is `null`. A `paused` job with neither is picked up again by itself, unless it is frozen (`freeze_data` in `GET /api/jobs/{id}`, `freeze_type` in the list): then it can wait for a resume or a decision. `tasks` is the list of steps the agent keeps for itself (`id`, `description`, `status`, `priority`, `notes`, `created_at`, `completed_at`), current while the job runs and empty for a job that keeps none. |
+| `GET /api/jobs/{id}/result` | Returns what the job handed in and what the server found (see [Read the result](#read-the-result)). `404` until the agent has reported a result. |
+| `GET /api/jobs/{id}/result/items/{item_id}/content` | Downloads one deliverable or evidence file by its `id` in that answer. |
 | `PATCH /api/jobs/{id}` | Renames the job. Body: `{"title": "…"}`, at most 200 characters; `{"title": null}` removes the name. The task text (`description`) does not change. |
 | `PUT /api/jobs/{id}/pause` | Pauses the job. It stays paused until you resume it. |
-| `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that stopped for a review needs the feedback, in `pending_review` and also when it was cancelled at the review of a phase: without it the answer is `422` with the code `feedback_required` and nothing changes. To accept the work as it is, approve the job. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. |
-| `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. A job that stopped after a phase goes on with the next one; any other job is completed. Optional body: `{"notes": "…"}`. |
-| `PUT /api/jobs/{id}/cancel` | Cancels the job. `"cleanup_pending": true` in the answer means the job is cancelled and its workspace is still being released in the background; there is no need to cancel again. |
-| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. What was said in the job's talks goes with it (see [What a delete removes](#what-a-delete-removes)). |
+| `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that stopped for a review needs the feedback, in `pending_review` and also when it was cancelled at the review of a phase: without it the answer is `422` with the code `feedback_required` and nothing changes. To accept the work as it is, approve the job. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. If the job's VM could not be created, the server first checks that nothing of it is left. Shortly after the failure the answer can therefore be `409` with `vm_stop_unproven`: send the resume again after about three minutes. `409` with `vm_stop_needs_help` means that waiting does not help: an operator has to copy files out of the VM's disk and delete the VM first. While the job's VM is being replaced, or that VM or its disk is still being cleaned up or deleted, the answer is `409` and the job stays as it is; the message says why. The code `job_disk_delete_left_open` means that an earlier `DELETE /api/vms/{id}`, with the job's `id`, was not finished: send that again, then the resume. If the VM does not answer, this version of the server cannot finish it. `job_old_vm_left` means that an operator has to delete the job's old VM first. `job_old_vm_counted` means that CPU and memory are still reserved for that VM, and that an operator has to look at it. `job_vm_not_ready`: the job waits for a VM that is not ready. If the VM is still starting, the job goes on without a resume; if this lasts, cancel the job; once its VM is gone, a resume works. `job_vm_still_there`: the job has ended and its old VM is still there. Send the resume again after a few minutes; if this lasts, an operator has to delete the VM. Copy out the files that are still needed before that, because the disk can go with the VM. |
+| `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. A job that stopped after a phase goes on with the next one; any other job is completed. Optional body: `{"notes": "…"}`. A job that was sent back to work with feedback answers `409` until it stops for its next review. Only when the VM could not be started for that, after all its attempts, does the approval go through, and the feedback is not worked on. |
+| `PUT /api/jobs/{id}/cancel` | Cancels the job. `409` with `job_editor_open` means that the editor (IDE) of a job on a VM is open: close it, then cancel the job again. If the VM is asleep, its disk is kept until you delete the job. `"cleanup_pending": true` in the answer means the job is cancelled and its workspace is still being released in the background; there is no need to cancel again. |
+| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace container, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. A job on a VM is deleted directly, together with its disk, also in `pending_review`. The server first checks whether such a delete can finish, and a refused one leaves the job as it was. `409` with `job_running` (an agent still works on the job) or `job_not_cancelled` (its VM still runs) means: cancel it first. `503` with `job_editor_open` means that the editor (IDE) of the job is open: close it, then delete the job again. An editor tab that has no connection any more holds neither a cancel nor a delete. `503` with `job_approval_pending` means that the approval of the job is still being written into its repository and its project: send the delete again in a minute. A delete waits for that at most ten minutes after the approval. `503` with `vm_in_use` means that its VM is just being made, that an agent still works in it, that the end of the job is still being processed, or that the server is still stopping, waking or repairing the VM: send the delete again in a minute. A job that waits while its VM falls asleep or wakes is cancelled by the first delete. A job in the shared pool that still waits for its first VM is cancelled by the first delete, which answers `503` with `job_cancelled_vm_not_given_up`: send the delete again in a minute. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. `503` with `job_git_unreachable` means that the Git server did not answer, or answered with an error of its own, so the job's repository could not be deleted. Nothing of the job was deleted: send the delete again in a moment. `409` with `job_git_needs_admin` means that the repository cannot be deleted until an administrator does something. Nothing of the job was deleted, and the log of the orchestrator names the reason. If Git refuses the login (`401` or `403`), correct `GITEA_ADMIN_USER` and `GITEA_ADMIN_PASSWORD`. If Git was taken out of the installation, set it up again with the same `GITEA_ADMIN_USER`; it may be empty, and it can be taken out again after the delete. If the repository belongs to another Git user, set `GITEA_ADMIN_USER` back to that one for the delete. If somebody changed the description or the name of the repository, or moved it to another owner (the log says `301` or `307` for these two), delete the repository in Git by hand. Then send the delete again. `503` with `job_volume_changed` means that the volume claim of the job was changed by hand: the message names it, and an administrator has to correct or delete that claim. When the job's VM does not answer, the server stops it from outside and deletes its disk. The job stays until the stop is proven, which takes at least six minutes. Until then a delete answers `503` with `vm_stop_unproven`, and the message says how many minutes are left, or that the VM's node could not be checked. The server goes on by itself when the job has ended; a delete after that removes the job. A job that only waits (`paused`, for example) goes one step further with each delete, and is cancelled once its VM is gone. If its disk was kept, it is cancelled only together with the delete of the disk. A job whose disk is being deleted cannot be resumed (`409` with `job_disk_being_deleted`): send the delete again. `409` with `job_disk_delete_needs_update` means that this version of the server cannot delete a disk that was kept when a VM of the job was stopped, also when the job runs on another VM since. `409` with `job_vm_delete_needs_update` means that it cannot finish the delete of the job's VM. The VM was recorded without a resource charge; or the job runs in the shared pool and `orchestrator.vmJobCancelRetention` is off; or its disk was deleted before; or the job ended before its first VM was made. (A cancelled job of the shared pool that only waited for free capacity, `vm.resourceAdmission`, can be deleted. A child job cannot, nor one with a prepared disk or with a repository that could not be created.) Delete the job again after an update of the server. `409` with `job_vm_not_made` means the same for a job that has not ended, and there is a way out: wait until the job has its VM, then cancel the job and delete it. `409` with `job_vm_creation_stopped` means that the creation of its VM stopped with an error: resume the job, and when its VM is there, cancel the job and delete it. The codes `job_vm_not_made_let_it_end` and `job_vm_creation_stopped_let_it_end` mean the same for a job of the shared pool that the server could not delete after a cancel: let the job run to its end instead, then delete it. That is so as long as `orchestrator.vmJobCancelRetention.enabled` is off, and never for a child job. An administrator can turn it on. `409` with `job_vm_delete_left_open` means that an earlier `DELETE /api/vms/{id}`, with the job's `id`, was not finished: send that again, then delete the job. If the VM does not answer, this version of the server cannot finish it: delete the job after an update of the server. `409` with `vm_recovery_paused` means that the recovery of the job's VM is paused and does not go on by itself: retry the recovery or, if the job has not ended, cancel the job, then delete it. A job whose VM could not be created can answer `503` with `vm_stop_unproven` too, shortly after the failure: send the delete again after about three minutes. `409` with `vm_stop_needs_help` means that waiting does not help: an operator has to start the VM once, or has to bring back the node it ran on or remove that node from the cluster, or has to copy files out of its disk and delete the VM. The message says which, and names the command. `409` with `vm_disk_unknown` means that a disk has the name of the job's disk, but the server has no record of it. The job is unchanged; the message names that disk, and an administrator has to look at it and delete it first. `503` with `vm_check_failed` means that the server could not check whether the VM and its disk are gone: send the delete again in a few minutes. What was said in the job's talks goes with it (see [What a delete removes](#what-a-delete-removes)). |
 
 `GET /api/jobs/{id}` and the job list also carry `workspace_lifecycle`, the
 state of the job's own workspace apart from the job's status. For a job on a
@@ -208,9 +210,21 @@ on, a container workspace reports `{"state": …, "since": …, "reason_code": �
 | `state` | Means |
 |---|---|
 | `releasing` | The workspace is being saved and its pod released. |
-| `suspended` | The workspace is asleep. A resume or a reply brings it back. |
-| `waking` | The workspace is starting again from its saved files. |
-| `wake_held` | Bringing it back failed several times and waits for a resume. `reason_code` is `restore_failed`, `workspace_start_failed` or `snapshot_store_unavailable`. |
+| `suspended` | The workspace is asleep. A resume or a reply brings it back. With the `reason_code` `last_pod_stopping` that was asked for, and it starts when its last pod has stopped. |
+| `waking` | The workspace is starting again from its saved files. With the `reason_code` `last_volume_busy` a resumed job waits until the volume of its last run is free or deleted. |
+| `wake_held` | Bringing it back failed several times, or its volume is not there, and it waits for a resume. `reason_code` is `restore_failed`, `workspace_start_failed`, `snapshot_store_unavailable`, `volume_missing` or `volume_replaced`. |
+
+With `volume_missing` the volume the job's files are on is gone. When a person
+resumes the job, it goes on from its Git repository, without the files that were
+never pushed. With `volume_replaced` another volume claim has the name of the
+job's own, as after a restore from a backup. The files may be in it, so an
+administrator should look before the job is deleted; a resume answers `409`.
+The same is said of a job in a VM whose disk was kept and is not there when its next
+VM is to be made: no VM is made on an empty disk. When a person resumes such a job,
+the answer also says whether a saved copy of its files is in the snapshot store. A
+job that was cancelled can need its old disk; its resume then
+answers `409` for good, and a new job is needed. With `volume_unchecked` the server
+can't check yet whether the disk is there, and asks again.
 
 The job keeps its own status in each of these states: a job in
 `pending_review` whose workspace is asleep is still in `pending_review`.
@@ -218,15 +232,17 @@ The job keeps its own status in each of these states: a job in
 A finished job reports `null` too, with one exception. When a job ends, SRW
 saves the files of its workspace and then deletes the workspace. If the files
 could not be saved, the workspace is kept and `workspace_lifecycle` says so
-until it is saved or deleted:
+until it is saved or deleted. For a job on a volume the volume is what is kept,
+its fields are the same, and the job can be resumed: it goes on with the files on
+the volume, and the `409` below does not apply:
 
 | Field | Means |
 |---|---|
 | `state` | `unsaved`. |
-| `since` | When saving it failed first. |
-| `reason_code` | Of the last try: `snapshot_failed`, `snapshot_store_unavailable` or `workspace_unreachable`. |
-| `next_retry_at` | When SRW tries to save it again, or `null` when no further try is planned. |
-| `kept_until` | When the workspace is deleted, saved or not ([`workspace.unsavedKeepDays`](../helm/README.md#a-finished-job-whose-files-could-not-be-saved), 7 days by default). `null` keeps it until the job is deleted. |
+| `since` | When saving it failed first; for a job on a volume, when the volume was kept. |
+| `reason_code` | Of the last try: `snapshot_failed`, `snapshot_store_unavailable` or `workspace_unreachable`. `volume_being_deleted`: somebody deleted the volume of the job before its files were saved. It is not kept then, and the files are lost. |
+| `next_retry_at` | When SRW tries to save it again. `null` when no further try is planned, and for a job on a volume while the snapshot store is down: SRW asks the store again every ten minutes. |
+| `kept_until` | When the workspace is deleted, saved or not ([`workspace.unsavedKeepDays`](../helm/README.md#a-finished-job-whose-files-could-not-be-saved), 7 days by default). `null` keeps it until the job is deleted; for a job on a volume it is always `null`. |
 
 The job's status does not change. While a failed or cancelled job is in this
 state, `POST /api/jobs/{id}/resume` answers `409` with
@@ -243,7 +259,8 @@ only once it answers again or its containers have ended.
 When a job fails or is cancelled, SRW saves the files of its workspace and
 deletes it. Until that is done, `POST /api/jobs/{id}/resume` answers `409` with
 `"code": "workspace_cleanup_in_progress"` and changes nothing: send the resume
-again a minute later. When the job's end was cut off, for example by a restart
+again a minute later. So it does while the volume of the job is being deleted
+because its files are saved. When the job's end was cut off, for example by a restart
 of the orchestrator, the background clean-up takes over about ten minutes
 later. If the answer stays the same for more than half an hour, an
 administrator has to check the workspace: one that runs but does not answer is
@@ -277,34 +294,56 @@ same in `srw describe job`.
 `GET /api/jobs/{id}` and the job list also say where the job's workspace last
 came from. `workspace_restored_from` is `"snapshot"` when the workspace was
 brought back from its saved files, and `"git"` when it was rebuilt from the
-job's Git repository; files that were never committed are missing then.
+job's Git repository; files that were never pushed are missing then. That is
+also said of a job in a VM whose disk was deleted when the job ended, or was lost.
 `workspace_restored_at` is the UTC time of that. Both are `null` for a job
 whose workspace was never brought back, or was kept as it was.
+`GET /api/jobs/{id}` also has `workspace_saved_copy`. It is `true` when the job
+ran in a VM and its files were saved before the old disk was deleted. That copy is
+in the snapshot store and was not put back. It goes with the job's snapshots when
+their period is over, and the field is `false` then.
 
 `snapshot_kept_until`, on the same two, is the UTC time until which the saved
-files of a finished job are kept, so that its IDE can open them: 90 days after
-the job ended (`s3.snapshotRetentionDays`). A failed or cancelled job counts
-from its last change, and files that could only be saved later count from
-then. It is `null` for a job that is not finished, whose files are kept
-whatever their age, and for a job without saved files.
+files of a finished job are kept, so that its IDE can open them: the period an
+admin set for ended jobs in the Cockpit after the job ended, or, without one,
+`s3.snapshotRetentionDays` (90 days). A failed or cancelled job counts from its
+last change, and files that could only be saved later count from then. It is
+`null` for a job that is not finished, for a job without saved files, while
+files of the job may still be saved (its volume, its workspace or its VM's disk
+is kept), and when the period is 0, which keeps them for ever.
 
 `GET /api/jobs/{id}/ide`, the status of a job's Web IDE, carries
 `"git_fallback": true` when the IDE was opened from the Git repository and
-not from the job's saved files. The field is absent otherwise. A personal
-access token needs `jobs:write` for this request.
+not from the job's saved files. The field is absent otherwise. When the volume
+the job's files are on is gone or was replaced, `status` is `failed` and `code`
+is `volume_missing` or `volume_replaced`. A personal access token needs
+`jobs:write` for this request.
 
 `GET /api/persistent/threads` and `GET /api/persistent/threads/{id}` return
 `container_lifecycle` for a session whose workspace is a container pod that
 idle release can put to sleep. It has the shape of `workspace_lifecycle`.
-`state` is `suspended` (asleep: the home folder is saved and the pod is gone; a
-message or an SSH connection wakes it), `waking` (the files are being brought
-back into a new pod) or `release_held` (putting the workspace to sleep failed
-several times). `since` is a UTC time or `null`; `reason_code` is
-`cluster_refused`, `release_failed`, `store_unreachable` (the release is held
-because the snapshot store cannot be reached), `start_timed_out` (the
-workspace's new pod did not become ready in time and is being replaced) or
-`null`; `idle_expires_at` and `next_retry_at` are always `null`. It is `null`
-for every other session; a VM session reports `workspace_lifecycle` instead.
+`state` is `suspended` (asleep: the home folder is saved, or stays on its
+volume, and the pod is gone; a message or an SSH connection wakes it), `waking`
+(the workspace is being started in a new pod with its files) or `release_held`
+(putting the workspace to sleep failed several times). `since` is a UTC time or
+`null`; `reason_code` is `cluster_refused`, `release_failed`,
+`store_unreachable` (the release is held because the snapshot store cannot be
+reached), `start_timed_out` (the workspace's new pod did not become ready in
+time and is being replaced), `volume_missing` (the volume the session's files
+are on is gone; the session can only be ended or deleted), `volume_replaced`
+(another volume claim has the name of the session's own, as after a restore from
+a backup; the files may be in it, so an administrator should look before the
+session is deleted) or `null`;
+`idle_expires_at` and `next_retry_at` are always `null`. It is `null` for every
+other session; a VM session reports `workspace_lifecycle` instead. There too
+`reason_code` is `volume_missing`, `volume_replaced` or `volume_unchecked` when the
+session's kept disk is gone, was replaced, or can't be checked yet.
+
+An ended VM session has `vm_files_not_saved` when the files in its VM are gone.
+Its value is `no_snapshot_store`: the disk went with the VM, and the installation
+has no snapshot store. The answer of the request that ended the session has the
+field too, with a `message`, if the session has ended by then. It is absent
+otherwise.
 
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.
@@ -326,6 +365,37 @@ These stay after a delete:
 - notes and memories the job wrote.
 
 A talk that has no job, such as a refused call, is deleted with its connector.
+
+### Read the result
+
+`GET /api/jobs/{id}/result` answers for a job that waits for review and for a
+finished one. The server looks every deliverable up in the job's repository at
+the commit the job ended on; it does not take the agent's word for it.
+
+| Field | Meaning |
+|---|---|
+| `job_status` | The job's status now. The answer is always the last result the agent handed in. It is current while the status is `pending_review`, `reviewing` or `completed`; with any other status the job has gone back to work, failed or been cancelled since. |
+| `verdict` | `state` is `ready`, `look` (needs a closer look) or `problem` (something is missing or failed, or the agent said that it could not do the task: `could_not_do`). `reasons` lists why, strongest first, as `{"code": …, "count": …}`. |
+| `summary`, `notes`, `outcome` | What the agent wrote, or `null`. |
+| `checks` | What the agent says it checked: `title`, `status` (`passed`, `failed`, `not_checked`), `detail`, and the `evidence_ids` of the files that show it. |
+| `deliverables` | Each named deliverable with its `status`: `found`, `empty`, `missing` or `not_checked`. For the last one `reason` says why: the file is in an attached repository (`in_repository`), it is a knowledge note or a pull request, or the job's repository could not be read (`storage_unavailable`). A `found` file over 25 MB has the reason `too_large`: it is there, but the content request answers `413`. A symbolic link does not count as a file. |
+| `evidence` | Screenshots, reports, recordings and other files that show the result. `origin` is `declared` when the agent listed the file and `collected` when it only left it in the workspace's `evidence/` folder. When the agent listed evidence, copies of a listed file and files unchanged since an earlier round are not collected. |
+| `review` | The reviewing agent's last word (`approved` or `returned`), the number of rounds and its open findings, or `null`. |
+| `citations` | How many citations the job has and how many are verified, or `null`. |
+
+The answer lists up to 200 deliverables and 40 checks. When there are more, the
+missing and empty files, the required ones and the failed checks are listed
+before the rest, and `verdict` counts every deliverable the job named.
+
+A job can hand in up to 40 evidence files: 8 MB for an image, 25 MB for any
+other file, 100 MB together. A file above a limit is listed as `unavailable`
+with the reason.
+
+`preview` says how a file can be shown, or is `null`. The server decides the
+type from the file's bytes. The content request sends every text, HTML
+included, as `text/plain`; a file without a preview is sent as an attachment.
+Values that look like secrets are removed from evidence text, and
+`X-Redacted-Count` says how many. A deliverable is sent unchanged.
 
 ## Network
 
@@ -1358,8 +1428,10 @@ The answer:
   waiting for you come first, then the most recently active.
 - Each unit has `kind` (`job`, `automation` or `session`), `id`, `title`,
   `state`, `detail`, `model`, `since` and `workspace` (`asleep`, `waking`,
-  `releasing`, `held` or `null`); an automation's is that of its running
-  job, or `null` when none runs. An automation adds `next_run_at`,
+  `releasing`, `held`, `volume_missing`, `volume_replaced` or `null`); an
+  automation's is that of its running job, or `null` when none runs. The two
+  volume words mean what they mean as a `reason_code` of
+  `container_lifecycle`. An automation adds `next_run_at`,
   `last_status` and `job_id`, its running job. An officer has
   `thread_id`, `state`, `detail`, `model`, `since`, `next_wake_at` and
   `can_open_session`. Named officers also have `name` and `worker_id`.

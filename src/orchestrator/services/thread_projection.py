@@ -35,12 +35,23 @@ from orchestrator.services.container_provisioner import (
 from orchestrator.services.job_projection import (
     public_snapshot_record,
     redact_nested_workspace_state,
+    shown_error,
 )
 from orchestrator.services.session_workspace_view import (
     projected_idle_release,
     session_container_lifecycle,
 )
+from orchestrator.services.session_vm_final_save import (
+    VM_END_KEY,
+    delete_goes_on,
+    vm_files_not_saved,
+)
+from orchestrator.services.vm_rootdisk_use import (
+    KEPT_DISK_NOT_THERE_KEY,
+    ROOTDISK_FOUND_KEY,
+)
 from shared.hidden_credentials import hide_transport_credentials
+from shared.pinned_vm_creation_retirement import REPLACED_VM_KEY
 from shared.session_retirement import (
     ACTIVE_CLAIM_KEY,
     CLAIM_LOSS_HOLD_KEY,
@@ -55,6 +66,7 @@ from shared.session_retirement import (
 )
 from shared.session_pending_memory import SESSION_PENDING_MEMORY_KEY
 from shared.tool_catalog import TOOL_REGISTRY
+from shared.workspace_disk import RESTORE_VOLUME_MISSING_KEY
 from shared.workspace_upgrade import (
     SEED_FROM_KEY,
     VM_UPGRADE_SEED_KEY,
@@ -128,6 +140,11 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
             md = {}
     if not isinstance(md, dict):
         md = {}
+    files_not_saved = vm_files_not_saved({**thread, "metadata": md})
+    if delete_goes_on({**thread, "metadata": md}):
+        # A person has deleted it while its End waited for its VM.
+        retirement_pending = retirement_permanent = True
+        retirement_disposition = "ended"
     thread = dict(thread)
     # The non-secret life identifier is already public on lifecycle events
     # and /connection. Expose it while starting/ended too so an owner can
@@ -150,6 +167,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
             redact_config_override(md["config_override"])
         )
     md.pop("_workspace_binding", None)
+    md.pop(VM_END_KEY, None)
     md.pop("_stateless_workspace_process_zero_observation", None)
     # The agent's pending memory set (append-only context injection WP4):
     # internal turn-to-turn state of up to 32 KiB, never an owner field.
@@ -162,7 +180,8 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # owner reads the projected ``workspace_upgrade`` instead. The count of refused
     # restore Pods carries the cluster's own words, and the count of restore
     # Pods given back after their start deadline names those Pods; both are
-    # for people reading the database. A creation's record names the Pod a wake replaces, its
+    # for people reading the database. The record of a missing volume names the
+    # released Pod. A creation's record names the Pod a wake replaces, its
     # reservation and its claim; the owner reads ``container_lifecycle``. The
     # Pod's address is for the server's own connections: the agent reads it
     # from its internal workspace route, which does not use this projection.
@@ -172,6 +191,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         SEED_FROM_KEY,
         WORKSPACE_RESTORE_REFUSALS_KEY,
         WORKSPACE_RESTORE_START_TIMEOUTS_KEY,
+        RESTORE_VOLUME_MISSING_KEY,
         WORKSPACE_RUNTIME_CREATION_KEY,
         WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
         WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
@@ -198,8 +218,15 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
             if key != "runtime_incarnation"
         }
     # C2's VM upgrade seed marker carries the same old binding in its source,
-    # and so does the copy a VM upgrade's abort restores (E4).
-    internal_vm_keys = (VM_UPGRADE_SEED_KEY, VM_UPGRADE_SOURCE_KEY)
+    # and so does the copy a VM upgrade's abort restores (E4). The record of
+    # the VM before is only there to be put back.
+    internal_vm_keys = (
+        VM_UPGRADE_SEED_KEY,
+        VM_UPGRADE_SOURCE_KEY,
+        REPLACED_VM_KEY,
+        ROOTDISK_FOUND_KEY,
+        KEPT_DISK_NOT_THERE_KEY,
+    )
     vm = md.get("vm")
     if isinstance(vm, dict) and any(key in vm for key in internal_vm_keys):
         md["vm"] = {
@@ -260,6 +287,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # A row from before managed repositories had credential-free URLs holds
     # the Git server's password in ``workspace_container.git_remote_url``.
     thread["metadata"] = strip_url_userinfo(md)
+    # The page of a subagent shows why it stopped.
+    if thread.get("subagent_error"):
+        thread["subagent_error"] = shown_error(thread["subagent_error"])
     # These are internal capabilities or immutable physical cleanup evidence,
     # not owner API fields.  Never let a broad SELECT * list/detail response
     # leak them.  Cockpit gets only the durable, non-secret lifecycle shape.
@@ -283,6 +313,8 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     thread["retirement_disposition"] = retirement_disposition
     thread["retirement_permanent"] = retirement_permanent
     thread["container_lifecycle"] = container_lifecycle
+    if files_not_saved:
+        thread["vm_files_not_saved"] = files_not_saved
     return thread
 
 

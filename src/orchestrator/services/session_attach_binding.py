@@ -83,6 +83,7 @@ from orchestrator.services.container_provisioner import (
 from orchestrator.services.managed_repository_authority import (
     ManagedRepositoryAuthorityError,
 )
+from orchestrator.services.model_availability import ModelUnavailable
 from orchestrator.services.session_runtime_admission import (
     same_thread_runtime_authority,
     thread_runtime_authority,
@@ -1038,13 +1039,23 @@ async def send_session_attach_locked(
         return False
     # What this attach delivers, for its run record row after the 200.
     record_facts = run_record_capture.StartFacts()
-    payload = await dependencies.assemble_session_attach_payload(
-        thread_id,
-        config_override=config_override,
-        config_name=config_name,
-        runtime_agent_id=agent_id,
-        run_record=record_facts,
-    )
+    try:
+        payload = await dependencies.assemble_session_attach_payload(
+            thread_id,
+            config_override=config_override,
+            config_name=config_name,
+            runtime_agent_id=agent_id,
+            run_record=record_facts,
+        )
+    except ModelUnavailable:
+        # Its text names the model; the caller shows it to the person.
+        raise
+    except Exception:
+        # As for the leases below: the reservation must be released.
+        logger.warning(
+            "Session attach: assembly failed for thread %s", thread_id, exc_info=True
+        )
+        payload = None
     if payload is not None:
         # Credential leases (connector drivers C2), under the datasource lock
         # the caller holds: a warm re-attach or a recycled pod receives the

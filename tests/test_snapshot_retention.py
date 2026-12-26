@@ -7,7 +7,12 @@ from datetime import datetime, timezone
 
 import pytest
 
-from orchestrator.services.snapshot_retention import snapshot_kept_until
+from orchestrator.services.snapshot_retention import (
+    SETTING_COLUMN,
+    ended_job_days,
+    snapshot_kept_until,
+    snapshot_retention_start,
+)
 
 ENDED = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
 TOUCHED = datetime(2026, 9, 3, 12, 0, tzinfo=timezone.utc)
@@ -52,15 +57,54 @@ def job(status="completed", *, snapshot=None, completed_at=ENDED, updated_at=TOU
         pytest.param(job(completed_at=None, updated_at=None), None, id="no-end"),
     ],
 )
-def test_the_date_counts_from_the_jobs_end(row, until, monkeypatch):
-    monkeypatch.delenv("SNAPSHOT_RETENTION_DAYS", raising=False)
+def test_the_date_counts_from_the_jobs_end(row, until):
+    assert snapshot_kept_until(row, 90) == until
+    as_text = {**row, "context": json.dumps(row["context"])}
+    assert snapshot_kept_until(as_text, 90) == until
 
-    assert snapshot_kept_until(row) == until
-    assert snapshot_kept_until({**row, "context": json.dumps(row["context"])}) == until
+
+def test_an_archive_that_is_written_right_now_stays():
+    assert snapshot_retention_start(job()) == ENDED
+    assert snapshot_retention_start(job(snapshot={"status": "capturing"})) is None
 
 
-def test_the_setting_moves_the_date(monkeypatch):
+@pytest.mark.parametrize(
+    "marker",
+    [
+        pytest.param({"vm": {"rootdisk": "kept"}}, id="vm-disk-kept"),
+        pytest.param({"final_save": {"state": "due"}}, id="volume-kept"),
+        pytest.param(
+            {
+                "workspace_container": {"_runtime_incarnation": "pod-a"},
+                "_unsaved_workspace": {"runtime_incarnation": "pod-a"},
+            },
+            id="workspace-kept",
+        ),
+    ],
+)
+def test_no_date_while_the_last_files_may_still_be_saved(marker):
+    row = job()
+    row["context"] |= marker
+
+    assert snapshot_kept_until(row, 90) is None
+
+
+def test_the_saved_setting_moves_the_date(monkeypatch):
     monkeypatch.setenv("SNAPSHOT_RETENTION_DAYS", "10")
-    assert snapshot_kept_until(job()) == "2026-09-11T12:00:00+00:00"
+
+    def until(setting):
+        row = {**job(), SETTING_COLUMN: setting}
+        return snapshot_kept_until(row, ended_job_days(row))
+
+    # Nobody saved a number: the chart's. An admin's counts before it.
+    assert until(None) == "2026-09-11T12:00:00+00:00"
+    assert until({"value": {"ended_session_days": 5}}) == "2026-09-11T12:00:00+00:00"
+    assert until({"value": {"ended_job_days": 20}}) == "2026-09-21T12:00:00+00:00"
+    assert until('{"value": {"ended_job_days": 20}}') == "2026-09-21T12:00:00+00:00"
+    # For ever, and in doubt too.
+    assert until({"value": {"ended_job_days": 0}}) is None
+    assert until({"value": {"ended_job_days": "soon"}}) is None
     monkeypatch.setenv("SNAPSHOT_RETENTION_DAYS", "ninety")
-    assert snapshot_kept_until(job()) is None
+    assert until(None) is None
+    # A row that was read without the setting shows no date.
+    assert ended_job_days(job()) == 0

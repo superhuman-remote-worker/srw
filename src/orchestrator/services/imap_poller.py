@@ -23,14 +23,22 @@ Environment variables:
 """
 
 import asyncio
+import contextlib
 import email as email_lib
+import hashlib
 import imaplib
 import logging
+import math
 import os
 import re
 import ssl
+import time
+from dataclasses import dataclass
 from email.header import decode_header
+from email.parser import BytesHeaderParser
 from typing import Any, Callable, Coroutine
+
+from fastapi import HTTPException
 
 from orchestrator.services.reply_parser import parse_reply
 
@@ -42,6 +50,29 @@ ReplyHandler = Callable[
     [str, str, str, str | None, str | None],
     Coroutine[Any, Any, str],
 ]
+
+# The pauses before a refused mail is offered again. A job refuses an answer
+# while it finishes or changes its state, which passes. After the last pause the
+# mail stays unread, for a person.
+REFUSED_RETRY_SECONDS = (60, 120, 240, 480, 960)
+
+# The tries are counted in memory, so a restart begins again, but not for a
+# refused mail that the server received longer ago than this.
+REFUSED_MAIL_MAX_AGE_SECONDS = 24 * 3600
+
+# A claim without a delivery: another leader may be routing the mail right now.
+UNKNOWN_OUTCOME_PAUSE_SECONDS = 120
+
+
+@dataclass(frozen=True)
+class _HeldMail:
+    """An unread mail that is left alone until ``look_again``."""
+
+    look_again: float
+    refusals: int = 0
+    # The (job, thread) whose later mails wait until this one was tried again.
+    thread: tuple[str, str] | None = None
+    outcome_unknown: bool = False
 
 
 class ImapPoller:
@@ -75,6 +106,7 @@ class ImapPoller:
         self._db: Any = None
         self._reply_handler: ReplyHandler | None = None
         self._available = False
+        self._held: dict[str, _HeldMail] = {}
 
     @property
     def is_available(self) -> bool:
@@ -139,15 +171,23 @@ class ImapPoller:
         if not raw_emails:
             return 0
 
+        # A mail that left the mailbox, or was read by a person, holds nothing.
+        unread = set()
+        for _, raw_email, _ in raw_emails:
+            # A mail without a key fails, and is reported, in the loop below.
+            with contextlib.suppress(Exception):
+                unread.add(self._mail_key(raw_email))
+        self._held = {key: held for key, held in self._held.items() if key in unread}
+
         # Process each email asynchronously
         processed = 0
         duplicates = 0
         mark_seen = []
         mark_unseen = []
 
-        for msg_num, raw_email in raw_emails:
+        for msg_num, raw_email, received in raw_emails:
             try:
-                result = await self._process_email(raw_email)
+                result = await self._process_email(raw_email, received)
                 if result == "routed":
                     mark_seen.append(msg_num)
                     processed += 1
@@ -201,10 +241,11 @@ class ImapPoller:
             conn.starttls(ssl_context=ctx)
             return conn
 
-    def _fetch_unseen(self) -> list[tuple[bytes, bytes]]:
+    def _fetch_unseen(self) -> list[tuple[bytes, bytes, float | None]]:
         """Synchronous IMAP fetch of unseen messages.
 
-        Returns list of (message_number, raw_email_bytes).
+        Returns list of (message_number, raw_email_bytes, received): the time
+        the server received the mail, or None when it does not say.
         """
         conn = None
         try:
@@ -222,13 +263,26 @@ class ImapPoller:
 
             for num in msg_nums:
                 try:
-                    status, msg_data = conn.fetch(num, "(BODY.PEEK[])")
-                    if status != "OK" or not msg_data[0]:
+                    status, msg_data = conn.fetch(num, "(INTERNALDATE BODY.PEEK[])")
+                    # The mail is the tuple. Lines beside it are plain bytes, and
+                    # the first may be news of another mail (a changed flag).
+                    mail = next((p for p in msg_data if isinstance(p, tuple)), None)
+                    if status != "OK" or mail is None:
+                        logger.warning(f"IMAP message {num} came without its text")
                         continue
-                    raw = msg_data[0][1]
+                    raw = mail[1]
                     if isinstance(raw, str):
                         raw = raw.encode("utf-8")
-                    results.append((num, raw))
+                    # The date stands before or after the body, as the server likes.
+                    around = b" ".join(
+                        part if isinstance(part, bytes) else part[0]
+                        for part in msg_data
+                        if part
+                    )
+                    received = imaplib.Internaldate2tuple(around)
+                    results.append(
+                        (num, raw, time.mktime(received) if received else None)
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to fetch IMAP message {num}: {e}")
 
@@ -273,16 +327,20 @@ class ImapPoller:
                 except Exception:
                     pass
 
-    async def _process_email(self, raw_email: bytes) -> str:
+    async def _process_email(self, raw_email: bytes, received: float | None) -> str:
         """Parse one email, extract reply, route to job/thread.
 
-        Returns ``"routed"``, ``"duplicate"``, or ``"skipped"``.
+        Returns ``"routed"`` or ``"duplicate"`` for a delivered mail, which is
+        then marked read, and ``"skipped"`` for any other: it stays unread.
         """
         msg = email_lib.message_from_bytes(raw_email)
+        mail_key = self._mail_key(raw_email)
+        held = self._held.get(mail_key)
+        if held and time.monotonic() < held.look_again:
+            return "skipped"
 
-        # Check email_message_id for dedup
-        email_msg_id = msg.get("Message-ID", "")
-        if email_msg_id and await self._db.message_exists_by_email_id(email_msg_id):
+        # Check for dedup: a delivered reply is in the message log
+        if await self._db.message_exists_by_email_id(mail_key):
             return "duplicate"
 
         # Parse + sub-address from recipient headers
@@ -319,7 +377,7 @@ class ImapPoller:
         if not job:
             logger.warning(
                 f"IMAP reply: no job found for short ID '{job_short_id}' "
-                f"(email {email_msg_id})"
+                f"(email {mail_key})"
             )
             return "skipped"
 
@@ -333,13 +391,35 @@ class ImapPoller:
         # Extract and clean the reply body
         body = self._extract_text_body(msg)
         if not body:
-            logger.warning(f"IMAP reply: empty body in email {email_msg_id}")
+            logger.warning(f"IMAP reply: empty body in email {mail_key}")
             return "skipped"
 
         cleaned_body = parse_reply(body)
         if not cleaned_body:
-            logger.warning(f"IMAP reply: body empty after stripping for {email_msg_id}")
+            logger.warning(f"IMAP reply: body empty after stripping for {mail_key}")
             cleaned_body = body.strip()
+
+        if (
+            held is None
+            and received is not None
+            and time.time() - received > REFUSED_MAIL_MAX_AGE_SECONDS
+            and await self._db.inbound_email_was_refused(mail_key)
+        ):
+            return self._hold(
+                mail_key,
+                job_id,
+                thread_id,
+                pause=None,
+                reason="was refused and is older than a day",
+            )
+
+        # A later mail may correct a refused one: keep their order.
+        thread = (job_id, thread_id)
+        if any(
+            other.thread == thread and key != mail_key
+            for key, other in self._held.items()
+        ):
+            return "skipped"
 
         # Atomically claim this email before routing. The early
         # message_exists_by_email_id() check above is a fast path; this
@@ -348,22 +428,99 @@ class ImapPoller:
         # could inject the same reply into the job twice. We claim only here,
         # once committed to routing, so non-routable ("skipped") emails are not
         # marked processed and stay eligible for a later retry.
-        if email_msg_id and not await self._db.claim_inbound_email(email_msg_id):
-            return "duplicate"
+        if not await self._db.claim_inbound_email(mail_key):
+            return await self._claimed_before(mail_key, held, job_id, thread_id)
 
         # Route via the reply handler
-        strategy = await self._reply_handler(
-            job_id,
-            thread_id,
-            cleaned_body,
-            sender,
-            email_msg_id,
-        )
+        try:
+            strategy = await self._reply_handler(
+                job_id,
+                thread_id,
+                cleaned_body,
+                sender,
+                mail_key,
+            )
+        except HTTPException as refusal:
+            # The reply funnel refuses before it writes anything, so the claim
+            # is given back. Any other error may follow a delivery: it keeps
+            # the claim, and the answer cannot reach the job twice.
+            await self._db.release_inbound_email(mail_key)
+            refusals = (held.refusals if held else 0) + 1
+            again = refusals <= len(REFUSED_RETRY_SECONDS)
+            return self._hold(
+                mail_key,
+                job_id,
+                thread_id,
+                pause=REFUSED_RETRY_SECONDS[refusals - 1] if again else None,
+                reason=f"refused {refusals}x, status {refusal.status_code}",
+                refusals=refusals,
+                thread=thread if again else None,
+            )
+        self._held.pop(mail_key, None)
         logger.info(
             f"IMAP reply routed: job={job_id[:8]}, thread={thread_id}, "
             f"sender={sender}, strategy={strategy}"
         )
         return "routed"
+
+    @staticmethod
+    def _mail_key(raw_email: bytes) -> str:
+        """The Message-ID, or a digest for a mail that has none."""
+        headers = BytesHeaderParser().parsebytes(raw_email)
+        # str: a header with raw 8-bit characters is an object, not a string.
+        message_id = str(headers.get("Message-ID", ""))
+        return message_id or f"sha256:{hashlib.sha256(raw_email).hexdigest()}"
+
+    async def _claimed_before(
+        self, mail_key: str, held: _HeldMail | None, job_id: str, thread_id: str
+    ) -> str:
+        """A mail whose claim is taken: delivered, or its outcome is unknown.
+
+        Routing was cut off (an error, a restart), or another leader is at it.
+        Never routed again, so it cannot arrive twice, and never marked read.
+        """
+        try:
+            if await self._db.message_exists_by_email_id(mail_key):
+                return "duplicate"
+        except Exception:
+            logger.debug("IMAP reply: delivery look-up failed", exc_info=True)
+        if held is None or not held.outcome_unknown:
+            pause, reason = UNKNOWN_OUTCOME_PAUSE_SECONDS, "has no known outcome yet"
+        else:
+            pause, reason = None, "may not have been delivered"
+        return self._hold(
+            mail_key,
+            job_id,
+            thread_id,
+            pause=pause,
+            reason=reason,
+            outcome_unknown=True,
+        )
+
+    def _hold(
+        self,
+        mail_key: str,
+        job_id: str,
+        thread_id: str,
+        *,
+        pause: float | None,
+        reason: str,
+        **state: Any,
+    ) -> str:
+        """Leave a mail unread for ``pause`` seconds; None: for good, with a warning."""
+        look_again = math.inf if pause is None else time.monotonic() + pause
+        self._held[mail_key] = _HeldMail(look_again, **state)
+        logger.log(
+            logging.WARNING if pause is None else logging.INFO,
+            "IMAP reply %s (job %s, thread %s); %s",
+            reason,
+            job_id[:8],
+            thread_id,
+            "it stays unread in the mailbox"
+            if pause is None
+            else f"next look in {pause:g}s",
+        )
+        return "skipped"
 
     async def _resolve_via_in_reply_to(
         self, msg: email_lib.message.Message

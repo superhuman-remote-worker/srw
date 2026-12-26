@@ -125,6 +125,7 @@ from agent.api.lease_context import LeaseLostError
 from agent.api.lease_context import current_lease as _current_lease_var
 from agent.api.pinned_write_fence import PROCESS_PINNED_WRITE_FENCE
 from shared import event_journal as _event_journal
+from shared.content_redaction import sanitize_text
 from shared.hidden_credentials import hide_transport_credentials
 from shared.pinned_session_identity import PINNED_SESSION_READY_IDENTITY_CONTRACT
 from shared.permission_modes import (
@@ -8998,9 +8999,13 @@ async def _loop_on_error(message: str, turn_id: Optional[int] = None) -> None:
       - ``role='error'`` row: the bubble survives reload. Excluded from the
         agent's own history restore (postgres_db.get_thread_messages) so it
         never enters the LLM context.
+
+    A provider's refusal can quote the key it refuses, so all three carry the
+    filtered text.
     """
     global _turn_event_open
     _turn_event_open = False
+    message = sanitize_text(message)
     terminal_turn_id = (
         int(turn_id)
         if turn_id is not None

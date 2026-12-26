@@ -44,6 +44,7 @@ from shared.workspace_disk import (
     WorkspaceTermination,
     WorkspaceVolumeGrowth,
     format_bytes,
+    volume_from_backing,
 )
 from shared.workspace_recovery import WorkspaceRecoveryCode
 from shared.tls_trust import TrustCaSource
@@ -60,6 +61,9 @@ from orchestrator.database.container_startup_stage import (
     scheduled_stage_deadlines,
 )
 from orchestrator.database.session_creation_candidates import SessionCreationCandidate
+from orchestrator.database.session_end_snapshot_hold import (
+    session_end_snapshot_generation,
+)
 from orchestrator.services.container_startup_config import (
     startup_stage_activation_enabled,
 )
@@ -93,6 +97,7 @@ from orchestrator.services.cloud_mount_sidecar import (
     recorded_plan_from_annotations,
 )
 from orchestrator.database.unsaved_workspace import (
+    UnsavedWorkspaces,
     SNAPSHOT_FAILED,
     SNAPSHOT_STORE_UNAVAILABLE,
     WORKSPACE_UNREACHABLE,
@@ -111,6 +116,7 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceNetworkUnavailable,
     WorkspaceOwner,
+    WorkspaceVolumeInUse,
     workspace_network_tier,
 )
 from orchestrator.services.workspace_startup_gate import (
@@ -125,13 +131,42 @@ from orchestrator.services.workspace_startup_gate import (
     network_gate_passed_at,
     startup_gate_from_env,
 )
+from orchestrator.services.snapshot_service import (
+    CaptureReport,
+    SnapshotStoreUnreachable,
+    _terminal_generation_name,
+    snapshot_store_unreachable,
+)
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.managed_repository_process_retirement import (
     retire_managed_repository_processes,
 )
 from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
+from orchestrator.services.job_final_save import (
+    claim_was_never_used,
+    drop_final_save,
+    final_save_begins,
+    final_save_from_context,
+    forget_final_save,
+    json_object,
+    last_pod_on_claim,
+    lock_job,
+    prove_and_record_final_save,
+    saved_archive_is_there,
+    volume_delete_allowed,
+    volume_waited_too_long,
+)
+from orchestrator.services.job_vm_final_save import store_is_configured
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
-from orchestrator.services.job_workspace_restore_record import arm_git_rebuild_notice
+from orchestrator.services.job_workspace_restore_record import (
+    VOLUME_REPLACED_MESSAGE,
+    accepted_volume_loss,
+    arm_git_rebuild_notice,
+    claim_restored_from,
+    drop_accepted_volume_loss,
+    end_wait_for_last_volume,
+    note_wait_for_last_volume,
+)
 from orchestrator.services.sandbox_workspace_settings import (
     SandboxImagePolicy,
     SandboxPodProfile,
@@ -229,8 +264,13 @@ if PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS < (
 STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER = "lifecycle.srw.dev/stateless-process-zero"
 _UNSPECIFIED_RESOURCE_BINDING = object()
 #: Keys a Job's new Pod from a `create` drops from the record it merges into:
-#: a restore marker and its time are left over from the retired runtime.
-_FRESH_JOB_WORKSPACE_LEFTOVER_KEYS = ("_snapshot_restore_required", "suspended_at")
+#: a restore marker and its time are left over from the retired runtime, and
+#: an error from an earlier try.
+_FRESH_JOB_WORKSPACE_LEFTOVER_KEYS = (
+    "_snapshot_restore_required",
+    "suspended_at",
+    "error",
+)
 # How long the start-up probe's ClusterIP is reused before it is read again.
 _STARTUP_GATE_ADDRESS_TTL_SECONDS = 300.0
 
@@ -245,6 +285,10 @@ class WorkspaceRuntimeAuthorityError(RuntimeError):
 
 class WorkspaceImagePullError(RuntimeError):
     """A custom workspace image could not be pulled within its budget."""
+
+
+class InstallationImagePullError(WorkspaceImagePullError):
+    """It is the installation's own workspace image: whoever needs it waits."""
 
 
 class WorkspaceContainerExitedError(RuntimeError):
@@ -391,6 +435,19 @@ _SHARED_RESOURCE_REFUSED = SharedResourceDeletionOutcome("refused")
 # Owner decision; k3d: claim gone < 1 s after its delete.
 _TERMINAL_PVC_ABSENCE_WAIT_SECONDS: float = 10.0
 _TERMINAL_PVC_ABSENCE_POLL_SECONDS: float = 0.5
+# The Pod that saves the volume of an ended job. It has this label, whose value
+# is the job's id, and not the ``srw/job-id`` of the job's own workspace.
+JOB_SAVE_POD_LABEL = "srw/save-for-job"
+# It reads files and packs them; it runs nothing of the job.
+_SAVE_POD_RESOURCES = {
+    "cpu": "250m",
+    "memory": "512Mi",
+    "cpu_limit": "2",
+    "memory_limit": "2Gi",
+}
+_SAVE_POD_GRACE_SECONDS = 10
+_SAVE_POD_ABSENCE_WAIT_SECONDS: float = 60.0
+_SAVE_POD_POLL_SECONDS: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -421,11 +478,22 @@ _WORKSPACE_CLEANUP_RETRYABLE = WorkspaceCleanupOutcome("retryable")
 
 @dataclass(frozen=True)
 class WorkspacePodObservation:
-    """One read of a workspace owner's Pod by name; grants no authority."""
+    """One read of a workspace owner's Pod by name; grants no authority.
+
+    ``stopped``: the cluster reports the Pod as finished and none of its
+    containers runs. Its emptyDir is gone then, the object may still be there.
+    ``still_stopping``: it is being deleted, and nothing shows yet that all
+    its containers have ended. ``node`` is where it runs, ``created_at`` when
+    the cluster made it.
+    """
 
     runtime_incarnation: str
     phase: str | None
     terminating: bool
+    stopped: bool = False
+    still_stopping: bool = False
+    node: str | None = None
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -462,6 +530,10 @@ class WorkspaceTeardownIdentity:
     Pod, PVC, or Service with the same name after a finalizer crash.  S36 keeps
     this fixed-cardinality record in the completion effect intent and every
     destructive call later carries the corresponding UID precondition.
+
+    ``pvc_made_by`` is no identity: the creation the volume claim says it was
+    made by, for ``job_workspace_claim_is_foreign``. Neither is ``pvc_on_pod``:
+    the Pod was there and mounts the claim, which was not only found by name.
     """
 
     pod_uid: str | None
@@ -471,6 +543,8 @@ class WorkspaceTeardownIdentity:
     pod_ip: str | None = None
     ssh_host_key_fingerprint: str | None = None
     ssh_port: int = 30022
+    pvc_made_by: str | None = field(default=None, compare=False)
+    pvc_on_pod: bool = field(default=False, compare=False)
 
 
 def _canonical_runtime_uuid(value: Any, *, label: str) -> str:
@@ -1056,6 +1130,11 @@ def _env_flag(name: str, default: bool) -> bool:
     return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _job_save_pod_name(owner: WorkspaceOwner) -> str:
+    """The Pod that saves the volume of the ended job ``owner``."""
+    return f"workspace-save-{owner.id[:12]}"
+
+
 def _pvc_name_for(owner: WorkspaceOwner) -> str:
     """Deterministic PVC name for an owner's workspace volume.
 
@@ -1243,6 +1322,12 @@ class ContainerProvisioner:
         self._workspace_cleanup_reconciliation_enabled: bool = _env_flag(
             "WORKSPACE_CLEANUP_RECONCILIATION_ENABLED", False
         )
+        # Where the clean-up's next look at the held Session Ends starts.
+        self._held_session_end_page: int = 0
+        # Stopped Pods that wait for an answer of the snapshot store: named once.
+        self._stopped_pods_without_an_answer: set[str] = set()
+        # The store did not answer in this pass of the clean-up.
+        self._store_is_silent: bool = False
         # rclone-backed cloud workspaces are the default container path. They
         # need FUSE inside the workspace pod because the agent shell runs there.
         self._fuse_enabled: bool = _env_flag("WORKSPACE_FUSE_ENABLED", True)
@@ -1995,14 +2080,31 @@ class ContainerProvisioner:
         )
         if not callable(read_intent):
             return None
-        return _saved_volume_of_cleanup(
-            await read_intent(
-                owner.id,
-                owner_kind="job",
-                scope="workspace_container",
-                runtime_incarnation=str(runtime),
-            )
+        intent = await read_intent(
+            owner.id,
+            owner_kind="job",
+            scope="workspace_container",
+            runtime_incarnation=str(runtime),
         )
+        volume = _saved_volume_of_cleanup(intent)
+        if (
+            volume is None
+            and not self._pvc_enabled
+            and isinstance(intent, Mapping)
+            and intent.get("result_kind") == "settled"
+            and intent.get("pvc_uid") is not None
+        ):
+            # The job ended, and its claim was kept because its files are not
+            # saved: the job goes on with them, whatever the setting says now.
+            state, _ = await self.read_volume_claim(
+                owner, pvc_uid=str(intent["pvc_uid"])
+            )
+            if state == "unknown":
+                raise WorkspaceRuntimeAuthorityError(
+                    "the job's kept volume claim could not be read"
+                )
+            return True if state == "present" else None
+        return volume
 
     async def _ide_creation_plan(
         self,
@@ -2409,6 +2511,7 @@ class ContainerProvisioner:
             return False
         await self._session_observation_checkpoint(owner, stateless_creation_generation)
         if owner.kind == "job" and operation_kind == "create":
+            await self._wait_for_the_save_of(owner)
             current = await self.get_current_workspace_creation_result(
                 owner, operation_kind="create"
             )
@@ -3933,12 +4036,21 @@ class ContainerProvisioner:
             return False
 
         expected_retained_pvc_uid = None
+        claim_must_be_new = False
         if owner.kind == "job":
             previous = await self._db.get_job(owner.id)
             previous_context = (previous or {}).get("context") or {}
             if isinstance(previous_context, str):
                 previous_context = json.loads(previous_context)
             previous_workspace = previous_context.get("workspace_container") or {}
+            if final_save_from_context(
+                previous_context
+            ) is not None and not await self._remove_job_save_pod_guarded(owner):
+                # The Pod that saves the volume is on it: a resumed job goes first.
+                return False
+            if previous_workspace.get("error") is not None:
+                # It says why an earlier try failed, not why this one does.
+                await self._set_context(owner, {}, remove_keys=("error",))
             if "recovery_cleanup" in previous_workspace:
                 retained = await self._db.get_workspace_recovery_storage(owner.id)
                 # A runtime with a claim gets it back exactly; one that never
@@ -3958,6 +4070,33 @@ class ContainerProvisioner:
                     return False
                 if retained["pvc_uid"] is not None:
                     expected_retained_pvc_uid = str(retained["pvc_uid"])
+            if _creation_reservation.get("operation_kind") == "restore":
+                # The files of a job that slept on a volume are only there: its
+                # restore takes back exactly that claim, or makes no Pod. Only
+                # a person's Resume accepts the loss of that claim, and then a
+                # new one is made only while no other claim has the name.
+                saved_claim = await claim_restored_from(
+                    self._db, job_id=owner.id, creation=_creation_reservation
+                )
+                if saved_claim is not None:
+                    if expected_retained_pvc_uid not in {None, saved_claim}:
+                        return False
+                    accepted = saved_claim == accepted_volume_loss(previous_context)
+                    # Asked before the first write, so that a claim which is
+                    # gone leaves a reservation that is given back at once.
+                    claim_state, claim_there = await self.read_volume_claim(
+                        owner, pvc_uid=saved_claim
+                    )
+                    if claim_state == "present" and (
+                        accepted or claim_there == saved_claim
+                    ):
+                        expected_retained_pvc_uid = claim_there
+                    elif accepted and claim_state == "gone":
+                        claim_must_be_new = True
+                    else:
+                        return False
+            elif accepted_volume_loss(previous_context) is not None:
+                await drop_accepted_volume_loss(self._db, job_id=owner.id)
             # Re-entry after publishing B retains its captured volume authority
             # in the exact reservation, even after A's receipt moved to history.
             captured_pvc = _creation_reservation.get("pvc_uid")
@@ -4151,6 +4290,16 @@ class ContainerProvisioner:
                 )
                 if not pvc_status:
                     return False
+                if pvc_status == "reused" and claim_must_be_new:
+                    # The new claim of a job that goes on without its own was
+                    # to be made; another one got the name first.
+                    logger.warning(
+                        "The restore of job %s does not take volume claim %s: "
+                        "it did not make it",
+                        owner.id,
+                        pvc_name,
+                    )
+                    return False
                 if pvc_status == "created" and _recreated_volume is True:
                     logger.warning(
                         "The volume claim %s of %s %s was gone when its "
@@ -4193,6 +4342,26 @@ class ContainerProvisioner:
                     expected_retained_pvc_uid is not None
                     and reservation_pvc_uid != expected_retained_pvc_uid
                 ):
+                    return False
+                if (
+                    owner.kind == "job"
+                    and pvc_status == "reused"
+                    and expected_retained_pvc_uid is None
+                    and await self._claim_is_foreign(owner, reservation_claim)
+                ):
+                    # Taken by its name only. Recorded, it would count as the
+                    # job's own, and go with the job's next end.
+                    logger.warning(
+                        "The workspace of job %s is not made on volume claim "
+                        "%s: it is not the one this job used. After a restore "
+                        "from a backup the job's files may be in it.",
+                        owner.id,
+                        pvc_name,
+                    )
+                    if _creation_reservation.get("operation_kind") == "create":
+                        await self._set_context(
+                            owner, {"error": VOLUME_REPLACED_MESSAGE}
+                        )
                     return False
                 if not await self._record_workspace_creation_resource(
                     owner=owner,
@@ -6421,6 +6590,10 @@ class ContainerProvisioner:
         :meth:`finalize_stateless_workspace_recreation_deletion` and restores.
         None otherwise, without any effect: an asleep (``suspended``) Session
         is refused by the creation context and stays asleep.
+
+        A Session on a volume is armed only while its claim is there. A
+        missing claim is recorded and logged once
+        (:meth:`restore_volume_is_present`).
         """
 
         if owner.kind != "session" or not self._k8s_available or self._db is None:
@@ -6447,8 +6620,250 @@ class ContainerProvisioner:
             dict,
         ):
             return None
+        if not await self.restore_volume_is_present(
+            owner, expected_runtime_incarnation
+        ):
+            return None
         return await self._arm_stateless_creation(
             owner, expected_runtime_incarnation, "restore"
+        )
+
+    async def restore_volume_is_present(
+        self, owner: WorkspaceOwner, released_uid: str
+    ) -> bool:
+        """The claim the restored Session is bound to is there, or it needs none.
+
+        Asked before a restore is armed, and again by each pass that would
+        create its Pod. A missing claim is recorded on the woken Session's
+        record and logged, once for the released Pod; End and Delete need no
+        restore then. Another claim under that name is logged by itself: after
+        a restore from a backup it holds the files, and Delete is refused
+        while it is there. An API that does not answer is not a missing claim:
+        nothing is written, and a later pass asks again.
+        """
+
+        metadata = thread_metadata_object(await self._db.get_thread(owner.id))
+        binding = metadata.get("_workspace_binding")
+        volume = volume_from_backing(
+            binding.get("backing_id") if isinstance(binding, dict) else None
+        )
+        if volume is None:
+            return True
+        namespace, pvc_uid = volume
+        state, other_claim = await self.read_saved_volume(
+            owner, pvc_uid=pvc_uid, namespace=namespace
+        )
+        if state == "missing":
+            if not await self._db.record_stateless_restore_volume_missing(
+                owner.id, replaces_uid=released_uid, other_claim_uid=other_claim
+            ):
+                return False
+            if other_claim is not None:
+                logger.warning(
+                    "Session %s cannot wake on claim %s (UID %s): a claim with "
+                    "this name but another UID (%s) is there; after a restore "
+                    "from a backup the files may be in it: copy them out before "
+                    "that claim is deleted. Until then the Session cannot be "
+                    "deleted.",
+                    owner.id,
+                    _pvc_name_for(owner),
+                    pvc_uid,
+                    other_claim,
+                )
+            else:
+                logger.warning(
+                    "Session %s cannot wake: its volume is gone (claim %s, UID %s). "
+                    "End or delete the Session; if that claim comes back, the "
+                    "next wake uses it.",
+                    owner.id,
+                    _pvc_name_for(owner),
+                    pvc_uid,
+                )
+        elif state == "unknown":
+            logger.info(
+                "The volume of Session %s could not be checked (claim %s); its "
+                "wake waits for the next try",
+                owner.id,
+                _pvc_name_for(owner),
+            )
+        return state == "present"
+
+    async def saved_volume_state(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        pvc_uid: str | None,
+        namespace: str | None = None,
+    ) -> Literal["present", "missing", "unknown"]:
+        """Whether the claim ``pvc_uid`` that keeps the owner's files is there.
+
+        One read of the owner's claim; it writes nothing. ``missing``: there
+        is no such claim, it has another UID, or it is being deleted.
+        ``present``: it has that UID and is the owner's, unchanged.
+        ``unknown``: anything else, also an API that does not answer.
+
+        ``pvc_uid=None`` takes the owner's claim whatever its UID, as after a
+        restore from a backup: only for a workspace that starts on its claim
+        with nothing to prove. ``namespace`` is the one the claim was bound
+        in; a claim of another namespace than this one's is ``unknown``.
+        """
+
+        state, _ = await self.read_saved_volume(
+            owner, pvc_uid=pvc_uid, namespace=namespace
+        )
+        return state
+
+    async def read_saved_volume(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        pvc_uid: str | None,
+        namespace: str | None = None,
+    ) -> tuple[Literal["present", "missing", "unknown"], str | None]:
+        """:meth:`saved_volume_state`, and the UID of the claim that has the
+        owner's name instead of the missing ``pvc_uid``, or None."""
+
+        state, observed = await self.read_volume_claim(
+            owner, pvc_uid=pvc_uid, namespace=namespace
+        )
+        if state in ("present", "unknown"):
+            return state, None
+        return "missing", observed if state == "replaced" else None
+
+    async def read_volume_claim(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        pvc_uid: str | None,
+        namespace: str | None = None,
+    ) -> tuple[
+        Literal["present", "gone", "deleting", "replaced", "unknown"], str | None
+    ]:
+        """What is there under the name of the owner's claim ``pvc_uid``, and
+        its UID (None when that was not read).
+
+        One read; it writes nothing. ``gone``: no claim has the name.
+        ``replaced``: another claim has it. ``deleting``: it is that claim,
+        and it is being deleted. ``present`` and ``unknown``, ``pvc_uid=None``
+        and ``namespace`` are as in :meth:`saved_volume_state`. The new claim
+        of a job that goes on without ``pvc_uid`` is ``present``, or
+        ``deleting``, too: the job's own creation made it.
+        """
+
+        if not self._k8s_available or namespace not in (None, self._namespace):
+            return "unknown", None
+        pvc_name = _pvc_name_for(owner)
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=pvc_name,
+                namespace=self._namespace,
+            )
+            observed = str(claim.metadata.uid or "")
+            if (
+                observed
+                and pvc_uid not in (None, observed)
+                # Only a job makes a new claim in the place of a lost one, and
+                # its records name it. A Session wakes on exactly its claim.
+                and (
+                    owner.kind == "session"
+                    or await self._claim_is_foreign(owner, claim)
+                )
+            ):
+                return "replaced", observed
+            if observed and claim.metadata.deletion_timestamp is not None:
+                return "deleting", observed
+            self._require_stateless_pvc_identity(
+                claim, owner=owner, pvc_name=pvc_name, allow_any_storage_class=True
+            )
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            if status == 404:
+                return "gone", None
+            logger.info(
+                "Claim %s of %s %s could not be checked: %s (status %s)",
+                pvc_name,
+                owner.kind,
+                owner.id,
+                type(exc).__name__,
+                status,
+            )
+            return "unknown", None
+        return "present", observed
+
+    async def _claim_is_foreign(self, owner: WorkspaceOwner, claim: Any) -> bool:
+        """Whether a volume claim that has the owner's name is another one than
+        the owner's: the records of its workspace name others only."""
+        kind = "thread" if owner.kind == "session" else "job"
+        check = getattr(type(self._db), f"{kind}_workspace_claim_is_foreign", None)
+        if not callable(check):
+            return owner.kind == "job"
+        annotations = getattr(claim.metadata, "annotations", None) or {}
+        return await check(
+            self._db,
+            owner.id,
+            pvc_uid=str(claim.metadata.uid),
+            made_by=annotations.get(WORKSPACE_CREATION_RESERVATION_ANNOTATION),
+        )
+
+    async def another_claim(self, owner: WorkspaceOwner) -> str | None:
+        """The UID of the claim that has the owner's name but is not its own,
+        as after a restore from a backup. None without one, and when the
+        cluster does not say."""
+
+        if not self._k8s_available:
+            return None
+        try:
+            claim_uid, foreign = await self._claim_by_name(owner)
+        except Exception as error:
+            logger.info(
+                "The claim of %s %s could not be read: %s",
+                owner.kind,
+                owner.id,
+                type(error).__name__,
+            )
+            return None
+        return claim_uid if foreign else None
+
+    async def _claim_by_name(self, owner: WorkspaceOwner) -> tuple[str | None, bool]:
+        """The UID of the volume claim that has the owner's name, and whether
+        it is another one than the owner's (:meth:`_claim_is_foreign`). It is
+        the owner's as well when no record names the claim of the owner's Pod,
+        and that Pod is there and mounts it. Raises when the cluster does not
+        say."""
+
+        name = _pvc_name_for(owner)
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=name,
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                raise
+            return None, False
+        claim_uid = str(claim.metadata.uid)
+        if not await self._claim_is_foreign(owner, claim):
+            return claim_uid, False
+        try:
+            pod = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                raise
+            return claim_uid, True
+        pod_uid = self._require_workspace_pod_owner(
+            pod, owner=owner, allow_owner_unlabeled=False, allow_terminating=True
+        )
+        kind = "thread" if owner.kind == "session" else "job"
+        read_claim = getattr(self._db, f"get_{kind}_workspace_claim")
+        return claim_uid, (
+            self._workspace_pvc_name_from_pod(pod, owner=owner) != name
+            or await read_claim(owner.id, runtime_incarnation=pod_uid) is not None
         )
 
     async def _arm_stateless_creation(
@@ -8799,6 +9214,31 @@ class ContainerProvisioner:
                     )
                 return claimed
             self._refused_cleanup_captures.pop(owner, None)
+        kind = "thread" if owner.kind == "session" else "job"
+        read_claim = getattr(type(self._db), f"get_{kind}_workspace_claim", None)
+        if callable(read_claim):
+            # The capture reads the claim by its name. What the job or Session
+            # sleeps on, or what its end deletes, is the claim this Pod was
+            # made on. When no record names that one, the Pod itself does
+            # while it is there.
+            recorded_claim = await read_claim(
+                self._db, owner.id, runtime_incarnation=runtime
+            )
+            is_foreign = getattr(self._db, f"{kind}_workspace_claim_is_foreign")
+            named_by_pod = recorded_claim is None and identity.pvc_on_pod
+            if (
+                recorded_claim != identity.pvc_uid
+                and not named_by_pod
+                and (
+                    identity.pvc_uid is None
+                    or await is_foreign(
+                        owner.id,
+                        pvc_uid=identity.pvc_uid,
+                        made_by=identity.pvc_made_by,
+                    )
+                )
+            ):
+                identity = replace(identity, pvc_uid=recorded_claim)
         if owner.kind == "session":
             read_initial = getattr(
                 type(self._db), "get_stateless_initial_creation_retirement", None
@@ -8901,12 +9341,10 @@ class ContainerProvisioner:
                 pvc_name=_pvc_name_for(owner),
                 allow_any_storage_class=True,
             )
-            self._require_workspace_creation_reservation_annotation(
-                pvc,
-                reservation_id=retained["reservation_id"],
-            )
         except WorkspaceRuntimeAuthorityError:
             return False
+        # The annotation names the start that made it, which may be an earlier
+        # one that was given up as well.
         return observed == retained["pvc_uid"]
 
     async def capture_initial_stateless_creation_retirement(
@@ -9142,6 +9580,9 @@ class ContainerProvisioner:
                 if getattr(error, "status", None) != 404:
                     return False
                 pvc = None
+            if pvc is not None and await self._claim_is_foreign(owner, pvc):
+                self._log_other_claim_left(owner)
+                pvc = None
             if pvc is not None:
                 try:
                     pvc_uid = self._require_stateless_pvc_identity(
@@ -9150,10 +9591,10 @@ class ContainerProvisioner:
                         pvc_name=pvc_name,
                         allow_any_storage_class=True,
                     )
-                    # A Resumed Session's PVC came from an earlier creation,
-                    # whose name its annotation carries; both creations
-                    # recorded its UID.
-                    if "retained" not in unpublished:
+                    # The annotation names the creation that made the PVC. One
+                    # that this creation only went on with, as after a Resume,
+                    # has another name there: its recorded UID says it is it.
+                    if storage["pvc_uid"] is None:
                         self._require_workspace_creation_reservation_annotation(
                             pvc, reservation_id=reservation_id
                         )
@@ -9254,9 +9695,9 @@ class ContainerProvisioner:
                     != source["pvc_uid"]
                 ):
                     return None
-                self._require_workspace_creation_reservation_annotation(
-                    pvc, reservation_id=source["predecessor_reservation_id"]
-                )
+                # Its annotation names the creation that made it, which is not
+                # G1 once the Session was resumed before. The UID, recorded at
+                # G1, at its cleanup and at G2, says that it is the Session's.
             except Exception:
                 return None
             if (
@@ -9325,9 +9766,6 @@ class ContainerProvisioner:
                 != retained["pvc_uid"]
             ):
                 return False
-            self._require_workspace_creation_reservation_annotation(
-                pvc, reservation_id=retained["predecessor_reservation_id"]
-            )
         except Exception:
             return False
         return (
@@ -9822,6 +10260,20 @@ class ContainerProvisioner:
             return getattr(error, "status", None) == 404
         return False
 
+    @staticmethod
+    def _log_other_claim_left(owner: WorkspaceOwner) -> None:
+        """The owner's own claim is gone, and another one has its name."""
+        logger.warning(
+            "The clean-up of %s %s leaves volume claim %s: it is not the one "
+            "this %s used. After a restore from a backup the %s's files may "
+            "be in it; delete it by hand when nobody needs them.",
+            owner.kind,
+            owner.id,
+            _pvc_name_for(owner),
+            owner.kind,
+            owner.kind,
+        )
+
     async def _earlier_runtime_claim_is_absent(self, owner: WorkspaceOwner) -> bool:
         """Whether no claim with the workspace's name is left, for a terminal
         reclaim whose Pod ran without one.
@@ -9831,7 +10283,8 @@ class ContainerProvisioner:
         claim is deleted here, by its UID, only when a settled ``preserve``
         intent of an earlier Pod of this workspace recorded it
         (``get_preserved_workspace_pvc_uids``); any other claim is kept, and
-        the reclaim stays retryable.
+        the reclaim stays retryable. A claim that is not the owner's, by its
+        records, stays as well, but the reclaim goes on.
         """
 
         name = _pvc_name_for(owner)
@@ -9843,6 +10296,9 @@ class ContainerProvisioner:
             )
         except Exception as error:
             return getattr(error, "status", None) == 404
+        if await self._claim_is_foreign(owner, claim):
+            self._log_other_claim_left(owner)
+            return True
         try:
             uid: str | None = self._require_stateless_pvc_identity(
                 claim,
@@ -9876,6 +10332,14 @@ class ContainerProvisioner:
                 observed_uid,
             )
             return False
+        if (
+            owner.kind == "job"
+            and uid is not None
+            and uid not in recorded
+            and await last_pod_on_claim(self._db, job_id=owner.id, pvc_uid=uid)
+        ):
+            # Kept by an earlier end of the job, for its save.
+            recorded = recorded | {uid}
         if uid is None or uid not in recorded:
             logger.warning(
                 "The workspace of %s %s is not removed yet: a volume claim %s "
@@ -9887,6 +10351,9 @@ class ContainerProvisioner:
                 observed_uid,
             )
             return False
+        decision = await self._job_volume_decision(owner, pvc_uid=uid)
+        if decision != "delete":
+            return decision == "keep"
         outcome = await self._delete_pvc_outcome(
             name,
             expected_owner=owner,
@@ -9895,6 +10362,8 @@ class ContainerProvisioner:
         )
         if not outcome.captured_absent:
             return False
+        if owner.kind == "job":
+            await drop_final_save(self._db, job_id=owner.id, pvc_uid=uid)
         logger.warning(
             "Deleted the volume claim %s (UID %s) of %s %s with its workspace: "
             "an earlier Pod of this workspace used it, and the last Pod ran "
@@ -9905,6 +10374,555 @@ class ContainerProvisioner:
             owner.id,
         )
         return True
+
+    async def _job_volume_decision(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        pvc_uid: str,
+        runtime_incarnation: str | None = None,
+    ) -> Literal["delete", "keep", "retry"]:
+        """Whether a clean-up may delete the volume claim of an ended job.
+
+        ``delete`` says only that no file on it is missing in the store, or
+        that there is no such claim; the delete itself still checks the claim.
+        Without ``runtime_incarnation`` it is about the last Pod that the
+        job's records name with the claim. The claim of a session is not
+        asked about here.
+        """
+
+        if owner.kind != "job" or self._db is None:
+            return "delete"
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=_pvc_name_for(owner),
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            return "delete" if getattr(error, "status", None) == 404 else "retry"
+        metadata = claim.metadata
+        if str(metadata.uid) != pvc_uid or metadata.deletion_timestamp is not None:
+            return "delete"
+        annotations = getattr(metadata, "annotations", None) or {}
+        if await claim_was_never_used(
+            self._db,
+            job_id=owner.id,
+            pvc_uid=pvc_uid,
+            made_by=annotations.get(WORKSPACE_CREATION_RESERVATION_ANNOTATION),
+        ):
+            return "delete"
+        decision = await volume_delete_allowed(
+            self._db,
+            job_id=owner.id,
+            pvc_uid=pvc_uid,
+            runtime_incarnation=runtime_incarnation
+            or await last_pod_on_claim(self._db, job_id=owner.id, pvc_uid=pvc_uid),
+            store_configured=store_is_configured(self._snapshot_service),
+        )
+        if decision == "saved":
+            decision = (
+                "delete"
+                if await saved_archive_is_there(
+                    self._db, self._snapshot_service, job_id=owner.id
+                )
+                else "keep"
+            )
+        if decision == "keep":
+            logger.info(
+                "Volume claim %s (UID %s) of ended job %s stays until its files "
+                "are saved",
+                _pvc_name_for(owner),
+                pvc_uid,
+                owner.id,
+            )
+        return decision
+
+    async def note_unsaved_job_volume(self, owner: WorkspaceOwner, claim: Any) -> bool:
+        """For the sweep that finds the volume claim of an ended job without a
+        record about its save: its save is ``due`` from now on.
+
+        False, and nothing is written, while a Pod, a clean-up or a creation
+        of the job's workspace is there, and for a claim that is another
+        one's, was never used, or has no store to be saved to.
+        """
+
+        if (
+            owner.kind != "job"
+            or self._db is None
+            or not store_is_configured(self._snapshot_service)
+            or await self._claim_is_foreign(owner, claim)
+        ):
+            return False
+        async with self._workspace_mutation_guard(
+            owner, scope="workspace_container", wait=False
+        ) as owned:
+            if not owned:
+                return False
+            async with self._db.acquire() as conn:
+                if not await self._job_workspace_is_quiet(conn, owner):
+                    return False
+            return (
+                await self._job_volume_decision(owner, pvc_uid=str(claim.metadata.uid))
+                == "keep"
+            )
+
+    async def reclaim_kept_job_volume(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        without_save: bool = False,
+        only_ended: bool = False,
+    ) -> bool:
+        """Delete the volume claim that the end of a job kept, once it may go.
+
+        True: no claim of the job is left, and neither is the record about it.
+        The claim goes when the save on record is of exactly this claim and
+        the store still has it, or with ``without_save``: a person deletes the
+        job for good, and its files with it. ``only_ended`` with it: the volume
+        has waited too long, and a job that went on meanwhile keeps it. False,
+        and nothing is done, for a claim that may not go, and while a Pod, a
+        clean-up or a creation of the job's workspace is there: the running
+        clean-up deletes the claim itself. Raises for a claim that was changed
+        by hand: it stays.
+        """
+
+        if owner.kind != "job":
+            return False
+        if self._db is None:
+            logger.warning(
+                "Nobody can tell whether a volume of job %s was kept: the "
+                "container provisioner was not connected at the start",
+                owner.id,
+            )
+            return False
+        if not self._k8s_available:
+            job = await self._db.get_job(owner.id)
+            return final_save_from_context((job or {}).get("context")) is None
+        async with self._workspace_mutation_guard(
+            owner, scope="workspace_container"
+        ) as owned:
+            return owned and await self._reclaim_kept_job_volume_guarded(
+                owner,
+                without_save=without_save,
+                only_ended=only_ended or not without_save,
+            )
+
+    async def _reclaim_kept_job_volume_guarded(
+        self, owner: WorkspaceOwner, *, without_save: bool, only_ended: bool
+    ) -> bool:
+        name = _pvc_name_for(owner)
+        pvc_uid: str | None = None
+        going = False
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=name,
+                namespace=self._namespace,
+            )
+            if await self._claim_is_foreign(owner, claim):
+                self._log_other_claim_left(owner)
+            else:
+                pvc_uid = str(claim.metadata.uid)
+                going = claim.metadata.deletion_timestamp is not None
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                return False
+        if pvc_uid is not None and not going:
+            try:
+                self._require_stateless_pvc_identity(
+                    claim, owner=owner, pvc_name=name, allow_any_storage_class=True
+                )
+            except WorkspaceRuntimeAuthorityError as error:
+                raise WorkspaceRuntimeAuthorityError(
+                    f"the labels or the specification of its volume claim {name} "
+                    "are not the ones it was made with"
+                ) from error
+            async with self._db.acquire() as conn, conn.transaction():
+                if not await self._kept_job_volume_may_go(
+                    conn,
+                    owner,
+                    pvc_uid=pvc_uid,
+                    without_save=without_save,
+                    only_ended=only_ended,
+                ):
+                    return False
+            if not without_save and not await saved_archive_is_there(
+                self._db, self._snapshot_service, job_id=owner.id
+            ):
+                return False
+        if not await self._remove_job_save_pod_guarded(owner):
+            return False
+        if pvc_uid is not None and not going:
+            # The job's row stays locked until the cluster took the delete: a
+            # Resume comes before it, and the claim stays, or after it.
+            async with self._db.acquire() as conn, conn.transaction():
+                if not await self._kept_job_volume_may_go(
+                    conn,
+                    owner,
+                    pvc_uid=pvc_uid,
+                    without_save=without_save,
+                    only_ended=only_ended,
+                ):
+                    return False
+                try:
+                    await self._bounded_kubernetes_mutation(
+                        self._core_api.delete_namespaced_persistent_volume_claim,
+                        name=name,
+                        namespace=self._namespace,
+                        body={"preconditions": {"uid": pvc_uid}},
+                    )
+                except Exception as error:
+                    if getattr(error, "status", None) != 404:
+                        logger.info(
+                            "Volume claim %s of ended job %s could not be deleted "
+                            "(%s); it is tried again",
+                            name,
+                            owner.id,
+                            type(error).__name__,
+                        )
+                        return False
+        if pvc_uid is not None and not await self._job_claim_is_gone(owner, pvc_uid):
+            return False
+        await drop_final_save(self._db, job_id=owner.id, only_ended=only_ended)
+        job = await self._db.get_job(owner.id)
+        if final_save_from_context((job or {}).get("context")) is not None:
+            # Resumed meanwhile: its next start tells that the claim is gone
+            # (:meth:`_wait_for_the_save_of`).
+            return False
+        if pvc_uid is not None:
+            logger.info(
+                "Volume claim %s of ended job %s deleted: %s",
+                name,
+                owner.id,
+                "its files are given up" if without_save else "its files are saved",
+            )
+        return True
+
+    async def _kept_job_volume_may_go(
+        self,
+        conn: Any,
+        owner: WorkspaceOwner,
+        *,
+        pvc_uid: str,
+        without_save: bool,
+        only_ended: bool,
+    ) -> bool:
+        """Asked with the job's row locked by the transaction of ``conn``."""
+
+        job = await lock_job(conn, owner.id)
+        if job is None:
+            return False
+        save = job.final_save
+        if only_ended and not (
+            job.ended
+            and save is not None
+            and (volume_waited_too_long(job) if without_save else save.state == "saved")
+            and save.pvc_uid == pvc_uid
+        ):
+            return False
+        return await self._job_workspace_is_quiet(conn, owner)
+
+    async def _job_workspace_is_quiet(self, conn: Any, owner: WorkspaceOwner) -> bool:
+        """No Pod of the job's workspace is there, and no clean-up or creation
+        of it is open."""
+
+        if await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='job' AND owner_id=$1 AND scope='workspace_container' "
+            "AND settled_at IS NULL) OR EXISTS(SELECT 1 "
+            "FROM managed_repository_workspace_creation_reservations "
+            "WHERE owner_kind='job' AND owner_id=$1 AND scope='workspace_container' "
+            "AND settled_at IS NULL)",
+            UUID(owner.id),
+        ):
+            return False
+        try:
+            await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            return getattr(error, "status", None) == 404
+        return False
+
+    async def _job_claim_is_gone(self, owner: WorkspaceOwner, pvc_uid: str) -> bool:
+        """Whether the deleted claim is gone, within a short wait."""
+
+        polls = math.ceil(
+            _TERMINAL_PVC_ABSENCE_WAIT_SECONDS / _TERMINAL_PVC_ABSENCE_POLL_SECONDS
+        )
+        for poll in range(polls + 1):
+            if poll:
+                await asyncio.sleep(_TERMINAL_PVC_ABSENCE_POLL_SECONDS)
+            state, _ = await self.read_volume_claim(owner, pvc_uid=pvc_uid)
+            if state in ("gone", "replaced"):
+                return True
+        return False
+
+    async def start_job_save_pod(
+        self, owner: WorkspaceOwner, *, pvc_uid: str, own_image: bool = False
+    ) -> WorkspaceTeardownIdentity | None:
+        """Start a small Pod on the volume claim that the end of a job kept,
+        so that its files can be saved. Its attested identity once it takes
+        the SSH key, or None when there is nothing to save from: the job goes
+        on, its workspace is not finished yet, or the claim is not this one.
+        Raises when the Pod does not start. Whoever starts it removes it.
+
+        It has the job's network, and none of the rest: no process-zero
+        finalizer (the job's processes ended with its last Pod), no FUSE, cloud
+        folder, IDE or start-up check, and not the label of the job's
+        workspace. Its image is the installation's workspace image, which is
+        there also when the job's own is not any more. The workspace contract
+        gives the files of every image to the same user (1000); for an image
+        that has another one there is ``own_image``, the job's own.
+        """
+
+        if owner.kind != "job" or self._db is None or not self._k8s_available:
+            return None
+        name, claim_name = _job_save_pod_name(owner), _pvc_name_for(owner)
+        async with self._workspace_mutation_guard(
+            owner, scope="workspace_container"
+        ) as owned:
+            if not owned or not await self._remove_job_save_pod_guarded(owner):
+                return None
+            state, claim_uid = await self.read_volume_claim(owner, pvc_uid=pvc_uid)
+            if state != "present" or claim_uid != pvc_uid:
+                return None
+            async with self._db.acquire() as conn, conn.transaction():
+                job = await lock_job(conn, owner.id)
+                save = job.final_save if job is not None and job.ended else None
+                if (
+                    save is None
+                    or (save.state, save.pvc_uid) != ("due", pvc_uid)
+                    or not await self._job_workspace_is_quiet(conn, owner)
+                ):
+                    return None
+            profile = (
+                await self._sandbox_profile(owner, **_SAVE_POD_RESOURCES, image=None)
+                if own_image
+                else sandbox_pod_profile(
+                    SandboxSettings(), self._image_policy(), **_SAVE_POD_RESOURCES
+                )
+            )
+            created = await self._bounded_kubernetes_mutation(
+                self._core_api.create_namespaced_pod,
+                namespace=self._namespace,
+                body=self._build_job_save_pod_manifest(
+                    owner,
+                    profile,
+                    network_tier=await self._resolve_network_tier(
+                        owner.id, kind=owner.network_tier_kind
+                    ),
+                ),
+            )
+            pod_uid = str(created.metadata.uid)
+        try:
+            pod_ip = await self._wait_for_ready(
+                name,
+                pull_image=profile.image,
+                fail_on_exited_container=True,
+                stop_when_gone=True,
+            )
+        except WorkspaceImagePullError as error:
+            if profile.image == self._workspace_image:
+                raise InstallationImagePullError(str(error)) from error
+            raise
+        if not pod_ip:
+            raise WorkspaceRuntimeAuthorityError(
+                "its Pod did not become ready or was removed"
+            )
+        backing, host_key, runtime = await self._trusted_pod_ssh_identity(
+            name, pvc_name=claim_name
+        )
+        if (backing, runtime) != (f"k8s-pvc:{self._namespace}:{pvc_uid}", pod_uid):
+            raise WorkspaceRuntimeAuthorityError("its Pod was replaced")
+        return WorkspaceTeardownIdentity(
+            pod_uid=pod_uid,
+            pvc_uid=pvc_uid,
+            service_uid=None,
+            pod_ip=pod_ip,
+            ssh_host_key_fingerprint=host_key,
+        )
+
+    def _build_job_save_pod_manifest(
+        self, owner: WorkspaceOwner, profile: SandboxPodProfile, *, network_tier: str
+    ) -> dict:
+        """The Pod of :meth:`start_job_save_pod`."""
+
+        manifest = self._build_pod_manifest(
+            pod_name=_job_save_pod_name(owner),
+            owner=owner,
+            image=profile.image,
+            **_SAVE_POD_RESOURCES,
+            network_tier=network_tier,
+            pvc_name=_pvc_name_for(owner),
+            profile=replace(profile, fuse_enabled=False, fuse_privileged=False),
+        )
+        labels = manifest["metadata"]["labels"]
+        # The network policies select by the first three.
+        manifest["metadata"]["labels"] = {
+            **{
+                key: labels[key]
+                for key in ("app", "srw.io/component", "srw.io/network-tier")
+            },
+            JOB_SAVE_POD_LABEL: owner.id,
+        }
+        manifest["metadata"]["annotations"] = {}
+        manifest["metadata"]["finalizers"] = []
+        manifest["spec"]["terminationGracePeriodSeconds"] = _SAVE_POD_GRACE_SECONDS
+        container = manifest["spec"]["containers"][0]
+        container["env"] = [
+            entry for entry in container["env"] if entry["name"] != IDE_CREDENTIAL_ENV
+        ]
+        return manifest
+
+    async def list_job_save_pods(self) -> list[str]:
+        """The ids of the jobs whose volume a Pod is there to save."""
+
+        if not self._k8s_available:
+            return []
+        listed = await self._bounded_kubernetes_call(
+            self._core_api.list_namespaced_pod,
+            namespace=self._namespace,
+            label_selector=JOB_SAVE_POD_LABEL,
+        )
+        return [
+            pod.metadata.labels[JOB_SAVE_POD_LABEL]
+            for pod in listed.items
+            if (pod.metadata.labels or {}).get(JOB_SAVE_POD_LABEL)
+        ]
+
+    async def remove_job_save_pod(self, owner: WorkspaceOwner) -> bool:
+        """Remove the Pod that saves the volume of an ended job. True: no such
+        Pod is left."""
+
+        if owner.kind != "job" or not self._k8s_available:
+            return False
+        async with self._workspace_mutation_guard(
+            owner, scope="workspace_container"
+        ) as owned:
+            return owned and await self._remove_job_save_pod_guarded(owner)
+
+    async def _wait_for_the_save_of(self, owner: WorkspaceOwner) -> None:
+        """Before the first Pod of a job that was resumed: the Pod that saves
+        its volume leaves it. No other can come, because the job goes on. While
+        it is there the job waits (``WorkspaceVolumeInUse``), and also while
+        its volume is being deleted. Once that is gone, the job starts with an
+        empty home, and its agent is told."""
+
+        job = await self._db.get_job(owner.id)
+        save = final_save_from_context((job or {}).get("context"))
+        if save is None:
+            return
+        if not await self.remove_job_save_pod(owner):
+            raise await self._volume_not_free(
+                owner,
+                f"Pod {_job_save_pod_name(owner)}, which saved the files on its "
+                "volume, is not gone yet",
+            )
+        name = _pvc_name_for(owner)
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=name,
+                namespace=self._namespace,
+            )
+            if claim.metadata.deletion_timestamp is None:
+                await end_wait_for_last_volume(self._db, job_id=owner.id)
+                return
+            why = "is being deleted"
+        except Exception as error:
+            why = f"could not be read ({type(error).__name__})"
+            if getattr(error, "status", None) == 404:
+                why = None
+        if why is not None:
+            raise await self._volume_not_free(owner, f"volume claim {name} {why}")
+        logger.warning(
+            "Volume claim %s of job %s is gone, its files were %s; the job starts "
+            "with an empty home",
+            name,
+            owner.id,
+            "saved" if save.state == "saved" else "not saved",
+        )
+        # The Resume did not know that, and put the record of the old Pod aside.
+        context = json_object(job.get("context"))
+        await arm_git_rebuild_notice(
+            self._db,
+            job={
+                **job,
+                "id": owner.id,
+                "context": {
+                    "workspace_container": context.get("last_workspace_container"),
+                    **context,
+                },
+            },
+            path="ContainerProvisioner._wait_for_the_save_of",
+            volume_lost=True,
+        )
+        await drop_final_save(self._db, job_id=owner.id, pvc_uid=save.pvc_uid)
+
+    async def _volume_not_free(
+        self, owner: WorkspaceOwner, why: str
+    ) -> WorkspaceVolumeInUse:
+        """What the job that waits for its volume is answered. Its page shows it,
+        and an administrator is told when the wait begins, and once an hour."""
+
+        told = await note_wait_for_last_volume(self._db, job_id=owner.id)
+        logger.log(
+            logging.WARNING if told else logging.INFO,
+            "Job %s waits for its workspace: %s. It goes on by itself, and can be "
+            "cancelled until then",
+            owner.id,
+            why,
+        )
+        return WorkspaceVolumeInUse(why)
+
+    async def _remove_job_save_pod_guarded(self, owner: WorkspaceOwner) -> bool:
+        """:meth:`remove_job_save_pod` for who holds the owner's guard."""
+
+        name = _job_save_pod_name(owner)
+        polls = math.ceil(_SAVE_POD_ABSENCE_WAIT_SECONDS / _SAVE_POD_POLL_SECONDS)
+        for poll in range(polls + 1):
+            if poll:
+                await asyncio.sleep(_SAVE_POD_POLL_SECONDS)
+            try:
+                pod = await self._bounded_kubernetes_call(
+                    self._core_api.read_namespaced_pod,
+                    name=name,
+                    namespace=self._namespace,
+                )
+                labels = pod.metadata.labels or {}
+                if labels.get(JOB_SAVE_POD_LABEL) != owner.id:
+                    logger.warning(
+                        "Pod %s has the name of the Pod that saves job %s, but is "
+                        "another one; it stays",
+                        name,
+                        owner.id,
+                    )
+                    return False
+                if pod.metadata.deletion_timestamp is None:
+                    await self._bounded_kubernetes_mutation(
+                        self._core_api.delete_namespaced_pod,
+                        name=name,
+                        namespace=self._namespace,
+                        grace_period_seconds=_SAVE_POD_GRACE_SECONDS,
+                        body={
+                            "preconditions": {"uid": str(pod.metadata.uid)},
+                            "gracePeriodSeconds": _SAVE_POD_GRACE_SECONDS,
+                        },
+                    )
+            except Exception as error:
+                if getattr(error, "status", None) == 404:
+                    return True
+                logger.info(
+                    "The Pod that saves job %s could not be removed (%s)",
+                    owner.id,
+                    type(error).__name__,
+                )
+                return False
+        return False
 
     async def _exact_workspace_pod_never_started(
         self,
@@ -9950,6 +10968,8 @@ class ContainerProvisioner:
         reconciled as the lifecycle sweep would: live identity capture, then
         the finalizer protocol, which still waits for every container to be
         observed terminated before the receipt and the finalizer release.
+        A vanished Pod of a wake that never finished has nothing to read
+        either (``_close_vanished_wake_pod``).
         """
 
         read = getattr(
@@ -9974,8 +10994,14 @@ class ContainerProvisioner:
             owner,
             expected_runtime_incarnation=expected_runtime_incarnation,
         )
-        if authority == "exact_live" and await self._exact_workspace_pod_never_started(
-            owner, runtime_incarnation=expected_runtime_incarnation
+        if (
+            authority == "exact_live"
+            and await self._exact_workspace_pod_never_started(
+                owner, runtime_incarnation=expected_runtime_incarnation
+            )
+        ) or (
+            authority == "exact_absent"
+            and await self._close_vanished_wake_pod(owner, expected_runtime_incarnation)
         ):
             return await self.reconcile_workspace_cleanup_intent(
                 owner,
@@ -10059,14 +11085,15 @@ class ContainerProvisioner:
         expected_runtime_incarnation: str,
         intent_generation: int | None = None,
         _recovery_receipt: ContainerRecoveryCleanup | None = None,
-        respect_job_end_hold: bool = False,
+        respect_end_snapshot_hold: bool = False,
     ) -> WorkspaceCleanupOutcome:
         """Idempotently reconcile one durable cleanup intent to settlement.
 
-        ``respect_job_end_hold`` is the background clean-up's: it leaves a
+        ``respect_end_snapshot_hold`` is the background clean-up's: it leaves a
         finished job's intent to the request that ended the job while that
-        request holds it for its snapshot read. The request itself, and every
-        other explicit owner, reconciles without it.
+        request holds it for its snapshot read, and an ending Session's to
+        its End until that has its snapshot or the Pod has stopped. The
+        request itself, and every other explicit owner, reconciles without it.
         """
 
         if self._db is None or not self._k8s_available:
@@ -10081,22 +11108,35 @@ class ContainerProvisioner:
                 expected_runtime_incarnation=expected_runtime_incarnation,
                 intent_generation=intent_generation,
                 _recovery_receipt=_recovery_receipt,
-                respect_job_end_hold=respect_job_end_hold,
+                respect_end_snapshot_hold=respect_end_snapshot_hold,
             )
 
-    async def _job_end_snapshot_hold_blocks(
+    async def _end_snapshot_hold_blocks(
         self,
         owner: WorkspaceOwner,
         intent: Mapping[str, Any],
     ) -> bool:
-        """Whether the request that ended the job still holds its workspace.
+        """Whether the End of the job or Session still holds its workspace.
 
         Read under the mutation guard, so a clean-up that listed the intent
-        before the request took its lease still leaves it. An answer that
-        cannot be read leaves the intent for a later pass.
+        before the End took its hold still leaves it. An answer that cannot be
+        read leaves the intent for a later pass. A Session's hold ends with
+        its Pod: a stopped one has nothing left to save. An End at work may
+        have read the home folder before that and still has to record the
+        archive, so its hold lasts as long as it does. One that was cut off
+        there left the archive in the store: the hold lasts until the store
+        says that there is none.
         """
 
-        is_held = getattr(type(self._db), "job_end_workspace_cleanup_is_held", None)
+        is_held = getattr(
+            type(self._db),
+            (
+                "session_end_workspace_cleanup_is_held"
+                if owner.kind == "session"
+                else "job_end_workspace_cleanup_is_held"
+            ),
+            None,
+        )
         if not callable(is_held):
             return False
         runtime = intent.get("runtime_incarnation")
@@ -10105,36 +11145,112 @@ class ContainerProvisioner:
             held = await is_held(self._db, str(intent.get("id")))
         except Exception:
             logger.warning(
-                "Workspace cleanup of job %s (runtime %s, generation %s) waits "
-                "for a later pass: whether the request that ended the job still "
+                "Workspace cleanup of %s %s (runtime %s, generation %s) waits "
+                "for a later pass: whether the request that ended the %s still "
                 "holds the workspace could not be read",
+                owner.kind,
                 owner.id,
                 runtime,
                 generation,
+                owner.kind,
                 exc_info=True,
             )
             return True
-        if held is True:
+        if (
+            held is True
+            and owner.kind == "session"
+            and await self._workspace_pod_has_stopped(owner, runtime)
+            and await self._no_end_is_at_work(owner)
+            and await self._no_snapshot_waits_in_the_store(owner, str(runtime))
+        ):
             logger.info(
-                "Workspace cleanup of job %s (runtime %s, generation %s) is left "
-                "to the request that ended the job: it still holds the workspace "
-                "for its snapshot",
+                "Workspace cleanup of session %s (runtime %s, generation %s) goes "
+                "on before its End: its Pod has stopped",
                 owner.id,
                 runtime,
                 generation,
+            )
+            return False
+        if held is True:
+            logger.info(
+                "Workspace cleanup of %s %s (runtime %s, generation %s) is left "
+                "to the request that ended the %s: it still holds the workspace "
+                "for its snapshot",
+                owner.kind,
+                owner.id,
+                runtime,
+                generation,
+                owner.kind,
             )
             return True
         if held is False:
             return False
         logger.warning(
-            "Workspace cleanup of job %s (runtime %s, generation %s) waits for a "
-            "later pass: whether the request that ended the job still holds the "
+            "Workspace cleanup of %s %s (runtime %s, generation %s) waits for a "
+            "later pass: whether the request that ended the %s still holds the "
             "workspace could not be read",
+            owner.kind,
             owner.id,
             runtime,
             generation,
+            owner.kind,
         )
         return True
+
+    async def _no_end_is_at_work(self, owner: WorkspaceOwner) -> bool:
+        """Whether nobody holds the Session's workspace lifecycle, as every
+        End does from its start to its finish. Never waits for it: the caller
+        holds the mutation guard, which that End takes last."""
+
+        try:
+            async with self._db.stateless_session_workspace_ensure_lock(
+                owner.id
+            ) as free:
+                return free is True
+        except Exception:
+            logger.warning(
+                "Workspace cleanup of session %s waits for a later pass: whether "
+                "its End is at work could not be read",
+                owner.id,
+                exc_info=True,
+            )
+            return False
+
+    async def _no_snapshot_waits_in_the_store(
+        self, owner: WorkspaceOwner, runtime: str
+    ) -> bool:
+        """Whether the End of a Session whose Pod has stopped left no snapshot
+        in the store: once the Pod is settled, nothing can record it. True
+        without a store; False while the store gives no answer. A store that
+        cannot be reached is asked once in a pass: the wait for each further
+        Pod would hold up the clean-up and what comes after it."""
+
+        try:
+            generation = session_end_snapshot_generation(
+                owner.id, thread_metadata_object(await self._db.get_thread(owner.id))
+            )
+            stored = False
+            if generation is not None and self._snapshot_service is not None:
+                if self._store_is_silent:
+                    raise SnapshotStoreUnreachable("no answer for a Pod before it")
+                stored = await self._snapshot_service.terminal_snapshot_is_stored(
+                    owner.id, entity_type="threads", terminal_generation=generation
+                )
+        except Exception as exc:
+            if snapshot_store_unreachable(exc):
+                self._store_is_silent = True
+            if runtime not in self._stopped_pods_without_an_answer:
+                self._stopped_pods_without_an_answer.add(runtime)
+                logger.warning(
+                    "The stopped workspace Pod of session %s stays, and can hold "
+                    "up a drain of its node: whether the snapshot of its home "
+                    "folder is in the store could not be asked (%s)",
+                    owner.id,
+                    str(exc) or type(exc).__name__,
+                )
+            return False
+        self._stopped_pods_without_an_answer.discard(runtime)
+        return not stored
 
     async def _reconcile_workspace_cleanup_intent_guarded(
         self,
@@ -10143,7 +11259,7 @@ class ContainerProvisioner:
         expected_runtime_incarnation: str,
         intent_generation: int | None = None,
         _recovery_receipt: ContainerRecoveryCleanup | None = None,
-        respect_job_end_hold: bool = False,
+        respect_end_snapshot_hold: bool = False,
     ) -> WorkspaceCleanupOutcome:
         """Reconcile after taking the dedicated cross-replica mutation guard."""
 
@@ -10204,10 +11320,8 @@ class ContainerProvisioner:
             )
         if str(intent.get("target_disposition") or "") == "ambiguous":
             return _WORKSPACE_CLEANUP_RETRYABLE
-        if (
-            respect_job_end_hold
-            and owner.kind == "job"
-            and await self._job_end_snapshot_hold_blocks(owner, intent)
+        if respect_end_snapshot_hold and await self._end_snapshot_hold_blocks(
+            owner, intent
         ):
             return _WORKSPACE_CLEANUP_RETRYABLE
 
@@ -10313,8 +11427,21 @@ class ContainerProvisioner:
             ):
                 return _WORKSPACE_CLEANUP_RETRYABLE
             pvc_uid = intent.get("pvc_uid")
+            volume_decision = (
+                "delete"
+                if pvc_uid is None
+                else await self._job_volume_decision(
+                    owner,
+                    pvc_uid=str(pvc_uid),
+                    runtime_incarnation=expected_runtime_incarnation,
+                )
+            )
             if pvc_uid is None:
                 pvc_absent = await self._earlier_runtime_claim_is_absent(owner)
+            elif volume_decision != "delete":
+                # Kept: the clean-up ends without the claim, and whoever saves
+                # its files deletes it (``reclaim_kept_job_volume``).
+                pvc_absent = volume_decision == "keep"
             else:
                 pvc_outcome = await self._delete_pvc_outcome(
                     _pvc_name_for(owner),
@@ -10323,6 +11450,13 @@ class ContainerProvisioner:
                     wait_for_absence_seconds=_TERMINAL_PVC_ABSENCE_WAIT_SECONDS,
                 )
                 pvc_absent = pvc_outcome.captured_absent
+                if pvc_outcome.replacement_present:
+                    self._log_other_claim_left(owner)
+                    pvc_absent = True
+                if pvc_absent and owner.kind == "job":
+                    await drop_final_save(
+                        self._db, job_id=owner.id, pvc_uid=str(pvc_uid)
+                    )
             if not pvc_absent or not await self._cleanup_claim_is_current(
                 intent, claimant=claimant
             ):
@@ -10727,6 +11861,7 @@ class ContainerProvisioner:
     ) -> dict[str, int]:
         """Boundedly retry durable cleanup intents after process restart."""
 
+        self._store_is_silent = False
         # The rollout flag controls discovery/start of autonomous historical
         # work.  It must not strand a generation that an explicit lifecycle
         # request already committed before its process crashed.
@@ -10740,7 +11875,10 @@ class ContainerProvisioner:
         )
         if not callable(list_pending):
             return {"settled": 0, "superseded": 0, "retryable": 0}
-        rows = await list_pending(self._db, limit=limit)
+        rows = [
+            *await list_pending(self._db, limit=limit),
+            *await self._held_session_ends_whose_pod_has_stopped(limit=limit),
+        ]
         counts = {"settled": 0, "superseded": 0, "retryable": 0}
         for intent in rows:
             # A durable generation owns cleanup independently of the current
@@ -10758,7 +11896,7 @@ class ContainerProvisioner:
                         owner,
                         expected_runtime_incarnation=str(intent["runtime_incarnation"]),
                         intent_generation=int(intent["intent_generation"]),
-                        respect_job_end_hold=True,
+                        respect_end_snapshot_hold=True,
                     )
                 else:
                     outcome = await self.reconcile_ide_cleanup_intent(
@@ -10780,6 +11918,32 @@ class ContainerProvisioner:
                 continue
             counts[outcome.state] += 1
         return counts
+
+    async def _held_session_ends_whose_pod_has_stopped(
+        self, *, limit: int
+    ) -> list[dict[str, Any]]:
+        """The next page of the intents that ending Sessions hold, without
+        those whose Pod still has the home folder or cannot be read."""
+
+        list_held = getattr(
+            type(self._db), "list_session_end_held_workspace_cleanup_intents", None
+        )
+        if not callable(list_held):
+            return []
+        held = await list_held(
+            self._db, limit=limit, after_generation=self._held_session_end_page
+        )
+        self._held_session_end_page = (
+            int(held[-1]["intent_generation"]) if len(held) == limit else 0
+        )
+        return [
+            intent
+            for intent in held
+            if await self._workspace_pod_has_stopped(
+                WorkspaceOwner.session(str(intent["owner_id"])),
+                intent["runtime_incarnation"],
+            )
+        ]
 
     async def _reconcile_stale_or_orphan_workspace_finalizers(
         self,
@@ -10888,9 +12052,9 @@ class ContainerProvisioner:
     ) -> Literal["handed_off", "aborted", "retryable"]:
         """Reconcile one freshly claimed cancellation, independent of sweeps.
 
-        The cleanup record a Session's given-back restore creation is handed
-        to carries the Pod's names from its creation, whichever path converts
-        it (:func:`_is_given_back_restore_creation`, ruling P2-R21).
+        The cleanup record that a Job's creation, or a Session's given-back
+        restore creation, is handed to carries the Pod's names, whichever path
+        converts it (:func:`_is_given_back_restore_creation`, ruling P2-R21).
         """
 
         if self._db is None:
@@ -10973,11 +12137,19 @@ class ContainerProvisioner:
                 reservation_id=str(reservation["id"]),
             )
         except Exception as error:
-            if getattr(error, "status", None) == 404 and (
-                await self._reconcile_cancelled_pre_pod_creation(owner, reservation)
-            ):
+            if getattr(error, "status", None) != 404:
+                return "retryable"
+            if await self._reconcile_cancelled_pre_pod_creation(owner, reservation):
                 return "aborted"
-            return "retryable"
+            if (
+                owner.kind != "job"
+                or reservation.get("operation_kind") != "restore"
+                or reservation.get("runtime_incarnation") is None
+            ):
+                return "retryable"
+            # The Job's record names the wake's Pod, and that Pod is gone: its
+            # clean-up record takes over what the creation recorded of it.
+            pod, runtime = None, str(reservation["runtime_incarnation"])
         if not await self._authorize_cancelled_creation_runtime(
             owner,
             reservation,
@@ -10985,7 +12157,15 @@ class ContainerProvisioner:
             runtime_incarnation=runtime,
         ):
             return "retryable"
-        if not await self._capture_cancelled_runtime_resources(
+        if await self._cancelled_pod_was_never_published(owner, reservation):
+            if pod is None:
+                # The Pod is gone; its volume, seed or Service is still going.
+                return "retryable"
+            removed = await self._remove_unpublished_cancelled_pod(
+                owner, reservation, pod=pod, runtime_incarnation=runtime
+            ) and await self._reconcile_cancelled_pre_pod_creation(owner, reservation)
+            return "aborted" if removed else "retryable"
+        if pod is not None and not await self._capture_cancelled_runtime_resources(
             owner,
             reservation,
             pod=pod,
@@ -10999,11 +12179,16 @@ class ContainerProvisioner:
         )
         if not callable(convert):
             return "retryable"
-        # B is not the Session's last runtime: a permanent Delete later proves
-        # its names absent by this location (reclaim_stateless_workspace_history).
+        # B may not be the owner's last runtime: a permanent Delete later
+        # proves its names absent by this location
+        # (reclaim_job_workspace_history, reclaim_stateless_workspace_history).
         resource_location = (
             self.workspace_cleanup_location(owner)
             if _is_given_back_restore_creation(reservation)
+            or (
+                owner.kind == "job"
+                and reservation.get("scope") == "workspace_container"
+            )
             else None
         )
         intent = await convert(
@@ -11027,6 +12212,119 @@ class ContainerProvisioner:
             ),
         )
         return "handed_off" if isinstance(intent, dict) else "retryable"
+
+    async def _cancelled_pod_was_never_published(
+        self, owner: WorkspaceOwner, reservation: dict[str, Any]
+    ) -> bool:
+        """Whether a Job's cancelled creation bound a Pod its record never named.
+
+        The record still names the Pod before it: the answer to the new Pod's
+        create was lost, or a restart came between its bind and its publish.
+        No clean-up record can name such a Pod, so the creation removes it.
+        """
+
+        runtime = reservation.get("runtime_incarnation")
+        return bool(
+            owner.kind == "job"
+            and reservation.get("scope") == "workspace_container"
+            and runtime is not None
+            and await self._db.managed_repository_workspace_runtime_is_different_valid(
+                owner.id,
+                owner_kind="job",
+                scope="workspace_container",
+                runtime_incarnation=str(runtime),
+            )
+        )
+
+    async def _remove_unpublished_cancelled_pod(
+        self,
+        owner: WorkspaceOwner,
+        reservation: dict[str, Any],
+        *,
+        pod: Any,
+        runtime_incarnation: str,
+    ) -> bool:
+        """Remove the exact Pod of :meth:`_cancelled_pod_was_never_published`.
+
+        Under the cancelled creation's own claim, as its seed is. The Pod
+        keeps its finalizer until all its containers have stopped, so its
+        absence proves that nothing of it uses the volume. True once it is
+        gone; each step can be repeated after a restart.
+        """
+
+        if not await self._cancelled_creation_claim_is_current(
+            owner, reservation, scope="workspace_container"
+        ):
+            return False
+        try:
+            if pod.metadata.deletion_timestamp is None:
+                await self._bounded_kubernetes_mutation(
+                    self._core_api.delete_namespaced_pod,
+                    name=owner.pod_name,
+                    namespace=self._namespace,
+                    grace_period_seconds=10,
+                    body={
+                        "preconditions": {"uid": runtime_incarnation},
+                        "gracePeriodSeconds": 10,
+                    },
+                )
+            if await self._wait_for_exact_workspace_pod_terminal(
+                owner,
+                expected_runtime_incarnation=runtime_incarnation,
+                timeout=30,
+            ):
+                pod = await self._bounded_kubernetes_call(
+                    self._core_api.read_namespaced_pod,
+                    name=owner.pod_name,
+                    namespace=self._namespace,
+                )
+                finalizers = list(pod.metadata.finalizers or [])
+                if (
+                    STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER in finalizers
+                    and await self._cancelled_creation_claim_is_current(
+                        owner, reservation, scope="workspace_container"
+                    )
+                ):
+                    slot = "/metadata/finalizers/" + str(
+                        finalizers.index(STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER)
+                    )
+                    await self._bounded_kubernetes_mutation(
+                        self._core_api.patch_namespaced_pod,
+                        name=owner.pod_name,
+                        namespace=self._namespace,
+                        body=[
+                            {
+                                "op": "test",
+                                "path": "/metadata/uid",
+                                "value": runtime_incarnation,
+                            },
+                            {
+                                "op": "test",
+                                "path": slot,
+                                "value": STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER,
+                            },
+                            {"op": "remove", "path": slot},
+                        ],
+                    )
+            else:
+                # Gone, or still running: a later pass asks again. Waiting on
+                # here would keep the guard that Cancel of the job needs.
+                authority = await self.workspace_pod_authority(
+                    owner, expected_runtime_incarnation=runtime_incarnation
+                )
+                return authority == "exact_absent"
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                logger.warning(
+                    "Pod %s of a cancelled creation of job %s is not removed yet: %s",
+                    runtime_incarnation,
+                    owner.id,
+                    type(error).__name__,
+                )
+                return False
+        return await self._wait_for_exact_workspace_pod_absent(
+            owner, expected_runtime_incarnation=runtime_incarnation, timeout=30
+        )
 
     async def _cancelled_creation_may_reuse_terminal_intent(
         self,
@@ -11089,9 +12387,6 @@ class ContainerProvisioner:
                     != retained["pvc_uid"]
                 ):
                     return False
-                self._require_workspace_creation_reservation_annotation(
-                    pvc, reservation_id=retained["predecessor_reservation_id"]
-                )
             except Exception:
                 return False
             return (
@@ -11099,6 +12394,15 @@ class ContainerProvisioner:
                     owner.id
                 )
                 == retained
+            )
+        if reservation.get("operation_kind") == "restore":
+            # A wake cut off after its Pod was published: nobody worked in
+            # that Pod, and what the Job saved is in the archive of its sleep.
+            # The clean-up still stops the Pod before it takes the volume.
+            return (
+                reservation.get("cancel_target_disposition") == "deleted"
+                and reservation.get("cancel_resource_policy") == "terminal_reclaim"
+                and (pod is None or self._has_stateless_process_zero_finalizer(pod))
             )
         container_statuses = getattr(
             getattr(pod, "status", None), "container_statuses", None
@@ -11116,15 +12420,27 @@ class ContainerProvisioner:
             pod
         )
         if owner.kind == "job" and not stopped_job:
-            # A failed Job reuses its terminal intent only with exact
-            # process-zero evidence: its creation failed on a stopped Pod (one
-            # that exited before Ready). Its live or never-started Pod stays
-            # held exactly as before a failed Job could hand off at all.
+            # The Pod of a failed Job goes like that of a cancelled one when
+            # nobody can have worked in it. Otherwise it has files that are not
+            # saved, and stays until it stops or a person decides: a stateless
+            # Job that is being deleted cannot be resumed any more.
             try:
                 job = await self._db.get_job(owner.id)
+                if not job:
+                    return False
+                context = json_object(job.get("context"))
+                if (
+                    str(job.get("status") or "") == "failed"
+                    and context.get("_stateless_delete_pending") is not True
+                    and await UnsavedWorkspaces(self._db).may_hold_files(
+                        owner.id,
+                        context,
+                        str(reservation["runtime_incarnation"]),
+                        pod.metadata.creation_timestamp,
+                    )
+                ):
+                    return False
             except Exception:
-                return False
-            if not job or str(job.get("status") or "") == "failed":
                 return False
         if (
             owner.kind == "job"
@@ -11172,6 +12488,9 @@ class ContainerProvisioner:
     ) -> bool:
         """Verify fresh attempt storage without claiming that its processes stopped.
 
+        The claim of a Job counts whichever of its starts made it: its clean-up
+        deletes no claim before the files on it are saved.
+
         Initial Session End additionally proves the unused first-generation
         authority at SQL. It may retire an unpublished Running Pod, but still
         needs the exact all-container stop receipt before finalizer release.
@@ -11196,10 +12515,19 @@ class ContainerProvisioner:
             pvc_uid = self._require_stateless_pvc_identity(
                 pvc, owner=owner, pvc_name=pvc_name, allow_any_storage_class=True
             )
+            if str(reservation.get("pvc_uid") or "") != pvc_uid:
+                return False
+            if owner.kind == "job":
+                return not await self._claim_is_foreign(owner, pvc)
+            if await self._db.starts_before_were_given_up(
+                owner.id, reservation_id=str(reservation["id"])
+            ):
+                # The first of them made the claim.
+                return True
             self._require_workspace_creation_reservation_annotation(
                 pvc, reservation_id=str(reservation["id"])
             )
-            return str(reservation.get("pvc_uid") or "") == pvc_uid
+            return True
         except Exception:
             return False
 
@@ -11265,7 +12593,8 @@ class ContainerProvisioner:
         owner: WorkspaceOwner,
         reservation: dict[str, Any],
     ) -> bool:
-        """Clean exact partial resources for a generation with no accepted Pod.
+        """Clean exact partial resources for a generation with no accepted Pod,
+        or whose Pod is gone and was never published.
 
         Pod absence is not treated as no-effect.  The deterministic seed,
         PVC, and Service are each inspected and their immutable UID is written
@@ -11284,7 +12613,7 @@ class ContainerProvisioner:
         if (
             reservation.get("runtime_incarnation") is not None
             or reservation.get("pod_uid") is not None
-        ):
+        ) and not await self._cancelled_pod_was_never_published(owner, reservation):
             return False
         if not await self._cancelled_creation_claim_is_current(
             owner, reservation, scope=scope
@@ -11360,6 +12689,9 @@ class ContainerProvisioner:
                     if getattr(error, "status", None) != 404:
                         return False
                     pvc = None
+                if pvc is not None and await self._claim_is_foreign(owner, pvc):
+                    self._log_other_claim_left(owner)
+                    pvc = None
                 if pvc is not None:
                     try:
                         observed_pvc_uid = self._require_stateless_pvc_identity(
@@ -11390,13 +12722,23 @@ class ContainerProvisioner:
                         owner, reservation
                     ):
                         return False
-                    pvc_outcome = await self._delete_pvc_outcome(
-                        pvc_name,
-                        expected_owner=owner,
-                        expected_uid=observed_pvc_uid,
+                    decision = await self._job_volume_decision(
+                        owner, pvc_uid=observed_pvc_uid
                     )
-                    if not pvc_outcome.captured_absent:
+                    if decision == "retry":
                         return False
+                    if decision == "delete":
+                        pvc_outcome = await self._delete_pvc_outcome(
+                            pvc_name,
+                            expected_owner=owner,
+                            expected_uid=observed_pvc_uid,
+                        )
+                        if not pvc_outcome.captured_absent:
+                            return False
+                        if owner.kind == "job":
+                            await drop_final_save(
+                                self._db, job_id=owner.id, pvc_uid=observed_pvc_uid
+                            )
 
             try:
                 service = await self._bounded_kubernetes_call(
@@ -11526,20 +12868,29 @@ class ContainerProvisioner:
                         if getattr(error, "status", None) != 404:
                             raise
                     else:
-                        pvc_uid = self._require_stateless_pvc_identity(
-                            pvc,
-                            owner=owner,
-                            pvc_name=pvc_name,
-                            allow_any_storage_class=True,
-                        )
-                        if not await self._record_cancelled_creation_resource(
-                            owner,
-                            reservation,
-                            scope=scope,
-                            resource_kind="pvc",
-                            resource_uid=pvc_uid,
+                        # The creation recorded this exact claim before it
+                        # made the Pod. Somebody deletes it now, and it goes
+                        # only once the Pod is gone: nothing more to record.
+                        # So is it when another claim has its name.
+                        recorded = reservation.get("pvc_uid")
+                        same = str(pvc.metadata.uid) == str(recorded)
+                        if recorded is None or (
+                            same and pvc.metadata.deletion_timestamp is None
                         ):
-                            return False
+                            pvc_uid = self._require_stateless_pvc_identity(
+                                pvc,
+                                owner=owner,
+                                pvc_name=pvc_name,
+                                allow_any_storage_class=True,
+                            )
+                            if not await self._record_cancelled_creation_resource(
+                                owner,
+                                reservation,
+                                scope=scope,
+                                resource_kind="pvc",
+                                resource_uid=pvc_uid,
+                            ):
+                                return False
                     try:
                         service = await self._bounded_kubernetes_call(
                             self._core_api.read_namespaced_service,
@@ -11792,7 +13143,12 @@ class ContainerProvisioner:
                         # lost response without clearing successor context or
                         # deleting its deterministic seed ConfigMap.
                         return _STALE_RUNTIME_SETTLED
-                    if replay_authority == "current":
+                    if replay_authority == "current" or (
+                        replay_authority is None
+                        and await self._close_vanished_wake_pod(
+                            owner, str(expected_runtime_incarnation)
+                        )
+                    ):
                         observed_runtime_uid = str(expected_runtime_incarnation)
                     else:
                         return _RUNTIME_DELETION_REFUSED
@@ -12273,6 +13629,53 @@ class ContainerProvisioner:
         await workspace_metering.close_interval(self._db, owner)
         return True
 
+    async def _close_vanished_wake_pod(
+        self, owner: WorkspaceOwner, runtime_incarnation: str
+    ) -> bool:
+        """Record the end of a Job's wake Pod whose object is gone.
+
+        Somebody removed its finalizer, so nothing can show any more that its
+        containers stopped: this process-zero receipt says only that the Pod
+        is gone, and on a node that is cut off they may still run. A wake that
+        did not finish never handed its Pod out: nobody worked in it, and its
+        absence is enough. For every other Pod it is not. The log names the
+        Pod once, when the receipt is written.
+        """
+
+        never_handed_out = getattr(
+            type(self._db), "job_wake_pod_was_never_handed_out", None
+        )
+        if (
+            owner.kind != "job"
+            or not callable(never_handed_out)
+            or not await never_handed_out(
+                self._db, owner.id, runtime_incarnation=runtime_incarnation
+            )
+        ):
+            return False
+        exact = {
+            "owner_kind": "job",
+            "scope": "workspace_container",
+            "provisioner": "k8s",
+            "runtime_incarnation": runtime_incarnation,
+        }
+        if await self._db.managed_repository_workspace_process_zero_is_current(
+            owner.id, **exact
+        ):
+            return True
+        if not await self._db.record_managed_repository_workspace_process_zero(
+            owner.id, **exact
+        ):
+            return False
+        logger.info(
+            "Pod %s of job %s is gone, and nothing showed that its containers "
+            "stopped. Its wake never finished and nobody was let into it, so it "
+            "counts as ended",
+            runtime_incarnation,
+            owner.id,
+        )
+        return True
+
     async def _ensure_managed_repository_process_zero_before_delete(
         self,
         owner: WorkspaceOwner,
@@ -12366,8 +13769,25 @@ class ContainerProvisioner:
 
         Destructive and irreversible: call it only when the owning work is
         genuinely finished. An emptyDir workspace has no PVC, and a PVC already
-        gone is a 404 — both are idempotent successes.
+        gone is a 404 — both are idempotent successes. So is a claim that has
+        the name but is not the owner's (:meth:`another_claim`): it stays.
         """
+        if expected_uid is None and self._k8s_available:
+            try:
+                own_uid, foreign = await self._claim_by_name(owner)
+            except Exception:
+                logger.exception("The claim of %s %s is unknown", owner.kind, owner.id)
+                return False
+            if foreign:
+                self._log_other_claim_left(owner)
+                return True
+            outcome = await self._delete_pvc_outcome(
+                _pvc_name_for(owner),
+                expected_owner=owner if require_exact_owner else None,
+                expected_uid=own_uid,
+            )
+            # Replaced since: the next try asks again whose it is.
+            return outcome.captured_absent
         delete_kwargs: dict[str, Any] = {
             "expected_owner": owner if require_exact_owner else None,
         }
@@ -12462,6 +13882,7 @@ class ContainerProvisioner:
             )
 
         pvc_uid: str | None = None
+        pvc_made_by: str | None = None
         if pvc_name is not None:
             try:
                 claim = await self._bounded_kubernetes_call(
@@ -12475,17 +13896,28 @@ class ContainerProvisioner:
                         "workspace PVC identity capture failed"
                     ) from exc
             else:
-                metadata = getattr(claim, "metadata", None)
-                if getattr(metadata, "deletion_timestamp", None) is not None:
-                    raise WorkspaceRuntimeAuthorityError(
-                        f"workspace volume claim {pvc_name} is being deleted"
+                try:
+                    pvc_uid = self._require_stateless_pvc_identity(
+                        claim,
+                        owner=owner,
+                        pvc_name=pvc_name,
+                        allow_any_storage_class=True,
                     )
-                pvc_uid = self._require_stateless_pvc_identity(
-                    claim,
-                    owner=owner,
-                    pvc_name=pvc_name,
-                    allow_any_storage_class=True,
-                )
+                except WorkspaceRuntimeAuthorityError as exc:
+                    # Another one than the owner's need not look like one of
+                    # ours (a claim made from a snapshot has a data source).
+                    metadata = getattr(claim, "metadata", None)
+                    if metadata is None or not await self._claim_is_foreign(
+                        owner, claim
+                    ):
+                        if getattr(metadata, "deletion_timestamp", None) is not None:
+                            raise WorkspaceRuntimeAuthorityError(
+                                f"workspace volume claim {pvc_name} is being deleted"
+                            ) from exc
+                        raise
+                    pvc_uid = str(claim.metadata.uid)
+                annotations = getattr(claim.metadata, "annotations", None) or {}
+                pvc_made_by = annotations.get(WORKSPACE_CREATION_RESERVATION_ANNOTATION)
 
         service_uid: str | None
         try:
@@ -12553,6 +13985,8 @@ class ContainerProvisioner:
             pvc_uid=pvc_uid,
             service_uid=service_uid,
             seed_configmap_uid=seed_configmap_uid,
+            pvc_made_by=pvc_made_by,
+            pvc_on_pod=pvc_uid is not None and not pod_absent,
         )
 
     @property
@@ -12560,10 +13994,7 @@ class ContainerProvisioner:
         """Whether workspaces are saved here at all: a snapshot store is
         configured, also while it does not answer."""
 
-        service = self._snapshot_service
-        return service is not None and bool(
-            service.is_available or getattr(service, "needs_reprobe", False) is True
-        )
+        return store_is_configured(self._snapshot_service)
 
     async def capture_terminal_workspace_identity(
         self,
@@ -12596,6 +14027,8 @@ class ContainerProvisioner:
             pod_ip=attestation.pod_ip,
             ssh_host_key_fingerprint=attestation.ssh_host_key_fingerprint,
             ssh_port=attestation.port,
+            pvc_made_by=identity.pvc_made_by,
+            pvc_on_pod=identity.pvc_on_pod,
         )
 
     async def classify_workspace_teardown_identity(
@@ -12710,6 +14143,7 @@ class ContainerProvisioner:
         capture_snapshot: bool = True,
         strict_terminal_snapshot: bool = False,
         non_strict_retry: bool = False,
+        history_only: bool = False,
         terminal_snapshot_generation: str | None = None,
         terminal_snapshot_created_at: str | None = None,
         strict: bool = False,
@@ -12740,6 +14174,13 @@ class ContainerProvisioner:
             non_strict_retry: With a captured identity, after a finished stop
                 of a job's processes, take one non-strict capture when the
                 strict one fails and no snapshot is required.
+            require_snapshot: Release nothing without a snapshot. For a Job on a
+                volume it asks for one and goes on without it: the volume stays
+                until its files are saved.
+            history_only: With a captured identity: the snapshot goes beside the
+                current one, which is of another workspace of the same owner.
+                When it is tried and fails, nothing is released, except for a
+                Job on a volume.
             exact_absence_timeout_seconds: Maximum time to prove the exact Pod
                 UID absent after Kubernetes accepts a strict delete. Existing
                 callers retain the historical 30-second bound; captured S36
@@ -12752,7 +14193,8 @@ class ContainerProvisioner:
                 exist in the end. True keeps the workspace: nothing is
                 deleted and the answer is False. Without it, or when it
                 answers False, a failed snapshot does not stop the release.
-                Never asked without a configured snapshot store.
+                Never asked without a configured snapshot store, nor for a
+                workspace on a volume: that one keeps the files without the Pod.
 
         The headless Service is dropped either way: it is 409-idempotent to
         recreate on the next ``create_workspace``, so unlike the volume it costs
@@ -12796,6 +14238,7 @@ class ContainerProvisioner:
                     strict=strict,
                     exact_absence_timeout_seconds=exact_absence_timeout_seconds,
                     non_strict_retry=non_strict_retry,
+                    history_only=history_only,
                     job_end_hold=job_end_hold,
                     keep_unsaved=keep_unsaved,
                 )
@@ -13119,10 +14562,17 @@ class ContainerProvisioner:
         strict: bool,
         exact_absence_timeout_seconds: float,
         non_strict_retry: bool = False,
+        history_only: bool = False,
         job_end_hold: JobEndSnapshotHold | None = None,
         keep_unsaved: Callable[[str], Awaitable[bool]] | None = None,
     ) -> bool:
         """Release only the Kubernetes objects captured in an S36 intent."""
+
+        # The volume of a Job keeps the files until they are saved, without the
+        # Pod (``job_final_save``): a snapshot that fails stops nothing.
+        on_a_volume = owner.kind == "job" and identity.pvc_uid is not None
+        if identity.pvc_uid is not None:
+            keep_unsaved = None
 
         async def kept(reason: str) -> bool:
             if keep_unsaved is None or not self.snapshot_store_configured:
@@ -13151,6 +14601,16 @@ class ContainerProvisioner:
             return False
 
         snapshot_captured = False
+        # A strict capture of a job's volume frees it, once it was read back.
+        files_saved = False
+        saved_generation: str | None = None
+        saves_a_volume = (
+            owner.kind == "job"
+            and identity.pvc_uid is not None
+            and strict_terminal_snapshot
+            and self._db is not None
+        )
+        began = await final_save_begins(self._db, owner.id) if saves_a_volume else None
         if require_snapshot:
             if (
                 not strict_terminal_snapshot
@@ -13161,21 +14621,31 @@ class ContainerProvisioner:
                 or terminal_snapshot_created_at is None
             ):
                 return False
-            if not self._snapshot_service or not self._snapshot_service.is_available:
+            if self._snapshot_service and self._snapshot_service.is_available:
+                if job_end_hold is not None:
+                    await job_end_hold.start()
+                (
+                    snapshot_captured,
+                    _,
+                ) = await self._snapshot_service.reconcile_terminal_snapshot_generation(
+                    owner.id,
+                    terminal_generation=terminal_snapshot_generation,
+                    entity_type=("threads" if owner.kind == "session" else "jobs"),
+                    expected_runtime_incarnation=identity.pod_uid,
+                    expected_host_key_fingerprint=(identity.ssh_host_key_fingerprint),
+                    **({"history_only": True} if history_only else {}),
+                )
+            elif not on_a_volume:
                 await kept(SNAPSHOT_STORE_UNAVAILABLE)
                 return False
-            if job_end_hold is not None:
-                await job_end_hold.start()
-            (
-                snapshot_captured,
-                _,
-            ) = await self._snapshot_service.reconcile_terminal_snapshot_generation(
-                owner.id,
-                terminal_generation=terminal_snapshot_generation,
-                entity_type=("threads" if owner.kind == "session" else "jobs"),
-                expected_runtime_incarnation=identity.pod_uid,
-                expected_host_key_fingerprint=(identity.ssh_host_key_fingerprint),
-            )
+            require_snapshot = not on_a_volume
+            # The archive of an earlier try frees no volume by being there: the
+            # try that stopped the job's processes and read it back has written
+            # that in the job's record.
+            if history_only:
+                saved_generation = _terminal_generation_name(
+                    terminal_snapshot_generation
+                )
         if identity.pod_uid is None:
             if (
                 require_snapshot and not snapshot_captured
@@ -13248,6 +14718,14 @@ class ContainerProvisioner:
                     }
                     if strict_terminal_snapshot:
                         capture_kwargs["strict_terminal"] = True
+                    if history_only:
+                        capture_kwargs["history_only"] = True
+                    report = CaptureReport()
+                    if saves_a_volume:
+                        capture_kwargs["report"] = report
+                        await forget_final_save(
+                            self._db, job_id=owner.id, pvc_uid=str(identity.pvc_uid)
+                        )
                     if terminal_snapshot_generation is not None:
                         capture_kwargs.update(
                             {
@@ -13260,7 +14738,11 @@ class ContainerProvisioner:
                     # first: that strips the tokens SRW's clones wrote into
                     # the remotes under repos/, which a strict archive keeps,
                     # and leaves nothing writing while it is read. Strict only
-                    # after a stop that finished (ruling X5).
+                    # after a stop that finished (ruling X5). A capture that
+                    # frees a volume comes after a stop as well, with a
+                    # completion command (S36) too: the command came after the
+                    # agent's last step, and a process the agent left behind
+                    # could still write a file that is only on the volume.
                     job_end_capture = (
                         owner.kind == "job"
                         and strict_terminal_snapshot
@@ -13268,7 +14750,7 @@ class ContainerProvisioner:
                     )
                     quiesced = False
                     if (
-                        job_end_capture
+                        (job_end_capture or saves_a_volume)
                         and identity.pod_ip
                         and isinstance(identity.ssh_host_key_fingerprint, str)
                         and identity.ssh_host_key_fingerprint.startswith("SHA256:")
@@ -13285,9 +14767,13 @@ class ContainerProvisioner:
                         if not quiesced:
                             logger.warning(
                                 "Job-end quiesce of job %s did not finish (%s); "
-                                "the snapshot is taken without the repositories",
+                                "the snapshot is taken %s",
                                 owner.id,
                                 quiesce.reason,
+                                "without the repositories"
+                                if job_end_capture
+                                else "all the same, and its volume is kept until "
+                                "its files are saved once more",
                             )
                     if job_end_capture and not quiesced:
                         capture_kwargs.pop("strict_terminal", None)
@@ -13327,11 +14813,28 @@ class ContainerProvisioner:
                             "once without the repositories",
                             owner.id,
                         )
+                    if not captured and history_only:
+                        logger.warning(
+                            "The container that job %s had before its VM could not "
+                            "be saved. Without a volume it is kept and tried again; "
+                            "a volume keeps its files until they are saved",
+                            owner.id,
+                        )
                     if not captured and (
-                        await kept(SNAPSHOT_FAILED) or require_snapshot
+                        await kept(SNAPSHOT_FAILED)
+                        or require_snapshot
+                        or (history_only and not on_a_volume)
                     ):
                         return False
                     snapshot_captured = snapshot_captured or captured
+                    files_saved = (
+                        captured
+                        and quiesced
+                        and "strict_terminal" in capture_kwargs
+                        and not report.was_there_already
+                    )
+                    if report.generation is not None:
+                        saved_generation = report.generation
                 elif (
                     not snapshot_captured
                     and (capture_snapshot or require_snapshot)
@@ -13382,6 +14885,26 @@ class ContainerProvisioner:
             or intent.get("reclaim_shared_resources") is not reclaim_volume
         ):
             return False
+
+        if began and files_saved and intent.get("pvc_uid") is not None:
+            # The intent names the claim this Pod ran on, which need not be
+            # the one that has its name now.
+            why = await prove_and_record_final_save(
+                self._db,
+                self._snapshot_service,
+                job_id=owner.id,
+                pvc_uid=str(intent["pvc_uid"]),
+                runtime_incarnation=str(identity.pod_uid),
+                began=began,
+                beside=history_only,
+                generation=saved_generation,
+            )
+            if why is not None:
+                logger.info(
+                    "The snapshot at the end of job %s does not free its volume: %s",
+                    owner.id,
+                    why,
+                )
 
         # Snapshot first, then contain the exact credential-bearing process
         # namespace before asking Kubernetes to delete it. API acceptance or
@@ -14641,6 +16164,90 @@ class ContainerProvisioner:
             return "exact_live"
         return "unknown"
 
+    async def workspace_has_ended(
+        self, owner: "WorkspaceOwner", record: Mapping[str, Any]
+    ) -> bool | None:
+        """Whether one read proves that the workspace of this record is over.
+
+        True: no Pod has its name in its namespace (404), another Pod has the
+        name, or its ``workspace`` container or all its containers have ended.
+        False: the cluster shows its Pod, and nothing of that; Ready or not.
+        None: no answer (a time-out, any other API error), or a record that
+        does not name this Pod exactly. Only True allows a deletion: without a
+        volume the home folder goes with the Pod.
+        """
+        runtime = record.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+        if (
+            not self._k8s_available
+            or not runtime
+            or record.get("namespace") != self._namespace
+            or record.get("pod_name") != owner.pod_name
+        ):
+            return None
+        try:
+            pod = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=self._namespace,
+                _request_timeout=(3, 5),
+            )
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                return True
+            logger.warning(
+                "The Pod of %s %s could not be read and is kept: %s",
+                owner.kind,
+                owner.id,
+                type(exc).__name__,
+            )
+            return None
+        observed = getattr(getattr(pod, "metadata", None), "uid", None)
+        if not observed:
+            return None
+        return (
+            str(observed) != str(runtime)
+            or workspace_termination_from_pod(pod) is not None
+            or _pod_has_exact_process_zero(pod)
+        )
+
+    async def retire_ended_workspace(
+        self, owner: "WorkspaceOwner", record: Mapping[str, Any]
+    ) -> bool | None:
+        """Clean up the Pod of this record when it is there and proven over.
+
+        The exact preserve clean-up of the recovery arm and the lifecycle tick,
+        for a Resume: a volume stays, and the record becomes ``deleted``.
+
+        True: done, read the record again. False: still open, and the
+        lifecycle loop finishes it. None: nothing was done, because the Pod still
+        runs, the cluster did not answer, or it has no Pod of this record any
+        more. The clean-up of a Pod that is gone could not settle: nobody can
+        prove any more that its processes stopped.
+        """
+        if await self.workspace_has_ended(owner, record) is not True:
+            return None
+        runtime = str(record[WORKSPACE_RUNTIME_INCARNATION_KEY])
+        try:
+            pod = await self.read_workspace_pod(owner)
+        except Exception:
+            return None
+        if pod is None or pod.runtime_incarnation != runtime:
+            return None
+        intent = await self.prepare_workspace_cleanup_intent(
+            owner,
+            expected_runtime_incarnation=runtime,
+            target_disposition="deleted",
+            reclaim_shared_resources=False,
+        )
+        if not isinstance(intent, dict):
+            return False
+        cleanup = await self.reconcile_workspace_cleanup_intent(
+            owner,
+            expected_runtime_incarnation=runtime,
+            intent_generation=int(intent["intent_generation"]),
+        )
+        return not cleanup.retryable
+
     async def read_workspace_pod(
         self, owner: "WorkspaceOwner"
     ) -> WorkspacePodObservation | None:
@@ -14669,10 +16276,35 @@ class ContainerProvisioner:
                 return None
             raise
         metadata = getattr(pod, "metadata", None)
+        phase = getattr(getattr(pod, "status", None), "phase", None)
+        terminating = getattr(metadata, "deletion_timestamp", None) is not None
+        ended = _pod_has_exact_process_zero(pod)
         return WorkspacePodObservation(
             runtime_incarnation=str(getattr(metadata, "uid", "") or ""),
-            phase=getattr(getattr(pod, "status", None), "phase", None),
-            terminating=getattr(metadata, "deletion_timestamp", None) is not None,
+            phase=phase,
+            terminating=terminating,
+            stopped=phase in ("Failed", "Succeeded") and ended,
+            still_stopping=terminating and not ended,
+            node=_resource_field(getattr(pod, "spec", None), "node_name", "nodeName"),
+            created_at=getattr(metadata, "creation_timestamp", None),
+        )
+
+    async def _workspace_pod_has_stopped(
+        self, owner: "WorkspaceOwner", runtime_incarnation: Any
+    ) -> bool:
+        """Whether the cluster reports the Pod of exactly this runtime as
+        stopped. No answer, no Pod or another Pod is not such a report."""
+        try:
+            pod = await self.read_workspace_pod(owner)
+        except Exception:
+            logger.info(
+                "Workspace Pod of %s %s could not be read", owner.kind, owner.id
+            )
+            return False
+        return (
+            pod is not None
+            and pod.stopped
+            and pod.runtime_incarnation == str(runtime_incarnation)
         )
 
     async def wait_for_workspace_code_server(
@@ -16304,7 +17936,8 @@ class ContainerProvisioner:
         """Create a PVC for workspace data. Idempotent.
 
         Returns ``"created"`` for a new volume, ``"reused"`` if the PVC already
-        existed (409 — i.e. a reattach), or ``None`` on failure.
+        existed (409, or 403 on a full quota — i.e. a reattach), or ``None`` on
+        failure.
         """
         if not self._k8s_available:
             return None
@@ -16416,7 +18049,12 @@ class ContainerProvisioner:
             )
             return "created"
         except Exception as e:
-            if hasattr(e, "status") and e.status == 409:
+            exists = hasattr(e, "status") and e.status == 409
+            if hasattr(e, "status") and e.status == 403:
+                # Kubernetes checks the quota before the name. When it is full, the
+                # answer is 403 also for a claim that is there.
+                exists = await self._pvc_exists(pvc_name)
+            if exists:
                 if expected_owner is not None:
                     try:
                         existing = await self._bounded_kubernetes_call(
@@ -16467,9 +18105,10 @@ class ContainerProvisioner:
                         )
                 logger.debug("PVC already exists: %s", pvc_name)
                 return "reused"
-            # A 403 here is the workspace capacity guard (Phase 3a): the
-            # orchestrator SA is allowed to create PVCs, so the only Forbidden
-            # it hits is a ResourceQuota "exceeded quota" rejection. Surface it
+            # A 403 here is the workspace capacity guard (Phase 3a) for a claim
+            # that is not there, or that could not be read: the orchestrator SA
+            # is allowed to create PVCs, so the only Forbidden it hits is a
+            # ResourceQuota "exceeded quota" rejection. Surface it
             # distinctly so an operator/alert can tell "fleet at capacity" from a
             # genuine infra failure. The caller still fails closed (no emptyDir
             # fallback) — capacity exhaustion must not silently drop durability.
@@ -16484,6 +18123,22 @@ class ContainerProvisioner:
                 return None
             logger.error("Failed to create PVC %s: %s", pvc_name, e)
             return None
+
+    async def _pvc_exists(self, pvc_name: str) -> bool:
+        """Whether a claim has this name. False also when that can't be read."""
+        try:
+            await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=pvc_name,
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                logger.warning(
+                    "Could not read whether PVC %s exists: %s", pvc_name, error
+                )
+            return False
+        return True
 
     def _require_stateless_pvc_identity(
         self,
@@ -16581,19 +18236,27 @@ class ContainerProvisioner:
                     name=pvc_name,
                     namespace=self._namespace,
                 )
+                observed = getattr(claim, "metadata", None)
+                observed_uid = getattr(observed, "uid", None)
+                if (
+                    expected_uid is not None
+                    and observed_uid not in (None, expected_uid)
+                    and getattr(observed, "deletion_timestamp", None) is None
+                ):
+                    # Whatever else it is: one from a backup need not look like
+                    # the claims this provisioner makes.
+                    logger.info(
+                        "Captured workspace PVC %s is already gone; refusing "
+                        "same-name replacement UID %s",
+                        expected_uid,
+                        observed_uid,
+                    )
+                    return _SHARED_RESOURCE_REPLACED
                 claim_uid = self._require_stateless_pvc_identity(
                     claim,
                     owner=expected_owner,
                     pvc_name=pvc_name,
                 )
-                if expected_uid is not None and claim_uid != expected_uid:
-                    logger.info(
-                        "Captured workspace PVC %s is already gone; refusing "
-                        "same-name replacement UID %s",
-                        expected_uid,
-                        claim_uid,
-                    )
-                    return _SHARED_RESOURCE_REPLACED
             except Exception as error:
                 if getattr(error, "status", None) == 404:
                     return _SHARED_RESOURCE_ABSENT
@@ -18719,8 +20382,13 @@ class ContainerProvisioner:
                         # readiness probe alone found the port only on its
                         # 5 s beat. It gives a slow start 120 s, which is the
                         # budget a create has, and then hands over: readiness
-                        # and liveness run only after it has passed, so they
-                        # need no start delay of their own.
+                        # runs only after it has passed, so it needs no start
+                        # delay of its own.
+                        # There is no liveness probe: this Pod never restarts,
+                        # so one could only kill a workspace for good, also
+                        # when just its node or network stalls. A dead sshd ends
+                        # the container by itself
+                        # (docker/workspace-entrypoint.sh).
                         "startupProbe": {
                             "tcpSocket": {"port": 30022},
                             "periodSeconds": 1,
@@ -18729,10 +20397,6 @@ class ContainerProvisioner:
                         "readinessProbe": {
                             "tcpSocket": {"port": 30022},
                             "periodSeconds": 5,
-                        },
-                        "livenessProbe": {
-                            "tcpSocket": {"port": 30022},
-                            "periodSeconds": 30,
                         },
                     }
                 ],
@@ -19649,11 +21313,13 @@ class ContainerProvisioner:
         startup_reservation: Mapping[str, Any] | None = None,
         retained_creation: SessionCreationCandidate | None = None,
         fail_on_exited_container: bool = False,
+        stop_when_gone: bool = False,
     ) -> Optional[str]:
         """Poll until the pod is ready and accepts the configured SSH key.
 
         Returns:
-            Pod IP after authenticated readiness, None on Kubernetes timeout.
+            Pod IP after authenticated readiness, None on Kubernetes timeout
+            and, with ``stop_when_gone``, as soon as there is no such Pod.
 
         Raises:
             WorkspaceSSHAuthenticationError: the pod is Kubernetes-ready but
@@ -19899,8 +21565,9 @@ class ContainerProvisioner:
                 raise
             except WorkspaceNetworkGateError:
                 raise
-            except Exception:
-                pass
+            except Exception as error:
+                if stop_when_gone and getattr(error, "status", None) == 404:
+                    return None
 
             if readiness_started_at is not None and loop.time() >= deadline:
                 break
@@ -20034,9 +21701,10 @@ class ContainerProvisioner:
             or retained_creation.namespace != self._namespace
             or expected_runtime_incarnation != retained_creation.pod_uid
             or expected_creation_generation != retained_creation.runtime_generation
-            or not pvc_name
-            or retained_creation.pvc_uid is None
-            or retained_creation.service_uid is None
+            # Without a volume, and so without a Service, only a Session that
+            # was never ready is here.
+            or (not pvc_name) != (retained_creation.pvc_uid is None)
+            or (not pvc_name) != (retained_creation.service_uid is None)
             or expected_pvc_uid not in (None, retained_creation.pvc_uid)
             or expected_seed_configmap is _UNSPECIFIED_RESOURCE_BINDING
             or (expected_seed_configmap is None)
@@ -20233,8 +21901,10 @@ class ContainerProvisioner:
             _isolated_pod_exec,
             pod_name,
             self._namespace,
+            # As root, and exec searches the image's PATH, which starts with
+            # the agent's own folder: only the image's program may answer.
             command=[
-                "ssh-keygen",
+                "/usr/bin/ssh-keygen",
                 "-lf",
                 "/var/lib/srw-system/ssh/ssh_host_ed25519_key.pub",
                 "-E",

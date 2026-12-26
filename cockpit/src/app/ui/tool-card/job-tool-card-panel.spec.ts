@@ -244,9 +244,9 @@ describe('JobToolCardPanelComponent — resume with feedback', () => {
 
     it('asks before it gives up files that are not saved, and keeps the draft', async () => {
         await render('failed');
-        resumeJob.mockImplementation((_id, _text, _agent, unsaved) => {
-            if (unsaved.discard) return of({status: 'queued'});
-            unsaved.refused();
+        resumeJob.mockImplementation((_id, _text, _agent, options) => {
+            if (options.discard) return of({status: 'queued'});
+            options.unsaved();
             return of(null);
         });
         await click(byLabel('Continue with feedback')!);

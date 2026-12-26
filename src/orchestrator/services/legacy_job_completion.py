@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
+import time
 from typing import Any
 from uuid import UUID
 
@@ -29,13 +30,19 @@ from orchestrator.services.container_provisioner import (
     WorkspaceCleanupOutcome,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-from orchestrator.services.vm_workspace_recovery_store import (
-    acquire_vm_cleanup_permit,
-    completed_cleanup_outcome,
-    complete_vm_cleanup_permit,
+from orchestrator.services.vm_provisioning_cleanup import (
+    recycle_provisioning_vm,
+    replace_vm_mark,
+    silent_vm_text,
 )
+from shared.content_redaction import sanitize_text
 from shared.task_status import could_not_do
-from shared.workspace_disk import WorkspaceTermination, WorkspaceVolumeGrowth
+from shared.workspace_disk import (
+    WORKSPACE_DISK_FULL_REASON,
+    WorkspaceDiskFullReport,
+    WorkspaceTermination,
+    WorkspaceVolumeGrowth,
+)
 
 
 CompletionCallback = Callable[..., Any]
@@ -45,6 +52,27 @@ _LEASE_REVOKING_STATUSES = {
     "failed": "job_failed",
     "cancelled": "job_cancelled",
 }
+
+
+#: What the page of a Job says that waits because of its VM.
+_DELETE_GIVES_UP = "Deleting the job gives the files up."
+VM_KEEPS_THE_FILES = (
+    "The VM of this job stopped answering. Its files are only on that VM, so SRW "
+    f"keeps it. Resume tries the same VM again. {_DELETE_GIVES_UP}"
+)
+VM_MAY_KEEP_THE_FILES = (
+    "The VM of this job stopped answering. SRW can't tell whether its files would "
+    "survive a new VM, so it keeps this one. Resume tries the same VM again. "
+    f"{_DELETE_GIVES_UP}"
+)
+VM_DISK_FULL = (
+    "The disk of this job's VM is full. Open the job's IDE and free space, then "
+    f"resume the job. Resume alone does not help. {_DELETE_GIVES_UP}"
+)
+#: The waits before each question whether the disk of a silent VM goes with it. A
+#: controller that restarts does not answer for a moment. An agent waits 60 s for
+#: the answer to its report, and each question can take 10 s.
+VM_DISK_ANSWER_PAUSES_S = (0, 2, 5)
 
 
 def _string_or_none(value: Any) -> str | None:
@@ -834,11 +862,12 @@ async def complete_job_legacy(
 
             _delay = infra_transient_backoff_seconds(_attempt)
             _next = datetime.now(timezone.utc) + timedelta(seconds=_delay)
+            _short = sanitize_text(_msg, limit=500)
             _freeze = {
                 "freeze_type": "infra_transient",
                 "next_retry_at": _next.isoformat(),
                 "attempts": _attempt,
-                "last_error": _msg[:500],
+                "last_error": _short,
             }
 
             async def _pause_infra_transient() -> dict[str, Any] | None:
@@ -855,7 +884,7 @@ async def complete_job_legacy(
                         {
                             "infra_transient": {
                                 "attempts": _attempt,
-                                "last_error": _msg[:500],
+                                "last_error": _short,
                                 "next_retry_at": _next.isoformat(),
                             }
                         },
@@ -890,7 +919,7 @@ async def complete_job_legacy(
                     _attempt,
                     INFRA_TRANSIENT_MAX_ATTEMPTS,
                     _delay,
-                    _msg[:200],
+                    _short[:200],
                 )
                 return {
                     "status": "handled",
@@ -925,8 +954,9 @@ async def complete_job_legacy(
             entry_needs_vm = bool(late_guard.get("entry_needs_vm", _job_needs_vm(job)))
             if not entry_needs_vm:
                 # --- G1: pod (sandbox/PVC) recovery -------------------------------
-                # Extracted to services.completion for testability. Probes the
-                # workspace sshd before any delete (a live pod is kept warm),
+                # Extracted to services.completion for testability. Deletes only
+                # a workspace the cluster proves to be over (a silent port is
+                # no proof),
                 # bounds attempts at the cap, and tears the last pod down on
                 # fail-loud so it cannot leak.
                 # See knowledge-base/knowledge/features/workspace_pvc_branch_a_implementation.md (G1)
@@ -994,6 +1024,11 @@ async def complete_job_legacy(
                         expected_runtime_incarnation=str(runtime_incarnation),
                     )
 
+                async def _pod_workspace_has_ended() -> bool | None:
+                    return await container_provisioner.workspace_has_ended(
+                        WorkspaceOwner.job(job_id), _get_container_context(job)
+                    )
+
                 async def _recover_pod_workspace() -> dict[str, Any]:
                     return await handle_pod_workspace_recovery(
                         job,
@@ -1004,6 +1039,7 @@ async def complete_job_legacy(
                         cleanup_service=container_provisioner,
                         grow_workspace_volume=_grow_pod_volume,
                         read_termination=_read_pod_termination,
+                        workspace_has_ended=_pod_workspace_has_ended,
                         trigger_dispatch=_trigger_dispatch,
                         completion_command_id=(
                             _effect_runner.command_id
@@ -1034,9 +1070,10 @@ async def complete_job_legacy(
 
             # --- VM recovery (legacy path) ------------------------------------
             # VM finalization is explicitly outside this Gate-3 milestone. Keep
-            # the historical duplicate guard and best-effort retirement. Publish
-            # its pause before external I/O so an already-cancelled job cannot
-            # enter recovery. This branch remains unjournaled.
+            # the historical duplicate guard and best-effort retirement. The
+            # question about the disk only reads, so it comes before the pause.
+            # The pause comes before anything is stopped, so an already-cancelled
+            # job cannot enter recovery. This branch remains unjournaled.
             vm_ctx = _get_vm_context(job)
             if vm_ctx and vm_ctx.get("recovering"):
                 logger.info(
@@ -1049,120 +1086,130 @@ async def complete_job_legacy(
                     "actions": ["vm recovery: duplicate skipped"],
                 }
 
+            # A command checked who reports when it was accepted. Without one, a
+            # late report of an earlier agent would speak about the VM of today.
+            reported_by = (
+                str(body.agent_id)
+                if legacy_pinned_completion and body.agent_id
+                else None
+            )
+
+            async def _hold_with_its_vm(
+                source: str, reason: str, failure: Exception | None = None
+            ) -> dict[str, Any]:
+                """Pause the Job until a person resumes it, and delete nothing.
+
+                One write: paused without the hold it is started again at once,
+                on the same VM.
+                """
+                if not await postgres_db.pause_job(
+                    job_id,
+                    operator_hold=True,
+                    hold_source=source,
+                    reason=reason,
+                    reported_by=reported_by,
+                    completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
+                ):
+                    await _raise_completion_control_race()
+                logger.warning(
+                    "Job %s is paused and its VM stays: %s%s",
+                    job_id,
+                    reason,
+                    " If this lasts, the VM controller may be older than this "
+                    "orchestrator."
+                    if reason == VM_MAY_KEEP_THE_FILES
+                    else "",
+                    exc_info=failure,
+                )
+                return {
+                    "status": "handled",
+                    "job_id": job_id,
+                    "new_status": "paused",
+                    "actions": ["vm recovery: VM kept, job held until Resume"],
+                }
+
             async def _recover_vm_workspace() -> dict[str, Any]:
+                if vm_ctx and WorkspaceDiskFullReport.from_error(error) is not None:
+                    # This VM answers, and another one would get the same disk.
+                    return await _hold_with_its_vm(
+                        WORKSPACE_DISK_FULL_REASON, VM_DISK_FULL
+                    )
+                if vm_ctx:
+                    # Asked before the first write. Nothing has saved this VM, so
+                    # it is replaced only when its disk stays for the next one.
+                    for pause in VM_DISK_ANSWER_PAUSES_S:
+                        takes_disk, failure = None, None
+                        await asyncio.sleep(pause)
+                        try:
+                            identity = (
+                                await vm_provisioner.capture_vm_teardown_identity(
+                                    job_id,
+                                    entity_type="job",
+                                )
+                            )
+                            takes_disk = await vm_provisioner.vm_takes_its_disk(
+                                job_id, identity
+                            )
+                        except Exception as exc:
+                            failure = exc
+                        if takes_disk is not None:
+                            break
+                    if takes_disk is not False:
+                        return await _hold_with_its_vm(
+                            "workspace_recovery_unavailable",
+                            VM_KEEPS_THE_FILES if takes_disk else VM_MAY_KEEP_THE_FILES,
+                            failure,
+                        )
                 logger.warning(
                     f"Job {job_id}: workspace unavailable — attempting VM recovery"
                 )
-                if COMPLETION_COMMANDS_ENABLED or legacy_pinned_completion:
-                    paused = await postgres_db.pause_job(
+                if not vm_ctx:
+                    # Nothing to stop: the next dispatch makes the first VM. It
+                    # stays without a record. One without a VM blocks a Delete,
+                    # and a disk that it names as kept would count as used.
+                    if not await postgres_db.pause_job(
                         job_id,
-                        **(
-                            {"completion_commands_enabled": True}
-                            if COMPLETION_COMMANDS_ENABLED
-                            else {}
-                        ),
-                    )
-                    if not paused:
+                        reported_by=reported_by,
+                        completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
+                    ):
                         await _raise_completion_control_race()
-                # Retire the exact credential-capable runtime before replacing
-                # its authority-bearing VM context.  The old flow published a
-                # small ``recovering`` object first and thereby erased the UID,
-                # SSH host-key fingerprint, and endpoint that the process-zero
-                # protocol needs.  The retirement claim itself is the absorbing
-                # pre-I/O fence; only a completed captured release may publish
-                # the fresh-provision marker.
-                vm_deleted = True
-                if vm_ctx:
-                    try:
-                        identity = await vm_provisioner.capture_vm_teardown_identity(
-                            job_id,
-                            entity_type="job",
-                        )
-                        cleanup = await acquire_vm_cleanup_permit(
-                            dependencies.workspace.recovery_store,
-                            owner_kind="job",
-                            owner_id=job_id,
-                            identity=identity,
-                            source="legacy_vm_recovery_release",
-                            purge_disk=False,
-                        )
-                        if not cleanup.allowed:
-                            raise RuntimeError(
-                                "legacy VM recovery held for workspace recovery"
-                            )
-                        disposition = completed_cleanup_outcome(cleanup)
-                        if disposition is None:
-                            release = await vm_provisioner.release_vm_captured(
-                                job_id,
-                                identity,
-                                purge_disk=False,
-                                entity_type="job",
-                                capture_snapshot=False,
-                            )
-                            disposition = release.disposition
-                            if disposition in {
-                                "completed",
-                                "identity_superseded",
-                            }:
-                                await complete_vm_cleanup_permit(
-                                    dependencies.workspace.recovery_store,
-                                    cleanup,
-                                    outcome=disposition,
-                                    provisioner=vm_provisioner,
-                                )
-                        elif disposition == "completed":
-                            await complete_vm_cleanup_permit(
-                                dependencies.workspace.recovery_store,
-                                cleanup,
-                                outcome=disposition,
-                                provisioner=vm_provisioner,
-                            )
-                        vm_deleted = disposition == "completed"
-                    except Exception:
-                        vm_deleted = False
-                        logger.exception(
-                            "VM recovery for job %s: exact retirement failed",
-                            job_id,
-                        )
-                    if not vm_deleted:
-                        logger.error(
-                            "VM recovery for job %s: delete was refused; the "
-                            "stale cloud-init Secret will fail the recreate",
-                            job_id,
-                        )
-                if vm_deleted:
-                    # Replace context.vm only after exact retirement.  The
-                    # controller keeps the deterministic rootdisk; the next
-                    # dispatch mints a new provision generation.
-                    await postgres_db.merge_job_context(
-                        job_id,
-                        {
-                            "vm": {
-                                "requested": True,
-                                "recovering": True,
-                                "previous_error": "workspace_unavailable",
-                                "rootdisk": "kept",
-                            }
-                        },
-                    )
-                if not COMPLETION_COMMANDS_ENABLED and not legacy_pinned_completion:
-                    await postgres_db.pause_job(job_id)
-                if vm_deleted:
                     _trigger_dispatch()
+                    return _vm_recovered(True)
+                # One write, before anything is stopped: the Job never runs on
+                # beside a VM that may still work on the interrupted command. The
+                # dispatcher goes on from here if this process ends, or if the
+                # guest does not answer now.
+                if not await postgres_db.pause_job(
+                    job_id,
+                    reason=silent_vm_text(vm_provisioner),
+                    vm_generation=identity.provision_generation,
+                    vm_updates=replace_vm_mark(identity),
+                    reported_by=reported_by,
+                    completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
+                ):
+                    await _raise_completion_control_race()
+                disposition = await recycle_provisioning_vm(
+                    job_id,
+                    _get_vm_context(await postgres_db.get_job(job_id)),
+                    db=postgres_db,
+                    provisioner=vm_provisioner,
+                    recovery_store=dependencies.workspace.recovery_store,
+                    now=time.time(),
+                )
+                if disposition == "completed":
+                    _trigger_dispatch()
+                return _vm_recovered(disposition == "completed")
+
+            def _vm_recovered(vm_deleted: bool) -> dict[str, Any]:
                 return {
                     "status": "handled",
                     "job_id": job_id,
                     "new_status": "paused",
                     "actions": [
-                        (
-                            "vm recovery: old VM deleted, new VM will be "
-                            "provisioned, job re-queued"
-                        )
+                        "vm recovery: old VM deleted, new VM will be "
+                        "provisioned, job re-queued"
                         if vm_deleted
-                        else (
-                            "vm recovery: old VM delete REFUSED — recreate will "
-                            "likely fail on the stale cloud-init Secret"
-                        )
+                        else "vm recovery: old VM not stopped yet, it is tried again"
                     ],
                 }
 
@@ -1600,7 +1647,9 @@ async def complete_job_legacy(
         # a full-autonomy hold would otherwise sit in pending_review silently.
         delivery_hold_reason = gate_result.get("hold_reason")
         if delivery_hold_reason and not error_message:
-            error_message = f"Delivery unproven: {delivery_hold_reason}"[:1000]
+            error_message = sanitize_text(
+                f"Delivery unproven: {delivery_hold_reason}", limit=1000
+            )
 
         # 1·evidence (E4, officer_supervision_surface §3.3): a completion
         # CLAIM that survived the gate gets its typed evidence manifest —
@@ -1977,7 +2026,10 @@ async def complete_job_legacy(
                         exc,
                         exc_info=True,
                     )
-                    return {"state": "failed", "error": str(exc)[:500]}
+                    return {
+                        "state": "failed",
+                        "error": sanitize_text(str(exc), limit=500),
+                    }
 
             outbox_delivery = await _run_completion_effect(
                 _effect_runner,

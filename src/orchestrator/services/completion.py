@@ -12,6 +12,7 @@ such as scholar spawning.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -23,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from shared.content_redaction import sanitize_text
 from shared.worker_errors import worker_workspace_exhaustion_cause
 from shared.workspace_contract import WorkspaceContractError, resolve_workspace_contract
 from shared.workspace_disk import (
@@ -511,17 +513,21 @@ def refused_resume_keeps_workspace(
     )
 
 
+#: Seconds before each look at the Pod of a workspace whose port is silent. The
+#: cluster reports the end of a container a moment after its port closed.
+WORKSPACE_END_LOOK_PAUSES_S = (0, 2, 3)
+
+
 async def probe_workspace_ssh(host: str, port: int, timeout: float = 3.0) -> bool:
     """TCP-probe the workspace sshd; True means something accepted the connect.
 
-    Used by the recovery arm to distinguish "pod is gone" from "agent
-    misclassified a live pod" (e.g. an sshd MaxSessions refusal) before doing
-    anything destructive. Any failure — refused, unroutable, timeout — is
-    False; a False probe degrades safely to the old delete-and-reprovision
-    path. knowledge-base/knowledge/issues/maxsessions_parallel_tools_false_workspace_death.md
+    True proves that the agent misclassified a live workspace (e.g. an sshd
+    MaxSessions refusal). False (refused, unroutable, time-out) proves nothing:
+    a node or a network that stalls looks the same, and without a volume the
+    home folder is deleted with the Pod. Only the cluster says whether the
+    workspace is over (``ContainerProvisioner.workspace_has_ended``).
+    knowledge-base/knowledge/issues/maxsessions_parallel_tools_false_workspace_death.md
     """
-    import asyncio
-
     try:
         _reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port), timeout
@@ -706,17 +712,24 @@ async def handle_pod_workspace_recovery(
     grow_workspace_volume: Callable[[], Awaitable[WorkspaceVolumeGrowth]] | None = None,
     read_termination: Callable[[], Awaitable[WorkspaceTermination | None]]
     | None = None,
+    workspace_has_ended: Callable[[], Awaitable[bool | None]] | None = None,
 ) -> dict[str, Any]:
     """G1 pod (sandbox/PVC) workspace recovery — the ``workspace_unavailable``
     arm of the completion endpoint, extracted for testability.
 
-    A dead transport leaves the interrupted command outcome unknown. Durable
+    A lost transport leaves the interrupted command outcome unknown. When the
+    cluster proves that the workspace is over (``workspace_has_ended``), durable
     reports atomically hold the Job and admit exact preserve cleanup; legacy
     reports get a hold without cleanup. Explicit Resume requires native cleanup
     settlement and the retained PVC. Exhaustion also holds without deletion.
 
-    A live probe retains the runtime under a no-cleanup attention hold; TCP
-    liveness does not establish that an interrupted tool had no effects.
+    Everything else keeps the runtime under a no-cleanup attention hold: a port
+    that answers does not establish that an interrupted tool had no effects,
+    and one that is silent does not establish that the workspace is over. If it
+    ends later, Resume finds that and starts a new one
+    (``ContainerProvisioner.retire_ended_workspace``). With
+    ``WORKSPACE_CLEANUP_RECONCILIATION_ENABLED`` the lifecycle tick has often
+    retired it before that.
 
     A runtime the lifecycle reconciler already retired (``status: deleted``
     after an exact preserve cleanup) is held the same way without a probe:
@@ -761,6 +774,17 @@ async def handle_pod_workspace_recovery(
             # effect when a durable owner exists; legacy callers keep their
             # historical best-effort contract.
             raise RuntimeError("durable workspace recovery delete did not complete")
+
+    async def _proven_over() -> bool:
+        """Looks again while the Pod still runs; no answer ends the looking."""
+        if workspace_has_ended is None:
+            return False
+        for pause in WORKSPACE_END_LOOK_PAUSES_S:
+            await asyncio.sleep(pause)
+            over = await workspace_has_ended()
+            if over is not False:
+                return over is True
+        return False
 
     async def _hold_dead_workspace() -> dict[str, Any]:
         termination: WorkspaceTermination | None = None
@@ -966,17 +990,18 @@ async def handle_pod_workspace_recovery(
 
     host = container_ctx.get("host")
     port = int(container_ctx.get("port") or 30022)
-    pod_alive = bool(host) and await probe(host, port)
-    if not pod_alive:
+    answers = bool(host) and await probe(host, port)
+    if not answers and await _proven_over():
         return await _hold_dead_workspace()
 
-    # A responsive sshd says nothing about an interrupted command's effects.
-    # Retain this live runtime, but require an explicit Resume decision.
+    # Neither a responsive nor a silent sshd says anything about an interrupted
+    # command's effects. Retain this runtime, but require an explicit Resume.
     outcome = await db.hold_unavailable_workspace_recovery(
         job_id,
         expected_workspace=container_ctx,
         expected_agent_id=job.get("assigned_agent_id"),
         error_detail=error.get("message") or "workspace_unavailable",
+        answers=answers,
         completion_command_id=completion_command_id,
         completion_finalizing_by=completion_finalizing_by,
     )
@@ -1989,7 +2014,7 @@ def determine_job_status(
             return (
                 "failed",
                 f"LLM endpoint unavailable — {detail}. Giving up. Last error: "
-                f"{str(summary)[:200]}"
+                f"{sanitize_text(str(summary), limit=200)}"
                 + (f" (model '{model}')" if model else "")
                 + ". Check the model endpoint/provider (Settings → Models).",
             )
@@ -2009,7 +2034,7 @@ def determine_job_status(
                     "Deterministic LLM request rejection — the identical "
                     "(normalized) error failed two consecutive backoff cycles; "
                     f"retrying cannot fix this input. Last error: "
-                    f"{str(summary)[:200]}. The request/history is likely "
+                    f"{sanitize_text(str(summary), limit=200)}. The request/history is likely "
                     "poisoned or the model config is wrong — resume with "
                     "feedback (compacts context) or fix the model "
                     "(Settings → Models).",
@@ -2043,7 +2068,7 @@ def determine_job_status(
                 if fd.get("endpoint_unreachable"):
                     return (
                         "failed",
-                        f"{str(fd.get('error_summary'))[:300]}. The job tried "
+                        f"{sanitize_text(str(fd.get('error_summary')), limit=300)}. The job tried "
                         f"again on {repeats} consecutive backoff cycles and gave "
                         "up. Check the installation's network and DNS, and the "
                         "endpoint's address (Settings → Models → Providers), then resume "
@@ -2062,7 +2087,7 @@ def determine_job_status(
                     "idle endpoint, so this is not an outage that waiting can "
                     f"clear. Giving up instead of burning the "
                     f"{LLM_OUTAGE_CEILING_SECONDS / 3600:.0f}h ceiling. First "
-                    f"error of the last attempt: {str(summary)[:200]}. Resume "
+                    f"error of the last attempt: {sanitize_text(str(summary), limit=200)}. Resume "
                     "with feedback (compacts context) or check the model "
                     "endpoint/provider (Settings → Models)."
                     + (

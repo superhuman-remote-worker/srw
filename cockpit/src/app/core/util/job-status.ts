@@ -1,5 +1,7 @@
 import {BadgeTone} from '../../ui/badge/badge.component';
-import type {WorkspaceCreationView} from '../models/api.model';
+import type {WorkspaceCreationView, WorkspaceLifecycleView} from '../models/api.model';
+import {waitsForLastVolume, workspaceLifecycleReasonKey} from './vm-lifecycle';
+import {workspaceCreationMessageKey, workspaceCreationMessageParams} from './workspace-creation';
 
 /**
  * Shared job-status vocabulary.
@@ -113,16 +115,137 @@ const RETIRABLE_STARTUP_ATTENTION_REASONS: ReadonlySet<string> = new Set([
     'ssh_deadline',
 ]);
 
-export interface JobsListResumeView extends JobOutcomeView {
-    workspace_creation?: Pick<WorkspaceCreationView, 'state' | 'reason_code'> | null;
+/** What a paused job waits for. */
+export type PausedWait =
+    /** An agent that is free. */
+    | 'agent'
+    /** Its workspace, which starts by itself. */
+    | 'workspace'
+    /** The server, which goes on by itself and says in `error_message` what is in the way. */
+    | 'server'
+    /** A Resume; nothing goes on without one. */
+    | 'resume'
+    /** The answer to its request for a VM, in the inbox. */
+    | 'decision'
+    /** A job above it that is stopped; it goes on with that one. */
+    | 'parent'
+    /** Something a Resume does not change; the server refuses it. */
+    | 'blocked';
+
+export interface PausedJobView {
+    error_message?: string | null;
+    vm_creation?: {resumable?: boolean; state?: string} | null;
+    workspace_creation?: Pick<WorkspaceCreationView, 'state' | 'reason_code' | 'automatic_retries_left'> | null;
+    workspace_lifecycle?: WorkspaceLifecycleView | null;
+    /** The single job has `freeze_data`, a row of the list only its type. */
+    freeze_data?: unknown;
+    freeze_type?: string | null;
+    /** Who holds it, from its row or its progress: null when nobody does,
+     *  undefined when that is not known. */
+    held_by?: string | null;
+    /** The stopped job above it that it waits for. */
+    held_by_job_id?: string | null;
+}
+
+/** `held_by` of a job whose last report the server could not process. */
+const REPORT_PARKED = 'completion_report_parked';
+/** `held_by` of a job whose Resume the server refuses: its report is parked, or
+ *  its worker was lost in the middle of a command. */
+const REFUSES_RESUME: ReadonlySet<unknown> = new Set([REPORT_PARKED, 'worker_execution_outcome_unknown']);
+
+/** Stops that `held_by` does not name, and that no sweeper of the server ends. */
+const RESUME_FREEZES: ReadonlySet<unknown> = new Set(['project_archived', 'redispatch_livelock']);
+
+/** Why the job is frozen. A row without the field is of an older server. */
+function freezeType(job: Pick<PausedJobView, 'freeze_data' | 'freeze_type'>): unknown {
+    return job.freeze_type === undefined ? asRecord(job.freeze_data)?.['freeze_type'] : job.freeze_type;
+}
+
+/** Whether the job waits until the last Pod of its workspace, which is asleep, has stopped. */
+function waitsForLastPod(job: Pick<PausedJobView, 'workspace_lifecycle'>): boolean {
+    return job.workspace_lifecycle?.state === 'suspended' && job.workspace_lifecycle.reason_code === 'last_pod_stopping';
 }
 
 /**
- * Whether the Jobs list offers Resume (its button and its row menu): a job
- * that stopped (`failed`, `cancelled`), a `paused` one (only Resume lifts an
- * operator pause hold, and a paused job's starting workspace is kept), a VM
- * creation that asks for a retry, and a `created` job whose workspace ran out
- * of time starting.
+ * What a paused job waits for, and so whether a person has to do something.
+ * The one place that decides it, for the Jobs list and the job's page.
+ *
+ * Where it is not known who holds the job, a Resume is offered, unless the job
+ * itself says that it does nothing.
+ *
+ * What stops the job itself comes before a stopped parent: a Resume ends the
+ * one, and the job then waits for the other.
+ */
+export function pausedWait(job: PausedJobView): PausedWait {
+    if (REFUSES_RESUME.has(job.held_by)) return 'blocked';
+    const freeze = freezeType(job);
+    if (freeze === 'vm_upgrade_required') return 'decision';
+    if (job.vm_creation) {
+        // The server takes a Resume of an archived job here, also while its VM starts.
+        if (job.vm_creation.resumable || freeze === 'project_archived') return 'resume';
+        if (job.held_by || job.vm_creation.state === 'attention') return 'blocked';
+        return job.held_by_job_id ? 'parent' : 'workspace';
+    }
+    const creation = job.workspace_creation;
+    if (creation?.state === 'attention' && !creation.automatic_retries_left) {
+        return RETIRABLE_STARTUP_ATTENTION_REASONS.has(creation.reason_code) ? 'resume' : 'blocked';
+    }
+    // A held start also where an administrator has to act first (`volume_replaced`):
+    // only a Resume finds out that it is repaired.
+    if (job.held_by || job.workspace_lifecycle?.state === 'wake_held' || RESUME_FREEZES.has(freeze)) return 'resume';
+    if (job.held_by_job_id) return 'parent';
+    if (waitsForLastVolume(job)) return 'workspace';
+    if (job.held_by === undefined) return 'resume';
+    if (creation || job.workspace_lifecycle?.state === 'waking' || waitsForLastPod(job)) return 'workspace';
+    return job.error_message?.trim() ? 'server' : 'agent';
+}
+
+/** The label of a job's badge: what a paused one waits for when no Resume is
+ *  asked for, else its status. Null for a status without a label. */
+export function jobBadgeKey(job: JobsListResumeView | null | undefined): string | null {
+    const status = effectiveJobStatus(job);
+    switch (job && status === 'paused' ? pausedWait(job) : null) {
+        case 'agent': return 'jobResult.queued';
+        case 'workspace': return 'jobs.lifecycle.state.waking';
+        case 'decision': return 'jobs.status.waiting_approval';
+        default: return jobStatusLabelKey(status);
+    }
+}
+
+/** What stops a paused job from outside of it. An older text of the server on
+ *  the job is about something else then. */
+export function heldCopy(job: JobsListResumeView | null | undefined): {key: string} | null {
+    if (!job || effectiveJobStatus(job) !== 'paused') return null;
+    if (job.held_by === REPORT_PARKED) return {key: 'jobs.detail.reportParked'};
+    const wait = pausedWait(job);
+    if (wait === 'resume' && freezeType(job) === 'project_archived') return {key: 'jobs.detail.projectArchived'};
+    return wait === 'parent' ? {key: 'jobs.detail.parentStopped'} : null;
+}
+
+/** Why a job is paused, where the locale files have a text for it; else the server wrote one. */
+export function pausedCopy(
+    job: Omit<JobsListResumeView, 'workspace_creation'> & {workspace_creation?: WorkspaceCreationView | null},
+): {key: string; params?: {exitCode?: number}} | null {
+    const held = heldCopy(job);
+    if (held) return held;
+    const lifecycle = job.workspace_lifecycle;
+    if (lifecycle?.reason_code && (lifecycle.state === 'wake_held' || lifecycle.state === 'waking'
+        || (waitsForLastPod(job) && job.held_by === null))) {
+        return {key: workspaceLifecycleReasonKey(lifecycle.reason_code)};
+    }
+    const creation = job.workspace_creation;
+    return creation
+        ? {key: workspaceCreationMessageKey(creation), params: workspaceCreationMessageParams(creation)}
+        : null;
+}
+
+export interface JobsListResumeView extends Omit<JobOutcomeView, 'vm_creation'>, PausedJobView {}
+
+/**
+ * Whether the Jobs list and the job's page offer Resume: a job that stopped
+ * (`failed`, `cancelled`), a `paused` one that waits for it
+ * ({@link pausedWait}), a VM creation that asks for a retry, and a `created`
+ * job whose workspace ran out of time starting.
  *
  * Any other `created` job is being started by the dispatcher: Resume there
  * did nothing useful. While its workspace was starting the server answered
@@ -135,16 +258,17 @@ export function canResumeFromJobsList(job: JobsListResumeView | null | undefined
         return false;
     }
     const status = job.status ?? '';
+    if (status === 'paused') return pausedWait(job) === 'resume';
     if (job.vm_creation) {
         return job.vm_creation.resumable === true
-            && ['created', 'paused', 'failed', 'cancelled'].includes(status);
+            && ['created', 'failed', 'cancelled'].includes(status);
     }
     if (status === 'created') {
         const creation = job.workspace_creation;
         return creation?.state === 'attention'
             && RETIRABLE_STARTUP_ATTENTION_REASONS.has(creation.reason_code);
     }
-    return status === 'failed' || status === 'cancelled' || status === 'paused';
+    return status === 'failed' || status === 'cancelled';
 }
 
 /**

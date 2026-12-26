@@ -14,11 +14,12 @@ vm_ssh_readiness_probe_unroutable_from_orchestrator.md:
 """
 
 import os
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from orchestrator.application import preparation as preparation_composition
 from orchestrator.services import job_workspace_runtime as job_workspace_runtime_module
+from shared.vm_disk_unusable import DISK_UNUSABLE_TEXT
 
 os.environ.setdefault("VECTOR_DB_URL", "postgresql://test@localhost/test")
 
@@ -188,3 +189,22 @@ class TestFailVmParkedJob:
         assert "provisioning exhausted after 3 attempts" in kwargs["error_message"]
         assert "resume" in kwargs["error_message"].lower()
         assert "clear context.vm" not in kwargs["error_message"].lower()
+
+    @pytest.mark.asyncio
+    async def test_a_resume_is_not_advised_for_a_disk_that_cannot_be_used(self):
+        """It is refused again until an operator has looked at the disk."""
+        store = MagicMock(update_job_status=AsyncMock())
+
+        await job_workspace_runtime_module.fail_vm_parked_job(
+            "job-parked", DISK_UNUSABLE_TEXT, dependencies=MagicMock(store=store)
+        )
+
+        store.update_job_status.assert_awaited_once_with(
+            "job-parked",
+            status="failed",
+            error_message=(
+                "VM provisioning failed: The disk of this VM can't be used. It may "
+                "still hold files, so it was not replaced. An operator has to look "
+                "at it before the VM can start."
+            ),
+        )

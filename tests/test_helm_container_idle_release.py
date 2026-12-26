@@ -104,6 +104,29 @@ def test_a_missing_idle_release_block_renders_the_default_deadline():
     assert _env(rendered, _orchestrator(rendered))[START_DEADLINE] == "900"
 
 
+@pytest.mark.parametrize(
+    ("settings", "on"),
+    [
+        ([], True),
+        (["orchestrator.jobFinalSave.enabled=false"], False),
+        (["orchestrator.jobFinalSave.enabled=true"], True),
+        # Values from before it was there (--reuse-values) do not turn it off.
+        (["orchestrator.jobFinalSave=null"], True),
+        (["orchestrator.jobFinalSave.enabled=null"], True),
+    ],
+    ids=["default", "off", "on", "block_null", "enabled_unset"],
+)
+def test_the_save_at_a_jobs_end_is_on_unless_it_is_turned_off(
+    settings, on, monkeypatch
+):
+    from orchestrator.services.job_final_save import job_final_save_enabled
+
+    rendered = render(*settings)
+    value = _env(rendered, _orchestrator(rendered))["JOB_FINAL_SAVE_ENABLED"]
+    monkeypatch.setenv("JOB_FINAL_SAVE_ENABLED", value)
+    assert job_final_save_enabled() is on
+
+
 RECLAIM_ON_IDLE = "WORKSPACE_RECLAIM_ON_IDLE"
 
 
@@ -160,7 +183,7 @@ def _size_limit(rendered):
 def test_orchestrator_has_a_bounded_snapshot_tmp_volume():
     rendered = render()
     volume, mount = _snapshot_tmp(rendered)
-    assert volume["emptyDir"]["sizeLimit"] == "32Gi"
+    assert volume["emptyDir"]["sizeLimit"] == "50Gi"
     assert mount["mountPath"] == "/var/lib/srw-snapshot-tmp"
     env = _env(rendered, _orchestrator(rendered))
     assert env["SNAPSHOT_TMPDIR"] == "/var/lib/srw-snapshot-tmp"
@@ -171,9 +194,10 @@ def test_orchestrator_has_a_bounded_snapshot_tmp_volume():
 @pytest.mark.parametrize(
     ("settings", "expected"),
     [
-        ([], "32Gi"),
-        (["s3.snapshotMaxSizeGb=20"], "60Gi"),
-        (["s3.snapshotMaxSizeGb=100"], "300Gi"),
+        ([], "50Gi"),
+        (["s3.snapshotMaxSizeGb=5"], "32Gi"),
+        (["s3.snapshotMaxSizeGb=20"], "100Gi"),
+        (["s3.snapshotMaxSizeGb=100"], "500Gi"),
         (["orchestrator.snapshotTmp.sizeLimit=5Gi"], "5Gi"),
         (
             ["orchestrator.snapshotTmp.sizeLimit=5Gi", "s3.snapshotMaxSizeGb=100"],
@@ -181,15 +205,16 @@ def test_orchestrator_has_a_bounded_snapshot_tmp_volume():
         ),
         (
             ["orchestrator.snapshotTmp.sizeLimit=null", "s3.snapshotMaxSizeGb=20"],
-            "60Gi",
+            "100Gi",
         ),
-        (["orchestrator.snapshotTmp.sizeLimit=", "s3.snapshotMaxSizeGb=20"], "60Gi"),
-        (["orchestrator.snapshotTmp=null", "s3.snapshotMaxSizeGb=20"], "60Gi"),
+        (["orchestrator.snapshotTmp.sizeLimit=", "s3.snapshotMaxSizeGb=20"], "100Gi"),
+        (["orchestrator.snapshotTmp=null", "s3.snapshotMaxSizeGb=20"], "100Gi"),
         # Unset, the orchestrator reads its own default of 10.
-        (["s3.snapshotMaxSizeGb=null"], "32Gi"),
+        (["s3.snapshotMaxSizeGb=null"], "50Gi"),
     ],
     ids=[
         "default",
+        "max_5",
         "max_20",
         "max_100",
         "explicit",
@@ -233,7 +258,7 @@ def _render_with_values(tmp_path, values, *, check=True):
 
 @pytest.mark.parametrize(
     ("given", "expected"),
-    [("20", "60Gi"), (20, "60Gi"), (20.0, "60Gi"), (0, "32Gi"), (2000, "6000Gi")],
+    [("20", "100Gi"), (20, "100Gi"), (20.0, "100Gi"), (0, "32Gi"), (2000, "10000Gi")],
     ids=["string", "integer", "float", "zero", "large"],
 )
 def test_snapshot_max_size_may_be_a_string_or_a_number(tmp_path, given, expected):

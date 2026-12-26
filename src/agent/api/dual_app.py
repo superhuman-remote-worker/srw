@@ -1532,6 +1532,7 @@ def create_dual_app(config_path: Optional[str] = None) -> FastAPI:
         )
 
         job_id = _current_job_id
+        task = _current_job_task
         _request_stop("cancel")
 
         logger.info(f"Cancel requested for job {job_id}")
@@ -1545,12 +1546,21 @@ def create_dual_app(config_path: Optional[str] = None) -> FastAPI:
                 "graceful": True,
             }
         except asyncio.TimeoutError:
-            if _current_job_task and not _current_job_task.done():
-                _current_job_task.cancel()
+            if _current_job_task is task and task and not task.done():
+                task.cancel()
                 try:
-                    await _current_job_task
+                    await task
                 except asyncio.CancelledError:
                     pass
+            if _current_job_task is not task:
+                # The job is over: it ended by itself, or another cancel ended
+                # it. What the pod does now is not this call's to stop.
+                return {
+                    "job_id": job_id,
+                    "status": "cancelled",
+                    "reason": "The job had already ended",
+                    "graceful": True,
+                }
             # The hard-killed task re-raises CancelledError without resetting
             # _pod_state, so reset here or the pod strands at WORKING (zombie).
             # _reset_to_idle also nulls _current_job_id/_task and clears stop

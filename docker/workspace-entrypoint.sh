@@ -1,10 +1,23 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # =============================================================================
 # Workspace container entrypoint
 # Seeds dotfiles, installs SSH key, starts code-server + SSHD.
 # =============================================================================
 
 set -e
+
+# This script runs as root, and /home/agent-host is the agent's: on a volume it
+# outlives the container, and the image puts its .local/bin first on PATH. So
+# root looks for programs in the system folders only, and -p above ignores
+# shell hooks and functions from the environment. The image's PATH is only
+# carried along, for the commands that run as agent-host after su.
+# For the same reason root never writes to, or changes the owner of, a path the
+# agent can replace with a link: such steps run as agent-host.
+SRW_AGENT_RUNTIME_PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+export SRW_AGENT_RUNTIME_PATH
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+cd /
 
 # Cooperative process-retirement identity.  Code-server terminals and other
 # workspace residents inherit this exact owner+Pod-UID tag; public stateless
@@ -41,14 +54,17 @@ fi
 chown agent-host:agent-host /home/agent-host
 if [ ! -f /home/agent-host/.workspace-initialized ]; then
     su -s /bin/sh agent-host -c \
-        'cp -rn /etc/skel.agent-host/. /home/agent-host/ && touch /home/agent-host/.workspace-initialized'
+        'PATH=$SRW_AGENT_RUNTIME_PATH; export PATH; cp -rn /etc/skel.agent-host/. /home/agent-host/ && touch /home/agent-host/.workspace-initialized'
 fi
 
 # ---------------------------------------------------------------------------
 # 1b. Ensure workspace directory exists (clean target for git clone)
 # ---------------------------------------------------------------------------
-mkdir -p /home/agent-host/workspace
-chown agent-host:agent-host /home/agent-host/workspace
+su -s /bin/sh agent-host -c \
+    'PATH=$SRW_AGENT_RUNTIME_PATH; export PATH; mkdir -p /home/agent-host/workspace'
+# sudo or an older image can have left the folder to root. -h: a link the agent
+# put in its place changes hands itself, never what it points to.
+chown -h agent-host:agent-host /home/agent-host/workspace
 
 # ---------------------------------------------------------------------------
 # 1c. Link the image's Playwright browsers into ~/.cache/ms-playwright, where
@@ -170,11 +186,14 @@ fi
 #     The orchestrator mounts a ConfigMap carrying a self-contained seed.sh
 #     that writes the user's stored config into /var/lib/code-server/User and
 #     sets each file's mtime (so the settings sweeper won't re-pull an
-#     untouched seed). Runs as root before the su to agent-host below, so its
-#     chown succeeds. Best-effort — a failure must not stop the workspace.
+#     untouched seed). The image gives those folders to agent-host, and so does
+#     the seed, so it runs as agent-host. Best-effort — a failure must not stop
+#     the workspace.
 # ---------------------------------------------------------------------------
 if [ -f /mnt/code-server-config/seed.sh ]; then
-    sh /mnt/code-server-config/seed.sh || echo "code-server seed failed (non-fatal)" >&2
+    su -s /bin/sh agent-host -c \
+        'PATH=$SRW_AGENT_RUNTIME_PATH; export PATH; exec /bin/sh /mnt/code-server-config/seed.sh' \
+        || echo "code-server seed failed (non-fatal)" >&2
 fi
 
 # ---------------------------------------------------------------------------
@@ -232,29 +251,34 @@ fi
 #     `su` (which is why the process tag above is re-exported explicitly).
 #     /var/lib/code-server is container-local, not the workspace PVC, so the
 #     credential dies with the Pod and never lands in a snapshot.
+#     agent-host writes it: the folder is the agent's, and SSH is already
+#     listening here, so a link in its place must not redirect root.
 CODE_SERVER_CONFIG=/var/lib/code-server/.srw-auth.yaml
 if [ -z "${HASHED_PASSWORD:-}" ]; then
     echo "code-server NOT started: no workspace credential was injected" >&2
     echo "  (set IDE_CREDENTIAL_KEY on the orchestrator; see ide_credentials.py)" >&2
 else
-    printf 'auth: password\nhashed-password: "%s"\n' "$HASHED_PASSWORD" \
-        > "$CODE_SERVER_CONFIG"
-    chown agent-host:agent-host "$CODE_SERVER_CONFIG"
-    chmod 0600 "$CODE_SERVER_CONFIG"
-    # Drop it from this process's environment so it is not inherited by the
-    # agent's own shells further down the tree.
-    unset HASHED_PASSWORD
-    # --disable-proxy: code-server would otherwise serve whatever listens on a
-    # workspace port at /proxy/<port>/ and /absproxy/<port>/. The IDE is
-    # reached through /api/ide/<id>/proxy/, so such a page would run on the
-    # origin that serves /api, with the viewer's session.
-    su -s /bin/sh agent-host -c "$CODE_SERVER_PROCESS_PREFIX code-server \
-        --config $CODE_SERVER_CONFIG \
-        --bind-addr 0.0.0.0:38080 \
-        --disable-proxy \
-        --user-data-dir /var/lib/code-server \
-        --extensions-dir /var/lib/code-server/extensions \
-        /home/agent-host/workspace" &
+    if printf 'auth: password\nhashed-password: "%s"\n' "$HASHED_PASSWORD" \
+        | su -s /bin/sh agent-host -c \
+            "umask 077; /bin/cat > $CODE_SERVER_CONFIG && /bin/chmod 0600 $CODE_SERVER_CONFIG"; then
+        # Drop it from this process's environment so it is not inherited by the
+        # agent's own shells further down the tree.
+        unset HASHED_PASSWORD
+        # --disable-proxy: code-server would otherwise serve whatever listens on
+        # a workspace port at /proxy/<port>/ and /absproxy/<port>/. The IDE is
+        # reached through /api/ide/<id>/proxy/, so such a page would run on the
+        # origin that serves /api, with the viewer's session.
+        su -s /bin/sh agent-host -c "PATH=\"\$SRW_AGENT_RUNTIME_PATH\"; export PATH; $CODE_SERVER_PROCESS_PREFIX code-server \
+            --config $CODE_SERVER_CONFIG \
+            --bind-addr 0.0.0.0:38080 \
+            --disable-proxy \
+            --user-data-dir /var/lib/code-server \
+            --extensions-dir /var/lib/code-server/extensions \
+            /home/agent-host/workspace" &
+    else
+        unset HASHED_PASSWORD
+        echo "code-server NOT started: its workspace credential could not be written" >&2
+    fi
 fi
 
 # ---------------------------------------------------------------------------

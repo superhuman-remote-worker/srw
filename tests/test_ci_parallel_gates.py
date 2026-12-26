@@ -37,6 +37,7 @@ def test_parallel_jobs_preserve_publication_gates(branch):
         "canvas",
         "cloud-review",
         "legion",
+        "job-result",
         "live-talk",
     ]
     assert browser["needs"] == ["test-cockpit-build"]

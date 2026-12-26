@@ -46,6 +46,7 @@ from orchestrator.services.canvas_files import (
 )
 from orchestrator.services.gitea import GiteaPathError, validate_gitea_name
 from orchestrator.services.ide_proxy import contain_ide_status_for
+from orchestrator.services.session_workspace_view import wake_volume_reason
 from orchestrator.services.ssh_gateway_targets import workspace_restore_on_its_way
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.stateless_workspace_upgrade import (
@@ -113,10 +114,15 @@ async def start_thread_ide_session(
     thread_id: str,
     request: Request,
     *,
+    lease_id: str | None = None,
     dependencies: ThreadFilesDependencies = Depends(get_thread_files_dependencies),
 ) -> dict[str, Any]:
-    """One explicit owner gesture admits a bounded pinned-VM IDE connection."""
-    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+    """One explicit owner gesture admits a bounded pinned-VM IDE connection.
+
+    ``lease_id`` names the connection an earlier start admitted while the VM
+    slept: the IDE starts on exactly that one, and no other is ever minted.
+    """
+    from orchestrator.services.vm_idle_access import VMIdleAccessLost, VMIdleAccessStore
     from orchestrator.services.vm_ide_transport import (
         VMIDEUnavailable,
         matches_admitted_runtime,
@@ -132,9 +138,18 @@ async def start_thread_ide_session(
             status_code=409, detail="VM IDE is not available for this session"
         )
     access = VMIdleAccessStore(dependencies.store)
-    lease = await access.request(
-        owner_kind="thread", owner_id=thread_id, kind="ide", user_id=str(user["id"])
-    )
+    if lease_id is None:
+        lease = await access.request(
+            owner_kind="thread", owner_id=thread_id, kind="ide", user_id=str(user["id"])
+        )
+    else:
+        lease = await access.inspect_for_user(
+            lease_id,
+            owner_kind="thread",
+            owner_id=thread_id,
+            kind="ide",
+            user_id=str(user["id"]),
+        )
     if lease is None:
         raise HTTPException(status_code=409, detail="VM access authority changed")
     lease_id = str(lease["id"])
@@ -162,19 +177,40 @@ async def start_thread_ide_session(
         )
         raise HTTPException(status_code=503, detail="VM IDE transport is unavailable")
     try:
-        proof = await dependencies.vm_ide_transport.start_and_probe(
-            thread_id,
+        # The tab may close or expire while the guest command runs. This hold
+        # is not the tab's, so a sleep waits until the start is done.
+        async with access.ide_operation(
+            lease_id,
             owner_kind="thread",
-            expected_generation=lease["provision_generation"],
-            expected_vm_uid=lease["vm_uid"],
-        )
+            owner_id=thread_id,
+            user_id=str(user["id"]),
+        ):
+            proof = await dependencies.vm_ide_transport.start_and_probe(
+                thread_id,
+                owner_kind="thread",
+                expected_generation=lease["provision_generation"],
+                expected_vm_uid=lease["vm_uid"],
+            )
         if not matches_admitted_runtime(
             proof,
             lease["provision_generation"],
             lease["vm_uid"],
         ):
             raise VMIDEUnavailable("ide_runtime_changed")
-    except VMIDEUnavailable as exc:
+    except (VMIDEUnavailable, VMIdleAccessLost) as exc:
+        # Started, not ready yet: the open tab polls on, on a renewed lease.
+        if str(exc) == "ide_service_starting" and await access.renew(
+            lease_id,
+            owner_kind="thread",
+            owner_id=thread_id,
+            kind="ide",
+            claimant=lease["claimed_by"],
+        ):
+            return {
+                "status": "restoring",
+                "code_server_url": None,
+                "access_lease_id": lease_id,
+            }
         await access.close_for_user(
             lease_id,
             owner_kind="thread",
@@ -182,6 +218,8 @@ async def start_thread_ide_session(
             kind="ide",
             user_id=str(user["id"]),
         )
+        if isinstance(exc, VMIdleAccessLost):
+            raise HTTPException(status_code=409, detail={"code": str(exc)}) from exc
         return {"status": "unavailable", "code_server_url": None, "code": exc.code}
     if (
         await access.inspect_for_user(
@@ -317,7 +355,7 @@ async def get_thread_ide_status(
             thread_id
         )
         if active is not None:
-            if lease_id is not None and not active["wake_requested"]:
+            if lease_id is not None and active.get("wake_requested") is not True:
                 # Nothing is waking the VM for this lease; only a new open can.
                 return {
                     **lifecycle,
@@ -397,6 +435,25 @@ async def get_thread_ide_status(
             ):
                 raise VMIDEUnavailable("ide_runtime_changed")
         except VMIDEUnavailable as exc:
+            if exc.code == "ide_service_not_started":
+                if (
+                    await VMIdleAccessStore(dependencies.store).inspect_for_user(
+                        lease_id,
+                        owner_kind="thread",
+                        owner_id=thread_id,
+                        kind="ide",
+                        user_id=str(user["id"]),
+                    )
+                    is not None
+                ):
+                    return {
+                        **lifecycle,
+                        "status": "ready",
+                        "code_server_url": None,
+                        "access_lease_id": lease_id,
+                        "requires_activation": True,
+                        "gitea_url": gitea_url,
+                    }
             return {
                 **lifecycle,
                 "status": "unavailable",
@@ -473,14 +530,27 @@ async def get_thread_ide_status(
     # A stateless Session's files are being brought back into a new Pod (a
     # wake or a Resume), from the restore's arming until the extract publishes
     # the record ready. The IDE does not wait for it or start it, and a
-    # Session that is ended or stopped is not being restored for anyone.
+    # Session that is ended or stopped is not being restored for anyone. One
+    # whose volume the wake did not find is not either: the answer names that.
     if (
         thread.get("execution_lane") == "stateless"
-        and workspace_restore_on_its_way(ws_ctx)
         and thread.get("status") != "ended"
         and not _stateless_stop_marked(metadata)
     ):
-        return {"status": "restoring", "code_server_url": None, "gitea_url": gitea_url}
+        volume_reason = wake_volume_reason(ws_ctx)
+        if volume_reason is not None:
+            return {
+                "status": "unavailable",
+                "code_server_url": None,
+                "code": volume_reason,
+                "gitea_url": gitea_url,
+            }
+        if workspace_restore_on_its_way(ws_ctx):
+            return {
+                "status": "restoring",
+                "code_server_url": None,
+                "gitea_url": gitea_url,
+            }
 
     return {"status": "unavailable", "code_server_url": None, "gitea_url": gitea_url}
 

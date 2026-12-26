@@ -324,7 +324,10 @@ async def test_reconstructed_release_reuses_completed_permit_without_second_dele
     provisioner.release_vm_captured = AsyncMock(
         side_effect=AssertionError("must not repeat completed physical delete")
     )
-    provisioner.attest_vm_idle_stop = AsyncMock(return_value=evidence)
+    provisioner.attest_vm_idle_stop = AsyncMock(
+        return_value={**evidence, "guest_stop": "killed"}
+    )
+    provisioner.vm_takes_its_disk = AsyncMock(return_value=False)
     service = VMIdleLifecycleService(db, provisioner, VMWorkspaceRecoveryStore(db))
     claimed = await service.store.claim(str(operation["id"]), claimant=service.claimant)
     assert claimed is not None
@@ -337,8 +340,10 @@ async def test_reconstructed_release_reuses_completed_permit_without_second_dele
         "SELECT state,release_evidence FROM vm_resource_reservations WHERE request_id=$1",
         retry["request_id"],
     )
+    assert json.loads(receipt["stop_evidence"])["guest_stop"] == "killed"
+    # The controller was restarted since: it does not know any more.
     assert await VMIdleLifecycleStore(db).complete_release(
-        str(operation["id"]), evidence=evidence
+        str(operation["id"]), evidence={**evidence, "guest_stop": "unknown"}
     )
     assert dict(
         await db.fetchrow(
@@ -405,15 +410,20 @@ async def test_nonterminal_resume_intent_survives_proven_stop(db, monkeypatch, k
         wake = await store.request_wake(str(retry["job_id"]), execution_requested=True)
         assert wake is not None and wake["id"] == operation["id"]
     else:
-        assert await db.queue_stateless_job_for_resume(
+        # An open release refuses the ordinary resume write. A Job that was
+        # queued past it before that rule is still settled with its intent.
+        assert not await db.queue_stateless_job_for_resume(
             str(retry["job_id"]),
             expected_status="waiting_for_reply",
         )
-        assert (
-            await db.fetchval(
-                "SELECT workspace_idle_episode FROM jobs WHERE id=$1", retry["job_id"]
-            )
-            is None
+        await db.execute(
+            "UPDATE jobs SET status='paused',freeze_data=NULL,"
+            "workspace_idle_revision=workspace_idle_revision+1,"
+            "workspace_idle_episode=NULL WHERE id=$1",
+            retry["job_id"],
+        )
+        await db.execute(
+            "UPDATE run_queue SET state='queued' WHERE unit_id=$1", retry["job_id"]
         )
     before = await db.fetchrow(
         "SELECT j.status,q.state FROM jobs j JOIN run_queue q ON q.unit_id=j.id WHERE j.id=$1",

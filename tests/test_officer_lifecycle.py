@@ -1297,11 +1297,6 @@ class TestEndThreadReroute:
             AsyncMock(return_value=False),
         )
         monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
-        )
-        monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
         )
         db.get_project_officer = AsyncMock(return_value=_post_row(thread_id=THREAD_ID))
@@ -1362,11 +1357,6 @@ class TestEndThreadReroute:
             AsyncMock(return_value=False),
         )
         monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
-        )
-        monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
         )
         monkeypatch.setattr(
@@ -1383,6 +1373,76 @@ class TestEndThreadReroute:
             ).end_thread_flow(THREAD_ID, thread, permanent=False, force=False)
         db.end_thread.assert_not_awaited()
         db.settle_pinned_thread_retirement.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("jobs_run", (True, False))
+    async def test_a_delete_asks_for_the_jobs_and_the_files_at_once(
+        self, db, monkeypatch, jobs_run
+    ):
+        """The yes to the files is a force, and that does not ask for the jobs."""
+        job = {"job_id": "j1", "status": "processing", "slot": "line", "title": "x"}
+        db.officer_jobs_in_flight = AsyncMock(return_value=[job] if jobs_run else [])
+        monkeypatch.setattr(
+            thread_retirement_module,
+            "thread_turn_in_flight",
+            AsyncMock(return_value=False),
+        )
+        place = "~/unsent-cloud-files/old-20261225T010000Z"
+        files = {"folder": "old", "count": 1, "files": ["a.odt"], "kept_in": place}
+        thread = _officer_thread(execution_lane="pinned")
+        thread["metadata"]["cloud_uploads_lost"] = {"folders": [files]}
+        db.get_thread = AsyncMock(return_value=thread)
+        delete = controls_composition.thread_retirement_operations(
+            orch_main.app.state.resources
+        ).end_thread_flow
+
+        if jobs_run:
+            assert await delete(THREAD_ID, thread, permanent=True, force=False) == {
+                "status": "in_flight",
+                "warning": "1 job(s) in flight on this post. Decommission leaves them "
+                "running; retry with force=true to proceed. Files of a cloud folder "
+                f"that were not uploaded are in {place} in the session's home folder. "
+                "A permanent delete removes them. To keep them, resume the session if "
+                "it has ended, and copy them.",
+                "in_flight_jobs": [job],
+                "folders": [files],
+            }
+        else:
+            with pytest.raises(HTTPException) as refused:
+                await delete(THREAD_ID, thread, permanent=True, force=False)
+            assert refused.value.detail["code"] == "cloud_uploads_pending"
+        db.officer_jobs_in_flight.assert_awaited_once_with(PROJECT_ID, THREAD_ID)
+        db.decommission_project_officer.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force", (False, True))
+    async def test_a_delete_during_a_wake_does_not_ask_for_the_files(
+        self, db, monkeypatch, force
+    ):
+        """A yes to the files would be refused at once: the VM is not there yet."""
+        monkeypatch.setattr(
+            thread_retirement_module, "refuse_over_a_found_disk", AsyncMock()
+        )
+        waking = {"id": uuid4(), "phase": "waking", "ends": False}
+        conn = db.acquire.return_value.__aenter__.return_value
+        conn.fetchrow = AsyncMock(return_value=waking)
+        files = {"folder": "old", "count": 1, "files": ["a.odt"], "kept_in": "~/old"}
+        thread = _officer_thread(execution_lane="pinned")
+        thread["metadata"] |= {
+            "vm": {"provision_generation": str(uuid4())},
+            "cloud_uploads_lost": {"folders": [files]},
+        }
+        db.officer_jobs_in_flight = AsyncMock(return_value=[])
+        db.get_thread = AsyncMock(return_value=thread)
+
+        with pytest.raises(HTTPException) as refused:
+            await controls_composition.thread_retirement_operations(
+                orch_main.app.state.resources
+            ).end_thread_flow(THREAD_ID, thread, permanent=True, force=force)
+
+        assert refused.value.status_code == 409
+        assert refused.value.detail["code"] == "session_vm_is_starting"
+        db.begin_pinned_thread_retirement.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_direct_end_returns_post_locked_in_flight_warning_without_cleanup(
@@ -1410,11 +1470,7 @@ class TestEndThreadReroute:
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
         )
-        release = AsyncMock()
         conclude = AsyncMock()
-        monkeypatch.setattr(
-            thread_retirement_module, "release_thread_resources", release
-        )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", conclude
         )
@@ -1443,7 +1499,7 @@ class TestEndThreadReroute:
             retirement_generation=RETIREMENT_GENERATION,
             retirement_settle_status="ended",
         )
-        release.assert_not_awaited()
+        db.settle_pinned_thread_retirement.assert_not_awaited()
         conclude.assert_not_awaited()
         db.end_thread.assert_not_awaited()
 
@@ -1462,11 +1518,6 @@ class TestEndThreadReroute:
             thread_retirement_module,
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
         )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
@@ -1498,11 +1549,6 @@ class TestEndThreadReroute:
             thread_retirement_module,
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
         )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
@@ -1650,11 +1696,6 @@ class TestEndThreadReroute:
             thread_retirement_module,
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
         )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()

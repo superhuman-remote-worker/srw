@@ -4231,6 +4231,39 @@ async def test_idle_reap_allows_a_durable_operator_pause(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, talk, allowed",
+    [
+        ("pending_review", "active", False),
+        ("waiting_for_reply", "ringing", False),
+        ("waiting_for_reply", "ended", True),
+    ],
+)
+async def test_idle_reap_leaves_a_job_somebody_talks_to(db, status, talk, allowed):
+    from tests.test_container_idle_release_store_real_postgres import add_talk
+
+    owner, runtime_uid, _, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    await db.execute("UPDATE jobs SET status=$2 WHERE id=$1", owner, status)
+    await add_talk(db, owner, talk, accepted=1)
+
+    prepared = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner),
+        owner_kind="job",
+        scope="workspace_container",
+        runtime_incarnation=runtime_uid,
+        target_disposition="deleted",
+        reclaim_shared_resources=False,
+        admission_source="automatic",
+        automatic_admission_enabled=True,
+        require_idle_owner=True,
+    )
+
+    assert (prepared is not None) is allowed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("hold_kind", ["malformed", "recovery", "worker"])
 async def test_idle_reap_keeps_unknown_holds_ineligible(db, hold_kind):
     owner, runtime_uid, _, _ = await _create_settled_authoritative_runtime(
@@ -4354,6 +4387,75 @@ async def test_idle_reap_can_replay_exact_committed_cleanup_after_owner_changes(
         )
         == 1
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch", ["true", "false"], ids=["switch-on", "switch-off"])
+@pytest.mark.parametrize("child_is", ["created", "resumed"])
+async def test_idle_reap_asks_again_for_a_child_on_the_pod(
+    db, monkeypatch, child_is, switch
+):
+    """The reaper asks for a child when it lists the Pods. One that starts
+    between that and the admission runs on the Pod the admission would let go."""
+    from unittest.mock import MagicMock
+
+    from orchestrator.services.lifecycle import WorkspaceInstanceManager
+    from tests.test_container_idle_release_store_real_postgres import (
+        INHERITS,
+        insert_job,
+    )
+
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", switch)
+    owner, runtime_uid, _, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    await db.execute("UPDATE jobs SET status='pending_review' WHERE id=$1", owner)
+    child = None
+    if child_is == "resumed":
+        child = await insert_job(
+            db, parent_id=owner, context=INHERITS, status="completed"
+        )
+    reaper = WorkspaceInstanceManager(MagicMock(), None, None, db)
+    assert await reaper._live_shared_child_exists(str(owner), None) is False
+
+    if child is None:
+        child = await insert_job(
+            db, parent_id=owner, context=INHERITS, status="processing"
+        )
+    else:
+        await db.execute("UPDATE jobs SET status='processing' WHERE id=$1", child)
+    kwargs = {
+        "owner_kind": "job",
+        "scope": "workspace_container",
+        "runtime_incarnation": runtime_uid,
+        "target_disposition": "deleted",
+        "reclaim_shared_resources": False,
+        "admission_source": "automatic",
+        "automatic_admission_enabled": True,
+        "require_idle_owner": True,
+    }
+    before = await _owner_writes(db, owner)
+    assert before[2] == 0
+    assert (
+        await db.prepare_managed_repository_workspace_cleanup_intent(
+            str(owner), **kwargs
+        )
+        is None
+    )
+    assert await _owner_writes(db, owner) == before
+
+    # Once the child is finished the timer takes the Pod as before, and one
+    # that starts later does not take back what was admitted.
+    await db.execute("UPDATE jobs SET status='completed' WHERE id=$1", child)
+    admitted = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner), **kwargs
+    )
+    assert admitted is not None and admitted["resource_policy"] == "preserve"
+    await db.execute("UPDATE jobs SET status='processing' WHERE id=$1", child)
+    replay = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner), **kwargs
+    )
+    assert replay is not None and replay["id"] == admitted["id"]
 
 
 # --- The settle of a job's idle release -------------------------------------
@@ -4571,6 +4673,154 @@ async def test_idle_release_intent_is_refused_with_a_live_access_lease(db, monke
     await _assert_only_the_fence_refuses(
         db, job_id, record.runtime_incarnation, _fence_of(record)
     )
+
+
+# The kinds of the release store suite's ``OPEN_WORK``.
+_OPEN_WORK = ("pending", "finalizing", "parked", "claim", "leased")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", _OPEN_WORK)
+async def test_the_settle_is_refused_over_open_work(db, monkeypatch, work):
+    from tests.test_container_idle_release_store_real_postgres import (
+        OPEN_WORK,
+        start_work,
+    )
+
+    assert _OPEN_WORK == OPEN_WORK
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    await start_work(db, job_id, work)
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", _OPEN_WORK)
+async def test_the_settle_is_admitted_once_the_work_is_gone(db, monkeypatch, work):
+    from tests.test_container_idle_release_store_real_postgres import (
+        remove_work,
+        start_work,
+    )
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    settle = (db, job_id, record.runtime_incarnation, _fence_of(record))
+    await start_work(db, job_id, work)
+    assert await _prepare_idle_release_intent(*settle, require_idle_owner=True) is None
+
+    await remove_work(db, job_id)
+    intent = await _prepare_idle_release_intent(*settle, require_idle_owner=True)
+    assert intent is not None and intent["target_disposition"] == "suspended"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares", ["by_the_flag", "by_the_pod_name"])
+async def test_the_settle_is_refused_over_a_child_on_the_pod(db, monkeypatch, shares):
+    from tests.test_container_idle_release_store_real_postgres import (
+        INHERITS,
+        insert_job,
+    )
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    context = INHERITS
+    if shares == "by_the_pod_name":
+        workspace = await _workspace_of(db, job_id)
+        context = {"workspace_container": {"pod_name": workspace["pod_name"]}}
+    await insert_job(db, parent_id=job_id, context=context)
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", ["completed", "failed", "cancelled"])
+async def test_the_settle_is_admitted_over_a_child_that_has_ended(
+    db, monkeypatch, ended
+):
+    from tests.test_container_idle_release_store_real_postgres import (
+        INHERITS,
+        insert_job,
+    )
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    await insert_job(db, parent_id=job_id, context=INHERITS, status=ended)
+
+    intent = await _prepare_idle_release_intent(
+        db,
+        job_id,
+        record.runtime_incarnation,
+        _fence_of(record),
+        require_idle_owner=True,
+    )
+    assert intent is not None and intent["target_disposition"] == "suspended"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", ["claim", "command", "child"])
+async def test_the_settle_waits_for_work_that_is_just_being_written(
+    db, monkeypatch, work
+):
+    """Two connections overlap: a control claims the job (or a report is
+    accepted, or a child on its Pod is created) in a transaction that is still
+    open when the settle asks. The settle waits for the job's row, sees the
+    work once it is committed, and is refused."""
+    from orchestrator.services.completion_control import CompletionControl
+    from tests.test_container_idle_release_store_real_postgres import (
+        INHERITS,
+        add_command,
+        insert_job,
+    )
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    async with db.acquire() as conn:
+        writing = conn.transaction()
+        await writing.start()
+
+        @asynccontextmanager
+        async def this_connection():
+            yield conn
+
+        if work == "claim":
+            await CompletionControl(
+                MagicMock(acquire=this_connection), AsyncMock()
+            ).claim_job(
+                job_id,
+                source="public_resume",
+                expected_status="pending_review",
+                expected_lane="pinned",
+            )
+        elif work == "child":
+            # The foreign key holds the parent's row until the child is there.
+            await insert_job(conn, parent_id=job_id, context=INHERITS)
+        else:
+            # As accept_completion_command: the job's row first.
+            await conn.fetchrow("SELECT id FROM jobs WHERE id=$1 FOR UPDATE", job_id)
+            await add_command(conn, job_id, "pending")
+
+        settle = asyncio.create_task(
+            _prepare_idle_release_intent(
+                db,
+                job_id,
+                record.runtime_incarnation,
+                _fence_of(record),
+                require_idle_owner=True,
+            )
+        )
+        async with asyncio.timeout(10):
+            while not await db.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity "
+                "WHERE datname=current_database() AND wait_event_type='Lock')"
+            ):
+                assert not settle.done()
+                await asyncio.sleep(0.02)
+        await writing.commit()
+
+        assert await asyncio.wait_for(settle, 10) is None
+    _, _, intents = await _owner_writes(db, job_id)
+    assert intents == 0
+    assert (await _workspace_of(db, job_id))["status"] == "ready"
 
 
 @pytest.mark.asyncio

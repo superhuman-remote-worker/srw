@@ -46,7 +46,46 @@ uploaded after that wait, End and Delete answer 409 `cloud_uploads_pending`
 with their names, and the workspace keeps uploading: end the Session again a
 moment later. To end it without them, confirm, or send `force=true` over the
 API. The answer's `lost_uploads` and the ended Session's **Cloud folders**
-list then name each file that was not uploaded.
+list then name each file that was not uploaded. Files of a folder that was
+detached before the End are still there then: `kept_in` names the directory in
+the Session's home folder (`~/unsent-cloud-files/…`) where a resumed Session
+finds them. Nothing uploads them. Of more than 64 such directories the oldest
+are one entry, which names `~/unsent-cloud-files/`. An End that answered 409 may
+have moved such files already: the next End names them.
+
+Files of a folder that is still attached can wait in the home folder, for
+example when the cloud did not answer until the Session went to sleep. They have
+`waits: true` in the same lists, of a sleeping Session too. They are uploaded
+after the next message to the Session once the cloud answers again; a message
+while it is silent uploads nothing.
+
+A Delete removes the home folder. It asks for every file that the Session's
+record names, also when nothing uploads any more: 409 `cloud_uploads_pending`,
+with `kept_in`, `waits`, or `given_up: true` for files that the Session will not
+upload any more. Of a sleeping or ended Session it asks before it changes
+anything. A running stateless Session is stopped first, because only then it is
+known what was not uploaded; the answer then has `stopped: true`. To keep the
+files, cancel, resume the Session if it has ended, and copy them or send it a
+message. If a turn is running, the 409 `stateless_end_busy` or `turn_in_flight`
+carries the same `folders`: one `force=true` stops the turn and deletes the
+Session with these files. So does the answer `in_flight` for an Officer whose
+jobs still run; they go on running. `resumable: false` says that the cluster
+refused the workspace of a resumed Session: that Session cannot be resumed
+again, and its files are only on its storage. Ask an administrator before you
+delete it.
+
+The question knows what was recorded. It cannot name files that nobody could
+report, for example because the workspace's pod died, or because the database
+did not answer at that moment. A Session on a VM or with its own agent does not
+wait for running uploads when it is deleted. Deleting an account does not ask.
+
+A message can move such files too: the Session's next message after a detach
+stops the folder's client, gives it a short while to upload, and puts the rest
+in the same directory. The **Cloud folders** list of the running Session then
+names the files and the directory, and so does each End, also after a resume, as
+long as they are there. SRW looks each time a Session attaches to its workspace,
+so a directory that you have emptied leaves the list at the latest after an End
+and a resume.
 
 ## Access levels
 

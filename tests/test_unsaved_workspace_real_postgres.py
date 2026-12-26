@@ -8,18 +8,27 @@ job's teardown are real; Kubernetes and the snapshot service are fakes.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from kubernetes import client
 
 from orchestrator.database.unsaved_workspace import (
     UNSAVED_WORKSPACE_KEY,
     UnsavedWorkspaces,
     unsaved_workspace_keep_days,
 )
-from orchestrator.services import thread_retirement, unsaved_workspace
+from orchestrator.services import (
+    job_diff_review,
+    job_end_teardown,
+    thread_retirement,
+    unsaved_workspace,
+)
 from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
 from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
@@ -29,6 +38,13 @@ from orchestrator.services.container_provisioner import (
 )
 from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
 from orchestrator.services.unsaved_workspace import KEPT_ACTION
+from tests.test_b04_lane_c_job_diff import (
+    BASELINE,
+    _baseline_patches,
+    _ops as diff_ops,
+    _project,
+    _reject_patches,
+)
 from tests.test_container_idle_release_real_postgres import (
     FakeSnapshots,
     _schema_applied,  # noqa: F401
@@ -41,7 +57,7 @@ from tests.test_container_idle_release_real_postgres import (
     switch_on,  # noqa: F401
     waiting_pod_job,
 )
-from tests.test_container_idle_wait_real_postgres import job_row
+from tests.test_container_idle_wait_real_postgres import approve, job_row
 from tests.test_job_end_snapshot_hold_real_postgres import (
     end_job,
     held_until,
@@ -377,9 +393,7 @@ async def test_deleting_the_job_deletes_a_kept_workspace_without_another_try(
     await teardown(db, w)
     tries = len(w.snapshots.captures)
 
-    assert await teardown(db, w, discard_unsaved_files=True) == [
-        "k8s workspace released"
-    ]
+    assert await teardown(db, w, by_person=True) == ["k8s workspace released"]
 
     assert len(w.snapshots.captures) == tries
     assert "pod" not in w.cluster.resources
@@ -390,9 +404,7 @@ async def test_deleting_the_job_deletes_a_kept_workspace_without_another_try(
 async def test_deleting_a_job_never_keeps_its_workspace(db, monkeypatch):
     w = await ended_job(db, monkeypatch)
 
-    assert await teardown(db, w, discard_unsaved_files=True) == [
-        "k8s workspace released"
-    ]
+    assert await teardown(db, w, by_person=True) == ["k8s workspace released"]
 
 
 @pytest.mark.asyncio
@@ -491,6 +503,38 @@ async def test_a_kept_workspace_that_does_not_answer_gets_no_second_one_beside_i
 
     monkeypatch.setattr(w.provisioner, "attest_workspace_runtime", attest)
     assert (await resume(ops, db, w))["status"] == "queued"
+    await is_queued_for_a_new_workspace(db, w)
+
+
+@pytest.mark.asyncio
+async def test_a_silent_pod_that_an_administrator_deleted_is_given_up_by_a_person(
+    db, monkeypatch, tmp_path
+):
+    # The way out that docs/troubleshooting.md gives.
+    w = await ended_job(db, monkeypatch, end="failed")
+
+    async def not_ready(owner):
+        raise WorkspaceRuntimeAuthorityError("workspace Pod is not ready")
+
+    monkeypatch.setattr(w.provisioner, "attest_workspace_runtime", not_ready)
+    assert await teardown(db, w) == [KEPT_ACTION]
+    ops = _ops(tmp_path, db, w.provisioner)
+
+    pod = w.cluster.resources["pod"]
+    pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
+    pod.status.phase = "Failed"
+    for container in pod.status.container_statuses:
+        container.ready = False
+        container.state = client.V1ContainerState(
+            terminated=client.V1ContainerStateTerminated(exit_code=137)
+        )
+    await sweep(w)
+    assert is_there(w)
+    with pytest.raises(HTTPException) as refused:
+        await resume(ops, db, w)
+    assert refused.value.detail["code"] == "workspace_files_not_saved"
+
+    assert (await resume(ops, db, w, GIVE_UP))["status"] == "queued"
     await is_queued_for_a_new_workspace(db, w)
 
 
@@ -597,3 +641,157 @@ async def test_two_replicas_do_not_try_the_same_workspace(db, monkeypatch):
     assert moment(view["next_retry_at"]) > datetime.now(timezone.utc) + timedelta(
         minutes=60
     )
+
+
+# A person ends the review of a job: the request answers, and the job's last
+# snapshot and the deletion of its Pod follow in the background.
+
+
+@pytest.fixture(params=["pinned", "stateless"])
+def lane(request):
+    return request.param
+
+
+async def job_in_review(db, monkeypatch, lane, snapshots):
+    """A job that waits for its review on a live Pod."""
+    w = await waiting_pod_job(db, lane=lane)
+    sweep_sees_only(monkeypatch, db, w)
+    w.snapshots = snapshots
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    await db.execute(
+        "UPDATE jobs SET freeze_data=$2::jsonb WHERE id=$1",
+        w.job_id,
+        json.dumps({"freeze_type": "job_complete", "summary": "done"}),
+    )
+    if lane == "stateless":
+        # The worker that brought the job here is done with it.
+        await db.execute(
+            "INSERT INTO run_queue (unit_id, unit_kind, state, lease_token, "
+            "input_seq, consumed_seq) VALUES ($1, 'worker_batch', 'done', 3, 1, 1) "
+            "ON CONFLICT (unit_id) DO NOTHING",
+            w.job_id,
+        )
+    return w
+
+
+async def decide_the_diff(db, w, how, archive):
+    """Accept or reject the diff of the job's cloud folder, whose copy, project
+    and cloud are fakes."""
+    await db.update_job_cloud_diff(
+        str(w.job_id), baseline_commit=BASELINE, diff_status="pending"
+    )
+    store = SimpleNamespace(
+        get_project=AsyncMock(return_value=_project()),
+        update_job_cloud_diff=db.update_job_cloud_diff,
+        update_job_merge_status=db.update_job_merge_status,
+        update_job_status=db.update_job_status,
+        merge_job_context=db.merge_job_context,
+    )
+    dependencies, _ = diff_ops(
+        store=store,
+        control=SimpleNamespace(
+            get=None,
+            guard=AsyncMock(),
+            claim=AsyncMock(return_value=None),
+            abort=AsyncMock(),
+        ),
+        archive_and_cleanup_workspace=archive,
+    )
+    decide, cloud = {
+        "diff_accept": (job_diff_review.accept_job_diff, _baseline_patches),
+        "diff_reject": (job_diff_review.reject_job_diff, _reject_patches),
+    }[how]
+    async with cloud():
+        await decide(
+            job_id=str(w.job_id),
+            user={"id": str(uuid4()), "is_admin": True},
+            authorized_job={
+                **await db.get_job(str(w.job_id)),
+                "project_id": str(uuid4()),
+            },
+            dependencies=dependencies,
+        )
+
+
+async def review_ends(db, monkeypatch, tmp_path, w, how="approve"):
+    """The person's request, all that it started, and the clean-up after the
+    ten minutes that it leaves to that."""
+
+    async def archive(job_id):
+        assert job_id == str(w.job_id)
+        return await teardown(db, w)
+
+    if how.startswith("approve"):
+        await approve(
+            db,
+            monkeypatch,
+            tmp_path,
+            w.job_id,
+            commands=how == "approve_cmds",
+            teardown=archive,
+        )
+    else:
+        await decide_the_diff(db, w, how, archive)
+    assert (await job_row(db, w.job_id))["status"] == "completed"
+    w.intent = await job_intent(db, w)
+    await asyncio.gather(*job_end_teardown._TEARDOWNS)
+    await job_ended_an_hour_ago(db, w)
+    await sweep(w)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "how", ["approve", "approve_cmds", "diff_accept", "diff_reject"]
+)
+async def test_the_end_of_a_review_saves_the_files_before_the_pod_goes(
+    db, monkeypatch, tmp_path, lane, how
+):
+    w = await job_in_review(db, monkeypatch, lane, FakeSnapshots(db))
+    there = []
+
+    async def while_it_reads(_job_id):
+        there.append(is_there(w))
+
+    w.snapshots.hook = while_it_reads
+
+    await review_ends(db, monkeypatch, tmp_path, w, how)
+
+    assert there == [True]
+    assert [c.get("strict_terminal") for c in w.snapshots.captures] == [True]
+    context = await context_of(db, w)
+    assert context["snapshot"]["status"] == "available"
+    assert context["workspace_container"]["status"] == "deleted"
+    assert "pod" not in w.cluster.resources
+    assert (await job_intent(db, w))["result_kind"] == "settled"
+
+
+@pytest.mark.asyncio
+async def test_an_approved_job_whose_files_could_not_be_saved_keeps_its_workspace(
+    db, monkeypatch, tmp_path, lane
+):
+    w = await job_in_review(db, monkeypatch, lane, BrokenSnapshots(db))
+
+    await review_ends(db, monkeypatch, tmp_path, w)
+
+    assert is_there(w)
+    view = await view_of(db, w)
+    assert (view["state"], view["reason_code"]) == ("unsaved", "snapshot_failed")
+
+    w.snapshots.broken = False
+    await make_due(db, w)
+    assert await unsaved_workspace.retry_unsaved_workspaces(w.provisioner, db) == 1
+    assert (await context_of(db, w))["snapshot"]["status"] == "available"
+    assert "pod" not in w.cluster.resources
+
+
+@pytest.mark.asyncio
+async def test_an_approved_job_without_a_snapshot_store_gives_its_workspace_back(
+    db, monkeypatch, tmp_path, lane
+):
+    w = await job_in_review(db, monkeypatch, lane, None)
+
+    await review_ends(db, monkeypatch, tmp_path, w)
+
+    assert "pod" not in w.cluster.resources
+    assert (await job_intent(db, w))["result_kind"] == "settled"
+    assert await view_of(db, w) is None

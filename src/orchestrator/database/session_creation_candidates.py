@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -39,6 +39,8 @@ class SessionCreationCandidate:
     service_uid: str | None
     owner_fingerprint: str
     source_fingerprint: str
+    # The start missed its deadline. That is final: only the person goes on.
+    attention: bool = field(default=False, compare=False)
 
     @property
     def thread_id(self) -> str:
@@ -59,7 +61,8 @@ class SessionCreationPage:
 # Page over durable open sources, including hints later held by the strict
 # parser. Advancing the raw cursor prevents an ineligible first page from
 # hiding later work. The retained branch checks the immediately preceding
-# create plus cleanup/process-zero; any pinned or restore history remains held.
+# creation plus the cleanup/process-zero of its Pod; whatever the Session went
+# through before that Pod does not matter. Any pinned history remains held.
 # Existing partial open-source indexes bound the scan, and the concurrent 0294
 # owner-history index bounds the per-owner lineage lookups.
 SESSION_CREATION_SCAN_SQL = """
@@ -101,14 +104,14 @@ SELECT s.*, to_jsonb(t) AS owner,
            SELECT c.* FROM managed_repository_workspace_cleanup_intents c
            WHERE c.owner_kind='thread' AND c.owner_id=s.thread_id
              AND c.scope='workspace_container'
-             AND c.thread_runtime_generation=(
-                 SELECT p.thread_runtime_generation
+             AND c.runtime_incarnation=(
+                 SELECT p.runtime_incarnation
                  FROM managed_repository_workspace_creation_reservations p
                  WHERE p.owner_kind='thread' AND p.owner_id=s.thread_id
                    AND p.scope='workspace_container' AND p.id<>s.source_id
                    AND p.reservation_generation < (s.source->>'reservation_generation')::bigint
                  ORDER BY p.reservation_generation DESC LIMIT 1)
-           ORDER BY c.intent_generation DESC LIMIT 2
+           ORDER BY c.intent_generation DESC LIMIT 1
        ) c) AS retained_cleanups,
        (SELECT jsonb_agg(to_jsonb(z)) FROM (
            SELECT z.* FROM managed_repository_process_zero_receipts z
@@ -140,15 +143,6 @@ SELECT s.*, to_jsonb(t) AS owner,
        ) OR EXISTS (
            SELECT 1 FROM thread_workspace_provision_intents h
            WHERE h.thread_id=s.thread_id
-       ) OR EXISTS (
-           SELECT 1 FROM managed_repository_workspace_creation_reservations h
-           WHERE h.owner_kind='thread' AND h.owner_id=s.thread_id
-             AND h.scope='workspace_container' AND h.operation_kind<>'create'
-       ) OR EXISTS (
-           SELECT 1 FROM managed_repository_workspace_cleanup_intents h
-           WHERE h.owner_kind='thread' AND h.owner_id=s.thread_id
-             AND h.scope='workspace_container'
-             AND (h.target_disposition<>'deleted' OR h.snapshot_restore_required)
        ) AS conflicting_authority
 FROM sources s JOIN threads t ON t.id=s.thread_id
 WHERE (t.status IN ('created','active')
@@ -206,16 +200,24 @@ def _retained_create_lineage(
     """Admit only the completed End whose exact PVC this v1 create retained."""
     if row["initial_source"] is not False or row["conflicting_authority"] is not False:
         raise ValueError("retained authority is not exclusive")
-    binding = _object(metadata.get("_workspace_binding"))
+    binding = _object(metadata.get("_workspace_binding") or {})
     workspace = _object(metadata["workspace_container"])
     predecessor = _one_object(row["retained_predecessors"])
+    # A start that never got ready and was given up by an End.
+    given_up = (
+        predecessor.get("phase") == "aborted"
+        and predecessor.get("result_kind") == "aborted"
+        and predecessor.get("cancel_requested_at") is not None
+    )
+    # Only a Ready start leaves a binding.
+    never_ready = given_up and not binding
     cleanup = _one_object(row["retained_cleanups"])
     process_zero = _one_object(row["retained_process_zeroes"])
     thread_id = _uuid(str(row["thread_id"]))
-    binding_generation = _uuid(binding.get("generation"))
+    binding_generation = _uuid(binding.get("generation"), optional=never_ready)
     predecessor_generation = _uuid(predecessor.get("thread_runtime_generation"))
     predecessor_pod = _uuid(predecessor.get("pod_uid"))
-    pvc_uid = _uuid(source.get("pvc_uid"))
+    pvc_uid = _uuid(source.get("pvc_uid"), optional=never_ready)
     namespace = workspace.get("namespace")
     if (
         source.get("startup_protocol_version") != 1
@@ -224,36 +226,47 @@ def _retained_create_lineage(
         or source.get("scope") != "workspace_container"
         or not isinstance(namespace, str)
         or not namespace
-        or binding.get("kind") != "remote"
-        or binding.get("backing_id") != f"k8s-pvc:{namespace}:{pvc_uid}"
-        or binding_generation == generation
-        or binding.get("runtime_incarnation") is not None
-        or not isinstance(binding.get("ssh_host_key_fingerprint"), str)
-        or not binding["ssh_host_key_fingerprint"]
-        or not {"kind", "backing_id", "generation", "ssh_host_key_fingerprint"}
-        <= set(binding)
-        or bool(
-            set(binding)
-            - {
-                "kind",
-                "backing_id",
-                "generation",
-                "runtime_incarnation",
-                "ssh_host_key_fingerprint",
-            }
+        or not never_ready
+        and (
+            binding.get("kind") != "remote"
+            or binding.get("backing_id") != f"k8s-pvc:{namespace}:{pvc_uid}"
+            or binding_generation == generation
+            or binding.get("runtime_incarnation") is not None
+            or not isinstance(binding.get("ssh_host_key_fingerprint"), str)
+            or not binding["ssh_host_key_fingerprint"]
+            or not {"kind", "backing_id", "generation", "ssh_host_key_fingerprint"}
+            <= set(binding)
+            or bool(
+                set(binding)
+                - {
+                    "kind",
+                    "backing_id",
+                    "generation",
+                    "runtime_incarnation",
+                    "ssh_host_key_fingerprint",
+                }
+            )
         )
         or predecessor_generation == generation
-        or predecessor.get("operation_kind") != "create"
+        or predecessor.get("operation_kind") not in {"create", "restore"}
         or predecessor.get("owner_kind") != "thread"
         or predecessor.get("owner_id") != thread_id
         or predecessor.get("scope") != "workspace_container"
-        or predecessor.get("phase") != "settled"
-        or predecessor.get("result_kind") != "settled"
         or predecessor.get("settled_at") is None
-        or predecessor.get("cancel_requested_at") is not None
+        or not (
+            given_up
+            or (
+                predecessor.get("phase") == "settled"
+                and predecessor.get("result_kind") == "settled"
+                and predecessor.get("cancel_requested_at") is None
+                and _object(cleanup.get("lifecycle_fingerprint")).get("runtime_status")
+                == "ready"
+            )
+        )
         or predecessor.get("startup_protocol_version") not in (None, 1)
         or (
             predecessor.get("startup_protocol_version") == 1
+            and not given_up
             and (
                 predecessor.get("startup_stage") != "readiness"
                 or predecessor.get("startup_state") != "starting"
@@ -267,7 +280,7 @@ def _retained_create_lineage(
         or predecessor.get("thread_runtime_generation") != predecessor_generation
         or predecessor.get("runtime_incarnation") != predecessor_pod
         or predecessor.get("pvc_uid") != pvc_uid
-        or predecessor.get("service_uid") is None
+        or (predecessor.get("service_uid") is None) != (pvc_uid is None)
         or cleanup.get("owner_kind") != "thread"
         or cleanup.get("owner_id") != thread_id
         or cleanup.get("scope") != "workspace_container"
@@ -284,8 +297,6 @@ def _retained_create_lineage(
         or _object(cleanup.get("resource_location")).get("namespace") != namespace
         or cleanup.get("target_disposition") != "deleted"
         or cleanup.get("resource_policy") != "preserve"
-        or _object(cleanup.get("lifecycle_fingerprint")).get("runtime_status")
-        != "ready"
         or cleanup.get("reclaim_shared_resources") is not False
         or cleanup.get("snapshot_restore_required") is not False
         or cleanup.get("capture_complete") is not True
@@ -373,10 +384,11 @@ def candidate_from_record(row: Any) -> SessionCreationCandidate | None:
                 for k in (
                     "_canvas_workspace_generation",
                     "_docker_workspace_lease_id",
-                    "suspended_at",
                     "snapshot_key",
                 )
             )
+            # Left on the record of a Session that slept before its End.
+            or (not retained and workspace.get("suspended_at") is not None)
         ):
             return None
         uids = tuple(
@@ -508,6 +520,7 @@ def candidate_from_record(row: Any) -> SessionCreationCandidate | None:
                 if retained
                 else {k: source.get(k) for k in source_keys}
             ),
+            attention=source.get("startup_state") == "attention",
         )
     except (KeyError, TypeError, ValueError):
         return None

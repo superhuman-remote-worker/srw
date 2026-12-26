@@ -409,7 +409,7 @@ class TestAdmitSrwJobOnAnApprovedImage:
         db.create_job.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_srw_job_on_an_approved_image_records_it_and_pins_the_lane(
+    async def test_srw_job_on_an_approved_image_records_it_and_names_no_lane(
         self, monkeypatch
     ):
         _srw_snapshot(monkeypatch)
@@ -417,7 +417,8 @@ class TestAdmitSrwJobOnAnApprovedImage:
         await service.admit(prepared, {}, user)
         kwargs = db.create_job.call_args.kwargs
         assert kwargs["harness_image"] == CUSTOM_SRW_IMAGE
-        assert kwargs["execution_lane"] == "pinned"
+        # create_job decides the lane: pinned for a custom image.
+        assert "execution_lane" not in kwargs
         runtime = kwargs["execution_manifest"]["resolved"]["spec"]["execution"][
             "expert"
         ]["inline"]["runtime"]

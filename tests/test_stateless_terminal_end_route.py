@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from tests import _b09_control_seams as control_seams
 
+import json
 from copy import deepcopy
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -212,6 +213,11 @@ async def _owned_lock(*_args, **_kwargs):
     yield True
 
 
+@asynccontextmanager
+async def _nobody_holds_the_queue():
+    yield SimpleNamespace(fetchrow=AsyncMock(return_value=None))
+
+
 def _lifecycle_authority() -> dict:
     return {
         "status": "ended",
@@ -289,6 +295,7 @@ def _settled_cleanup_provisioner(**extra):
         }
 
     return SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         prepare_workspace_cleanup_intent=AsyncMock(side_effect=_prepare),
         reconcile_workspace_cleanup_intent=AsyncMock(
             return_value=outcome_type("settled", 1)
@@ -394,6 +401,7 @@ async def test_permanent_end_retry_accepts_exact_process_zero_authority() -> Non
         force=True,
         permanent=True,
         ahead_of_permanent_delete=False,
+        leave_another_claim=False,
         abandon_uploads=True,
     )
 
@@ -446,9 +454,7 @@ async def test_a_forced_end_records_and_answers_the_files_it_gave_up(
         monkeypatch, lost_uploads=_NOT_UPLOADED, abandon_uploads=True
     )
     assert result["lost_uploads"] == _NOT_UPLOADED
-    (call,) = db.merge_thread_cloud_metadata.await_args_list
-    record = call.args[1]["cloud_uploads_lost"]
-    assert record["folders"] == _NOT_UPLOADED and record["terminal_token"] == 8
+    assert db.recorded == [_NOT_UPLOADED]
 
 
 async def _process_zero_retry(
@@ -480,11 +486,15 @@ async def _process_zero_retry(
     unacknowledged_marker.pop("residents_retired_by")
     unacknowledged["metadata"].pop("_stateless_resident_retirement_ack")
 
-    async def record_metadata(_thread_id, patch):
+    recorded = []
+
+    async def change_uploads(_thread_id, change, *, listed_at):
         # The later reads of the row carry it.
+        folders = change([], listed_at is not None)
+        recorded.append(folders)
         for row in (resident_settled, settled):
-            row["metadata"].update(patch)
-        return True
+            row["metadata"]["cloud_uploads_lost"] = {"folders": folders}
+        return [], folders
 
     def closure(*, residents: bool, shell: bool) -> dict:
         return {
@@ -521,7 +531,8 @@ async def _process_zero_retry(
         record_managed_repository_workspace_process_zero=AsyncMock(return_value=True),
         acknowledge_stateless_thread_resident_retirement=AsyncMock(return_value=True),
         acknowledge_stateless_thread_shell_retirement=AsyncMock(return_value=True),
-        merge_thread_cloud_metadata=AsyncMock(side_effect=record_metadata),
+        change_thread_cloud_uploads_lost=change_uploads,
+        recorded=recorded,
     )
     teardown_identity = container_provisioner_module.WorkspaceTeardownIdentity(
         pod_uid=RUNTIME,
@@ -531,6 +542,7 @@ async def _process_zero_retry(
         ssh_host_key_fingerprint=FINGERPRINT,
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value="exact_live"),
         capture_terminal_workspace_identity=AsyncMock(return_value=teardown_identity),
         prepare_workspace_cleanup_intent=AsyncMock(
@@ -547,7 +559,11 @@ async def _process_zero_retry(
         host_key_fingerprint=FINGERPRINT,
     )
     proof = SimpleNamespace(
-        authority=authority, as_dict=lambda: {}, lost_uploads=tuple(lost_uploads)
+        authority=authority,
+        as_dict=lambda: {},
+        lost_uploads=tuple(lost_uploads),
+        put_aside=None,
+        uploaded_folders=(),
     )
     retire_residents = retire_residents or AsyncMock(return_value=proof)
     retire_shell = AsyncMock(return_value=authority)
@@ -644,6 +660,7 @@ async def test_end_holds_before_begin_when_published_runtime_cannot_reach_ready(
 ):
     in_progress = _in_progress_creation_thread()
     db = SimpleNamespace(
+        acquire=_nobody_holds_the_queue,
         get_thread=AsyncMock(side_effect=[in_progress, in_progress]),
         get_current_retained_startup_attention_source=AsyncMock(return_value=None),
         begin_stateless_thread_workspace_retirement=AsyncMock(),
@@ -704,6 +721,7 @@ def _refused_creation_thread() -> dict:
 
 def _refused_creation_provisioner(*, captured, outcomes=("aborted",)):
     class RefusedCreationProvisioner:
+        another_claim = AsyncMock(return_value=None)
         capture_initial_stateless_creation_retirement = AsyncMock(return_value=None)
         capture_unpublished_stateless_creation_retirement = AsyncMock(
             return_value=captured
@@ -730,6 +748,7 @@ def _refused_creation_db(*, settled_reads, permanent=False) -> SimpleNamespace:
         "retry": False,
     }
     return SimpleNamespace(
+        acquire=_nobody_holds_the_queue,
         get_thread=AsyncMock(return_value=thread),
         get_current_retained_startup_attention_source=AsyncMock(return_value=None),
         begin_stateless_thread_workspace_retirement=AsyncMock(return_value=closure),
@@ -918,6 +937,7 @@ async def test_end_holds_when_creation_continuation_leaves_restore_debt() -> Non
         "_snapshot_restore_required"
     ] = True
     db = SimpleNamespace(
+        acquire=_nobody_holds_the_queue,
         get_thread=AsyncMock(side_effect=[in_progress, ready_with_restore_debt]),
         begin_stateless_thread_workspace_retirement=AsyncMock(),
     )
@@ -950,6 +970,7 @@ async def test_end_holds_markerless_ready_workspace_until_restore_clears() -> No
     restore_debt = _in_progress_creation_thread(ready=True)
     restore_debt["metadata"]["workspace_container"]["_snapshot_restore_required"] = True
     db = SimpleNamespace(
+        acquire=_nobody_holds_the_queue,
         get_thread=AsyncMock(side_effect=[restore_debt, restore_debt]),
         begin_stateless_thread_workspace_retirement=AsyncMock(),
     )
@@ -1047,6 +1068,7 @@ async def test_delete_acceptance_cannot_finish_until_exact_old_uid_is_404() -> N
         ssh_host_key_fingerprint=FINGERPRINT,
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(side_effect=["exact_live", "exact_absent"]),
         capture_terminal_workspace_identity=AsyncMock(return_value=teardown_identity),
         prepare_workspace_cleanup_intent=AsyncMock(
@@ -1677,6 +1699,7 @@ async def test_missing_runtime_absence_matrix(
         finish_stateless_thread_workspace_retirement=AsyncMock(return_value=True),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value="exact_absent"),
         release_absent_workspace=AsyncMock(return_value=True),
     )
@@ -1723,6 +1746,7 @@ async def test_missing_runtime_nonabsence_refuses_before_queue_close(authority) 
         begin_stateless_thread_workspace_retirement=AsyncMock(),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value=authority),
         release_absent_workspace=AsyncMock(),
     )
@@ -1773,6 +1797,7 @@ async def test_unsupported_absence_settled_proof_cannot_upgrade_to_permanent() -
         ),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         release_absent_workspace=AsyncMock(return_value=True),
     )
 
@@ -2133,6 +2158,7 @@ async def test_release_never_starts_while_resident_proof_is_incomplete() -> None
         get_thread=AsyncMock(return_value=current),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         release_workspace=AsyncMock(),
         release_absent_workspace=AsyncMock(),
     )
@@ -2290,6 +2316,7 @@ async def test_absent_runtime_without_its_exact_receipt_stays_fail_closed() -> N
         acknowledge_stateless_thread_shell_absent=AsyncMock(),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value="exact_absent"),
         release_workspace=AsyncMock(),
         release_absent_workspace=AsyncMock(),
@@ -2332,6 +2359,7 @@ async def test_a_replacement_or_unknown_runtime_never_consults_the_receipt(
         acknowledge_stateless_thread_runtime_process_zero=AsyncMock(return_value=True),
     )
     provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
         workspace_pod_authority=AsyncMock(return_value=authority),
         release_workspace=AsyncMock(),
     )
@@ -2350,3 +2378,347 @@ async def test_a_replacement_or_unknown_runtime_never_consults_the_receipt(
     assert exc_info.value.status_code == 503
     db.acknowledge_stateless_thread_runtime_process_zero.assert_not_awaited()
     provisioner.release_workspace.assert_not_awaited()
+
+
+class _EndingStore:
+    """One Session whose Begin already closed its queue. An acknowledgement
+    moves it on, as the row does; ``permanent`` is the pending End's intent."""
+
+    def __init__(self, *, permanent: bool = False, disposition: str = "ended"):
+        self.thread = _unacknowledged_retiring_thread(permanent=permanent)
+        self.thread["status"] = disposition
+        self.marker = self.thread["metadata"]["_stateless_claim_retirement"]
+        if disposition == "suspended":
+            self.marker.update(disposition="suspended", process_stage_started=True)
+        self.list_thread_mounts = AsyncMock(return_value=[])
+        self.record_managed_repository_workspace_process_zero = AsyncMock(
+            return_value=True
+        )
+        self.finish_stateless_thread_workspace_retirement = AsyncMock(return_value=True)
+        self.stateless_session_workspace_ensure_lock = _owned_lock
+        self.get_stateless_thread_lifecycle_authority = AsyncMock(
+            return_value={
+                **_lifecycle_authority(),
+                "retirement_pending": True,
+                "retirement_token": "8",
+            }
+        )
+        self.mark_thread_ended_by_user = AsyncMock(
+            return_value="2026-12-23T12:00:00+00:00"
+        )
+        self.clear_thread_ended_by_user = AsyncMock(return_value=True)
+
+    async def get_thread(self, _thread_id):
+        return deepcopy(self.thread)
+
+    async def begin_stateless_thread_workspace_retirement(self, *_args, **_kwargs):
+        return {
+            **_awaiting_residents(permanent=self.marker["permanent"]),
+            "resident_acknowledged": self.marker["residents_retired"],
+            "remote_acknowledged": self.marker["remote_retired"],
+        }
+
+    def _acknowledge(self, stage: str, key: str) -> bool:
+        self.marker[f"{stage}_retired"] = True
+        self.marker[f"{stage}_retired_by"] = "protocol"
+        self.thread["metadata"][key] = {
+            "kind": "protocol",
+            "terminal_token": 8,
+            "workspace_generation": GENERATION,
+            "endpoint_generation": GENERATION,
+            "runtime_incarnation": RUNTIME,
+            "host_key_fingerprint": FINGERPRINT,
+        }
+        return True
+
+    async def acknowledge_stateless_thread_resident_retirement(self, *_a, **_k):
+        return self._acknowledge("residents", "_stateless_resident_retirement_ack")
+
+    async def acknowledge_stateless_thread_shell_retirement(self, *_a, **_k):
+        return self._acknowledge("remote", "_stateless_shell_retirement_ack")
+
+
+@pytest.fixture
+def ending_session(monkeypatch):
+    """Everything around the resident stage of an End, faked."""
+    from orchestrator.services import stateless_session_retirement as retirement_service
+
+    authority = SimpleNamespace(
+        workspace_generation=GENERATION,
+        runtime_incarnation=RUNTIME,
+        host_key_fingerprint=FINGERPRINT,
+    )
+    proof = SimpleNamespace(
+        authority=authority,
+        lost_uploads=(),
+        put_aside=None,
+        uploaded_folders=(),
+        as_dict=lambda: {},
+    )
+    provisioner = SimpleNamespace(
+        another_claim=AsyncMock(return_value=None),
+        workspace_pod_authority=AsyncMock(return_value="exact_live"),
+        capture_terminal_workspace_identity=AsyncMock(
+            return_value=container_provisioner_module.WorkspaceTeardownIdentity(
+                pod_uid=RUNTIME,
+                pvc_uid="44444444-4444-4444-8444-444444444444",
+                service_uid="55555555-5555-4555-8555-555555555555",
+                pod_ip="10.0.0.8",
+                ssh_host_key_fingerprint=FINGERPRINT,
+            )
+        ),
+        prepare_workspace_cleanup_intent=AsyncMock(
+            return_value={
+                "resources_captured_at": "2026-12-23T00:00:00+00:00",
+                "reclaim_shared_resources": False,
+            }
+        ),
+        release_workspace=AsyncMock(return_value=True),
+    )
+
+    def install(store, residents):
+        monkeypatch.setattr(main.app.state.resources, "postgres_db", store)
+        monkeypatch.setattr(
+            container_provisioner_module, "container_provisioner", provisioner
+        )
+        monkeypatch.setattr(
+            access_module,
+            "require_thread_owner",
+            AsyncMock(side_effect=lambda *_a, **_k: ({"sub": "user-1"}, store.thread)),
+        )
+        monkeypatch.setattr(
+            officer_conference_module, "conclude_conference_if_any", AsyncMock()
+        )
+        monkeypatch.setattr(
+            retirement_service, "retire_stateless_workspace_residents", residents
+        )
+        for name in (
+            "retire_stateless_session_shell",
+            "verify_stateless_workspace_residents_retired",
+        ):
+            monkeypatch.setattr(
+                retirement_service, name, AsyncMock(return_value=authority)
+            )
+
+    return SimpleNamespace(install=install, provisioner=provisioner, proof=proof)
+
+
+def _uploads_pending():
+    from orchestrator.services.stateless_session_retirement import (
+        CloudUploadsUnfinished,
+    )
+
+    return CloudUploadsUnfinished(_NOT_UPLOADED)
+
+
+@pytest.mark.asyncio
+async def test_end_is_refused_while_uploads_are_pending(ending_session) -> None:
+    store = _EndingStore()
+    ending_session.install(store, AsyncMock(side_effect=_uploads_pending()))
+
+    with pytest.raises(HTTPException) as refused:
+        await control_seams.end_thread(THREAD_ID, SimpleNamespace(), force=False)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "cloud_uploads_pending"
+    assert refused.value.detail["folders"] == _NOT_UPLOADED
+    store.finish_stateless_thread_workspace_retirement.assert_not_awaited()
+    ending_session.provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+    ending_session.provisioner.release_workspace.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_end_works_once_the_uploads_are_done(ending_session) -> None:
+    store = _EndingStore()
+    residents = AsyncMock(side_effect=[_uploads_pending(), ending_session.proof])
+    ending_session.install(store, residents)
+
+    with pytest.raises(HTTPException) as refused:
+        await control_seams.end_thread(THREAD_ID, SimpleNamespace(), force=False)
+    assert refused.value.detail["code"] == "cloud_uploads_pending"
+    result = await control_seams.end_thread(THREAD_ID, SimpleNamespace(), force=False)
+
+    assert result == {"status": "ended"}
+    assert residents.await_count == 2
+    ending_session.provisioner.release_workspace.assert_awaited_once()
+    store.finish_stateless_thread_workspace_retirement.assert_awaited_once_with(
+        THREAD_ID
+    )
+
+
+@pytest.mark.asyncio
+async def test_another_resident_failure_keeps_its_own_answer(ending_session) -> None:
+    from orchestrator.services.stateless_session_retirement import (
+        ShellRetirementUnavailable,
+    )
+
+    store = _EndingStore()
+    ending_session.install(
+        store, AsyncMock(side_effect=ShellRetirementUnavailable("no answer"))
+    )
+    with pytest.raises(HTTPException) as refused:
+        await control_seams.end_thread(THREAD_ID, SimpleNamespace(), force=False)
+    assert refused.value.status_code == 503
+    assert refused.value.detail == (
+        "Workspace resident retirement is not yet acknowledged"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options,abandon,aside",
+    [
+        ({"force": False, "permanent": False}, False, True),
+        ({"force": True, "permanent": False}, False, True),
+        (
+            {"force": True, "permanent": False, "abandon_uploads": True},
+            True,
+            True,
+        ),
+        # It can be refused, and taken back then.
+        ({"force": False, "permanent": True}, False, True),
+        (
+            {"force": True, "permanent": True, "abandon_uploads": True},
+            True,
+            False,
+        ),
+        (
+            {
+                "force": True,
+                "permanent": False,
+                "ahead_of_permanent_delete": True,
+                "abandon_uploads": True,
+            },
+            True,
+            False,
+        ),
+        (
+            {
+                "force": False,
+                "permanent": False,
+                "disposition": "suspended",
+                "store_answers": AsyncMock(return_value=True),
+                "pod_attests": AsyncMock(return_value=True),
+            },
+            False,
+            True,
+        ),
+    ],
+    ids=(
+        "end",
+        "end_of_a_dead_session",
+        "end_anyway",
+        "delete",
+        "delete_anyway",
+        "account_deletion",
+        "idle_release",
+    ),
+)
+async def test_who_waits_for_the_uploads(
+    ending_session, options, abandon, aside
+) -> None:
+    residents = AsyncMock(side_effect=_uploads_pending())
+    ending_session.install(
+        _EndingStore(
+            permanent=options["permanent"],
+            disposition=options.get("disposition", "ended"),
+        ),
+        residents,
+    )
+    with pytest.raises(HTTPException):
+        await thread_retirement_module.reconcile_stateless_thread_retirement(
+            THREAD_ID,
+            dependencies=controls_composition.thread_retirement_operations(
+                main.app.state.resources
+            ).dependencies,
+            **options,
+        )
+    residents.assert_awaited_once()
+    assert residents.await_args.kwargs["abandon_uploads"] is abandon
+    assert residents.await_args.kwargs["put_aside"] is aside
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abandon", [False, True])
+async def test_the_resident_stage_hands_the_upload_rule_to_the_folders(abandon) -> None:
+    from orchestrator.services import stateless_session_retirement as retirement_service
+    from shared.runtime.services.cloud_mount.pending_uploads import (
+        UPLOADS_LOST,
+        UPLOADS_WAITING,
+    )
+
+    stopped = {"folder": "old", "count": 1, "files": ["draft.odt"]}
+    backend = MagicMock()
+    backend.resolve_home_path.side_effect = lambda path: f"/home/agent-host/{path}"
+    backend.exec_terminal_claim_resource.side_effect = lambda command, *_a, **_k: (
+        f"{UPLOADS_LOST} {json.dumps(stopped)}\n"
+        f"{UPLOADS_WAITING} {json.dumps(_NOT_UPLOADED[0])}\n"
+        if "retire_unplanned" in command
+        else ""
+    )
+    with (
+        patch.object(
+            retirement_service, "_build_terminal_backend", return_value=backend
+        ),
+        pytest.raises(retirement_service.CloudUploadsUnfinished) as raised,
+    ):
+        await retirement_service.retire_stateless_workspace_residents(
+            _unacknowledged_retiring_thread(permanent=False),
+            terminal_token=8,
+            cloud_mount_cfg=None,
+            abandon_uploads=abandon,
+        )
+    assert raised.value.folders == _NOT_UPLOADED
+    # The next try does not see that folder any more.
+    assert raised.value.lost_uploads == (stopped,)
+    script = backend.write_home_file.call_args.args[1]
+    assert f"\nkeep_waiting={'no' if abandon else 'yes'}\n" in script
+
+
+@pytest.mark.asyncio
+async def test_a_session_without_a_cloud_folder_is_not_asked_for_uploads() -> None:
+    from orchestrator.services import stateless_session_retirement as retirement_service
+
+    with patch.object(retirement_service, "_workspace_backend") as backend:
+        assert await retirement_service.workspace_uploads_are_done(
+            _unacknowledged_retiring_thread(permanent=False),
+            terminal_token=8,
+            cloud_mount_cfg=None,
+        )
+    backend.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ("no_answer", "no_endpoint"))
+async def test_a_workspace_that_cannot_be_asked_gives_no_answer(failure) -> None:
+    from orchestrator.services import stateless_session_retirement as retirement_service
+
+    thread = _unacknowledged_retiring_thread(permanent=False)
+    if failure == "no_endpoint":
+        thread["metadata"]["workspace_container"]["pod_ip"] = None
+    backend = MagicMock()
+    backend.resolve_home_path.side_effect = OSError("no route")
+    with (
+        patch.object(retirement_service, "_workspace_backend", return_value=backend),
+        pytest.raises(retirement_service.UploadsUnanswered),
+    ):
+        await retirement_service.workspace_uploads_are_done(
+            thread,
+            terminal_token=8,
+            cloud_mount_cfg={"driver": "rclone", "mounts": []},
+        )
+
+
+def test_the_question_for_uploads_does_not_take_the_shells_token() -> None:
+    """The terminal scripts adopt the release's token in the workspace; a
+    release that is given back must not have."""
+    from orchestrator.services import stateless_session_retirement as retirement_service
+
+    authority = retirement_service.resolve_shell_retirement_authority(
+        _unacknowledged_retiring_thread(permanent=False), terminal_token=8
+    )
+    with patch.object(retirement_service, "RemoteBackend") as backend:
+        retirement_service._workspace_backend(authority)
+        backend.return_value.set_shell_owner_token.assert_not_called()
+        retirement_service._build_terminal_backend(authority)
+        backend.return_value.set_shell_owner_token.assert_called_once_with(8)

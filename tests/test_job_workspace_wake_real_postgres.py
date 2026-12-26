@@ -31,6 +31,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
+from fastapi import HTTPException
 from kubernetes.client.exceptions import ApiException
 
 from orchestrator.schemas.job_controls import JobResumeRequest
@@ -46,8 +47,16 @@ from orchestrator.services.container_idle_release_store import (
     due_idle_release_job_ids,
     record_idle_release,
 )
-from orchestrator.services.job_workspace_authority import prepare_job_workspace_runtime
-from orchestrator.services.job_workspace_restore_record import record_restore_attempt
+from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
+from orchestrator.services.job_workspace_authority import (
+    prepare_job_workspace_runtime,
+    resolve_subjob_inherited_workspace,
+)
+from orchestrator.services.job_workspace_restore_record import (
+    pending_notice_fields,
+    record_restore_attempt,
+    workspace_restored_from,
+)
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
     WakeResult,
@@ -55,12 +64,14 @@ from orchestrator.services.job_workspace_wake import (
     job_workspace_needs_wake,
     wake_job_workspace,
 )
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from shared.operator_pause_hold import operator_pause_lift_token
 from tests.test_container_idle_release_real_postgres import (
     HOST_KEY,
     _schema_applied,  # noqa: F401
     db as _db_fixture,
+    lose_the_last_write,
     no_cleanup_flag,  # noqa: F401
     one_second_wait,  # noqa: F401
     pg_dsn,  # noqa: F401
@@ -71,7 +82,10 @@ from tests.test_container_idle_release_real_postgres import (
 )
 from tests.test_container_idle_release_store_real_postgres import (
     ELAPSED,
+    INHERITS,
+    SNAPSHOT,
     advance_to,
+    insert_job,
     recorded_job,
     set_context_key,
 )
@@ -85,7 +99,11 @@ from tests.test_container_idle_wait_real_postgres import (
     write_past_the_guards,
 )
 from tests.test_dispatcher_workspace_isolation_real_postgres import DispatchStore
-from tests.test_container_provisioner import _pod_from_manifest
+from tests.test_container_provisioner import (
+    _pod_from_manifest,
+    _pvc_from_manifest,
+    _service_from_manifest,
+)
 from tests.test_sandbox_workspace_provisioner import stub_plan_inputs
 
 db = _db_fixture
@@ -270,6 +288,66 @@ async def test_wake_restores_when_the_snapshot_record_is_not_available(db, monke
     assert call["expected_checksum_sha256"] == w.snapshots.checksums[0]
     assert await wake(db, w, service) == WakeResult(WakeState.READY)
     assert len(extract.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child", ["created", "resumed"])
+async def test_a_child_the_settle_could_not_see_wakes_its_parents_workspace(
+    db, monkeypatch, child
+):
+    """The settle asks for a child under the parent's row lock. A child that
+    is created after that, or a finished one whose Resume is not committed
+    yet (it does not touch the parent's row), comes too late to keep the Pod.
+    Its dispatch wakes the parent's workspace before it uses it."""
+    w = await waiting_pod_job(db)
+    w.cluster.fail_deletes = True
+    settle_pending = ReleaseOutcome("skipped", "settle_pending")
+    if child == "resumed":
+        child_id = await insert_job(
+            db, parent_id=w.job_id, context=INHERITS, status="completed"
+        )
+        async with db.acquire() as conn, conn.transaction():
+            await conn.execute("UPDATE jobs SET status='paused' WHERE id=$1", child_id)
+            assert await w.service.release_job(str(w.job_id)) == settle_pending
+    else:
+        assert await w.service.release_job(str(w.job_id)) == settle_pending
+        child_id = await insert_job(db, parent_id=w.job_id, context=INHERITS)
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert workspace["status"] == "retiring_process_zero"
+
+    extract = FakeExtract(db)
+    dependencies = SimpleNamespace(
+        store=db,
+        logger=logging.getLogger("child-of-a-sleeping-parent"),
+        workspace_provisioner=w.provisioner,
+        workspace_suspension=suspension_for(db, w, extract),
+        preflight_timeout_seconds=lambda: None,
+    )
+
+    async def dispatch():
+        job = dict(await db.get_job(str(child_id)))
+        answer = await resolve_subjob_inherited_workspace(
+            job, dependencies=dependencies
+        )
+        return answer, _context_of_row(job).get("workspace_container")
+
+    # The Pod is going away: the child waits and does not ride it.
+    assert await dispatch() == (("wait", None), None)
+
+    w.cluster.fail_deletes = False
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "released", "resumed"
+    )
+    w.restore = restorable(w, monkeypatch)
+    assert await dispatch() == (("wait", None), None)
+    await wake_module._restore_tasks[str(w.job_id)]
+
+    answer, rides = await dispatch()
+    assert answer == ("proceed", None)
+    assert_restored(await context_of(db, w), w)
+    assert rides["_runtime_incarnation"] == w.restore.created[0]
+    assert len(extract.calls) == 1
+    assert (await job_row(db, w.job_id))["status"] == "pending_review"
 
 
 @pytest.mark.asyncio
@@ -601,7 +679,10 @@ async def test_a_background_restore_that_finished_as_its_bound_expired_is_not_co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("archive", ["the_released_one", "replaced"])
+@pytest.mark.parametrize(
+    "archive",
+    ["the_released_one", "replaced", "capturing", "capture_failed", "no_record"],
+)
 async def test_wake_finishes_a_release_whose_last_write_is_missing(
     db, monkeypatch, archive
 ):
@@ -632,6 +713,16 @@ async def test_wake_finishes_a_release_whose_last_write_is_missing(
     if archive == "replaced":
         # Another capture replaced the archive after the release's verify.
         await db.merge_snapshot_context(str(w.job_id), {"checksum_sha256": "e" * 64})
+    elif archive in ("capturing", "capture_failed"):
+        # Another capture was cut off, or failed: the archive in the store is
+        # the released one or that capture's, and the record does not say which.
+        await db.merge_snapshot_context(str(w.job_id), {"status": archive})
+    elif archive == "no_record":
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET context = context - 'snapshot' WHERE id = $1",
+                w.job_id,
+            )
     extract = FakeExtract(db)
     service = suspension_for(db, w, extract)
 
@@ -642,16 +733,133 @@ async def test_wake_finishes_a_release_whose_last_write_is_missing(
     [call] = extract.calls
     # No "kept" notice was armed before the restore.
     assert call["workspace_restore"] is None
+    # What the release verified can still be looked up.
+    assert context["last_idle_release"]["snapshot"]["checksum_sha256"] == checksum
+    # The release is over either way: this restore was the last to need its
+    # record, and the job can be released again.
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["outcome"], last["release_id"]) == ("released", lost[0])
     if archive == "the_released_one":
-        assert context["last_idle_release"]["outcome"] == "released"
-        assert context["last_idle_release"]["release_id"] == lost[0]
-        # The finished record was this restore's; its success removed it.
-        assert "idle_release" not in context
+        assert last["reason"] == "ok"
         assert call["expected_checksum_sha256"] == checksum
     else:
-        assert context["idle_release"]["phase"] == "settling"
-        assert "last_idle_release" not in context
+        assert last["reason"] == "snapshot_changed"
         assert call["expected_checksum_sha256"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["recorded", "quiesced"])
+async def test_wake_drops_a_release_whose_pod_went_before_it_saved_anything(
+    db, monkeypatch, phase
+):
+    """The Pod crashed under an open release, and what is restored is an older
+    archive. Files written since are lost, so the history must not say that
+    the release let the Pod go."""
+    w = await waiting_pod_job(db)
+    record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+    await advance_to(db, w.job_id, record, phase)
+    await db.merge_snapshot_context(
+        str(w.job_id), {"status": "available", "checksum_sha256": "e" * 64}
+    )
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    # Not the release's own settle: that would name its record.
+    assert await service.settle_container_suspension(
+        WorkspaceOwner.job(str(w.job_id)),
+        runtime_incarnation=w.runtime,
+        suspended_at=datetime.now(timezone.utc).isoformat(),
+        snapshot_restore_required=True,
+    )
+    before = await context_of(db, w)
+    assert before["workspace_container"]["status"] == "suspended"
+    assert before["idle_release"]["phase"] == phase
+    w.restore = restorable(w, monkeypatch)
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    context = await context_of(db, w)
+    assert_restored(context, w)
+    [call] = extract.calls
+    assert call["expected_checksum_sha256"] is None
+    # Nothing said "Its files are unchanged".
+    assert call["workspace_restore"] is None
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["release_id"], last["phase"]) == (record.release_id, phase)
+    assert (last["outcome"], last["reason"]) == ("abandoned", "pod_gone")
+
+
+@pytest.mark.asyncio
+async def test_wake_checks_the_archive_of_a_release_whose_pod_went_after_the_verify(
+    db, monkeypatch
+):
+    """The Pod went between the verify and the release's own delete. Its
+    processes had stopped before the capture, so the archive is whole, and the
+    restore takes no other one."""
+    w = await waiting_pod_job(db)
+    record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+    await advance_to(db, w.job_id, record, "verified")
+    checksum = SNAPSHOT["checksum_sha256"]
+    await db.merge_snapshot_context(
+        str(w.job_id), {"status": "available", "checksum_sha256": checksum}
+    )
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    assert await service.settle_container_suspension(
+        WorkspaceOwner.job(str(w.job_id)),
+        runtime_incarnation=w.runtime,
+        suspended_at=datetime.now(timezone.utc).isoformat(),
+        snapshot_restore_required=True,
+    )
+    assert (await context_of(db, w))["idle_release"]["phase"] == "verified"
+    w.restore = restorable(w, monkeypatch)
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    context = await context_of(db, w)
+    assert_restored(context, w)
+    [call] = extract.calls
+    assert call["expected_checksum_sha256"] == checksum
+    last = context["last_idle_release"]
+    assert (last["release_id"], last["outcome"], last["reason"]) == (
+        record.release_id,
+        "released",
+        "ok",
+    )
+
+
+@pytest.mark.asyncio
+async def test_no_restore_after_a_replaced_archive_asks_for_the_released_one(
+    db, monkeypatch
+):
+    w = await waiting_pod_job(db)
+    lose_the_last_write(monkeypatch)
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "settle_pending"
+    )
+    await db.merge_snapshot_context(str(w.job_id), {"checksum_sha256": "e" * 64})
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    w.restore = restorable(w, monkeypatch)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    # A pass of the release finds nothing left to finish. A record kept open by
+    # the wake would become `released` here, and the next restore would ask for
+    # an archive that is no longer the current one, at every try.
+    assert await w.service.finish_interrupted(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "no_record"
+    )
+    await step_past_the_restore_backoff(db, w)
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    assert_restored(await context_of(db, w), w)
+    assert [call["expected_checksum_sha256"] for call in extract.calls] == [None, None]
 
 
 @pytest.mark.asyncio
@@ -1246,10 +1454,11 @@ async def _no_vector_connection():
     yield SimpleNamespace(execute=AsyncMock())
 
 
-async def job_controls_for(db, w, snapshots):
+async def job_controls_for(db, w, snapshots, *, commands_on=False):
     """The real Cancel and Delete of a job: its real job-end teardown and the
     real reclaim of its workspace history. The agent, the repository, the
-    vector store and the notifications are stand-ins."""
+    vector store and the notifications are stand-ins. ``commands_on``: with
+    the completion commands of the shared deployment."""
     from orchestrator.services.job_mutation_controls import JobControlOperations
     from orchestrator.services.job_workspace_history_cleanup import (
         reclaim_job_workspace_history,
@@ -1260,9 +1469,11 @@ async def job_controls_for(db, w, snapshots):
         SimpleNamespace(
             store=db,
             logger=logging.getLogger(__name__),
-            completion_commands_enabled=lambda: False,
+            completion_commands_enabled=lambda: commands_on,
             completion_control=SimpleNamespace(
-                dispatch_guard_kwargs=lambda: {},
+                dispatch_guard_kwargs=lambda: (
+                    {"completion_commands_enabled": True} if commands_on else {}
+                ),
                 active_claim=lambda _job: False,
             ),
             manifest_cancel=AsyncMock(return_value=False),
@@ -1281,6 +1492,11 @@ async def job_controls_for(db, w, snapshots):
             vector_db=SimpleNamespace(acquire=_no_vector_connection),
             reclaim_job_workspace_history=lambda job_id: (
                 reclaim_job_workspace_history(db, w.provisioner, job_id)
+            ),
+            reclaim_kept_job_volume=lambda job_id: (
+                w.provisioner.reclaim_kept_job_volume(
+                    WorkspaceOwner.job(job_id), without_save=True
+                )
             ),
         )
     )
@@ -1617,7 +1833,8 @@ async def cancelled_under_restore(
 
 async def resume_for_a_new_workspace(db, tmp_path, w):
     """The real Resume, with the deployment's own test of a missing workspace
-    (``resume_missing_workspace``) and its context keys."""
+    (``resume_missing_workspace``) and its context keys. At a review it says
+    what to change."""
     from orchestrator.services.job_controls import JobControlOperations
     from tests.test_job_control_operations import _operations
 
@@ -1630,10 +1847,19 @@ async def resume_for_a_new_workspace(db, tmp_path, w):
                 dependencies=SimpleNamespace(vm_mode=lambda: "external"),
             ),
             workspace_context_keys=job_workspace_runtime.WORKSPACE_CONTEXT_KEYS,
+            container_provisioner=w.provisioner,
         )
     )
+    job = await db.get_job(str(w.job_id))
     result = await operations.resume_job_internal(
-        str(w.job_id), user={"id": str(uuid4())}, job=await db.get_job(str(w.job_id))
+        str(w.job_id),
+        user={"id": str(uuid4())},
+        job=job,
+        request=(
+            JobResumeRequest(feedback=NOTE)
+            if job["status"] == "pending_review"
+            else None
+        ),
     )
     operations.dependencies.resume_job_on_agent.assert_not_awaited()
     return result
@@ -1908,6 +2134,10 @@ async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
         w.job_id,
         f"k8s-pod:srw:{last_pod}",
     )
+    # It had failed before somebody cancelled it.
+    await db.execute(
+        "UPDATE jobs SET error_message='no such model' WHERE id=$1", w.job_id
+    )
     cancelled = await job_row(db, w.job_id)
     gone = cancelled["context"]["workspace_container"]
     assert (gone["status"], gone["_runtime_incarnation"]) == ("deleted", last_pod)
@@ -1925,6 +2155,7 @@ async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
     assert row["status"] == "cancelled"
     assert row["assigned_agent_id"] is None
     assert row["context"] == cancelled["context"]
+    assert row["error_message"] == "no such model"
     assert w.restore.created == ([] if state != "held-pod-given-back" else [last_pod])
     if lane == "stateless":
         assert await worker_unit(db, w) is None
@@ -1939,7 +2170,7 @@ async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
         "job_id": str(w.job_id),
     }
     row = await job_row(db, w.job_id)
-    assert row["status"] == "paused"
+    assert (row["status"], row["error_message"]) == ("paused", None)
     assert row["assigned_agent_id"] is None
     assert row["context"]["workspace_container"] == gone
     # The hold is reset, and the Git rebuild notice is armed as for the job
@@ -2923,3 +3154,743 @@ async def test_a_release_is_not_recorded_after_a_claim(db):
     assert row["status"] == "processing"
     assert str(row["assigned_agent_id"]) == agent_id
     assert "idle_release" not in row["context"]
+
+
+# =============================================================================
+# A job asleep on its own volume
+# =============================================================================
+
+VOLUME_MISSING = "workspace volume is gone"
+VOLUME_REPLACED = "workspace volume was replaced"
+VOLUME_NOTICE = (
+    "Your workspace was asleep. The files in your home folder are as you left "
+    "them. Processes you started, shell tabs, browser sessions and packages "
+    "installed outside the home folder are gone. Start again what you still "
+    "need, and reinstall a package if a command is missing."
+)
+GOES_ON_FROM_GIT = "The storage of this job is gone — queued; the job goes on from Git"
+STORAGE_REPLACED = (
+    "The storage of this job was replaced, so it can't go on by itself. "
+    "Ask an administrator before you delete it."
+)
+STORAGE_BEING_DELETED = (
+    "The storage of this job is still being deleted. Try again in a moment."
+)
+ONLY_A_PERSON = (
+    "Only a person can decide this, in the app: Resume there goes on from Git."
+)
+VOLUME_LANES = pytest.mark.parametrize("lane", ["pinned", "stateless"])
+
+
+def a_claim(w, uid):
+    """The job's volume claim as the provisioner makes it, with this UID."""
+    p = w.provisioner
+    return _pvc_from_manifest(
+        {
+            "metadata": {
+                "name": provisioner_module._pvc_name_for(w.owner),
+                "namespace": p._namespace,
+                "labels": {
+                    "app": "srw-workspace",
+                    "srw/component": "workspace-pvc",
+                    "srw.io/component": "agent-workspace",
+                    w.owner.label_key: w.owner.id,
+                },
+            },
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": p._storage_class,
+            },
+        },
+        uid=uid,
+    )
+
+
+def volumes_on(w, monkeypatch):
+    """Volumes are on, and the fake cluster makes claims and Services.
+
+    A new Pod is attested by the provisioner's own reads (Pod, claim,
+    Service); only the exec that prints its host key is faked. Every claim
+    the cluster is asked to make is in ``w.new_claims``.
+    """
+    p, resources = w.provisioner, w.cluster.resources
+    p._pvc_enabled = True
+    w.new_claims = []
+
+    def create_claim(*, body, **_):
+        if "pvc" in resources:
+            raise ApiException(status=409, reason="AlreadyExists")
+        resources["pvc"] = _pvc_from_manifest(body, uid=str(uuid4()))
+        w.new_claims.append(resources["pvc"].metadata.uid)
+        return resources["pvc"]
+
+    def create_service(*, body, **_):
+        if "service" in resources:
+            raise ApiException(status=409, reason="AlreadyExists")
+        resources["service"] = _service_from_manifest(body, uid=str(uuid4()))
+        return resources["service"]
+
+    p._core_api.create_namespaced_persistent_volume_claim.side_effect = create_claim
+    p._core_api.create_namespaced_service.side_effect = create_service
+    del p._trusted_pod_ssh_identity  # the provisioner's own
+    monkeypatch.setattr(provisioner_module, "k8s_stream", object())
+
+
+async def volume_job(db, monkeypatch, *, lane="pinned"):
+    """A job asleep whose files are on its volume claim ``w.claim``.
+
+    ``released_job`` with that claim in the fake cluster
+    (:func:`volumes_on`), in the job's binding and in the settled suspension
+    the wake starts from.
+    """
+    w = await released_job(db, monkeypatch)
+    await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", w.job_id, lane)
+    w.claim = str(uuid4())
+    w.cluster.resources["pvc"] = a_claim(w, w.claim)
+    volumes_on(w, monkeypatch)
+    p = w.provisioner
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,"
+        "'{_workspace_binding,backing_id}',to_jsonb($2::text)) WHERE id=$1",
+        w.job_id,
+        f"k8s-pvc:{p._namespace}:{w.claim}",
+    )
+    await write_past_the_guards(
+        db,
+        "UPDATE managed_repository_workspace_cleanup_intents SET pvc_uid=$2 "
+        "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NOT NULL",
+        w.job_id,
+        UUID(w.claim),
+    )
+    return w
+
+
+def lose_the_claim(w, how):
+    """The claim that keeps the job's files is not there any more."""
+    resources = w.cluster.resources
+    if how == "gone":
+        del resources["pvc"]
+    elif how == "replaced":  # as a restore from a backup makes it
+        resources["pvc"] = a_claim(w, str(uuid4()))
+    else:
+        resources["pvc"].metadata.deletion_timestamp = datetime.now(timezone.utc)
+
+
+LOST = pytest.mark.parametrize("how", ["gone", "replaced", "deleting"])
+
+
+def claims_mounted(w):
+    """The names of the claims the workspace Pod mounts."""
+    return [
+        volume["persistentVolumeClaim"]["claimName"]
+        for volume in w.cluster.resources["pod"].spec.volumes
+        if "persistentVolumeClaim" in volume
+    ]
+
+
+def assert_awake(context, w, *, source):
+    """READY on a new Pod, and the agent is told once where its files are
+    from."""
+    workspace = context["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+    assert workspace["_runtime_incarnation"] == w.restore.created[-1] != w.runtime
+    assert claims_mounted(w) == [provisioner_module._pvc_name_for(w.owner)]
+    restore = context["workspace_restore"]
+    assert (restore["attempts"], restore["held"]) == (0, False)
+    assert (restore["source"], restore["notice_pending"]) == (source, True)
+    assert "volume_loss_accepted" not in restore
+
+
+async def assert_held_for_its_volume(db, w, *, attempts=1, reason=VOLUME_MISSING):
+    """Held, asleep, without a Pod or an open creation; no claim was made."""
+    row = await db.get_job(str(w.job_id))
+    context = _context_of_row(row)
+    restore = context["workspace_restore"]
+    assert (restore["held"], restore["last_error"]) == (True, reason)
+    assert restore["attempts"] == attempts
+    assert "volume_loss_accepted" not in restore
+    workspace = context["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert "pod" not in w.cluster.resources
+    assert w.new_claims == []
+    assert [
+        r for r in await restore_reservations(db, w) if r["settled_at"] is None
+    ] == []
+    view = container_job_lifecycle_view(dict(row))
+    assert (view["state"], view["reason_code"]) == (
+        "wake_held",
+        "volume_replaced" if reason == VOLUME_REPLACED else "volume_missing",
+    )
+
+
+async def person_resumes(
+    db,
+    tmp_path,
+    monkeypatch,
+    w,
+    *,
+    commands_on=False,
+    user=True,
+    provisioner=True,
+    feedback=NOTE,
+):
+    """The real Resume of the job, as the deployment composes it. At a review
+    it says what to change."""
+    from orchestrator.services.job_controls import JobControlOperations
+    from tests.test_job_control_operations import _operations
+    from tests.test_vm_idle_terminal_review_real_postgres import controls_for
+
+    base = (
+        await controls_for(db, monkeypatch, tmp_path)
+        if commands_on
+        else _operations(tmp_path, store=db)
+    )
+    operations = JobControlOperations(
+        dataclasses.replace(
+            base.dependencies,
+            completion_commands_enabled=lambda: commands_on,
+            container_provisioner=w.provisioner if provisioner else None,
+        )
+    )
+    job = await db.get_job(str(w.job_id))
+    result = await operations.resume_job_internal(
+        str(w.job_id),
+        user={"id": str(uuid4())} if user else None,
+        job=job,
+        request=(
+            JobResumeRequest(feedback=feedback)
+            if job["status"] == "pending_review"
+            else None
+        ),
+    )
+    operations.dependencies.resume_job_on_agent.assert_not_awaited()
+    assert (result["status"], result["job_id"]) == ("queued", str(w.job_id))
+    return result["message"]
+
+
+async def runs_again(db, w, service, monkeypatch, lane):
+    """The dispatcher wakes the queued job and hands it to its worker or its
+    agent. Returns the context the agent is given."""
+    if lane == "stateless":
+        return _context_of_row(
+            await admit_and_claim_the_stateless_job(db, w, service, monkeypatch)
+        )
+    return _context_of_row(
+        await delivered_to_the_pinned_agent(db, w, service, monkeypatch)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_job_wakes_on_its_own_volume_and_unpacks_nothing(db, monkeypatch):
+    w = await volume_job(db, monkeypatch)
+    # The store still has an older archive of this job.
+    await db.merge_snapshot_context(
+        str(w.job_id), {"status": "available", "checksum_sha256": "0" * 64}
+    )
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    context = await context_of(db, w)
+    assert_awake(context, w, source="volume")
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    assert w.new_claims == [] and extract.calls == []
+    assert pending_notice_fields(context)["workspace_notice"] == VOLUME_NOTICE
+    assert workspace_restored_from(context) == (None, None)
+    assert await wake(db, w, service) == WakeResult(WakeState.READY)
+
+
+@pytest.mark.asyncio
+async def test_a_second_try_on_the_same_volume_unpacks_nothing(db, monkeypatch):
+    w = await volume_job(db, monkeypatch)
+    first = suspension_for(db, w, FakeExtract(db))
+    reached = asyncio.Event()
+
+    async def cut_off(*_args, **_kwargs):
+        reached.set()
+        await asyncio.Event().wait()
+
+    # The process ends after its new Pod became ready, before its restore
+    # work is claimed.
+    first._claim_workspace_restore_work = cut_off
+    waking = asyncio.create_task(wake(db, w, first, inline=True))
+    async with asyncio.timeout(20):
+        await reached.wait()
+    waking.cancel()
+    await asyncio.gather(waking, return_exceptions=True)
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", True)
+
+    extract = FakeExtract(db)
+    second = suspension_for(db, w, extract)
+    assert await wake(db, w, second, inline=True) == WakeResult(WakeState.WAKING)
+
+    assert_awake(await context_of(db, w), w, source="volume")
+    assert len(w.restore.created) == 1
+    assert w.new_claims == [] and extract.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_volume_wake_needs_no_store(db, monkeypatch):
+    w = await volume_job(db, monkeypatch)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    service._snapshot_service = SimpleNamespace(is_available=False)
+    assert service.is_enabled is False
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    assert_awake(await context_of(db, w), w, source="volume")
+    assert await wake(db, w, service) == WakeResult(WakeState.READY)
+    assert extract.calls == []
+
+
+@pytest.mark.asyncio
+@LOST
+async def test_a_missing_volume_stops_the_wake(db, monkeypatch, caplog, how):
+    w = await volume_job(db, monkeypatch)
+    lose_the_claim(w, how)
+    there = w.cluster.resources.get("pvc")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    reason = VOLUME_REPLACED if how == "replaced" else VOLUME_MISSING
+    held = WakeResult(WakeState.HELD, reason)
+
+    with caplog.at_level(logging.INFO):
+        assert await wake(db, w, service, inline=True) == held
+        await assert_held_for_its_volume(db, w, reason=reason)
+        assert await wake(db, w, service, inline=True) == held
+        assert await wake(db, w, service, inline=True) == held
+
+    await assert_held_for_its_volume(db, w, reason=reason)
+    assert await restore_reservations(db, w) == []
+    assert w.restore.created == [] and extract.calls == []
+    assert w.cluster.resources.get("pvc") is there
+    [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    text = warning.getMessage()
+    assert str(w.job_id) in text and w.claim in text
+    if how == "replaced":
+        assert there.metadata.uid in text and "from a backup" in text
+        assert "goes on from its Git" not in text
+    else:
+        assert "goes on from its Git repository" in text
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_api_counts_nothing(db, monkeypatch):
+    w = await volume_job(db, monkeypatch)
+    read = w.provisioner._core_api.read_namespaced_persistent_volume_claim
+    answers = read.side_effect
+    read.side_effect = ApiException(status=500, reason="etcd leader changed")
+    service = suspension_for(db, w, FakeExtract(db))
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    context = await context_of(db, w)
+    assert "workspace_restore" not in context
+    assert context["workspace_container"]["status"] == "suspended"
+    assert await restore_reservations(db, w) == []
+    assert w.restore.created == [] and w.new_claims == []
+
+    read.side_effect = answers
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    assert_awake(await context_of(db, w), w, source="volume")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["goes_on_from_git", "cancelled_and_deleted"])
+async def test_the_claim_vanishes_between_check_and_creation(
+    db, monkeypatch, tmp_path, then
+):
+    w = await volume_job(db, monkeypatch)
+    check = w.provisioner.read_volume_claim
+
+    async def then_it_goes(owner, **kwargs):
+        answer = await check(owner, **kwargs)
+        w.cluster.resources.pop("pvc", None)
+        return answer
+
+    w.provisioner.read_volume_claim = then_it_goes
+    service = suspension_for(db, w, FakeExtract(db))
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    assert w.new_claims == [] and w.restore.created == []
+    assert (await context_of(db, w))["workspace_restore"]["held"] is False
+
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, VOLUME_MISSING
+    )
+    await assert_held_for_its_volume(db, w, attempts=2)
+    assert w.restore.created == []
+
+    if then == "cancelled_and_deleted":
+        await cancelled_and_deleted(db, w, monkeypatch)
+        return
+    assert await person_resumes(db, tmp_path, monkeypatch, w) == GOES_ON_FROM_GIT
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    assert_awake(await context_of(db, w), w, source="git")
+    assert len(w.new_claims) == 1
+
+
+@pytest.mark.asyncio
+@VOLUME_LANES
+@pytest.mark.parametrize(
+    "commands_on", [False, True], ids=["commands_off", "commands_on"]
+)
+async def test_resume_after_a_missing_volume_goes_on_from_git(
+    db, monkeypatch, tmp_path, no_dispatcher_error, lane, commands_on
+):
+    w = await volume_job(db, monkeypatch, lane=lane)
+    lose_the_claim(w, "gone")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    await wake(db, w, service, inline=True)
+    await assert_held_for_its_volume(db, w)
+
+    message = await person_resumes(
+        db, tmp_path, monkeypatch, w, commands_on=commands_on
+    )
+
+    assert message == GOES_ON_FROM_GIT
+    restore = (await context_of(db, w))["workspace_restore"]
+    assert restore["held"] is False
+    assert restore["volume_loss_accepted"] == w.claim
+
+    delivered = await runs_again(db, w, service, monkeypatch, lane)
+
+    [new_claim] = w.new_claims
+    assert new_claim != w.claim
+    assert_awake(delivered, w, source="git")
+    assert workspace_restored_from(delivered)[0] == "git"
+    assert len(w.restore.created) == 1 and extract.calls == []
+
+
+@pytest.mark.asyncio
+@VOLUME_LANES
+async def test_a_job_at_a_review_gives_its_lost_volume_up_only_with_feedback(
+    db, monkeypatch, tmp_path, no_dispatcher_error, lane
+):
+    """Going on from Git gives the files on the volume up. A Resume that is
+    refused for its missing feedback has given nothing up."""
+    w = await volume_job(db, monkeypatch, lane=lane)
+    lose_the_claim(w, "gone")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    await wake(db, w, service, inline=True)
+    await assert_held_for_its_volume(db, w)
+    before = await db.get_job(str(w.job_id))
+    assert before["status"] == "pending_review"
+
+    for nothing_said in (None, "  "):
+        with pytest.raises(HTTPException) as refused:
+            await person_resumes(db, tmp_path, monkeypatch, w, feedback=nothing_said)
+        assert refused.value.status_code == 422
+        assert refused.value.detail["code"] == "feedback_required"
+
+    # Neither the hold, nor the record of the volume, nor the status.
+    assert await db.get_job(str(w.job_id)) == before
+    await assert_held_for_its_volume(db, w)
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, VOLUME_MISSING
+    )
+
+    assert await person_resumes(db, tmp_path, monkeypatch, w) == GOES_ON_FROM_GIT
+    restore = (await context_of(db, w))["workspace_restore"]
+    assert (restore["held"], restore["volume_loss_accepted"]) == (False, w.claim)
+    delivered = await runs_again(db, w, service, monkeypatch, lane)
+    assert_awake(delivered, w, source="git")
+    assert len(w.new_claims) == 1 and extract.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_second_try_on_the_new_claim_is_still_told_as_git(
+    db, monkeypatch, tmp_path
+):
+    """The new Pod of a job that goes on from Git is lost before the wake
+    ends; the next one finds the new claim there and takes it."""
+    w = await volume_job(db, monkeypatch)
+    terminates_when_deleted(w)
+    lose_the_claim(w, "gone")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    await wake(db, w, service, inline=True)
+    await person_resumes(db, tmp_path, monkeypatch, w)
+    lost = service._attest_claimed_workspace_restore_target
+
+    async def its_pod_failed(*args, **kwargs):
+        stop_every_container(w.cluster.resources["pod"], exit_code=1)
+        return await lost(*args, **kwargs)
+
+    service._attest_claimed_workspace_restore_target = its_pod_failed
+    await wake(db, w, service, inline=True)
+    context = await context_of(db, w)
+    assert context["workspace_container"]["status"] == "suspended"
+    assert context["workspace_restore"]["volume_loss_accepted"] == w.claim
+    [new_claim] = w.new_claims
+
+    service._attest_claimed_workspace_restore_target = lost
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    assert_awake(await context_of(db, w), w, source="git")
+    assert w.new_claims == [new_claim] and extract.calls == []
+
+
+@pytest.mark.asyncio
+@VOLUME_LANES
+async def test_resume_wakes_a_job_whose_claim_is_back(
+    db, monkeypatch, tmp_path, no_dispatcher_error, lane
+):
+    w = await volume_job(db, monkeypatch, lane=lane)
+    claim = w.cluster.resources["pvc"]
+    lose_the_claim(w, "gone")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    await wake(db, w, service, inline=True)
+    await assert_held_for_its_volume(db, w)
+    w.cluster.resources["pvc"] = claim
+
+    assert await person_resumes(db, tmp_path, monkeypatch, w) == RETRYING
+    restore = (await context_of(db, w))["workspace_restore"]
+    assert restore["held"] is False and "volume_loss_accepted" not in restore
+
+    delivered = await runs_again(db, w, service, monkeypatch, lane)
+    assert_awake(delivered, w, source="volume")
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    assert w.new_claims == [] and extract.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["api_does_not_answer", "no_provisioner"])
+async def test_resume_that_cannot_check_the_volume_changes_nothing(
+    db, monkeypatch, tmp_path, why
+):
+    w = await volume_job(db, monkeypatch)
+    lose_the_claim(w, "gone")
+    await wake(db, w, suspension_for(db, w, FakeExtract(db)), inline=True)
+    before = await job_row(db, w.job_id)
+    if why == "api_does_not_answer":
+        w.provisioner._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            ApiException(status=500, reason="etcd leader changed")
+        )
+
+    with pytest.raises(HTTPException) as refused:
+        await person_resumes(
+            db, tmp_path, monkeypatch, w, provisioner=why != "no_provisioner"
+        )
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        503,
+        "The storage of this job could not be checked. Try again.",
+    )
+    after = await job_row(db, w.job_id)
+    assert after["status"] == before["status"]
+    assert after["context"] == before["context"]
+
+
+@pytest.mark.asyncio
+@VOLUME_LANES
+async def test_a_reply_to_a_job_held_for_its_volume_leaves_it_held(
+    db, monkeypatch, tmp_path, lane
+):
+    """The person's Resume after it needs no second text, and keeps the first."""
+    w = await volume_job(db, monkeypatch, lane=lane)
+    lose_the_claim(w, "gone")
+    service = suspension_for(db, w, FakeExtract(db))
+    await wake(db, w, service, inline=True)
+
+    assert await reply_to(db, tmp_path, w.job_id, REPLY) == "immediate_interrupt"
+
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused" and row["context"]["queued_feedback"] == REPLY
+    assert "volume_loss_accepted" not in row["context"]["workspace_restore"]
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, VOLUME_MISSING
+    )
+    await assert_held_for_its_volume(db, w)
+
+    assert await person_resumes(db, tmp_path, monkeypatch, w) == GOES_ON_FROM_GIT
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused" and row["context"]["queued_feedback"] == REPLY
+
+
+async def cancelled_and_deleted(db, w, monkeypatch, *, commands_on=False):
+    """The person cancels the job, the clean-up sweep runs, the person
+    deletes it: 200 and 200, and nothing of it is left in the cluster."""
+    terminates_when_deleted(w)
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    snapshots = SimpleNamespace(
+        is_available=True,
+        delete_snapshot=AsyncMock(return_value=True),
+        delete_blob=AsyncMock(),
+    )
+    controls = await job_controls_for(db, w, snapshots, commands_on=commands_on)
+    captures = list(w.snapshots.captures)
+
+    assert await controls.cancel(
+        str(w.job_id), job=await db.get_job(str(w.job_id))
+    ) == {"status": "cancelled"}
+    await w.provisioner.reconcile_pending_workspace_creation_reservations()
+    await w.provisioner.reconcile_pending_workspace_cleanup_intents()
+    result = await controls.delete(
+        str(w.job_id),
+        caller={"id": str(uuid4()), "is_admin": True},
+        job=await db.get_job(str(w.job_id)),
+    )
+
+    assert result["status"] == "deleted"
+    assert await db.get_job(str(w.job_id)) is None
+    assert "pod" not in w.cluster.resources and w.new_claims == []
+    assert w.snapshots.captures == captures
+
+
+@pytest.mark.asyncio
+@VOLUME_LANES
+@pytest.mark.parametrize(
+    ("how", "commands_on"),
+    [("gone", False), ("gone", True), ("replaced", True), ("deleting", False)],
+)
+async def test_cancel_and_delete_of_a_job_held_for_its_volume(
+    db, monkeypatch, lane, how, commands_on
+):
+    w = await volume_job(db, monkeypatch, lane=lane)
+    lose_the_claim(w, how)
+    await wake(db, w, suspension_for(db, w, FakeExtract(db)), inline=True)
+    await assert_held_for_its_volume(
+        db, w, reason=VOLUME_REPLACED if how == "replaced" else VOLUME_MISSING
+    )
+    if how == "deleting":  # no Pod uses it: the cluster finishes its delete
+        del w.cluster.resources["pvc"]
+
+    await cancelled_and_deleted(db, w, monkeypatch, commands_on=commands_on)
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_loss_ends_with_the_workspace_it_was_accepted_for(
+    db, monkeypatch, tmp_path, no_dispatcher_error
+):
+    """Cancelled before it went on from Git, and resumed: the job gets a new
+    workspace, whose own volume is not told as rebuilt from Git later."""
+    w = await volume_job(db, monkeypatch)
+    terminates_when_deleted(w)
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    await db.execute("UPDATE jobs SET repo_name=NULL WHERE id=$1", w.job_id)
+    lose_the_claim(w, "gone")
+    service = suspension_for(db, w, FakeExtract(db))
+    await wake(db, w, service, inline=True)
+    await person_resumes(db, tmp_path, monkeypatch, w)
+    controls = await job_controls_for(db, w, SimpleNamespace(is_available=False))
+    await controls.cancel(str(w.job_id), job=await db.get_job(str(w.job_id)))
+    await w.provisioner.reconcile_pending_workspace_cleanup_intents()
+    restore = (await context_of(db, w))["workspace_restore"]
+    assert restore["volume_loss_accepted"] == w.claim
+
+    await resume_for_a_new_workspace(db, tmp_path, w)
+    await one_dispatcher_pass(db, w, service, monkeypatch)
+
+    context = await context_of(db, w)
+    assert len(w.new_claims) == 1
+    assert (
+        context["workspace_container"]["_runtime_incarnation"]
+        == (w.restore.created[-1])
+    )
+    assert "volume_loss_accepted" not in context["workspace_restore"]
+
+
+# --- A job whose own release put it to sleep on its volume -----------------
+
+
+async def running_volume_job(db, monkeypatch, *, lane="pinned"):
+    """A waiting job on a live Pod whose files are on the claim ``w.claim``."""
+    w = await waiting_pod_job(db, volume=True, lane=lane)
+    w.cluster.resources["pvc"] = a_claim(w, w.claim)
+    return w
+
+
+@pytest.mark.asyncio
+@VOLUME_LANES
+async def test_a_job_released_on_its_volume_wakes_on_the_claim_of_its_record(
+    db, monkeypatch, lane
+):
+    """Twice: the second release finds the claim in the wake's own creation."""
+    w = await running_volume_job(db, monkeypatch, lane=lane)
+    extract, asleep_on = FakeExtract(db), []
+    for turn in range(2):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+            "released", "ok"
+        )
+        context = await context_of(db, w)
+        assert context["idle_release"]["phase"] == "released"
+        asleep_on.append(context["idle_release"]["pvc_uid"])
+        assert "pod" not in w.cluster.resources
+        # What the wake looks for is what the release recorded.
+        looked_for = await db.get_job_workspace_claim(
+            str(w.job_id),
+            runtime_incarnation=context["workspace_container"]["_runtime_incarnation"],
+        )
+        assert looked_for == w.claim
+        # The switch decides who falls asleep, never who wakes.
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        if turn == 0:
+            w.restore = restorable(w, monkeypatch)
+            terminates_when_deleted(w)
+            volumes_on(w, monkeypatch)
+        service = suspension_for(db, w, extract)
+
+        assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+        assert_awake(await context_of(db, w), w, source="volume")
+        assert "idle_release" not in await context_of(db, w)
+        assert await wake(db, w, service) == WakeResult(WakeState.READY)
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        assert await reconcile(db, w.job_id) == "entered"
+        await asyncio.sleep(ELAPSED)
+    assert asleep_on == [w.claim, w.claim]
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    # One volume for all of it, and no archive was made or unpacked.
+    assert w.new_claims == [] and extract.calls == []
+    assert w.snapshots.captures == [] and w.snapshots.verifies == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_archive", [False, True], ids=["none", "an-old-archive"])
+async def test_a_wake_finishes_a_volume_release_whose_last_write_is_missing(
+    db, monkeypatch, old_archive
+):
+    w = await running_volume_job(db, monkeypatch)
+    if old_archive:
+        # From before the job had a volume. It is never unpacked over it.
+        await db.merge_snapshot_context(
+            str(w.job_id), {"status": "available", "checksum_sha256": "a" * 64}
+        )
+    real_finish = release_module.finish_idle_release
+
+    async def lost(pool, **kwargs):
+        raise ConnectionError("orchestrator died before the last write")
+
+    monkeypatch.setattr(release_module, "finish_idle_release", lost)
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "settle_pending"
+    )
+    monkeypatch.setattr(release_module, "finish_idle_release", real_finish)
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    before = await context_of(db, w)
+    assert before["idle_release"]["phase"] == "settling"
+    assert before["workspace_container"]["status"] == "suspended"
+    w.restore = restorable(w, monkeypatch)
+    volumes_on(w, monkeypatch)
+    extract = FakeExtract(db)
+
+    assert await wake(db, w, suspension_for(db, w, extract), inline=True) == WakeResult(
+        WakeState.WAKING
+    )
+
+    context = await context_of(db, w)
+    assert_awake(context, w, source="volume")
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["outcome"], last["reason"]) == ("released", "ok")
+    assert last["release_id"] == before["idle_release"]["release_id"]
+    assert w.new_claims == [] and extract.calls == []

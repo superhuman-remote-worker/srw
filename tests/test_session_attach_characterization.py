@@ -912,6 +912,145 @@ async def test_lifecycle_cas_refusal_aborts_before_queue_publication(monkeypatch
     assert [name for name, _ in EVENTS] == []
 
 
+PUT_ASIDE = [
+    {
+        "folder": "docs",
+        "count": 1,
+        "files": ["draft.odt"],
+        "kept_in": "~/unsent-cloud-files/docs-20261225T010000Z",
+    }
+]
+LISTED = {"listed_at": 7, "folders": PUT_ASIDE}
+#: What the orchestrator knows after the report: a list can only add to it.
+KNOWN = [{**PUT_ASIDE[0], "folder": "old"}, *PUT_ASIDE]
+
+
+def _told_of_files_put_aside(monkeypatch) -> list[dict]:
+    told: list[dict] = []
+    patch_collaborator(
+        monkeypatch,
+        "_broadcast",
+        lambda name, payload: (
+            told.append(payload) if name == "cloud_mount.files_put_aside" else None
+        ),
+    )
+    return told
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("found", "answer", "said"),
+    (
+        # News: the page that is open hears what is known now, also that they
+        # are gone.
+        (PUT_ASIDE, {"changed": True, "folders": KNOWN}, KNOWN),
+        ([], {"changed": True, "folders": []}, []),
+        # The page has it from the thread.
+        (PUT_ASIDE, {"changed": False, "folders": KNOWN}, None),
+        ([], {"changed": False, "folders": []}, None),
+        # Nobody keeps it: better said here than not at all.
+        (PUT_ASIDE, None, PUT_ASIDE),
+        (PUT_ASIDE, RuntimeError("down"), PUT_ASIDE),
+        # An older orchestrator, and nothing to keep.
+        ([], None, None),
+    ),
+)
+async def test_what_the_home_folder_has_is_kept_and_said(
+    monkeypatch, caplog, found, answer, said
+):
+    client = _client()
+    client.report_cloud_files_put_aside = AsyncMock(side_effect=[answer])
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    _poll(monkeypatch, _workspace())
+    told = _told_of_files_put_aside(monkeypatch)
+    listed = {"listed_at": 7, "folders": found}
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", listed, raising=False)
+
+    await _exact_attach(monkeypatch)
+    await asyncio.gather(*pa._session_attach._report_tasks)
+
+    client.report_cloud_files_put_aside.assert_awaited_once_with(
+        TA, put_aside=listed, mounted=True
+    )
+    assert told == ([] if said is None else [{"folders": said, "mounted": True}])
+    assert ("did not keep where the files" in caplog.text) is (said is PUT_ASIDE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", ("setup", "restore"))
+async def test_a_failed_attach_reports_what_the_home_folder_has(monkeypatch, fails):
+    """The files were moved whether or not it comes up. No page is told of a
+    Session that is not there."""
+    client = _client()
+    client.report_cloud_files_put_aside = AsyncMock(
+        return_value={"changed": True, "folders": KNOWN}
+    )
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    _poll(monkeypatch, _workspace())
+    told = _told_of_files_put_aside(monkeypatch)
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", LISTED, raising=False)
+    made = FakeSession.__init__
+
+    def with_a_silent_cloud(self, *args, **kwargs):
+        made(self, *args, **kwargs)
+        self.cloud_mount_error = "silent"
+
+    monkeypatch.setattr(FakeSession, "__init__", with_a_silent_cloud)
+    if fails == "setup":
+        FakeSession.fail_setup = RuntimeError("setup failed")
+    else:
+        patch_collaborator(
+            monkeypatch,
+            "_restore_session_messages",
+            AsyncMock(side_effect=RuntimeError("restore failed")),
+        )
+
+    with pytest.raises(RuntimeError, match=f"{fails} failed"):
+        await _exact_attach(monkeypatch)
+    await asyncio.gather(*pa._session_attach._report_tasks)
+
+    client.report_cloud_files_put_aside.assert_awaited_with(
+        TA, put_aside=LISTED, mounted=False
+    )
+    assert told == []
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_is_not_said_in_the_next_session(monkeypatch):
+    client = _client()
+    answers = asyncio.Event()
+
+    async def report(*_, **__):
+        await answers.wait()
+        return {"changed": True, "folders": KNOWN}
+
+    client.report_cloud_files_put_aside = AsyncMock(side_effect=report)
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    _poll(monkeypatch, _workspace())
+    told = _told_of_files_put_aside(monkeypatch)
+    monkeypatch.setattr(FakeSession, "cloud_files_put_aside", LISTED, raising=False)
+    await _exact_attach(monkeypatch)
+
+    monkeypatch.setattr(pa, "_session", object())
+    answers.set()
+    await asyncio.gather(*pa._session_attach._report_tasks)
+
+    assert told == []
+
+
+@pytest.mark.asyncio
+async def test_an_attach_that_did_not_look_reports_nothing(monkeypatch):
+    client = _client()
+    client.report_cloud_files_put_aside = AsyncMock(return_value=True)
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    _poll(monkeypatch, _workspace())
+
+    await _exact_attach(monkeypatch)
+    await asyncio.gather(*pa._session_attach._report_tasks)
+
+    client.report_cloud_files_put_aside.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_restore_failure_after_recovery_tears_down_input_and_generation(
     monkeypatch,
@@ -1348,6 +1487,92 @@ async def test_pushed_pool_advertisement_beats_the_workspace(monkeypatch):
     (session,) = FakeSession.instances
     assert session.kwargs["subagent_fanout"] is False
     assert session.kwargs["subagent_batch_settle_contract"] is True
+
+
+def _configured(model: str, *, backend: str = "sandbox") -> dict[str, Any]:
+    """The orchestrator's answer: the checked configuration, and beside it the
+    flat copy, which still has the shell tools the check struck out."""
+    return _workspace(
+        pod_ip="10.0.0.5",
+        resolved_config={
+            "agent": {
+                "agent_id": "session_base",
+                "display_name": "Session",
+                "llm": {"model": model},
+                "workspace": {"backend": backend},
+                "tools": {"shell": []},
+            }
+        },
+        config_override={
+            "llm": {"model": "flat-model"},
+            "workspace": {"backend": backend},
+            "tools": {"shell": ["run_command"]},
+        },
+    )
+
+
+def _answers(monkeypatch, *answers: Any) -> None:
+    """Each workspace read gets the next answer, and then none any more."""
+    import shared.runtime.core.loader as loader
+
+    queue = list(answers)
+
+    async def read(thread_id, **_kwargs):
+        item = queue.pop(0) if queue else None
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    client = _client(generation=G1, attach_token=T1, contract=True)
+    client.get_thread_workspace = read
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    monkeypatch.setattr(loader, "create_llm", MagicMock())
+    # An attach that fails here fails at once. Its clean-up repeats until the
+    # workspace is proven empty, and there is none in this test.
+    patch_cleanup_step(monkeypatch, AsyncMock(return_value=None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_read", [None, RuntimeError("no answer")])
+@pytest.mark.parametrize("backend, reads", [("sandbox", 2), ("none", 1)])
+async def test_a_failed_last_read_leaves_the_checked_configuration(
+    monkeypatch, backend, reads, last_read
+):
+    ready = _configured("checked-model", backend=backend)
+    _answers(monkeypatch, *[ready] * reads, last_read)
+
+    await attach(thread_id=TA)
+
+    (session,) = FakeSession.instances
+    assert session.config.llm.model == "checked-model"
+    assert session.config.tools.shell == []
+
+
+@pytest.mark.asyncio
+async def test_the_last_read_has_the_newest_configuration(monkeypatch):
+    earlier, newest = _configured("earlier-model"), _configured("newest-model")
+    _answers(monkeypatch, earlier, earlier, newest)
+
+    await attach(thread_id=TA)
+
+    (session,) = FakeSession.instances
+    assert session.config.llm.model == "newest-model"
+
+
+@pytest.mark.asyncio
+async def test_a_ready_vm_hands_on_the_checked_configuration():
+    from agent.api.session_workspace import poll_workspace_ready
+
+    ready = _configured("checked-model", backend="vm")
+    ready.update(vm_status="ready", vm_ssh_host="10.0.0.6")
+    client = SimpleNamespace(get_thread_workspace=AsyncMock(return_value=ready))
+
+    polled = await poll_workspace_ready(
+        client, TA, timeout=5, require_vm=True, session_runtime_generation=G1
+    )
+
+    assert polled["backend"] == "vm"
+    assert polled["resolved_config"] == ready["resolved_config"]
 
 
 # ---------------------------------------------------------------------------

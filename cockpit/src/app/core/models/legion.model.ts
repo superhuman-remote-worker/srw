@@ -19,7 +19,8 @@ export type LegionState = 'working' | 'waiting' | 'standing_by' | 'paused';
 export const LEGION_STATES: readonly LegionState[] = ['waiting', 'working', 'standing_by', 'paused'];
 
 /** A unit's workspace, from the server's lifecycle views; null when none applies. */
-export type LegionWorkspace = 'asleep' | 'waking' | 'releasing' | 'held';
+export type LegionWorkspace =
+  | 'asleep' | 'waking' | 'releasing' | 'held' | 'volume_missing' | 'volume_replaced';
 
 export type LegionUnitKind = 'job' | 'automation' | 'session';
 

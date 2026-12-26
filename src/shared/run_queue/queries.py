@@ -37,8 +37,10 @@ Contract invariants (the point of this module — do not weaken):
   drained by that owner or observes the closed window and is refused. A
   successor must never consume an interrupt aimed at an earlier turn.
 * **Attempts reset only on full completion** (and explicit unpark), never on
-  release or partial progress — a unit that dies at the same tool call every
-  cycle parks at ``max_attempts`` instead of hot-looping LLM spend.
+  partial progress — a unit that dies at the same tool call every cycle parks
+  at ``max_attempts`` instead of hot-looping LLM spend. A session's plain
+  release (SRW was away, the agent is stopping) takes back the one its own
+  claim added: an outage is not the Session's failure.
 * **Dedup is queued-only.** One pending and one running collapsible task may
   coexist; a signal arriving mid-run is never swallowed.
 * **Layering:** this module mutates ONLY ``run_queue`` and reads unresolved
@@ -189,21 +191,18 @@ TRANSIENT_RELEASE_BACKOFF_CAP_SECONDS = 60.0
 
 
 def transient_release_backoff_seconds(
-    attempts: int,
+    last_wait_seconds: float,
     *,
     base: float = TRANSIENT_RELEASE_BACKOFF_BASE_SECONDS,
     cap: float = TRANSIENT_RELEASE_BACKOFF_CAP_SECONDS,
 ) -> float:
     """Backoff before re-claiming after a transient error release.
 
-    ``attempts`` is the claim's ``attempts_since_completion`` (1 on the first
-    claim): ``base × 2^(attempts-1)``, capped. It grows through an outage and
-    resets with the unit's next completion.
+    Twice the wait before this claim (``ClaimedUnit.last_wait_seconds``), from
+    ``base`` up to ``cap``. It grows through an outage without counting one,
+    and starts over when the unit is next queued without a wait.
     """
-    exponent = max(0, int(attempts) - 1)
-    if exponent >= 32:
-        return float(cap)
-    return float(min(cap, base * (2**exponent)))
+    return float(min(cap, max(base, 2.0 * last_wait_seconds)))
 
 
 # =============================================================================
@@ -312,7 +311,9 @@ FROM c
 WHERE r.unit_id = c.unit_id
 RETURNING r.unit_id, r.unit_kind, r.fair_key, r.lease_token, r.input_seq,
           r.consumed_seq, r.control_input_seq, r.control_consumed_seq,
-          r.attempts_since_completion, r.leased_until
+          r.attempts_since_completion, r.leased_until,
+          EXTRACT(EPOCH FROM r.run_after - r.queued_at)::float8
+              AS last_wait_seconds
 """
 
 # General claim. The affinity grace ($4) hides a freshly queued unit from
@@ -539,6 +540,15 @@ RETURNING state
 _RELEASE_SQL = """
 UPDATE run_queue SET
     state = 'queued',
+    -- Not the Session's failure (SRW was away, or this agent is stopping), so
+    -- its claim is not counted: attach failures and the reaper park by this
+    -- count. GREATEST: a settled turn may have reset it under this lease.
+    -- Jobs keep theirs, their batch attempts have a ledger of their own.
+    attempts_since_completion = CASE
+        WHEN unit_kind = 'session_turn'
+        THEN GREATEST(0, attempts_since_completion - 1)
+        ELSE attempts_since_completion
+    END,
     leased_by = NULL,
     -- A release is the pod saying "I cannot serve this" (bundle refused,
     -- attach failed, loop died, shutting down). Keeping it as the affinity
@@ -565,8 +575,7 @@ RETURNING state
 # it): while the signature $8 repeats the count advances, and another failure
 # class in between (an attach failure) restarts it at 1. Transient releases and
 # shutdown / stop-boundary hand-backs use _RELEASE_SQL and never touch the
-# record, so they neither consume this budget nor reset it — attempts_since_
-# completion, which every claim bumps, is deliberately not the measure here.
+# record, so they neither consume this budget nor reset it.
 # Parks with reason $6 once the count reaches the row's OWN max_attempts;
 # otherwise backs off on the attach-failure schedule, $5 x 3^(failures-1)
 # capped at $9 (5 / 15 / 45 / 135 s), unless an explicit $3 is given. The
@@ -890,10 +899,10 @@ RETURNING run_queue.state
 
 # Attach-failed release (stateless_turn_resilience.md step 2). The claim
 # already counted this attempt in attempts_since_completion, so this does not
-# increment it again (same convention as _RELEASE_SQL); it records the failure,
-# advances the consecutive same-signature counter, applies the executor-chosen
-# backoff, and parks — with a reason — when the claim count reached
-# max_attempts or the same signature is failing for the $6-th time in a row.
+# increment it again; it records the failure, advances the consecutive
+# same-signature counter, applies the executor-chosen backoff, and parks — with
+# a reason — when the claim count reached max_attempts or the same signature is
+# failing for the $6-th time in a row.
 # One fenced CAS: a stale token or a stolen lease changes nothing.
 _RECORD_ATTACH_FAILURE_SQL = """
 WITH cur AS (
@@ -1330,7 +1339,8 @@ async def release_unit(
 
     Distinct from :func:`complete_unit`: ``consumed_seq`` is untouched (the
     turn did NOT answer its input) and ``attempts_since_completion`` is NOT
-    reset — the claim already counted this attempt.
+    reset. A plain release of a session takes back the one this claim added
+    (see ``_RELEASE_SQL``); one with ``park_reason`` leaves it counted.
 
     The reaper never sees a voluntarily released row (it is no longer an
     expired lease), so a plain release cannot bound a unit that fails the
@@ -1419,11 +1429,10 @@ async def record_attach_failure(
 ) -> dict[str, Any] | None:
     """Release after a failed attach: count it, back off, park when bounded.
 
-    The claim already counted this attempt in ``attempts_since_completion``
-    (same convention as :func:`release_unit`), so the statement does not
-    increment it again. It records ``last_error`` / ``last_error_signature``,
-    advances ``attach_failures`` (reset to 1 when the signature changes), moves
-    ``run_after`` by ``backoff_seconds``, and parks with
+    The claim already counted this attempt in ``attempts_since_completion``,
+    so the statement does not increment it again. It records ``last_error`` /
+    ``last_error_signature``, advances ``attach_failures`` (reset to 1 when the
+    signature changes), moves ``run_after`` by ``backoff_seconds``, and parks with
     ``park_reason='attach_failed'`` when the claim count already reached
     ``max_attempts`` or this is the ``signature_park_threshold``-th consecutive
     failure with the same signature. Returns the resulting row slice

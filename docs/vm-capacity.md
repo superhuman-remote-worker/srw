@@ -194,7 +194,14 @@ budget rows and durable holds are distinct from physical node remaining
 capacity; none alone establishes that a particular VM fits.
 
 Resource vectors contain CPU millicores, memory bytes, ephemeral-storage bytes,
-and KVM, TUN and vhost-net device counts. Node totals distinguish allocatable
+and KVM, TUN and vhost-net device counts. Nodes without a virtualization device
+plugin remain in the inventory with zero capacity for each absent device.
+Their other workloads still count against node capacity. Missing CPU, memory or
+ephemeral-storage values and explicitly invalid device quantities keep the
+inventory unavailable. A VM cannot use a node without its required devices;
+the final creation check also refuses devices lost after admission.
+
+Node totals distinguish allocatable
 resources, headroom, scheduled external demand, unbound reservations, bound
 reservations awaiting Ready (`bound_reserved`), active and warm VMs, teardown
 holds, remaining resources and shortfalls. A bound reservation retains its
@@ -214,6 +221,10 @@ A legacy `agent-vm-` guest without sufficient owner or reservation identity
 makes capacity unknown, including while deleting or without a launcher. Its
 absence from Pod requests cannot establish free installation or owner capacity.
 Golden-image VMs and unrelated guests keep their separate external accounting.
+SRW launchers in another namespace also remain external node demand, including
+when they carry that installation's reservation or generation markers. Those
+markers do not charge this installation's logical budget or hide their Pod
+requests. Unclassified markers in this installation still hold admission.
 
 The count backstop is separate from resource accounting. `observed` counts
 non-deleting `agent-vm-` objects, excluding golden-image VMs. Its configured
@@ -253,6 +264,16 @@ the complete chain of stopped physical generations and a signed final disk
 purge receipt from the original controller namespace and cluster. An unfinished
 controller cleanup child or a disk consumer keeps deletion pending. Prior stop
 receipts and released reservations remain immutable audit evidence.
+
+The snapshot of a VM holds `/home/agent-host/` and `/usr/local/`, without
+`node_modules`, caches and files that look like credentials. Files in `/opt`,
+`/srv`, `/etc` or `/root` are not in the snapshot and go with the disk.
+
+When a Job ends, its disk goes only after such a snapshot was saved. If saving
+fails, the VM and its disk stay and the save is tried again. After the last try
+the VM is deleted and the disk is kept; a VM that would take its disk with it
+stays. Deleting the Job deletes the disk without a snapshot, and so does the end
+of a Job on an installation without a snapshot store.
 
 Roll out the updated VM Controller and its namespaced VM/Pod-finalizer patch
 permissions before the Orchestrator with migrations 0333 and 0334. Older or

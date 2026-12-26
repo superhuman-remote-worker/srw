@@ -193,6 +193,19 @@ def test_stateless_legacy_message_writer_refusal_is_a_409():
     }
 
 
+def test_the_agent_reads_the_error_of_a_child_as_it_is_stored():
+    """It settles the child again with this text after a restart, and the store
+    refuses a text that differs from its own. People get a filtered one
+    (``job_inspection``)."""
+    error = "401: Incorrect API key provided: Zq81mRt5vKw0"
+    rows = AsyncMock(return_value=[_child_row(subagent_error=error)])
+    response = _client(_deps(store=_store(list_live_subagent_threads=rows))).post(
+        f"/api/agents/jobs/{JOB_ID}/subagents/live",
+        json={"parent_authority": _job_authority()},
+    )
+    assert response.json()["subagents"][0]["error"] == error
+
+
 # --- declaration order -------------------------------------------------------
 
 

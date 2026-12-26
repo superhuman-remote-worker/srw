@@ -177,7 +177,7 @@ async def reconcile_held(w, intent):
         WorkspaceOwner.job(str(intent["owner_id"])),
         expected_runtime_incarnation=str(intent["runtime_incarnation"]),
         intent_generation=int(intent["intent_generation"]),
-        respect_job_end_hold=True,
+        respect_end_snapshot_hold=True,
     )
 
 
@@ -289,6 +289,11 @@ def _without(key):
         ),
         pytest.param(
             "job", "workspace_container", False,
+            {**ADMITTED, "runtime_status": "retiring_process_zero"}, 0.0, 0.0, True,
+            id="second-end-of-a-pod-that-a-clean-up-left",
+        ),
+        pytest.param(
+            "job", "workspace_container", False,
             {**ADMITTED, "runtime_status": "creating"}, 0.0, 0.0, False,
             id="workspace-not-ready",
         ),
@@ -359,7 +364,8 @@ def test_the_hold_predicate_text():
         "AND intent.lifecycle_fingerprint ->> 'admitted_by' = "
         "'terminal_owner_transition' "
         "AND (intent.eligible_after > now() "
-        "OR (intent.lifecycle_fingerprint ->> 'runtime_status' = 'ready' "
+        "OR (intent.lifecycle_fingerprint ->> 'runtime_status' "
+        "IN ('ready', 'retiring_process_zero') "
         "AND intent.eligible_after <= intent.next_attempt_at "
         "AND intent.next_attempt_at > now() - make_interval(secs => 600)))), FALSE)"
     )
@@ -524,7 +530,7 @@ async def test_the_tick_delete_of_a_held_job_end_deletes_nothing_and_the_request
 
     async def recorded_reconcile(owner, **kwargs):
         outcome = await reconcile(owner, **kwargs)
-        outcomes.append((kwargs.get("respect_job_end_hold"), outcome))
+        outcomes.append((kwargs.get("respect_end_snapshot_hold"), outcome))
         return outcome
 
     monkeypatch.setattr(
@@ -623,7 +629,7 @@ async def test_in_the_gap_after_the_job_ended_the_sweep_leaves_the_workspace_alo
             w.owner,
             expected_runtime_incarnation=w.runtime,
             intent_generation=int(admitted["intent_generation"]),
-            respect_job_end_hold=True,
+            respect_end_snapshot_hold=True,
         )
         == RETRYABLE
     )

@@ -23,6 +23,7 @@ from typing import List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from agent.core.workspace import WorkspaceManager
+    from agent.managers.git_manager import GitManager
 
 logger = logging.getLogger(__name__)
 
@@ -531,22 +532,9 @@ class PhaseSnapshotManager:
             )
             return False
 
-    def fill_missing_files(
-        self, phase_number: int, workspace_path: Optional[Path] = None
-    ) -> List[str]:
-        """Add a snapshot's workspace files where the workspace has none.
-
-        For a workspace that was just cloned from the job's repository: the
-        clone is what the job pushed last, so nothing in it is replaced, and
-        the checkpoint DB is not touched. Never raises.
-
-        Returns:
-            The workspace-relative paths that were written.
-        """
+    def _workspace_files(self, phase_number: int) -> List[str]:
+        """The workspace-relative paths of the files a snapshot holds."""
         snapshot_dir = self._snapshots_dir / f"phase_{phase_number}"
-        remote = bool(self._backend and self._backend.supports_shell)
-        root = workspace_path or self._workspace_path
-
         names = [name for name in SNAPSHOT_FILES if (snapshot_dir / name).is_file()]
         archive_dir = snapshot_dir / "archive"
         if archive_dir.is_dir():
@@ -555,18 +543,73 @@ class PhaseSnapshotManager:
                 for entry in archive_dir.iterdir()
                 if entry.is_file()
             )
+        return names
+
+    def files_it_would_replace(self, phase_number: int) -> List[str]:
+        """The files of the remote workspace that :meth:`recover_to_phase` would
+        replace with other content."""
+        snapshot_dir = self._snapshots_dir / f"phase_{phase_number}"
+        files = []
+        for name in self._workspace_files(phase_number):
+            if not self._backend.exists(name):
+                continue
+            wanted = (snapshot_dir / name).read_bytes()
+            try:
+                there = self._backend.read_file(name, binary=True)
+                # By lines: it restores text, so the line ends may differ.
+                same = there.splitlines() == wanted.splitlines()
+            except Exception:  # A folder, or a file it cannot read.
+                same = False
+            if not same:
+                files.append(name)
+        return files
+
+    def fill_missing_files(
+        self, phase_number: int, workspace_path: Optional[Path] = None
+    ) -> List[str]:
+        """Add a snapshot's workspace files where the workspace has none.
+
+        For a workspace that was just cloned from the job's repository: the
+        clone is what the job pushed last, so nothing in it is replaced, and
+        the checkpoint DB is not touched. A file that the workspace does not
+        have stays away only if the repository has exactly this content: it
+        was pushed and deleted later, or taken out of Git; the log names it.
+        Where the workspace has another version, that one stays, and the log
+        names the snapshot's if it is in no pushed commit (the last push did not
+        get through) and where it is. Never raises.
+
+        Returns:
+            The workspace-relative paths that were written.
+        """
+        snapshot_dir = self._snapshots_dir / f"phase_{phase_number}"
+        remote = bool(self._backend and self._backend.supports_shell)
+        root = workspace_path or self._workspace_path
 
         added: List[str] = []
-        for name in names:
+        left_out: List[str] = []
+        unpushed: List[str] = []
+        unchecked: List[str] = []
+        git = self._workspace_git() if remote else None
+        for name in self._workspace_files(phase_number):
             try:
                 if remote:
-                    if self._backend.exists(name):
+                    content = (snapshot_dir / name).read_bytes()
+                    there = self._backend.exists(name)
+                    if there and content == self._backend.read_file(name, binary=True):
+                        continue
+                    pushed = git.has_file_version(content) if git else None
+                    if there:
+                        if pushed is None:
+                            unchecked.append(name)
+                        elif not pushed:
+                            unpushed.append(name)
+                        continue
+                    if pushed:
+                        left_out.append(name)
                         continue
                     if "/" in name:
                         self._backend.mkdir(name.rsplit("/", 1)[0])
-                    self._backend.write_file(
-                        name, (snapshot_dir / name).read_text(encoding="utf-8")
-                    )
+                    self._backend.write_file(name, content)
                 else:
                     dst = root / name
                     if dst.exists():
@@ -580,12 +623,37 @@ class PhaseSnapshotManager:
                     f"[{self.job_id}] Could not add {name} from the phase "
                     f"{phase_number} snapshot: {e}"
                 )
+        for versions, which in (
+            (unpushed, "are in no pushed commit"),
+            (unchecked, "could not be checked against the pushed commits"),
+        ):
+            if versions:
+                logger.warning(
+                    f"[{self.job_id}] The phase {phase_number} snapshot has "
+                    f"versions that {which}: {versions}. The job goes on with "
+                    "the repository's; "
+                    f"the copies stay in {snapshot_dir} on this agent until that "
+                    "phase ends again or the agent is replaced"
+                )
+        if left_out:
+            logger.info(
+                f"[{self.job_id}] Files of the phase {phase_number} snapshot that "
+                f"were left out: {left_out}. The branch has them no longer, and its "
+                "history has this content"
+            )
         if added:
             logger.info(
                 f"[{self.job_id}] Added {len(added)} file(s) the workspace did not "
                 f"have from the phase {phase_number} snapshot: {added}"
             )
         return added
+
+    def _workspace_git(self) -> Optional["GitManager"]:
+        """Git in the remote workspace, or None when it has no repository."""
+        from agent.managers.git_manager import GitManager
+
+        git = GitManager(Path(self._backend.root), backend=self._backend)
+        return git if git.is_active else None
 
     def delete_snapshots_after(self, phase_number: int) -> int:
         """Delete all snapshots after a given phase number.

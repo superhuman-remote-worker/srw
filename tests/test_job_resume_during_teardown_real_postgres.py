@@ -15,10 +15,12 @@ import functools
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.database.job_end_snapshot_hold import JOB_END_SNAPSHOT_LEASE_SECONDS
 from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services import job_workspace_runtime
 from orchestrator.services.job_assignment import (
@@ -320,11 +322,15 @@ async def test_a_job_that_goes_on_elsewhere_does_not_wait_for_a_container(
     w = await job_that_just_ended(db, monkeypatch, end="failed")
     job = await job_row(db, w.job_id)
     with pytest.raises(HTTPException):
-        await refuse_during_workspace_cleanup(db, str(w.job_id), job, teardown=None)
+        await refuse_during_workspace_cleanup(
+            db, str(w.job_id), job, teardown=None, provisioner=None
+        )
     context = {**job["context"], **goes_on_elsewhere["context"]}
     job = {**job, **goes_on_elsewhere, "context": context}
 
-    await refuse_during_workspace_cleanup(db, str(w.job_id), job, teardown=None)
+    await refuse_during_workspace_cleanup(
+        db, str(w.job_id), job, teardown=None, provisioner=None
+    )
 
 
 @pytest.mark.asyncio
@@ -452,13 +458,26 @@ async def test_the_clean_up_frees_it_when_its_end_is_cut_off_again(
         dataclasses.replace(ops.dependencies, archive_and_cleanup_workspace=None)
     )
     await goes_back_to_its_end(ops, db, w, "failed")
-    await sweep(w)
+    # Under the hold no pass deletes the workspace, and none makes the hold longer.
+    # The times are compared: moved back below, a longer hold would run out as well.
+    times = (
+        "SELECT eligible_after, next_attempt_at "
+        "FROM managed_repository_workspace_cleanup_intents WHERE id=$1"
+    )
+    held_until = tuple(await db.fetchrow(times, w.intent["id"]))
+    for _ in range(3):
+        await sweep(w)
     assert is_there(w)
+    assert tuple(await db.fetchrow(times, w.intent["id"])) == held_until
 
+    # The hold runs out: both times of the record lie that far back.
     await db.execute(
         "UPDATE managed_repository_workspace_cleanup_intents "
-        "SET eligible_after = now() - interval '1 second' WHERE id=$1",
+        "SET eligible_after = eligible_after - make_interval(secs => $2), "
+        "next_attempt_at = next_attempt_at - make_interval(secs => $2) "
+        "WHERE id=$1",
         w.intent["id"],
+        float(JOB_END_SNAPSHOT_LEASE_SECONDS + 1),
     )
     await sweep(w)
 
@@ -487,7 +506,7 @@ async def test_the_end_of_an_idle_release_is_not_taken_for_a_job_s_end(
 # -- the administrator's manual assignment ------------------------------------
 
 
-def assignment(db, w):
+def assignment(db, w, **ports):
     async def proceed(job):
         return "proceed", job, None
 
@@ -509,8 +528,30 @@ def assignment(db, w):
             resume_job_on_agent=AsyncMock(return_value=True),
             trigger_dispatch=MagicMock(),
             archive_and_cleanup_workspace=lambda job_id: teardown(db, w),
+            **ports,
         )
     )
+
+
+@pytest.mark.asyncio
+async def test_a_manual_assignment_waits_for_a_volume_that_is_going(db, monkeypatch):
+    w = await job_that_just_ended(db, monkeypatch, end="failed")
+    assert await teardown(db, w) == ["k8s workspace released"]
+    volume = {"state": "saved", "pvc_uid": str(uuid4()), "runtime_incarnation": None}
+    assert await db.merge_job_context(str(w.job_id), {"final_save": volume})
+    claims = AsyncMock(return_value=("deleting", volume["pvc_uid"]))
+    ops = assignment(
+        db, w, container_provisioner=SimpleNamespace(read_volume_claim=claims)
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await ops.assign(str(w.job_id), AGENT)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == LATER
+    assert (await job_row(db, w.job_id))["status"] == "failed"
+    claims.return_value = ("gone", None)
+    assert (await ops.assign(str(w.job_id), AGENT))["status"] == "queued"
 
 
 @pytest.mark.asyncio

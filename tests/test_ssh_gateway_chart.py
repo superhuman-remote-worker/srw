@@ -285,6 +285,27 @@ def test_does_not_mount_the_fleet_wide_key(gateway: dict) -> None:
     assert "ssh-privatekey" not in rendered
 
 
+@pytest.mark.parametrize("existing_vm_secret", ["", "custom-vm-key"])
+def test_vm_gateway_uses_the_same_fleet_secret_as_core(existing_vm_secret: str) -> None:
+    docs = _render(
+        *ENABLE,
+        "--set",
+        "vm.mode=same-cluster",
+        "--set",
+        "vm.lifecycleAuthSecretName=vm-lifecycle",
+        "--set",
+        f"secrets.existingVmSshKeySecret={existing_vm_secret}",
+    )
+    gateway = _one(docs, "Deployment", "-ssh-gateway")
+    core = _one(docs, "Deployment", "-orchestrator")
+    gateway_key = _volume(gateway, "vm-ssh-key")["secret"]
+    core_key = _volume(core, "vm-ssh-key")["secret"]
+    assert gateway_key["secretName"] == core_key["secretName"]
+    if existing_vm_secret:
+        assert gateway_key["secretName"] == existing_vm_secret
+    assert gateway_key["items"] == [{"key": "ssh-privatekey", "path": "ssh-privatekey"}]
+
+
 def test_secret_volumes_are_readable_by_the_non_root_user(gateway: dict) -> None:
     """Correction 1: 0400 on a root:root projected Secret is unreadable by
     uid 999 and crash-loops the pod. The repo answers this the same way in

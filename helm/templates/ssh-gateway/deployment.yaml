@@ -208,7 +208,7 @@ spec:
         {{- if include "srw.vmSameCluster" . }}
         - name: vm-ssh-key
           secret:
-            secretName: {{ include "srw.fullname" . }}-vm-ssh-key
+            secretName: {{ include "srw.vmSshKeySecretName" . }}
             defaultMode: 0444
             items:
               - key: ssh-privatekey

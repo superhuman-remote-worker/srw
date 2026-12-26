@@ -15,11 +15,18 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 
 from orchestrator.services.vm_creation_retry_store import (
+    disk_is_gone,
+    ended_without_a_record,
+    LastVMUnproven,
     VMCreationRetryConflict,
     VMCreationRetryStore,
     _json,
 )
 from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
+from shared.pinned_vm_creation_retirement import (
+    failed_vm_generation,
+    vm_was_only_wanted,
+)
 from shared.vm_creation_retry import canonical_request_digest, retry_delay_seconds
 
 
@@ -339,7 +346,10 @@ class VMCreationPreflightStore:
                 "predecessor_evidence": evidence,
                 "predecessor_cleanup_admission_id": str(cleanup_id),
             }
-        return await self._own_predecessor(conn, job, old)
+        try:
+            return await self._own_predecessor(conn, job, old)
+        except VMCreationRetryConflict as refused:
+            raise LastVMUnproven(refused.reason) from refused
 
     async def _own_predecessor(self, conn, job, old):
         if not old:
@@ -363,6 +373,14 @@ class VMCreationPreflightStore:
                 old.get("provision_generation"),
             )
         ):
+            return {"expected_pvc_uid": None}
+        if await disk_is_gone(conn, job["id"], old):
+            return {"expected_pvc_uid": None}
+        if failed_vm_generation(old) is not None and await ended_without_a_record(
+            conn, job["id"], old
+        ):
+            # A creation without a durable record that is proven to have left neither
+            # a VM nor a disk (``vm_thread_legacy_absence``).
             return {"expected_pvc_uid": None}
         if not pvc or old.get("identity_authenticated") is not True:
             raise VMCreationRetryConflict("creation_request_unproven")
@@ -700,6 +718,10 @@ class VMCreationPreflightStore:
                     job["assigned_agent_id"] is not None and not pinned_idle_owner
                 ):
                     raise VMCreationRetryConflict("job_changed")
+                wanted = {}
+                if vm_was_only_wanted(old_vm):
+                    # From an upgrade. It had no VM before, and the new record says so.
+                    wanted, old_vm = old_vm, {}
                 if old_vm and (
                     old_vm.get("status") != "deleted"
                     and not idle_first
@@ -747,6 +769,7 @@ class VMCreationPreflightStore:
                 ):
                     raise VMCreationRetryConflict("retained_disk_changed")
                 vm = {
+                    **{key: wanted[key] for key in wanted if key != "error"},
                     **deepcopy(fresh_context),
                     "status": "waiting_creation_configuration",
                     "initialization": request.get("initialization"),
@@ -926,6 +949,37 @@ class VMCreationPreflightStore:
             job_id,
             json.dumps(value),
         )
+
+    async def requeue_on_conn(self, conn, job_id, value):
+        """Ask again for a configuration that stopped in ``attention``."""
+        now = await conn.fetchval(
+            "SELECT extract(epoch FROM clock_timestamp())::double precision"
+        )
+        value.update(
+            state="queued",
+            revision=value["revision"] + 1,
+            attempt=0,
+            next_probe_at=now,
+            claim_token=None,
+            claim_expires_at=None,
+            outage_started_at=None,
+            reason=None,
+        )
+        await self._write(conn, job_id, value)
+
+    async def requeue(self, job_id: str, request_id: str, *, reasons) -> bool:
+        """Ask again if this very request stopped for one of these reasons."""
+        async with self.db.acquire() as conn, conn.transaction():
+            job, _, _, value = await self._lock(conn, UUID(job_id))
+            if (
+                not value
+                or value["request_id"] != request_id
+                or value["state"] != "attention"
+                or value.get("reason") not in reasons
+            ):
+                return False
+            await self.requeue_on_conn(conn, job["id"], value)
+            return True
 
     async def _claimed(self, conn, claim):
         job, _, vm, value = await self._lock(conn, UUID(claim["job_id"]))

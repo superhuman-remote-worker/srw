@@ -432,6 +432,7 @@ async def test_first_probe_success_promotes_once_with_cas(successful_ssh):
     entity_type, _, generation, prepared, cas = provisioner.writes[-1]
     assert (entity_type, generation, cas) == ("job", GENERATION, True)
     assert prepared["status"] == "ssh_pending"
+    assert prepared["ssh_verified_at"] and prepared["rootdisk_found"] is None
     promoted_type, _, registration_id, updates = db.promotions[-1]
     assert promoted_type == "job"
     assert updates["status"] == "ready"

@@ -24,6 +24,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from orchestrator.services.job_result import agent_is_unsure
 from orchestrator.services.notification_service import RecordResult
 from shared.content_redaction import sanitize_data, sanitize_text
 from shared.runtime.core.loader import canonical_config_name
@@ -95,12 +96,15 @@ def format_freeze_notification(
 
     elif freeze_type == "job_complete":
         summary = freeze_data.get("summary", "No summary provided")
-        confidence = freeze_data.get("confidence", 0)
         deliverables = freeze_data.get("deliverables", [])
-        confidence_str = (
-            f"{confidence:.0%}"
-            if isinstance(confidence, (int, float))
-            else str(confidence)
+        # The agent's own estimate is never shown as a number: a high one says
+        # nothing about the result. Only its doubt is worth a sentence, unless
+        # it says that it could not do the task.
+        gave_up = could_not_do(freeze_data)
+        doubt = (
+            "**The agent itself is unsure about this result.**\n\n"
+            if agent_is_unsure(freeze_data.get("confidence")) and not gave_up
+            else ""
         )
         deliverables_str = (
             "\n".join(f"- `{d}`" for d in deliverables)
@@ -109,13 +113,13 @@ def format_freeze_notification(
         )
         subject = f"Job {short_id} completed — review required"
         ended = "has completed and is awaiting review."
-        if could_not_do(freeze_data):
+        if gave_up:
             subject = f"Job {short_id} could not do its task — review required"
             ended = "says it could not do its task and is awaiting review."
         message_md = (
             f"**Job `{short_id}`** (`{config_name}`) {ended}\n\n"
             f"**Summary:** {summary}\n\n"
-            f"**Confidence:** {confidence_str}\n\n"
+            f"{doubt}"
             f"**Deliverables:**\n{deliverables_str}"
         )
         hold = delivery_hold_reason(freeze_data)
@@ -132,6 +136,7 @@ def format_freeze_notification(
                 f"The workspace may hold the only copy of the latest work. "
                 f"Recover it before approving what the branch shows.\n\n"
                 f"**Summary:** {summary}\n\n"
+                f"{doubt}"
                 f"**Deliverables:**\n{deliverables_str}"
             )
 

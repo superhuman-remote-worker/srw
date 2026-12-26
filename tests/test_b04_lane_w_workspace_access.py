@@ -7,6 +7,8 @@ try/except that turns an unexpected failure into a logged 500.
 """
 
 import asyncio
+import gc
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,6 +23,7 @@ from orchestrator.routers.workspace_access import (
 )
 from orchestrator.services import workspace_access as operations
 from orchestrator.services.workspace_access import WorkspaceOperationDependencies
+from orchestrator.services.workspace_lifecycle import WorkspaceVolumeInUse
 
 JOB = "55555555-5555-4555-8555-555555555555"
 USER = {"id": "u-1", "email": "owner@example.test", "is_approved": True}
@@ -191,6 +194,27 @@ class TestFrozenJobData:
         assert response.status_code == 200
         assert response.json() == {"summary": "done"}
         assert "resolve_repo" not in wire.events
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["row", "row-as-text", "gitea"])
+    async def test_an_error_in_it_carries_no_credential(self, wire, source):
+        raw = {
+            "freeze_type": "infra_transient",
+            "attempts": 2,
+            "last_error": "push to https://oauth2:9f86d081884c7d65@git.local/r failed",
+        }
+        if source == "gitea":
+            wire.holder.forge.get_file = AsyncMock(return_value=raw)
+        else:
+            stored = json.dumps(raw) if source == "row-as-text" else raw
+            wire.state.job = dict(wire.state.job, freeze_data=stored)
+
+        response = await call(wire, "GET", f"/api/jobs/{JOB}/frozen")
+
+        assert response.json() == {
+            **raw,
+            "last_error": "push to https://[REDACTED]@git.local/r failed",
+        }
 
     @pytest.mark.asyncio
     async def test_gitea_is_the_first_fallback(self, wire):
@@ -659,6 +683,35 @@ class TestProvisionJobWorkspace:
         wire.holder.store.get_user.assert_awaited_once_with(USER["id"])
         await asyncio.sleep(0)
         wire.holder.provisioner.create_workspace.assert_awaited_once_with(("job", JOB))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ends", ["ready", "never", "error"])
+    async def test_a_provisioner_that_raises_is_handled(self, wire, caplog, ends):
+        """Nobody awaits it. A Pod that still saves the job's volume goes soon."""
+        unhandled = []
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: unhandled.append(context)
+        )
+        in_use = WorkspaceVolumeInUse("Pod workspace-save-x still holds the volume")
+        create = wire.holder.provisioner.create_workspace
+        create.side_effect = {
+            "ready": [in_use, True],
+            "never": in_use,
+            "error": RuntimeError("no room"),
+        }[ends]
+
+        response = await call(wire, "POST", self.PATH, headers=self.INTERNAL)
+        await asyncio.sleep(0.05)
+        gc.collect()
+
+        assert response.status_code == 200 and unhandled == []
+        assert create.await_count == {"ready": 2, "never": 5, "error": 1}[ends]
+        said = [r.getMessage() for r in caplog.records if r.levelname != "INFO"]
+        assert said == (
+            []
+            if ends == "ready"
+            else [f"The workspace that job {JOB} asked for could not be made"]
+        )
 
     @pytest.mark.asyncio
     async def test_a_lost_race_that_already_landed_reports_acceptance(self, wire):

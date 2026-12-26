@@ -19,8 +19,9 @@ Ordering and fail-closed properties preserved literally:
 * **Urgent is not resume** (P1-A): a live run gets the message as next-turn
   guidance through :func:`queue_supervisor_guidance`; only a job with no live
   run is resumed to deliver it.
-* Every answer settles the thread's feed rows first (D6), so a deferred "nobody
-  answered" mail cannot go out after someone answered.
+* **A question is settled only after the write won**: its feed rows (D6: no
+  deferred "nobody answered" mail after an answer) and an open route. A refused
+  answer leaves both open, so the person can still find and answer it.
 
 Collaborators arrive on :class:`InboundReplyDependencies` per invocation.
 ``guard_completion_control``, ``completion_dispatch_guard_kwargs`` (B08) and
@@ -199,17 +200,6 @@ async def route_inbound_reply(
     if not job:
         raise ValueError(f"Job '{job_id}' not found")
     await dependencies.guard_completion_control(job_id, source="inbound_reply")
-    # Any answer — cockpit, mail, officer — settles the thread's feed rows
-    # (D6): the deferred "nobody answered" mail must never go out after this.
-    await dependencies.notifier.resolve_source(
-        "message_thread",
-        thread_id,
-        resolved_by=(
-            f"{resolver_kind}:{resolver_id}"
-            if resolver_id
-            else f"{resolver_kind}:reply"
-        ),
-    )
 
     async def _resume_reply_or_conflict(
         *, reason: str, route_id: str | None = None
@@ -243,7 +233,13 @@ async def route_inbound_reply(
         # An operator pause hold survives the internal resume: the message is
         # queued behind it and reaches the worker only after an explicit
         # resume, so report that instead of an immediate delivery.
-        resumed = await dependencies.store.get_job(job_id)
+        try:
+            resumed = await dependencies.store.get_job(job_id)
+        except Exception:
+            logger.exception(
+                "reply delivered, but job %s could not be read again", job_id[:8]
+            )
+            return strategy
         if resumed and operator_pause_hold_present(resumed.get("context")):
             return "queued_until_resume"
         return strategy
@@ -264,9 +260,31 @@ async def route_inbound_reply(
     # Get sequence number
     sequence = await dependencies.store.get_message_sequence(job_id, thread_id)
 
-    async def _delivered(strategy: str) -> tuple[str, int]:
-        # Record "delivered" only after the selected context/resume mutation
-        # won its command-aware CAS. A losing control remains a clean 409.
+    answers_open_route = False
+
+    async def _settle_question() -> None:
+        # Any answer — cockpit, mail, officer — settles the thread's feed rows
+        # (D6): the deferred "nobody answered" mail must not go out after this.
+        await dependencies.notifier.resolve_source(
+            "message_thread",
+            thread_id,
+            resolved_by=(
+                f"{resolver_kind}:{resolver_id}"
+                if resolver_id
+                else f"{resolver_kind}:reply"
+            ),
+        )
+        if answers_open_route:
+            await record_route_reply_resolution(
+                job_id,
+                thread_id,
+                actor_kind="user",
+                actor_id=resolver_id or user_id,
+                note="user replied on open route",
+                dependencies=dependencies,
+            )
+
+    async def _record() -> None:
         await dependencies.store.log_message(
             job_id=job_id,
             user_id=user_id,
@@ -277,6 +295,21 @@ async def route_inbound_reply(
             status="delivered",
             email_message_id=email_message_id,
         )
+
+    async def _delivered(strategy: str) -> tuple[str, int]:
+        # Record "delivered" only after the selected context/resume mutation
+        # won its command-aware CAS. A losing control remains a clean 409. The
+        # worker has the text from here on: an error now must not look like a
+        # refusal, or the person sends it a second time.
+        await _settle_question()
+        try:
+            await _record()
+        except Exception:
+            logger.exception(
+                "reply delivered, but not recorded for job %s thread %s",
+                job_id[:8],
+                thread_id,
+            )
         return strategy, sequence
 
     # Check if job is waiting for a reply on this thread
@@ -351,7 +384,10 @@ async def route_inbound_reply(
                         job_id[:8],
                         exc_info=True,
                     )
-            return await _delivered("recorded_after_disposition")
+            # No worker gets this text: the record is its delivery.
+            await _record()
+            await _settle_question()
+            return "recorded_after_disposition", sequence
         if (
             resolver_kind == "user"
             and route_state == "resolved_by_officer"
@@ -379,14 +415,7 @@ async def route_inbound_reply(
             "delivery_failed",
         ):
             # A user answer on a still-open (async) route closes it.
-            await record_route_reply_resolution(
-                job_id,
-                thread_id,
-                actor_kind="user",
-                actor_id=resolver_id or user_id,
-                note="user replied on open route",
-                dependencies=dependencies,
-            )
+            answers_open_route = True
 
     # Look up user delivery preferences
     user_prefs = {}
@@ -454,8 +483,11 @@ async def route_inbound_reply(
             logger.warning("LLM triage failed, falling through to queue: %s", e)
 
     if job_status == "completed":
-        # A completed job never runs again, so nothing would read the queue.
-        return await _delivered("recorded_after_disposition")
+        # A completed job never runs again, so nothing would read the queue:
+        # the record is its delivery.
+        await _record()
+        await _settle_question()
+        return "recorded_after_disposition", sequence
 
     # Default: queue for the agent's next break. Atomic array append so two
     # concurrent inbound replies both land — the old read-modify-write full-dict

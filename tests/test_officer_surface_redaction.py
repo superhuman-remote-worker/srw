@@ -362,6 +362,52 @@ class TestSitrepExcerpts:
 
 
 # =============================================================================
+# The Inbox's detail pane and a loop's own history
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_the_inbox_shows_the_error_of_a_job_without_a_credential():
+    from orchestrator.services.notification_actions import (
+        register_notification_actions,
+    )
+    from orchestrator.services.notification_catalog import source_loader
+
+    register_notification_actions(dependencies=MagicMock())
+    job = {"id": "job-1", "status": "failed", "description": "Ship the fix"}
+    raw = f"fatal: unable to access '{REMOTE}/'"
+
+    async def shown(error, as_text=False):
+        freeze = {"freeze_type": "llm_outage", "error_summary": error}
+        row = {
+            **job,
+            "error_message": error,
+            "freeze_data": json.dumps(freeze) if as_text else freeze,
+        }
+        db = SimpleNamespace(get_job=AsyncMock(return_value=row))
+        return await source_loader("job")(db, "job-1", {"id": USER})
+
+    clean = f"fatal: unable to access 'https://{REDACTED}@gitea.local/org/repo.git/'"
+    source = await shown(raw)
+    assert source["job"]["error_message"] == clean
+    assert source["freeze_data"]["error_summary"] == clean
+    assert source == await shown(clean) == await shown(raw, as_text=True)
+    assert (await shown(None))["job"]["error_message"] is None
+
+
+def test_the_history_of_a_loop_names_an_error_without_a_credential():
+    from orchestrator.services.project_loops import render_loop_job_history
+
+    # The cut at 160 characters lands inside the credential.
+    text = render_loop_job_history(
+        [{"job_id": "job-1", "status": "failed", "error": "x" * 125 + f" {REMOTE}"}]
+    )
+    _assert_clean(text)
+    assert TOKEN[:8] not in text
+    assert "error: xxx" in text
+
+
+# =============================================================================
 # Escalation context
 # =============================================================================
 
@@ -568,7 +614,8 @@ class TestProducersRedactTheUntrustedPart:
             description="Ship the fix",
         )
         _assert_clean(subject + body)
-        assert "**Confidence:** 90%" in body and "Ship" not in subject
+        assert "Confidence" not in body and "90" not in body
+        assert "Ship" not in subject
 
     @pytest.mark.asyncio
     async def test_a_failed_delivery_is_redacted_in_body_and_payload(self):

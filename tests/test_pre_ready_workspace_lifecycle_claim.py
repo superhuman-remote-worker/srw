@@ -245,6 +245,9 @@ async def test_settled_runtime_of_the_same_paused_job_stays_releasable(monkeypat
         creation_id,
         updated_at=datetime.now(timezone.utc) - timedelta(days=2),
     )
+    # Held by its freeze: without one the dispatcher picks it up again, and the
+    # admission of its cleanup refuses it whatever the receipt says.
+    job["freeze_data"] = {"freeze_type": "phase_boundary"}
     mgr, _, _, _, db = _make_manager(
         pods=[pod], job_rows={job_id: job}, completion_commands_enabled=True
     )

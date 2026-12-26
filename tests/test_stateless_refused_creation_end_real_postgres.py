@@ -685,6 +685,8 @@ async def resumed_end(database, case, *, permanent=False, force=False):
         await database.get_thread(case.thread_id),
         permanent=permanent,
         force=force,
+        # As the route does.
+        abandon_uploads=force,
         dependencies=case.dependencies,
     )
 
@@ -735,7 +737,10 @@ async def test_resume_after_a_resumed_refusal_is_a_clear_refusal(
         await resume_case(database, case, actor)
 
     assert refused.value.status_code == 409
-    assert "refused this Session's workspace" in refused.value.detail
+    assert refused.value.detail == (
+        "The cluster refused this Session's workspace, so it can't be resumed. Its "
+        "files are still on its storage. Ask an administrator before you delete it."
+    )
     assert await database.get_thread(case.thread_id) == ended
     assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
 
@@ -750,6 +755,68 @@ async def test_permanent_end_removes_a_resumed_refusal_and_its_volume(
 
     assert case.cluster.objects == {}
     assert await database.get_thread(case.thread_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", (False, True))
+@pytest.mark.parametrize("message_waits", (False, True))
+async def test_a_delete_asks_for_the_files_on_a_resumed_refusals_volume(
+    database, actor, monkeypatch, ended, message_waits
+):
+    """The run before the refusal left them there, and nothing resumes the
+    Session any more."""
+    case = await refused_resume_case(database, actor, monkeypatch)
+    entry = {"count": 1, "files": ["draft.odt"]}
+    place = "~/unsent-cloud-files/old-20261225T010000Z"
+    files = [
+        {"folder": "docs", **entry, "waits": True},
+        {"folder": "old", **entry, "kept_in": place},
+    ]
+    assert await database.change_thread_cloud_uploads_lost(
+        case.thread_id, lambda *_: files
+    )
+    if ended:
+        assert await resumed_end(database, case) == {
+            "status": "ended",
+            "lost_uploads": files,
+        }
+    if message_waits:
+        await database.execute(
+            "UPDATE run_queue SET input_seq=COALESCE(input_seq,0)+1 "
+            "WHERE unit_id=$1::uuid",
+            case.thread_id,
+        )
+    before = await database.get_thread(case.thread_id)
+    named = (
+        "Files of a cloud folder that were not uploaded are in "
+        f"{place} in the session's home folder. Some files were not uploaded, and "
+        "the session will not upload them any more. A permanent delete removes them. "
+        "The cluster refused this session's workspace, so it can't be resumed. Ask an "
+        "administrator before you delete it."
+    )
+
+    for _ in range(2):
+        with pytest.raises(HTTPException) as refused:
+            await resumed_end(database, case, permanent=True)
+        assert refused.value.status_code == 409
+        said = refused.value.detail
+        assert (said["folders"], said["resumable"]) == (files, False)
+        if message_waits and not ended:
+            assert (said["code"], said["message"]) == ("stateless_end_busy", named)
+        else:
+            assert said["code"] == "cloud_uploads_pending"
+            assert said["message"] == (
+                f"{named} To delete the session anyway, use force=true. A turn that is "
+                "running by then is stopped, and files that are not uploaded are lost."
+            )
+    assert await database.get_thread(case.thread_id) == before
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+
+    assert await resumed_end(database, case, permanent=True, force=True) == {
+        "status": "deleted",
+        "lost_uploads": [{"folder": "docs", **entry}, {"folder": "old", **entry}],
+    }
+    assert case.cluster.objects == {}
 
 
 @pytest.mark.asyncio

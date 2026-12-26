@@ -14,6 +14,7 @@ import pytest
 from shared.content_redaction import (
     REDACTED,
     sanitize,
+    sanitize_data,
     sanitize_text,
     sanitize_tool_output,
 )
@@ -60,6 +61,23 @@ class TestSecretShapes:
         assert "shhh-9999" not in out
         # The key NAME survives so the reader can see what was withheld.
         assert "password" in out and "api_key" in out
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "GITEA_TOKEN",
+            "OPENAI_API_KEY",
+            "POSTGRES_PASSWORD",
+            "AWS_SECRET_ACCESS_KEY",
+            "gitea_token",
+            "github.token",
+        ],
+    )
+    def test_a_name_with_a_prefix(self, name):
+        """An error that quotes a command or an environment has this form."""
+        out = sanitize(f"exit 1: {name}=Zq81mRt5vK make push").text
+        assert out == f"exit 1: {name}=[REDACTED] make push"
+        assert sanitize_data({name: "Zq81mRt5vK"}).value == {name: "[REDACTED]"}
 
     def test_url_userinfo_keeps_the_host(self):
         # Which remote failed is diagnostic; the credential is not.
@@ -142,6 +160,82 @@ class TestFalsePositives:
         # Only key=value shapes trigger; a sentence mentioning tokens does not.
         text = "The token budget was exceeded twice this week."
         assert sanitize(text).text == text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "max_tokens: 8192, prompt_tokens=12",
+            "secretName: srw-model-keys",
+            "Set OPENAI_API_KEY first.",
+            "OPENAI_API_KEY=${OPENAI_API_KEY} make push",
+        ],
+    )
+    def test_a_name_that_only_contains_a_secret_word(self, text):
+        assert sanitize(text).text == text
+
+
+class TestWhatIsNoSecret:
+    """A word about a value is the cause that the reader needs."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "DB_PASSWORD: is not set",
+            "GITEA_TOKEN: missing",
+            "GITEA_TOKEN: missing.",
+            "has_token=false",
+            "lease_token: None, retry",
+            "client_secret = 'required'",
+            "API key: not configured",
+            '{"password": "", "token": null}',
+            "max_token=4096",
+            "claim_token=12, lease_token: 7.",
+        ],
+    )
+    def test_stays_readable(self, text):
+        assert sanitize(text).text == text
+        assert not sanitize(text).redacted
+
+    @pytest.mark.parametrize(
+        ("text", "shown"),
+        [
+            # A password can be a number, and it can begin with such a word.
+            ("DB_PASSWORD=4096", "DB_PASSWORD=[REDACTED]"),
+            ("client_secret: 12", "client_secret: [REDACTED]"),
+            ("API key: 4096", "API key: [REDACTED]"),
+            ("password: nothing-to-see", "password: [REDACTED]"),
+            ("password=true-blue7", "password=[REDACTED]"),
+            ("token=4096a", "token=[REDACTED]"),
+            # Code looks like a value; telling them apart would be a guess.
+            (
+                "page_token = response.next_page_token",
+                "page_token = [REDACTED]",
+            ),
+            (
+                "Incorrect API key provided: Zq81mRt5vKw0",
+                "Incorrect API key provided: [REDACTED]",
+            ),
+            ("Received API Key = Zq81mRt5vKw0", "Received API Key = [REDACTED]"),
+        ],
+    )
+    def test_stays_hidden(self, text, shown):
+        assert sanitize(text).text == shown
+
+    def test_the_same_under_a_json_key(self):
+        value = {
+            "gitea_token": "missing",
+            "lease_token": "12",
+            "password": "12",
+            "secret": "not-a-word",
+            "api key": "Zq81mRt5vKw0",
+        }
+        assert sanitize_data(value).value == {
+            "gitea_token": "missing",
+            "lease_token": "12",
+            "password": "[REDACTED]",
+            "secret": "[REDACTED]",
+            "api key": "[REDACTED]",
+        }
 
 
 class TestReporting:
@@ -252,9 +346,9 @@ class TestCredentialBearingRemotes:
 
     @BOTH_PROFILES
     def test_known_bare_token_is_matched_literally(self, redact):
-        # A 40-hex token outside a URL is indistinguishable from a SHA; only
-        # the known value can catch it.
-        text = f"GITEA_TOKEN={GITEA_TOKEN}"
+        # A 40-hex token outside a URL, with no name in front of it, is
+        # indistinguishable from a SHA; only the known value can catch it.
+        text = f"the remote said {GITEA_TOKEN}"
         assert GITEA_TOKEN in redact(text).text
         assert GITEA_TOKEN not in redact(text, secrets=[GITEA_TOKEN]).text
 

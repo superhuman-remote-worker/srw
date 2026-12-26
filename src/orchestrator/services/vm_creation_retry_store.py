@@ -20,7 +20,12 @@ from orchestrator.services.vm_workspace_recovery_store import (
     _job_workspace_owner,
     cleanup_intent_digest,
 )
-from shared.vm_creation_retry import canonical_request_digest, retry_delay_seconds
+from shared.vm_creation_retry import (
+    DISK_REFUSALS,
+    PREVIOUS_VM_WAIT,
+    canonical_request_digest,
+    retry_delay_seconds,
+)
 from shared.vm_creation_issuance import canonical_configuration_digest
 from shared.vm_creation_unused_grant import (
     RETRYABLE_NOT_ATTEMPTED_REASON,
@@ -33,6 +38,51 @@ class VMCreationRetryConflict(RuntimeError):
     def __init__(self, reason: str):
         self.reason = reason
         super().__init__(reason)
+
+
+class LastVMUnproven(VMCreationRetryConflict):
+    """Nothing proves what became of the disk of the Job's last VM."""
+
+
+class NoNextVM(VMCreationRetryConflict):
+    """No later pass of the dispatcher makes this VM either, so the Job fails.
+
+    The reason is a text for the page. "Use Resume" follows it, unless it says itself
+    what comes before that.
+    """
+
+
+#: Durable creation is off, and it made the last VM of the Job.
+DURABLE_CREATION_IS_OFF = (
+    "durable VM creation (creationRetryEnabled) was turned off after the last VM of "
+    "this job was made"
+)
+#: The next two only while resource admission is enforced.
+BEGUN_BEFORE_ADMISSION = (
+    "this VM was asked for before VM resource admission was enforced"
+)
+DISK_OF_AN_UNKNOWN_VM = (
+    "SRW does not know which VM used the disk of this job, and while VM resource "
+    "admission is enforced it starts none on such a disk. An administrator has to "
+    "turn that off, then use Resume."
+)
+ITS_DELETE_TAKES_THE_DISK = "A Delete of the job also deletes its disk."
+#: No Delete takes a disk that nothing proves to be the Job's.
+ITS_DELETE_NEEDS_HELP = (
+    "It is not proven that the disk is of this job, so an administrator has to look "
+    "at it before the job can be deleted."
+)
+
+
+async def ended_without_a_record(conn, job_id, vm) -> bool:
+    """Whether nothing of this VM runs, and its creation was not a durable one."""
+    return await conn.fetchval(
+        "SELECT public.managed_repository_process_zero_receipt_exists("
+        "'job',$1,'vm','vm',$2) AND NOT EXISTS(SELECT 1 FROM vm_creation_retries "
+        "WHERE job_id=$1 AND provision_generation::text=$2)",
+        job_id,
+        vm["provision_generation"],
+    )
 
 
 def _json(value):
@@ -55,6 +105,20 @@ def _record(row):
         if key in result:
             result[key] = _json(result[key])
     return result
+
+
+def leaves_a_kept_disk_unnamed(row) -> bool:
+    """Whether the end of this creation would take the only name of a kept disk.
+
+    The next VM of a Session that slept was to start on its disk. Its record took the
+    place of the sleeping VM's, and goes with the creation. Then no End, Resume or
+    Delete would find that disk. A Resume keeps the name in a row of its own.
+    """
+    return (
+        row["owner_kind"] == "thread"
+        and row["thread_wake_operation_id"] is not None
+        and row["expected_pvc_uid"] is not None
+    )
 
 
 def _creation_intent(row):
@@ -91,6 +155,71 @@ def _creation_intent(row):
         "source": "controller_vm_create",
         "request_id": str(row["request_id"]),
     }
+
+
+#: The source of the row that says of a kept disk: a signed answer said that it is
+#: missing, and a person let the Job go on without it (``vm_kept_disk``).
+KEPT_DISK_MISSING_SOURCE = "job_kept_disk_missing"
+
+
+async def disk_is_gone(conn, job_id: UUID, old: dict) -> bool:
+    """Whether the disk of this VM is proven gone.
+
+    Either a delete of exactly this disk is complete: then it does not matter that
+    an earlier clean-up kept it. Or it was found missing, and a person accepted that
+    (``KEPT_DISK_MISSING_SOURCE``). Or the VM owned it, as on every installation
+    without persistent disks. Then the clean-up was to keep the disk and could not.
+
+    The mark ``rootdisk_goes_with_vm`` names the disk that the VM was seen to own.
+    It is written before the delete is sent, so alone it proves only that. A
+    ``rootdisk`` of None says that nothing was kept, and with the mark that this
+    disk was seen gone: every keep of a Job looks for it before it is complete
+    (``captured_vm_and_disk_are_gone``). None without the mark proves nothing.
+    """
+    from orchestrator.services.vm_provisioner import rootdisk_went
+
+    if not (
+        old.get("rootdisk_pvc_uid")
+        and old.get("status") == "deleted"
+        and old.get("identity_authenticated") is True
+        and old.get("identity_provision_generation") == old.get("provision_generation")
+        # Such a disk is never deleted with its VM, whatever the clean-up asked for.
+        and old.get("workspace_storage") is None
+    ):
+        return False
+    went_with_vm = old.get("rootdisk") != "kept" and rootdisk_went(old)
+    cleanups = await conn.fetch(
+        "SELECT source,intent_digest FROM vm_workspace_cleanup_admissions "
+        "WHERE owner_kind='job' AND owner_id=$1 AND pvc_uid=$2 "
+        "AND completed_at IS NOT NULL "
+        "AND outcome=CASE WHEN source=$3 THEN 'missing' ELSE 'completed' END",
+        job_id,
+        UUID(old["rootdisk_pvc_uid"]),
+        KEPT_DISK_MISSING_SOURCE,
+    )
+    return any(
+        cleanup["intent_digest"]
+        == cleanup_intent_digest(
+            {
+                "owner_kind": "job",
+                "owner_id": str(job_id),
+                "provision_generation": old["provision_generation"],
+                "vm_uid": old.get("vm_uid"),
+                "pvc_uid": old["rootdisk_pvc_uid"],
+                "purge_disk": purge_disk,
+                "resource": "vm_workspace",
+                "source": cleanup["source"],
+            }
+        )
+        for cleanup in cleanups
+        for purge_disk in (
+            (False,)
+            if cleanup["source"] == KEPT_DISK_MISSING_SOURCE
+            else (True, False)
+            if went_with_vm
+            else (True,)
+        )
+    )
 
 
 class VMCreationRetryStore:
@@ -446,9 +575,12 @@ class VMCreationRetryStore:
         old = (_json(job["context"]) or {}).get("last_vm") or {}
         if pvc_uid is None:
             if (
-                old.get("rootdisk_pvc_uid")
-                or evidence
+                evidence
                 or proposal.get("predecessor_cleanup_admission_id")
+                or (
+                    old.get("rootdisk_pvc_uid")
+                    and not await disk_is_gone(conn, job["id"], old)
+                )
             ):
                 raise VMCreationRetryConflict("retained_disk_changed")
             return {}, None
@@ -620,12 +752,7 @@ class VMCreationRetryStore:
             if proposal.get("origin") == "resume" and existing["state"] == "succeeded":
                 raise VMCreationRetryConflict("creation_already_adopted")
             if existing["state"] == "attention":
-                existing = _record(
-                    await conn.fetchrow(
-                        "UPDATE vm_creation_retries SET state='queued',revision=revision+1,next_probe_at=clock_timestamp(),transport_outage_started_at=NULL,reason=NULL,backoff_attempt=0,updated_at=clock_timestamp() WHERE request_id=$1 RETURNING *",
-                        existing["request_id"],
-                    )
-                )
+                existing = await self.requeue_on_conn(conn, existing["request_id"])
             if existing["state"] != "succeeded":
                 if resource_writer is not None:
                     await resource_writer._write_waiter_on_conn(
@@ -731,6 +858,19 @@ class VMCreationRetryStore:
             operation_uuid,
             job["id"],
         )
+        # A pinned Job keeps the name of its agent while it waits. That agent was
+        # proven to be stopped before the VM was.
+        only_its_name = False
+        if operation is not None and job["assigned_agent_id"] is not None:
+            from orchestrator.services.vm_idle_lifecycle import (
+                _pinned_stop_valid_on_conn,
+            )
+
+            only_its_name = bool(
+                job["execution_lane"] == "pinned"
+                and job["assigned_agent_id"] == operation["pinned_agent_id"]
+                and await _pinned_stop_valid_on_conn(conn, operation)
+            )
         if (
             operation is None
             or operation["phase"] not in {"waking", "wake_held"}
@@ -738,7 +878,7 @@ class VMCreationRetryStore:
             or operation["wake_generation"] != generation
             or operation["wake_request_id"] != request_id
             or job["status"] not in {"waiting_for_reply", "pending_review", "paused"}
-            or job["assigned_agent_id"] is not None
+            or (job["assigned_agent_id"] is not None and not only_its_name)
             or vm.get("idle_wake_operation_id") != operation_id
             or vm.get("provision_generation") != str(generation)
             or old.get("provision_generation") != str(operation["provision_generation"])
@@ -1193,6 +1333,25 @@ class VMCreationRetryStore:
         except VMCreationRetryConflict as exc:
             return {"allowed": False, "reason": exc.reason}
 
+    @staticmethod
+    async def requeue_on_conn(conn, request_id, *, reasons=None) -> dict | None:
+        """Ask again for a creation that stopped in ``attention``.
+
+        With ``reasons`` only for one that stopped for one of them. The request
+        stays the same, so no second VM can come from it.
+        """
+        return _record(
+            await conn.fetchrow(
+                "UPDATE vm_creation_retries SET state='queued',revision=revision+1,"
+                "next_probe_at=clock_timestamp(),transport_outage_started_at=NULL,"
+                "reason=NULL,backoff_attempt=0,updated_at=clock_timestamp() "
+                "WHERE request_id=$1 AND state='attention' "
+                "AND ($2::text[] IS NULL OR reason=ANY($2)) RETURNING *",
+                request_id,
+                list(reasons) if reasons is not None else None,
+            )
+        )
+
     async def request_cancel_on_conn(
         self, conn, *, job_id: str, expected_generation: str
     ) -> bool:
@@ -1264,6 +1423,8 @@ class VMCreationRetryStore:
                     "observation_wait": "creation_observation_pending",
                     "blocked": "vm_creation_retry_blocked",
                 }[outcome]
+                if outcome == "blocked" and observation.get("reason") in DISK_REFUSALS:
+                    reason = observation["reason"]
                 if outcome == "capacity_wait":
                     # This producer sees the signed controller result or the
                     # local resource admission result. Keep only the bounded
@@ -1277,6 +1438,8 @@ class VMCreationRetryStore:
                         )
                     elif observation.get("reason") == "capacity_wait":
                         reason = "controller_count_wait"
+                    elif observation.get("reason") == PREVIOUS_VM_WAIT:
+                        reason = PREVIOUS_VM_WAIT
                 if outcome == "dependency_wait" and observation.get("reason") in (
                     "golden_wait",
                     "preparation_wait",
@@ -2049,6 +2212,9 @@ class VMCreationRetryStore:
                             "settled": False,
                             "reason": "creation_source_unresolved",
                         }
+                if leaves_a_kept_disk_unnamed(row):
+                    # The End stays open: better than a disk that nobody names.
+                    return {"settled": False, "reason": "creation_keeps_a_disk"}
                 if row["creation_admission_id"]:
                     permit = await conn.fetchrow(
                         "SELECT * FROM vm_workspace_cleanup_admissions WHERE id=$1",

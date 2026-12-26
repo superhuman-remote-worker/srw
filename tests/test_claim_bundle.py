@@ -1653,6 +1653,42 @@ async def test_a_bind_refused_in_the_claim_transaction_fails_the_job(
         scrub.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_the_message_of_a_refused_bind_has_no_half_credential(monkeypatch, scrub):
+    """The error is cut at 1000 characters, here in the middle of the token."""
+    from orchestrator import main as orch_main
+    from orchestrator.services import connector_bind_time, connector_credential_leases
+
+    built = job_runtime_module.JobStartRequest(job_id=UNIT_ID, description="work")
+    _db, _attest, refuse, dependencies = _refusing_worker_claim(
+        monkeypatch, orch_main, built, checkpoint=False
+    )
+    error = "x" * 976 + " https://oauth2:9f86d081884c7d65@git.local/r failed"
+    monkeypatch.setattr(
+        connector_credential_leases, "prepare_lease_delivery", AsyncMock()
+    )
+    monkeypatch.setattr(connector_credential_leases, "needs_leases", lambda _e: True)
+    monkeypatch.setattr(
+        connector_credential_leases,
+        "deliver_connector_leases",
+        AsyncMock(side_effect=connector_bind_time.BindTimeRefused(error)),
+    )
+
+    with pytest.raises(HTTPException):
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            dependencies=dependencies,
+        )
+
+    message = refuse.await_args.kwargs["message"]
+    assert message.startswith("x" * 976)
+    assert "9f86" not in message
+    assert len(message) <= 1000
+
+
 def test_the_claim_bundle_routes_refusals_to_the_completion_ledger():
     from orchestrator import main as orch_main
     from orchestrator.services import job_completion
@@ -1996,7 +2032,10 @@ async def test_worker_bundle_rejects_rotated_repository_authority(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_worker_bundle_rejects_workspace_drift_after_slow_assembly(monkeypatch):
+@pytest.mark.parametrize("commands_on", [False, True])
+async def test_worker_bundle_rejects_workspace_drift_after_slow_assembly(
+    monkeypatch, commands_on
+):
     from orchestrator import main as orch_main
 
     row = dict(LEASED_ROW, unit_kind="worker_batch")
@@ -2042,13 +2081,22 @@ async def test_worker_bundle_rejects_workspace_drift_after_slow_assembly(monkeyp
             lease_token=7,
             pod_name=POD_NAME,
             pod_uid=POD_UID,
-            dependencies=sessions_composition.unit_claim_bundle_dependencies(
-                orch_main.app.state.resources
+            dependencies=dataclasses.replace(
+                sessions_composition.unit_claim_bundle_dependencies(
+                    orch_main.app.state.resources
+                ),
+                completion_commands_enabled=lambda: commands_on,
             ),
         )
 
     assert exc.value.status_code == 409
-    assert exc.value.detail == "Stateless worker workspace authority unavailable"
+    # Without durable reports nothing could hold the Job for its workspace.
+    message = "Stateless worker workspace authority unavailable"
+    assert exc.value.detail == (
+        {"code": "workspace_unavailable", "message": message}
+        if commands_on
+        else message
+    )
     db.conn.fetchval.assert_not_awaited()
 
 
@@ -2999,6 +3047,28 @@ async def test_an_unavailable_model_refusal_names_the_model(monkeypatch):
     assert exc.value.detail["code"] == "model.unavailable"
     assert "`MiniMax-M3` (main model)" in exc.value.detail["message"]
     assert inject.await_args.kwargs["strict"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_outage_during_the_assembly_is_503_not_a_refusal(monkeypatch):
+    """The agent counts a 409 against the session's tries and a 5xx not."""
+    from orchestrator import main as orch_main
+
+    db = FakeDB(run_queue_row=dict(LEASED_ROW), thread=_thread())
+    _inject, assembly = _patch(monkeypatch, orch_main, db)
+    assembly.side_effect = session_attach_payload.SessionAttachUnavailable
+    with pytest.raises(HTTPException) as exc:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            dependencies=sessions_composition.unit_claim_bundle_dependencies(
+                orch_main.app.state.resources
+            ),
+        )
+    assert exc.value.status_code == 503
+    assert exc.value.detail == "Attach assembly unavailable"
 
 
 @pytest.mark.asyncio

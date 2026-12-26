@@ -23,7 +23,10 @@ Vision mode (screenshots in results) auto-selects from the model's
 multimodal capability (config/model_config_matrix.yaml ``settings``).
 """
 
+import asyncio
+import base64
 import logging
+import posixpath
 from typing import Any, Dict, List, Literal, Optional
 
 from langchain_core.tools import tool
@@ -105,6 +108,25 @@ def _page_state_to_text(result: Dict[str, Any]) -> str:
         tag = IMAGE_DATA_TAG_TEMPLATE.format(mime="image/png", b64=screenshot)
         text = f"{text}\n{tag}" if text else tag
     return text
+
+
+def _save_screenshot(
+    context: ToolContext, result: Dict[str, Any], save_as: str, overwrite: bool
+) -> str:
+    """Write the captured PNG into the workspace; what the model is told.
+
+    ``save_workspace_file`` holds the path rules every file tool follows. The
+    name ends in ``.png``, because that is what the bytes are.
+    """
+    from agent.tools.workspace.files import save_workspace_file
+
+    stem, extension = posixpath.splitext(save_as)
+    if extension.lower() in (".jpg", ".jpeg", ".webp", ".gif"):
+        save_as = f"{stem}.png"
+    elif extension.lower() != ".png":
+        save_as = f"{save_as}.png"
+    data = base64.b64decode(result["screenshot"])
+    return save_workspace_file(context, save_as, data, overwrite=overwrite)
 
 
 # ── Tool factory ─────────────────────────────────────────────────────
@@ -254,17 +276,44 @@ def create_browser_direct_tools(context: ToolContext) -> List[Any]:
         return _page_state_to_text(result)
 
     @tool
-    async def browser_screenshot() -> str:
+    async def browser_screenshot(
+        save_as: Optional[str] = None,
+        full_page: bool = False,
+        overwrite: bool = False,
+    ) -> str:
         """Take a screenshot of the current page.
 
         Always returns an image regardless of the multimodal setting.
         Use this when you need to visually inspect the page even if
         regular snapshots don't include screenshots.
 
+        Args:
+            save_as: Also save it as this workspace file (PNG), e.g.
+                evidence/pricing-dark.png, to hand it in or use it later.
+            full_page: Capture the whole page, not only the visible part
+            overwrite: Replace an existing file at save_as
+
         Returns:
-            Dict with screenshot (base64), url, and title
+            The screenshot, url and title, and where it was saved
         """
-        return _page_state_to_text(await _run_action(context, "screenshot"))
+        action_args = {"full_page": True} if full_page else {}
+        result = await _run_action(context, "screenshot", **action_args)
+        text = _page_state_to_text(result)
+        if not isinstance(result, dict) or not result.get("screenshot"):
+            return text
+        notes: List[str] = []
+        if full_page and not result.get("full_page"):
+            notes.append(
+                "This workspace's browser captured only the visible part of the page."
+            )
+        save_as = (save_as or "").strip()
+        if save_as:
+            notes.append(
+                await asyncio.to_thread(
+                    _save_screenshot, context, result, save_as, overwrite
+                )
+            )
+        return "\n".join([*notes, text])
 
     @tool
     async def browser_back() -> str:

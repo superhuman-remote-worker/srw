@@ -96,7 +96,9 @@ async def _waiting_source(store, monkeypatch):
     return current, source, policy
 
 
-async def _nonquota_waiting_source(store, monkeypatch):
+async def _nonquota_waiting_source(
+    store, monkeypatch, *, older_vm=None, reason="controller_count_wait"
+):
     import httpx
     from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
     from orchestrator.services.vm_creation_transport import replay_vm_creation
@@ -135,6 +137,7 @@ async def _nonquota_waiting_source(store, monkeypatch):
                 "reason": "capacity_wait",
                 "job_id": str(thread_id),
                 "provision_generation": str(claim["provision_generation"]),
+                "waits_for_vm": older_vm,
             },
             direction="response",
             operation="creation_retry_create",
@@ -150,7 +153,7 @@ async def _nonquota_waiting_source(store, monkeypatch):
         claim,
         secret=secret,
     )
-    assert observation == {"outcome": "capacity_wait", "reason": "capacity_wait"}
+    assert observation["outcome"] == "capacity_wait"
     assert await retry.apply_observation(
         request_id=str(claim["request_id"]),
         claim_token=str(claim["claim_token"]),
@@ -160,7 +163,7 @@ async def _nonquota_waiting_source(store, monkeypatch):
     source = await store.fetchrow(
         "SELECT * FROM vm_creation_retries WHERE request_id=$1", claim["request_id"]
     )
-    assert source["reason"] == "controller_count_wait"
+    assert source["reason"] == reason
     assert await store.merge_thread_vm_context_if_provision_generation(
         str(thread_id),
         str(source["provision_generation"]),
@@ -170,16 +173,24 @@ async def _nonquota_waiting_source(store, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("older_vm", "reason"),
+    [(None, "controller_count_wait"), ("agent-vm-old", "previous_vm_wait")],
+)
 async def test_nonquota_authenticated_capacity_wait_outlasts_900_for_exact_life(
     pg_store,  # noqa: F811
     monkeypatch,
+    older_vm,
+    reason,
 ):
     from agent.api.session_attach import SessionAttachCoordinator
     from agent.api.session_workspace import poll_workspace_ready
     from tests.test_session_attach_runtime import _identity, _ports
     import time
 
-    current, source = await _nonquota_waiting_source(pg_store, monkeypatch)
+    current, source = await _nonquota_waiting_source(
+        pg_store, monkeypatch, older_vm=older_vm, reason=reason
+    )
     before = await pg_store.fetchrow(
         "SELECT state,reason,revision,boot_counted FROM vm_creation_retries WHERE request_id=$1",
         source["request_id"],

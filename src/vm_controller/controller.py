@@ -32,6 +32,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -52,6 +53,7 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
+from vm_controller.guest_stop import GuestStopObserver
 from vm_controller.headscale_client import HeadscaleClient
 
 from vm_controller.lifecycle_auth import (
@@ -63,7 +65,13 @@ from vm_controller.lifecycle_auth import (
     unsigned_payload,
     verify_payload,
 )
+from shared.pinned_vm_creation_retirement import (
+    CREATION_SOURCES,
+    RESERVATION_ABANDONED,
+    RESERVATION_UNKNOWN,
+)
 from shared.vm_disk_size import quantity_bytes as _quantity_bytes, resolved_disk_size
+from shared.vm_disk_unusable import DISK_UNUSABLE, DISK_UNUSABLE_TEXT
 from shared.logging_format import RedactingTextLogFormatter
 
 _log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
@@ -92,6 +100,20 @@ class _CreationLockBusy(Exception):
     pass
 
 
+class RootdiskUnusable(RuntimeError):
+    """The disk cannot be used, and is not replaced: it may hold files."""
+
+    def __init__(self):
+        super().__init__(DISK_UNUSABLE_TEXT)
+
+
+def _error_code(error: Exception) -> dict[str, str]:
+    """What the orchestrator tells this failure of a create by."""
+    if isinstance(error, RootdiskUnusable):
+        return {"error_code": DISK_UNUSABLE}
+    return {}
+
+
 async def _acquire_creation_lock(lock: asyncio.Lock, wait_timeout: float | None):
     if wait_timeout is None:
         await lock.acquire()
@@ -115,6 +137,8 @@ VM_NAMESPACE = os.environ.get("VM_NAMESPACE", "agent-vms")
 ORCHESTRATOR_URL = os.environ.get("ORCHESTRATOR_URL", "").strip()
 VM_DEFAULT_NETWORK_TIER = os.environ.get("VM_DEFAULT_NETWORK_TIER", "").strip()
 VM_MAX_CONCURRENT = max(0, int(os.environ.get("VM_MAX_CONCURRENT", "0")))
+# How long a deleted VM may keep its name before that is worth a warning.
+LATE_SHUTDOWN_S = 600
 VM_NODE_SELECTOR = json.loads(os.environ.get("VM_NODE_SELECTOR", "{}") or "{}")
 VM_TOLERATIONS = json.loads(os.environ.get("VM_TOLERATIONS", "[]") or "[]")
 if not isinstance(VM_NODE_SELECTOR, dict) or not all(
@@ -194,10 +218,9 @@ VM_PERSISTENT_ROOTDISK = os.environ.get(
 ).strip().lower() in ("1", "true", "yes")
 # Orphan backstop for rootdisks whose entity the orchestrator no longer knows
 # (a dev DB reset, a deleted row) — the orchestrator's own kept-disk sweep
-# cannot see those. OFF by default on purpose: the controller has no DB, so it
-# cannot tell a leaked disk from the workspace of a session that has been
-# suspended for a long weekend. Enable it only where sessions are short-lived
-# or capacity is tight.
+# cannot see those. OFF by default. The controller has no DB, so it asks the
+# orchestrator before each delete, which refuses the disk of a session that
+# still exists and of a job whose files are not saved.
 VM_ROOTDISK_GC_ENABLED = os.environ.get(
     "VM_ROOTDISK_GC_ENABLED", "false"
 ).strip().lower() in ("1", "true", "yes")
@@ -310,6 +333,12 @@ MAX_DESCRIPTION_LEN = 200
 
 _OWNER_KINDS = frozenset({"job", "thread"})
 _PROVISION_GENERATION_ANNOTATION = "srw.io/provision-generation"
+#: On every claim that CDI makes: the UID of the DataVolume it is for (v1.59 to
+#: v1.67). CDI itself tells by it a claim that it only found and took over.
+_CLAIM_MADE_FOR = "cdi.kubevirt.io/createdForDataVolume"
+#: On every DataVolume that KubeVirt makes from a template: the UID of the VM
+#: (v1.6 to v1.10). One that it only found gets the owner, and not this label.
+_VOLUME_MADE_BY = "kubevirt.io/created-by"
 _SSH_HOST_KEY_FINGERPRINT_ANNOTATION = "srw.io/ssh-host-key-fingerprint"
 _NETWORK_TIER_PATTERN = re.compile(r"^[a-z0-9-]{1,63}$")
 
@@ -642,6 +671,67 @@ def _metadata_value(value: object, key: str, default=None):
     return _object_value(_metadata(value), key, default)
 
 
+def _claim_phase(pvc: object) -> object:
+    return _object_value(_object_value(pvc, "status"), "phase")
+
+
+def _rootdisk_is_lost(pvc: object) -> str | None:
+    """Why no VM can start on this disk, or None: its volume is gone.
+
+    The DataVolume does not say it (CDI v1.60 to v1.66). That of an imported
+    disk stays ``Succeeded``, that of a clone becomes ``Failed``.
+    """
+    return "its claim is Lost" if _claim_phase(pvc) == "Lost" else None
+
+
+def _claim_made_for(pvc: object, volume: object) -> bool:
+    """Whether CDI made this claim for this DataVolume.
+
+    Otherwise somebody put it there, for example an operator with files from a
+    backup, and CDI gave it to the DataVolume of its name. What the DataVolume
+    says of its maker and its age then says nothing about the files. Neither
+    does the age of the claim: it is that of the moment when it was put back.
+    """
+    marks = _metadata_value(pvc, "annotations")
+    made_for = marks.get(_CLAIM_MADE_FOR) if isinstance(marks, Mapping) else None
+    return bool(made_for) and made_for == _metadata_value(volume, "uid")
+
+
+def _rootdisk_was_used(pvc: object, volume: object) -> str | None:
+    """Why the disk of a ``Failed`` DataVolume may have files on it, or None.
+
+    ``Failed`` is a failed import, and also a finished clone whose volume is
+    gone: its claim is ``Lost``. A claim that was filled carries one of the
+    three marks. A claim that cannot be read counts as used, and so does one
+    that CDI did not make for this DataVolume.
+    """
+    phase = _claim_phase(pvc)
+    if phase not in ("Pending", "Bound"):
+        return f"its claim is {phase or 'unreadable'}"
+    marks = _metadata_value(pvc, "annotations") or {}
+    if not isinstance(marks, Mapping):
+        return "its claim is unreadable"
+    for mark, done in (
+        ("storage.populatedFor", None),
+        ("storage.pod.phase", "Succeeded"),
+        ("clonePhase", "Succeeded"),
+    ):
+        value = marks.get(f"cdi.kubevirt.io/{mark}")
+        if value and done in (None, value):
+            return f"its claim was filled ({mark}: {value})"
+    if not _claim_made_for(pvc, volume):
+        return "its claim was not made for it"
+    return None
+
+
+def _is_going(value: object) -> bool:
+    """Whether Kubernetes deletes this object already. Nothing takes that back."""
+    return bool(
+        _metadata_value(value, "deletionTimestamp")
+        or _metadata_value(value, "deletion_timestamp")
+    )
+
+
 def _owner_references(value: object) -> list[object]:
     references = _metadata_value(value, "ownerReferences")
     if references is None:
@@ -656,6 +746,25 @@ def _owned_by(value: object, *, kind: str, uid: str) -> bool:
         and _object_value(reference, "controller") is True
         for reference in _owner_references(value)
     )
+
+
+def _created_at(value: object) -> str | None:
+    """When Kubernetes made this object, as its API spells it."""
+    made = _metadata_value(value, "creationTimestamp")
+    if made is None:
+        made = _metadata_value(value, "creation_timestamp")
+    if isinstance(made, datetime):
+        made = made.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return made if isinstance(made, str) and made else None
+
+
+def _seconds_since(moment: str) -> float | None:
+    """The age of a time as the Kubernetes API spells it, None if it is none."""
+    try:
+        then = datetime.fromisoformat(moment)
+        return (datetime.now(timezone.utc) - then).total_seconds()
+    except (ValueError, TypeError):
+        return None
 
 
 def _storage_volume_name(value: object, expected_name: str) -> str | None:
@@ -701,9 +810,37 @@ def _container_mounts_volume(pod_spec: object, volume_name: str) -> bool:
 
 
 def _container_entries(value: object, camel: str, snake: str) -> list[object] | None:
-    entries = _object_value(value, camel)
-    if entries is None:
-        entries = _object_value(value, snake, [])
+    optional_spec = {
+        ("initContainers", "init_containers"),
+        ("ephemeralContainers", "ephemeral_containers"),
+    }
+    optional_status = {
+        ("initContainerStatuses", "init_container_statuses"),
+        ("ephemeralContainerStatuses", "ephemeral_container_statuses"),
+    }
+    keys = (camel, snake)
+    if isinstance(value, Mapping):
+        # Omitted optional wire fields are empty; explicit null is unproven.
+        for key in keys:
+            if key in value:
+                entries = value[key]
+                break
+        else:
+            return [] if keys in optional_spec | optional_status else None
+    else:
+        entries = _object_value(value, camel)
+        if entries is None:
+            entries = _object_value(value, snake)
+        if entries is None:
+            from kubernetes.client.models.v1_pod_spec import V1PodSpec
+            from kubernetes.client.models.v1_pod_status import V1PodStatus
+
+            # The real SDK represents absent optional lists as None. Do not
+            # infer absence from arbitrary objects or required regular lists.
+            if (type(value) is V1PodSpec and keys in optional_spec) or (
+                type(value) is V1PodStatus and keys in optional_status
+            ):
+                return []
     return list(entries) if isinstance(entries, (list, tuple)) else None
 
 
@@ -953,6 +1090,12 @@ def _admitted_pvc_uid(
 
 class VMController:
     """Manages KubeVirt VM lifecycle via NATS commands."""
+
+    _guest_stop_observer: GuestStopObserver | None = None
+    # The UIDs of deleted VMs, by name, that were named for not going away.
+    _late_shutdowns: dict[str, str] | None = None
+    # The UIDs of claims that were named for not being of their DataVolume.
+    _foreign_claims: set[str] | None = None
 
     def __init__(self):
         self.nc = None  # NATS client (when transport includes nats)
@@ -1521,6 +1664,15 @@ class VMController:
             operation="recovery-cleanup-acquire",
         )
         if result.get("allowed") is not True:
+            if result.get("reason") == DISK_UNUSABLE:
+                log.error(
+                    "rootdisk PVC %s of %s %s is not replaced: the DataVolume is "
+                    "Failed, and the orchestrator's records say it was used",
+                    pvc_uid,
+                    owner_kind,
+                    owner_id,
+                )
+                raise RootdiskUnusable
             raise RuntimeError(
                 "workspace cleanup is blocked by recovery authority: "
                 f"{result.get('reason') or 'refused'}"
@@ -2243,9 +2395,59 @@ class VMController:
     # payload. Both NATS and HTTP transports wrap these.
     # =========================================================================
 
-    async def _capacity_wait(self, vm_name: str) -> dict | None:
-        """Return waiting_capacity when the live VM cap is already occupied."""
+    async def _previous_vm_wait(self, vm_name: str) -> dict | None:
+        """The answer to a create while a deleted VM still has this name.
 
+        KubeVirt frees it only when the guest is down: up to 180 s, and 30 s
+        more for the launcher. On a lost node it can take for ever. Nothing ends
+        this wait; it is said once when it gets long.
+        """
+        from kubernetes.client.exceptions import ApiException
+
+        late = self._late_shutdowns = self._late_shutdowns or {}
+        try:
+            vm = await asyncio.to_thread(
+                self.k8s_client.get_namespaced_custom_object,
+                group=KUBEVIRT_GROUP,
+                version=KUBEVIRT_VERSION,
+                namespace=VM_NAMESPACE,
+                plural=KUBEVIRT_PLURAL,
+                name=vm_name,
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                # The create itself says when the name is taken.
+                log.warning("VM %s could not be read before its create", vm_name)
+            vm = None
+        deleted_at = _metadata_value(vm, "deletionTimestamp")
+        if not isinstance(deleted_at, str):
+            late.pop(vm_name, None)
+            return None
+        log.info("VM %s waits: the one before it still shuts down", vm_name)
+        uid = str(_metadata_value(vm, "uid"))
+        if (
+            late.get(vm_name) != uid
+            and (_seconds_since(deleted_at) or 0) >= LATE_SHUTDOWN_S
+        ):
+            late[vm_name] = uid
+            log.warning(
+                "VM %s was deleted more than %d minutes ago and is still there. The "
+                "next VM of this name waits for it. Its node may be lost.",
+                vm_name,
+                LATE_SHUTDOWN_S // 60,
+            )
+        return {"status": "waiting_capacity", "waits_for_vm": vm_name}
+
+    async def _capacity_wait(self, vm_name: str) -> dict | None:
+        """Return waiting_capacity when no VM of this name can be made now.
+
+        Either an old VM still has the name, or the live VM cap is occupied.
+        Asked before anything is made and never waited for here: a create holds
+        the lock for every other one.
+        """
+
+        if (wait := await self._previous_vm_wait(vm_name)) is not None:
+            return wait
         if VM_MAX_CONCURRENT == 0:
             return None
         response = await asyncio.to_thread(
@@ -2410,12 +2612,16 @@ class VMController:
         return self._workspace_preparation_service
 
     async def _preparation_loop(self):
-        while not self._shutdown.is_set():
+        for pass_number in itertools.count():
+            if self._shutdown.is_set():
+                return
             try:
                 # Continue only admitted exact rootdisk deletes. Orphan discovery
-                # remains gated by VM_ROOTDISK_GC_ENABLED.
+                # remains gated by VM_ROOTDISK_GC_ENABLED. Once a minute, also the
+                # notes that no later creation drops, because its owner is deleted.
                 await self._reconcile_workspace_cleanup_carriers(
-                    sources=frozenset({"controller_rootdisk_delete"})
+                    sources=frozenset({"controller_rootdisk_delete"}),
+                    given_up=CREATION_SOURCES if pass_number % 12 == 0 else frozenset(),
                 )
             except Exception:
                 log.exception("Workspace cleanup permit reconciliation failed")
@@ -2947,6 +3153,12 @@ class VMController:
             result["ssh_host_key_fingerprint"] = ssh_host_key_fingerprint
         if rootdisk_pvc_uid is not None:
             result["rootdisk_pvc_uid"] = rootdisk_pvc_uid
+        if workspace_storage is None:
+            result.update(
+                await self._rootdisk_made_by(
+                    _rootdisk_name(job_id), rootdisk_pvc_uid, admitted_vm
+                )
+            )
         if workspace_storage is not None:
             result["workspace_storage"] = {
                 **workspace_storage,
@@ -3242,16 +3454,23 @@ class VMController:
             and parent_cleanup["intent"].get("source") == "job_terminal_vm_release"
             and not ready_proof
         ):
+            allowed_runtime = None
+            if not vm_already_absent:
+                # Its own machine still uses the disk, and goes with this VM. A
+                # disk that would go too has an owner, which is refused below.
+                allowed_runtime = {
+                    "vm_name": vm_name,
+                    "vm_uid": admitted_vm_uid,
+                    **await self._machine_of(vm_name),
+                }
             await self._qualify_cancel_retained_rootdisk(
                 job_id,
                 expected_rootdisk_pvc_uid,
-                allowed_runtime=(
-                    {"vm_name": vm_name, "vm_uid": admitted_vm_uid}
-                    if not vm_already_absent
-                    else None
-                ),
+                allowed_runtime=allowed_runtime,
             )
 
+        if generation is not None and not vm_already_absent:
+            await self._watch_guest_stop(vm_name, generation)
         try:
             if vm_already_absent:
                 raise ApiException(status=404)
@@ -3393,8 +3612,17 @@ class VMController:
         exact_absence: bool = False,
         workspace_storage: dict | None = None,
         retained_ready_stop_candidate: Mapping[str, object] | None = None,
+        launcher_node: Mapping[str, object] | None = None,
     ) -> dict:
-        """Query KubeVirt for a VM's current status."""
+        """Query KubeVirt for a VM's current status.
+
+        Every answer about a VM with a machine names the node of its launcher,
+        because nothing names it any more once the machine is gone.
+        ``exact_absence`` also says whether the machine is gone and whether the
+        disk outlives the VM. A caller that needs the machine stopped sends the
+        ``launcher_node`` back, to learn for how long that node has been in
+        contact since, or that the cluster does not have it any more.
+        """
         from kubernetes.client.exceptions import ApiException
 
         vm_name = f"agent-vm-{job_id}"
@@ -3463,9 +3691,9 @@ class VMController:
             # exact-absence probe must not promote a VM 404 to compute-stop
             # evidence while either same-name runtime object remains.
             vmi_absent = False
-            launcher_absent = False
+            machine = {}
             try:
-                await asyncio.to_thread(
+                vmi = await asyncio.to_thread(
                     self.k8s_client.get_namespaced_custom_object,
                     group=KUBEVIRT_GROUP,
                     version=KUBEVIRT_VERSION,
@@ -3473,20 +3701,15 @@ class VMController:
                     plural=KUBEVIRT_VMI_PLURAL,
                     name=vm_name,
                 )
+                machine = {
+                    "vmi_uid": _safe_uid(_metadata_value(vmi, "uid")),
+                    "vmi_created_at": _created_at(vmi),
+                }
             except ApiException as vmi_error:
                 if vmi_error.status == 404:
                     vmi_absent = True
-            if self.core_api is not None:
-                try:
-                    pods = await asyncio.to_thread(
-                        self.core_api.list_namespaced_pod,
-                        namespace=VM_NAMESPACE,
-                        label_selector=f"vm.kubevirt.io/name={vm_name}",
-                    )
-                    items = getattr(pods, "items", None)
-                    launcher_absent = isinstance(items, list) and not items
-                except Exception:
-                    launcher_absent = False
+            launcher = await self._launcher(vm_name)
+            launcher_absent = launcher.pop("launcher_absent", False)
             retained_rootdisk = None
             if (
                 workspace_storage is None
@@ -3506,11 +3729,22 @@ class VMController:
             return {
                 "job_id": job_id,
                 "status": "not_found",
+                "namespace": VM_NAMESPACE,
                 "provision_generation": _provision_generation(provision_generation),
                 "rootdisk_identity_known": rootdisk_known,
                 "vmi_absent": vmi_absent,
                 "launcher_absent": launcher_absent,
                 "runtime_absence_known": vmi_absent and launcher_absent,
+                "guest_stop": self._guest_stops().outcome(
+                    name=vm_name, generation=provision_generation
+                ),
+                **{k: v for k, v in machine.items() if v is not None},
+                **launcher,
+                **(
+                    await self._node_contact(launcher_node)
+                    if launcher_node is not None
+                    else {}
+                ),
                 **(
                     {"retained_rootdisk": retained_rootdisk}
                     if retained_rootdisk is not None
@@ -3521,6 +3755,12 @@ class VMController:
                 **(
                     {"rootdisk_pvc_uid": rootdisk_uid}
                     if rootdisk_uid is not None
+                    else {}
+                ),
+                **await self._rootdisk_made_by(rootdisk, rootdisk_uid),
+                **(
+                    await self._rootdisk_stranger(rootdisk)
+                    if rootdisk_uid is None
                     else {}
                 ),
             }
@@ -3574,6 +3814,8 @@ class VMController:
             vmi_uid = _safe_uid(_metadata_value(vmi, "uid"))
             if vmi_uid is not None:
                 result["vmi_uid"] = vmi_uid
+            if (made := _created_at(vmi)) is not None:
+                result["vmi_created_at"] = made
             vmi_status = vmi.get("status", {})
             result["vmi_phase"] = vmi_status.get("phase")
             interfaces = vmi_status.get("interfaces") or []
@@ -3593,14 +3835,30 @@ class VMController:
                     active_pod_uid = getattr(items[0].metadata, "uid", None)
             result["pod_ip"] = pod_ip
             result["active_pod_uid"] = active_pod_uid
-        # Authenticated teardown callers may skip guest SSH only when this VM
-        # generation has never created a VMI and none exists now.  KubeVirt's
-        # durable `status.created` bit prevents a stopped/restarting guest from
-        # being misclassified as never credential-capable.
+        # Whether a guest can hold credentials now. This says nothing about the
+        # past: KubeVirt sets `status.created` to "a VMI exists" at every sync,
+        # so a VM that lost its machine looks like one that never had any.
+        # `ran_before` below tells them apart.
         result["credential_runtime_started"] = bool(
             status.get("created") is True or vmi_observed
         )
+        if vmi_observed or exact_absence:
+            launcher = await self._launcher(vm_name, warn=exact_absence)
+            launcher_absent = launcher.pop("launcher_absent", False)
+            if (
+                vmi_observed
+                and launcher_absent
+                and result["vmi_phase"] in {None, "", "Pending"}
+            ):
+                # KubeVirt has not made the launcher Pod of this machine yet: it
+                # leaves these phases when the Pod exists, and never goes back.
+                launcher["launcher_unscheduled"] = True
+            result.update(launcher)
         if exact_absence:
+            result["vmi_absent"] = not vmi_observed
+            result["launcher_absent"] = launcher_absent
+            if launcher_node is not None:
+                result.update(await self._node_contact(launcher_node))
             rootdisk_known, rootdisk_pvc_uid = await self._rootdisk_pvc_probe(
                 rootdisk,
                 owner_id=rootdisk_owner,
@@ -3608,6 +3866,21 @@ class VMController:
                 wait=False,
             )
             result["rootdisk_identity_known"] = rootdisk_known
+            result.update(await self._rootdisk_made_by(rootdisk, rootdisk_pvc_uid, vm))
+            # KubeVirt leaves this empty until the first VMI and keeps it from
+            # then on (1.8.4, watch/vm/vm.go, updateStatus).
+            result["ran_before"] = bool(status.get("runStrategy"))
+            spec = vm.get("spec")
+            result["rootdisk_outlives_vm"] = await self._rootdisk_outlives_vm(
+                spec, vm_uid, rootdisk
+            )
+            # Without a machine: what the VM would give one.
+            machine = vmi if vmi_observed else _object_value(spec, "template", {})
+            grace = _object_value(
+                _object_value(machine, "spec", {}), "terminationGracePeriodSeconds"
+            )
+            if type(grace) is int and grace > 0:
+                result["shutdown_grace_s"] = grace
         else:
             # Preserve the ordinary status response/call shape.  Only the
             # explicit teardown probe may publish an authenticated absence bit.
@@ -3617,6 +3890,11 @@ class VMController:
                 owner_kind=None,
                 wait=False,
             )
+            if workspace_storage is None:
+                # Nobody can say it any more once a VM that owns its disk is gone.
+                result.update(
+                    await self._rootdisk_made_by(rootdisk, rootdisk_pvc_uid, vm)
+                )
         if rootdisk_pvc_uid is not None:
             result["rootdisk_pvc_uid"] = rootdisk_pvc_uid
         if not exact_absence:
@@ -3705,6 +3983,183 @@ class VMController:
             ):
                 result["retention_preflight"] = proof
         return result
+
+    async def _launcher(self, vm_name: str, *, warn: bool = True) -> dict:
+        """What the launcher Pods of this VM say. Empty when that is unclear.
+
+        ``launcher_absent``: there is none. ``launcher_unscheduled``: none has a
+        node, so nothing of this VM runs. ``launcher_node``: the one node that
+        has them, also of a launcher whose guest does not run (yet).
+        ``launcher_vmi_uid`` and ``launcher_created_at``: the one machine they
+        belong to, and when the newest was made.
+        """
+        found = {}
+        if self.core_api is None:
+            return {}
+        try:
+            pods = await asyncio.to_thread(
+                self.core_api.list_namespaced_pod,
+                namespace=VM_NAMESPACE,
+                label_selector=f"vm.kubevirt.io/name={vm_name}",
+            )
+            if not isinstance(pods.items, list):
+                return {}
+            if not pods.items:
+                return {"launcher_absent": True}
+            machines = {
+                _safe_uid(_object_value(reference, "uid"))
+                if _object_value(reference, "kind") == "VirtualMachineInstance"
+                else None
+                for pod in pods.items
+                for reference in _owner_references(pod) or [None]
+            }
+            if len(machines) == 1 and None not in machines:
+                found["launcher_vmi_uid"] = machines.pop()
+            made = [_created_at(pod) for pod in pods.items]
+            if None not in made:
+                found["launcher_created_at"] = max(made)
+            names = {
+                _object_value(_object_value(pod, "spec", {}), "node_name") or None
+                for pod in pods.items
+            }
+            if names == {None}:
+                return {**found, "launcher_unscheduled": True}
+            name = _safe_uid(names.pop()) if len(names) == 1 else None
+            if name is None:
+                return found
+            node = await asyncio.to_thread(self.core_api.read_node, name=name)
+        except Exception as exc:
+            log.log(
+                logging.WARNING if warn else logging.DEBUG,
+                "The node of %s could not be read: %s",
+                vm_name,
+                exc,
+            )
+            return found
+        uid = _safe_uid(_metadata_value(node, "uid"))
+        if uid is not None:
+            found["launcher_node"] = {"name": name, "uid": uid}
+        return found
+
+    async def _read_vmi(self, vm_name: str) -> Mapping | None:
+        """This VM's machine, or None when there is none."""
+        from kubernetes.client.exceptions import ApiException
+
+        try:
+            return await asyncio.to_thread(
+                self.k8s_client.get_namespaced_custom_object,
+                group=KUBEVIRT_GROUP,
+                version=KUBEVIRT_VERSION,
+                namespace=VM_NAMESPACE,
+                plural=KUBEVIRT_VMI_PLURAL,
+                name=vm_name,
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            return None
+
+    def _guest_stops(self) -> GuestStopObserver:
+        if self._guest_stop_observer is None:
+            self._guest_stop_observer = GuestStopObserver(self._read_vmi)
+        return self._guest_stop_observer
+
+    async def _watch_guest_stop(self, vm_name: str, generation: str) -> None:
+        """Note from now on how this VM's guest ends. No delete fails with it."""
+        try:
+            vmi = await self._read_vmi(vm_name)
+            vmi_uid = None if vmi is None else _safe_uid(_metadata_value(vmi, "uid"))
+            if vmi_uid is None:
+                return
+            grace = _object_value(
+                _object_value(vmi, "spec", {}), "terminationGracePeriodSeconds"
+            )
+            self._guest_stops().watch(
+                name=vm_name,
+                generation=generation,
+                vmi_uid=vmi_uid,
+                # What KubeVirt gives a machine that does not say it.
+                grace_s=grace if type(grace) is int and grace > 0 else 30,
+            )
+        except Exception as exc:
+            log.debug("How %s stops is not recorded: %s", vm_name, exc)
+
+    async def _machine_of(self, vm_name: str) -> dict:
+        """The UIDs of this VM's machine and of its one launcher Pod, if any."""
+        vmi = await self._read_vmi(vm_name)
+        if vmi is None:
+            return {}
+        pods = await asyncio.to_thread(
+            self.core_api.list_namespaced_pod,
+            namespace=VM_NAMESPACE,
+            label_selector=f"vm.kubevirt.io/name={vm_name}",
+        )
+        machine = {"vmi_uid": _safe_uid(_metadata_value(vmi, "uid"))}
+        launchers = _object_value(pods, "items") or []
+        if len(launchers) == 1:
+            machine |= {
+                "launcher_name": _metadata_value(launchers[0], "name"),
+                "launcher_uid": _safe_uid(_metadata_value(launchers[0], "uid")),
+            }
+        return machine
+
+    async def _node_contact(self, launcher_node: Mapping[str, object]) -> dict:
+        """What the cluster says about exactly this node. Empty when unclear.
+
+        ``launcher_node_ready_for_s``: seconds that it has been Ready without a
+        break, at least 1, and 0 only when it is not Ready. The start is written
+        with the node's own clock, so a node whose clock is late seems Ready for
+        longer than it is.
+        ``launcher_node_removed``: the cluster has no such node, or another one
+        of that name. Only its answer says so, never a failed read.
+        """
+        from kubernetes.client.exceptions import ApiException
+
+        if self.core_api is None or not isinstance(launcher_node, Mapping):
+            return {}
+        name = _safe_uid(launcher_node.get("name"))
+        uid = _safe_uid(launcher_node.get("uid"))
+        if name is None or uid is None:
+            return {}
+        try:
+            node = await asyncio.to_thread(self.core_api.read_node, name=name)
+            found = _safe_uid(_metadata_value(node, "uid"))
+            if found is None:
+                return {}
+            if found != uid:
+                return {"launcher_node_removed": True}
+            conditions = _object_value(_object_value(node, "status", {}), "conditions")
+            ready_for_s = 0
+            for condition in conditions or []:
+                if (
+                    _object_value(condition, "type") != "Ready"
+                    or _object_value(condition, "status") != "True"
+                ):
+                    continue
+                since = _object_value(
+                    condition, "last_transition_time"
+                ) or _object_value(condition, "lastTransitionTime")
+                if isinstance(since, str):
+                    since = datetime.fromisoformat(since.replace("Z", "+00:00"))
+                seconds = (datetime.now(timezone.utc) - since).total_seconds()
+                ready_for_s = max(1, int(seconds))
+            return {"launcher_node_ready_for_s": ready_for_s}
+        except ApiException as exc:
+            if exc.status == 404:
+                return {"launcher_node_removed": True}
+            if exc.status == 403:
+                log.warning(
+                    "Node %s could not be read: the VM controller lacks the "
+                    'permission "get" on "nodes" (ClusterRole ...-node-observer), so '
+                    "it cannot be proven that a VM on that node has stopped: %s",
+                    name,
+                    exc,
+                )
+                return {}
+            log.warning("Node %s could not be read: %s", name, exc)
+        except Exception as exc:
+            log.warning("Node %s could not be read: %s", name, exc)
+        return {}
 
     async def _provisioning_status_evidence(
         self,
@@ -3899,18 +4354,22 @@ class VMController:
                 plural=KUBEVIRT_VMI_PLURAL,
                 name=vm_name,
             )
-        except ApiException as exc:
-            if exc.status == 404:
+            if vmi is None:
                 return base
-            raise
-        current_vmi_uid = _safe_uid(_metadata_value(vmi, "uid"))
-        if current_vmi_uid is None or not _owned_by(
-            vmi, kind="VirtualMachine", uid=vm_uid
-        ):
-            return base
-        vmi_spec = _object_value(vmi, "spec", {})
-        if _storage_volume_name(vmi_spec, rootdisk_name) is None:
-            return base
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            vmi = None
+        current_vmi_uid = old_vmi_uid
+        if vmi is not None:
+            current_vmi_uid = _safe_uid(_metadata_value(vmi, "uid"))
+            if current_vmi_uid is None or not _owned_by(
+                vmi, kind="VirtualMachine", uid=vm_uid
+            ):
+                return base
+            vmi_spec = _object_value(vmi, "spec", {})
+            if _storage_volume_name(vmi_spec, rootdisk_name) is None:
+                return base
         vmi_status = _object_value(vmi, "status", {})
         migration_state = _object_value(vmi_status, "migrationState")
         if migration_state is None:
@@ -3927,6 +4386,10 @@ class VMController:
         pods = _object_value(pod_response, "items")
         if not isinstance(pods, list):
             return base
+        if not pods and not migration_ambiguous:
+            # Workspace identity is verified; absent runtime is not conflicting
+            # identity or proof that the previous execution stopped.
+            return {**base, "ambiguous": False}
         launchers = [
             pod
             for pod in pods
@@ -3943,7 +4406,7 @@ class VMController:
             }
         launcher = launchers[0]
         launcher_uid = _safe_uid(_metadata_value(launcher, "uid"))
-        if launcher_uid is None:
+        if launcher_uid is None or (vmi is None and launcher_uid != old_launcher_uid):
             return base
         pod_status = _object_value(launcher, "status", {})
         pod_spec = _object_value(launcher, "spec", {})
@@ -3952,6 +4415,10 @@ class VMController:
             pod_spec, launcher_volume
         ):
             return base
+        if vmi is None:
+            # Even a terminal captured launcher cannot mint stop evidence without
+            # the VMI ownership chain. Keep the runtime and successor unknown.
+            return {**base, "ambiguous": False}
         status_reason = _object_value(pod_status, "reason")
         status_message = str(_object_value(pod_status, "message") or "")
         if status_reason in {"NodeLost", "ContainerStatusUnknown"} or (
@@ -5128,6 +5595,50 @@ class VMController:
         )
         return uid
 
+    async def _rootdisk_outlives_vm(
+        self, spec: object, vm_uid: str | None, name: str
+    ) -> bool | None:
+        """Whether this disk stays when its VM is deleted. None: not known now.
+
+        A disk from the VM's own template goes with it, also by a delete that
+        asks to keep it. So does one that names the VM as its owner, and one
+        whose own delete only waits for the VM. A read that fails is neither:
+        the next one may say that the disk stays.
+        """
+        from kubernetes.client.exceptions import ApiException
+
+        if vm_uid is None or not isinstance(spec, Mapping):
+            return None
+        if spec.get("dataVolumeTemplates"):
+            return False
+        try:
+            volume = await self._get_dv(name)
+            try:
+                claim = await asyncio.to_thread(
+                    self.core_api.read_namespaced_persistent_volume_claim,
+                    name=name,
+                    namespace=VM_NAMESPACE,
+                )
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+                claim = None
+            return not any(
+                _metadata_value(disk, "deletionTimestamp") is not None
+                or _metadata_value(disk, "deletion_timestamp") is not None
+                or any(
+                    _object_value(owner, "uid") == vm_uid
+                    for owner in _owner_references(disk)
+                )
+                for disk in (volume, claim)
+                if disk is not None
+            )
+        except Exception as exc:
+            log.warning(
+                "It is not known whether disk %s outlives its VM: %s", name, exc
+            )
+            return None
+
     async def _rootdisk_pvc_probe(
         self,
         name: str,
@@ -5250,6 +5761,102 @@ class VMController:
             if e.status == 404:
                 return None
             raise
+
+    def _name_foreign_claim(self, name: str, claim: object, volume: object) -> None:
+        """Say once why a disk is not taken for the one of its creation."""
+        uid = _metadata_value(claim, "uid")
+        if self._foreign_claims is None:
+            self._foreign_claims = set()
+        if uid in self._foreign_claims:
+            return
+        self._foreign_claims.add(uid)
+        marks = _metadata_value(claim, "annotations")
+        log.warning(
+            "Claim %s (UID %s) was not made for its DataVolume (UID %s): it names %s. "
+            "Its files may be older than this creation, so it is not deleted as a "
+            "leftover of it",
+            name,
+            uid,
+            _metadata_value(volume, "uid"),
+            (marks.get(_CLAIM_MADE_FOR) if isinstance(marks, Mapping) else None)
+            or "none",
+        )
+
+    async def _rootdisk_made_by(
+        self, name: str, pvc_uid: str | None, vm: Mapping[str, object] | None = None
+    ) -> dict[str, str | bool]:
+        """Which creation made this disk, for whoever may delete it only then.
+
+        ``rootdisk_maker_known`` False: it or its DataVolume cannot be read now.
+        ``unmarked`` without a time when the claim, and so the files on it, was not
+        made for this DataVolume, or has none.
+        ``rootdisk_going``: Kubernetes deletes it already, or is about to because its
+        DataVolume is gone.
+        KubeVirt makes a disk from the template of ``vm`` without our mark. It is
+        of the creation of that VM, unless KubeVirt found it and took it over.
+        """
+        unknown = {"rootdisk_maker_known": False}
+        if pvc_uid is None:
+            return {}
+        try:
+            volume = await self._get_dv(name)
+            claim = await self._cleanup_carrier_pvc(name)
+        except Exception as exc:
+            log.warning("It is not known who made disk %s: %s", name, exc)
+            return unknown
+        if claim is None or _metadata_value(claim, "uid") != pvc_uid:
+            return unknown
+        said = {"rootdisk_maker_known": True}
+        if _is_going(claim) or volume is not None and _is_going(volume):
+            said["rootdisk_going"] = True
+        if volume is None:
+            # One that names an owner goes after that. Else somebody put it there.
+            owners = _owner_references(claim)
+            if owners and all(
+                _object_value(owner, "kind") == "DataVolume"
+                and _object_value(owner, "name") == name
+                for owner in owners
+            ):
+                said["rootdisk_going"] = True
+            mine = said.get("rootdisk_going") or owners
+            return said if mine else {**said, "rootdisk_made_by": "unmarked"}
+        if not _claim_made_for(claim, volume):
+            self._name_foreign_claim(name, claim, volume)
+            return {**said, "rootdisk_made_by": "unmarked"}
+        metadata = volume.get("metadata") or {}
+        made_by = (metadata.get("annotations") or {}).get(
+            _PROVISION_GENERATION_ANNOTATION
+        )
+        made_at = _created_at(volume)
+        maker = (metadata.get("labels") or {}).get(_VOLUME_MADE_BY)
+        if not made_by and maker and maker == _metadata_value(vm, "uid"):
+            made_by = _admitted_provision_generation(vm)
+        return {
+            **said,
+            "rootdisk_made_by": made_by or "unmarked",
+            **({"rootdisk_made_at": made_at} if made_at is not None else {}),
+        }
+
+    async def _rootdisk_stranger(self, name: str) -> dict[str, dict[str, object]]:
+        """What has the name of this disk without being the disk of its owner.
+
+        A claim with the label of somebody else, or a DataVolume without a claim.
+        Empty when there is nothing, when it is going, or when it cannot be read.
+        """
+        try:
+            claim = await self._cleanup_carrier_pvc(name)
+            volume = await self._get_dv(name)
+        except Exception as exc:
+            log.warning("It is not known what has the name of disk %s: %s", name, exc)
+            return {}
+        for kind, item in (
+            ("PersistentVolumeClaim", claim),
+            ("DataVolume", volume),
+        ):
+            if item is not None and not _is_going(item):
+                uid = _metadata_value(item, "uid")
+                return {"rootdisk_stranger": {"kind": kind, "name": name, "uid": uid}}
+        return {}
 
     async def _exact_rootdisk_identity(
         self,
@@ -5587,6 +6194,14 @@ class VMController:
         pvc = await self._cleanup_carrier_pvc(name)
         if pvc is not None:
             self._validate_cleanup_carrier_pvc(pvc, carrier)
+            if (
+                require_failed_dv
+                and dv is not None
+                and not _metadata_value(dv, "deletionTimestamp")
+                and _rootdisk_was_used(pvc, dv)
+            ):
+                # An older version asked for it. A delete that began goes on.
+                raise RootdiskUnusable
 
         if dv is not None:
             if before_delete is not None:
@@ -5643,6 +6258,9 @@ class VMController:
                 await CreationDisposer(self).run(resumed["creation_disposition"])
                 return False
             if resumed.get("allowed") is not True:
+                if resumed.get("completed_outcome") == RESERVATION_ABANDONED:
+                    await self._delete_workspace_cleanup_carrier(carrier)
+                    return True
                 if resumed.get("completed_outcome") == carrier["outcome"]:
                     if carrier["source"] == "controller_failed_dv_recreate":
                         # Completion proves a VM was admitted, but the successor
@@ -5694,11 +6312,49 @@ class VMController:
                 )
             return False
 
-    async def _reconcile_workspace_cleanup_carriers(
-        self, *, sources: frozenset[str] | None = None
+    async def _drop_if_given_up(
+        self, carrier: Mapping[str, object], *, or_done: bool = False
     ) -> None:
-        for carrier in await self._list_workspace_cleanup_carriers(sources=sources):
+        """Drop the note of a reservation whose creation is proven to have failed.
+
+        ``or_done``: also of one that worked, and of one that the database does not
+        have (it was restored) once its old disk is gone. Nobody could finish that.
+        """
+        over = {RESERVATION_ABANDONED, *([carrier["outcome"]] if or_done else [])}
+        resumed = await self._resume_workspace_cleanup_reservation(carrier)
+        if resumed.get("completed_outcome") in over or (
+            or_done
+            and resumed.get("reason") == RESERVATION_UNKNOWN
+            and await self._old_disk_is_gone(carrier)
+        ):
+            await self._delete_workspace_cleanup_carrier(carrier)
+
+    async def _old_disk_is_gone(self, carrier: Mapping[str, object]) -> bool:
+        name = str(carrier["name"])
+        dv, pvc = await self._get_dv(name), await self._cleanup_carrier_pvc(name)
+        return (
+            _safe_uid(_metadata_value(dv, "uid")) != carrier["old_dv_uid"]
+            and _safe_uid(_metadata_value(pvc, "uid")) != carrier["old_pvc_uid"]
+        )
+
+    async def _reconcile_workspace_cleanup_carriers(
+        self,
+        *,
+        sources: frozenset[str] | None = None,
+        given_up: frozenset[str] = frozenset(),
+    ) -> None:
+        """``given_up``: of these too, but only the note of one that was given up."""
+        for carrier in await self._list_workspace_cleanup_carriers(
+            sources=sources and sources | given_up
+        ):
             try:
+                if carrier["source"] in given_up:
+                    owner_id = str(carrier["owner_id"])
+                    # Not while a creation works with it.
+                    if not self._lifecycle_lock_for(owner_id).locked():
+                        async with self._workspace_lifecycle(owner_id):
+                            await self._drop_if_given_up(carrier)
+                    continue
                 await self._reconcile_workspace_cleanup_carrier(carrier)
             except Exception as exc:
                 log.warning(
@@ -6146,7 +6802,7 @@ class VMController:
         ) -> tuple[dict, str, str, dict[str, object]]:
             (
                 exact_dv,
-                _pvc,
+                exact_pvc,
                 exact_dv_uid,
                 exact_pvc_uid,
             ) = await self._exact_rootdisk_identity(
@@ -6163,18 +6819,23 @@ class VMController:
             )
             if self._pvc_is_recovery_pinned(pins, exact_pvc_uid):
                 raise RuntimeError("rootdisk is pinned for workspace recovery")
-            annotations = (exact_dv.get("metadata") or {}).get("annotations") or {}
-            if isinstance(annotations, Mapping) and any(
-                annotations.get(key)
-                for key in (
-                    _CLEANUP_ANNOTATIONS["admission_id"],
-                    "srw.io/cleanup-carrier-uid",
-                    _CLEANUP_ANNOTATIONS["nonce"],
-                )
+            # A disk that replaced a failed import names the note of that for
+            # good. The note goes once it is over. One that was lost before is
+            # still open in the database, which then refuses the reservation.
+            if reason := (
+                _rootdisk_was_used(exact_pvc, exact_dv)
+                if source == "controller_failed_dv_recreate"
+                else _rootdisk_is_lost(exact_pvc)
             ):
-                raise RuntimeError(
-                    "rootdisk carries cleanup metadata without an exact carrier"
+                log.error(
+                    "rootdisk %s (PVC %s) can't be used and is not replaced: "
+                    "the DataVolume is %s, and %s",
+                    log_name,
+                    exact_pvc_uid,
+                    (exact_dv.get("status") or {}).get("phase"),
+                    reason,
                 )
+                raise RootdiskUnusable
             reservation = await self._acquire_workspace_cleanup_reservation(
                 source=source,
                 owner_kind=owner_kind,
@@ -6190,13 +6851,17 @@ class VMController:
         # Settle an interrupted deletion before any same-name successor exists,
         # even when periodic rootdisk garbage collection is disabled.
         for carrier in await self._list_workspace_cleanup_carriers():
-            if (
-                carrier["owner_kind"] == owner_kind
-                and carrier["owner_id"] == job_id
-                and carrier["source"] == "controller_rootdisk_delete"
-            ):
+            if carrier["owner_kind"] != owner_kind or carrier["owner_id"] != job_id:
+                continue
+            if carrier["source"] == "controller_rootdisk_delete":
                 if not await self._reconcile_workspace_cleanup_carrier(carrier):
                     raise RuntimeError("rootdisk deletion is still reconciling")
+            elif (
+                carrier["source"] in CREATION_SOURCES
+                and carrier["provision_generation"] != provision_generation
+            ):
+                # Of an earlier creation, so nobody asks for it again.
+                await self._drop_if_given_up(carrier, or_done=True)
         dv = await self._get_dv(name)
         phase = ((dv or {}).get("status") or {}).get("phase", "")
         dv_annotations = ((dv or {}).get("metadata") or {}).get("annotations") or {}
@@ -6445,6 +7110,12 @@ class VMController:
             # WaitForFirstConsumer so it binds on the VM's node.
             "spec": dvt.get("spec", {}),
         }
+        if _provision_generation(provision_generation) is not None:
+            # Stays with the disk, also under later VMs: once a creation has
+            # failed, it says whether the disk is of that creation.
+            body["metadata"]["annotations"] = {
+                _PROVISION_GENERATION_ANNOTATION: provision_generation
+            }
         replacement_reservation = manifest.get("_srwRootdiskReservation")
         if isinstance(replacement_reservation, Mapping) and replacement_reservation.get(
             "replacement"
@@ -6824,6 +7495,7 @@ class VMController:
                 "job_id": job_id,
                 "status": "failed",
                 "error": str(e),
+                **_error_code(e),
             }
             if request_generation is not None:
                 error_result["provision_generation"] = request_generation
@@ -6917,6 +7589,11 @@ class VMController:
                         ]
                     }
                     if "retained_ready_stop_candidate" in data
+                    else {}
+                ),
+                **(
+                    {"launcher_node": data["launcher_node"]}
+                    if data.get("launcher_node") is not None
                     else {}
                 ),
                 **(
@@ -7348,6 +8025,7 @@ class VMController:
                 "job_id": payload.get("job_id", "unknown"),
                 "status": "failed",
                 "error": str(e),
+                **_error_code(e),
             }
             if request_generation is not None:
                 error_result["provision_generation"] = request_generation
@@ -7506,6 +8184,11 @@ class VMController:
                     if "retained_ready_stop_candidate" in request.query
                     else {}
                 ),
+                **(
+                    {"launcher_node": request.query["launcher_node"]}
+                    if "launcher_node" in request.query
+                    else {}
+                ),
             },
             operation="status",
         )
@@ -7527,6 +8210,11 @@ class VMController:
                         )
                     }
                     if request_payload.get("retained_ready_stop_candidate") is not None
+                    else {}
+                ),
+                **(
+                    {"launcher_node": json.loads(request_payload["launcher_node"])}
+                    if request_payload.get("launcher_node") is not None
                     else {}
                 ),
                 **(

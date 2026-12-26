@@ -15,6 +15,11 @@ _WAIT_KIND_BY_STATUS = {
     "pending_review": "human_review",
     "waiting_for_reply": "human_message",
 }
+_ENDED_STATUSES = frozenset({"completed", "failed", "cancelled"})
+# An unfinished job in one of these may be without a worker for a while.
+_IDLE_STATUSES = frozenset(
+    {"paused", "pending_review", "reviewing", "waiting_for_reply"}
+)
 
 
 def container_job_wait_kind(
@@ -30,6 +35,29 @@ def container_job_wait_kind(
     if status == "paused":
         return "human_pause" if public_pause_hold_current(context) else None
     return _WAIT_KIND_BY_STATUS.get(status)
+
+
+def automatic_cleanup_refuses(
+    *, status: str, assigned_agent_id: object, freeze_data: object, context: dict
+) -> bool:
+    """Whether no automatic cleanup may take the workspace of this job: it
+    works, or it is picked up again without a person.
+
+    The database's admission asks this for a cleanup that wants an idle owner,
+    and the lifecycle tick asks it before it claims the job. True for an
+    unfinished job with an assigned agent, for one that neither waits nor
+    ended, and for a ``paused`` one that nothing holds: neither its freeze nor
+    :func:`public_pause_hold_current`. The dispatcher takes such a job next.
+    """
+    if status in _ENDED_STATUSES:
+        return False
+    if status not in _IDLE_STATUSES or assigned_agent_id is not None:
+        return True
+    return (
+        status == "paused"
+        and freeze_data is None
+        and not public_pause_hold_current(context)
+    )
 
 
 def _uuid_text(value: object) -> str | None:
@@ -76,4 +104,8 @@ def container_job_runtime_identity(
     return RuntimeIdentity("job", owner_id, "kubernetes", generation, pod_uid)
 
 
-__all__ = ["container_job_runtime_identity", "container_job_wait_kind"]
+__all__ = [
+    "automatic_cleanup_refuses",
+    "container_job_runtime_identity",
+    "container_job_wait_kind",
+]

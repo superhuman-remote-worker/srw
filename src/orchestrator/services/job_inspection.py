@@ -13,8 +13,9 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from orchestrator.services.job_projection import shown_error
 from orchestrator.services.subagent_projection import subagent_thread_payload
-from shared.operator_pause_hold import explicit_resume_hold_source
+from shared.operator_pause_hold import job_hold
 
 
 ME_ACTIVE_JOB_STATUSES = {"created", "processing", "paused", "pending_review"}
@@ -76,6 +77,7 @@ async def get_job_progress(
     from orchestrator.services.job_liveness import (
         compute_job_elapsed_seconds,
         compute_job_liveness,
+        names_parked_completion,
     )
     from orchestrator.services.job_projection import workspace_recovery_projection
     from orchestrator.services.session_state_snapshot import task_item
@@ -104,10 +106,14 @@ async def get_job_progress(
                 task_item(row)
                 for row in await dependencies.store.list_job_tasks(job_id)
             ],
-            # A paused job is resumed by the dispatcher unless it is held.
-            # Null: not held. Otherwise the job waits for an explicit resume,
-            # and the value says who or what set the hold.
-            "held_by": explicit_resume_hold_source(authorized_job.get("context")),
+            # A paused job is resumed by the dispatcher unless it is held, or
+            # a job above it is stopped.
+            **job_hold(
+                authorized_job.get("context"),
+                status=authorized_job.get("status"),
+                stopped_ancestor_id=authorized_job.get("_stopped_ancestor_id"),
+                completion_report_parked=names_parked_completion(liveness["reasons"]),
+            ),
         }
     except HTTPException:
         raise
@@ -119,6 +125,8 @@ async def get_job_subjobs(
     *, job_id: str, dependencies: JobInspectionDependencies
 ) -> dict[str, Any]:
     """Run the existing read after its transport authorization has completed."""
+    from orchestrator.services.job_projection import shown_error
+
     try:
         rows = await dependencies.store.get_job_subjob_roster(job_id)
     except Exception as e:
@@ -143,7 +151,7 @@ async def get_job_subjobs(
                 # value the list's own child rows badge themselves with.
                 "config_name": row["config_name"],
                 "origin": row["origin"],
-                "error_message": row["error_message"],
+                "error_message": shown_error(row["error_message"]),
                 "created_at": row["created_at"],
                 "completed_at": row["completed_at"],
                 "updated_at": row["updated_at"],
@@ -151,6 +159,13 @@ async def get_job_subjobs(
             for row in rows
         ],
     }
+
+
+def _shown_subagent(row: dict[str, Any]) -> dict[str, Any]:
+    """A spawn as people see it. Not in the shared projection: the agent reads
+    that one too, and settles a child again with the very text of the row."""
+    payload = subagent_thread_payload(row)
+    return {**payload, "error": shown_error(payload["error"])}
 
 
 async def get_job_subagents(
@@ -165,7 +180,7 @@ async def get_job_subagents(
     return {
         "job_id": job_id,
         "count": len(rows),
-        "subagents": [subagent_thread_payload(row) for row in rows],
+        "subagents": [_shown_subagent(row) for row in rows],
     }
 
 
@@ -185,7 +200,7 @@ async def get_session_subagents(
     return {
         "parent_thread_id": thread_id,
         "count": len(rows),
-        "subagents": [subagent_thread_payload(row) for row in rows],
+        "subagents": [_shown_subagent(row) for row in rows],
     }
 
 

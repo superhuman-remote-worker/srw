@@ -90,6 +90,12 @@ class PhysicalStop:
         self.stopped = False
         self.purged = None
 
+    async def vm_takes_its_disk(self, _owner, _identity):
+        return False
+
+    async def rootdisk_went_with_vm(self, _kind, _owner):
+        return False
+
     async def release_vm_captured(self, owner, identity, **kwargs):
         assert owner == str(self.case["thread_id"])
         assert identity.vm_uid == self.case["vm_uid"]
@@ -551,6 +557,42 @@ async def test_lost_attestation_completed_permit_and_concurrent_replay_release_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ready", [True, False])
+async def test_an_end_that_another_pass_finishes_first_is_finished(
+    db, monkeypatch, ready
+):
+    """The other one releases the charge while this one waits for the controller."""
+    case = await retiring(db, monkeypatch, ready=ready)
+    physical = PhysicalStop(db, case)
+    answers = physical.attest_vm_cleanup_stop
+    asked = []
+
+    async def ends():
+        await operations(db, physical).cleanup_pinned_thread_retirement(
+            case["retirement"], cleanup_agent_pod=False
+        )
+        return await db.fetchval(
+            "SELECT state FROM vm_resource_reservations WHERE id=$1",
+            UUID(case["admitted"]["reservation_id"]),
+        )
+
+    async def overtaken(candidate):
+        asked.append(candidate)
+        answer = await answers(candidate)
+        if len(asked) == 1:
+            assert await ends() == "released"
+        return answer
+
+    physical.attest_vm_cleanup_stop = overtaken
+    assert await ends() == "released"
+
+    assert len(asked) == 2
+    assert (
+        await db.fetchval("SELECT count(*) FROM vm_resource_thread_cleanup_stops") == 1
+    )
+
+
+@pytest.mark.asyncio
 async def test_direct_sql_cannot_release_without_stop_or_mutate_authority(
     db, monkeypatch
 ):
@@ -606,11 +648,13 @@ async def test_reconciliation_yields_and_advances_past_blocked_controller(
         await asyncio.Event().wait()
 
     physical.attest_vm_cleanup_stop = blocked
+    # The queries before the question to the controller share this second. In 0.1 s a
+    # busy machine did not get as far as the question.
     result = await asyncio.wait_for(
         operations(db, physical).reconcile_settled_vm_resources(
-            limit=1, timeout_seconds=0.1
+            limit=1, timeout_seconds=1
         ),
-        timeout=1,
+        timeout=5,
     )
     assert entered.is_set()
     assert result["results"][0]["state"] == "held"
@@ -773,11 +817,10 @@ async def test_reconciliation_deadline_also_bounds_blocked_nomination(db, monkey
         await conn.execute(
             "LOCK TABLE vm_workspace_cleanup_admissions IN ACCESS EXCLUSIVE MODE"
         )
+        # Long enough to reach the locked table, also on a busy machine.
         result = await asyncio.wait_for(
-            operations(db, physical).reconcile_settled_vm_resources(
-                timeout_seconds=0.1
-            ),
-            timeout=1,
+            operations(db, physical).reconcile_settled_vm_resources(timeout_seconds=1),
+            timeout=5,
         )
     assert result == {
         "after": None,

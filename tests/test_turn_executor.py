@@ -212,6 +212,37 @@ async def test_client_claim_bundle_parses_only_known_exact_recovery(known):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "status,detail,expected",
+    [
+        (409, {"code": "workspace_unavailable", "message": "not now"}, True),
+        (409, {"code": "model.unavailable", "message": "no route"}, False),
+        # An orchestrator that predates the code.
+        (409, "Stateless worker workspace authority unavailable", False),
+        (503, {"code": "workspace_unavailable", "message": "not now"}, False),
+    ],
+)
+async def test_client_claim_bundle_knows_that_the_workspace_was_refused(
+    status, detail, expected
+):
+    import httpx
+    from agent.api.orchestrator_client import OrchestratorClient
+
+    client = OrchestratorClient("http://test", "127.0.0.1", 8000, "worker", "default")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(status, json={"detail": detail})
+        )
+    ) as transport:
+        client._client = transport
+        with pytest.raises(ClaimBundleError) as caught:
+            await client.get_claim_bundle("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 7)
+    assert caught.value.workspace_unavailable is expected
+    # A code would start the recovery of a VM.
+    assert caught.value.code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "status,header,expected",
     [
         (425, "1", 1.0),
@@ -314,6 +345,7 @@ def make_claim(
     control_input_seq: int = 0,
     control_consumed_seq: int = 0,
     attempts: int = 1,
+    last_wait_seconds: float = 0.0,
 ) -> ClaimedUnit:
     return ClaimedUnit(
         unit_id=unit_id or uuid4(),
@@ -326,6 +358,7 @@ def make_claim(
         leased_until=datetime.now(timezone.utc),
         control_input_seq=control_input_seq,
         control_consumed_seq=control_consumed_seq,
+        last_wait_seconds=last_wait_seconds,
     )
 
 
@@ -2896,9 +2929,9 @@ class TestShutdownCancellation:
         self, harness
     ):
         # An orchestrator restarting mid-deploy answers 503: never budgeted,
-        # re-queued after 5 s x 2^(attempts-1), capped at 60 s.
+        # re-queued after twice the last wait, from 5 s up to 60 s.
         harness.bundle_error = ClaimBundleError(503, "starting")
-        claim = make_claim(token=4, attempts=4)
+        claim = make_claim(token=4, last_wait_seconds=20.0)
 
         await harness.executor._serve_claim(claim)
         await _finish(harness)

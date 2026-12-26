@@ -53,6 +53,7 @@ from orchestrator.services import (
     job_datasource_selection,
     job_dispatcher,
     job_evidence as job_evidence_operations,
+    job_result as job_result_operations,
     job_inspection as job_inspection_operations,
     job_naming,
     job_projection,
@@ -324,6 +325,7 @@ def job_artifacts_dependencies(
                 )
             ),
             evidence=job_evidence_operations,
+            results=job_result_operations,
         ),
         require_job_access=access.require_job_access,
     )
@@ -357,6 +359,11 @@ def job_reads_dependencies(
         expert_name=lambda job: job_projection.job_expert_display_name(
             job,
             bundled_name=functools.partial(bundled_job_expert_name, resources),
+        ),
+        parked_completions=(
+            (lambda ids: store.parked_completion_commands_for_jobs(ids))
+            if resources.settings.completion_commands_enabled
+            else None
         ),
     )
     reads = job_reads.JobReadDependencies(

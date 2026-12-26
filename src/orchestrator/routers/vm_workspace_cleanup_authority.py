@@ -11,6 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from orchestrator.services.job_vm_final_save import save_is_there
 from orchestrator.services.vm_lifecycle_auth import (
     AUTH_FIELD,
     configured_secret,
@@ -18,12 +19,15 @@ from orchestrator.services.vm_lifecycle_auth import (
     unsigned_payload,
     verify_payload,
 )
+from orchestrator.services.vm_rootdisk_use import was_used
 from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
+from shared.vm_disk_unusable import DISK_UNUSABLE
 
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/internal/vm-workspace-cleanup-authority")
 _store_factory: Callable[[], Any] | None = None
+_snapshot_store: Callable[[], Any] | None = None
 _SOURCES = frozenset(
     {
         "controller_failed_dv_recreate",
@@ -34,9 +38,23 @@ _SOURCES = frozenset(
 )
 
 
-def configure(*, store_factory: Callable[[], Any]) -> None:
-    global _store_factory
+def configure(
+    *,
+    store_factory: Callable[[], Any],
+    snapshot_store: Callable[[], Any] | None = None,
+) -> None:
+    global _store_factory, _snapshot_store
     _store_factory = store_factory
+    _snapshot_store = snapshot_store
+
+
+def _snapshot_store_configured() -> bool:
+    """A store that is down for now is configured. Not known: also yes, because
+    then the disk stays."""
+    if _snapshot_store is None:
+        return True
+    snapshots = _snapshot_store()
+    return bool(snapshots.is_available or snapshots.needs_reprobe)
 
 
 def _response(
@@ -114,7 +132,34 @@ async def acquire(request: Request) -> JSONResponse:
                 "source": source,
             }
         )
-        permit = await _store_factory().acquire_cleanup_permit(
+        store = _store_factory()
+        if source == "controller_failed_dv_recreate" and await was_used(
+            store.db,
+            owner_kind=owner_kind,
+            owner_id=str(owner_id),
+            pvc_uid=str(pvc_uid),
+        ):
+            return _response(
+                {"allowed": False, "reason": DISK_UNUSABLE},
+                operation=operation,
+                correlation_id=correlation_id,
+            )
+        # Without a parent nobody here decided about the disk: the controller
+        # sweeps disks that have had no VM for long.
+        swept = (
+            owner_kind == "job"
+            and source == "controller_rootdisk_delete"
+            and payload.get("parent_cleanup") is None
+        )
+        if swept and _snapshot_store is not None and _snapshot_store_configured():
+            # No clear answer of the store: 503 below, and the disk stays.
+            await save_is_there(
+                store.db,
+                _snapshot_store(),
+                job_id=str(owner_id),
+                generation=generation,
+            )
+        permit = await store.acquire_cleanup_permit(
             owner_kind=owner_kind,
             owner_id=owner_id,
             pvc_uid=pvc_uid,
@@ -131,6 +176,11 @@ async def acquire(request: Request) -> JSONResponse:
                     "expected_vm_uid": payload.get("expected_vm_uid"),
                 }
                 if payload.get("parent_cleanup") is not None
+                else {
+                    "purges_job_disk": True,
+                    "store_configured": _snapshot_store_configured(),
+                }
+                if swept
                 else {}
             ),
         )

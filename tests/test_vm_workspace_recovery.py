@@ -266,6 +266,50 @@ async def test_observation_waits_for_exact_controller_pin_ack() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("step", "reason"),
+    [
+        ("pin", "controller_retention_pin_unacknowledged"),
+        ("first look", "controller_observation_failed"),
+        ("preconditions", "recovery_precondition_read_failed"),
+        ("second look", "final_re_attestation_failed"),
+    ],
+)
+async def test_the_kept_part_of_an_error_has_no_half_credential(step, reason) -> None:
+    """The error is cut at 500 characters, here in the middle of the token."""
+    start = "x" * 476 + " https://oauth2:"
+    error = RuntimeError(f"{start}9f86d081884c7d65@git.local/r failed")
+    recovery_store = FakeStore()
+    observer = Observer([ready_observation()])
+    observe = observer.observe_workspace_recovery
+
+    async def fails(*_args):
+        raise error
+
+    async def fails_the_second_time(identity):
+        if observer.calls:
+            raise error
+        return await observe(identity)
+
+    if step == "pin":
+        recovery_store.retention_pin_command = fails
+    elif step == "preconditions":
+        recovery_store.recovery_preconditions = fails
+    else:
+        observer.observe_workspace_recovery = (
+            fails if step == "first look" else fails_the_second_time
+        )
+
+    await service(recovery_store, observer).reconcile_once(OPERATION_ID)
+
+    diagnostic = recovery_store.deferred[-1]["diagnostic"]
+    assert diagnostic["reason"] == reason
+    assert diagnostic["detail"].startswith("x" * 476)
+    assert "9f86" not in diagnostic["detail"]
+    assert len(diagnostic["detail"]) <= 500
+
+
+@pytest.mark.asyncio
 async def test_pin_response_loss_retries_before_observation() -> None:
     recovery_store = PinStore()
     observation = ready_observation()

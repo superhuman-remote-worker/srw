@@ -328,7 +328,7 @@ export class JobToolCardPanelComponent {
         this.unsavedFiles.set(false);
         const result = await this.run(this.api.resumeJob(this.entity().id, text, undefined, {
             discard,
-            refused: () => this.unsavedFiles.set(true),
+            unsaved: () => this.unsavedFiles.set(true),
         }));
         if (result === null) return;
         this.feedback.set('');

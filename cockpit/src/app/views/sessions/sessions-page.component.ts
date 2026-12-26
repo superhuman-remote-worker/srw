@@ -14,9 +14,16 @@ import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
 import {Thread} from '../../core/models/api.model';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
-import {type CloudUploads, cloudUploadsFrom, cloudUploadsPending, listCloudUploads} from '../../core/util/cloud-uploads';
+import {
+  cloudUploadsFrom,
+  cloudUploadsPending,
+  deleteUploadsQuestion,
+  filesOfDelete,
+  lostUploadsMessage,
+  officerJobsQuestion,
+} from '../../core/util/cloud-uploads';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
-import {workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
+import {vmCheckFailedMessage, waitingMessageQuestionKey, workspaceLifecycleReasonKey, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppBadgeComponent} from '../../ui/badge';
@@ -153,18 +160,27 @@ const ENDING_POLL_MAX_MS = 15_000;
               @if (thread.vm_creation; as creation) {
                 @if (creation.wait) { <app-vm-creation-wait [creation]="creation" /> }
               }
+              @if (thread.status === 'ended' && thread.vm_files_not_saved) {
+                <div class="session-workspace-creation attention" data-testid="session-vm-files-not-saved">
+                  {{ 'sessions.vmFilesNotSaved' | transloco }}
+                </div>
+              }
               @if (thread.workspace_creation; as creation) {
                 <div class="session-workspace-creation" [class.attention]="creation.state === 'attention'" role="status">
                   {{ workspaceCreationMessageKey(creation) | transloco: workspaceCreationMessageParams(creation) }}
                 </div>
               } @else if (thread.container_lifecycle; as lifecycle) {
-                <!-- Asleep is the tag above; a wake or a held release is a line. -->
+                <!-- Asleep is the tag above; a wake or a held release is a line.
+                     Without its storage nothing starts: the reason alone. -->
                 @if (lifecycle.state === 'waking' || lifecycle.state === 'release_held') {
                   <div class="session-workspace-creation" data-testid="session-container-lifecycle" role="status"
-                       [class.attention]="lifecycle.state === 'release_held'">
-                    {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
+                       [class.attention]="lifecycle.state === 'release_held' || workspaceStorageLost(lifecycle)">
+                    @if (!workspaceStorageLost(lifecycle)) {
+                      {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
+                      @if (lifecycle.reason_code) { · }
+                    }
                     @if (lifecycle.reason_code) {
-                      · {{ workspaceLifecycleReasonKey(lifecycle.reason_code) | transloco }}
+                      {{ workspaceLifecycleReasonKey(lifecycle.reason_code) | transloco }}
                     }
                   </div>
                 }
@@ -232,7 +248,12 @@ const ENDING_POLL_MAX_MS = 15_000;
         [title]="'common.delete' | transloco"
         (closed)="confirmForceOpen.set(false)"
       >
-        <p>{{ (pendingUploads() ? 'sessions.confirmDeleteUploads' : 'sessions.confirmForceDelete') | transloco: { files: pendingUploads() } }}</p>
+        @if (forceMessageKey(); as question) {
+          <p>{{ question | transloco: { files: pendingUploads() } }}</p>
+        }
+        @for (line of pendingFiles(); track $index) {
+          <p>{{ line }}</p>
+        }
         <div appDialogActions>
           <app-button variant="secondary" (clicked)="confirmForceOpen.set(false)">
             {{ 'common.cancel' | transloco }}
@@ -510,6 +531,7 @@ export class SessionsPageComponent implements OnInit {
     readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
     readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
     readonly workspaceLifecycleReasonKey = workspaceLifecycleReasonKey;
+    readonly workspaceStorageLost = workspaceStorageLost;
     private readonly http = inject(HttpClient);
     private readonly router = inject(Router);
     private readonly toast = inject(AppToastService);
@@ -542,9 +564,14 @@ export class SessionsPageComponent implements OnInit {
     // Themed delete-confirmation dialogs (replace the native confirm()).
     confirmDeleteOpen = signal(false);
     confirmForceOpen = signal(false);
+    /** The question of the force dialog; set each time it opens. Null:
+     *  `pendingFiles` is the question. */
+    readonly forceMessageKey = signal<string | null>('sessions.confirmForceDelete');
     pendingDelete = signal<Thread | null>(null);
     /** Files the Delete waits for (not uploaded yet), as the dialog names them. */
     pendingUploads = signal('');
+    /** What the Delete removes that waiting does not save, one paragraph each. */
+    pendingFiles = signal<string[]>([]);
 
     /**
      * Thread id → the `force` flag of a confirmed permanent Delete that the
@@ -830,21 +857,30 @@ export class SessionsPageComponent implements OnInit {
         await this.sendPermanentDelete(thread, true);
     }
 
-    private describeUploads(folders: CloudUploads[]): string {
-        return listCloudUploads(folders, (key, params) => this.transloco.translate(key, params));
-    }
 
     private async sendPermanentDelete(thread: Thread, force: boolean): Promise<void> {
         const query = force ? 'permanent=true&force=true' : 'permanent=true';
+        const translate = (key: string, params?: Record<string, unknown>): string =>
+            this.transloco.translate(key, params);
         try {
             const deleted = await firstValueFrom(
                 this.http.delete<{lost_uploads?: unknown}>(`${environment.apiUrl}/persistent/threads/${thread.id}?${query}`)
             );
             this.setDeleteRetry(thread.id, null);
+            const jobs = force ? null : officerJobsQuestion(deleted, translate);
+            if (jobs) {
+                // Nothing is deleted yet.
+                this.pendingUploads.set('');
+                this.pendingFiles.set(jobs);
+                this.forceMessageKey.set(null);
+                this.pendingDelete.set(thread);
+                this.confirmForceOpen.set(true);
+                return;
+            }
             const lost = cloudUploadsFrom(deleted?.lost_uploads);
             if (lost.length) {
-                const files = this.describeUploads(lost);
-                this.toast.warning(this.transloco.translate('sessions.uploads.lost', {files}), {duration: 0});
+                const message = lostUploadsMessage('delete', lost, translate);
+                this.toast.warning(message, {duration: 0});
             }
         } catch (e: any) {
             // Mid-turn guard (session_silent_failure_audit.md #11): a
@@ -859,15 +895,21 @@ export class SessionsPageComponent implements OnInit {
             ) {
                 // Live/mid-turn session — escalate to a force-delete confirm.
                 this.pendingUploads.set('');
+                this.pendingFiles.set(filesOfDelete(e, translate));
                 this.pendingDelete.set(thread);
+                this.forceMessageKey.set(
+                    waitingMessageQuestionKey(e, thread.container_lifecycle) ?? 'sessions.confirmForceDelete',
+                );
                 this.confirmForceOpen.set(true);
                 return;
             }
-            const waiting = force ? null : cloudUploadsPending(e);
-            if (waiting) {
-                // The Delete has begun and stopped at these files; their upload
-                // goes on, so Delete again later keeps them.
-                this.pendingUploads.set(this.describeUploads(waiting));
+            if (!force && cloudUploadsPending(e)) {
+                // The Delete has begun and stopped at these files; an upload
+                // goes on, so Delete again later keeps what it uploads.
+                const question = deleteUploadsQuestion(e, translate);
+                this.pendingUploads.set(question.files);
+                this.pendingFiles.set(question.more);
+                this.forceMessageKey.set(question.messageKey);
                 this.pendingDelete.set(thread);
                 this.setDeleteRetry(thread.id, false);
                 this.confirmForceOpen.set(true);
@@ -877,6 +919,12 @@ export class SessionsPageComponent implements OnInit {
             if (e?.status !== 503) {
                 this.setDeleteRetry(thread.id, null);
                 this.toast.danger(this.errors.translate(e, 'errors.sessions.deleteFailed'));
+                return;
+            }
+            const notBegun = vmCheckFailedMessage(e);
+            if (notBegun) {
+                this.setDeleteRetry(thread.id, null);
+                this.toast.warning(notBegun);
                 return;
             }
             // The retirement fence: the delete may already have begun the

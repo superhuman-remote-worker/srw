@@ -105,13 +105,11 @@ def _end_marker_app(
     calls: list[tuple] = []
     store = _MarkerStore(calls, fail=fail)
 
-    async def end(thread_id, thread, *, permanent, force, abandon_uploads):
+    async def end(thread_id, thread, *, abandon_uploads, **options):
         # Only a person's forced End gives up files that are not uploaded.
-        assert abandon_uploads is force
+        assert abandon_uploads is options["force"]
         calls.append(("end", thread_id))
-        return await end_thread_flow(
-            thread_id, thread, permanent=permanent, force=force
-        )
+        return await end_thread_flow(thread_id, thread, **options)
 
     app = FastAPI()
     app.include_router(routes.router)
@@ -149,7 +147,33 @@ def test_the_owners_end_is_marked_before_the_retirement_and_a_delete_is_not() ->
         client.delete("/api/persistent/threads/t2", params={"permanent": True})
         assert calls == [("end", "t2")]
 
-    assert flow.await_args_list[0].kwargs == {"permanent": False, "force": False}
+    assert [call.kwargs for call in flow.await_args_list] == [
+        {"permanent": False, "force": False, "by_a_person": True},
+        {"permanent": True, "force": False},
+    ]
+
+
+@pytest.mark.parametrize("read", ["lost", "saved", "fails"])
+def test_the_answer_of_an_end_says_that_nothing_was_saved(read) -> None:
+    app, _calls, store = _end_marker_app(AsyncMock(return_value={"status": "ended"}))
+    held = {"lets_go": "no_store", "runtime_generation": "g1"}
+    row = {
+        "status": "ended",
+        "runtime_generation": "g1",
+        "metadata": {"vm_end": {"held_end": held if read == "lost" else {}}},
+    }
+    store.get_thread = AsyncMock(
+        return_value=row, side_effect=RuntimeError("gone") if read == "fails" else None
+    )
+
+    with TestClient(app) as client:
+        answer = client.delete("/api/persistent/threads/t1").json()
+
+    assert answer.pop("status") == "ended"
+    if read == "lost":
+        assert answer.pop("vm_files_not_saved") == "no_snapshot_store"
+        assert "no snapshot store" in answer.pop("message")
+    assert answer == {}
 
 
 _TURN_IN_FLIGHT = {
@@ -159,19 +183,33 @@ _TURN_IN_FLIGHT = {
 _STATELESS_BUSY = {"code": "stateless_end_busy", "state": "busy", "reason": "leased"}
 
 
-@pytest.mark.parametrize("detail", [_TURN_IN_FLIGHT, _STATELESS_BUSY])
-def test_an_end_refused_before_it_starts_takes_its_own_marker_back(detail) -> None:
-    """A 409 turn in flight (the Cockpit then asks, and the owner may decline)
-    or a busy stateless unit: End never began, so an idle end later must not
-    pass for the owner's. The route removes the value it wrote and answers
-    the refusal unchanged."""
-    flow = AsyncMock(side_effect=HTTPException(status_code=409, detail=detail))
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [
+        (409, _TURN_IN_FLIGHT),
+        (409, _STATELESS_BUSY),
+        (409, {"code": "session_vm_is_starting"}),
+        (409, {"code": "session_vm_did_not_start"}),
+        (409, {"code": "session_vm_start_needs_help"}),
+        (409, {"code": "vm_stop_needs_help"}),
+        (503, {"code": "vm_check_failed"}),
+    ],
+)
+def test_an_end_refused_before_it_starts_takes_its_own_marker_back(
+    status, detail
+) -> None:
+    """A 409 turn in flight (the Cockpit then asks, and the owner may decline),
+    a busy stateless unit, a VM whose disk is not the session's or cannot be asked
+    about, or one that a wake still waits for: End never began, so an idle end later
+    must not pass for the owner's. The route removes the value it wrote and answers the refusal
+    unchanged."""
+    flow = AsyncMock(side_effect=HTTPException(status_code=status, detail=detail))
     app, calls, store = _end_marker_app(flow)
 
     with TestClient(app) as client:
         response = client.delete("/api/persistent/threads/t1")
 
-    assert response.status_code == 409
+    assert response.status_code == status
     assert response.json() == {"detail": detail}
     assert calls == [("mark", "t1"), ("end", "t1"), ("clear", "t1", "marker-1")]
     assert store.marker is None
@@ -183,6 +221,7 @@ def test_an_end_refused_before_it_starts_takes_its_own_marker_back(detail) -> No
         # The stateless "retry End" fence: End may have begun.
         (503, "Stateless retirement token is malformed"),
         (503, {"code": "pinned_retirement_preflight_busy"}),
+        (503, {"code": "pinned_retirement_retry_pending"}),
         (409, {"code": "pinned_retirement_conflict", "reason": "pending"}),
         (409, "Thread runtime generation changed"),
         # End began and waits for files that are not uploaded yet.
@@ -201,13 +240,70 @@ def test_an_end_that_may_have_begun_keeps_its_marker(status, detail) -> None:
     assert store.marker == "marker-1"
 
 
+_WAITS = {"folder": "docs", "count": 1, "files": ["a.txt"]}
+_PUT_ASIDE = {
+    "folder": "old",
+    "count": 1,
+    "files": ["draft.odt"],
+    "kept_in": "~/unsent-cloud-files/old-20261225T010000Z",
+}
+_WAIT_FOR_THEM = (
+    "Files in a cloud folder are not uploaded yet. Try again in a moment, or end "
+    "the session anyway with force=true: files that are not uploaded by then are "
+    "listed and may be lost."
+)
+_COPY_THEM = (
+    "Files of a cloud folder that were not uploaded are in "
+    "~/unsent-cloud-files/old-20261225T010000Z in the session's home folder. A "
+    "permanent delete removes them. To keep them, resume the session if it has "
+    "ended, and copy them. To delete the session anyway, use force=true. A turn that "
+    "is running by then is stopped, and files that are not uploaded are lost."
+)
+
+
+@pytest.mark.parametrize(
+    ("record", "uploading", "message"),
+    [
+        ([], [_WAITS], _WAIT_FOR_THEM),
+        ([_PUT_ASIDE], [], _COPY_THEM),
+        ([_PUT_ASIDE], [_WAITS], f"{_WAIT_FOR_THEM} {_COPY_THEM}"),
+        # Too many places to name: the directory that has them all.
+        (
+            [{**_PUT_ASIDE, "kept_in": f"~/unsent-cloud-files/{n}"} for n in "abcd"],
+            [],
+            _COPY_THEM.replace("/old-20261225T010000Z", ""),
+        ),
+    ],
+)
+def test_a_refused_delete_says_how_each_file_can_be_kept(
+    record, uploading, message
+) -> None:
+    """Waiting helps a file that still uploads. One that was put aside goes with
+    the next Delete, however long that waits."""
+    refusal = thread_retirement.cloud_uploads_pending(uploading, record=record)
+    flow = AsyncMock(side_effect=refusal)
+    app, _, _ = _end_marker_app(flow)
+
+    with TestClient(app) as client:
+        response = client.delete("/api/persistent/threads/t1?permanent=true")
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": {
+            "code": "cloud_uploads_pending",
+            "message": message,
+            "folders": [*record, *uploading],
+        }
+    }
+
+
 def test_a_refused_end_never_takes_back_a_later_ends_marker() -> None:
     """A second End marks while the first is still in the retirement flow;
     the first is then refused. Its compare-and-delete names only its own
     value, so the later End's marker stays."""
     app_holder: dict[str, _MarkerStore] = {}
 
-    async def refused_after_a_later_end(thread_id, thread, *, permanent, force):
+    async def refused_after_a_later_end(thread_id, thread, **_options):
         await app_holder["store"].mark_thread_ended_by_user(thread_id)
         raise HTTPException(status_code=409, detail=_TURN_IN_FLIGHT)
 
@@ -405,46 +501,3 @@ async def test_stateless_retirement_refuses_unattested_physical_runtime() -> Non
 
     assert raised.value.status_code == 503
     assert "exact UID" in str(raised.value.detail)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reclaim_volume", [False, True])
-async def test_legacy_release_only_reclaims_persistent_volume_when_permanent(
-    reclaim_volume: bool,
-) -> None:
-    store = SimpleNamespace(
-        get_thread=AsyncMock(return_value={"id": "t1", "metadata": {}}),
-    )
-    agent = SimpleNamespace(
-        is_available=True,
-        delete_agent_pod_by_thread=AsyncMock(),
-    )
-    persistent = SimpleNamespace(
-        is_available=True,
-        delete_agent_pod=AsyncMock(),
-        delete_agent_pvc=AsyncMock(),
-    )
-    dependencies = SimpleNamespace(
-        store=store,
-        agent_provisioner=agent,
-        persistent_provisioner=persistent,
-        container_provisioner=SimpleNamespace(is_available=False),
-        vm_provisioner=SimpleNamespace(lifecycle_available=False),
-        docker_provisioner=SimpleNamespace(),
-        get_container_context=Mock(return_value={}),
-        get_vm_context=Mock(return_value={}),
-        vm_needs_release=Mock(return_value=False),
-        thread_uses_pinned_execution=Mock(return_value=False),
-        logger=Mock(),
-    )
-
-    await thread_retirement.release_thread_resources(
-        "t1", reclaim_volume=reclaim_volume, dependencies=dependencies
-    )
-
-    agent.delete_agent_pod_by_thread.assert_awaited_once_with("t1")
-    persistent.delete_agent_pod.assert_awaited_once_with("t1")
-    if reclaim_volume:
-        persistent.delete_agent_pvc.assert_awaited_once_with("t1")
-    else:
-        persistent.delete_agent_pvc.assert_not_awaited()

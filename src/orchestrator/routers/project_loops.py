@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from orchestrator.security.access import require_project_member
 from orchestrator.security.auth import require_approved_user
+from orchestrator.services.job_projection import shown_error
 from orchestrator.services.project_backlog import PRIORITY_WORDS, fetch_backlog
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,13 @@ def get_project_loops_dependencies(request: Request) -> ProjectLoopsDependencies
 # headline case; lite tiers are accepted but conflict with a repository
 # datasource at dispatch (the loop usually attaches one).
 _LOOP_WORKSPACE_BACKENDS = frozenset({"sandbox", "vm", "virtual", "none"})
+
+
+def _shown_loop(loop: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The loop keeps the error of its last job; it is shown like the job's."""
+    if not loop or not loop.get("last_error"):
+        return loop
+    return {**loop, "last_error": shown_error(loop["last_error"])}
 
 
 async def _require_unattended_operations(
@@ -290,7 +298,7 @@ async def start_project_loop(
         consecutive=0,
         last_error=None,
     )
-    return updated or loop
+    return _shown_loop(updated or loop)
 
 
 @router.get("/{project_id}/loop")
@@ -316,7 +324,7 @@ async def get_project_loop(
         loop = recent[0] if recent else None
     if not loop:
         raise HTTPException(status_code=404, detail="No loop for this project")
-    return loop
+    return _shown_loop(loop)
 
 
 @router.post("/{project_id}/loop/pause")
@@ -335,9 +343,9 @@ async def pause_project_loop(
     if not loop:
         raise HTTPException(status_code=404, detail="No active loop for this project")
     if loop["status"] != "running":
-        return loop
-    return await dependencies.store.update_project_loop(
-        str(loop["id"]), status="paused"
+        return _shown_loop(loop)
+    return _shown_loop(
+        await dependencies.store.update_project_loop(str(loop["id"]), status="paused")
     )
 
 
@@ -361,9 +369,9 @@ async def resume_project_loop(
     if loop.get("scheduling") == "officer":
         raise HTTPException(410, _RETIRED_SCHEDULING)
     if loop["status"] != "paused":
-        return loop
+        return _shown_loop(loop)
     resumed = await dependencies.resume_project_loop(str(loop["id"]))
-    return resumed or loop
+    return _shown_loop(resumed or loop)
 
 
 class ProjectLoopScheduling(BaseModel):
@@ -407,12 +415,14 @@ async def stop_project_loop(
     loop = await dependencies.store.get_active_project_loop(project_id)
     if not loop:
         raise HTTPException(status_code=404, detail="No active loop for this project")
-    return await dependencies.store.update_project_loop(
-        str(loop["id"]),
-        status="stopped",
-        stop_reason="user",
-        current_job_id=None,
-        current_stage_jobs=[],
+    return _shown_loop(
+        await dependencies.store.update_project_loop(
+            str(loop["id"]),
+            status="stopped",
+            stop_reason="user",
+            current_job_id=None,
+            current_stage_jobs=[],
+        )
     )
 
 

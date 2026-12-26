@@ -23,13 +23,14 @@ import socket
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal
 from uuid import UUID
 
 import asyncpg
 
 from orchestrator.services.container_idle_release_store import (
     due_idle_release_job_ids,
+    open_release_of_current_pod,
 )
 from orchestrator.services.container_idle_settings import (
     container_idle_release_enabled,
@@ -39,9 +40,12 @@ from orchestrator.services.container_idle_settings import (
 from orchestrator.services.container_idle_source_events import (
     reconcile_container_job_wait_on_conn,
 )
+from orchestrator.services.job_final_save import final_save_from_context
+from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import WakeState, wake_job_workspace
 from orchestrator.services.lifecycle.types import Instance
 from orchestrator.services.container_provisioner import (
+    JOB_SAVE_POD_LABEL,
     WorkspaceCleanupOutcome,
     WorkspaceTeardownIdentity,
 )
@@ -56,9 +60,18 @@ from orchestrator.services.workspace_lifecycle import (
     WorkspaceOwner,
 )
 from orchestrator.services.unsaved_workspace import start_unsaved_workspace_retries
+from orchestrator.services.workspace_sleep_gate import (
+    live_talk_holds_on_conn,
+    open_work_reason,
+)
 from orchestrator.services.workspace_start_retry import retry_timed_out_job_starts
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+)
+from shared.container_idle_wait import (
+    automatic_cleanup_refuses,
+    container_job_runtime_identity,
+    container_job_wait_kind,
 )
 
 if TYPE_CHECKING:
@@ -138,14 +151,30 @@ def _creation_owns_runtime(inst: Instance) -> bool:
     )
 
 
+def _release_can_take(job_id: str, row: dict[str, Any]) -> bool:
+    """Whether the idle release can time, or finish with, this job's Pod.
+
+    ``row`` is the job's, its ``context`` decoded. The clock needs a ready Pod
+    with a workspace binding (``container_job_runtime_identity``); a release
+    that has begun keeps its Pod until it is finished or dropped, also when the
+    Pod is no longer ready. The clock of a job in a VM times the VM, not the
+    container it ran in before.
+    """
+    context = row["context"]
+    return not job_needs_vm(row) and (
+        container_job_runtime_identity(job_id, context) is not None
+        or open_release_of_current_pod(context) is not None
+    )
+
+
 # Job statuses whose workspace Pod may be released while its PVC keeps the
 # work. 'reviewing' stays out: its critic rides the parent's Pod (see above).
 _IDLE_POD_RELEASE_JOB_STATUSES = frozenset(
     {"paused", "pending_review", "waiting_for_reply"}
 )
-# Job statuses the tick offers to the container idle release (a workspace
-# without a volume): a job waiting for a review, a reply or a public Pause.
-# 'reviewing' stays out here too: its critic rides the parent's Pod.
+# Job statuses the tick offers to the container idle release: a job waiting for
+# a review, a reply or a public Pause. 'reviewing' stays out here too: its
+# critic rides the parent's Pod.
 _IDLE_RELEASE_JOB_STATUSES = frozenset(
     {"paused", "pending_review", "waiting_for_reply"}
 )
@@ -379,14 +408,23 @@ class WorkspaceInstanceManager:
         self._snapshot = snapshot_service
         self._db = db
         self._label_selector = label_selector
-        # The release of waiting job workspaces without a volume. Without it,
-        # or with CONTAINER_IDLE_RELEASE_ENABLED off, the tick queues nothing
-        # and the reap predicates answer as they always did.
+        # The release of waiting job workspaces. Without it, or with
+        # CONTAINER_IDLE_RELEASE_ENABLED off, the tick queues nothing and
+        # leaves every Pod to the reap predicates.
         self._idle_release = idle_release
         # Owned waiting workspaces whose Pod never got an address, by Pod UID
         # (a job's Pod name repeats): neither released nor reaped, so each Pod
         # is reported once per process.
         self._reported_addressless_idle_jobs: set[str] = set()
+        # The same for the Pods on a volume that wait but that the release
+        # cannot take: they keep the reaper's timer.
+        self._reported_unreleasable_idle_jobs: set[str] = set()
+        # The jobs the last pass left out because a child runs on their Pod:
+        # each is said once for as long as that lasts.
+        self._idle_jobs_kept_by_a_child: set[str] = set()
+        # The same for the due jobs with unfinished work that got no turn. One
+        # that got a turn is named by the release.
+        self._idle_jobs_with_unfinished_work: set[str] = set()
         # What the tick wakes an interrupted restore with (``WakeDependencies``:
         # the dispatcher's store and suspension service, and its preflight
         # timeout). Without it the tick continues no restore.
@@ -420,12 +458,11 @@ class WorkspaceInstanceManager:
         """Keep the idle episode of each waiting container job current.
 
         Called once per tick with the full instance list. The jobs reconciled
-        are, with the switch on, the listed bound job workspaces without a
-        volume (a workspace with a volume gets no episode), and, switch on or
-        off, every job that holds a ``kubernetes`` episode, found with one
-        query: that ends the episode of a job whose Pod is gone, and after the
-        switch is turned off ends them all. With the switch off and no such
-        job, that query is all this does.
+        are, with the switch on, the listed bound job workspaces, on a volume
+        or not, and, switch on or off, every job that holds a ``kubernetes``
+        episode, found with one query: that ends the episode of a job whose
+        Pod is gone, and after the switch is turned off ends them all. With
+        the switch off and no such job, that query is all this does.
 
         Each job is reconciled once, in its own transaction with a 2 s lock
         timeout; a job whose row stays locked is left for the next tick, and
@@ -445,7 +482,6 @@ class WorkspaceInstanceManager:
                     or _is_stateless_thread_instance(inst)
                     or not inst.bound_to
                     or inst.metadata.get("bound_row_missing")
-                    or not inst.metadata.get("volume_ephemeral", True)
                 ):
                     continue
                 try:
@@ -568,9 +604,12 @@ class WorkspaceInstanceManager:
         """Whether the container idle release, not the reaper, decides this Pod.
 
         True with the switch on and a release service given, for a bound job
-        workspace (not a Session's) without a volume whose job has not ended
-        and whose row still exists. False before anything is read when the
-        switch is off or no service was given. A release record left on an
+        workspace (not a Session's) whose job has not ended and whose row still
+        exists. One on a volume is owned only while its job waits for a person
+        (``wait_kind``) and the release can take it (``release_can_take``,
+        :func:`_release_can_take`): any other keeps the reaper's timer
+        (:meth:`_idle_pod_release_applies`). False before anything is read when
+        the switch is off or no service was given. A release record left on an
         ended job makes no instance owned.
         """
         if self._idle_release is None or not container_idle_release_enabled():
@@ -583,7 +622,13 @@ class WorkspaceInstanceManager:
             and inst.metadata.get("thread_status") is None
             and not _is_stateless_thread_instance(inst)
             and inst.bound_to
-            and inst.metadata.get("volume_ephemeral", True)
+            and (
+                inst.metadata.get("volume_ephemeral", True)
+                or (
+                    inst.metadata.get("wait_kind") is not None
+                    and inst.metadata.get("release_can_take") is True
+                )
+            )
             and inst.metadata.get("job_status") not in _TERMINAL_JOB_STATUSES
             and not inst.metadata.get("bound_row_missing")
         )
@@ -596,48 +641,71 @@ class WorkspaceInstanceManager:
         ``waiting_for_reply`` or ``paused`` whose Pod is ``Running`` and has
         an address, with no live shared child and no deferred completion
         command (a Pod in any other phase is the unhealthy path's, or not up
-        yet). A Pod whose restore has not finished (``restore_required``) is
-        never a candidate; its restore is :meth:`continue_restores`' work.
+        yet). A job left out only because of its child is said once in the log
+        while that lasts. A Pod whose restore has not finished
+        (``restore_required``) is never a candidate; its restore is
+        :meth:`continue_restores`' work. Without a snapshot store only jobs on
+        a volume are candidates: they need none.
         An owned waiting job whose ``Pending`` or ``Running`` Pod is older
         than the wait period and has no address (and no unfinished restore) is
         reported once per Pod UID with a WARNING: neither the release nor the
-        reaper takes it.
+        reaper takes it. So is a waiting job on a volume that the release
+        cannot take: it has only the reaper's timer.
         One read-only query (:func:`due_idle_release_job_ids`) says
         which of them get a turn and in which order; their ids are submitted
         in that order until ``container_idle_release_max_per_tick()`` were
         accepted. A refused submission (already queued, queue full) does not
-        count.
+        count. The due jobs with unfinished work come last: one that is left
+        without a turn is said once in the log while that work lasts.
 
-        Returns how many were queued. With the switch off, no service or no
-        snapshot store it returns 0 before it reads anything; without a
-        candidate there is no query. A failing query or a raising submission
-        is logged once and ends the turn for this tick; nothing raises into
-        the tick. Only the queue is touched here: the worker runs the
-        releases.
+        Returns how many were queued. With the switch off or no service it
+        returns 0 before it reads anything; without a candidate there is no
+        query. A failing query or a raising submission is logged once and ends
+        the turn for this tick; nothing raises into the tick. Only the queue
+        is touched here: the worker runs the releases.
         """
         if (
             self._idle_release is None
             or self._db is None
             or not container_idle_release_enabled()
-            or self._snapshot is None
-            or not getattr(self._snapshot, "is_available", False)
         ):
             return 0
+        store = bool(getattr(self._snapshot, "is_available", False))
         candidates: dict[str, None] = {}
+        kept_by_a_child: set[str] = set()
         for inst in instances:
-            if not self._idle_release_owns(inst):
-                continue
             pod_age_s = inst.metadata.get("pod_age_s")
             reported_pod = str(inst.metadata.get("pod_uid") or inst.id)
-            if (
+            waits_too_long = (
                 inst.metadata.get("job_status") in _IDLE_RELEASE_JOB_STATUSES
-                and not inst.metadata.get("pod_ip")
                 # A Failed, Unknown or Succeeded Pod is the unhealthy delete's.
                 and inst.metadata.get("pod_phase") in ("Pending", "Running")
                 and inst.metadata.get("restore_required") is not True
                 and isinstance(pod_age_s, (int, float))
                 and not isinstance(pod_age_s, bool)
                 and pod_age_s >= container_idle_wait_seconds()
+            )
+            if not self._idle_release_owns(inst):
+                if (
+                    waits_too_long
+                    and inst.metadata.get("wait_kind") is not None
+                    and inst.metadata.get("release_can_take") is False
+                    and not inst.metadata.get("volume_ephemeral", True)
+                    and reported_pod not in self._reported_unreleasable_idle_jobs
+                ):
+                    self._reported_unreleasable_idle_jobs.add(reported_pod)
+                    logger.warning(
+                        "Idle release: job %s waits with workspace Pod %s that the "
+                        "release cannot take (its record names no ready Pod with a "
+                        "workspace binding, or the job runs in a VM); only the "
+                        "timer WORKSPACE_IDLE_POD_RELEASE_SECONDS does",
+                        inst.bound_to,
+                        inst.id,
+                    )
+                continue
+            if (
+                waits_too_long
+                and not inst.metadata.get("pod_ip")
                 and reported_pod not in self._reported_addressless_idle_jobs
             ):
                 self._reported_addressless_idle_jobs.add(reported_pod)
@@ -652,19 +720,31 @@ class WorkspaceInstanceManager:
                 inst.metadata.get("job_status") not in _IDLE_RELEASE_JOB_STATUSES
                 or inst.metadata.get("pod_phase") != "Running"
                 or not inst.metadata.get("pod_ip")
-                or inst.metadata.get("has_live_shared_child")
                 or inst.metadata.get("completion_lifecycle_deferred")
                 or inst.metadata.get("restore_required") is True
+                or (not store and inst.metadata.get("volume_ephemeral", True))
             ):
                 continue
-            candidates.setdefault(str(inst.bound_to), None)
+            job_id = str(inst.bound_to)
+            if inst.metadata.get("has_live_shared_child"):
+                kept_by_a_child.add(job_id)
+                if job_id not in self._idle_jobs_kept_by_a_child:
+                    logger.info(
+                        "Idle release of job %s: skipped (shared_child)", job_id
+                    )
+                continue
+            candidates.setdefault(job_id, None)
+        self._idle_jobs_kept_by_a_child = kept_by_a_child
         if not candidates:
+            self._idle_jobs_with_unfinished_work = set()
             return 0
+        unfinished: dict[str, str] = {}
         try:
             due = await due_idle_release_job_ids(
                 self._db,
                 job_ids=list(candidates),
                 wait_seconds=container_idle_wait_seconds(),
+                unfinished=unfinished,
             )
         except Exception:
             logger.exception(
@@ -674,6 +754,7 @@ class WorkspaceInstanceManager:
             return 0
         limit = container_idle_release_max_per_tick()
         queued = 0
+        without_a_turn = dict(unfinished)
         for job_id in due:
             if queued >= limit:
                 break
@@ -687,6 +768,18 @@ class WorkspaceInstanceManager:
                 break
             if accepted:
                 queued += 1
+                without_a_turn.pop(job_id, None)
+        said = self._idle_jobs_with_unfinished_work & unfinished.keys()
+        for job_id, work in without_a_turn.items():
+            if job_id not in said:
+                logger.info(
+                    "Idle release of job %s: skipped (%s), "
+                    "unfinished work without a turn: %s",
+                    job_id,
+                    open_work_reason(work),
+                    work,
+                )
+        self._idle_jobs_with_unfinished_work = said | without_a_turn.keys()
         return queued
 
     async def list_instances(self) -> list[Instance]:
@@ -764,9 +857,27 @@ class WorkspaceInstanceManager:
                     metadata["pod_ip"] = ws_ctx.get("pod_ip")
                     metadata["snapshot_attempts"] = ws_ctx.get("snapshot_attempts") or 0
                     snap = ctx.get("snapshot") or {}
-                    metadata["snapshot_status"] = snap.get("status")
+                    # Of a Job that went on in a VM it can be the archive of that.
+                    metadata["snapshot_status"] = (
+                        None if snap.get("source_type") == "vm" else snap.get("status")
+                    )
                     metadata["job_assigned_agent"] = (
                         row.get("assigned_agent_id") is not None
+                    )
+                    owner = {
+                        "status": str(row.get("status")),
+                        "assigned_agent_id": row.get("assigned_agent_id"),
+                        "context": ctx,
+                    }
+                    metadata["wait_kind"] = container_job_wait_kind(**owner)
+                    metadata["release_can_take"] = _release_can_take(
+                        job_id, {**row, "context": ctx}
+                    )
+                    metadata["idle_check_refuses"] = automatic_cleanup_refuses(
+                        **owner, freeze_data=row.get("freeze_data")
+                    ) or (
+                        metadata["job_status"] in _IDLE_JOB_STATUSES
+                        and await self._live_talk_holds(job_id)
                     )
                     metadata["creation_unsettled"] = await self._job_creation_unsettled(
                         job_id, row, ws_ctx
@@ -896,7 +1007,8 @@ class WorkspaceInstanceManager:
         knowledge-base/knowledge/issues/reviewing_parent_pod_reaped_under_critic.md.
 
         A workspace the container idle release owns (``_idle_release_owns``)
-        is never reapable: the release saves it and lets its Pod go.
+        is never reapable: the release lets its Pod go, and saves its files
+        first when they are not on a volume.
 
         The Pod of an unfinished job whose restore marker is set
         (``restore_required``) is never reapable, whatever the release
@@ -926,6 +1038,11 @@ class WorkspaceInstanceManager:
             # pre-0195 runtime, to an explicit owner). Automatic cleanup refuses
             # exactly these owners, so claiming one only fences resume and
             # Cancel for the claim's lease and ends in a refused give_up.
+            return False
+        if inst.metadata.get("idle_check_refuses"):
+            # The same holds for a Job that works, is picked up again without
+            # a person or is on the phone: the admission of its cleanup asks
+            # this too.
             return False
         job_status = inst.metadata.get("job_status")
         thread_status = inst.metadata.get("thread_status")
@@ -1781,7 +1898,7 @@ class WorkspaceInstanceManager:
                     owner,
                     expected_runtime_incarnation=runtime_incarnation,
                     intent_generation=int(intent["intent_generation"]),
-                    respect_job_end_hold=True,
+                    respect_end_snapshot_hold=True,
                 )
             if isinstance(
                 permit, LifecycleActionPermit
@@ -1826,15 +1943,19 @@ class WorkspaceInstanceManager:
         row: Any,
         *,
         permit: LifecycleActionPermit | None = None,
-    ) -> bool:
-        """Reclaim a terminal job's exact PVC/Service through S36 only."""
+    ) -> Literal["settled", "settled_before"] | None:
+        """Reclaim a terminal job's exact PVC/Service through S36 only.
+
+        ``settled_before``: an earlier call did it, so there was nothing to do,
+        although a claim still has the name. None: not settled yet.
+        """
 
         raw_context = row.get("context") if row is not None else None
         if isinstance(raw_context, str):
             try:
                 raw_context = json.loads(raw_context)
             except (TypeError, ValueError):
-                return False
+                return None
         workspace = (
             raw_context.get("workspace_container")
             if isinstance(raw_context, dict)
@@ -1846,14 +1967,14 @@ class WorkspaceInstanceManager:
             else None
         )
         if not isinstance(runtime, str):
-            return False
+            return None
         try:
             from uuid import UUID
 
             if str(UUID(runtime)) != runtime:
-                return False
+                return None
         except (TypeError, ValueError):
-            return False
+            return None
 
         owner = WorkspaceOwner.job(job_id)
         try:
@@ -1869,17 +1990,19 @@ class WorkspaceInstanceManager:
                 or intent.get("resources_captured_at") is None
                 or intent.get("reclaim_shared_resources") is not True
             ):
-                return False
+                return None
+            if intent.get("result_kind") == "settled":
+                return "settled_before"
             if permit is not None and not await self._permit_external(permit):
-                return False
+                return None
             cleanup = await self._provisioner.reconcile_workspace_cleanup_intent(
                 owner,
                 expected_runtime_incarnation=runtime,
                 intent_generation=int(intent["intent_generation"]),
-                respect_job_end_hold=True,
+                respect_end_snapshot_hold=True,
             )
             if permit is not None and not await self._permit_external(permit):
-                return False
+                return None
         except Exception:
             # A committed intent or settlement survives this process. The next
             # sweep must replay it; never fall back to raw Kubernetes deletion.
@@ -1887,8 +2010,10 @@ class WorkspaceInstanceManager:
                 "Terminal workspace cleanup reconciliation failed for job %s",
                 job_id,
             )
-            return False
-        return isinstance(cleanup, WorkspaceCleanupOutcome) and cleanup.settled
+            return None
+        if isinstance(cleanup, WorkspaceCleanupOutcome) and cleanup.settled:
+            return "settled"
+        return None
 
     async def reap_orphans(self) -> int:
         """Backstop reconciliation for already-authorized workspace cleanup.
@@ -2050,8 +2175,17 @@ class WorkspaceInstanceManager:
                     name,
                 )
                 continue
-            reconciled = False
-            if self._completion_lifecycle is None:
+            save = final_save_from_context(row["context"])
+            if (
+                save is not None
+                and save.state == "due"
+                and save.pvc_uid == str(pvc.metadata.uid)
+            ):
+                # Its clean-up is finished. Who saves its files deletes it.
+                continue
+            reconciled = None
+            may_act = self._completion_lifecycle is None
+            if may_act:
                 reconciled = await self._reconcile_terminal_job_workspace_resources(
                     job_id, row
                 )
@@ -2086,14 +2220,15 @@ class WorkspaceInstanceManager:
                     orphan_inst, source="orphan_pvc"
                 ) as permit:
                     if permit.local and await self._permit_external(permit):
+                        may_act = True
                         reconciled = (
                             await self._reconcile_terminal_job_workspace_resources(
                                 job_id, row, permit=permit
                             )
                         )
-                        if reconciled:
+                        if reconciled is not None:
                             permit.complete()
-            if reconciled:
+            if reconciled == "settled":
                 reaped += 1
                 logger.info(
                     "Terminal workspace resources reconciled: %s (job=%s status=%s)",
@@ -2101,6 +2236,18 @@ class WorkspaceInstanceManager:
                     job_id,
                     status,
                 )
+            elif save is None and may_act:
+                # No clean-up wants it, and nobody noticed that it is there.
+                try:
+                    await self._provisioner.note_unsaved_job_volume(
+                        WorkspaceOwner.job(job_id), pvc
+                    )
+                except Exception:
+                    logger.exception(
+                        "The volume claim %s of ended job %s could not be looked at",
+                        name,
+                        job_id,
+                    )
         if reaped:
             logger.warning(
                 "Workspace cleanup reconciler settled %d exact durable "
@@ -2126,7 +2273,26 @@ class WorkspaceInstanceManager:
         except Exception:
             logger.exception("Failed to list workspace pods for lifecycle")
             return []
-        return list(result.items)
+        # The Pod that saves the volume of an ended job is nobody's workspace.
+        return [
+            pod
+            for pod in result.items
+            if JOB_SAVE_POD_LABEL not in (pod.metadata.labels or {})
+        ]
+
+    async def _live_talk_holds(self, job_id: str) -> bool:
+        """True while somebody talks to this waiting job. On a DB error too,
+        as in ``_live_shared_child_exists``."""
+        if self._db is None:
+            return False
+        try:
+            async with self._db.acquire() as conn:
+                return await live_talk_holds_on_conn(conn, job_id=job_id)
+        except Exception:
+            logger.exception(
+                "Failed to check for a live talk with job %s; not reaping", job_id
+            )
+            return True
 
     async def _fetch_job(self, job_id: str) -> dict[str, Any] | None | Any:
         """Bound-row lookup: the row, None when confirmed absent, or

@@ -63,7 +63,13 @@ class _AllowCleanupStore:
     _synthetic_legacy_only = True
 
     async def acquire_cleanup_permit(self, **_kwargs):
-        return SimpleNamespace(allowed=True)
+        return SimpleNamespace(allowed=True, reason=None)
+
+    # Nothing was admitted for these owners before.
+    cleanup_was_admitted = AsyncMock(return_value=False)
+    open_job_terminal_keep = AsyncMock(return_value=False)
+    open_job_terminal_purge = AsyncMock(return_value=None)
+    withdraw_unsent_job_terminal_purge = AsyncMock(return_value=False)
 
 
 def _assert_dispatch_triggered_once(dispatch: MagicMock) -> None:
@@ -1633,6 +1639,59 @@ async def test_completed_pre_status_pause_replays_exact_early_outcome(
 
 
 @pytest.mark.asyncio
+async def test_a_pause_for_a_retry_keeps_no_first_half_of_a_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reason is cut at 500 characters, and half a token matches nothing."""
+    database = _RouteDB(_route_job())
+    database.pause_job = AsyncMock(return_value=True)
+    database.merge_job_context = AsyncMock()
+    freezes: list[dict] = []
+    acquire = database.acquire
+
+    @asynccontextmanager
+    async def recording():
+        async with acquire() as conn:
+            execute = conn.execute
+
+            async def note(sql, *args):
+                if "freeze_data = $1" in sql:
+                    freezes.append(json.loads(args[0]))
+                return await execute(sql, *args)
+
+            conn.execute = note
+            yield conn
+
+    database.acquire = recording
+    _patch_normal_route_dependencies(
+        monkeypatch,
+        database=database,
+        terminal_effects=AsyncMock(return_value={"actions": []}),
+        workspace_cleanup=AsyncMock(return_value=[]),
+    )
+    message = "x" * 470 + " https://oauth2:9f86d081884c7d659a2feaa0@git.local/r"
+
+    result = await b08_helpers.complete_job_legacy(
+        MagicMock(),
+        JOB_ID,
+        job_runtime_module.JobCompleteRequest(
+            should_stop=True,
+            goal_achieved=False,
+            error={"type": "infra_transient", "message": message},
+        ),
+        _authorized=True,
+        _effect_runner=_RecordingRunner(),
+    )
+
+    assert result["new_status"] == "paused"
+    (merged,) = [c.args[1] for c in database.merge_job_context.await_args_list]
+    (freeze,) = freezes
+    for error in (merged["infra_transient"]["last_error"], freeze["last_error"]):
+        assert error.startswith("x" * 470)
+        assert "9f86" not in error
+
+
+@pytest.mark.asyncio
 async def test_infra_retry_ceiling_replay_uses_journaled_entry_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1962,7 +2021,20 @@ async def test_durable_recovery_delete_uses_exact_cleanup_intent(
         reconcile_cleanup,
     )
 
-    async def recovery(_job, job_id, _error, *, delete_workspace, **_kwargs):
+    proof = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        container_provisioner_module.container_provisioner,
+        "workspace_has_ended",
+        proof,
+    )
+
+    async def recovery(
+        _job, job_id, _error, *, delete_workspace, workspace_has_ended, **_kwargs
+    ):
+        assert await workspace_has_ended() is None
+        proof.assert_awaited_once_with(
+            WorkspaceOwner.job(JOB_ID), job["context"]["workspace_container"]
+        )
         assert await delete_workspace(job_id) is expected_result
         return {
             "status": "handled",
@@ -2061,13 +2133,18 @@ async def test_recovery_delete_without_runtime_identity_fails_closed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("release_disposition", "expected_reset"),
-    (("completed", True), ("process_zero_unproven", False)),
+    ("release_disposition", "expected_reset", "vm_owned_its_disk"),
+    (
+        ("completed", True, False),
+        ("completed", True, True),
+        ("process_zero_unproven", False, False),
+    ),
 )
-async def test_vm_recovery_retires_exact_runtime_before_context_reset(
+async def test_vm_recovery_pauses_then_retires_the_exact_vm(
     monkeypatch: pytest.MonkeyPatch,
     release_disposition: str,
     expected_reset: bool,
+    vm_owned_its_disk: bool,
 ) -> None:
     from orchestrator.services.vm_provisioner import (
         VMTeardownIdentity,
@@ -2089,8 +2166,28 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
         }
     }
     database = _RouteDB(job)
-    database.merge_job_context = AsyncMock(return_value=True)
-    database.pause_job = AsyncMock(return_value=True)
+    calls: list[str] = []
+
+    async def pause(_job_id, *, vm_generation, vm_updates, **_kwargs):
+        calls.append("pause")
+        assert vm_generation == generation
+        job["context"]["vm"] |= vm_updates
+        return True
+
+    async def merge(_job_id, expected, updates):
+        assert expected == generation
+        job["context"]["vm"] |= updates
+        return True
+
+    async def hold(_job_id, *, vm_generation, vm_updates, **_kwargs):
+        # The end of the VM and the hold are one write.
+        assert job["context"]["vm"]["retirement_cleanup_pending"] is True
+        return await merge(_job_id, vm_generation, vm_updates)
+
+    database.job = job
+    database.pause_job = AsyncMock(side_effect=pause)
+    database.merge_vm_context_if_provision_generation = merge
+    database.hold_paused_job = AsyncMock(side_effect=hold)
     _patch_normal_route_dependencies(
         monkeypatch,
         database=database,
@@ -2110,7 +2207,6 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
         ssh_port=22,
         ssh_host_key_fingerprint="SHA256:" + ("A" * 43),
     )
-    calls: list[str] = []
 
     async def capture(*_args, **_kwargs):
         calls.append("capture")
@@ -2123,10 +2219,6 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
             release_disposition == "completed",
         )
 
-    async def merge(*_args, **_kwargs):
-        calls.append("reset")
-        return True
-
     monkeypatch.setattr(
         vm_provisioner_module.vm_provisioner,
         "capture_vm_teardown_identity",
@@ -2134,10 +2226,24 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
     )
     monkeypatch.setattr(
         vm_provisioner_module.vm_provisioner,
+        "vm_takes_its_disk",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        vm_provisioner_module.vm_provisioner,
         "release_vm_captured",
         AsyncMock(side_effect=release),
     )
-    database.merge_job_context.side_effect = merge
+    monkeypatch.setattr(
+        vm_provisioner_module.vm_provisioner,
+        "rootdisk_went_with_vm",
+        AsyncMock(return_value=vm_owned_its_disk),
+    )
+    monkeypatch.setattr(
+        vm_provisioner_module.vm_provisioner,
+        "captured_vm_and_disk_are_gone",
+        AsyncMock(return_value=True),
+    )
 
     result = await b08_helpers.complete_job_legacy(
         MagicMock(),
@@ -2150,41 +2256,32 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
         _authorized=True,
     )
 
-    assert calls == (
-        ["capture", "release", "reset"] if expected_reset else ["capture", "release"]
-    )
-    vm_provisioner_module.vm_provisioner.capture_vm_teardown_identity.assert_awaited_once_with(
-        JOB_ID,
-        entity_type="job",
-    )
-    vm_provisioner_module.vm_provisioner.release_vm_captured.assert_awaited_once_with(
-        JOB_ID,
-        identity,
-        purge_disk=False,
-        entity_type="job",
-        capture_snapshot=False,
-    )
+    # The Job is paused before anything is stopped.
+    assert calls == ["capture", "pause", "capture", "release"]
+    release = vm_provisioner_module.vm_provisioner.release_vm_captured
+    release.assert_awaited_once()
+    assert release.await_args.args == (JOB_ID, identity)
+    asked = release.await_args.kwargs
+    assert asked["purge_disk"] is False and asked["capture_snapshot"] is False
+    # It worked in this VM: never stopped from outside without a question.
+    assert "stop_without_guest" not in asked and callable(asked["when_silent"])
+    vm = job["context"]["vm"]
+    # The files are lost with the disk: only a person goes on without them.
+    assert database.hold_paused_job.await_count == int(vm_owned_its_disk)
     if expected_reset:
-        database.merge_job_context.assert_awaited_once_with(
-            JOB_ID,
-            {
-                "vm": {
-                    "requested": True,
-                    "recovering": True,
-                    "previous_error": "workspace_unavailable",
-                    "rootdisk": "kept",
-                }
-            },
-        )
+        assert vm["status"] == "deleted"
+        assert vm["rootdisk"] == ("gone" if vm_owned_its_disk else "kept")
+        assert vm["retirement_cleanup_pending"] is False
         _assert_dispatch_triggered_once(job_dispatcher_module.trigger_dispatch)
     else:
-        database.merge_job_context.assert_not_awaited()
+        assert vm["status"] == "ready" and "rootdisk" not in vm
+        assert vm["retirement_cleanup_pending"] is True
         job_dispatcher_module.trigger_dispatch.assert_not_called()
     assert result["actions"] == [
         (
             "vm recovery: old VM deleted, new VM will be provisioned, job re-queued"
             if expected_reset
-            else "vm recovery: old VM delete REFUSED — recreate will likely fail on the stale cloud-init Secret"
+            else "vm recovery: old VM not stopped yet, it is tried again"
         )
     ]
 
@@ -2584,6 +2681,7 @@ async def test_flagged_vm_teardown_captures_replays_and_archives_exact_identity(
         ssh_host="100.64.0.8",
         ssh_port=22,
         purge_disk=True,
+        capture_snapshot=False,
     )
     legacy_cleanup.assert_not_awaited()
 
@@ -2600,7 +2698,14 @@ async def test_vm_identity_mismatch_supersedes_only_s36_effect(
     generation = "00000000-0000-4000-8000-000000000001"
     host_key = "SHA256:" + ("A" * 43)
     job = _route_job()
-    job["context"] = {"vm": {"status": "ready"}}
+    job["context"] = {
+        "vm": {
+            "status": "ready",
+            "provision_generation": generation,
+            "ssh_host": "100.64.0.8",
+            "ssh_port": 22,
+        }
+    }
     database = _RouteDB(job)
     runner = _RecordingRunner()
     runner.intents["workspace_archive_teardown"] = {
@@ -2640,6 +2745,7 @@ async def test_vm_identity_mismatch_supersedes_only_s36_effect(
         ssh_host="100.64.0.8",
         ssh_port=22,
         purge_disk=True,
+        capture_snapshot=False,
     )
 
 
@@ -2731,6 +2837,7 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
         "vm": {
             "status": "ready",
             "provisioner": "kubevirt",
+            "provision_generation": generation,
             "ssh_host": "100.64.0.8",
             "ssh_port": 22,
             "ssh_host_key_fingerprint": host_key,
@@ -2742,9 +2849,7 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
     cleanup_outcomes: list[str] = []
     active_cleanup: UUID | None = None
 
-    class SequentialCleanupStore:
-        _synthetic_legacy_only = True
-
+    class SequentialCleanupStore(_AllowCleanupStore):
         async def acquire_cleanup_permit(self, **kwargs):
             nonlocal active_cleanup
             request_id = kwargs["request_id"]
@@ -2815,7 +2920,7 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
         first
         == replay
         == {
-            "actions": ["vm released", action],
+            "actions": [action, "vm released"],
             "teardown_disposition": disposition,
         }
     )
@@ -2839,11 +2944,12 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
         "snapshot_generation": COMMAND_ID,
         "snapshot_created_at": intent["kubernetes"]["snapshot_created_at"],
     }
-    assert release_order == ["vm", "kubernetes"]
+    # Both archives have one name; the later work is in the VM.
+    assert release_order == ["kubernetes", "vm"]
     assert len(cleanup_requests) == 2
     assert cleanup_requests[0] != cleanup_requests[1]
     assert active_cleanup is None
-    assert cleanup_outcomes == ["completed", disposition]
+    assert cleanup_outcomes == [disposition, "completed"]
     assert runner.callback_counts["workspace_archive_teardown"] == 1
     legacy_cleanup.assert_not_awaited()
 
@@ -2874,6 +2980,7 @@ async def test_hybrid_s36_replacement_supersedes_and_preserves_other_names(
         "vm": {
             "status": "ready",
             "provisioner": "kubevirt",
+            "provision_generation": generation,
             "ssh_host": "100.64.0.8",
             "ssh_port": 22,
             "ssh_host_key_fingerprint": host_key,

@@ -841,21 +841,36 @@
     "emptyFilterActive": "Keine aktiven Sitzungen.",
     "emptyFilterEnded": "Keine beendeten Sitzungen.",
     "endedTag": "beendet",
+    "vmFilesNotSaved": "Die Dateien in ihrer VM wurden nicht gesichert: Diese Installation hat keinen Snapshot-Speicher.",
     "asleepTag": "ruht",
     "untitledSession": "Unbenannte Sitzung",
     "ownerTooltip": "Sitzung von {{ name }}",
     "ownerUnknown": "Unbekannter Benutzer",
     "confirmDelete": "Diese Sitzung dauerhaft löschen?",
-    "confirmForceDelete": "Der Agent arbeitet in dieser Sitzung noch an einem Zug. Trotzdem löschen? Der laufende Zug geht verloren.",
+    "confirmForceDelete": "Der Agent arbeitet in dieser Sitzung noch an einem Zug. Trotzdem löschen? Der laufende Zug geht verloren. Dateien, die nicht in Ihre Cloud hochgeladen sind, gehen auch verloren.",
     "confirmEndMidTurn": "Der Agent arbeitet noch an einem Zug. Sitzung trotzdem beenden? Der laufende Zug und alle eingereihten Eingaben gehen verloren.",
     "confirmEndStatelessBusy": "Der Agent schließt seinen aktuellen Zug noch ab. Sitzung trotzdem beenden? Der unfertige Zug wird abgebrochen.",
+    "confirmStorageGone": "Der Speicher dieses Arbeitsbereichs ist nicht mehr da, und eine Nachricht wartet noch darauf. Trotzdem fortfahren? Die Nachricht wird verworfen.",
+    "confirmStorageReplaced": "Der Speicher dieses Arbeitsbereichs wurde ersetzt, und eine Nachricht wartet noch darauf. Bitten Sie einen Administrator um Hilfe, bevor Sie ihn löschen. Trotzdem fortfahren? Die Nachricht wird verworfen.",
     "confirmEndUploads": "Diese Dateien sind noch nicht in Ihre Cloud hochgeladen: {{files}}. Sitzung trotzdem beenden? Dateien, die nicht hochgeladen sind, können verloren gehen. Um sie zu behalten, brechen Sie ab und beenden Sie die Sitzung gleich noch einmal.",
+    "confirmEndUploadsUnknown": "Dateien in Ihren Cloud-Ordnern sind möglicherweise noch nicht hochgeladen. Sitzung trotzdem beenden? Dateien, die nicht hochgeladen sind, können verloren gehen. Um sie zu behalten, brechen Sie ab und beenden Sie die Sitzung gleich noch einmal.",
     "confirmDeleteUploads": "Diese Dateien sind noch nicht in Ihre Cloud hochgeladen: {{files}}. Sitzung trotzdem löschen? Dateien, die nicht hochgeladen sind, gehen verloren. Um sie zu behalten, brechen Sie ab und löschen Sie die Sitzung gleich noch einmal.",
+    "confirmDeleteUploadsUnknown": "Dateien in Ihren Cloud-Ordnern sind möglicherweise noch nicht hochgeladen. Sitzung trotzdem löschen? Dateien, die nicht hochgeladen sind, gehen verloren. Um sie zu behalten, brechen Sie ab und löschen Sie die Sitzung gleich noch einmal.",
+    "confirmDeletePutAside": "Diese Dateien wurden nicht in Ihre Cloud hochgeladen: {{files}}. Sie sind in {{places}} im Home-Ordner der Sitzung, wo Sie sie kopieren können.",
+    "confirmDeleteGivenUp": "Diese Dateien wurden nicht in Ihre Cloud hochgeladen, und die Sitzung lädt sie nicht mehr hoch: {{files}}.",
+    "confirmDeleteKeep": "Das Löschen entfernt diese Dateien. Um sie zu behalten, brechen Sie ab und setzen Sie die Sitzung fort, falls sie beendet ist.",
+    "confirmDeleteKeepStopped": "Das Löschen entfernt diese Dateien. Um sie zu behalten, brechen Sie ab und setzen Sie die Sitzung fort.",
+    "confirmDeleteKeepRefused": "Das Löschen entfernt diese Dateien. Der Cluster hat den Arbeitsbereich dieser Sitzung abgelehnt, daher kann sie nicht fortgesetzt werden. Bitten Sie einen Administrator um Hilfe, bevor Sie sie löschen.",
+    "confirmDeleteStopped": "Die Sitzung wurde dafür gestoppt.",
+    "confirmDeleteAnyway": "Sitzung trotzdem löschen? Ein Zug, der dann läuft, wird abgebrochen, und nicht hochgeladene Dateien gehen verloren.",
     "uploads": {
       "lost": "Beim Stoppen der Sitzung nicht in Ihre Cloud hochgeladen: {{files}}",
+      "later": "Noch nicht hochgeladen: {{files}}. Sie werden nach der nächsten Nachricht an die Sitzung hochgeladen, sobald die Cloud wieder antwortet.",
       "andMore": "{{list}} und {{count}} weitere",
       "files": "{{count}} Datei(en)",
-      "unknownIn": "eine unbekannte Zahl von Dateien in {{folder}}"
+      "unknownIn": "eine unbekannte Zahl von Dateien in {{folder}}",
+      "keptIn": "Dateien aus {{folder}}, die nicht hochgeladen wurden, sind in {{place}} im Home-Ordner der Sitzung. Setzen Sie die Sitzung fort, um sie zu holen.",
+      "putAside": "Dateien aus {{folder}}, die nicht hochgeladen wurden, sind in {{place}} im Home-Ordner der Sitzung."
     },
     "turnsOne": "Zug",
     "turnsMany": "Züge",
@@ -1137,6 +1152,7 @@
       "resume": "Fortsetzen",
       "retryRecovery": "Wiederherstellung erneut versuchen",
       "review": "Prüfen",
+      "viewResult": "Ergebnis ansehen",
       "delete": "Löschen",
       "confirmDelete": "Bestätigen?",
       "promote": "Heraufstufen",
@@ -1146,6 +1162,7 @@
       "resyncCloudFolder": "Cloud-Ordner neu synchronisieren",
       "exported": "Exportiert",
       "approveRequest": "Anfrage freigeben",
+      "openParent": "Übergeordneten Job öffnen",
       "downloadRunRecord": "Ausführungsprotokoll herunterladen"
     },
     "tooltip": {
@@ -1200,16 +1217,28 @@
         "identity": "Die Identität des Arbeitsbereichs konnte nicht bestätigt werden.",
         "capacity": "Warten auf freie Kapazität für den Arbeitsbereich.",
         "access": "Schließen Sie aktive IDE- oder SSH-Verbindungen und versuchen Sie es erneut.",
-        "attention": "Der Arbeitsbereich wartet auf einen sicheren erneuten Versuch.",
-        "restoreFailed": "Der gespeicherte Arbeitsbereich konnte nicht wiederhergestellt werden. Setzen Sie den Job fort, um es erneut zu versuchen.",
+        "attention": "Der Arbeitsbereich wartet auf einen sicheren erneuten Versuch. Wenn es dabei bleibt, wenden Sie sich an Ihre Systemadministration.",
+        "restoreFailed": "Der gespeicherte Arbeitsbereich konnte nicht wiederhergestellt werden. Setzen Sie die Arbeit fort oder senden Sie eine Nachricht, um es erneut zu versuchen.",
         "storeUnavailable": "Der Snapshot-Speicher ist nicht erreichbar.",
-        "startFailed": "Der Arbeitsbereich konnte nicht gestartet werden. Setzen Sie den Job fort, um es erneut zu versuchen.",
+        "startFailed": "Der Arbeitsbereich konnte nicht gestartet werden. Setzen Sie die Arbeit fort oder senden Sie eine Nachricht, um es erneut zu versuchen.",
+        "volumeMissing": "Der Speicher dieses Arbeitsbereichs ist nicht mehr da.",
+        "volumeReplaced": "Der Speicher dieses Arbeitsbereichs wurde ersetzt. Bitten Sie einen Administrator um Hilfe, bevor Sie ihn löschen.",
+        "volumeUnchecked": "SRW kann noch nicht prüfen, ob der Speicher dieses Arbeitsbereichs noch da ist, und fragt weiter nach. Wenn es dabei bleibt, wenden Sie sich an Ihre Systemadministration.",
+        "lastVolumeBusy": "Der Speicher des letzten Laufs wird noch freigegeben. Danach startet der Job von selbst. Wenn es dabei bleibt, wenden Sie sich an Ihre Systemadministration.",
+        "lastPodStopping": "Der letzte Arbeitsbereich dieses Jobs ist noch nicht gestoppt. Danach geht der Job von selbst weiter. Wenn es dabei bleibt, wenden Sie sich an Ihre Systemadministration.",
         "clusterRefused": "Der Cluster hat den Arbeitsbereich nicht angenommen; SRW versucht es selbst erneut.",
         "releaseFailed": "Das Speichern des Arbeitsbereichs ist mehrmals fehlgeschlagen. Möglicherweise muss ein Administrator es prüfen; Ihre Nachrichten warten, bis es gelingt.",
         "storeUnreachable": "Der Arbeitsbereich konnte nicht gespeichert werden, weil der Snapshot-Speicher nicht erreichbar ist. Bitte wenden Sie sich an Ihre Systemadministration. Ihre Nachrichten warten, bis der Speicher wieder erreichbar ist.",
         "startTimedOut": "Der Arbeitsbereich ist nicht rechtzeitig gestartet; SRW versucht es selbst erneut.",
+        "startOverdue": "Der Arbeitsbereich ist nicht rechtzeitig gestartet. SRW übernimmt ihn, sobald er läuft. Wenn es dabei bleibt, brechen Sie den Job ab oder beenden Sie die Sitzung.",
+        "diskMissing": "Die Festplatte des Arbeitsbereichs ist nicht auffindbar, deshalb kann er nicht starten. Brechen Sie den Job ab oder beenden Sie die Sitzung.",
+        "diskUnusable": "Die Festplatte dieser VM kann nicht verwendet werden. Sie enthält möglicherweise noch Dateien und wurde deshalb nicht ersetzt. Die Systemadministration muss sie sich ansehen, bevor die VM starten kann.",
+        "diskGoesWithVm": "SRW lässt diesen Arbeitsbereich laufen, weil seine Festplatte sonst mit gelöscht werden könnte. Bitte wenden Sie sich an Ihre Systemadministration. Ihre Nachrichten warten, bis das geklärt ist.",
+        "settingsChanged": "Die Einstellungen dieses Jobs wurden nach seinem Start geändert, deshalb kann sein Arbeitsbereich nicht wieder starten. Brechen Sie den Job ab und erstellen Sie einen neuen.",
+        "timeLimitPassed": "Das Zeitlimit dieses Jobs ist abgelaufen, deshalb kann sein Arbeitsbereich nicht wieder starten. Brechen Sie den Job ab und erstellen Sie einen neuen.",
         "snapshotFailed": "Die Dateien des Arbeitsbereichs konnten nicht gespeichert werden. SRW behält den Arbeitsbereich und versucht es selbst erneut.",
-        "workspaceUnreachable": "Der Arbeitsbereich antwortet nicht, daher konnten seine Dateien nicht gespeichert werden."
+        "workspaceUnreachable": "Der Arbeitsbereich antwortet nicht, daher konnten seine Dateien nicht gespeichert werden.",
+        "volumeBeingDeleted": "Das Volume dieses Jobs wird gelöscht, bevor seine Dateien gespeichert wurden."
       },
       "idleAt": "Kann pausieren um",
       "nextRetry": "Nächster Versuch",
@@ -1220,10 +1249,13 @@
       "popupBlocked": "Erlauben Sie Pop-ups für diese Seite und öffnen Sie die IDE erneut.",
       "wakeTimedOut": "Der Start des Arbeitsbereichs dauert länger. Öffnen Sie die IDE erneut, um den Fortschritt zu prüfen.",
       "ideUnavailable": "Die IDE des Arbeitsbereichs ist nicht verfügbar. Versuchen Sie es in Kürze erneut.",
-      "rebuiltFromGit": "Arbeitsbereich am {{time}} aus Git neu aufgebaut. Nicht committete Dateien wurden nicht übernommen."
+      "rebuiltFromGit": "Arbeitsbereich am {{time}} aus Git neu aufgebaut. Nicht gepushte Dateien wurden nicht übernommen.",
+      "rebuiltSavedCopy": "Eine gesicherte Kopie der alten Dateien liegt im Snapshot-Speicher. Sie wurde nicht zurückgespielt."
     },
     "ide": {
-      "fromGit": "Aus dem Git-Repository geöffnet. Nicht committete Dateien fehlen."
+      "fromGit": "Aus dem Git-Repository geöffnet. Nicht gepushte Dateien fehlen.",
+      "copyFromGit": "Änderungen hier werden nicht gespeichert, und diese Kopie wird spätestens am {{time}} gelöscht. Um etwas im Repository des Jobs zu behalten, committen Sie es und führen Sie „git pull --rebase --autostash“ und danach „git push“ aus; oder laden Sie es herunter.",
+      "copy": "Dies ist eine Kopie der Dateien des Jobs: Änderungen hier werden nicht gespeichert, und die Kopie wird spätestens am {{time}} gelöscht. Um etwas im Repository des Jobs zu behalten, committen Sie es und führen Sie „git pull --rebase --autostash“ und danach „git push“ aus; oder laden Sie es herunter. Dateien im Ordner „repos“ können Sie nur herunterladen."
     },
     "delegationChildren": "{{count}} Unteraufträge",
     "promote": {
@@ -1286,6 +1318,9 @@
       "reviewSkippedHint": "Dieser Job sollte vor dem Abschluss von einem Critic geprüft werden. Diese Prüfung hat nie stattgefunden.",
       "heldForReview": "Zur Prüfung angehalten",
       "pausedReason": "Warum er pausiert ist",
+      "projectArchived": "Das Projekt dieses Jobs ist archiviert. Heben Sie die Archivierung auf und setzen Sie den Job dann fort.",
+      "parentStopped": "Der übergeordnete Job läuft gerade nicht. Sobald er weiterläuft, geht auch dieser Job weiter.",
+      "reportParked": "Der Server konnte den letzten Bericht dieses Jobs nicht verarbeiten. Die Systemadministration muss ihn zuerst freigeben.",
       "waitingReason": "Warum er wartet",
       "loading": "Details werden geladen…",
       "model": "Modell",
@@ -1362,6 +1397,7 @@
     "kind": {
       "resource": "Wartet auf Ressourcen für diesen Workspace",
       "count": "Wartet auf die VM-Anzahlgrenze des Controllers",
+      "previous_vm": "Wartet, bis die vorherige VM dieses Workspaces heruntergefahren ist",
       "controller": "Wartet auf Antwort des VM-Controllers",
       "unknown": "Wartet; Kapazitätsquelle nicht verifizierbar"
     },
@@ -1376,6 +1412,21 @@
       "decline": "Ablehnen",
       "accept": "Annehmen",
       "saveFailed": "Die Voreinstellung konnte nicht gespeichert werden. Versuchen Sie es erneut.",
+      "lastChanged": "Zuletzt geändert am {{when}} von {{who}}",
+      "unknownAdmin": "unbekannt"
+    },
+    "snapshotRetention": {
+      "title": "Wie lange gespeicherte Arbeitsbereiche aufbewahrt werden",
+      "hint": "Die Frist beginnt, wenn der Arbeitsbereich zuletzt gespeichert wurde oder die Arbeit endete, je nachdem, was später war. Bei 0 werden die Dateien für immer aufbewahrt. Entfernte Dateien bleiben noch sieben Tage im Snapshot-Speicher.",
+      "endedJobDays": "Beendete Jobs (Tage)",
+      "endedSessionDays": "Beendete Sitzungen (Tage)",
+      "endedSessionDaysHint": "Eine beendete Sitzung ohne Volume braucht diese Dateien, um fortgesetzt zu werden.",
+      "shortenJobs": "Bei der nächsten Bereinigung werden gespeicherte Arbeitsbereiche beendeter Jobs gelöscht, die älter als {{days}} Tage sind.",
+      "shortenJobsOne": "Bei der nächsten Bereinigung werden gespeicherte Arbeitsbereiche beendeter Jobs gelöscht, die älter als 1 Tag sind.",
+      "shortenSessions": "Bei der nächsten Bereinigung werden gespeicherte Arbeitsbereiche beendeter Sitzungen gelöscht, die älter als {{days}} Tage sind.",
+      "shortenSessionsOne": "Bei der nächsten Bereinigung werden gespeicherte Arbeitsbereiche beendeter Sitzungen gelöscht, die älter als 1 Tag sind.",
+      "invalid": "Geben Sie eine ganze Zahl von 0 bis 3650 ein.",
+      "saveFailed": "Die Frist konnte nicht gespeichert werden. Versuchen Sie es erneut.",
       "lastChanged": "Zuletzt geändert am {{when}} von {{who}}",
       "unknownAdmin": "unbekannt"
     },
@@ -3320,6 +3371,7 @@
       "waiting": "Eingereiht · {{count}}",
       "paused": "Warteschlange pausiert · {{count}}",
       "resume": "Fortsetzen",
+      "resumeAsleep": "Der Arbeitsbereich schläft. Senden Sie eine Nachricht, um ihn zu wecken.",
       "starting": "Startet…",
       "held": "Wartet auf den nächsten Schritt",
       "preparing": "Nächster Schritt wird vorbereitet",
@@ -5397,36 +5449,35 @@
     }
   },
   "jobReviewPage": {
-    "title": "Auftragsprüfung",
+    "title": "Prüfung",
     "refresh": "Aktualisieren",
     "loading": "Wird geladen …",
-    "empty": "Keine Aufträge zur Prüfung.",
+    "empty": "Nichts wartet auf Ihre Prüfung",
     "listAriaLabel": "Aufträge zur Prüfung",
-    "pendingBadge": "Prüfung offen",
-    "timeNow": "jetzt"
+    "emptyHint": "Wenn ein Job fertig ist und Ihre Entscheidung braucht, öffnet sich sein Ergebnis hier.",
+    "openJobs": "Jobs öffnen",
+    "previous": "Vorheriger Job",
+    "next": "Nächster Job",
+    "position": "{{index}} von {{count}} offen",
+    "waiting_one": "1 offen",
+    "waiting_other": "{{count}} offen"
   },
   "jobReview": {
     "empty": {
       "selectJob": "Wählen Sie einen Job zur Prüfung aus",
-      "notFound": "Job nicht gefunden",
-      "notPending": "Dieser Job wartet nicht auf eine Prüfung."
+      "notFound": "Job nicht gefunden"
     },
     "loading": "Wird geladen …",
     "sections": {
-      "job": "Job",
-      "summary": "Zusammenfassung",
-      "confidence": "Konfidenz",
-      "deliverables": "Ergebnisse",
-      "agentNotes": "Agent-Notizen",
-      "delivery": "Bereitstellung"
+      "job": "Job-Details",
+      "summary": "Zusammenfassung des Agenten",
+      "agentNotes": "Notizen des Agenten"
     },
     "meta": {
       "jobId": "Job-ID",
       "created": "Erstellt: {{date}}"
     },
-    "summaryEmpty": "Keine Zusammenfassung vorhanden",
     "taskNotDone": "Der Agent gibt an, dass er die Aufgabe nicht erledigen konnte.",
-    "noFrozenData": "Keine eingefrorenen Job-Daten verfügbar",
     "links": {
       "sourceRepository": "Quell-Repository",
       "branch": "Branch {{branch}}",
@@ -5439,17 +5490,16 @@
       },
       "jobWorkspace": "Job-Arbeitsbereich",
       "startingIde": "IDE wird gestartet …",
-      "openIde": "Im Web-IDE öffnen",
+      "openIde": "In der Web-IDE öffnen",
       "openCloudFolder": "Cloud-Ordner öffnen"
     },
-    "cloudFolderDisclaimer": "Vorschau – die Ergebnisse werden in einen geteilten Cloud-Ordner kopiert, den Sie durchsuchen können. Nutzen Sie das Feedback-Feld unten, um Änderungen anzufordern; direkte Änderungen an diesem Ordner erreichen den Agenten nicht und werden überschrieben, wenn der Job fortgesetzt wird.",
+    "cloudFolderDisclaimer": "Die Ergebnisse werden in diesen geteilten Ordner kopiert. Änderungen dort erreichen den Agenten nicht und werden ersetzt, wenn der Job weiterläuft.",
     "outbox": {
-      "delivered": "{{count}} Datei(en) im Cloud-Ordner des Jobs.",
       "failed": "Das Kopieren in den Cloud-Ordner des Jobs ist fehlgeschlagen: {{reason}}.",
       "unshared": {
-        "no_account": "Er ist noch nicht für Sie freigegeben: einmal in der Cloud anmelden, dann neu synchronisieren.",
-        "rate_limited": "Er ist noch nicht für Sie freigegeben: die Cloud begrenzt gerade neue Freigaben. In ein paar Minuten neu synchronisieren.",
-        "share_failed": "Er ist noch nicht für Sie freigegeben: die Freigabe ist fehlgeschlagen. Neu synchronisieren, um es erneut zu versuchen."
+        "no_account": "Er ist noch nicht für Sie freigegeben: Melden Sie sich einmal in der Cloud an und synchronisieren Sie dann neu.",
+        "rate_limited": "Er ist noch nicht für Sie freigegeben: Die Cloud begrenzt gerade neue Freigaben. Synchronisieren Sie in ein paar Minuten neu.",
+        "share_failed": "Er ist noch nicht für Sie freigegeben: Die Freigabe ist fehlgeschlagen. Synchronisieren Sie neu, um es erneut zu versuchen."
       },
       "reason": {
         "backend_unavailable": "keine Haupt-Cloud war erreichbar",
@@ -5458,7 +5508,9 @@
         "file_missing": "eine zu kopierende Datei fehlt",
         "copy_failed": "die Dateien konnten nicht kopiert werden",
         "owner_unavailable": "der Job oder sein Besitzer existiert nicht mehr"
-      }
+      },
+      "delivered_one": "1 Datei im Cloud-Ordner des Jobs.",
+      "delivered_other": "{{count}} Dateien im Cloud-Ordner des Jobs."
     },
     "projectFolder": {
       "nothingToReview": "Keine Änderungen an der Kopie des Projektordners zu prüfen.",
@@ -5468,23 +5520,24 @@
     },
     "reviewSessionHint": "Startet eine Sitzung im Modus „Nur lesen“ in einem frischen Sandbox-Checkout des bereitgestellten Branches mit Modell, Projekt und Konnektoren dieses Jobs. Job-spezifische Arbeitsbereichs- und Tool-Einstellungen werden nicht kopiert.",
     "vmUpgrade": {
-      "title": "Sudo erforderlich",
-      "reason": "Der Agent hat einen privilegierten Befehl in einem gehärteten Container versucht:",
-      "hint": "Für vollen Sudo-Zugriff (über das Genehmigungssystem) auf eine VM upgraden oder ohne VM fortsetzen (der Agent passt sich an).",
-      "upgrading": "Upgrade läuft …",
-      "upgradeToVm": "Auf VM upgraden",
+      "title": "Der Agent braucht Administratorrechte",
+      "reason": "Er wollte diesen Befehl ausführen, den sein Arbeitsbereich nicht erlaubt:",
+      "hint": "Verschieben Sie den Job auf eine virtuelle Maschine, auf der der Agent Administratorrechte anfragen kann, oder setzen Sie ihn ohne VM fort. Dann sucht der Agent einen anderen Weg.",
+      "upgrading": "Wird verschoben …",
+      "upgradeToVm": "Auf eine VM verschieben",
       "resuming": "Wird fortgesetzt …",
       "resumeWithoutVm": "Ohne VM fortsetzen"
     },
     "actions": {
-      "confirmApprove": "Genehmigen bestätigen?",
+      "continuing": "Wird fortgesetzt …",
+      "continue": "Fortsetzen",
+      "confirmApprove": "Zum Genehmigen erneut klicken",
       "approving": "Wird genehmigt …",
       "approve": "Genehmigen",
       "approvePhase": "Genehmigen und fortsetzen",
-      "orContinueFeedback": "oder mit Feedback fortsetzen",
-      "feedbackPlaceholder": "Feedback oder zusätzliche Anweisungen für den Agenten eingeben …",
-      "resuming": "Wird fortgesetzt …",
-      "continueWithFeedback": "Mit Feedback fortsetzen",
+      "feedbackPlaceholder": "Was soll anders sein? Der Agent macht damit weiter.",
+      "resuming": "Wird gesendet …",
+      "continueWithFeedback": "An den Agenten senden",
       "viewerHint": "Nur die Person, der der Job gehört, und Bearbeiter des Projekts können diesen Job genehmigen, fortsetzen oder Feedback senden.",
       "exportingToCloud": "Wird exportiert …",
       "exportToCloud": "In die Cloud exportieren",
@@ -5493,16 +5546,233 @@
       "preparingReviewSession": "Prüfsitzung wird vorbereitet …"
     },
     "messages": {
-      "approved": "Job erfolgreich genehmigt.",
-      "approveFailed": "Job konnte nicht genehmigt werden. Details in der Konsole.",
-      "upgradeInitiated": "VM-Upgrade eingeleitet. Der Job wird fortgesetzt, sobald die VM bereit ist.",
-      "upgradeFailed": "VM-Upgrade fehlgeschlagen. Details in der Konsole.",
-      "continuing": "Job wird fortgesetzt. Der Agent nimmt die Ausführung wieder auf.",
-      "continueFailed": "Job konnte nicht fortgesetzt werden. Details in der Konsole.",
-      "resumedWithFeedback": "Job mit Feedback fortgesetzt. Der Agent arbeitet weiter.",
-      "resumeFailed": "Job konnte nicht fortgesetzt werden. Details in der Konsole.",
-      "openCloudFolderFailed": "Cloud-Ordner konnte nicht geöffnet werden. Details in der Konsole.",
-      "reviewSessionFailed": "Prüfsitzung konnte nicht erstellt werden. Details in der Konsole."
+      "approved": "Genehmigt. Der Job ist abgeschlossen.",
+      "approveFailed": "Der Job konnte nicht genehmigt werden. {{reason}}",
+      "upgradeInitiated": "Der Job wechselt auf eine VM und läuft dort weiter, sobald sie bereit ist.",
+      "upgradeFailed": "Der Job konnte nicht auf eine VM verschoben werden. {{reason}}",
+      "continuing": "Der Agent macht weiter.",
+      "continueFailed": "Der Job konnte nicht fortgesetzt werden. {{reason}}",
+      "resumedWithFeedback": "Gesendet. Der Agent macht mit Ihrem Feedback weiter.",
+      "resumeFailed": "Ihr Feedback konnte nicht gesendet werden. {{reason}}",
+      "openCloudFolderFailed": "Der Cloud-Ordner konnte nicht geöffnet werden. Bitte versuchen Sie es erneut.",
+      "reviewSessionFailed": "Die Prüfsitzung konnte nicht erstellt werden. Bitte versuchen Sie es erneut."
+    }
+  },
+  "jobResult": {
+    "queued": "Wartet auf einen Agenten",
+    "byline": {
+      "finished": "Abgegeben am {{date}}",
+      "created": "Gestartet am {{date}}",
+      "expert": "von {{name}}",
+      "project": "in {{name}}"
+    },
+    "verdict": {
+      "waiting": {
+        "ready": "Bereit zur Prüfung",
+        "look": "Bitte genauer ansehen",
+        "problem": "Etwas fehlt oder ist fehlgeschlagen"
+      },
+      "done": {
+        "ready": "Fertig, keine bekannten Probleme",
+        "look": "Fertig, mit offenen Punkten",
+        "problem": "Fertig, aber etwas fehlt oder ist fehlgeschlagen"
+      },
+      "working": "Bisheriges Ergebnis. Der Agent hat noch kein neues abgegeben.",
+      "sentBack": "Zurückgegeben. Unten sehen Sie das bisherige Ergebnis.",
+      "checking": "Ein zweiter Agent prüft dieses Ergebnis",
+      "stopped": "Der Job wurde beendet. Das hat er abgegeben."
+    },
+    "reason": {
+      "deliverable_missing_one": "{{names}} fehlt: Der Agent hat die Datei genannt, sie liegt aber nicht in den Dateien des Jobs.",
+      "deliverable_missing_other": "{{count}} Ergebnisse fehlen: {{names}}.",
+      "deliverable_empty_one": "{{names}} ist leer.",
+      "deliverable_empty_other": "{{count}} Ergebnisse sind leer: {{names}}.",
+      "check_failed_one": "Eine Prüfung ist fehlgeschlagen: {{names}}.",
+      "check_failed_other": "{{count}} Prüfungen sind fehlgeschlagen: {{names}}.",
+      "review_blocking_one": "Der prüfende Agent hat es wegen eines offenen Punkts zurückgegeben.",
+      "review_blocking_other": "Der prüfende Agent hat es wegen {{count}} offener Punkte zurückgegeben.",
+      "deliverable_unchecked_one": "Ein Ergebnis konnte nicht geprüft werden, weil die Dateien des Jobs nicht erreichbar waren.",
+      "deliverable_unchecked_other": "{{count}} Ergebnisse konnten nicht geprüft werden, weil die Dateien des Jobs nicht erreichbar waren.",
+      "evidence_unavailable_one": "Ein Nachweis konnte nicht gelesen werden: {{names}}.",
+      "evidence_unavailable_other": "{{count}} Nachweise konnten nicht gelesen werden: {{names}}.",
+      "review_findings_one": "Der prüfende Agent hat eine Anmerkung hinterlassen.",
+      "review_findings_other": "Der prüfende Agent hat {{count}} Anmerkungen hinterlassen.",
+      "agent_unsure_one": "Der Agent ist sich bei diesem Ergebnis selbst nicht sicher.",
+      "agent_unsure_other": "Der Agent ist sich bei diesem Ergebnis selbst nicht sicher.",
+      "review_returned": "Der prüfende Agent hat es nicht akzeptiert, aber keinen offenen Punkt genannt.",
+      "nothing_to_check_one": "Der Agent hat weder Dateien noch Prüfungen genannt. Es gibt nur seine Zusammenfassung.",
+      "nothing_to_check_other": "Der Agent hat weder Dateien noch Prüfungen genannt. Es gibt nur seine Zusammenfassung."
+    },
+    "fact": {
+      "deliverablesAll_one": "SRW hat das Ergebnis in den Job-Dateien gefunden.",
+      "deliverablesAll_other": "SRW hat alle {{count}} Ergebnisse in den Job-Dateien gefunden.",
+      "deliverablesAll_two": "SRW hat beide Ergebnisse in den Job-Dateien gefunden.",
+      "elsewhereMore_one": "1 weiteres liegt woanders und ist ungeprüft.",
+      "elsewhereMore_other": "{{count}} weitere liegen woanders und sind ungeprüft.",
+      "elsewhere_one": "Das Ergebnis liegt an anderer Stelle, SRW hat es daher nicht geprüft.",
+      "elsewhere_other": "Die {{count}} Ergebnisse liegen an anderer Stelle, SRW hat sie daher nicht geprüft.",
+      "pullRequest": "Die Arbeit liegt im Pull Request #{{number}}.",
+      "quotesUnconfirmed_one": "1 von {{total}} Zitaten ist nicht durch seine Quelle bestätigt.",
+      "quotesUnconfirmed_other": "{{count}} von {{total}} Zitaten sind nicht durch ihre Quelle bestätigt.",
+      "notChecked_one": "Einen Punkt hat der Agent nicht geprüft: {{names}}.",
+      "notChecked_other": "{{count}} Punkte hat der Agent nicht geprüft: {{names}}.",
+      "noChecks": "Der Agent meldet keine Prüfungen."
+    },
+    "pause": {
+      "title": "Pause zwischen zwei Phasen",
+      "text": "Der Agent hat eine Phase abgeschlossen und wartet auf Sie. Setzen Sie den Job fort oder teilen Sie dem Agenten zuerst mit, was er anders machen soll."
+    },
+    "failed": {
+      "title": "Das Ergebnis konnte nicht geladen werden",
+      "text": "Versuchen Sie es erneut, bevor Sie entscheiden. Dateien und Prüfungen werden nicht angezeigt.",
+      "again": "Das hat wieder nicht geklappt. Versuchen Sie es gleich noch einmal oder entscheiden Sie ohne Dateien und Prüfungen.",
+      "stale": "Der neueste Stand konnte nicht geladen werden. Was Sie sehen, ist möglicherweise veraltet."
+    },
+    "none": {
+      "title": "Noch nichts abgegeben",
+      "text": "Dieser Job hat noch kein Ergebnis gemeldet. Es erscheint hier, sobald der Agent fertig ist.",
+      "titleEnded": "Es wurde nichts abgegeben",
+      "titleFailed": "Der Job ist fehlgeschlagen, bevor er etwas abgegeben hat",
+      "textEnded": "Dieser Job hat kein Ergebnis gemeldet."
+    },
+    "desk": {
+      "label": "Was der Job abgegeben hat",
+      "list": "Dateien",
+      "deliverables": "Ergebnisse",
+      "evidence": "Nachweise",
+      "incomplete": "Hier fehlt etwas"
+    },
+    "state": {
+      "missing": "Fehlt",
+      "empty": "Leer",
+      "elsewhere": "An anderer Stelle",
+      "unchecked": "Nicht geprüft",
+      "unreadable": "Nicht lesbar"
+    },
+    "item": {
+      "missing": {
+        "title": "{{name}} fehlt",
+        "text": "Der Agent hat {{path}} genannt, die Datei liegt aber nicht in den Dateien des Jobs. Fordern Sie Änderungen an, damit sie geliefert wird."
+      },
+      "empty": {
+        "title": "{{name}} ist leer",
+        "text": "{{path}} ist vorhanden, hat aber keinen Inhalt."
+      },
+      "in_repository": {
+        "title": "{{name}} liegt im Repository des Projekts",
+        "text": "Öffnen Sie den Branch oder den Pull Request, um {{path}} zu sehen."
+      },
+      "knowledge_note": {
+        "title": "{{name}} ist eine Wissensnotiz",
+        "text": "Sie finden sie in der Wissensdatenbank des Projekts."
+      },
+      "pull_request": {
+        "title": "Als Pull Request geliefert",
+        "text": "Öffnen Sie ihn unter Nächste Schritte."
+      },
+      "storage_unavailable": {
+        "title": "{{name}} wurde nicht geprüft",
+        "text": "Die Dateien des Jobs sind gerade nicht erreichbar. Aktualisieren Sie, um es erneut zu versuchen."
+      },
+      "unreadable": {
+        "title": "{{name}} konnte nicht gelesen werden",
+        "text": "Die Datei wurde nach der Abgabe geändert, ist zu groß oder nicht mehr vorhanden."
+      },
+      "folder": {
+        "title": "{{name}} ist ein Ordner mit {{count}} Dateien",
+        "text": "Öffnen Sie den Job-Arbeitsbereich, um {{path}} zu durchsuchen."
+      },
+      "noPreview": {
+        "title": "Keine Vorschau für diesen Dateityp",
+        "text": "Laden Sie {{path}} herunter, um die Datei zu öffnen."
+      },
+      "too_large": {
+        "title": "{{name}} ist zu groß, um hier geöffnet zu werden",
+        "text": "Öffnen Sie den Job-Arbeitsbereich, um {{path}} abzurufen."
+      }
+    },
+    "viewer": {
+      "loading": "Datei wird geladen",
+      "failed": "Die Datei konnte nicht geladen werden",
+      "retry": "Erneut versuchen",
+      "download": "Herunterladen",
+      "expand": "Im Vollbild ansehen",
+      "close": "Schließen",
+      "fit": "An das Fenster anpassen",
+      "actualSize": "In voller Größe zeigen",
+      "previous": "Zurück",
+      "next": "Weiter",
+      "position": "{{index}} von {{count}}",
+      "collected": "Aus dem Nachweisordner ergänzt",
+      "noPdf": "Dieser Browser kann PDF-Dateien hier nicht anzeigen",
+      "damaged": "Dieses Bild kann nicht angezeigt werden. Die Datei ist möglicherweise beschädigt."
+    },
+    "checks": {
+      "title": "Was der Agent geprüft hat",
+      "passed": "Erfolgreich",
+      "failed": "Fehlgeschlagen",
+      "not_checked": "Nicht geprüft",
+      "count": {
+        "passed": "{{count}} bestanden",
+        "failed": "{{count}} fehlgeschlagen",
+        "not_checked": "{{count}} nicht geprüft"
+      }
+    },
+    "part": {
+      "task": "Aufgabe",
+      "result": "Ergebnis",
+      "status": "Aktueller Stand",
+      "next": "Nächste Schritte"
+    },
+    "task": {
+      "more": "Ganze Aufgabe anzeigen",
+      "less": "Weniger anzeigen"
+    },
+    "next": {
+      "code": "Code",
+      "workspace": "Arbeitsbereich",
+      "projectFolder": "Projektordner"
+    },
+    "cloud": {
+      "title": "Cloud-Ordner",
+      "hint": "Kopiert die Ergebnisse in einen Cloud-Ordner, der mit der Person geteilt wird, der der Job gehört. Nachweise bleiben hier."
+    },
+    "review": {
+      "title": "Zweite Prüfung",
+      "count": {
+        "none": "Keine offenen Punkte",
+        "returned": "Nicht akzeptiert",
+        "mustFix_one": "1 Punkt zu beheben",
+        "mustFix_other": "{{count}} Punkte zu beheben",
+        "remark_one": "1 Anmerkung",
+        "remark_other": "{{count}} Anmerkungen"
+      },
+      "mustFix": "Muss behoben werden:",
+      "remark": "Anmerkung:",
+      "clean": "Ein anderer Agent hat das Ergebnis geprüft. Nach Runde {{rounds}} ist nichts offen.",
+      "open": "Ein anderer Agent hat das Ergebnis geprüft. Offen nach Runde {{rounds}}:",
+      "returned": "Ein anderer Agent hat das Ergebnis in Runde {{rounds}} zurückgegeben."
+    },
+    "citations": {
+      "title": "Quellen",
+      "text": "{{verified}} von {{total}} Zitaten wurden in ihrer Quelle gefunden."
+    },
+    "decision": {
+      "requestChanges": "Änderungen anfordern",
+      "giveFeedback": "Feedback geben",
+      "cancel": "Abbrechen",
+      "approveAnyway": "Trotzdem genehmigen",
+      "sent": "Sie haben angefordert:",
+      "next": "Nächsten Job prüfen",
+      "note": "„Genehmigen“ schließt den Job ab. „Änderungen anfordern“ schickt ihn an den Agenten zurück.",
+      "noteStop": "Der Job wartet, bis Sie entscheiden.",
+      "noteEnded": "Der Job läuft nicht mehr. Mit „Fortsetzen“ startet der Agent erneut.",
+      "noteFeedback": "Der Job läuft nicht mehr. Geben Sie Feedback, damit er weitergeht.",
+      "noteFailed": "Mit „Fortsetzen“ startet der Agent mit denselben Einstellungen erneut. Für andere Einstellungen legen Sie mit dieser Aufgabe einen neuen Job an.",
+      "startOver": "Neuer Job mit dieser Aufgabe",
+      "mergeFirst": "Führen Sie Pull Request #{{number}} zusammen, bevor Sie genehmigen.",
+      "mergeClosed": "Pull Request #{{number}} wurde geschlossen, ohne zusammengeführt zu werden. Dieser Job kann daher nicht genehmigt werden.",
+      "openPullRequest": "Öffnen"
     }
   },
   "jobDiffReview": {
@@ -6298,20 +6568,51 @@
       "project.not_found": "Dieses Projekt existiert nicht mehr.",
       "project_archived": "Dieses Projekt ist archiviert. Heben Sie die Archivierung auf, bevor Sie neue Arbeit anlegen.",
       "permission.denied": "Dafür fehlt Ihnen die Berechtigung.",
+      "volume_replaced": "Der Speicher dieses Arbeitsbereichs wurde ersetzt. Bitten Sie einen Administrator um Hilfe, bevor Sie ihn löschen.",
       "nothing_staged": "Es sind keine bereitgestellten Änderungen mehr vorhanden — sie wurden anderswo übernommen oder verworfen.",
       "no_protected_mount": "Diese Session hat keinen geschützten Cloud-Mount mehr, ihre bereitgestellten Änderungen können also nicht übernommen werden.",
-      "job_state_conflict": "Der Arbeitsbereich des Jobs hat sich während dieser Anfrage geändert. Laden Sie den Job neu und versuchen Sie es noch einmal.",
+      "job_state_conflict": "Der Job oder sein Arbeitsbereich hat sich während dieser Anfrage geändert. Laden Sie den Job neu und sehen Sie sich seinen Zustand an, bevor Sie es noch einmal versuchen.",
       "workspace_cleanup_in_progress": "Der Arbeitsbereich vom letzten Lauf dieses Jobs wird noch aufgeräumt. Versuchen Sie es in einer Minute noch einmal. Bleibt es länger als eine halbe Stunde so, muss eine Administratorin oder ein Administrator den Arbeitsbereich prüfen.",
+      "workspace_files_not_saved": "Die Dateien dieses Jobs sind noch nicht gespeichert, deshalb wurde er nicht fortgesetzt. SRW versucht es gerade erneut. Um ihn ohne diese Dateien fortzusetzen, öffnen Sie den Job: Dort werden Sie vorher gefragt.",
       "workspace_start_failed": "Der Arbeitsbereich des Jobs konnte nicht starten, und ein erneutes Fortsetzen würde genauso scheitern. Bitten Sie eine Administratorin oder einen Administrator, Image und Einstellungen des Arbeitsbereichs zu prüfen.",
       "workspace_retirement_refused": "Der Arbeitsbereich, der nicht gestartet ist, konnte noch nicht ersetzt werden. Versuchen Sie „Fortsetzen“ in einer Minute noch einmal.",
       "workspace_retirement_unavailable": "Diese Installation kann den Arbeitsbereich des Jobs nicht ersetzen.",
-      "job_workspace_kept": "Dieser Job hält seinen Arbeitsbereich noch. Brich den Job zuerst ab; gelöscht werden kann er, sobald sein Arbeitsbereich freigegeben ist, etwa eine Minute später.",
+      "session_was_resumed": "Die Sitzung wurde nicht gelöscht: Sie wurde inzwischen fortgesetzt. Löschen Sie sie noch einmal, wenn sie trotzdem gelöscht werden soll.",
+      "session_disk_being_deleted": "Die Sitzung kann noch nicht fortgesetzt werden: Die Festplatte ihrer VM wird gerade noch gelöscht. Versuchen Sie es gleich noch einmal.",
+      "session_vm_is_starting": "Die Sitzung wacht gerade auf, und ihre VM muss laufen, bevor die Sitzung beendet oder gelöscht werden kann. Das kann eine Weile dauern, wenn für die VM kein Platz ist. Es wurde nichts geändert. Versuchen Sie es noch einmal, wenn die VM läuft.",
+      "session_vm_did_not_start": "Die Sitzung wurde weder beendet noch gelöscht: Ihre VM ist nicht gestartet, und dafür muss sie laufen. Es wurde nichts geändert. Öffnen Sie die Sitzung, damit SRW den Start noch einmal versucht. Versuchen Sie es noch einmal, wenn die VM läuft. Wenn die VM wieder nicht startet, muss sich die Systemadministration das ansehen.",
+      "session_vm_start_needs_help": "Die Sitzung wurde weder beendet noch gelöscht: Ihre VM ist nicht gestartet, und dafür muss sie laufen. Es wurde nichts geändert. Die Systemadministration muss sich das ansehen.",
+      "session_end_left_open": "Die Sitzung wird bereits beendet, und das begann, bevor ihre VM da war. Es wurde nichts geändert, und ihre Festplatte bleibt erhalten. Wenn die Sitzung in ein paar Minuten nicht beendet ist, muss sich die Systemadministration das ansehen. Um sie zu löschen, klicken Sie noch einmal auf „Löschen“, wenn sie beendet ist.",
+      "vm_check_failed": "Es ließ sich nicht prüfen, ob die VM des Jobs und ihre Festplatte weg sind. Der Job wurde nicht gelöscht. Versuchen Sie es in ein paar Minuten noch einmal.",
+      "job_workspace_kept": "Dieser Job hält seinen Arbeitsbereich noch. Brechen Sie den Job zuerst ab; gelöscht werden kann er, sobald sein Arbeitsbereich freigegeben ist, etwa eine Minute später.",
       "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuchen Sie das Löschen in einer Minute noch einmal.",
+      "job_git_needs_admin": "Von diesem Job wurde nichts gelöscht: SRW kann sein Git-Repository nicht löschen. Ein Administrator muss das zuerst beheben; das Log des Servers nennt den Grund. Löschen Sie den Job danach noch einmal.",
+      "job_git_unreachable": "Git ist gerade nicht erreichbar, deshalb wurde von diesem Job nichts gelöscht. Versuchen Sie es gleich noch einmal.",
+      "job_running": "Der Job wurde nicht gelöscht: Ein Agent arbeitet noch daran. Brechen Sie den Job zuerst ab und löschen Sie ihn dann.",
+      "job_not_cancelled": "Der Job wurde nicht gelöscht: Seine VM läuft noch. Brechen Sie den Job zuerst ab und löschen Sie ihn dann.",
+      "vm_in_use": "Der Job wurde nicht gelöscht: Seine VM wird gerade angelegt, noch benutzt oder aufgeräumt. Löschen Sie den Job in einer Minute noch einmal.",
+      "job_editor_open": "Der Editor dieses Jobs ist offen. Schließen Sie ihn und versuchen Sie es dann noch einmal.",
+      "job_approval_pending": "Der Job wurde nicht gelöscht: Seine Freigabe wird noch in sein Repository und sein Projekt geschrieben. Löschen Sie den Job in einer Minute noch einmal.",
+      "job_cancelled_vm_not_given_up": "Der Job wurde abgebrochen. Seine VM wurde nie angelegt und wird gerade aufgegeben. Löschen Sie den Job in einer Minute noch einmal.",
+      "job_vm_not_made": "Der Job wurde nicht gelöscht: Seine VM ist noch nicht angelegt, und diese Version von SRW kann sie nicht zurücknehmen. Der Job ist unverändert. Warten Sie, bis der Job seine VM hat, brechen Sie ihn dann ab und löschen Sie ihn.",
+      "job_vm_not_made_let_it_end": "Der Job wurde nicht gelöscht: Seine VM ist noch nicht angelegt. Lassen Sie den Job zu Ende laufen und löschen Sie ihn dann. Brechen Sie ihn nicht ab, denn danach kann dieser Server ihn nicht mehr löschen.",
+      "job_vm_creation_stopped": "Der Job wurde nicht gelöscht: Das Anlegen seiner VM wurde angehalten. Setzen Sie den Job fort. Sobald seine VM da ist, brechen Sie den Job ab und löschen Sie ihn dann.",
+      "job_vm_creation_stopped_let_it_end": "Der Job wurde nicht gelöscht: Das Anlegen seiner VM wurde angehalten. Setzen Sie den Job fort, lassen Sie ihn zu Ende laufen und löschen Sie ihn dann. Brechen Sie ihn nicht ab, denn danach kann dieser Server ihn nicht mehr löschen.",
+      "vm_recovery_paused": "Der Job wurde nicht gelöscht: Die Wiederherstellung seiner VM ist pausiert und geht nicht von selbst weiter. Versuchen Sie die Wiederherstellung erneut, oder brechen Sie den Job ab, wenn er noch nicht beendet ist. Löschen Sie ihn dann.",
+      "job_vm_delete_left_open": "Der Job wurde nicht gelöscht: Ein früheres Löschen seiner VM ist nicht abgeschlossen. Der Job ist unverändert. Löschen Sie die VM noch einmal mit DELETE /api/vms/{id} und dann den Job. Wenn die VM nicht antwortet, kann diese Version von SRW das nicht abschließen: Löschen Sie den Job dann nach einem Update von SRW noch einmal.",
+      "job_disk_delete_needs_update": "Dieser Job kann noch nicht gelöscht werden: Seine Festplatte wurde behalten, als seine VM gestoppt wurde, und diese Version von SRW kann eine solche Festplatte nicht löschen. Es wurde nichts gelöscht, und der Job ist unverändert. Löschen Sie ihn nach einem Update von SRW noch einmal.",
+      "job_vm_delete_needs_update": "Dieser Job kann noch nicht gelöscht werden: Diese Version von SRW kann das Löschen seiner VM nicht abschließen. Es wurde nichts gelöscht, und der Job ist unverändert. Löschen Sie ihn nach einem Update von SRW noch einmal.",
+      "job_disk_being_deleted": "Die Festplatte dieses Jobs wird gerade gelöscht. Löschen Sie den Job noch einmal, um es abzuschließen.",
+      "job_vm_not_ready": "Der Job wurde nicht fortgesetzt: Seine VM ist noch nicht bereit. Wenn die VM noch startet, läuft der Job von selbst weiter. Wenn es so bleibt, brechen Sie den Job ab. Sobald seine VM weg ist, können Sie ihn fortsetzen.",
+      "job_vm_still_there": "Der Job wurde nicht fortgesetzt: Seine alte VM ist noch da. Versuchen Sie es in einigen Minuten noch einmal. Wenn es so bleibt, muss die Systemadministration die noch benötigten Dateien herauskopieren und die VM löschen. Danach können Sie den Job fortsetzen.",
+      "job_old_vm_left": "Die Systemadministration muss die alte VM dieses Jobs löschen. Danach können Sie ihn fortsetzen.",
+      "job_old_vm_counted": "SRW hält für die alte VM dieses Jobs noch CPU und Arbeitsspeicher reserviert. Die Systemadministration muss sich das ansehen. Danach können Sie ihn fortsetzen.",
+      "job_disk_delete_left_open": "Der Job wurde nicht fortgesetzt: Das Löschen seiner VM ist nicht abgeschlossen. Der Job ist unverändert. Löschen Sie die VM noch einmal mit DELETE /api/vms/{id} und setzen Sie den Job dann fort. Wenn die VM nicht antwortet, kann diese Version von SRW das nicht abschließen: Versuchen Sie es nach einem Update von SRW noch einmal.",
       "live_talk_running": "Das Gespräch des Jobs läuft noch und ließ sich nicht beenden. Beenden Sie das Gespräch oder versuchen Sie das Löschen in einigen Minuten noch einmal.",
       "staging_missing": "Der bereitgestellte Inhalt ist im Speicher nicht mehr vorhanden und kann daher nicht übernommen werden. Stellen Sie die Änderungen erneut bereit und prüfen Sie sie noch einmal.",
       "invalid_epoch": "Diese Prüfung ist veraltet. Laden Sie sie neu und entscheiden Sie erneut.",
       "completion_parked": "Der letzte Bericht dieses Jobs konnte nicht verarbeitet werden und wartet auf einen Administrator. Der Job lässt sich fortsetzen, sobald ein Administrator den Bericht wieder freigibt oder auflöst.",
-      "feedback_required": "Dieser Job wartet auf eine Prüfung. Schreiben Sie als Feedback, was er ändern soll, oder genehmigen Sie ihn."
+      "feedback_required": "Dieser Job hat für eine Prüfung angehalten. Öffnen Sie sein Ergebnis und geben Sie Feedback, um ihn fortzusetzen."
     },
     "projects": {
       "loadFailed": "Projekte konnten nicht geladen werden.",
@@ -6381,7 +6682,7 @@
       "paused": "Job pausiert",
       "resumed": "Job fortgesetzt",
       "recoveryRetry": "Wiederherstellung des Arbeitsbereichs gestartet",
-      "approved": "Job freigegeben",
+      "approved": "Job genehmigt",
       "vmUpgradeStarted": "VM-Upgrade gestartet",
       "replySent": "Antwort gesendet",
       "exportedToCloud": "{{count}} Datei(en) nach {{folder}} exportiert",
@@ -7028,7 +7329,9 @@
       "asleep": "Workspace schläft",
       "waking": "Workspace wird geweckt",
       "releasing": "Workspace wird schlafen gelegt",
-      "held": "Workspace braucht Aufmerksamkeit"
+      "held": "Workspace braucht Aufmerksamkeit",
+      "volume_missing": "Speicher des Workspace ist nicht mehr da",
+      "volume_replaced": "Speicher des Workspace wurde ersetzt"
     },
     "page": {
       "title": "Legion",

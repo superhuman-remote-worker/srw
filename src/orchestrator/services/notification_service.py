@@ -296,12 +296,26 @@ class NotificationService:
         context = ActionContext(notification=row, user=user, params=merged, db=self._db)
         result = await handler(context)
 
-        updated = await self._db.stamp_notification_interacted(row["id"])
+        # The action is done. An error from here on is only logged: answered as
+        # a failed action, it would have the person do it (a reply) again.
+        updated = row
+        try:
+            updated = await self._db.stamp_notification_interacted(row["id"]) or updated
+        except Exception:
+            logger.exception("notification %s: acted on, but not stamped", row["id"])
         if result.resolve:
-            updated = await self._db.resolve_notification(
-                row["id"], resolved_by=result.resolved_by or f"user:{user.get('id')}"
-            )
-        updated = updated or row
+            resolved_by = result.resolved_by or f"user:{user.get('id')}"
+            try:
+                updated = (
+                    await self._db.resolve_notification(
+                        row["id"], resolved_by=resolved_by
+                    )
+                    or updated
+                )
+            except Exception:
+                logger.exception(
+                    "notification %s: acted on, but not resolved", row["id"]
+                )
         self._broadcast_update(
             str(updated["recipient_id"]),
             {

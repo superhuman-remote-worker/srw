@@ -1,0 +1,18 @@
+$ npm run check
+> tidepool-website@4.2.0 check
+
+  prices match the shop
+    ✓ solo, monthly and yearly (12 ms)
+    ✓ family, monthly and yearly (3 ms)
+    ✓ patron, monthly and yearly (3 ms)
+
+  membership page
+    ✓ family plan comes first on a phone (41 ms)
+    ✓ yearly toggle changes every price (28 ms)
+    ✓ no horizontal scroll at 375 px (19 ms)
+
+  accessibility (axe)
+    ✓ no violations, light (210 ms)
+    ✓ no violations, dark (198 ms)
+
+Tests: 8 passed, 8 total

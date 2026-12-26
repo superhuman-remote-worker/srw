@@ -273,7 +273,10 @@ def _format_action_error(
 # "21": named project officers built from two automations and ordinary
 # Centurion sessions.
 # "22": remove commission_officer. Existing posts can still be stood down.
-MCP_TOOL_SCHEMA_REVISION = "22"
+# "23": get_job_completion_report leads with the server's verdict and says what
+# became of each deliverable; the evidence tools name the kinds document,
+# recording and file.
+MCP_TOOL_SCHEMA_REVISION = "23"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 
@@ -2922,7 +2925,9 @@ async def get_persistent_thread(thread_id: str) -> str:
 
 
 @mcp_tool
-async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
+async def end_persistent_thread(
+    thread_id: str, permanent: bool = False, force: bool = False
+) -> str:
     """End a session, or delete it permanently.
 
     MUTATION: If permanent=False (default), the thread is soft-ended and
@@ -2933,13 +2938,22 @@ async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
     Args:
         thread_id: Thread UUID to end or delete
         permanent: If true, permanently delete instead of soft-end
+        force: End it although its agent is working or files of a cloud folder
+            are not uploaded yet: the running turn is stopped, and what is not
+            uploaded by then is lost (the result lists these files). A permanent
+            delete then also removes files that wait in the session's home folder
+            for the next message, or were put aside there
+            (~/unsent-cloud-files). The refusal names them: ask the person before
+            you use it for those
 
     Returns:
         Action result with status
     """
     client = _get_client()
     try:
-        result = await client.end_persistent_thread(thread_id, permanent=permanent)
+        result = await client.end_persistent_thread(
+            thread_id, permanent=permanent, force=force
+        )
         return fmt.format_thread_action_result(
             "delete_thread" if permanent else "end_thread", thread_id, result
         )

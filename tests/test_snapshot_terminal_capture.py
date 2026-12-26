@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import io
 import logging
@@ -10,24 +11,29 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from botocore.exceptions import ClientError
 
 from orchestrator.services.snapshot_service import (
     CAPTURE_STOPPED_ERROR,
     CHECKOUT_TOKEN_STRIP_FAILED_STATUS,
     CREDENTIAL_EXCLUDE_PATTERNS,
+    SNAPSHOT_LIMIT_FACTOR,
     SnapshotService,
+    SnapshotStoreUnreachable,
     _may_record_failure,
     _read_stream_tail,
     _snapshot_tar_pipeline,
     _tool_error_lines,
     snapshot_tmp_dir,
 )
+from shared.runtime.services.cloud_mount import UNSENT_FILES_DIR
 
 
 def _capture_process(*, stdout: list[bytes], returncode: int) -> MagicMock:
@@ -188,7 +194,7 @@ def _store() -> MagicMock:
 
 
 async def _capture_into(
-    record: _SnapshotRecord, *, process=None, authority=None, s3=None
+    record: _SnapshotRecord, *, process=None, authority=None, s3=None, **asked
 ) -> tuple[bool, SnapshotService]:
     """One non-strict Pod capture of job ``job-token`` with the real upload:
     the SSH child ``process`` (one that sends ``b"archive"`` by default), the
@@ -216,6 +222,7 @@ async def _capture_into(
             22,
             source_type="pod",
             capture_authority=authority,
+            **asked,
         )
     return captured, service
 
@@ -898,6 +905,8 @@ def test_strict_archive_omits_connector_credentials_and_keeps_user_ssh(
             ".cache/srw/rclone/t1/workspace/.bearer.token.Xy12AbCd": "bearer\n",
             ".cache/srw/rclone/t1/workspace/bearer-helper.sh": "exec cat token\n",
             ".cache/srw/rclone/t1/workspace/vfs-cache/vfs/r/notes.md": "cached\n",
+            # Files of a retired cloud folder that were never uploaded.
+            f"{UNSENT_FILES_DIR}/docs-20261223T200000Z/a/draft.odt": "only here\n",
         }
         for relative, content in fixture.items():
             path = home / relative
@@ -929,6 +938,7 @@ def test_strict_archive_omits_connector_credentials_and_keeps_user_ssh(
     for kept in (
         ".cache/srw/rclone/t1/workspace/bearer-helper.sh",
         ".cache/srw/rclone/t1/workspace/vfs-cache/vfs/r/notes.md",
+        f"{UNSENT_FILES_DIR}/docs-20261223T200000Z/a/draft.odt",
         ".ssh/config",
         ".ssh/id_ed25519",
         ".ssh/known_hosts",
@@ -1066,6 +1076,56 @@ async def test_strict_capture_timeout_kills_and_reaps_child(monkeypatch) -> None
     process.terminate.assert_called_once_with()
     process.kill.assert_not_called()
     assert process.wait.await_count >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("factor", "captured"), ((1.0, False), (20.0, True)))
+async def test_a_background_end_may_read_for_longer(
+    monkeypatch, factor, captured
+) -> None:
+    chunks = [b"complete-archive", b""]
+
+    async def slow_read(_size):
+        await asyncio.sleep(0.2)
+        return chunks.pop(0)
+
+    service = SnapshotService()
+    service._available = True
+    service._db = _SnapshotRecord()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    capture = _capture_process(stdout=[], returncode=0)
+    capture.stdout.read = AsyncMock(side_effect=slow_read)
+    verify = _capture_process(stdout=[], returncode=0)
+    scan, fingerprint = _host_key_scan_process()
+    monkeypatch.setenv("STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S", "0.1")
+    # The attempt sets it in its own task, whose context ends with it.
+    raised = contextvars.copy_context()
+    raised.run(SNAPSHOT_LIMIT_FACTOR.set, factor)
+
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(side_effect=[scan, capture, verify]),
+        ),
+    ):
+        attempt = asyncio.get_running_loop().create_task(
+            service.capture_vm_snapshot(
+                job_id="terminal-thread",
+                ssh_host="10.0.0.5",
+                ssh_port=30022,
+                source_type="pod",
+                entity_type="threads",
+                expected_host_key_fingerprint=fingerprint,
+                strict_terminal=True,
+            ),
+            context=raised,
+        )
+        assert await attempt is captured
+
+    assert service.upload_snapshot.await_count == int(captured)
 
 
 @pytest.mark.asyncio
@@ -1341,6 +1401,7 @@ async def test_snapshot_delete_requires_empty_prefix_after_batch() -> None:
     service._s3 = MagicMock()
     paginator = service._s3.get_paginator.return_value
     paginator.paginate.side_effect = [
+        [{"Contents": [{"Key": "threads/thread-id/env.tar.zst"}]}],
         [{"Contents": [{"Key": "threads/thread-id/env.tar.zst"}]}],
         [{"Contents": [{"Key": "threads/thread-id/env.tar.zst"}]}],
     ]
@@ -2583,3 +2644,225 @@ async def test_an_archive_opened_under_a_cancellation_is_closed_again(
             await task
 
     assert len(opened) == 1 and opened[0].closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("factor", "at_least", "at_most"), ((1.0, 120, 120), (12.0, 3500, 3600))
+)
+async def test_the_check_of_the_archive_has_what_is_left_of_the_attempt(
+    monkeypatch, factor, at_least, at_most
+) -> None:
+    """An archive that took half an hour to read is not checked in two minutes;
+    a short limit leaves the check the two minutes it always had."""
+    service = SnapshotService()
+    service._available = True
+    service._db = _SnapshotRecord()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    capture = _capture_process(stdout=[b"complete-archive", b""], returncode=0)
+    verify = _capture_process(stdout=[], returncode=0)
+    scan, fingerprint = _host_key_scan_process()
+    monkeypatch.setenv(
+        "STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S", "60" if factor == 1.0 else "300"
+    )
+    raised = contextvars.copy_context()
+    raised.run(SNAPSHOT_LIMIT_FACTOR.set, factor)
+    limits = []
+    wait_for = asyncio.wait_for
+
+    async def recording(awaitable, timeout):
+        limits.append(timeout)
+        return await wait_for(awaitable, timeout)
+
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(side_effect=[scan, capture, verify]),
+        ),
+        patch("orchestrator.services.snapshot_service.asyncio.wait_for", recording),
+    ):
+        attempt = asyncio.get_running_loop().create_task(
+            service.capture_vm_snapshot(
+                job_id="terminal-thread",
+                ssh_host="10.0.0.5",
+                ssh_port=30022,
+                source_type="pod",
+                entity_type="threads",
+                expected_host_key_fingerprint=fingerprint,
+                strict_terminal=True,
+            ),
+            context=raised,
+        )
+        assert await attempt is True
+
+    # The check is the last thing that is waited for with a limit.
+    assert at_least <= limits[-1] <= at_most
+
+
+def _asked_store(answer=None):
+    service = SnapshotService()
+    service._available = True
+    service._bucket = "snapshots"
+    # The data client may wait for minutes; the question goes to the other one.
+    service._s3 = None
+    service._s3_check = MagicMock()
+    service._s3_check.head_object.side_effect = answer
+    return service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "stored"),
+    (
+        (None, True),
+        (ClientError({"Error": {"Code": "404"}}, "HeadObject"), False),
+        (ClientError({"Error": {"Code": "403"}}, "HeadObject"), None),
+        (ConnectionError("no route to host"), None),
+    ),
+)
+async def test_the_question_for_a_terminal_snapshot_is_one_small_request(
+    answer, stored
+):
+    service = _asked_store(answer)
+    generation = str(uuid.uuid4())
+
+    async def ask():
+        return await service.terminal_snapshot_is_stored(
+            "thread-1", entity_type="threads", terminal_generation=generation
+        )
+
+    if stored is None:
+        with pytest.raises(type(answer)):
+            await ask()
+    else:
+        assert await ask() is stored
+
+    # Its manifest: the last object that a capture writes.
+    service._s3_check.head_object.assert_called_once_with(
+        Bucket="snapshots",
+        Key=f"threads/thread-1/history/completion-{generation}/manifest.json",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", (True, False))
+async def test_only_a_store_that_is_not_configured_has_no_terminal_snapshot_unasked(
+    configured,
+):
+    service = _asked_store()
+    service._available = False
+    service._store_settings = {"endpoint": "http://store"} if configured else None
+
+    async def ask():
+        return await service.terminal_snapshot_is_stored(
+            "thread-1", entity_type="threads", terminal_generation=str(uuid.uuid4())
+        )
+
+    if configured:
+        with pytest.raises(SnapshotStoreUnreachable):
+            await ask()
+    else:
+        assert await ask() is False
+    service._s3_check.head_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("archive", "manifest", "size", "stored"),
+    (
+        (4096, True, 4096, True),
+        # A record of long ago names no size.
+        (4096, True, None, True),
+        (4095, True, 4096, False),
+        (None, True, 4096, False),
+        (4096, False, 4096, False),
+        (ConnectionError("no route to host"), True, 4096, None),
+    ),
+)
+async def test_whether_the_current_snapshot_is_stored(archive, manifest, size, stored):
+    def answer(*, Bucket, Key):
+        assert Bucket == "snapshots"
+        there = {"jobs/job-1/env.tar.zst": archive, "jobs/job-1/manifest.json": 9}[Key]
+        if isinstance(there, Exception):
+            raise there
+        if there is None or (Key.endswith("manifest.json") and not manifest):
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        return {"ContentLength": there}
+
+    service = _asked_store(answer)
+
+    if stored is None:
+        with pytest.raises(ConnectionError):
+            await service.snapshot_is_stored("job-1", size=size)
+    else:
+        assert await service.snapshot_is_stored("job-1", size=size) is stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", (None, "tar", "upload", "authority"))
+async def test_a_snapshot_beside_the_current_one_changes_nothing_of_it(fails) -> None:
+    """The current snapshot of a Job is of its VM; this one is of the container
+    that the Job had before."""
+    record = _SnapshotRecord(EARLIER_SNAPSHOT)
+    s3 = _store()
+    if fails == "upload":
+        s3.upload_file.side_effect = OSError("staging upload broke")
+
+    captured, _ = await _capture_into(
+        record,
+        s3=s3,
+        process=_capture_process(stdout=[], returncode=255) if fails == "tar" else None,
+        authority=AsyncMock(side_effect=[True, True, True, False, False, False])
+        if fails == "authority"
+        else None,
+        history_only=True,
+    )
+
+    assert captured is (fails is None)
+    assert record.writes == []
+    assert record.record == EARLIER_SNAPSHOT
+    written = [call.args[2] for call in s3.copy.call_args_list]
+    written += [call.kwargs["Key"] for call in s3.put_object.call_args_list]
+    assert len(written) == (2 if fails is None else 0)
+    assert all(key.startswith("jobs/job-token/history/") for key in written)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", (None, "limit", "tar", "upload", "authority"))
+async def test_a_capture_reports_what_it_did(monkeypatch, fails) -> None:
+    from orchestrator.services import snapshot_service
+
+    s3, report = _store(), snapshot_service.CaptureReport()
+    if fails == "limit":
+        monkeypatch.setattr(snapshot_service, "_snapshot_archive_max_bytes", lambda: 4)
+    if fails == "upload":
+        s3.upload_file.side_effect = OSError("the bucket is full")
+
+    captured, _ = await _capture_into(
+        _SnapshotRecord({}),
+        s3=s3,
+        process=_capture_process(stdout=[], returncode=255) if fails == "tar" else None,
+        authority=AsyncMock(side_effect=[True, True, True, False, False, False])
+        if fails == "authority"
+        else None,
+        history_only=True,
+        report=report,
+    )
+
+    assert captured is (fails is None)
+    assert (
+        report.error
+        == {
+            None: None,
+            "limit": "Snapshot exceeds size limit",
+            "tar": "SSH tar/zstd failed (rc=255)",
+            "upload": "the bucket is full",
+            "authority": snapshot_service.CAPTURE_STOPPED_ERROR,
+        }[fails]
+    )
+    assert report.over_limit_bytes == (4 if fails == "limit" else None)
+    assert report.store_refused is (fails == "upload")
+    assert (report.generation or "").startswith("container-") is (fails is None)

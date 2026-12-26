@@ -1860,6 +1860,38 @@ class TestGetThreadWorkspace:
         }
 
     @pytest.mark.asyncio
+    async def test_reports_the_files_that_the_home_folder_has(self, client):
+        folders = [{"folder": "docs", "count": 1, "files": ["a"], "kept_in": "~/x"}]
+        put_aside = {"listed_at": 7, "folders": folders}
+        answer = MagicMock(status_code=200)
+        with patch.object(client, "_client", AsyncMock()) as mock_http:
+            mock_http.post = AsyncMock(return_value=answer)
+
+            async def report():
+                return await client.report_cloud_files_put_aside(
+                    "tid-1", put_aside=put_aside, mounted=True
+                )
+
+            known = {"changed": True, "folders": folders}
+            answer.json.return_value = {"ok": True, **known}
+            assert await report() == known
+            answer.json.return_value = {"ok": True}
+            assert await report() is None
+            answer.status_code = 404
+            assert await report() is None
+            mock_http.post.side_effect = RuntimeError("down")
+            assert await report() is None
+        url, kwargs = mock_http.post.await_args_list[0]
+        assert url == (
+            "http://localhost:8085/api/agents/threads/tid-1/cloud-files-put-aside",
+        )
+        assert kwargs["json"] == {
+            "listed_at": 7,
+            "folders": folders,
+            "mounted": True,
+        }
+
+    @pytest.mark.asyncio
     async def test_returns_parsed_json_on_200(self, client):
         """Returns parsed JSON dict on 200."""
         workspace_data = {

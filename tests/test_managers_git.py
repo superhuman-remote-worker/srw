@@ -1373,6 +1373,7 @@ _COLLIDING_OUTPUT = (
 )
 
 _PROBE_OK = "Exit code: 0\n--- stdout ---\n/home/agent-host/workspace/.git"
+_CHECKOUT_OK = "Exit code: 0\n(no output)"
 _CONFIG_OK = "Exit code: 0\n(no output)"
 
 
@@ -1414,6 +1415,7 @@ class TestGitManagerBackendCloneWaitsForCompletion:
             _STILL_RUNNING_OUTPUT,  # initial clone call hits the wait cap
             _COLLIDING_OUTPUT,  # probe 1: tab still busy cloning
             _PROBE_OK,  # probe 2: clone finished, repo present
+            _CHECKOUT_OK,  # its files are checked out too
             _CONFIG_OK,  # git config user.email
             _CONFIG_OK,  # git config user.name
         ]
@@ -1423,7 +1425,7 @@ class TestGitManagerBackendCloneWaitsForCompletion:
         )
 
         assert mgr is not None
-        assert backend.shell_run.call_count == 5
+        assert backend.shell_run.call_count == 6
         clone_call = backend.shell_run.call_args_list[0]
         assert "git clone" in clone_call[0][0]
         for probe_call in backend.shell_run.call_args_list[1:3]:
@@ -1437,6 +1439,7 @@ class TestGitManagerBackendCloneWaitsForCompletion:
         backend.shell_run.side_effect = [
             _COLLIDING_OUTPUT,  # clone command NOT executed: tab already cloning
             _PROBE_OK,  # probe: the in-flight clone finished successfully
+            _CHECKOUT_OK,
             _CONFIG_OK,
             _CONFIG_OK,
         ]

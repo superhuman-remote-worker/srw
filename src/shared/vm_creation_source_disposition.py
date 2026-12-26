@@ -60,6 +60,11 @@ def source_disposition_plan(row, disposition, source, target):
 
 
 def completed_source_target(disposition, observation):
+    """The disk that a cancelled creation made or took over, and that stays.
+
+    A finished disk has a claim that was ``Bound``. It reads ``Lost`` when its
+    volume is gone since, and the DataVolume of a clone reads ``Failed`` then.
+    """
     from shared.vm_creation_issuance import public_effect_observation
 
     if (
@@ -79,10 +84,13 @@ def completed_source_target(disposition, observation):
         {"metadata": {"namespace": disposition["namespace"]}},
         observation,
     )
-    if (
-        evidence != root
-        or observation["object"].get("status", {}).get("phase") != "Succeeded"
-        or observation["pvc"].get("status", {}).get("phase") != "Bound"
+    phases = tuple(
+        observation[key].get("status", {}).get("phase") for key in ("object", "pvc")
+    )
+    if evidence != root or phases not in (
+        ("Succeeded", "Bound"),
+        ("Succeeded", "Lost"),
+        ("Failed", "Lost"),
     ):
         raise ValueError("Retained clone completion is unproven")
     return {

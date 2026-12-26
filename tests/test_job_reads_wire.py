@@ -26,6 +26,9 @@ from orchestrator.application import jobs as jobs_composition
 from orchestrator.security import access as access_module
 from orchestrator.security import auth as auth_module
 from orchestrator.services import job_queries as job_queries_module
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_WAITS_FOR_LAST_VOLUME,
+)
 import functools
 
 
@@ -295,6 +298,49 @@ async def test_project_array_publishes_no_workspace_binding_or_ide_session(
 
 
 @pytest.mark.asyncio
+async def test_detail_names_the_open_request_and_no_private_column(reads_wire):
+    """The Job page opens that request; who holds the job says its progress."""
+    reads_wire.state.job.update(
+        status="paused",
+        pending_approval_request_id=UUID(CHILD),
+        _stopped_ancestor_id=UUID(PROJECT),
+    )
+    body = (await get(reads_wire, DETAIL)).json()
+    assert body["pending_approval_request_id"] == CHILD
+    assert "_stopped_ancestor_id" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", [DETAIL, PROJECT_JOBS])
+async def test_the_error_of_a_job_carries_no_credential(reads_wire, path):
+    """Only the credential is gone: the rest of the answer is the same."""
+    raw = "push to https://oauth2:9f86d081884c7d659a2feaa0c55ad015@git.local/r failed"
+    shown = "push to https://[REDACTED]@git.local/r failed"
+
+    async def answer(text):
+        fields = {
+            "status": "failed",
+            "error_message": text,
+            "error_details": json.dumps({"type": "push", "message": text}),
+        }
+        reads_wire.state.job.update(fields)
+        for row in reads_wire.state.rows:
+            row.update(fields)
+        response = await get(reads_wire, path)
+        assert response.status_code == 200, response.text
+        return response
+
+    expected = await answer(shown)
+    response = await answer(raw)
+
+    assert response.json() == expected.json()
+    body = response.json()
+    for job in body if isinstance(body, list) else [body]:
+        assert job["error_message"] == shown
+        assert json.loads(job["error_details"]) == {"type": "push", "message": shown}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("as_text", [False, True])
 async def test_detail_leaves_the_frozen_configuration_out_unless_asked(
     reads_wire, as_text
@@ -432,6 +478,31 @@ async def test_detail_passes_the_exit_code_of_an_exited_job_container(reads_wire
         **view,
         "readiness_deadline_at": "2026-09-07T08:00:00Z",
     }
+
+
+@pytest.mark.asyncio
+async def test_detail_of_a_held_job_does_not_say_that_it_starts_by_itself(reads_wire):
+    """Its last volume can still be busy, but only a Resume goes on with it."""
+    waits = {"workspace_restore": {"last_error": RESTORE_WAITS_FOR_LAST_VOLUME}}
+    hold = {"_operator_pause_hold": {"source": "public_pause", "hold_id": "h"}}
+
+    async def shown(context):
+        reads_wire.state.job.update(status="paused", context=context)
+        response = await get(reads_wire, DETAIL)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        return body.pop("workspace_lifecycle"), body
+
+    lifecycle, waiting = await shown(waits)
+    assert (lifecycle["state"], lifecycle["reason_code"]) == (
+        "waking",
+        "last_volume_busy",
+    )
+
+    lifecycle, held = await shown({**waits, **hold})
+    assert lifecycle is None
+    assert held.pop("context") == hold and waiting.pop("context") == {}
+    assert held == waiting
 
 
 @pytest.mark.asyncio

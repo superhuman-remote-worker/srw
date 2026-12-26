@@ -544,6 +544,167 @@ class TestCancelHardKillResets:
         assert task.cancelled()
 
 
+class TestCancelLeavesTheNextJob:
+    """A cancel waits up to 120 s. The pod may have its next job by then."""
+
+    SCALE = 1 / 400
+
+    async def _pod(self, monkeypatch, tmp_path, *, fails_after=None):
+        """The real app. Each job works on until it is killed; the first one may
+        fail by itself."""
+        from agent.api import dual_app
+        from agent.api.models import (
+            JobCancelByOrchestratorRequest,
+            JobStartRequest,
+            PinnedJobRecipient,
+        )
+        from agent.core import workspace as ws_mod
+
+        # A waited-for one belongs to the loop of its test.
+        for name in ("_stop_completed", "_stop_requested"):
+            monkeypatch.setattr(dual_app, name, asyncio.Event())
+        monkeypatch.setattr(dual_app, "_state_lock", asyncio.Lock())
+        client = _reset_module(dual_app)
+        client.dispatch_process_generation = "process"
+        monkeypatch.delenv("POD_UID", raising=False)
+        monkeypatch.setenv("AGENT_LOOP", "1")
+        monkeypatch.setattr(ws_mod, "get_logs_path", lambda: tmp_path)
+        wait_for = asyncio.wait_for
+        monkeypatch.setattr(
+            dual_app.asyncio,
+            "wait_for",
+            lambda awaitable, timeout: wait_for(awaitable, timeout * self.SCALE),
+        )
+
+        async def works(job_id, _metadata, stream):
+            async def states():
+                if fails_after is not None and job_id == "first":
+                    await self._seconds(fails_after)
+                    raise RuntimeError("it failed")
+                await asyncio.sleep(3600)
+                yield {}
+
+            return states()
+
+        dual_app._agent = MagicMock(process_job=works)
+        routes = {
+            getattr(route, "path", ""): route.endpoint
+            for route in dual_app.create_dual_app().routes
+        }
+
+        def recipient(job_id):
+            return PinnedJobRecipient(
+                expected_agent_id="agent-1",
+                expected_pod_uid=None,
+                expected_process_generation="process",
+                expected_job_id=job_id,
+            )
+
+        async def start(job_id):
+            await routes["/job/start"](
+                JobStartRequest(
+                    job_id=job_id,
+                    description="work",
+                    config_override={
+                        "workspace": {
+                            "backend": "sandbox",
+                            "remote": {"host": "workspace.test"},
+                        }
+                    },
+                    workspace_runtime={
+                        "requested_backend": None,
+                        "assigned_backend": "sandbox",
+                        "effective_backend": "sandbox",
+                        "state": "ready",
+                    },
+                    recipient=recipient(job_id),
+                )
+            )
+            return dual_app._current_job_task
+
+        def cancel(job_id):
+            return asyncio.create_task(
+                routes["/job/cancel"](
+                    JobCancelByOrchestratorRequest(
+                        reason="test", recipient=recipient(job_id)
+                    )
+                )
+            )
+
+        return dual_app, start, cancel
+
+    async def _seconds(self, seconds):
+        await asyncio.sleep(seconds * self.SCALE)
+
+    async def _next_job_works(self, dual_app, task):
+        await self._seconds(20)
+        assert not task.done()
+        assert dual_app._current_job_task is task
+        assert dual_app._current_job_id == "next"
+        assert dual_app._pod_state == dual_app.PodState.WORKING
+        assert not dual_app._stop_requested.is_set()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    @pytest.mark.asyncio
+    async def test_a_second_cancel_of_the_same_job(self, monkeypatch, tmp_path):
+        dual_app, start, cancel = await self._pod(monkeypatch, tmp_path)
+        first = await start("first")
+        await self._seconds(1)
+        one = cancel("first")
+        await self._seconds(40)
+        other = cancel("first")
+
+        assert (await one)["graceful"] is False
+        assert first.cancelled() and not other.done()
+        task = await start("next")
+
+        assert (await other)["status"] == "cancelled"
+        await self._next_job_works(dual_app, task)
+
+    @pytest.mark.asyncio
+    async def test_a_job_that_fails_while_the_cancel_waits(self, monkeypatch, tmp_path):
+        dual_app, start, cancel = await self._pod(monkeypatch, tmp_path, fails_after=30)
+        first = await start("first")
+        await self._seconds(1)
+        one = cancel("first")
+        await first
+        assert not one.done()
+        task = await start("next")
+
+        assert (await one)["status"] == "cancelled"
+        await self._next_job_works(dual_app, task)
+
+    @pytest.mark.asyncio
+    async def test_a_second_cancel_while_the_first_still_ends_the_job(
+        self, monkeypatch, tmp_path
+    ):
+        """The pod says that it is free before that cancel has answered."""
+        dual_app, start, cancel = await self._pod(monkeypatch, tmp_path)
+        await start("first")
+        await self._seconds(1)
+        said_free, may_go_on = asyncio.Event(), asyncio.Event()
+
+        async def heartbeat(**_kwargs):
+            if not said_free.is_set():
+                said_free.set()
+                await may_go_on.wait()
+
+        dual_app._orchestrator_client.heartbeat = heartbeat
+        one = cancel("first")
+        await self._seconds(20)
+        other = cancel("first")
+        async with asyncio.timeout(10):
+            await said_free.wait()
+        task = await start("next")
+
+        assert (await other)["status"] == "cancelled"
+        may_go_on.set()
+        assert (await one)["graceful"] is False
+        await self._next_job_works(dual_app, task)
+
+
 class TestFinalIdleStatusOnExit:
     """Finding 5 of
     knowledge-history/done/stale_agent_detector_sql_crash_disables_recovery_sweeps.md:

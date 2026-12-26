@@ -18,6 +18,7 @@ from orchestrator.services.vm_creation_retry_store import (
 from shared.kubernetes_quantities import normalize_byte_quantity
 from shared.vm_creation_issuance import canonical_configuration_digest
 from shared.vm_creation_retry import canonical_request_digest
+from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.vm_resource_accounting import ReservationCharge, account_inventory
 from shared.vm_resource_admission import (
     ResourceAdmissionError,
@@ -252,6 +253,18 @@ def _node_document(node):
             "allocatable": allocatable,
         },
     }
+
+
+def _disk_is_lost(snapshot, waiter):
+    """Whether this VM is to start on a kept disk whose volume is gone.
+
+    Waiting does not help it, so nobody waits behind it either.
+    """
+    placement = _json(waiter["placement"])
+    retained = isinstance(placement, dict) and placement.get("retained_pvc_uid")
+    return bool(retained) and any(
+        item["uid"] == retained and item["phase"] == "Lost" for item in snapshot["pvcs"]
+    )
 
 
 def _fit(snapshot, waiter, accounting, headroom):
@@ -1380,6 +1393,21 @@ class VMResourceReservationStore:
             "AND state<>'released' FOR UPDATE",
             retry["request_id"],
         )
+        if (
+            charge is not None
+            and charge["resource_version"] == 2
+            and charge["state"] in {"reserved", "teardown"}
+            and charge["vm_uid"] is None
+            and charge["vmi_uid"] is None
+            and charge["launcher_uid"] is None
+            and retry["state"] == "succeeded"
+            and retry["ready_at"] is None
+            and vm.get("status") != "ready"
+        ):
+            # Only a machine that runs is bound to its charge. This VM never got
+            # one, for want of a node above all. From ``teardown`` on no machine
+            # can be bound any more, and PostgreSQL asks for the same again.
+            return charge, None, None
         if charge is None or (
             charge["resource_version"] != 2
             or charge["vm_uid"] != retry["observed_vm_uid"]
@@ -1454,11 +1482,12 @@ class VMResourceReservationStore:
             )
         return {
             **retention,
+            **({"never_had_a_machine": True} if vmi is None else {}),
             "job_id": str(job["id"]),
             "provision_generation": str(retry["provision_generation"]),
-            "vm_uid": str(charge["vm_uid"]),
-            "vmi_uid": str(vmi),
-            "launcher_uid": str(launcher),
+            "vm_uid": str(retry["observed_vm_uid"]),
+            "vmi_uid": vmi and str(vmi),
+            "launcher_uid": launcher and str(launcher),
             "pvc_uid": str(retry["observed_pvc_uid"]),
             "purge_disk": intent["intent"]["purge_disk"],
         }
@@ -1485,9 +1514,9 @@ class VMResourceReservationStore:
             "kind": "vm_cleanup_physical_stop",
             "job_id": str(job["id"]),
             "provision_generation": str(retry["provision_generation"]),
-            "vm_uid": str(charge["vm_uid"]),
-            "vmi_uid": str(vmi),
-            "launcher_uid": str(launcher),
+            "vm_uid": str(retry["observed_vm_uid"]),
+            "vmi_uid": vmi and str(vmi),
+            "launcher_uid": launcher and str(launcher),
             "pvc_uid": str(retry["observed_pvc_uid"]),
             "vm_absent": True,
             "vmi_absent": True,
@@ -1538,40 +1567,49 @@ class VMResourceReservationStore:
                 "completed_at=clock_timestamp(),outcome='completed' WHERE id=$1",
                 cleanup["id"],
             )
-        await conn.execute(
-            "INSERT INTO vm_resource_cleanup_stop_receipts "
-            "(cleanup_admission_id,reservation_id,request_id,job_id,"
-            "provision_generation,vm_uid,vmi_uid,launcher_uid,pvc_uid,"
-            "intent_digest,stop_evidence) "
-            "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)",
-            cleanup["id"],
-            charge["id"],
-            retry["request_id"],
-            job["id"],
-            retry["provision_generation"],
-            charge["vm_uid"],
-            vmi,
-            launcher,
-            retry["observed_pvc_uid"],
-            cleanup["intent_digest"],
-            json.dumps(proof),
-        )
-        digest = await conn.fetchval(
-            "SELECT 'sha256:'||encode(sha256(convert_to(stop_evidence::text,'UTF8')),'hex') "
-            "FROM vm_resource_cleanup_stop_receipts WHERE cleanup_admission_id=$1",
-            cleanup["id"],
-        )
-        evidence = {
-            "kind": "exact_cleanup_compute_absent",
-            "cleanup_admission_id": str(cleanup["id"]),
-            "job_id": str(job["id"]),
-            "provision_generation": str(retry["provision_generation"]),
-            "vm_uid": str(charge["vm_uid"]),
-            "vmi_uid": str(vmi),
-            "launcher_uid": str(launcher),
-            "pvc_uid": str(retry["observed_pvc_uid"]),
-            "stop_evidence_digest": digest,
-        }
+        if vmi is None:
+            # A stop receipt names a machine. Here the release itself carries the
+            # proof (``valid_vm_job_unbound_release``).
+            evidence = {
+                "kind": "exact_cleanup_unbound_absent",
+                "cleanup_admission_id": str(cleanup["id"]),
+                "stop_evidence": proof,
+            }
+        else:
+            await conn.execute(
+                "INSERT INTO vm_resource_cleanup_stop_receipts "
+                "(cleanup_admission_id,reservation_id,request_id,job_id,"
+                "provision_generation,vm_uid,vmi_uid,launcher_uid,pvc_uid,"
+                "intent_digest,stop_evidence) "
+                "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)",
+                cleanup["id"],
+                charge["id"],
+                retry["request_id"],
+                job["id"],
+                retry["provision_generation"],
+                charge["vm_uid"],
+                vmi,
+                launcher,
+                retry["observed_pvc_uid"],
+                cleanup["intent_digest"],
+                json.dumps(proof),
+            )
+            digest = await conn.fetchval(
+                "SELECT 'sha256:'||encode(sha256(convert_to(stop_evidence::text,'UTF8')),'hex') "
+                "FROM vm_resource_cleanup_stop_receipts WHERE cleanup_admission_id=$1",
+                cleanup["id"],
+            )
+            evidence = {
+                "kind": "exact_cleanup_compute_absent",
+                "cleanup_admission_id": str(cleanup["id"]),
+                "job_id": str(job["id"]),
+                "provision_generation": str(retry["provision_generation"]),
+                "vm_uid": str(charge["vm_uid"]),
+                "vmi_uid": str(vmi),
+                "launcher_uid": str(launcher),
+                "pvc_uid": str(retry["observed_pvc_uid"]),
+                "stop_evidence_digest": digest,
+            }
         await conn.execute(
             "UPDATE vm_resource_reservations SET state='released',"
             "released_at=clock_timestamp(),release_evidence=$2::jsonb WHERE id=$1",
@@ -1600,7 +1638,7 @@ class VMResourceReservationStore:
                 "AND context->'vm'->>'vm_uid'=$3 AND context->'vm'->>'rootdisk_pvc_uid'=$4",
                 job["id"],
                 str(retry["provision_generation"]),
-                str(charge["vm_uid"]),
+                str(retry["observed_vm_uid"]),
                 str(retry["observed_pvc_uid"]),
             )
             if updated != "UPDATE 1":
@@ -1907,6 +1945,8 @@ class VMResourceReservationStore:
             row["resource_version"] != 2 for row in reservations
         ):
             raise ResourceAdmissionError("legacy_occupancy_unclassified")
+        if _disk_is_lost(snapshot, target):
+            return {"action": DISK_UNUSABLE}
         expected = _row_vector(expected_waiter, six=inventory.protocol == 2)
         charges = [
             ReservationCharge(
@@ -1961,7 +2001,7 @@ class VMResourceReservationStore:
             if (
                 row["state"] == "nonfit"
                 and row["evaluated_snapshot_id"] == observation["snapshot_id"]
-            ):
+            ) or _disk_is_lost(snapshot, row):
                 continue
             identity = str(row["request_id"])
             fit, impossible = _fit(snapshot, row, accounting, self.headroom)

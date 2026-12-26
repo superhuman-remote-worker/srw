@@ -684,7 +684,7 @@ class TestAsyncCockpitClientPersistentThreads:
             url = mock.call_args[0][0]
             params = mock.call_args[1]["params"]
             assert url == "/api/persistent/threads/tid-1"
-            assert params["permanent"] is False
+            assert params["permanent"] is False and params["force"] is False
             assert result["status"] == "ended"
 
     @pytest.mark.asyncio
@@ -695,10 +695,12 @@ class TestAsyncCockpitClientPersistentThreads:
         with patch.object(
             client._client, "delete", AsyncMock(return_value=resp)
         ) as mock:
-            result = await client.end_persistent_thread("tid-1", permanent=True)
+            result = await client.end_persistent_thread(
+                "tid-1", permanent=True, force=True
+            )
 
             params = mock.call_args[1]["params"]
-            assert params["permanent"] is True
+            assert params["permanent"] is True and params["force"] is True
             assert result["status"] == "deleted"
 
     @pytest.mark.asyncio
@@ -1204,7 +1206,7 @@ class TestMcpPersistentThreadTools:
         result = await end_persistent_thread("tid-1")
 
         mock_client.end_persistent_thread.assert_awaited_once_with(
-            "tid-1", permanent=False
+            "tid-1", permanent=False, force=False
         )
         assert "ended" in result
         assert "end_thread" in result
@@ -1218,10 +1220,51 @@ class TestMcpPersistentThreadTools:
         result = await end_persistent_thread("tid-1", permanent=True)
 
         mock_client.end_persistent_thread.assert_awaited_once_with(
-            "tid-1", permanent=True
+            "tid-1", permanent=True, force=False
         )
         assert "deleted" in result
         assert "delete_thread" in result
+
+    @pytest.mark.asyncio
+    async def test_end_persistent_thread_without_its_uploads(self, mock_client):
+        """A folder that never uploads does not keep the session for ever, and
+        the agent reads what was lost."""
+        mock_client.end_persistent_thread.return_value = {
+            "status": "deleted",
+            "lost_uploads": [{"folder": "docs", "count": 1, "files": ["a.txt"]}],
+        }
+
+        result = await _mcp_server_mod.end_persistent_thread(
+            "tid-1", permanent=True, force=True
+        )
+
+        mock_client.end_persistent_thread.assert_awaited_once_with(
+            "tid-1", permanent=True, force=True
+        )
+        assert "a.txt" in result
+
+    @pytest.mark.asyncio
+    async def test_a_refused_delete_says_how_files_put_aside_are_kept(
+        self, mock_client
+    ):
+        """The agent reads what the Cockpit asks a person."""
+        from orchestrator.services.thread_retirement import cloud_uploads_pending
+
+        place = "~/unsent-cloud-files/old-20261225T010000Z"
+        put_aside = {"folder": "old", "count": 1, "files": ["a"], "kept_in": place}
+        detail = cloud_uploads_pending([], record=[put_aside]).detail
+        request = httpx.Request("DELETE", "http://test/api/persistent/threads/tid-1")
+        mock_client.end_persistent_thread.side_effect = httpx.HTTPStatusError(
+            "conflict",
+            request=request,
+            response=httpx.Response(409, json={"detail": detail}, request=request),
+        )
+
+        result = await _mcp_server_mod.end_persistent_thread("tid-1", permanent=True)
+
+        assert place in result and "To keep them, resume the session" in result
+        assert "again in a moment" not in result
+        assert "~/unsent-cloud-files" in _mcp_server_mod.end_persistent_thread.__doc__
 
     @pytest.mark.asyncio
     async def test_end_persistent_thread_error(self, mock_client):

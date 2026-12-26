@@ -1,15 +1,17 @@
 """VM lifecycle management for explicit same-cluster and external modes."""
 
 import base64
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 import ipaddress
 import json
 import logging
+import math
 import os
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -17,6 +19,8 @@ import httpx
 
 from orchestrator.services.workspace_binding import CANVAS_WORKSPACE_GENERATION_KEY
 from orchestrator.services.managed_repository_process_retirement import (
+    WorkspaceNotAsked,
+    WorkspaceSilent,
     retire_managed_repository_processes,
 )
 
@@ -29,6 +33,7 @@ from orchestrator.services.workspace_lifecycle import (
     WorkspaceNetworkUnavailable,
     workspace_network_tier,
 )
+from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 from shared.workspace_recovery import WorkspaceRecoveryCode
 from orchestrator.services.nats_bridge import nats_bridge
 from orchestrator.services.vm_lifecycle_auth import (
@@ -38,8 +43,31 @@ from orchestrator.services.vm_lifecycle_auth import (
     unsigned_payload,
     verify_payload,
 )
+from orchestrator.services.vm_kept_disk import (
+    VOLUME_MISSING,
+    KeptDisk,
+    KeptDiskNotThere,
+    KeptDiskUnchecked,
+    got_another_disk,
+    namespace_of,
+    refuse_without_its_disk,
+    tell_session,
+)
+from orchestrator.services.vm_rootdisk_use import (
+    KEPT_DISK_NOT_THERE_KEY,
+    ROOTDISK_FOUND_KEY,
+    DiskThatStays,
+    of_its_maker,
+    of_the_disk_before,
+    of_the_vm_before,
+    start_was_refused,
+)
+from shared.vm_disk_unusable import DISK_UNUSABLE
 
 logger = logging.getLogger(__name__)
+
+# As the controller says it (vm_controller/guest_stop.py).
+GuestStop = Literal["clean", "killed", "unknown"]
 
 _VALID_VM_MODES = frozenset({"off", "same-cluster", "external"})
 _EXTERNAL_VM_PROVISIONING_UNAVAILABLE = (
@@ -48,6 +76,28 @@ _EXTERNAL_VM_PROVISIONING_UNAVAILABLE = (
 )
 _warned_unset_vm_mode = False
 _warned_invalid_vm_mode = False
+
+# A VM whose guest does not answer is deleted from outside. Its launcher Pod may
+# leave the API while the guest still runs: a Pod deleted by force is dropped
+# without asking the node, and the kubelet stops its containers only when it
+# hears of that. It then gives them the Pod's own grace period, not a fixed one
+# (Kubernetes 1.36, kubelet ``calculateEffectiveGracePeriod``). So the machine
+# counts as stopped only this long after it was first seen gone and its node in
+# contact, with no break seen since.
+_GUEST_SHUTDOWN_S = 180
+_LAUNCHER_SHUTDOWN_S = 30  # KubeVirt 1.8 gives it the guest's grace + 15 + 15
+STOP_WITHOUT_GUEST_SETTLE_S = (
+    _GUEST_SHUTDOWN_S
+    + _LAUNCHER_SHUTDOWN_S
+    + 50  # a silent node still counts as Ready (node-monitor-grace-period)
+    + 60  # longest wait before a kubelet lists its Pods again (client-go reflector)
+    + 40  # margin, mainly for the kill itself
+)
+_STOP_WITHOUT_GUEST_KEY = "stop_without_guest"
+_LAST_LAUNCHER_KEY = "last_launcher"
+_OWNED_ROOTDISK_KEY = "rootdisk_goes_with_vm"
+_DELETED_BY_PERSON = "deleted_by_person"
+_ENDED_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,14 +111,41 @@ class VMTeardownIdentity:
     ssh_port: int | None = None
     ssh_host_key_fingerprint: str | None = None
     credential_runtime_started: bool | None = None
+    launcher_node: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class VMTeardownResult:
-    """Bounded result distinguishing completion from identity supersession."""
+    """Bounded result distinguishing completion from identity supersession.
+
+    For a VM whose guest does not answer: ``wait_s`` until its stop can be
+    proven, or ``by_hand``, what it needs from somebody before it can go on:
+    "start" the VM, bring back or remove its "node" (``node`` names it), only
+    bring it back ("node_back"), or "settle" a VM that is gone and whose node
+    nobody knows. "node_unread": the controller could not ask about the node,
+    which can be over at the next try. ``not_asked``: why nobody could ask the guest.
+    ``disk_is_gone``: the controller looked for the disk and did not find it.
+    """
 
     disposition: str
     deleted: bool
+    wait_s: int | None = field(default=None, compare=False)
+    by_hand: str | None = field(default=None, compare=False)
+    node: str | None = field(default=None, compare=False)
+    not_asked: str | None = field(default=None, compare=False)
+    disk_is_gone: bool = field(default=False, compare=False)
+
+
+class VMTeardownUnproven(RuntimeError):
+    """The VM of a Job is not released, and what its owner can do about it."""
+
+    def __init__(self, disposition: str, outcome: object = None) -> None:
+        super().__init__("VM exact teardown remains " + disposition)
+        self.disposition = disposition
+        known = outcome if isinstance(outcome, VMTeardownResult) else None
+        self.wait_s = known and known.wait_s
+        self.by_hand = known and known.by_hand
+        self.node = known and known.node
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +159,48 @@ class _VMTeardownProbe:
     vmi_absent: bool = False
     launcher_absent: bool = False
     retained_rootdisk: Mapping[str, Any] | None = None
+    shutdown_grace_s: int | None = None
+    launcher_node_ready_for_s: int = 0
+    # The node that was asked for is not Ready, or not in the cluster any more.
+    launcher_node_silent: bool = False
+    launcher_node_removed: bool = False
+    rootdisk_outlives_vm: bool | None = None
+    ran_before: bool = False
+    vmi_uid: str | None = None
+    machine_started: str | None = None
+    launcher_unscheduled: bool = False
+    # The creation that made the disk, or that it has no such mark. None: the
+    # controller did not say.
+    rootdisk_made_by: str | None = None
+    rootdisk_made_at: str | None = None
+    # Whether the answer can be trusted to name the maker. An older controller
+    # does not say it.
+    rootdisk_maker_known: bool = False
+    rootdisk_going: bool = False
+    # Where the controller looked, when it says so.
+    namespace: str | None = None
+    # What has the name of the VM or of its disk and is not of this creation:
+    # ``kind``, ``name`` and ``uid``, for the person who has to look for it.
+    stranger: Mapping[str, Any] | None = None
+    # How the guest ended, as far as the controller saw it. Never a proof.
+    guest_stop: GuestStop = "unknown"
+
+    @property
+    def machine_absent(self) -> bool:
+        return self.vmi_absent and self.launcher_absent
+
+
+@dataclass(frozen=True, slots=True)
+class _VMRecord:
+    """What a VM's own record says after an answer about the VM was kept in it.
+
+    Nothing may be concluded from it when ``saved`` is false.
+    """
+
+    context: Mapping[str, Any]
+    note: dict[str, Any] | None
+    marker: dict[str, Any] | None
+    saved: bool
 
 
 def _provision_generation(value: object) -> str | None:
@@ -104,6 +223,229 @@ def _safe_vm_uid(value: object) -> str | None:
     ):
         return None
     return value
+
+
+def _launcher_node(value: object) -> dict[str, str] | None:
+    if not isinstance(value, Mapping):
+        return None
+    name, uid = _safe_vm_uid(value.get("name")), _safe_vm_uid(value.get("uid"))
+    return None if name is None or uid is None else {"name": name, "uid": uid}
+
+
+def _guest_stop(value: object) -> GuestStop:
+    return value if value in ("clean", "killed") else "unknown"
+
+
+def _whole_seconds(value: object) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
+def _kubernetes_time(value: object) -> str | None:
+    """A creation time in one spelling, so that two of them can be compared."""
+    try:
+        made = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    if made is None or made.tzinfo is None:
+        return None
+    return made.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _seen_machine(answer: Mapping[str, Any]) -> dict[str, Any]:
+    """The newest machine that a status answer shows, and its launcher's node.
+
+    A launcher Pod can outlive its machine. Then it stands for it, unless there
+    is a newer machine, which has no launcher yet.
+    """
+    machine = _safe_vm_uid(answer.get("vmi_uid"))
+    launched = _safe_vm_uid(answer.get("launcher_vmi_uid"))
+    started = _kubernetes_time(answer.get("vmi_created_at"))
+    node = _launcher_node(answer.get("launcher_node"))
+    unscheduled = answer.get("launcher_unscheduled") is True
+    if machine is None or machine == launched:
+        started = started or _kubernetes_time(answer.get("launcher_created_at"))
+    elif launched is not None:
+        node, unscheduled = None, False
+    return {
+        "vmi_uid": machine or launched,
+        "machine_started": started,
+        "launcher_unscheduled": unscheduled,
+        "launcher_node": node,
+    }
+
+
+def _launcher_note(
+    context: Mapping[str, Any], identity: VMTeardownIdentity
+) -> dict[str, Any] | None:
+    """The last machine seen of exactly this VM, and the node of its launcher."""
+    note = context.get(_LAST_LAUNCHER_KEY)
+    if (
+        not isinstance(note, Mapping)
+        or identity.vm_uid is None
+        or note.get("generation") != identity.provision_generation
+        or note.get("vm_uid") != identity.vm_uid
+    ):
+        return None
+    return {
+        "generation": identity.provision_generation,
+        "vm_uid": identity.vm_uid,
+        "vmi_uid": note.get("vmi_uid"),
+        "started": _kubernetes_time(note.get("started")),
+        "node": _launcher_node(note.get("node")),
+        "unscheduled": note.get("unscheduled") is True,
+    }
+
+
+def _launcher_note_after(
+    note: dict[str, Any] | None, vm_uid: str, probe: _VMTeardownProbe
+) -> dict[str, Any] | None:
+    """The note after an answer about exactly this VM.
+
+    The newest machine counts, whichever answer comes last, and a launcher Pod
+    counts without its machine too. ``unscheduled`` in the note: this is the only
+    machine ever seen of the VM, and at the last look it had no node. A note with
+    neither a node nor that says: the node that counts is not known.
+    """
+    identity, vmi_uid, started = probe.identity, probe.vmi_uid, probe.machine_started
+    node = _launcher_node(identity.launcher_node)
+    if vmi_uid is None and node is None:
+        return note
+    if note is not None:
+        same = (
+            vmi_uid == note["vmi_uid"]
+            if vmi_uid is not None and note["vmi_uid"] is not None
+            else node is not None and node == note["node"]
+        )
+        if same:
+            vmi_uid, started = note["vmi_uid"] or vmi_uid, note["started"] or started
+        elif started and note["started"] and started < note["started"]:
+            return note
+        if node is None and probe.launcher_unscheduled:
+            # It has run nothing yet, so it hides no machine that had a node.
+            if same or not note["unscheduled"]:
+                return note
+        elif node is None and same and note["node"] is not None:
+            return note
+    return {
+        "generation": identity.provision_generation,
+        "vm_uid": vm_uid,
+        "vmi_uid": vmi_uid,
+        "started": started,
+        "node": node,
+        "unscheduled": node is None and probe.launcher_unscheduled and note is None,
+    }
+
+
+def _never_ran(
+    context: Mapping[str, Any],
+    note: Mapping[str, Any] | None,
+    probe: _VMTeardownProbe,
+) -> bool:
+    """Whether no guest of this VM ever ran.
+
+    Either no machine was ever made, or the only one ever seen waits for a node
+    in this very answer. A VM that lost its machine can look like one that never
+    had any, so everything that says otherwise counts.
+    """
+    if probe.identity is None:
+        return False
+    generation = probe.identity.provision_generation
+    if probe.launcher_unscheduled:
+        return (
+            note is not None
+            and note["unscheduled"]
+            and note["vmi_uid"] == probe.vmi_uid
+            and _record_shows_no_start(context, generation, waiting=probe.vmi_uid)
+        )
+    return (
+        probe.identity.credential_runtime_started is False
+        and not probe.ran_before
+        and note is None
+        and _record_shows_no_start(context, generation)
+    )
+
+
+def _record_shows_no_start(
+    context: Mapping[str, Any], generation: str, *, waiting: str | None = None
+) -> bool:
+    """Whether the record of this VM names no machine it ever had.
+
+    An address and the machine of the provisioning phases are written only when a
+    machine was seen, and are emptied for a new VM. The plain ``vmi_uid`` is not
+    emptied: it can be that of an earlier VM. An unread record shows nothing.
+    ``waiting`` is a machine that is known to have no node.
+    """
+    if _provision_generation(context.get("provision_generation")) != generation:
+        return False
+    phases = context.get("provisioning")
+    seen = phases.get("identity") if isinstance(phases, Mapping) else None
+    machine = seen.get("vmi_uid") if isinstance(seen, Mapping) else None
+    return not context.get("ssh_host") and (not machine or machine == waiting)
+
+
+def _outside_stop_settle_s(marker: Mapping[str, Any]) -> int:
+    """How long the machine of this marker must have been gone."""
+    longer = _whole_seconds(marker.get("shutdown_s")) - _GUEST_SHUTDOWN_S
+    return STOP_WITHOUT_GUEST_SETTLE_S + max(0, longer)
+
+
+def _disk_is_gone(probe: _VMTeardownProbe) -> bool:
+    """Only its signed answer says so. No answer is none."""
+    return (
+        probe.identity is not None
+        and probe.rootdisk_identity_known
+        and probe.identity.rootdisk_pvc_uid is None
+    )
+
+
+def _outside_stop_wait(
+    marker: Mapping[str, Any],
+    note: Mapping[str, Any] | None,
+    probe: _VMTeardownProbe,
+    *,
+    for_good: bool,
+) -> VMTeardownResult:
+    """Not proven yet: how long that takes when nothing comes in between.
+
+    Without minutes when nobody can promise them: then it says who must help, or
+    nothing when the node answers and the machine is still there.
+    ``for_good``: see ``_outside_stop_is_proven``.
+    """
+    pending = partial(
+        VMTeardownResult, "retry_pending", False, disk_is_gone=_disk_is_gone(probe)
+    )
+    settle_s = _outside_stop_settle_s(marker)
+    now = time.time()
+    sent_for_s = now - float(marker["sent_at"])
+    if (
+        note is not None
+        and note["node"] is None
+        and probe.disposition == "absent"
+        and probe.machine_absent
+    ):
+        return pending(by_hand="settle")
+    if for_good and marker.get("removed_at") is not None:
+        left = settle_s - (now - float(marker["removed_at"]))
+    elif marker.get("gone_at") is not None:
+        gone_for_s = now - float(marker["gone_at"])
+        left = settle_s - min(gone_for_s, probe.launcher_node_ready_for_s)
+    elif sent_for_s < settle_s:
+        left = settle_s
+        if not probe.machine_absent:
+            shutdown_s = _whole_seconds(marker.get("shutdown_s")) or _GUEST_SHUTDOWN_S
+            left += max(0, shutdown_s + _LAUNCHER_SHUTDOWN_S - sent_for_s)
+    elif probe.launcher_node_silent or probe.launcher_node_removed:
+        return pending(
+            by_hand="node" if for_good else "node_back",
+            node=marker["node"]["name"],
+        )
+    elif probe.machine_absent and not probe.launcher_node_ready_for_s:
+        return pending(by_hand="node_unread", node=marker["node"]["name"])
+    else:
+        left = 0
+    # Time does not help a wait that is over and has proven nothing.
+    wait_s = math.ceil(left) if left > 0 else None
+    return pending(wait_s=wait_s)
 
 
 def _safe_ssh_host_key_fingerprint(value: object) -> str | None:
@@ -130,6 +472,51 @@ def _extract_vm_context(job: dict) -> dict:
         except (json.JSONDecodeError, TypeError):
             ctx = {}
     return ctx.get("vm", {})
+
+
+def rootdisk_went(vm: Mapping[str, Any]) -> bool:
+    """Whether the present disk in this VM record goes, or went, with its VM."""
+    noted = vm.get(_OWNED_ROOTDISK_KEY)
+    return noted is not None and noted == vm.get("rootdisk_pvc_uid")
+
+
+def job_vm_save_is_final(context: Mapping[str, Any]) -> bool:
+    """True when the Job's save holds everything its VM has done.
+
+    The save must be newer than the VM, and newer than the Job's last claim: a
+    Job that waited may have been saved and then have worked on, on the same VM.
+    That claim is known by its lease, which ends a few minutes after it, so a
+    very short run counts as not saved. Saving it once more is harmless.
+
+    It does not decide about a disk: see ``job_vm_final_save``.
+    """
+    snapshot = context.get("snapshot") or {}
+    if (
+        snapshot.get("status") != "available"
+        or snapshot.get("source_type") != "vm"
+        or snapshot.get("phase_number") is not None
+    ):
+        return False
+
+    def epoch(value: Any) -> float:
+        moment = datetime.fromisoformat(str(value))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.timestamp()
+
+    try:
+        saved_at = epoch(snapshot.get("created_at"))
+        work_began = float((context.get("vm") or {}).get("provisioned_at") or 0)
+        claim = context.get(WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY)
+        if claim is not None:
+            # A pinned claim has the first one, a stateless claim the second.
+            leases = [claim.get("lease_expires_at"), claim.get("queue_leased_until")]
+            if not any(leases):
+                return False
+            work_began = max(work_began, *(epoch(lease) for lease in leases if lease))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return saved_at >= work_began
 
 
 def _extract_thread_vm_context(thread: dict) -> dict:
@@ -205,6 +592,8 @@ class VMProvisioner:
         self._http_client: Optional[httpx.AsyncClient] = None
         self._http_timeout: float = float(os.environ.get("VM_CONTROLLER_TIMEOUT", "30"))
         self._lifecycle_hmac_secret = configured_secret()
+        # Stops from outside that need a person, each named once in the log.
+        self._reported_outside_stops: set[tuple[str, str]] = set()
 
     @property
     def is_available(self) -> bool:
@@ -302,8 +691,23 @@ class VMProvisioner:
     ) -> str | None:
         """Read the durable generation used to fence lifecycle commands."""
 
+        context = await self._current_vm_context(entity_type, entity_id)
+        return _provision_generation(context.get("provision_generation"))
+
+    async def _current_vm_context(
+        self, entity_type: str, entity_id: str
+    ) -> Mapping[str, Any]:
+        """The owner's VM record, or an empty one when it cannot be read."""
+
+        return (await self._current_owner(entity_type, entity_id))[1]
+
+    async def _current_owner(
+        self, entity_type: str, entity_id: str
+    ) -> tuple[bool, Mapping[str, Any]]:
+        """Whether this is a Job that ended, and the owner's VM record."""
+
         if not self._db:
-            return None
+            return False, {}
         try:
             if entity_type == "thread":
                 row = await self._db.get_thread(entity_id)
@@ -314,16 +718,17 @@ class VMProvisioner:
             else:
                 row = await self._db.get_job(entity_id)
                 context = _extract_vm_context(row) if isinstance(row, dict) else None
-            if not isinstance(context, Mapping):
-                return None
-            return _provision_generation(context.get("provision_generation"))
+            ended = (
+                entity_type == "job"
+                and isinstance(row, Mapping)
+                and row.get("status") in _ENDED_JOB_STATUSES
+            )
+            return ended, context if isinstance(context, Mapping) else {}
         except Exception:
             logger.exception(
-                "Could not read current VM provision generation for %s %s",
-                entity_type,
-                entity_id,
+                "Could not read current VM record of %s %s", entity_type, entity_id
             )
-            return None
+            return False, {}
 
     async def _set_context_if_generation(
         self,
@@ -348,6 +753,20 @@ class VMProvisioner:
             require_status_not_ready=require_status_not_ready,
         )
 
+    async def _of_its_maker(
+        self,
+        entity_type: str,
+        entity_id: str,
+        generation: str,
+        data: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """What the record of this VM learns from who made the disk it names."""
+        made_by = data.get("rootdisk_made_by")
+        record: Mapping[str, Any] = {"provision_generation": generation}
+        if made_by and made_by != generation:
+            record = await self._current_vm_context(entity_type, entity_id)
+        return of_its_maker(record, str(data["rootdisk_pvc_uid"]), made_by)
+
     async def _persist_status_identity(
         self,
         entity_type: str,
@@ -365,7 +784,8 @@ class VMProvisioner:
             return False
         updates: dict[str, Any] = {}
         for key in ("vm_name", "namespace"):
-            if isinstance(data.get(key), str):
+            # Where nothing was found is not where the VM was.
+            if isinstance(data.get(key), str) and data.get("status") != "not_found":
                 updates[key] = data[key]
         vm_uid = _safe_vm_uid(data.get("vm_uid"))
         if vm_uid is not None:
@@ -378,6 +798,9 @@ class VMProvisioner:
             )
         if (root_uid := _safe_vm_uid(data.get("rootdisk_pvc_uid"))) is not None:
             updates["rootdisk_pvc_uid"] = root_uid
+            updates |= await self._of_its_maker(
+                entity_type, entity_id, generation, data
+            )
         if (vmi_uid := _provision_generation(data.get("vmi_uid"))) is not None:
             updates["vmi_uid"] = vmi_uid
         if (
@@ -952,7 +1375,8 @@ class VMProvisioner:
             fresh: True (default) for a genuine (re)provision. False for a
                 deferred-create poll re-issue — the controller answered
                 ``waiting_golden`` (a shared golden image is importing) or
-                ``waiting_capacity`` (the cluster VM cap is full) or
+                ``waiting_capacity`` (the cluster VM cap is full, or the VM
+                before this one still shuts down) or
                 ``waiting_headscale`` (the mesh VPN is down, so a VM would be
                 unreachable), no VM exists yet, and the dispatcher re-sends
                 create as the poll. A poll must NOT reset the provision
@@ -992,11 +1416,17 @@ class VMProvisioner:
                 idle_wake_source_request,
             )
             from orchestrator.services.vm_creation_retry_store import (
+                DURABLE_CREATION_IS_OFF,
+                NoNextVM,
                 VMCreationRetryConflict,
             )
             from orchestrator.services.vm_creation_request import (
                 build_vm_creation_request,
             )
+            from orchestrator.services.vm_thread_legacy_absence import (
+                goes_on_without_a_record,
+            )
+            from shared.vm_resource_policy import configured_enforcement_required
 
             if self._db is None:
                 raise VMCreationRetryConflict("creation_request_unproven")
@@ -1047,6 +1477,7 @@ class VMProvisioner:
                         or vm.get("idle_wake_operation_id") is not None
                     ):
                         raise VMCreationRetryConflict("idle_wake_unproven")
+                    await self._its_kept_disk("job", job_id)
                     current_storage = None
                     if (
                         previous
@@ -1090,6 +1521,8 @@ class VMProvisioner:
             if previous and (vm.get("status") != "deleted" or not protocol_enabled):
                 if vm.get("idle_wake_operation_id") is not None:
                     raise VMCreationRetryConflict("idle_wake_unproven")
+                if vm.get("status") == "deleted":
+                    raise NoNextVM(DURABLE_CREATION_IS_OFF)
                 # Existing operations keep their own authority even if admission
                 # was disabled or today's defaults differ. No queue mutation.
                 return creation_preflight_response(previous)
@@ -1097,6 +1530,13 @@ class VMProvisioner:
                 "_vm_creation_pending" in context or vm.get("creation_request_id")
             ):
                 raise VMCreationRetryConflict("retry_protocol_unavailable")
+            if protocol_enabled and previous is None:
+                why = await goes_on_without_a_record(
+                    self._db, job_id, context, fresh=fresh
+                )
+                if why is not None and configured_enforcement_required():
+                    raise NoNextVM(why)
+                protocol_enabled = why is None
             if protocol_enabled and not fresh:
                 raise VMCreationRetryConflict("creation_request_unproven")
         if preparation is not None:
@@ -1131,6 +1571,7 @@ class VMProvisioner:
             # not leave a durable row pretending an unusable VM is pending.
             logger.warning("VM create refused: %s", self.unavailable_reason)
             return False
+        disk = await self._its_kept_disk("job", job_id)
         if protocol_enabled:
             fresh_context = self._fresh_provision_ctx()
             network_tier = await self._resolve_network_tier(job_id, "job")
@@ -1177,6 +1618,10 @@ class VMProvisioner:
                 else None,
                 initialization_receipt=None,
                 initialization_started_at=None,
+                # The record is that of the VM before, which is ``deleted``. For
+                # such a one no request is frozen, and none is sent.
+                status=None,
+                **await self._of_the_jobs_vm_before(job_id),
             )
             generation = fresh_context["provision_generation"]
             await self._set_vm_context(job_id, fresh_context)
@@ -1203,7 +1648,7 @@ class VMProvisioner:
             )
 
         if self._http_available:
-            return await self._create_http(
+            created = await self._create_http(
                 job_id=job_id,
                 agent_config=agent_config,
                 vm_image=vm_image,
@@ -1226,6 +1671,13 @@ class VMProvisioner:
                 set_provisioning=fresh,
                 provision_generation=generation,
             )
+            if (
+                got_another_disk(created, disk, "job", job_id)
+                and self.answers_are_signed
+            ):
+                # The disk went after it was looked for.
+                raise KeptDiskNotThere(disk, VOLUME_MISSING)
+            return created
 
         # Docker Compose mode: assign from QEMU-in-Docker pool
         if self._docker_available:
@@ -1241,8 +1693,11 @@ class VMProvisioner:
         job_id: str,
         *,
         entity_type: str = "job",
+        record: Mapping[str, Any] | None = None,
     ) -> VMTeardownIdentity:
         """Capture one authenticated VM generation/UID tuple for replay.
+
+        ``record``: that of an earlier VM of this Job, which is not its current one.
 
         The provision generation is mandatory on every backend.  Immutable VM
         and rootdisk UIDs are included only when the lifecycle controller has
@@ -1269,7 +1724,7 @@ class VMProvisioner:
             if not isinstance(context, Mapping):
                 context = {}
         else:
-            context = _extract_vm_context(row)
+            context = _extract_vm_context(row) if record is None else record
         generation = _provision_generation(context.get("provision_generation"))
         if generation is None:
             raise RuntimeError("VM teardown provision generation is unavailable")
@@ -1323,6 +1778,8 @@ class VMProvisioner:
                     rootdisk_uid is not None
                     and probe.rootdisk_identity_known
                     and rootdisk_uid != probed_rootdisk_uid
+                    # The disk of a VM that is gone may be gone too.
+                    and (probed_rootdisk_uid or probe.disposition != "absent")
                 ):
                     raise RuntimeError("VM teardown immutable identity changed")
                 if vm_uid is None:
@@ -1349,8 +1806,15 @@ class VMProvisioner:
         *,
         workspace_storage: Mapping[str, Any] | None = None,
         controller_scope: Mapping[str, Any] | None = None,
+        launcher_node: Mapping[str, str] | None = None,
+        any_generation: bool = False,
     ) -> _VMTeardownProbe:
-        """Probe the exact backend without collapsing absence into transport loss."""
+        """Probe the exact backend without collapsing absence into transport loss.
+
+        ``launcher_node``: also ask for how long that node has been in contact.
+        ``any_generation``: a VM of another creation is ``superseded``, and named,
+        also where the answers are signed. Otherwise it is ``unknown`` there.
+        """
 
         result: Mapping[str, Any] | None
         binding = await self._storage_context(job_id)
@@ -1370,6 +1834,8 @@ class VMProvisioner:
                 provision_generation=generation,
                 exact_absence=True,
                 **({"workspace_storage": binding} if binding is not None else {}),
+                **({"launcher_node": launcher_node} if launcher_node else {}),
+                **({"any_generation": True} if any_generation else {}),
             )
         elif self._http_available:
             result = await self._query_http(
@@ -1377,6 +1843,8 @@ class VMProvisioner:
                 provision_generation=generation,
                 exact_absence=True,
                 **({"workspace_storage": binding} if binding is not None else {}),
+                **({"launcher_node": launcher_node} if launcher_node else {}),
+                **({"any_generation": True} if any_generation else {}),
             )
         else:
             return _VMTeardownProbe("unknown")
@@ -1404,7 +1872,16 @@ class VMProvisioner:
             return _VMTeardownProbe("unknown")
         observed_generation = _provision_generation(result.get("provision_generation"))
         if observed_generation != generation:
-            return _VMTeardownProbe("superseded")
+            vm_uid = _safe_vm_uid(result.get("vm_uid"))
+            return _VMTeardownProbe(
+                "superseded",
+                stranger=vm_uid
+                and {
+                    "kind": "VirtualMachine",
+                    "name": f"agent-vm-{job_id}",
+                    "uid": vm_uid,
+                },
+            )
         status = str(result.get("status") or "")
         rootdisk_known = result.get("rootdisk_identity_known") is True
         # A VM may boot after retirement started, before readiness ever stored
@@ -1435,6 +1912,7 @@ class VMProvisioner:
                 )
             ):
                 pod_ip = raw_ip
+        machine = _seen_machine(result)
         identity = VMTeardownIdentity(
             provision_generation=generation,
             vm_uid=_safe_vm_uid(result.get("vm_uid")),
@@ -1446,16 +1924,37 @@ class VMProvisioner:
                 if type(result.get("credential_runtime_started")) is bool
                 else None
             ),
+            launcher_node=machine.pop("launcher_node"),
         )
+        ready_for_s = result.get("launcher_node_ready_for_s")
+        contact = {
+            "launcher_node_ready_for_s": _whole_seconds(ready_for_s),
+            "launcher_node_silent": type(ready_for_s) is int and ready_for_s == 0,
+            "launcher_node_removed": result.get("launcher_node_removed") is True,
+        }
+        made_by = result.get("rootdisk_made_by")
+        maker = {
+            "rootdisk_made_by": made_by if isinstance(made_by, str) else None,
+            "rootdisk_made_at": _kubernetes_time(result.get("rootdisk_made_at")),
+            "rootdisk_maker_known": result.get("rootdisk_maker_known") is True,
+            "rootdisk_going": result.get("rootdisk_going") is True,
+        }
+        namespace = result.get("namespace")
         if status == "not_found":
             return _VMTeardownProbe(
                 "absent",
                 identity,
                 rootdisk_identity_known=rootdisk_known,
+                **maker,
                 runtime_absence_known=result.get("runtime_absence_known") is True,
                 vmi_absent=result.get("vmi_absent") is True,
                 launcher_absent=result.get("launcher_absent") is True,
                 retained_rootdisk=result.get("retained_rootdisk"),
+                stranger=result.get("rootdisk_stranger"),
+                namespace=namespace if isinstance(namespace, str) else None,
+                **contact,
+                guest_stop=_guest_stop(result.get("guest_stop")),
+                **machine,
             )
         if status in {"query_failed", "delete_failed"} or identity.vm_uid is None:
             return _VMTeardownProbe("unknown")
@@ -1463,6 +1962,19 @@ class VMProvisioner:
             "present",
             identity,
             rootdisk_identity_known=rootdisk_known,
+            **maker,
+            vmi_absent=result.get("vmi_absent") is True,
+            launcher_absent=result.get("launcher_absent") is True,
+            shutdown_grace_s=_whole_seconds(result.get("shutdown_grace_s")) or None,
+            **contact,
+            rootdisk_outlives_vm=(
+                result.get("rootdisk_outlives_vm")
+                if type(result.get("rootdisk_outlives_vm")) is bool
+                else None
+            ),
+            # Silence is no "never", as it is no "yes" for the disk above.
+            ran_before=result.get("ran_before") is not False,
+            **machine,
         )
 
     async def attest_vm_idle_stop(
@@ -1523,6 +2035,7 @@ class VMProvisioner:
             "same_generation_replacement": False,
             "retained_pvc": True,
             "controller_authenticated": True,
+            "guest_stop": probe.guest_stop,
         }
 
     async def qualify_retained_ready_stop(
@@ -1600,7 +2113,11 @@ class VMProvisioner:
             for key in ("vmi_uid", "launcher_uid"):
                 fields[key] = (
                     None
-                    if owner_kind == "thread" and candidate.get(key) is None
+                    if candidate.get(key) is None
+                    and (
+                        owner_kind == "thread"
+                        or candidate.get("never_had_a_machine") is True
+                    )
                     else str(UUID(str(candidate[key])))
                 )
             if (fields["vmi_uid"] is None) != (fields["launcher_uid"] is None):
@@ -1746,8 +2263,23 @@ class VMProvisioner:
             or not probe.runtime_absence_known
             or not probe.vmi_absent
             or not probe.launcher_absent
-            or probe.identity.rootdisk_pvc_uid
-            != (fields["pvc_uid"] if pvc_disposition == "retained" else None)
+        ):
+            return None
+        if (
+            pvc_disposition == "retained"
+            and owner_kind == "thread"
+            and fields["pvc_uid"]
+            not in {
+                probe.identity.rootdisk_pvc_uid,
+                (probe.stranger or {}).get("uid"),
+            }
+            and await self._looked_where_it_was(fields[owner_key], probe)
+        ):
+            # The disk that this End was to keep is gone, whatever has its name now.
+            # The VM has stopped anyway.
+            pvc_disposition = "missing"
+        elif probe.identity.rootdisk_pvc_uid != (
+            fields["pvc_uid"] if pvc_disposition == "retained" else None
         ):
             return None
         retained = {}
@@ -1782,6 +2314,16 @@ class VMProvisioner:
             "pvc_disposition": pvc_disposition,
             "controller_authenticated": True,
         }
+
+    async def _looked_where_it_was(
+        self, thread_id: str, probe: _VMTeardownProbe
+    ) -> bool:
+        """Whether this answer is about the namespace that the Session's VM was in."""
+        if self._db is None or probe.namespace is None:
+            return False
+        vm = await self._current_vm_context("thread", thread_id)
+        async with self._db.acquire() as conn:
+            return probe.namespace == await namespace_of(conn, "thread", thread_id, vm)
 
     async def _request_pre_ssh_stop(
         self, payload: Mapping[str, Any]
@@ -2313,6 +2855,124 @@ class VMProvisioner:
             return "superseded"
         return "matched" if purge_disk else "completed"
 
+    async def captured_vm_and_disk_are_gone(
+        self, owner_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """The controller proves this exact VM and its disk absent. Sends nothing."""
+        generation = _provision_generation(identity.provision_generation)
+        if generation is None:
+            return False
+        probe = await self._probe_vm_teardown_identity(owner_id, generation)
+        return (
+            self._classify_captured_probe(probe, identity, purge_disk=True)
+            == "completed"
+        )
+
+    @property
+    def snapshot_service(self) -> Any | None:
+        """The store that the saves of these VMs go to, if there is one."""
+        return self._snapshot_service
+
+    async def vm_takes_its_disk(
+        self, job_id: str, identity: VMTeardownIdentity
+    ) -> bool | None:
+        """Whether every delete of this VM deletes its disk too.
+
+        None: the controller does not say it now, or could not read the disk. A
+        VM that is gone, or is not this one any more, takes nothing.
+        """
+        generation = _provision_generation(identity.provision_generation)
+        if generation is None:
+            return None
+        probe = await self._probe_vm_teardown_identity(job_id, generation)
+        if probe.disposition == "unknown":
+            return None
+        if (
+            probe.disposition != "present"
+            or probe.identity is None
+            or probe.identity.vm_uid != identity.vm_uid
+        ):
+            return False
+        return self._owns_disk(probe)
+
+    async def vm_never_ran(
+        self, entity_type: str, owner_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """Whether this VM is there and no guest of it ever ran, as for want of a node.
+        Its disk can still be one that an earlier VM has used."""
+        generation = _provision_generation(identity.provision_generation)
+        if generation is None:
+            return False
+        probe = await self._probe_vm_teardown_identity(owner_id, generation)
+        if (
+            probe.disposition != "present"
+            or probe.identity is None
+            or probe.identity.vm_uid != identity.vm_uid
+        ):
+            return False
+        record = await self._keep_seen_machine(entity_type, owner_id, identity, probe)
+        return (
+            record.saved
+            and record.marker is None
+            and _never_ran(record.context, record.note, probe)
+        )
+
+    async def _record_gone_disk(
+        self,
+        entity_type: str,
+        job_id: str,
+        identity: VMTeardownIdentity,
+        probe: _VMTeardownProbe,
+        *,
+        purge_disk: bool,
+    ) -> None:
+        """Correct the VM's record when this clean-up is done and its disk gone.
+
+        A purge ends what an earlier clean-up of the same Job kept. A keep that
+        finds no disk had a VM that owned it. The disk goes only after the VM's
+        machine, so mostly a later pass finds it gone, and the delete that would
+        have recorded it was never answered.
+        """
+        if probe.identity is None or probe.identity.rootdisk_pvc_uid is not None:
+            return
+        if not purge_disk:
+            vm = await self._current_vm_context(entity_type, job_id)
+            if entity_type == "thread" and vm.get("rootdisk") == "kept":
+                # It had outlived its VM. The Session's next VM still has to miss it.
+                return
+            if identity.rootdisk_pvc_uid is not None:
+                await self._note_owned_disk(entity_type, job_id, identity)
+        elif entity_type == "job":
+            vm = await self._current_vm_context(entity_type, job_id)
+            gone = {}
+            if vm.get("status") == "retiring_process_zero":
+                gone["status"] = "deleted"
+            if vm.get("rootdisk") == "kept":
+                gone["rootdisk"] = None
+            if gone:
+                await self._set_context_if_generation(
+                    entity_type, job_id, identity.provision_generation, gone
+                )
+
+    async def _note_owned_disk(
+        self, entity_type: str, job_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """Note that this disk goes with its VM, or is gone already."""
+        return await self._set_context_if_generation(
+            entity_type,
+            job_id,
+            identity.provision_generation,
+            {_OWNED_ROOTDISK_KEY: identity.rootdisk_pvc_uid},
+        )
+
+    async def rootdisk_went_with_vm(self, entity_type: str, entity_id: str) -> bool:
+        """Whether a delete that asked to keep the disk could not keep it.
+
+        Read from the VM's own record, where it was written before the delete
+        was sent. The caller then records no kept disk.
+        """
+        return rootdisk_went(await self._current_vm_context(entity_type, entity_id))
+
     async def delete_vm_captured(
         self,
         job_id: str,
@@ -2321,8 +2981,12 @@ class VMProvisioner:
         purge_disk: bool = True,
         entity_type: str = "job",
         parent_cleanup: Mapping[str, Any] | None = None,
+        record_deleted_status: bool = True,
     ) -> VMTeardownResult:
-        """Delete only the VM/rootdisk incarnation captured in an intent."""
+        """Delete only the VM/rootdisk incarnation captured in an intent.
+
+        ``record_deleted_status=False``: see :meth:`_delete_http`.
+        """
 
         binding = await self._storage_context(job_id) if entity_type == "job" else None
         if binding is not None:
@@ -2370,8 +3034,21 @@ class VMProvisioner:
             return VMTeardownResult("identity_superseded", False)
         if classification == "completed":
             await self._record_retained_detach(job_id, binding)
+            await self._record_gone_disk(
+                entity_type, job_id, identity, probe, purge_disk=purge_disk
+            )
             return VMTeardownResult("completed", True)
         if classification != "matched":
+            return VMTeardownResult("identity_unknown", False)
+        if (
+            not purge_disk
+            and binding is None
+            and probe.disposition == "present"
+            # An older controller does not say it. Then the disk stays named
+            # until a look finds it gone.
+            and probe.rootdisk_outlives_vm is False
+            and not await self._note_owned_disk(entity_type, job_id, identity)
+        ):
             return VMTeardownResult("identity_unknown", False)
         await self._delete_vm_with_identity(
             job_id,
@@ -2383,6 +3060,7 @@ class VMProvisioner:
             **(
                 {"parent_cleanup": parent_cleanup} if parent_cleanup is not None else {}
             ),
+            **({} if record_deleted_status else {"record_deleted_status": False}),
         )
         reprobe = await self._probe_vm_teardown_identity(job_id, generation)
         reclassification = self._classify_captured_probe(
@@ -2390,6 +3068,9 @@ class VMProvisioner:
         )
         if reclassification == "completed":
             await self._record_retained_detach(job_id, binding)
+            await self._record_gone_disk(
+                entity_type, job_id, identity, reprobe, purge_disk=purge_disk
+            )
             return VMTeardownResult("completed", True)
         if reclassification == "superseded":
             return VMTeardownResult("identity_superseded", False)
@@ -2407,7 +3088,8 @@ class VMProvisioner:
         confirmed the exact incarnation gone; re-capturing on every retry
         SSHes into a VM that is already shutting down. The snapshot from the
         first attempt is keyed to this incarnation when it was created after
-        the VM was provisioned, so reuse it instead.
+        the VM was provisioned, so reuse it instead. For a Job it must also be
+        newer than its last run, see :func:`job_vm_save_is_final`.
         """
         if not self._db:
             return False
@@ -2427,22 +3109,8 @@ class VMProvisioner:
             if isinstance(ctx, str):
                 ctx = json.loads(ctx)
             snapshot = ctx.get("snapshot") or {}
-            vm_ctx = (
-                ctx.get("vm") or {}
-                if entity_type == "thread" and isinstance(ctx, Mapping)
-                else _extract_vm_context(row)
-            )
-            if (
-                snapshot.get("status") != "available"
-                or snapshot.get("source_type") != "vm"
-                or snapshot.get("phase_number") is not None
-            ):
-                return False
-            created_at = datetime.fromisoformat(str(snapshot.get("created_at")))
-            if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=timezone.utc)
-            provisioned_at = float(vm_ctx.get("provisioned_at") or 0)
-            reusable = created_at.timestamp() >= provisioned_at
+            # A Session's metadata carries no claim, so only its VM counts.
+            reusable = job_vm_save_is_final(ctx)
             if reusable:
                 logger.info(
                     "Reusing the terminal snapshot already captured for job %s "
@@ -2663,12 +3331,53 @@ class VMProvisioner:
         purge_disk: bool = True,
         capture_snapshot: bool = True,
         parent_cleanup: Mapping[str, Any] | None = None,
+        record_deleted_status: bool = True,
+        stop_without_guest: bool = False,
+        when_silent: Callable[[], Awaitable[bool]] | None = None,
+        disk_may_be_gone: bool = False,
+        files_given_up: bool = False,
     ) -> VMTeardownResult:
-        """Best-effort archive, then release only the captured VM incarnation."""
+        """Best-effort archive, then release only the captured VM incarnation.
 
+        ``record_deleted_status=False``: see :meth:`_delete_http`.
+
+        ``stop_without_guest=True``: when the guest cannot be stopped over SSH,
+        delete the VM and prove its stop from outside. With ``purge_disk`` this
+        says that a person deletes the owner for good. Without the argument the
+        same is done only for a VM that has no machine: nothing can answer
+        there. That delete keeps the disk, and a purge follows after the proof.
+        A VM that owns its disk is deleted, together with it, only when a person
+        deletes the owner for good. Only in this cluster.
+
+        ``when_silent``: in place of it, for a VM that its owner worked in. Its
+        guest may only be silent for a moment, so this is asked, right before the
+        stop from outside, whether it was silent for long enough. A guest that
+        answers and refuses, or that could not be asked, is never stopped that
+        way. The result says "guest_silent", "guest_refused" or "guest_not_asked"
+        then. With ``files_given_up`` it is also asked for a VM without a machine,
+        which can come back.
+
+        ``disk_may_be_gone=True``: also a VM that is gone and took its disk along is
+        released when its stop is proven. The caller says then that the disk is gone.
+        Otherwise the clean-up stays open.
+
+        ``files_given_up=True``, for a clean-up that keeps the disk: nothing will be
+        saved from this VM (``session_vm_final_save.how_it_may_stop``). One that owns
+        its disk is stopped from outside too then, and takes the disk along.
+
+        The Delete of a Job by a person is remembered in the VM's record until
+        its clean-up ends or the Job goes on. So a pass of the background that
+        finishes the same clean-up may do what the person asked for.
+        """
+
+        same_cluster = self.mode == "same-cluster"
+        # Read before the storage binding may turn a purge into a keep.
+        kept = purge_disk is False
+        deleted_for_good = files_given_up or stop_without_guest and not kept
         binding = await self._storage_context(job_id) if entity_type == "job" else None
         if binding is not None:
-            purge_disk = False
+            # That disk outlives its Job, whoever deletes it.
+            purge_disk = deleted_for_good = False
         generation = _provision_generation(identity.provision_generation)
         if generation is None:
             return VMTeardownResult("identity_invalid", False)
@@ -2699,12 +3408,99 @@ class VMProvisioner:
             return VMTeardownResult("identity_invalid", False)
         effective_ssh_host = identity.ssh_host or ssh_host
         effective_ssh_port = identity.ssh_port or ssh_port
-        probe = await self._probe_vm_teardown_identity(job_id, generation)
+        cleanup_id = (
+            _safe_vm_uid(parent_cleanup.get("admission_id"))
+            if entity_type == "job" and isinstance(parent_cleanup, Mapping)
+            else None
+        )
+        by_person = cleanup_id if deleted_for_good else None
+        asked = (
+            self._outside_stop_marker(
+                await self._current_vm_context(entity_type, job_id), identity
+            )
+            if same_cluster
+            else None
+        )
+        probe = await self._probe_vm_teardown_identity(
+            job_id,
+            generation,
+            **({"launcher_node": asked["node"]} if asked is not None else {}),
+        )
+        record = await self._keep_seen_machine(
+            entity_type,
+            job_id,
+            identity,
+            probe,
+            asked=asked and asked["node"],
+            by_person=by_person,
+        )
+        noted = record.marker
+        if (
+            not kept
+            and binding is None
+            and same_cluster
+            and noted is not None
+            and cleanup_id is not None
+            and noted.get(_DELETED_BY_PERSON) == cleanup_id
+        ):
+            by_person, deleted_for_good, stop_without_guest = cleanup_id, True, True
+        if same_cluster and noted is not None:
+            if not record.saved:
+                return VMTeardownResult("process_zero_unproven", False)
+            stopped = await self._outside_stop_is_proven(
+                entity_type,
+                job_id,
+                identity,
+                noted,
+                probe,
+                purge_disk=purge_disk,
+                for_good=deleted_for_good,
+                disk_may_be_gone=disk_may_be_gone,
+            )
+            if stopped and not await self._is_still_kept(
+                entity_type, job_id, identity, record
+            ):
+                stopped = False
+            if stopped is False:
+                wait = _outside_stop_wait(
+                    noted, record.note, probe, for_good=deleted_for_good
+                )
+                self._report_wait(entity_type, job_id, generation, wait)
+                return wait
+            if stopped:
+                if not await self._db.record_managed_repository_workspace_process_zero(
+                    job_id,
+                    owner_kind=entity_type,
+                    scope="vm",
+                    provisioner="vm",
+                    runtime_incarnation=generation,
+                ):
+                    return VMTeardownResult("process_zero_unproven", False)
+                # The delete itself did not record it: nothing was proven then.
+                # A purge records it when its disk goes, or a crash in between
+                # would hide that disk.
+                if (
+                    record_deleted_status
+                    and not (purge_disk and probe.identity.rootdisk_pvc_uid)
+                    and not await self._set_context_if_generation(
+                        entity_type, job_id, generation, {"status": "deleted"}
+                    )
+                ):
+                    return VMTeardownResult("identity_unknown", False)
         classification = self._classify_captured_probe(
             probe,
             identity,
             purge_disk=purge_disk,
         )
+        if (
+            classification == "superseded"
+            and entity_type == "thread"
+            and disk_may_be_gone
+            and probe.disposition == "absent"
+        ):
+            # The VM is gone and so is its disk: another one has the name. That one is
+            # not this Session's, and it is left alone.
+            classification = "completed"
         if classification == "superseded":
             return VMTeardownResult("identity_superseded", False)
         policy1_retention = "other"
@@ -2797,24 +3593,111 @@ class VMProvisioner:
                 purge_disk=False,
                 entity_type="job",
                 parent_cleanup=parent_cleanup,
+                **({} if record_deleted_status else {"record_deleted_status": False}),
             )
-        if classification == "completed":
-            contained = bool(
-                self._db
-                and await self._db.managed_repository_workspace_process_zero_is_current(
+        known = classification in {"completed", "matched"}
+        deleted_by_hand = (
+            same_cluster
+            and probe.disposition == "absent"
+            and identity.vm_uid is not None
+            and noted is None
+            and policy1_retention == "other"
+        )
+        # Its machine can still be there then, which only that stop waits for.
+        if not known and not (
+            deleted_by_hand and (stop_without_guest or when_silent is not None)
+        ):
+            return VMTeardownResult("identity_unknown", False)
+        contained = bool(
+            self._db
+            and await self._db.managed_repository_workspace_process_zero_is_current(
+                job_id,
+                owner_kind=entity_type,
+                scope="vm",
+                provisioner="vm",
+                runtime_incarnation=generation,
+            )
+        )
+
+        async def claim_refused() -> VMTeardownResult | None:
+            if self._db is None:
+                return VMTeardownResult("process_zero_unproven", False)
+            try:
+                claimed = await self._db.claim_managed_repository_workspace_retirement(
                     job_id,
                     owner_kind=entity_type,
                     scope="vm",
                     provisioner="vm",
                     runtime_incarnation=generation,
                 )
+            except asyncpg.ObjectInUseError as exc:
+                if exc.constraint_name != "active_vm_remote_operation_rebind":
+                    raise
+                return VMTeardownResult("remote_operation_busy", False)
+            return None if claimed else VMTeardownResult("process_zero_unproven", False)
+
+        async def guest_not_stopped(
+            answer: str = "guest_not_asked",
+            not_asked: str | None = "no address or host key of it is on record",
+        ) -> VMTeardownResult:
+            running_too = stop_without_guest or (kept and noted is not None)
+            if (
+                when_silent is not None
+                and same_cluster
+                and not running_too
+                and (
+                    not probe.machine_absent
+                    or files_given_up
+                    and probe.disposition == "present"
+                )
+            ):
+                silent = answer == "guest_silent" or probe.machine_absent
+                if not silent or not await when_silent():
+                    return VMTeardownResult(
+                        answer,
+                        False,
+                        not_asked=not_asked if answer == "guest_not_asked" else None,
+                        disk_is_gone=_disk_is_gone(probe),
+                    )
+                running_too = True
+            if not same_cluster or not (running_too or probe.machine_absent):
+                return VMTeardownResult("process_zero_unproven", False)
+            if entity_type == "job":
+                from orchestrator.services.vm_pre_ssh_stop_store import (
+                    VMPreSSHStopStore,
+                )
+
+                # That stop holds the launcher Pod until the kubelet reports its
+                # end, which is the stronger proof. It is left to finish.
+                if await VMPreSSHStopStore(self._db).has_intent(job_id, generation):
+                    return VMTeardownResult("process_zero_unproven", False)
+            return await self._stop_without_guest(
+                entity_type,
+                job_id,
+                identity,
+                parent_cleanup,
+                asked=asked and asked["node"],
+                purge_disk=purge_disk,
+                running_too=running_too,
+                deleted_for_good=deleted_for_good,
+                by_person=by_person,
             )
+
+        # Where its disk is to go too, its guest is still asked first, further down.
+        if deleted_by_hand and not contained and classification != "matched":
+            return await claim_refused() or await guest_not_stopped("guest_silent")
+        if not known:
+            return VMTeardownResult("identity_unknown", False)
+        if classification == "completed":
             if not contained and policy1_retention != "settled":
                 contained = await self._retire_unallocated_preparation(
                     job_id, entity_type, identity, probe
                 )
             if contained:
                 await self._record_retained_detach(job_id, binding)
+                await self._record_gone_disk(
+                    entity_type, job_id, identity, probe, purge_disk=purge_disk
+                )
                 # Found already released (by an upgrade's abort, E4b): the
                 # runtime is proven absent, so record it as a delete does. A
                 # later permanent delete requires that record.
@@ -2829,19 +3712,8 @@ class VMProvisioner:
                 "completed" if contained else "process_zero_unproven",
                 contained,
             )
-        if classification != "matched":
-            return VMTeardownResult("identity_unknown", False)
 
-        if (
-            self._db
-            and await self._db.managed_repository_workspace_process_zero_is_current(
-                job_id,
-                owner_kind=entity_type,
-                scope="vm",
-                provisioner="vm",
-                runtime_incarnation=generation,
-            )
-        ):
+        if contained:
             if entity_type == "job":
                 from orchestrator.services.vm_pre_ssh_stop_store import (
                     VMPreSSHStopStore,
@@ -2864,6 +3736,7 @@ class VMProvisioner:
                     if parent_cleanup is not None
                     else {}
                 ),
+                **({} if record_deleted_status else {"record_deleted_status": False}),
             )
 
         if (
@@ -2936,27 +3809,11 @@ class VMProvisioner:
             ):
                 return VMTeardownResult("identity_superseded", False)
 
-        if self._db is None:
-            return VMTeardownResult("process_zero_unproven", False)
-        try:
-            claimed = await self._db.claim_managed_repository_workspace_retirement(
-                job_id,
-                owner_kind=entity_type,
-                scope="vm",
-                provisioner="vm",
-                runtime_incarnation=generation,
-            )
-        except asyncpg.ObjectInUseError as exc:
-            if exc.constraint_name != "active_vm_remote_operation_rebind":
-                raise
-            return VMTeardownResult("remote_operation_busy", False)
-        if not claimed:
-            return VMTeardownResult("process_zero_unproven", False)
+        if (refused := await claim_refused()) is not None:
+            return refused
+
         current_identity = probe.identity
-        never_started = bool(
-            current_identity is not None
-            and current_identity.credential_runtime_started is False
-        )
+        never_started = noted is None and _never_ran(record.context, record.note, probe)
         discovered_endpoint = False
         initial_ready_stop = bool(
             entity_type == "job"
@@ -3015,16 +3872,28 @@ class VMProvisioner:
                             purge_disk=False,
                             entity_type="job",
                             parent_cleanup=parent_cleanup,
+                            **(
+                                {}
+                                if record_deleted_status
+                                else {"record_deleted_status": False}
+                            ),
                         )
-                return VMTeardownResult("process_zero_unproven", False)
+                return await guest_not_stopped()
             # Never learn a new host key from the candidate endpoint. The SSH
             # actuator authenticates the captured, controller-admitted pin.
-            retired = await retire_managed_repository_processes(
-                host=effective_ssh_host,
-                port=int(effective_ssh_port),
-                host_key_fingerprint=identity.ssh_host_key_fingerprint,
-                operation="VM managed repository process retirement",
-            )
+            retired, answer, not_asked = False, "guest_refused", None
+            try:
+                retired = await retire_managed_repository_processes(
+                    host=effective_ssh_host,
+                    port=int(effective_ssh_port),
+                    host_key_fingerprint=identity.ssh_host_key_fingerprint,
+                    operation="VM managed repository process retirement",
+                    **({"silence_raises": True} if when_silent is not None else {}),
+                )
+            except WorkspaceSilent:
+                answer = "guest_silent"
+            except WorkspaceNotAsked as exc:
+                answer, not_asked = "guest_not_asked", str(exc)
             if not retired:
                 if initial_ready_stop and await self._attempt_pre_ssh_positive_stop(
                     job_id, identity, parent_cleanup
@@ -3038,8 +3907,13 @@ class VMProvisioner:
                             purge_disk=False,
                             entity_type="job",
                             parent_cleanup=parent_cleanup,
+                            **(
+                                {}
+                                if record_deleted_status
+                                else {"record_deleted_status": False}
+                            ),
                         )
-                return VMTeardownResult("process_zero_unproven", False)
+                return await guest_not_stopped(answer, not_asked)
         reprobe = await self._probe_vm_teardown_identity(job_id, generation)
         if (
             self._classify_captured_probe(
@@ -3050,6 +3924,13 @@ class VMProvisioner:
             != "matched"
         ):
             return VMTeardownResult("process_zero_unproven", False)
+        if never_started:
+            # A machine may have started since the first look.
+            record = await self._keep_seen_machine(
+                entity_type, job_id, identity, reprobe
+            )
+            if not record.saved or not _never_ran(record.context, record.note, reprobe):
+                return VMTeardownResult("process_zero_unproven", False)
         if (
             not self._db
             or not await self._db.record_managed_repository_workspace_process_zero(
@@ -3069,7 +3950,438 @@ class VMProvisioner:
             **(
                 {"parent_cleanup": parent_cleanup} if parent_cleanup is not None else {}
             ),
+            **({} if record_deleted_status else {"record_deleted_status": False}),
         )
+
+    # -- a VM whose guest does not answer: deleted and proven from outside ----
+
+    @staticmethod
+    def _outside_stop_marker(
+        context: Mapping[str, Any], identity: VMTeardownIdentity
+    ) -> dict[str, Any] | None:
+        """What was noted when this exact VM was deleted without its guest."""
+        marker = context.get(_STOP_WITHOUT_GUEST_KEY)
+        if (
+            not isinstance(marker, Mapping)
+            or marker.get("version") != 1
+            or marker.get("generation") != identity.provision_generation
+            or marker.get("vm_uid") != identity.vm_uid
+            or _launcher_node(marker.get("node")) is None
+        ):
+            return None
+        return dict(marker)
+
+    async def _keep_seen_machine(
+        self,
+        entity_type: str,
+        entity_id: str,
+        identity: VMTeardownIdentity,
+        probe: _VMTeardownProbe,
+        *,
+        asked: Mapping[str, str] | None = None,
+        by_person: str | None = None,
+    ) -> _VMRecord:
+        """Keep the machine that this answer shows in the VM's own record.
+
+        Once the machine is gone, nothing else names the node it was on. The
+        record is read after the answer, so that a newer one is not overruled,
+        and the marker follows the note in the same write. Written only when
+        something changed.
+
+        The wait of the marker starts when we first saw the machine gone AND its
+        node in contact, and starts again after each answer that says otherwise,
+        whoever asked. The same for a node that is not in the cluster any more.
+        ``asked`` is the node that this answer was asked about; a status poll
+        asks about none and only shows machines.
+
+        ``by_person``: the clean-up of a Job that a person deletes for good. The
+        marker names it until a look at the VM finds the Job alive again.
+        """
+        ended, context = await self._current_owner(entity_type, entity_id)
+        note = noted = _launcher_note(context, identity)
+        marker = marked = self._outside_stop_marker(context, identity)
+        if (
+            identity.vm_uid is not None
+            and probe.identity is not None
+            and (
+                probe.disposition == "absent"
+                or (
+                    probe.disposition == "present"
+                    and probe.identity.vm_uid == identity.vm_uid
+                )
+            )
+        ):
+            note = _launcher_note_after(note, identity.vm_uid, probe)
+            if marker is not None:
+                marker = self._outside_stop_marker_after(marker, note, probe, asked)
+        if marker is not None:
+            mark = by_person or (marker.get(_DELETED_BY_PERSON) if ended else None)
+            marker = {k: v for k, v in marker.items() if k != _DELETED_BY_PERSON}
+            if mark is not None:
+                marker[_DELETED_BY_PERSON] = mark
+        updates = {
+            **({_LAST_LAUNCHER_KEY: note} if note != noted else {}),
+            **({_STOP_WITHOUT_GUEST_KEY: marker} if marker != marked else {}),
+        }
+        saved = not updates or await self._set_context_if_generation(
+            entity_type, entity_id, identity.provision_generation, updates
+        )
+        return _VMRecord(context, note, marker, saved)
+
+    def _outside_stop_marker_after(
+        self,
+        marker: Mapping[str, Any],
+        note: Mapping[str, Any] | None,
+        probe: _VMTeardownProbe,
+        asked: Mapping[str, str] | None,
+    ) -> dict[str, Any]:
+        """The marker follows the last node, and its waits follow this answer.
+
+        ``gone_at``: the VM and its machine are gone and the node is in contact.
+        ``removed_at``: the cluster does not have that node any more.
+        """
+        marker = dict(marker)
+        # The marker can be older than the last start.
+        node = marker["node"] if note is None else note["node"]
+        if node is not None and node != marker["node"]:
+            marker |= {"node": dict(node), "sent_at": time.time(), "gone_at": None}
+            marker.pop("removed_at", None)
+        shutdown_s = probe.shutdown_grace_s
+        if _whole_seconds(marker.get("shutdown_s")) < (shutdown_s or 0):
+            marker["shutdown_s"] = shutdown_s
+        about_it = node is not None and node == marker["node"] == asked
+        seen = probe.vmi_uid is not None or probe.identity.launcher_node is not None
+        if about_it and self._is_gone(probe) and probe.launcher_node_ready_for_s > 0:
+            marker["gone_at"] = marker.get("gone_at") or time.time()
+        elif seen or asked is not None:
+            marker["gone_at"] = None
+        if about_it and probe.launcher_node_removed:
+            marker["removed_at"] = marker.get("removed_at") or time.time()
+        elif asked is not None:
+            marker.pop("removed_at", None)
+        return marker
+
+    @staticmethod
+    def _is_gone(probe: _VMTeardownProbe) -> bool:
+        return (
+            probe.disposition == "absent"
+            and probe.runtime_absence_known
+            and probe.machine_absent
+        )
+
+    async def _is_still_kept(
+        self,
+        entity_type: str,
+        entity_id: str,
+        identity: VMTeardownIdentity,
+        record: _VMRecord,
+    ) -> bool:
+        """Whether no later answer changed what a proof was drawn from."""
+        context = await self._current_vm_context(entity_type, entity_id)
+        return (
+            _launcher_note(context, identity) == record.note
+            and self._outside_stop_marker(context, identity) == record.marker
+        )
+
+    async def _keep_polled_machine(
+        self, entity_type: str, entity_id: str, data: Mapping[str, Any]
+    ) -> None:
+        """The same for an ordinary, authenticated status answer."""
+        generation = _provision_generation(data.get("provision_generation"))
+        vm_uid = _safe_vm_uid(data.get("vm_uid"))
+        machine = _seen_machine(data)
+        node = machine.pop("launcher_node")
+        if generation is None or vm_uid is None or machine["vmi_uid"] is None:
+            return
+        record = await self._current_vm_context(entity_type, entity_id)
+        if (
+            record.get("provision_generation") != generation
+            or record.get("vm_uid") != vm_uid
+        ):
+            return
+        identity = VMTeardownIdentity(generation, vm_uid, None, launcher_node=node)
+        await self._keep_seen_machine(
+            entity_type,
+            entity_id,
+            identity,
+            _VMTeardownProbe("present", identity, **machine),
+        )
+
+    async def _outside_stop_is_proven(
+        self,
+        entity_type: str,
+        entity_id: str,
+        identity: VMTeardownIdentity,
+        marker: Mapping[str, Any],
+        probe: _VMTeardownProbe,
+        *,
+        purge_disk: bool,
+        for_good: bool,
+        disk_may_be_gone: bool = False,
+    ) -> bool | None:
+        """Whether a VM that was deleted from outside has stopped.
+
+        None: the VM is still there, so the delete is repeated. False: gone, but
+        not proven stopped, or its disk is not there.
+
+        That the objects are gone proves nothing about a node without contact,
+        so the wait of the marker counts. It runs on our clock alone. The seconds
+        from the controller come from the node's clock and can be far too many:
+        they can only hold the proof back, for a break that we did not see.
+
+        ``for_good``: a person deletes the owner for good. Only then it counts
+        too that the node was removed from the cluster, for as long: Kubernetes
+        asks an operator to do that for a node that never comes back.
+
+        ``disk_may_be_gone``: the caller tells the owner when its disk is gone.
+        """
+        if probe.disposition not in {"present", "absent"} or probe.identity is None:
+            return None
+        proven_before = (
+            await self._db.managed_repository_workspace_process_zero_is_current(
+                entity_id,
+                owner_kind=entity_type,
+                scope="vm",
+                provisioner="vm",
+                runtime_incarnation=identity.provision_generation,
+            )
+        )
+        if proven_before and purge_disk:
+            return None  # Only the purge is left, or its disk is gone by now.
+        disk = probe.identity.rootdisk_pvc_uid
+        if probe.disposition == "present":
+            # Its delete got through when its disk is gone before it.
+            disk_went = probe.rootdisk_identity_known and disk is None
+            return False if purge_disk and disk_went else None
+        if not self._is_gone(probe) or not probe.rootdisk_identity_known:
+            return False
+        if (
+            identity.rootdisk_pvc_uid is None or disk != identity.rootdisk_pvc_uid
+        ) and not ((purge_disk or disk_may_be_gone) and disk is None):
+            self._report_outside_stop(
+                marker["generation"],
+                "disk",
+                "VM of %s %s is gone and its disk %s is missing: nothing is recorded "
+                "as kept and the clean-up stays open",
+                entity_type,
+                entity_id,
+                identity.rootdisk_pvc_uid,
+            )
+            return False
+        now = time.time()
+        settle_s = _outside_stop_settle_s(marker)
+        gone_at, removed_at = marker.get("gone_at"), marker.get("removed_at")
+        return (
+            proven_before
+            or (
+                gone_at is not None
+                and now - float(gone_at) >= settle_s
+                and probe.launcher_node_ready_for_s >= settle_s
+            )
+            or (
+                for_good
+                and removed_at is not None
+                and now - float(removed_at) >= settle_s
+            )
+        )
+
+    def _report_wait(
+        self, entity_type: str, entity_id: str, generation: str, wait: VMTeardownResult
+    ) -> None:
+        """Name a VM once that nobody can wait for."""
+        if wait.node is not None:
+            self._report_outside_stop(
+                generation,
+                "node",
+                "VM of %s %s was deleted or is off, but its node %s does not confirm "
+                "that it stopped: the clean-up stays open",
+                entity_type,
+                entity_id,
+                wait.node,
+            )
+        elif wait.by_hand == "settle":
+            self._report_outside_stop(
+                generation,
+                "unknown_last_node",
+                "VM of %s %s is gone and it is not known on which node it last ran: "
+                "nothing proves that it stopped and the clean-up stays open",
+                entity_type,
+                entity_id,
+            )
+
+    @staticmethod
+    def _owns_disk(probe: _VMTeardownProbe) -> bool | None:
+        """Whether the disk goes with the VM, whatever its delete says.
+
+        None: nobody says it now. The disk may go then, so no delete is sent that
+        needs it to stay. But it is not known to go: nothing is recorded, and
+        nobody is told to do something about it.
+        """
+        if not vm_persistent_rootdisk_enabled():
+            return True
+        outlives = probe.rootdisk_outlives_vm
+        return None if outlives is None else not outlives
+
+    def _report_owned_disk(
+        self, entity_type: str, entity_id: str, generation: str, *, known: bool
+    ) -> None:
+        self._report_outside_stop(
+            generation,
+            "owned" if known else "disk_unread",
+            "VM of %s %s does not answer. It is not deleted from outside, because "
+            + (
+                "its disk may go with it: the clean-up stays open"
+                if known
+                else "nobody says now whether its disk stays without it: it is "
+                "asked again"
+            ),
+            entity_type,
+            entity_id,
+        )
+
+    def _report_outside_stop(
+        self, generation: str, problem: str, message: str, *args: Any
+    ) -> None:
+        key = (generation, problem)
+        if key not in self._reported_outside_stops:
+            self._reported_outside_stops.add(key)
+            logger.warning(message, *args)
+
+    async def _stop_without_guest(
+        self,
+        entity_type: str,
+        entity_id: str,
+        identity: VMTeardownIdentity,
+        parent_cleanup: Mapping[str, Any] | None,
+        *,
+        asked: Mapping[str, str] | None,
+        purge_disk: bool,
+        running_too: bool,
+        deleted_for_good: bool,
+        by_person: str | None,
+    ) -> VMTeardownResult:
+        """Delete a VM whose guest did not answer.
+
+        The node is written to the marker before anything is sent, and nothing is
+        sent while it is unknown. The delete keeps the disk. A VM that owns its
+        disk takes it along: it is deleted only when its owner is deleted for
+        good, and then the delete says so. For a VM that somebody deleted by hand
+        only the wait starts.
+
+        ``running_too``: also for a VM that still has a machine. ``asked``: the
+        node of the marker, if there was one.
+        """
+        unproven = VMTeardownResult("process_zero_unproven", False)
+        generation = identity.provision_generation
+        probe = await self._probe_vm_teardown_identity(
+            entity_id, generation, **({"launcher_node": asked} if asked else {})
+        )
+        deleted = probe.disposition == "absent"
+        if probe.identity is None or not (
+            deleted
+            or self._classify_captured_probe(probe, identity, purge_disk=True)
+            == "matched"
+        ):
+            return unproven
+        record = await self._keep_seen_machine(
+            entity_type, entity_id, identity, probe, asked=asked, by_person=by_person
+        )
+        if not record.saved:
+            return unproven
+        note, marker = record.note, record.marker
+        off = probe.machine_absent
+        if not off and not running_too:
+            return unproven
+        owns_disk = False if deleted else self._owns_disk(probe)
+        if owns_disk is None or (owns_disk and not deleted_for_good):
+            self._report_owned_disk(
+                entity_type, entity_id, generation, known=owns_disk is not None
+            )
+            return unproven
+        node = probe.identity.launcher_node
+        if node is None:
+            marked = marker["node"] if marker is not None else None
+            last = marked if note is None else note["node"]
+            # A machine that is there and whose node is not named may be anywhere.
+            node = last if off or last == marked else None
+        if node is None and off and deleted:
+            wait = VMTeardownResult(
+                "process_zero_unproven",
+                False,
+                by_hand="settle",
+                disk_is_gone=_disk_is_gone(probe),
+            )
+            self._report_wait(entity_type, entity_id, generation, wait)
+            return wait
+        if node is None and off:
+            self._report_outside_stop(
+                generation,
+                "unknown_last_node",
+                "VM of %s %s is switched off and it is not known on which node it "
+                "ran: it is not deleted and the clean-up stays open. To go on, start "
+                "it once: virtctl start agent-vm-%s",
+                entity_type,
+                entity_id,
+                entity_id,
+            )
+            return VMTeardownResult("process_zero_unproven", False, by_hand="start")
+        if node is None:
+            self._report_outside_stop(
+                generation,
+                "unknown_node",
+                "VM of %s %s does not answer and the node it runs on is unknown: it "
+                "is not deleted from outside and the clean-up stays open",
+                entity_type,
+                entity_id,
+            )
+            return unproven
+        if marker is None:
+            marker = {
+                "version": 1,
+                "generation": generation,
+                "vm_uid": identity.vm_uid,
+                "node": dict(node),
+                "shutdown_s": probe.shutdown_grace_s,
+                "sent_at": time.time(),
+                "gone_at": None,
+                **({_DELETED_BY_PERSON: by_person} if by_person is not None else {}),
+            }
+            if not await self._set_context_if_generation(
+                entity_type, entity_id, generation, {_STOP_WITHOUT_GUEST_KEY: marker}
+            ):
+                return unproven
+        if (
+            owns_disk
+            and not purge_disk
+            and not await self._note_owned_disk(entity_type, entity_id, identity)
+        ):
+            return unproven
+        accepted = deleted or await self._delete_vm_with_identity(
+            entity_id,
+            purge_disk=owns_disk and purge_disk,
+            provision_generation=generation,
+            expected_vm_uid=identity.vm_uid,
+            expected_rootdisk_pvc_uid=identity.rootdisk_pvc_uid,
+            entity_type=entity_type,
+            record_deleted_status=False,
+            **(
+                {"parent_cleanup": parent_cleanup} if parent_cleanup is not None else {}
+            ),
+        )
+        wait = _outside_stop_wait(marker, note, probe, for_good=deleted_for_good)
+        self._report_wait(entity_type, entity_id, generation, wait)
+        # With its disk the controller answers only when that is gone, which is
+        # after the machine: no answer then says nothing yet.
+        if not accepted and not owns_disk:
+            self._report_outside_stop(
+                generation,
+                "refused",
+                "VM of %s %s does not answer and its delete from outside was not "
+                "accepted: it is tried again and the clean-up stays open",
+                entity_type,
+                entity_id,
+            )
+        return wait
 
     async def delete_orphan_vm_captured(
         self,
@@ -3291,55 +4603,160 @@ class VMProvisioner:
             ),
         )
 
-    async def prove_legacy_thread_vm_absent(
-        self, thread_id: str, *, provision_generation: str
-    ) -> bool:
-        """Delete a legacy-failed thread VM generation, then prove it absent.
+    async def what_is_left_of_job_vm(
+        self, job_id: str, generation: str
+    ) -> dict[str, Any] | None:
+        """What the cluster has under the name of this Job. None: it is not known.
+
+        ``machine``: a VM of this creation, or what is left of its machine.
+        ``stranger``: a VM of another creation, a claim with the label of somebody
+        else, or a DataVolume without a claim. ``pvc_uid`` None: there is no disk.
+        ``made_by``, ``made_at``: the creation that is written on it, and its time.
+        ``maker_known`` False: nobody says that now, so ask again.
+        ``going``: Kubernetes deletes the disk already.
+        ``takes_disk``: a VM is there and its delete deletes the disk too. None: it is
+        not known whether.
+        ``namespace``: where nothing was found. An older controller does not say it.
+        """
+        seen = await self._probe_vm_teardown_identity(
+            job_id, generation, any_generation=True
+        )
+        left = {
+            "machine": seen.disposition == "present"
+            or seen.disposition == "absent"
+            and not (seen.runtime_absence_known and seen.machine_absent),
+            "stranger": seen.stranger,
+            "pvc_uid": seen.identity and seen.identity.rootdisk_pvc_uid,
+            "made_by": seen.rootdisk_made_by,
+            "made_at": seen.rootdisk_made_at,
+            "maker_known": seen.rootdisk_maker_known,
+            "going": seen.rootdisk_going,
+            "takes_disk": seen.disposition == "present" and self._owns_disk(seen),
+            "namespace": seen.namespace,
+        }
+        if left["machine"] or left["stranger"]:
+            return left
+        if (
+            seen.disposition != "absent"
+            or seen.identity is None
+            or not seen.rootdisk_identity_known
+        ):
+            return None
+        return left
+
+    async def prove_legacy_vm_absent(
+        self,
+        owner_id: str,
+        *,
+        provision_generation: str,
+        entity_type: str = "thread",
+    ) -> Literal["gone"] | DiskThatStays | None:
+        """Delete a legacy-failed VM generation, then prove it absent.
 
         A legacy create that failed with an unknown transport outcome may still
         have made a VM. The controller runs create and delete for one name
         under the same lock and refuses a signed request older than its replay
         window, so once that window has passed a delete either removes what a
         late create made or finds nothing; 404 counts as done. Only a signed
-        absence observation after the delete is proof: VM, VMI, launcher Pod
-        and rootdisk all gone. True only then; anything ambiguous is False and
-        retryable.
+        absence observation after the delete is proof: VM, VMI and launcher Pod
+        all gone, and the disk as it has to be. A disk that the create left
+        behind goes under this proof's own clean-up admission. One that it did
+        not make is kept, and a VM that would take it along is not deleted.
+
+        Says what became of the disk: ``gone``, or which one stays.
+        None: nothing is proven, ask again. Raises ``VMTakesDiskAlong`` when that
+        does not help.
         """
+        from orchestrator.services import vm_thread_legacy_absence as legacy_absence
+        from orchestrator.services.vm_workspace_recovery_store import (
+            VMWorkspaceRecoveryStore,
+            vm_cleanup_kwargs,
+        )
 
         generation = _provision_generation(provision_generation)
         if generation is None:
-            return False
-        if await self._current_provision_generation("thread", thread_id) != generation:
-            return False
-        before = await self._probe_vm_teardown_identity(thread_id, generation)
-        if before.disposition not in {"absent", "present"} or before.identity is None:
-            return False
-        if not await self._delete_vm_with_identity(
-            thread_id,
-            purge_disk=True,
-            provision_generation=generation,
-            expected_vm_uid=(
-                before.identity.vm_uid if before.disposition == "present" else None
-            ),
-            expected_rootdisk_pvc_uid=(
-                before.identity.rootdisk_pvc_uid
-                if before.rootdisk_identity_known
-                else None
-            ),
-            entity_type="thread",
-            record_deleted_status=False,
+            return None
+        if (
+            await self._current_provision_generation(entity_type, owner_id)
+            != generation
         ):
-            return False
-        after = await self._probe_vm_teardown_identity(thread_id, generation)
-        return bool(
+            return None
+        before = await self._probe_vm_teardown_identity(owner_id, generation)
+        if before.disposition not in {"absent", "present"} or before.identity is None:
+            return None
+        if not before.rootdisk_identity_known:
+            # There may be a disk, and nobody says whose.
+            return None
+        store = VMWorkspaceRecoveryStore(self._db)
+        disk = before.identity.rootdisk_pvc_uid
+        cleanup = None
+        stays = False
+        if disk is not None:
+            cleanup = await legacy_absence.admit_disk_of_absent_vm(
+                store,
+                owner_id,
+                generation,
+                disk,
+                owner_kind=entity_type,
+                made_by=before.rootdisk_made_by,
+                made_at=before.rootdisk_made_at,
+            )
+            stays = cleanup.reason == legacy_absence.DISK_STAYS
+            if not cleanup.allowed and not stays:
+                logger.warning(
+                    "The disk of the failed VM creation of %s %s is not "
+                    "deleted yet: %s",
+                    entity_type,
+                    owner_id,
+                    cleanup.reason,
+                )
+                return None
+        if stays and before.disposition == "present":
+            owned = self._owns_disk(before)
+            if owned is None:
+                self._report_owned_disk(entity_type, owner_id, generation, known=False)
+                return None
+            if owned:
+                self._report_outside_stop(
+                    generation,
+                    "late_owner",
+                    "VM of %s %s was made late, on a disk that is not of its "
+                    "creation. It is not deleted, because its disk may go with it: "
+                    "copy the files out, then delete the VM",
+                    entity_type,
+                    owner_id,
+                )
+                raise legacy_absence.VMTakesDiskAlong
+        # The admission names no VM, so the delete does not either. The
+        # controller deletes only a VM of this generation, by its observed UID.
+        if not await self._delete_vm_with_identity(
+            owner_id,
+            purge_disk=not stays,
+            provision_generation=generation,
+            expected_vm_uid=None,
+            expected_rootdisk_pvc_uid=disk,
+            entity_type=entity_type,
+            record_deleted_status=False,
+            **vm_cleanup_kwargs(cleanup),
+        ):
+            return None
+        after = await self._probe_vm_teardown_identity(owner_id, generation)
+        if not (
             after.disposition == "absent"
             and after.identity is not None
             and after.runtime_absence_known
             and after.vmi_absent
             and after.launcher_absent
             and after.rootdisk_identity_known
-            and after.identity.rootdisk_pvc_uid is None
+            and after.identity.rootdisk_pvc_uid == (disk if stays else None)
+        ):
+            return None
+        await legacy_absence.complete_clean_up_of_absent_vm(
+            store, owner_id, generation, owner_kind=entity_type
         )
+        if not stays:
+            return "gone"
+        return DiskThatStays(disk, before.rootdisk_made_by, before.rootdisk_made_at)
 
     async def release_vm(
         self,
@@ -3371,43 +4788,6 @@ class VMProvisioner:
             identity,
             ssh_host=ssh_host,
             ssh_port=ssh_port,
-        )
-        return outcome.disposition == "completed"
-
-    async def release_thread_vm(
-        self,
-        thread_id: str,
-        ssh_host: Optional[str] = None,
-        ssh_port: Optional[int] = None,
-    ) -> bool:
-        """Snapshot a thread VM to S3, then delete it.
-
-        Args:
-            thread_id: Thread UUID.
-            ssh_host: SSH host for snapshot (read from DB if omitted).
-            ssh_port: SSH port for snapshot (read from DB if omitted).
-
-        Returns:
-            True if deletion succeeded (snapshot failure is non-fatal).
-        """
-        try:
-            identity = await self.capture_vm_teardown_identity(
-                thread_id,
-                entity_type="thread",
-            )
-        except Exception:
-            logger.warning(
-                "VM release refused without exact mutation identity for thread %s",
-                thread_id,
-                exc_info=True,
-            )
-            return False
-        outcome = await self.release_vm_captured(
-            thread_id,
-            identity,
-            ssh_host=ssh_host,
-            ssh_port=ssh_port,
-            entity_type="thread",
         )
         return outcome.disposition == "completed"
 
@@ -3464,6 +4844,8 @@ class VMProvisioner:
                 result,
                 **({"phase_token": phase_token} if phase_token is not None else {}),
             )
+            if authenticated:
+                await self._keep_polled_machine(entity_type, job_id, result)
             if authenticated and not current:
                 return None
             result.pop("_identity_authenticated", None)
@@ -3732,6 +5114,13 @@ class VMProvisioner:
                         initial_request=set_provisioning,
                     )
                     if snapshot is None:
+                        logger.warning(
+                            "No VM is asked for: the record of job %s takes no "
+                            "request for generation %s. The job ended, or its "
+                            "record is of another VM or of one that is stopped",
+                            job_id,
+                            generation,
+                        )
                         return False
             if snapshot is not None:
                 payload = snapshot["request"]
@@ -3775,7 +5164,9 @@ class VMProvisioner:
                         entity_type,
                         job_id,
                         generation,
-                        {"status": "provisioning"},
+                        # The request is signed: from now on it is valid for a
+                        # minute, and a proof that no VM came of it waits longer.
+                        {"status": "provisioning", "provisioned_at": time.time()},
                     )
                     if self._db is not None and not persisted:
                         return False
@@ -3851,6 +5242,9 @@ class VMProvisioner:
             ):
                 if data.get(key) is not None:
                     updates[key] = data[key]
+            if updates["status"] == "waiting_capacity":
+                # The old VM of this name, or None: then the VM cap is full.
+                updates["waits_for_vm"] = data.get("waits_for_vm")
             response_generation = _provision_generation(
                 data.get("provision_generation")
             )
@@ -3866,6 +5260,9 @@ class VMProvisioner:
                     rootdisk_pvc_uid := _safe_vm_uid(data.get("rootdisk_pvc_uid"))
                 ) is not None:
                     identity_updates["rootdisk_pvc_uid"] = rootdisk_pvc_uid
+                    identity_updates |= await self._of_its_maker(
+                        entity_type, job_id, response_generation, data
+                    )
                 if (
                     host_key_fingerprint := _safe_ssh_host_key_fingerprint(
                         data.get("ssh_host_key_fingerprint")
@@ -3939,6 +5336,13 @@ class VMProvisioner:
                     entity_type,
                     job_id,
                 )
+            elif updates.get("waits_for_vm"):
+                logger.info(
+                    "VM create deferred (http): the older VM %s still shuts down (%s %s)",
+                    updates["waits_for_vm"],
+                    entity_type,
+                    job_id,
+                )
             elif data.get("status") == "waiting_capacity":
                 logger.info(
                     "VM create deferred (http): capacity %s/%s (%s %s)",
@@ -3980,6 +5384,8 @@ class VMProvisioner:
                 "provisioned_by": "http",
                 "creation_observation": observation,
             }
+            if response_authenticated and data.get("error_code") == DISK_UNUSABLE:
+                failure["error_code"] = DISK_UNUSABLE
             if generation is not None:
                 await self._set_context_if_generation(
                     entity_type, job_id, generation, failure
@@ -4186,8 +5592,13 @@ class VMProvisioner:
         exact_absence: bool = False,
         workspace_storage: Mapping[str, Any] | None = None,
         retained_ready_stop_candidate: Mapping[str, Any] | None = None,
+        launcher_node: Mapping[str, str] | None = None,
+        any_generation: bool = False,
     ) -> Optional[dict]:
-        """Query VM status via the co-located VM controller."""
+        """Query VM status via the co-located VM controller.
+
+        ``any_generation``: also an answer about another VM with this name.
+        """
         if self._http_client is None:
             return None
 
@@ -4204,6 +5615,11 @@ class VMProvisioner:
         if exact_absence:
             signed_payload["exact_absence"] = True
             params["exact_absence"] = "true"
+        if launcher_node is not None:
+            signed_payload["launcher_node"] = json.dumps(
+                dict(launcher_node), sort_keys=True, separators=(",", ":")
+            )
+            params["launcher_node"] = signed_payload["launcher_node"]
         if retained_ready_stop_candidate is not None:
             from shared.vm_cancel_retention import valid_ready_retention_candidate
 
@@ -4260,6 +5676,7 @@ class VMProvisioner:
             result = unsigned_payload(data)
             if (
                 self._lifecycle_hmac_secret is not None
+                and not any_generation
                 and _provision_generation(result.get("provision_generation"))
                 != generation
             ):
@@ -4351,6 +5768,9 @@ class VMProvisioner:
         """
         return {
             "snapshot_attempts": 0,
+            "save_retry_at": None,
+            "unsaved_reported": None,
+            "error_code": None,
             "ssh_host": None,
             "ssh_port": None,
             "ssh_registration_id": None,
@@ -4370,6 +5790,7 @@ class VMProvisioner:
             # A PVC name is reusable.  Only the newly admitted immutable UID
             # may authenticate this incarnation's rootdisk for metering.
             "rootdisk_pvc_uid": None,
+            ROOTDISK_FOUND_KEY: None,
             "network_profile_evidence": None,
             "identity_authenticated": False,
             "identity_provision_generation": None,
@@ -4407,6 +5828,46 @@ class VMProvisioner:
             "retirement_retry_after": None,
             "headscale_error": None,
             "provisioned_at": time.time(),
+        }
+
+    @property
+    def answers_are_signed(self) -> bool:
+        """Whether the controller can prove what it says about a disk."""
+        return self._lifecycle_hmac_secret is not None and bool(
+            self._nats_available or self._http_available
+        )
+
+    async def _its_kept_disk(self, entity_type: str, entity_id: str) -> KeptDisk | None:
+        """The disk that the next VM of this owner has to get. Raises when it is not
+        there, or when nobody can say it now."""
+        if self._db is None:
+            return None
+        if entity_type == "thread":
+            document = (await self._db.get_thread(entity_id) or {}).get("metadata")
+        else:
+            document = (await self._db.get_job(entity_id) or {}).get("context")
+        return await refuse_without_its_disk(
+            self,
+            self._db,
+            owner_kind=entity_type,
+            owner_id=entity_id,
+            document=document,
+        )
+
+    async def _of_the_jobs_vm_before(self, job_id: str) -> dict[str, Any]:
+        """What the next record keeps: a Resume may have put the last one aside,
+        and a try that was cut off before it asked for the VM is gone on with."""
+        if not self._db:
+            return of_the_vm_before()
+        from orchestrator.services.vm_thread_legacy_absence import never_asked_for
+
+        context = (await self._db.get_job(job_id) or {}).get("context") or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+        begun = await never_asked_for(self._db, job_id, context.get("vm") or {})
+        return {
+            **of_the_vm_before(context.get("vm"), context.get("last_vm")),
+            **({"provision_generation": begun} if begun is not None else {}),
         }
 
     async def _set_vm_context(self, job_id: str, updates: dict) -> None:
@@ -4601,6 +6062,15 @@ class VMProvisioner:
         )
         if retained is not None and not durable_creation:
             return False
+        disk = None
+        if not (durable_creation and poll):
+            try:
+                disk = await self._its_kept_disk("thread", thread_id)
+            except (KeptDiskNotThere, KeptDiskUnchecked) as refused:
+                await tell_session(self._db, thread_id, refused)
+                return False
+            if (expected_vm_context or {}).get(KEPT_DISK_NOT_THERE_KEY):
+                fresh_context[KEPT_DISK_NOT_THERE_KEY] = None
         creation_source = None
         if durable_creation:
             # A claimed immutable source is the only route to a v3 effect. A
@@ -4778,6 +6248,10 @@ class VMProvisioner:
                 }
             except (CreationConfigurationUnavailable, ValueError, TypeError, KeyError):
                 return False
+            # The VM before stays in the creations of this Session.
+            fresh_context.update(of_the_disk_before(expected_vm_context))
+        else:
+            fresh_context.update(of_the_vm_before(expected_vm_context))
         try:
             persisted = await begin_impl(
                 thread_id,
@@ -4855,7 +6329,10 @@ class VMProvisioner:
             )
         else:
             result = False
-        if not result:
+        got_another_disk(result, disk, "thread", thread_id)
+        if not result and not await start_was_refused(
+            self._db, owner_kind="thread", owner_id=thread_id
+        ):
             await self._set_thread_vm_context_if_generation(
                 thread_id,
                 generation,
