@@ -84,6 +84,7 @@ function login(overrides: Partial<SubscriptionLogin> = {}): SubscriptionLogin {
 function makeSettingsService() {
   return {
     preferences: signal({}),
+    timezone: signal('Europe/Berlin'),
     resolvedDefaults: signal({}),
     unavailablePreferences: signal({}),
     loadPreferences: vi.fn(),
@@ -424,6 +425,7 @@ describe('SettingsComponent — sections', () => {
         'settings.chatDisplay.title',
         'settings.legionView.title',
         'settings.language.title',
+        'settings.timezone.title',
         'settings.dataVisibility.title',
       ],
     ],

@@ -197,7 +197,7 @@ async function answerApi(req, res, method, pathname, query) {
     });
   }
   if (pathname === '/api/settings/preferences' && method === 'GET') {
-    return json(res, 200, state.scenario.preferences);
+    return json(res, 200, {timezone: 'Europe/Berlin', ...state.scenario.preferences});
   }
   if (pathname === '/api/users' && method === 'GET') {
     return json(res, 200, [
@@ -318,6 +318,9 @@ async function answerApi(req, res, method, pathname, query) {
   if (pathname === '/api/datasources' && method === 'GET') return json(res, 200, []);
 
   // ---- a job dot: /jobs?job=<id> ----
+  if (pathname === '/api/scheduled-jobs' && method === 'GET') {
+    return json(res, 200, {scheduled_jobs: [], has_more: false});
+  }
   if (pathname === '/api/jobs' && method === 'GET') {
     const search = query.get('search');
     const rows = search ? [jobRow(search)].filter(Boolean) : [];

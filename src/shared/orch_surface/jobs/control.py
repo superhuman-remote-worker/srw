@@ -7,8 +7,9 @@ from typing import Any
 from shared.expert_reference import ExpertReferenceConflict, resolve_expert_selection
 from shared.network_tiers import NetworkTier
 from shared.orch_surface import formatters as fmt
-from shared.orch_surface.client import AsyncCockpitClient
+from shared.orch_surface.client import AsyncCockpitClient, MutationOutcomeUnknown
 from shared.orch_surface.jobs._utils import (
+    clean_job_id,
     format_action_error,
     resolve_job_id,
     short_id,
@@ -202,14 +203,14 @@ async def resume_job_with_feedback(
     effect="external", group="job_control", plane="job_control", caller_defaults=_ALL
 )
 async def cancel_job(client: AsyncCockpitClient, caller: CallerCtx, job_id: str) -> str:
-    """Cancel a running job.
+    """Cancel a running job, or one that is planned for later.
 
     MUTATION: This cancels the job and sends a cancel signal to the agent pod
     if one is assigned. The job must not already be completed or cancelled.
-    In-progress work may be lost.
+    In-progress work may be lost. A planned job then never starts.
 
     Args:
-        job_id: Job UUID to cancel
+        job_id: UUID of the job, or of the planned job, to cancel
 
     Returns:
         Cancellation result
@@ -219,7 +220,29 @@ async def cancel_job(client: AsyncCockpitClient, caller: CallerCtx, job_id: str)
         result = await client.cancel_job(resolved)
         return fmt.format_action_result("cancel", resolved, result)
     except Exception as error:
+        if http_status_of(error) == 404:
+            planned = await _cancel_planned(client, job_id)
+            if planned is not None:
+                return planned
         return format_action_error("cancel", job_id, error)
+
+
+async def _cancel_planned(client: AsyncCockpitClient, job_id: str) -> str | None:
+    """Cancel the planned job of this ID. ``None`` when there is none either."""
+    cleaned = clean_job_id(job_id)
+    try:
+        if len(cleaned) < 36:
+            rows = (await client.list_scheduled_jobs(limit=500))["scheduled_jobs"]
+            matches = [r["id"] for r in rows if r["id"].startswith(cleaned)]
+            if len(cleaned) < 8 or len(matches) != 1:
+                return None
+            cleaned = matches[0]
+        await client.cancel_scheduled_job(cleaned)
+    except Exception as error:
+        if http_status_of(error) in (404, 422):
+            return None
+        return format_action_error("cancel", job_id, error)
+    return f"Planned job {cleaned} is cancelled. It will not start."
 
 
 @descriptor(
@@ -438,6 +461,81 @@ async def create_job(
         )
     except Exception as error:
         return format_action_error("create", "N/A", error)
+
+
+@descriptor(
+    effect="external",
+    group="job_control",
+    plane="job_control",
+    caller_defaults=_MCP,
+    grant="explicit",
+    gate=_EXPLICIT_GATE,
+)
+async def schedule_job(
+    client: AsyncCockpitClient,
+    caller: CallerCtx,
+    description: str,
+    start_at: str | None = None,
+    start_in: str | None = None,
+    timezone: str | None = None,
+    expert: str | None = None,
+    instructions: str | None = None,
+    project_id: str | None = None,
+    network_tier: NetworkTier | None = None,
+    report_back: bool = True,
+) -> str:
+    """Plan a job that starts once at a later time.
+
+    Use create_job for work that starts now. The job starts by itself, also
+    when this session is closed by then. cancel_job cancels it before.
+
+    Args:
+        description: Natural language task description. The job will not see
+            this conversation, so say everything it needs to know.
+        start_at: Date and clock time, like 2027-01-15T15:00. Write the time as
+            the person said it. No Z, no offset, no conversion to UTC. Give
+            either start_at or start_in.
+        start_in: For "in 3 hours": 45m, 3h, 2d. Do not calculate a date.
+        timezone: Zone of start_at, like Europe/Berlin. Leave it out for the
+            person's own time zone.
+        expert: Which expert runs this job: an ID from list_experts. Omit for
+            the default worker.
+        instructions: Additional inline markdown instructions
+        project_id: Project UUID to file the job under. Omit for the current
+            project.
+        network_tier: The network of the job's workspace. Omit for the default;
+            a job planned by an agent never gets a wider network than the
+            agent's own or its project's.
+        report_back: Whether this session gets a message when the job ends.
+            False for work whose result nobody here waits for.
+
+    Returns:
+        The planned time in words and the ID of the planned job
+    """
+    if caller.kind == "job" and project_id and project_id != caller.lineage_project_id:
+        return "Not planned: a job can plan work only in its own project."
+    try:
+        planned = await client.schedule_job(
+            description,
+            start_at=start_at,
+            start_in=start_in,
+            timezone=timezone,
+            expert=expert,
+            instructions=instructions,
+            project_id=project_id or caller.lineage_project_id,
+            user_id=caller.user_id,
+            thread_id=None if caller.kind == "job" else caller.thread_id,
+            network_tier=network_tier,
+            report_back=report_back,
+        )
+    except MutationOutcomeUnknown as error:
+        return format_action_error("schedule", "N/A", error)
+    except Exception as error:
+        reason = str(fmt.error_reason(error))
+        return reason if reason.startswith("Not planned") else f"Not planned: {reason}"
+    # An answer that got lost is asked for again, and by then it can have started.
+    said = "Planned. " if planned.get("state", "planned") == "planned" else ""
+    return f"{said}{planned['message']}\nPlanned job ID: {planned['id']}"
 
 
 @descriptor(

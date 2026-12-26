@@ -16,8 +16,8 @@ and touches only what this run created (named after the gate id).
 
 Fixtures: six personal access tokens and one MCP token, written into
 ``auth_tokens`` by SQL with a three-hour expiry and revoked at the end; an
-Expert, a WorkspaceTemplate and a Project applied from manifests; three
-small jobs on a cheap model.
+Expert, a WorkspaceTemplate and a Project applied from manifests; four
+small jobs on a cheap model, one of them planned.
 
 Phases (each check is printed PASS or FAIL; the exit status is 0 only if
 every check passed):
@@ -35,6 +35,8 @@ every check passed):
   job-admin  run --autonomy full --wait (0); get, describe, logs, files, cp
   job-user   run with the applied expert and default autonomy; logs -f; wait
              (10); approve; wait (0)
+  later      run --in and --at plan jobs; the list, and a cancel by a prefix; one
+             starts at its time, once, and completes
   lifecycle  pause (wait 10), resume, cancel (wait 8), delete job
   cleanup    delete what the run created; revoke its tokens
 
@@ -74,6 +76,7 @@ PHASES = {
     "objects": "a project from a manifest, the lists, lookups by name, export, legion",
     "job-admin": "run --wait with full autonomy, then read the job back",
     "job-user": "run with default autonomy, follow, wait, approve",
+    "later": "plan jobs, list and cancel them, and see one start at its time",
     "lifecycle": "pause, resume, cancel and delete a job",
     "cleanup": "delete what the run created and revoke its tokens",
 }
@@ -206,6 +209,13 @@ def job_tag(gate_id: str) -> str:
 
 def leftover_jobs_sql(gate_id: str) -> str:
     return f"SELECT id FROM jobs WHERE description LIKE '%{job_tag(gate_id)}%';\n"
+
+
+def leftover_planned_sql(gate_id: str) -> str:
+    return (
+        "SELECT id FROM scheduled_jobs WHERE state = 'planned' "
+        f"AND request->>'description' LIKE '%{job_tag(gate_id)}%';\n"
+    )
 
 
 def manifests(gate_id: str, model: str) -> dict[str, str]:
@@ -592,6 +602,92 @@ class Gate:
             "completed",
         )
 
+    def later(self) -> None:
+        s, c = self.srw, self.check
+
+        def plan(label: str, *when: str) -> str:
+            out = c(
+                label,
+                s(
+                    "a_admin",
+                    "run",
+                    "Write the single word LATER into output/later.txt, then finish. "
+                    + job_tag(self.gate_id),
+                    "--model",
+                    self.args.model,
+                    "--autonomy",
+                    "full",
+                    "--no-connectors",
+                    *when,
+                ),
+                0,
+                "scheduledjob/",
+                "Runs once on ",
+            )
+            found = _UUID.search(out)
+            if not found:
+                raise RuntimeError("no id of a planned job")
+            return found.group(0)
+
+        kept = plan(
+            "run --at", "--at", "2099-01-15T15:00", "--timezone", "Europe/Berlin"
+        )
+        soon = plan("run --in", "--in", "1m")
+        c(
+            "get scheduledjobs",
+            s("a_admin", "get", "scheduledjobs"),
+            0,
+            kept,
+            "2099-01-15T14:00:00Z",
+            soon,
+        )
+        c(
+            "a planned job is no job yet",
+            s("a_admin", "get", "job", soon),
+            4,
+        )
+        c(
+            "cancel by an id prefix",
+            s("a_admin", "cancel", f"scheduledjob/{kept[:8]}"),
+            0,
+            f"{kept} cancelled",
+        )
+        started: dict = {}
+        for _ in range(40):
+            _, out, _ = s("a_admin", "get", "scheduledjob", soon, "-o", "json")
+            started = json.loads(out or "{}")
+            if started.get("state") != "planned":
+                break
+            time.sleep(3)
+        job = started.get("job_id")
+        c(
+            "it starts at its time",
+            (0 if job else 1, str(started.get("state")), str(started)),
+            0,
+            "started",
+        )
+        if not job:
+            return
+        self.jobs.append(("a_admin", job))
+        c(
+            "wait: completed",
+            s("a_admin", "wait", job, "--timeout", self.args.wait),
+            0,
+            "completed",
+        )
+        c("cp", s("a_admin", "cp", f"{job}:output/later.txt", "-"), 0, "LATER")
+        c(
+            "cancel after it started names the job",
+            s("a_admin", "cancel", f"scheduledjob/{soon}"),
+            5,
+            job,
+        )
+        count = self.psql(
+            "SELECT count(*) FROM jobs WHERE description LIKE "
+            f"'%LATER%{job_tag(self.gate_id)}%';\n"
+        ).strip()
+        c("it started once", (0 if count == "1" else 1, count, ""), 0)
+
     def lifecycle(self) -> None:
         s, c, wait = self.srw, self.check, self.args.wait
         job = self.run_job(
@@ -637,6 +733,9 @@ class Gate:
             print("  FAIL  the API does not answer; nothing was removed.")
             print(f"        Later: --gate-id {self.gate_id} --sweep")
             return
+        # Before the jobs: one that is still planned would start another.
+        for planned in self.psql(leftover_planned_sql(self.gate_id)).split():
+            self.srw("a_admin", "cancel", f"scheduledjob/{planned}")
         # This run's jobs, and any an interrupted run with this id left.
         jobs = {job: token for token, job in self.jobs}
         for job in self.psql(leftover_jobs_sql(self.gate_id)).split():
@@ -723,6 +822,7 @@ def main(argv: list[str] | None = None) -> int:
                 "objects",
                 "job-admin",
                 "job-user",
+                "later",
                 "lifecycle",
             ):
                 if args.sweep:

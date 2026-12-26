@@ -67,6 +67,7 @@ from orchestrator.services import (
     project_loop_sweeper,
     retention_sweepers,
     ro_reader_reconciler,
+    scheduled_jobs,
     session_attention as session_attention_operations,
     session_provisioner,
     session_wake,
@@ -164,6 +165,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "main_cloud_authority_retry",
     "main_cloud_listen",
     "automation_cron",
+    "scheduled_jobs",
     "project_loop_sweeper",
     "stale_verification_sweeper",
     "session_wake_sweeper",
@@ -907,6 +909,15 @@ async def start_background_tasks(
                     job_id, **guard
                 )
             ),
+        ),
+    )
+    # Jobs planned for a set time. On every replica: the claim of a row and the
+    # job's idempotency key keep two of them from starting one job twice.
+    tasks.start(
+        "scheduled_jobs",
+        scheduled_jobs.scheduled_jobs_loop(
+            resources.shutdown_event,
+            jobs_composition.scheduled_jobs_dependencies(resources),
         ),
     )
     # Safety-net for project self-improvement loops: recover any loop whose

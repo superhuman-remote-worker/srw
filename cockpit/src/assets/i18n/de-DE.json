@@ -77,7 +77,8 @@
       "set_canvas": "In Canvas präsentieren",
       "get_canvas": "Canvas prüfen",
       "clear_canvas": "Canvas leeren",
-      "create_job": "Job planen",
+      "create_job": "Auftrag starten",
+      "schedule_job": "Auftrag planen",
       "notify_user": "Nachricht an den Nutzer",
       "compose_images": "Bilder zusammenstellen",
       "rename_file": "Datei umbenennen",
@@ -947,6 +948,42 @@
     "legacyHeld": "Eine ältere Arbeitsbereichserstellung wird geprüft; ein Abschlussnachweis fehlt."
   },
   "jobs": {
+    "startLater": {
+      "open": "Später starten",
+      "submit": "Auftrag planen",
+      "date": "Datum",
+      "time": "Uhrzeit",
+      "timezone": "Zeitzone",
+      "words": "Startet einmal: {{time}}",
+      "incomplete": "Wählen Sie ein Datum und eine Uhrzeit.",
+      "past": "Dieser Zeitpunkt ist vorbei. Wählen Sie einen späteren.",
+      "planned": "Geplant: {{time}}"
+    },
+    "upcoming": {
+      "title": "Geplant",
+      "starting": "startet gerade",
+      "failed": "Nicht gestartet.",
+      "delayed": "Noch nicht gestartet; SRW versucht es erneut.",
+      "by": "Geplant von {{name}}",
+      "byYou": "Von Ihnen geplant",
+      "inSession": "in einer Sitzung",
+      "inJob": "in einem Auftrag",
+      "change": "Ändern",
+      "changeTitle": "Geplanten Auftrag ändern",
+      "planAgain": "Neu planen",
+      "clear": "Entfernen",
+      "cancel": "Geplanten Auftrag abbrechen",
+      "cancelTitle": "Diesen geplanten Auftrag abbrechen?",
+      "cancelHint": "Er wird nicht starten.",
+      "keep": "Behalten",
+      "showAll": "Alle {{count}} anzeigen",
+      "showFewer": "Weniger anzeigen",
+      "refused": {
+        "already_started": "Er wurde bereits gestartet. Sie finden ihn in der Auftragsliste.",
+        "starting_now": "Er startet gerade.",
+        "cancelled": "Er wurde bereits abgebrochen."
+      }
+    },
     "liveSessions": {
       "title": "Live-Sessions",
       "to": "an",
@@ -1897,6 +1934,11 @@
     "dismiss": "Schließen"
   },
   "settings": {
+    "timezone": {
+      "title": "Zeitzone",
+      "desc": "Für Uhrzeiten, die Sie nennen, zum Beispiel wenn ein Auftrag später starten soll, und für das Datum, das Ihre Agenten sehen.",
+      "label": "Ihre Zeitzone"
+    },
     "title": "Einstellungen",
     "nav": {
       "groupSettings": "Einstellungen",
@@ -7082,6 +7124,7 @@
       "session_wake": "Sitzung",
       "loop_event": "Loop",
       "automation_disabled": "Automation",
+      "scheduled_job": "Geplanter Auftrag",
       "user_registered": "Neuer Benutzer",
       "chat_executors_unavailable": "Chat ausgefallen",
       "session_permission": "Berechtigung",
@@ -7116,6 +7159,7 @@
       "openSession": "Sitzung öffnen",
       "openProject": "Projekt öffnen",
       "openAutomations": "Automationen öffnen",
+      "openJobs": "Aufträge öffnen",
       "openAdminUsers": "Benutzer öffnen",
       "openAdminCapacity": "Kapazität öffnen"
     },
@@ -7127,6 +7171,7 @@
       "value": "…"
     },
     "source": {
+      "scheduled_job": "Geplanter Auftrag",
       "job": "Job",
       "sudo_request": "Sudo-Anfrage",
       "thread": "Sitzung",

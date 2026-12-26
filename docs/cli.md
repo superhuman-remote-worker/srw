@@ -137,7 +137,7 @@ itself and `--wait` exits with 0.
 | `srw validate -f FILE` | Checks syntax and structure. Stores nothing. |
 | `srw preview -f FILE` | Shows what an apply would resolve to. Stores nothing. |
 | `srw apply -f FILE` | Stores the resources. A Job document also starts the job. |
-| `srw get KIND [NAME]` | Lists experts, projects, connectors, workspace templates, jobs or sessions, or shows one. |
+| `srw get KIND [NAME]` | Lists experts, projects, connectors, workspace templates, jobs, scheduled jobs or sessions, or shows one. |
 | `srw export KIND NAME` | Prints a stored resource as a manifest you can apply again. |
 | `srw delete KIND NAME` | Deletes a stored resource, a project or a job. |
 
@@ -188,6 +188,7 @@ The manifest format is described in the
 | Command | Does |
 |---|---|
 | `srw run "TASK"` | Starts a job. The task can also come from `-f FILE` or standard input. |
+| `srw run "TASK" --at TIME` or `--in DELAY` | Plans a job that starts once, later (see [below](#start-a-job-later)). |
 | `srw wait JOB` | Waits and reports the outcome as an exit code. |
 | `srw logs JOB` | Prints what the agent did. `-f` follows a running job. |
 | `srw describe job JOB` | Status, why it stopped, the agent's task list, to-dos and the completion report. |
@@ -213,6 +214,38 @@ Anyone may choose a narrower network than the default; only an admin may
 choose a wider one, and the server's refusal names the networks you may
 choose. `srw describe job` shows the network a job runs on and where it came
 from.
+
+### Start a job later
+
+```bash
+srw run -f report.md --at 2027-01-15T15:00 --timezone Europe/Berlin
+srw run "Check the deployment again" --in 3h
+
+srw get scheduledjobs                # what is planned, and what could not start
+srw cancel scheduledjob/<id>         # it does not start
+```
+
+The job starts once, at that time, and is an ordinary job from then on, with an
+id of its own. All other flags of `srw run` apply to it, except `--wait`. `srw`
+prints in words when it will run, so check the weekday and the zone there.
+
+- `--at` takes a date and a clock time. Without `--timezone` it is read in the
+  time zone of your account (in the Cockpit: Settings, General). `srw` does not guess
+  one from your computer.
+- `--in` takes a delay: `45m`, `3h`, `2d` or `1h30m`.
+- A job that the server refuses when its time comes is not started. It stays in
+  the list as `failed` with the reason, and the person it belongs to gets a
+  notification.
+- `srw get scheduledjobs --status started` lists those that did start; with
+  `-o json` each has the `job_id` of its job.
+
+To change the time or the task, use the Cockpit, or send the change to the API:
+
+```bash
+echo '{"start_in": "2h"}' | srw api -X PATCH /api/scheduled-jobs/<id> --input -
+```
+
+For work that repeats, use an [automation](api.md#automations).
 
 A project's default network has no command of its own. Set it through the API
 with a token that has the `admin` scope; a project owner without one sets it in
@@ -419,7 +452,9 @@ srw run -f task.md --expert reviewer --autonomy full --wait --timeout 2h
   started, not a second one. A pipeline step that may itself run again passes
   its own key, `srw run -f task.md --idempotency-key "$CI_PIPELINE_ID"`: the
   same command with the same key gets the same job, and another task with that
-  key is refused (code 5). `srw apply` takes the flag too. A server older than
+  key is refused (code 5). With `--at` or `--in` the same holds for the planned
+  job; when that one was cancelled or could not start, srw says so and exits with
+  code 1. `srw apply` takes the flag too. A server older than
   this does not know keys for `run`; srw then exits with code 6, and you look
   at `srw get jobs` before starting the job again.
 - Give the pipeline its own token with only the scopes it needs.

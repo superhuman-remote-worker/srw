@@ -193,6 +193,55 @@ class _NoAuditStore:
         raise AuditStoreOff()
 
 
+def _scheduled_jobs(db):
+    """The real routes for planned jobs, their real gates and the real store.
+    Only the admission behind them is a stand-in that accepts every request:
+    ``tests/test_scheduled_jobs_real_postgres.py`` runs the real one."""
+    from types import SimpleNamespace
+
+    from orchestrator.routers import scheduled_jobs as routes
+    from orchestrator.routers.job_lifecycle import JobLifecycleRouteDependencies
+    from orchestrator.security import access, auth
+    from orchestrator.services import job_create_ingress
+    from orchestrator.services.job_admission import JobAdmissionCheck
+    from orchestrator.services.scheduled_jobs import ScheduledJobsDependencies
+
+    async def accept(*, command, actor, origin):
+        return JobAdmissionCheck(
+            user_id=str(actor.principal["id"]),
+            principal=actor.principal,
+            project_id=str(command.project_id) if command.project_id else None,
+            workspace_backend=None,
+        )
+
+    async def nothing(*_args, **_kwargs):
+        return []
+
+    lifecycle = JobLifecycleRouteDependencies(
+        store=db,
+        logger=logging.getLogger("wire"),
+        is_internal_call=access.is_internal_call,
+        require_approved_user=auth.require_approved_user,
+        require_project_member=access.require_project_member,
+        require_internal=access.require_internal,
+        strip_raw_officer_claim_context=job_create_ingress.strip_raw_officer_claim_context,
+        strip_public_job_reserved_markers=job_create_ingress.strip_public_job_reserved_markers,
+        admit_job=nothing,
+        job_admission_dependencies=lambda _request: None,
+        graft_subjob_output=nothing,
+    )
+    return routes.ScheduledJobRouteDependencies(
+        store=db,
+        lifecycle=lifecycle,
+        operations=lambda _request: ScheduledJobsDependencies(
+            store=db,
+            admit=nothing,
+            notices=SimpleNamespace(resolve_source=nothing),
+            check=accept,
+        ),
+    )
+
+
 def _application(db, vector, forge):
     from orchestrator.routers import expert_catalog as expert_catalog_routes
     from orchestrator.routers import identity as identity_routes
@@ -200,6 +249,7 @@ def _application(db, vector, forge):
     from orchestrator.routers import manifests as manifest_routes
     from orchestrator.routers import me_legion as legion_routes
     from orchestrator.routers import run_records as run_record_routes
+    from orchestrator.routers import scheduled_jobs as scheduled_job_routes
     from orchestrator.routers import version as version_routes
     from orchestrator.security import auth, access
     from orchestrator.routers import project_officers
@@ -301,6 +351,7 @@ def _application(db, vector, forge):
         run_record_routes.router,
         legion_routes.router,
         knowledge_routes.router,
+        scheduled_job_routes.router,
         factories={
             "knowledge_bases_dependencies_factory": lambda: knowledge,
             "expert_catalog_dependencies_factory": lambda: experts,
@@ -308,6 +359,7 @@ def _application(db, vector, forge):
             "project_officers_dependencies_factory": lambda: officers,
             "run_record_dependencies_factory": lambda: run_records,
             "me_legion_dependencies_factory": lambda: legion,
+            "scheduled_job_route_dependencies_factory": lambda: _scheduled_jobs(db),
             "identity_dependencies_factory": lambda: (
                 identity_routes.IdentityDependencies(store=db)
             ),

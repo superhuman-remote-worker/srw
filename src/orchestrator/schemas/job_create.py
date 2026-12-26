@@ -201,6 +201,13 @@ class JobCreate(BaseModel):
             "name someone else's session."
         ),
     )
+    wake_on_complete: StrictBool | None = Field(
+        None,
+        description=(
+            "Whether the session that starts this job (thread_id) gets a message "
+            "when it ends. Left out: yes. Of no effect without a session."
+        ),
+    )
     parent_job_id: str | None = Field(
         None, description="Parent job UUID for verification/follow-up jobs"
     )

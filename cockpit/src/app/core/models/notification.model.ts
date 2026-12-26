@@ -27,6 +27,7 @@ export type NotificationCategory =
   | 'session_wake'
   | 'loop_event'
   | 'automation_disabled'
+  | 'scheduled_job'
   | 'user_registered'
   | 'chat_executors_unavailable'
   | 'session_permission'
@@ -50,6 +51,7 @@ export const KNOWN_CATEGORIES: readonly string[] = [
   'session_wake',
   'loop_event',
   'automation_disabled',
+  'scheduled_job',
   'user_registered',
   'chat_executors_unavailable',
 ];

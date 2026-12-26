@@ -279,7 +279,7 @@ const server = createServer(async (req, res) => {
         },
       });
     }
-    if (pathname === '/api/settings/preferences') return json(res, 200, {});
+    if (pathname === '/api/settings/preferences') return json(res, 200, {timezone: 'Europe/Berlin'});
     if (pathname === '/api/users') return json(res, 200, []);
 
     // ---- the protected thread ----

@@ -33,6 +33,8 @@ var kinds = []kind{
 	{"connector", []string{"connectors"}, "Connector"},
 	// Sessions can be listed. Working in one happens in the Cockpit.
 	{"session", []string{"sessions"}, ""},
+	// Jobs that start once at a set time; `srw run --at` plans one.
+	{scheduledJob, []string{"scheduledjobs", "scheduled"}, ""},
 }
 
 // kindOf returns the canonical kind for what was typed, singular or plural,
@@ -336,6 +338,9 @@ func (a *App) resourceUID(ctx context.Context, client *api.Client, args []string
 	if name == "" {
 		return "", exit.Usagef("give the name or the id of the %s", kindName)
 	}
+	if kindName == scheduledJob {
+		return "", exit.Usagef("a planned job is cancelled, not deleted: srw cancel %s/%s", scheduledJob, name)
+	}
 	if kindName == "job" || kindName == "session" {
 		return "", exit.Usagef("a %s is not a stored resource; a stored Job definition is addressed by its UID", kindName)
 	}
@@ -437,10 +442,13 @@ func (a *App) getCommand() *cobra.Command {
 			"workspacetemplate). Experts, projects and connectors are listed as the Cockpit\n" +
 			"lists them, voices for live jobs among the experts with the type \"voice\".\n" +
 			"--stored shows the manifest store's view of one scope instead.\n\n" +
+			"Scheduled jobs are those planned to start once at a set time (srw run --at).\n" +
+			"The list has what is still to come and what could not start; --status planned,\n" +
+			"started, failed or cancelled chooses.\n\n" +
 			"Two older forms print JSON: `srw get UID` reads one stored resource, and\n" +
 			"`srw get [--kind KIND]` without a kind argument lists the stored resources of\n" +
 			"a scope.",
-		Example: "  srw get jobs --status failed\n  srw get experts\n  srw get project website -o yaml\n  srw get wt --project website\n  srw get 0b5c2f6e-…",
+		Example: "  srw get jobs --status failed\n  srw get experts\n  srw get project website -o yaml\n  srw get wt --project website\n  srw get scheduledjobs\n  srw get 0b5c2f6e-…",
 		Args: func(command *cobra.Command, args []string) error {
 			if len(args) > 2 {
 				return exit.Usagef("%s takes a kind and at most one name, or a UID", command.CommandPath())
@@ -457,10 +465,10 @@ func (a *App) getCommand() *cobra.Command {
 	f.BoolVar(&flags.stored, "stored", false, "Show the manifest store's view of the chosen scope")
 	f.BoolVar(&flags.noHeaders, "no-headers", false, "Print the table without its header line")
 	f.BoolVar(&flags.noTrunc, "no-trunc", false, "Print full ids")
-	f.StringArrayVar(&flags.jobs.statuses, "status", nil, "Jobs: only this status (repeatable)")
+	f.StringArrayVar(&flags.jobs.statuses, "status", nil, "Jobs, scheduled jobs: only this status (repeatable)")
 	f.StringArrayVar(&flags.jobs.origins, "origin", nil, "Jobs: only this origin, for example user or automation (repeatable)")
 	f.StringVar(&flags.jobs.search, "search", "", "Jobs: only those whose task, name or id matches")
-	f.IntVar(&flags.jobs.limit, "limit", 50, "Jobs: how many to read per request, 1 to 500")
+	f.IntVar(&flags.jobs.limit, "limit", 50, "Jobs, scheduled jobs: how many to read per request, 1 to 500")
 	f.BoolVar(&flags.jobs.all, "all", false, "Jobs: read every page, not only the first")
 	f.BoolVar(&flags.jobs.subjobs, "subjobs", false, "Jobs: also list the jobs that other jobs started")
 	return command
@@ -520,6 +528,12 @@ func (a *App) get(ctx context.Context, args []string, flags getFlags, scope *sco
 		}
 		flags.jobs.project = scope.project
 		return a.getJobs(ctx, client, to.Project, format, name, flags.jobs, flags)
+	case scheduledJob:
+		if flags.stored || scope.account || scope.catalog || scope.kind != "" || scope.name != "" {
+			return exit.Usagef("planned jobs are narrowed with --project and --status")
+		}
+		flags.jobs.project = scope.project
+		return a.getScheduledJobs(ctx, client, to.Project, format, name, flags.jobs, flags)
 	case "session":
 		if name != "" || flags.stored || scope.given() {
 			return exit.Usagef("sessions can only be listed: srw get sessions")

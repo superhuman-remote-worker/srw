@@ -20,6 +20,7 @@ from orchestrator.services.officer_admission import (
     OfficerAdmissionConflict,
     SlotAdmissionError,
 )
+from shared.network_tiers import Creator
 
 if TYPE_CHECKING:
     from orchestrator.schemas.job_create import JobCreate
@@ -96,6 +97,21 @@ class ResolveJobOrigin(Protocol):
 
 
 @dataclass(frozen=True)
+class PlannedWork:
+    """What was settled when a job was planned (``services.scheduled_jobs``).
+
+    ``creator`` is the session or job that planned it, with its network then:
+    the job never gets a wider one, also when its creator is gone by now.
+    ``confirm`` runs in the transaction that inserts the job and raises when the
+    plan was changed or cancelled meanwhile, so that there is no job then.
+    """
+
+    origin: str
+    creator: Creator | None = None
+    confirm: Callable[[Any], Awaitable[None]] | None = None
+
+
+@dataclass(frozen=True)
 class JobAdmissionCreationDependencies:
     store: JobCreationStore
     admit_officer: AdmitOfficer
@@ -115,6 +131,8 @@ class JobAdmissionCreationDependencies:
     # decides itself whether the job wants a name. None: jobs keep their task
     # text as their name.
     name_job: Callable[[dict[str, Any]], Any] | None = None
+    # Set for a job that starts now because it was planned for now.
+    planned: PlannedWork | None = None
 
 
 @dataclass(frozen=True)
@@ -208,7 +226,8 @@ async def create_admitted_job(
         "worktree_path": command.worktree_path,
         "delegation_context": command.delegation_context,
         "created_by_thread_id": creating_thread_id,
-        "wake_on_complete": bool(creating_thread_id),
+        "wake_on_complete": bool(creating_thread_id)
+        and command.wake_on_complete is not False,
         "datasource_ids": inputs.datasource_ids,
         "datasource_selection_provenance": inputs.provenance,
         "datasource_policy_revisions": inputs.policy_revisions,
@@ -235,6 +254,10 @@ async def create_admitted_job(
     if inputs.creator_grant_id:
         create_kwargs["creator_grant_id"] = inputs.creator_grant_id
         create_kwargs["origin"] = "job"  # refined from the locked creator at INSERT
+    if dependencies.planned is not None:
+        create_kwargs["origin"] = dependencies.planned.origin
+        if dependencies.planned.creator is not None:
+            create_kwargs["planned_by"] = dependencies.planned.creator
     if inputs.create_key is not None:
         create_kwargs["create_key"] = inputs.create_key
     if inputs.workspace_selection is not None:
@@ -268,6 +291,10 @@ async def create_admitted_job(
             ) from exc
         except SlotAdmissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+    elif dependencies.planned is not None and dependencies.planned.confirm:
+        async with dependencies.store.acquire() as conn, conn.transaction():
+            result = await dependencies.store.create_job(**create_kwargs, conn=conn)
+            await dependencies.planned.confirm(conn)
     elif inputs.on_created is not None:
         async with dependencies.store.acquire() as conn, conn.transaction():
             result = await dependencies.store.create_job(**create_kwargs, conn=conn)

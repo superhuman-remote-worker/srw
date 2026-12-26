@@ -250,7 +250,7 @@ export const TOOL_DESCRIPTORS: Record<string, ToolDescriptor> = {
     // echoing — the live state comes from `entity` + JobWatchService — so it
     // renders as 'none' and the card body shows status instead.
     create_job: {
-        title: 'Schedule job',
+        title: 'Start job',
         icon: 'rocket_launch',
         category: 'delegation',
         params: [
@@ -260,6 +260,21 @@ export const TOOL_DESCRIPTORS: Record<string, ToolDescriptor> = {
         ],
         result: {kind: 'none'},
         subtitle: (a) => pickArg(a, ['description', 'task']),
+    },
+    // Not a job yet: the answer says in words when it will run.
+    schedule_job: {
+        title: 'Plan job',
+        icon: 'schedule',
+        category: 'delegation',
+        params: [
+            {key: 'description', label: 'Task', kind: 'text'},
+            {key: 'start_at', label: 'Start', kind: 'text'},
+            {key: 'start_in', label: 'Starts in', kind: 'text'},
+            {key: 'timezone', label: 'Time zone', kind: 'text'},
+            {key: 'instructions', label: 'Instructions', kind: 'text'},
+        ],
+        result: {kind: 'text'},
+        subtitle: (a) => pickArg(a, ['description']),
     },
 
     // Job lifecycle

@@ -68,7 +68,11 @@ from shared.runtime.core.context_entries import (
     last_user_text,
 )
 from shared.runtime.core.llm_retry import _classify_llm_error, _extract_rate_limit_delay
-from shared.runtime.core.loader import recorded_model_name, with_current_date
+from shared.runtime.core.loader import (
+    config_timezone,
+    recorded_model_name,
+    with_current_date,
+)
 from shared.runtime.core.message_markers import PERSIST_ROLE_KEY as _PERSIST_ROLE_KEY
 from shared.runtime.core.message_markers import (
     pin_turn_input,
@@ -1321,7 +1325,8 @@ async def run_persistent_loop(
     # — every restored session silently lost all history before its kept tail
     # (session_slash_commands_and_stateless_compact.md §6).
     if not messages or not _holds_system_prompt(messages[0]):
-        messages.insert(0, SystemMessage(content=with_current_date(system_prompt)))
+        dated = with_current_date(system_prompt, config_timezone(config))
+        messages.insert(0, SystemMessage(content=dated))
 
     logger.info(
         f"Persistent loop started with {len(tools)} tools, "
@@ -1420,7 +1425,7 @@ async def run_persistent_loop(
         # Restored history can in principle carry list-shaped content; date
         # stamping is a nicety and must never take the session loop down.
         if current_prompt and isinstance(current_prompt, str):
-            current_prompt = with_current_date(current_prompt)
+            current_prompt = with_current_date(current_prompt, config_timezone(config))
             if (
                 messages
                 and _holds_system_prompt(messages[0])

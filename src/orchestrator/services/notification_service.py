@@ -95,6 +95,12 @@ class RecordResult:
         return {**self.deliveries, "notification_id": self.notification_id}
 
 
+def _first_line(text: str, limit: int = 200) -> str:
+    """A task text as one line of a notice."""
+    line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    return line if len(line) <= limit else f"{line[: limit - 1].rstrip()}…"
+
+
 class NotificationService:
     """The notification feed and its channel deliveries.
 
@@ -1276,6 +1282,63 @@ class NotificationService:
                 "automation_name": automation_name,
                 "reason": reason,
             },
+        )
+
+    async def _record_scheduled_job(
+        self,
+        kind: str,
+        *,
+        user_id: str,
+        scheduled_id: str,
+        project_id: str | None,
+        description: str,
+        attempt: int,
+        subject: str,
+        body: str,
+    ) -> RecordResult:
+        return await self.record(
+            recipient_id=user_id,
+            category="scheduled_job",
+            dedup_key=f"scheduled_job_{kind}:{scheduled_id}:{attempt}",
+            subject=subject,
+            body=f"{body}\n\n> {sanitize_text(_first_line(description))}",
+            source_kind="scheduled_job",
+            source_id=scheduled_id,
+            payload={
+                "scheduled_job_id": scheduled_id,
+                "project_id": project_id,
+                "kind": kind,
+            },
+        )
+
+    async def record_scheduled_job_failed(
+        self, *, planned_for: str, reason: str, **about: Any
+    ) -> RecordResult:
+        """A planned job was refused at its time and will not be tried again."""
+        return await self._record_scheduled_job(
+            "failed",
+            subject="A planned job did not start",
+            body=(
+                f"It was planned for {planned_for}.\n\n"
+                f"**Why:** {sanitize_text(reason)}\n\n"
+                "It will not be tried again. In Jobs you can give it a new time or "
+                "clear it away."
+            ),
+            **about,
+        )
+
+    async def record_scheduled_job_delayed(
+        self, *, planned_for: str, next_try: str, **about: Any
+    ) -> RecordResult:
+        """A planned job could not start because SRW itself has trouble."""
+        return await self._record_scheduled_job(
+            "delayed",
+            subject="A planned job is delayed",
+            body=(
+                f"It was planned for {planned_for}. SRW could not start it because of "
+                f"a problem of its own and keeps trying for a day, next on {next_try}."
+            ),
+            **about,
         )
 
     async def record_chat_executors_unavailable(

@@ -54,6 +54,7 @@ FROM (
     UNION ALL SELECT document::text FROM srw_resources
     UNION ALL SELECT document::text FROM srw_execution_specs
     UNION ALL SELECT metadata::text FROM threads
+    UNION ALL SELECT request::text FROM scheduled_jobs
 ) AS stored, regexp_matches(stored.body, $1, 'g') AS found
 """
 

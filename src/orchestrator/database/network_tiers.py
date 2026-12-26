@@ -15,6 +15,7 @@ from shared.network_tiers import (
     Creator,
     NetworkChoice,
     NetworkSettings,
+    ceiling_ok,
     decide_network_tier,
 )
 
@@ -64,11 +65,15 @@ async def admit_network_tier(
     caller_is_admin: bool = False,
     workspace_backend: str | None = None,
     manifest_hosted: bool = False,
+    planned_by: Creator | None = None,
 ) -> NetworkChoice:
     """Decide the network of work about to be inserted on ``conn``.
 
     The creator is the parent, the issuing job or the creating session. Raises
     ``NetworkTierRefused``; the caller's transaction then inserts nothing.
+    ``planned_by`` is the session or job that planned this work earlier, with
+    its network then. It still limits the work when its row is gone or its
+    network has become wider.
     """
     creator = None
     issuing_job = parent_job_id or creator_job_id
@@ -79,6 +84,10 @@ async def admit_network_tier(
     elif created_by_thread_id is not None:
         tier = await _creator_tier(conn, "threads", created_by_thread_id, settings)
         creator = Creator("session", tier) if tier is not None else None
+    if planned_by is not None:
+        lineage = True
+        if creator is None or not ceiling_ok(creator.tier, planned_by.tier):
+            creator = planned_by
     return decide_network_tier(
         work=work,
         settings=settings,

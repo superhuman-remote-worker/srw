@@ -1275,6 +1275,9 @@ export interface UserSettings {
   default_tts_voice?: string | null;
   default_embedding_model?: string | null;
   language?: 'en' | 'de-DE' | null;
+  /** The person's time zone, like `Europe/Berlin`: for times they name and the
+   * date agents see. Filled from the browser the first time. */
+  timezone?: string | null;
   /** Admin "View as" scope: 'all' = fleet-wide (default), 'me' = own data only. */
   admin_view_mode?: 'me' | 'all' | null;
   /** Whether the New chat screen shows the legion (on unless `false`) or the

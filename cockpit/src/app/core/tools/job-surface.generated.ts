@@ -66,6 +66,7 @@ export const JOB_TOOL_DESCRIPTORS: readonly GeneratedJobToolDescriptor[] = [
   {name: "reject_job_diff", group: "job_control", plane: "job_control", callerDefaults: ["job", "mcp", "officer"], grant: "explicit"},
   {name: "reply_to_job_message", group: "job_control", plane: "job_control", callerDefaults: ["mcp", "officer"], grant: "explicit"},
   {name: "resume_job_with_feedback", group: "job_control", plane: "job_control", callerDefaults: ["job", "mcp", "officer", "session"], grant: null},
+  {name: "schedule_job", group: "job_control", plane: "job_control", callerDefaults: ["mcp"], grant: "explicit"},
   {name: "search_audit", group: "job_inspection", plane: "job_observability", callerDefaults: ["job", "mcp", "officer"], grant: "explicit"},
   {name: "send_message_to_job", group: "job_control", plane: "job_control", callerDefaults: ["job", "mcp", "officer"], grant: "explicit"},
   {name: "steer_job", group: "job_control", plane: "job_control", callerDefaults: ["job", "mcp", "officer"], grant: "explicit"},

@@ -738,30 +738,44 @@ async def require_job_access(
     job = await db.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    await _require_visible_job(request, db, user, job, "job", job_id)
+    return user, job
+
+
+async def _require_visible_job(
+    request: Request,
+    db,
+    user: dict[str, Any],
+    job: dict[str, Any],
+    resource_type: str,
+    resource_id: str,
+) -> None:
+    """The rule of :func:`require_job_access` for a loaded row with ``user_id``
+    and ``project_id``: a job, or one that is planned."""
     if not _scope_permits_project(user, job.get("project_id")):
         raise await _denied(
             request,
             db,
             user,
-            resource_type="job",
-            resource_id=job_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
             detail="Access denied by MCP token scope",
         )
     if user.get("is_admin"):
-        return user, job
+        return
     if str(job.get("user_id") or "") == str(user["id"]):
-        return user, job
+        return
     project_id = job.get("project_id")
     if project_id:
         role = await db.get_user_role_in_project(str(project_id), str(user["id"]))
         if role:
-            return user, job
+            return
     raise await _denied(
         request,
         db,
         user,
-        resource_type="job",
-        resource_id=job_id,
+        resource_type=resource_type,
+        resource_id=resource_id,
         detail="Not authorized to access this job",
     )
 
@@ -812,6 +826,42 @@ async def require_job_control(
         user,
         resource_type="job",
         resource_id=job_id,
+        detail=(
+            f"Project role '{JOB_CONTROL_MIN_ROLE}' or higher required to "
+            "change this job"
+        ),
+    )
+
+
+async def require_scheduled_job_access(
+    request: Request, db, scheduled_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """:func:`require_job_access` for a job that is planned (``scheduled_jobs``)."""
+    from orchestrator.database.repositories import scheduled_jobs
+
+    user = await require_approved_user(request, db)
+    row = await scheduled_jobs.get(db, scheduled_id)
+    if row is None:
+        raise HTTPException(
+            status_code=404, detail=f"Planned job '{scheduled_id}' not found"
+        )
+    await _require_visible_job(request, db, user, row, "scheduled_job", scheduled_id)
+    return user, row
+
+
+async def require_scheduled_job_control(
+    request: Request, db, scheduled_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """:func:`require_job_control` for a job that is planned."""
+    user, row = await require_scheduled_job_access(request, db, scheduled_id)
+    if await _may_change_job(user, db, row):
+        return user, row
+    raise await _denied(
+        request,
+        db,
+        user,
+        resource_type="scheduled_job",
+        resource_id=scheduled_id,
         detail=(
             f"Project role '{JOB_CONTROL_MIN_ROLE}' or higher required to "
             "change this job"

@@ -1,5 +1,5 @@
 """The built ``srw`` binary against the real manifest, identity, version, run
-record and legion routes.
+record, legion and planned-job routes.
 
 The Go client is written against an API without typed responses, so nothing
 but a real request shows when the two drift apart. These cases run the binary
@@ -831,3 +831,62 @@ def test_notes_are_created_changed_and_deleted(srw, installation, user, knowledg
     reader = installation.token(user, "knowledge:read")
     refused = srw(reader, "kb", "create", "Home", "x")
     assert refused.code == 3 and "knowledge:write" in refused.err
+
+
+def test_a_job_is_planned_listed_and_cancelled(srw, installation, user):
+    project, _ = project_with_jobs(installation, user, 1)
+    token = installation.token(user, "jobs:read", "jobs:write")
+
+    # Nobody has said where this person is, so a clock time is not guessed.
+    unknown = srw(token, "run", "Write the report", "--at", "2099-01-15T15:00")
+    assert unknown.code == 1, unknown.err
+    assert "not known which time zone" in unknown.err and "--timezone" in unknown.err
+
+    planned = srw(
+        token, "run", "Write the report", "-p", project, "--expert", "scholar",
+        "--at", "2099-01-15T15:00", "--timezone", "Europe/Berlin",
+        "--idempotency-key", "report-1",
+    )  # fmt: skip
+    assert planned.code == 0, planned.err
+    name, said = planned.out.strip().split(" planned: ")
+    assert said.startswith("Runs once on Thursday, 15 January 2099 at 15:00 (Europe")
+
+    # The same command with the same key is the same planned job; another time
+    # with that key is refused.
+    again = srw(
+        token, "run", "Write the report", "-p", project, "--expert", "scholar",
+        "--at", "2099-01-15T15:00", "--timezone", "Europe/Berlin",
+        "--idempotency-key", "report-1", "-o", "name",
+    )  # fmt: skip
+    assert (again.code, again.out.strip()) == (0, name), again.err
+    other = srw(
+        token, "run", "Write the report", "--in", "3h", "--idempotency-key", "report-1"
+    )
+    assert other.code == 5, other.err
+
+    listed = srw(token, "get", "scheduledjobs", "-p", project)
+    assert listed.code == 0, listed.err
+    header, line = listed.out.strip().splitlines()
+    assert header.split() == ["ID", "STATE", "STARTS", "EXPERT", "PROJECT", "TASK"]
+    assert "planned" in line and "2099-01-15T14:00:00Z" in line
+    assert "scholar" in line and "Write the report" in line
+    shown = srw(token, "get", name, "-o", "json")
+    stored = json.loads(shown.out)
+    assert stored["request"]["description"] == "Write the report"
+    assert stored["start_local"] == "2099-01-15T15:00:00"
+    # A planned job is no job yet.
+    prefix = name.split("/")[1][:8]
+
+    reader = installation.token(user, "jobs:read")
+    assert srw(reader, "cancel", name).code == 3
+    stranger = installation.token(installation.user(), "jobs:read", "jobs:write")
+    assert srw(stranger, "cancel", name).code == 3
+    assert "scheduledjob" not in srw(stranger, "get", "scheduled", "-o", "name").out
+
+    cancelled = srw(token, "cancel", f"scheduledjob/{prefix}")
+    assert (cancelled.code, cancelled.out) == (0, f"{name} cancelled\n"), cancelled.err
+    assert srw(token, "get", "scheduledjobs", "-o", "name").out == ""
+    kept = srw(token, "get", "scheduledjobs", "--status", "cancelled", "-o", "name")
+    assert kept.out.strip() == name
+    # A second cancel changes nothing and is no error.
+    assert srw(token, "cancel", name).out == cancelled.out

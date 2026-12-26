@@ -25,6 +25,9 @@ langchain-google-genai>=1.0.0
 langchain-groq>=0.1.0
 tenacity>=8.0.0
 python-multipart>=0.0.18
+# The base image's own time zone data leaves out the names that places had
+# before (Asia/Calcutta, Europe/Kiev), and browsers still report those.
+tzdata
 pyyaml>=6.0
 jsonschema>=4.18,<5
 nats-py>=2.9.0

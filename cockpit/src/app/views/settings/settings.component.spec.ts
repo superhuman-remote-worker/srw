@@ -24,6 +24,7 @@ import { AppToastService } from '../../ui/toast';
 function makeSettingsService() {
   return {
     preferences: signal({}),
+    timezone: signal('Europe/Berlin'),
     resolvedDefaults: signal({}),
     unavailablePreferences: signal({}),
     loadPreferences: vi.fn(),

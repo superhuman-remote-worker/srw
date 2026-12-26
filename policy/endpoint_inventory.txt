@@ -299,7 +299,7 @@ POST   /api/internal/vm/{entity_id}/register                                    
 POST   /api/internal/vm/{entity_id}/sudo                                                pat=refused         internal:require_vm_guest
 GET    /api/internal/vm/{entity_id}/sudo/{request_id}                                   pat=refused         internal:require_vm_guest
 GET    /api/jobs                                                                        pat=jobs:read       gated:require_approved_user
-POST   /api/jobs                                                                        pat=jobs:write      gated:require_project_member
+POST   /api/jobs                                                                        pat=jobs:write      gated:clean_job_request
 DELETE /api/jobs/{job_id}                                                               pat=jobs:write      gated:require_job_access
 GET    /api/jobs/{job_id}                                                               pat=jobs:read       gated:require_job_access
 PATCH  /api/jobs/{job_id}                                                               pat=jobs:write      gated:require_job_control
@@ -582,6 +582,11 @@ GET    /api/resources/{resource_id}                                             
 POST   /api/resources/{resource_id}/outcome                                             pat=admin           gated:require_approved_user
 POST   /api/runtime-actors/authorize                                                    pat=refused         internal:require_internal
 POST   /api/runtime-actors/refresh                                                      pat=refused         internal:require_internal
+GET    /api/scheduled-jobs                                                              pat=jobs:read       gated:require_approved_user
+POST   /api/scheduled-jobs                                                              pat=jobs:write      gated:clean_job_request
+DELETE /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
+GET    /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:read       gated:require_scheduled_job_access
+PATCH  /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
 GET    /api/session-runtime/officer-memory                                              pat=refused         internal:require_internal_service
 POST   /api/session-runtime/officer-memory/edits                                        pat=refused         internal:require_internal_service
 POST   /api/session-runtime/past-sessions/list                                          pat=refused         internal:require_internal_service

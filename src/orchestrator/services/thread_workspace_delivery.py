@@ -47,6 +47,10 @@ from uuid import UUID
 from fastapi import HTTPException
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
 from orchestrator.services.model_availability import WHERE_SESSION, ModelUnavailable
+from orchestrator.services.person_timezone import (
+    delivered_timezone,
+    with_delivered_timezone,
+)
 from orchestrator.services.session_workspace_policy import preparation_wait_budget
 
 from orchestrator.security.access import externalize_gitea_url
@@ -1638,6 +1642,7 @@ async def agent_get_thread_workspace_locked(
         raise HTTPException(
             status_code=503, detail="The session's network could not be read."
         ) from exc
+    timezone_name = await delivered_timezone(postgres_db, thread.get("user_id"))
     final_thread = await postgres_db.get_thread(thread_id)
     if not _thread_accepts_runtime(final_thread):
         raise HTTPException(
@@ -1772,6 +1777,7 @@ async def agent_get_thread_workspace_locked(
         ) from exc
 
     session_resolved, co = with_delivered_network(session_resolved, co, network)
+    session_resolved, co = with_delivered_timezone(session_resolved, co, timezone_name)
     response = {
         "status": ws.get("status", "none"),
         **({"vm_startup": startup} if startup is not None else {}),

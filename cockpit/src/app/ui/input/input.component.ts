@@ -19,6 +19,7 @@ export type InputType =
   | 'tel'
   | 'url'
   | 'date'
+  | 'time'
   | 'datetime-local'
   | 'color';
 export type InputSize = 'sm' | 'md' | 'lg';

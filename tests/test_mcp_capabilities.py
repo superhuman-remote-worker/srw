@@ -98,8 +98,8 @@ def test_every_registered_tool_has_exactly_one_capability_contract() -> None:
     # 115 existing tools, seven native manifest/resource operations, the
     # connector driver capability matrix, the three legacy officer controls and
     # the project-folder diff decision (accept_job_diff, reject_job_diff) and
-    # the run record summary and get_officer.
-    assert len(TOOL_CAPABILITIES) == 130
+    # the run record summary, get_officer and schedule_job.
+    assert len(TOOL_CAPABILITIES) == 131
     assert "commission_officer" not in TOOL_CAPABILITIES
 
 
@@ -128,7 +128,7 @@ def test_capability_contract_records_required_risk_and_transport_fields() -> Non
         if contract.read_only:
             assert not contract.destructive
             assert contract.idempotent
-        elif name in ("create_job", "create_project_job"):
+        elif name in ("create_job", "create_project_job", "schedule_job"):
             # Safe to repeat: the request carries an idempotency key.
             assert "idempotency key" in contract.retry_policy
         else:
@@ -166,11 +166,11 @@ def test_health_build_info_reports_digest_provenance_and_artifact_match(
 
     info = _build_info(artifact)
 
-    assert info["tool_schema_revision"] == "23"
+    assert info["tool_schema_revision"] == "24"
     assert info["tool_schema_digest"] == schema["digest"]
     assert info["schema_artifact_digest"] == schema["digest"]
     assert info["schema_artifact_status"] == "match"
-    assert info["tool_count"] == 130
+    assert info["tool_count"] == 131
     assert info["source_revision"] == "source-test-revision"
     assert info["release_version"] == "test-release"
     assert info["artifact_digest"] == "sha256:image-test-digest"

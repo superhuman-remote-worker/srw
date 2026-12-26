@@ -18,6 +18,7 @@ from orchestrator.services.model_availability import (
     stale_account_model_reason,
 )
 from shared.runtime.core.model_access import model_allowed
+from shared.start_time import check_timezone
 from orchestrator.services.preference_defaults import resolve_preference_defaults
 
 router = APIRouter(prefix="/api/settings/preferences")
@@ -160,6 +161,15 @@ class UserSettingsUpdate(BaseModel):
     # already normalises unknown tags to its default on read. Undeclared until
     # 2026-08-23, so language choice never persisted for anyone.
     language: str | None = None
+    # The person's time zone, an IANA name. The Cockpit fills it from the
+    # browser. Read by services/person_timezone.py: the start time of a planned
+    # job and the date line in an agent's prompt.
+    timezone: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, v: str | None) -> str | None:
+        return check_timezone(v) if v is not None else None
 
     @field_validator("persistent_agent")
     @classmethod

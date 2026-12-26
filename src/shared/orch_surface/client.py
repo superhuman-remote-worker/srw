@@ -1445,6 +1445,71 @@ class AsyncCockpitClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def schedule_job(
+        self,
+        description: str,
+        *,
+        start_at: str | None = None,
+        start_in: str | None = None,
+        timezone: str | None = None,
+        expert: str | None = None,
+        instructions: str | None = None,
+        project_id: str | None = None,
+        user_id: str | None = None,
+        thread_id: str | None = None,
+        network_tier: str | None = None,
+        report_back: bool = True,
+    ) -> dict[str, Any]:
+        """Plan a job that starts once at a set time.
+
+        Returns the planned job; ``message`` says in words when it will run.
+        ``report_back=False`` sends no message to the session when it ends.
+        """
+        request: dict[str, Any] = {
+            "description": description,
+            "use_datasource_defaults": True,
+            "expert": expert,
+            "instructions": instructions,
+            "project_id": project_id,
+            "user_id": user_id,
+            "thread_id": thread_id,
+            "network_tier": network_tier,
+            "wake_on_complete": None if report_back else False,
+        }
+        body = {"start_at": start_at, "start_in": start_in, "timezone": timezone}
+        resp = await self._job_creation_request(
+            "/api/scheduled-jobs",
+            {
+                "request": {k: v for k, v in request.items() if v is not None},
+                **{k: v for k, v in body.items() if v},
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_scheduled_jobs(
+        self, *, project_id: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """Jobs that wait for their time, and those that could not start:
+        ``scheduled_jobs``, and ``has_more`` when there are more than ``limit``."""
+        params: dict[str, Any] = {"limit": limit}
+        if project_id:
+            params["project_id"] = project_id
+        resp = await self._client.get("/api/scheduled-jobs", params=params)
+        if resp.status_code == 404:
+            return {"scheduled_jobs": [], "has_more": False}  # it is older than this
+        resp.raise_for_status()
+        page = resp.json()
+        return {"scheduled_jobs": page["scheduled_jobs"], "has_more": page["has_more"]}
+
+    async def cancel_scheduled_job(self, scheduled_id: str) -> dict[str, Any]:
+        """Cancel a planned job, or clear away one that could not start."""
+        resp = await self._mutation_request(
+            "DELETE", f"/api/scheduled-jobs/{scheduled_id}"
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def delete_job(self, job_id: str) -> dict[str, Any]:
         """Delete a job and its associated data.
 

@@ -169,7 +169,8 @@ async function answerApi(req, res, method, pathname, query) {
     return true;
   }
   const shell = {
-    '/api/settings/preferences': {},
+    '/api/settings/preferences': {timezone: 'Europe/Berlin'},
+    '/api/scheduled-jobs': {scheduled_jobs: [], has_more: false},
     '/api/users': [{id: USER_ID, display_name: 'Ada Fixture', avatar_color: '#5f499c'}],
     '/api/users/me/capabilities': {
       is_admin: false,

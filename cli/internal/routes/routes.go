@@ -62,6 +62,11 @@ var (
 	JobRepoFile     = Route{"GET", "/api/jobs/{job_id}/repo/file", "jobs:read"}
 	JobRunRecord    = Route{"GET", "/api/jobs/{job_id}/run-record", "jobs:read"}
 
+	ScheduledJobList   = Route{"GET", "/api/scheduled-jobs", "jobs:read"}
+	ScheduledJobCreate = Route{"POST", "/api/scheduled-jobs", "jobs:write"}
+	ScheduledJobGet    = Route{"GET", "/api/scheduled-jobs/{scheduled_id}", "jobs:read"}
+	ScheduledJobCancel = Route{"DELETE", "/api/scheduled-jobs/{scheduled_id}", "jobs:write"}
+
 	SessionList      = Route{"GET", "/api/persistent/threads", "chat:read"}
 	SessionRunRecord = Route{"GET", "/api/persistent/threads/{thread_id}/run-record", "chat:read"}
 
@@ -104,6 +109,7 @@ var All = []Route{
 	ExpertList, ProjectList, ConnectorCatalog,
 	JobList, JobCreate, JobGet, JobDelete, JobProgress, JobTodos, JobFrozen, JobReport, JobAudit,
 	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile, JobRunRecord,
+	ScheduledJobList, ScheduledJobCreate, ScheduledJobGet, ScheduledJobCancel,
 	SessionList, SessionRunRecord, ProjectRunRecords,
 	KnowledgeBases, KnowledgeNotes, KnowledgeNote, KnowledgeSearch,
 	KnowledgeCreate, KnowledgeChange, KnowledgeDelete,
