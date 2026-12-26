@@ -76,8 +76,8 @@ one line per note, and opens the ones that matter for the request. On each
 turn it also gets up to five notes that match the user's message, without
 asking for them. When a session can write notes, it writes down lasting things
 the user mentions (a decision, a new date, a correction, a contact) without
-being asked, changes the note that is already there, and says so. In the
-**Read-only** permission mode each such change waits for the user's approval.
+being asked, changes the note that is already there, and says so. This needs
+no approval in any permission mode; a note it retires is archived.
 An expert turns the list and these writing rules off with
 `knowledge_injection.index: false`.
 
