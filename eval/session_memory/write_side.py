@@ -104,9 +104,12 @@ def main() -> None:
         "--config", default="{}", help="SRW: the config of the session expert, as JSON"
     )
     parser.add_argument(
-        "--plan", default="teach.yaml", help="teach.yaml or teach_hidden.yaml"
+        "--plan", default="teach.yaml", help="teach.yaml or another teach_*.yaml"
     )
     parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument(
+        "--sessions", type=int, default=1, help="how many sessions at a time"
+    )
     parser.add_argument("--judge-only", action="store_true")
     args = parser.parse_args()
     plan = yaml.safe_load((HERE / args.plan).read_text())
@@ -121,7 +124,9 @@ def main() -> None:
         )
         try:
             before = person.store()
-            taught = {s["id"]: person.hold(s["say"]) for s in plan["sessions"]}
+            with ThreadPoolExecutor(args.sessions) as pool:
+                held = pool.map(lambda s: person.hold(s["say"]), plan["sessions"])
+                taught = dict(zip([s["id"] for s in plan["sessions"]], held))
             person.settle()
             after = person.store()
             with ThreadPoolExecutor(args.workers) as pool:
