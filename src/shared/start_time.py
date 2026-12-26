@@ -206,9 +206,15 @@ def _plan_clock_time(text: str, zone: str | None, now: datetime) -> PlannedStart
             )
         chosen, note = first, ""
         if match[3]:
-            offset = datetime.fromisoformat(
-                f"{match[1]}T{match[2]}{match[3].upper()}"
-            ).utcoffset()
+            try:
+                offset = datetime.fromisoformat(
+                    f"{match[1]}T{match[2]}{match[3].upper()}"
+                ).utcoffset()
+            except ValueError:
+                raise StartTimeError(
+                    f"start_at ends in {match[3]}, which is no offset. Send {shown} "
+                    f"for {local:%H:%M} in {zone}."
+                ) from None
             if twice and offset == second.utcoffset():
                 chosen = second
             elif offset != first.utcoffset():

@@ -206,7 +206,7 @@ curl -sS -X POST "https://api.example.com/api/scheduled-jobs" \
 | `start_at` | The date and clock time, such as `2027-01-15T15:00`, in `timezone`. |
 | `start_in` | A delay instead of `start_at`: `45m`, `3h`, `2d` or `1h30m`. Days keep the clock time when the clocks change. |
 | `timezone` | The name of the time zone, such as `Europe/Berlin`. Leave it out to use the one in your user settings; if there is none, a `start_at` is refused. |
-| `idempotency_key` | As for a job: the same request with the same key gets the same planned job. |
+| `idempotency_key` | As for a job: the same request with the same key gets the same planned job, as it is now. `state` and `message` say when it has started, was cancelled or could not start. |
 
 Fields the endpoint does not know are refused. The job is checked as if it
 started now and refused with the same errors. A time that has passed, or that the clock

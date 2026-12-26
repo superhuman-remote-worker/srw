@@ -117,6 +117,13 @@ class TestPlanning:
         answer = await schedule_job(client, SESSION, "x", start_in="3h")
         assert answer == f"Not planned: {said}"
 
+    async def test_a_repeated_request_that_has_started_since(self, client, server):
+        message = "It already started, as job 1234."
+        started = {**ROW, "state": "started", "message": message}
+        server.on("POST", "/api/scheduled-jobs", body=started)
+        answer = await schedule_job(client, SESSION, "x", start_in="1m")
+        assert answer == f"{message}\nPlanned job ID: {ROW['id']}"
+
     async def test_an_expert_has_it_only_by_name(self):
         described = get_descriptor("schedule_job")
         assert described.grant == "explicit"
@@ -143,6 +150,12 @@ class TestTheList:
         server.on("GET", "/api/scheduled-jobs", body={"scheduled_jobs": []})
         assert await list_jobs(client, SESSION, status="planned") == "No planned jobs."
         assert [path for _, path, _ in server.sent] == ["/api/scheduled-jobs"]
+
+    async def test_a_cut_list_says_so(self, client, server):
+        body = {"scheduled_jobs": [ROW], "has_more": True}
+        server.on("GET", "/api/scheduled-jobs", body=body)
+        text = await list_jobs(client, SESSION, status="planned", limit=1)
+        assert "only the next 1; more are planned" in text.splitlines()[-1]
 
     async def test_a_filter_leaves_them_out(self, client, server):
         server.on("GET", "/api/jobs", body={"jobs": [], "total": 0})

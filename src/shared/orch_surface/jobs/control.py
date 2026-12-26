@@ -232,7 +232,7 @@ async def _cancel_planned(client: AsyncCockpitClient, job_id: str) -> str | None
     cleaned = clean_job_id(job_id)
     try:
         if len(cleaned) < 36:
-            rows = await client.list_scheduled_jobs(limit=500)
+            rows = (await client.list_scheduled_jobs(limit=500))["scheduled_jobs"]
             matches = [r["id"] for r in rows if r["id"].startswith(cleaned)]
             if len(cleaned) < 8 or len(matches) != 1:
                 return None
@@ -533,7 +533,9 @@ async def schedule_job(
     except Exception as error:
         reason = str(fmt.error_reason(error))
         return reason if reason.startswith("Not planned") else f"Not planned: {reason}"
-    return f"Planned. {planned['message']}\nPlanned job ID: {planned['id']}"
+    # An answer that got lost is asked for again, and by then it can have started.
+    said = "Planned. " if planned.get("state", "planned") == "planned" else ""
+    return f"{said}{planned['message']}\nPlanned job ID: {planned['id']}"
 
 
 @descriptor(

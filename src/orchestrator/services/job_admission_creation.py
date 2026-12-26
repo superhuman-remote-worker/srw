@@ -102,10 +102,13 @@ class PlannedWork:
 
     ``creator`` is the session or job that planned it, with its network then:
     the job never gets a wider one, also when its creator is gone by now.
+    ``confirm`` runs in the transaction that inserts the job and raises when the
+    plan was changed or cancelled meanwhile, so that there is no job then.
     """
 
     origin: str
     creator: Creator | None = None
+    confirm: Callable[[Any], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +291,10 @@ async def create_admitted_job(
             ) from exc
         except SlotAdmissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+    elif dependencies.planned is not None and dependencies.planned.confirm:
+        async with dependencies.store.acquire() as conn, conn.transaction():
+            result = await dependencies.store.create_job(**create_kwargs, conn=conn)
+            await dependencies.planned.confirm(conn)
     elif inputs.on_created is not None:
         async with dependencies.store.acquire() as conn, conn.transaction():
             result = await dependencies.store.create_job(**create_kwargs, conn=conn)

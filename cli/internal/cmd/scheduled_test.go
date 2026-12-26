@@ -100,6 +100,26 @@ func TestALostAnswerToAPlanIsAskedForAgainWithTheSameKey(t *testing.T) {
 	want(t, errOut, "the job may be planned", "--idempotency-key "+sent()[0]["idempotency_key"].(string), "srw get scheduledjobs")
 }
 
+func TestTheKeyOfAnEarlierPlanSaysWhatBecameOfIt(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	answer := map[string]any{"id": plannedID, "state": "started", "message": "It already started, as job " + jobID + "."}
+	h.record("POST /api/scheduled-jobs", 200, answer)
+	run := []string{"run", "Task", "--in", "3h", "--idempotency-key", "nightly-7"}
+	out, _, code := h.run("", run...)
+	if code != exit.OK || out != "scheduledjob/"+plannedID+" started: It already started, as job "+jobID+".\n" {
+		t.Errorf("%d %q", code, out)
+	}
+	answer["state"], answer["message"] = "cancelled", "It was cancelled and will not run."
+	for _, more := range [][]string{nil, {"-o", "name"}, {"-o", "json"}} {
+		out, errOut, code := h.run("", append(run, more...)...)
+		if code != exit.Failed || out != "" {
+			t.Errorf("%v: %d %q", more, code, out)
+		}
+		want(t, errOut, "nothing was planned", "scheduledjob/"+plannedID, "It was cancelled", "another --idempotency-key")
+	}
+}
+
 func TestGetScheduledJobs(t *testing.T) {
 	h := newHarness(t)
 	h.login()

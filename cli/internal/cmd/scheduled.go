@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -67,10 +68,17 @@ func (a *App) planJob(ctx context.Context, client *api.Client, format output.For
 	}
 	var planned struct {
 		ID      string `json:"id"`
+		State   string `json:"state"`
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(response.Body, &planned); err != nil || planned.ID == "" {
 		return exit.New(exit.Unknown, "the server answered, but not with a planned job; look at `srw get scheduledjobs`")
+	}
+	// The same request with the same key gets the job planned back then, also
+	// when that one will never start.
+	if planned.State == "cancelled" || planned.State == "failed" {
+		return exit.New(exit.Failed, "nothing was planned: this --idempotency-key belongs to %s/%s. %s", scheduledJob, planned.ID, clean(planned.Message)).
+			WithHint("use another --idempotency-key to plan the job again")
 	}
 	switch format {
 	case output.JSON, output.YAML:
@@ -79,7 +87,7 @@ func (a *App) planJob(ctx context.Context, client *api.Client, format output.For
 		fmt.Fprintln(a.Out, scheduledJob+"/"+planned.ID)
 		return nil
 	}
-	line := scheduledJob + "/" + planned.ID + " planned"
+	line := scheduledJob + "/" + planned.ID + " " + cmp.Or(planned.State, "planned")
 	if planned.Message != "" {
 		line += ": " + clean(planned.Message)
 	}

@@ -135,6 +135,25 @@ async def claim_due(db: Any, limit: int) -> list[dict[str, Any]]:
     return [_row(row) for row in rows]
 
 
+async def confirm_claim(conn: Any, row: Mapping[str, Any]) -> bool:
+    """In the transaction that inserts the job: is the row still this try's?
+
+    A try can outlast its claim. The row can then be changed, cancelled or taken
+    by another replica, and this one must not start it any more. An UPDATE and
+    not a lock: whoever waits for the row looks at the new claim afterwards.
+    """
+    return bool(
+        await conn.fetchval(
+            """UPDATE scheduled_jobs SET claimed_until = now() + $3::interval
+                WHERE id = $1 AND attempts = $2 AND state = 'planned'
+            RETURNING true""",
+            row["id"],
+            row["attempts"],
+            CLAIM,
+        )
+    )
+
+
 async def started_job(db: Any, row: Mapping[str, Any]) -> UUID | None:
     """The job an earlier try of this row created, if one got through."""
     return await db.fetchval(
@@ -198,18 +217,23 @@ async def try_again(
 
 
 async def change(
-    db: Any, scheduled_id: Any, *, request: Mapping[str, Any], start: Any | None
+    db: Any, scheduled_id: Any, *, description: str | None, start: Any | None
 ) -> dict[str, Any] | None:
     """Change a job that has not started. ``None`` when it is starting or has.
 
     A new time (``start``, a ``shared.start_time.PlannedStart``) also plans one
-    again whose start was refused.
+    again whose start was refused. The row counts one more attempt, so a try
+    that outlasted its claim has lost it (:func:`confirm_claim`).
     """
     states = "('planned', 'failed')" if start is not None else "('planned')"
     return _row(
         await db.fetchrow(
             f"""UPDATE scheduled_jobs s
-                   SET request = $2::jsonb, updated_at = now(),
+                   SET request = CASE WHEN $2::text IS NULL THEN s.request
+                           ELSE s.request || jsonb_build_object('description', $2::text)
+                           END,
+                       attempts = s.attempts + 1, claimed_until = NULL,
+                       updated_at = now(),
                        state = 'planned', settled_at = NULL,
                        start_at = COALESCE($3, s.start_at),
                        timezone = COALESCE($4, s.timezone),
@@ -226,7 +250,7 @@ async def change(
                    AND {_FREE} AND {_NOT_STARTED}
              RETURNING *""",
             UUID(str(scheduled_id)),
-            json.dumps(request),
+            description,
             start.start_at if start is not None else None,
             start.timezone if start is not None else None,
             start.start_local if start is not None else None,
@@ -279,19 +303,22 @@ async def is_chained(
 ) -> bool:
     """Whether the job or session that plans was itself set off by a planned job.
 
-    A job: one of the jobs it comes from was. A session, also the one such a
-    line of jobs begins in: a job planned there has started, and no person has
-    written since. Reports of jobs have the role ``event``.
+    A job: one of the jobs it comes from was. A session: a job planned there has
+    reported back to it, and no person has written since. For a line of jobs
+    that begins in a session, that counts at the time it began.
     """
-    threads = [UUID(str(thread_id))] if thread_id else []
+    sessions: list[tuple[UUID, datetime | None]] = []
+    if thread_id:
+        sessions.append((UUID(str(thread_id)), None))
     if job_id is not None:
         line = await conn.fetchrow(
             f"""WITH RECURSIVE line AS (
-                    SELECT id, creator_job_id, parent_job_id, created_by_thread_id
+                    SELECT id, creator_job_id, parent_job_id,
+                           created_by_thread_id, created_at
                       FROM jobs WHERE id = $1
                     UNION
                     SELECT j.id, j.creator_job_id, j.parent_job_id,
-                           j.created_by_thread_id
+                           j.created_by_thread_id, j.created_at
                       FROM jobs j
                       JOIN line l ON j.id IN (l.creator_job_id, l.parent_job_id))
                 SELECT EXISTS (
@@ -300,26 +327,44 @@ async def is_chained(
                                ON k.job_id IN (l.id, l.creator_job_id, l.parent_job_id)
                             WHERE k.caller_id = $2
                               AND k.idempotency_key LIKE '{KEY_PREFIX}%') AS planned,
-                       ARRAY(SELECT DISTINCT created_by_thread_id FROM line
-                              WHERE created_by_thread_id IS NOT NULL) AS threads""",
+                       ARRAY(SELECT created_by_thread_id FROM line
+                              WHERE created_by_thread_id IS NOT NULL
+                              ORDER BY id) AS threads,
+                       ARRAY(SELECT created_at FROM line
+                              WHERE created_by_thread_id IS NOT NULL
+                              ORDER BY id) AS began""",
             UUID(str(job_id)),
             UUID(str(user_id)),
         )
         if line["planned"]:
             return True
-        threads += line["threads"]
-    if not threads:
+        sessions += zip(line["threads"], line["began"])
+    if not sessions:
         return False
+    # A report is an ``event`` that names the job by the start of its id
+    # (``services.session_wake``). One that nobody has taken up yet, because a
+    # turn is still running, has set off nothing.
     return await conn.fetchval(
         f"""SELECT EXISTS (
-                SELECT 1 FROM scheduled_jobs s
+                SELECT 1
+                  FROM unnest($1::uuid[], $2::timestamptz[]) AS given(thread_id, at)
+                 CROSS JOIN LATERAL (
+                       SELECT COALESCE(given.at, clock_timestamp()) AS at) AS begin
+                  JOIN scheduled_jobs s ON s.planned_by_thread_id = given.thread_id
                   JOIN job_create_keys k ON k.caller_id = s.user_id
                    AND k.idempotency_key = '{KEY_PREFIX}' || s.id::text
-                 WHERE s.planned_by_thread_id = ANY($1::uuid[])
+                  JOIN thread_messages report ON report.thread_id = given.thread_id
+                   AND report.role = 'event' AND report.created_at <= begin.at
+                   AND position(left(k.job_id::text, 8) IN report.content) > 0
+                  LEFT JOIN thread_input_deliveries d ON d.message_id = report.id
+                 WHERE (d.message_id IS NULL OR d.admitted_at <= begin.at)
                    AND NOT EXISTS (
-                       SELECT 1 FROM thread_messages m
-                        WHERE m.thread_id = s.planned_by_thread_id
-                          AND m.role = 'human' AND m.rewound_at IS NULL
-                          AND m.created_at > k.created_at))""",
-        threads,
+                       SELECT 1 FROM thread_messages said
+                        WHERE said.thread_id = given.thread_id
+                          AND said.role IN ('human', 'correction')
+                          AND said.rewound_at IS NULL
+                          AND said.created_at > report.created_at
+                          AND said.created_at <= begin.at))""",
+        [thread for thread, _ in sessions],
+        [began for _, began in sessions],
     )

@@ -452,7 +452,9 @@ srw run -f task.md --expert reviewer --autonomy full --wait --timeout 2h
   started, not a second one. A pipeline step that may itself run again passes
   its own key, `srw run -f task.md --idempotency-key "$CI_PIPELINE_ID"`: the
   same command with the same key gets the same job, and another task with that
-  key is refused (code 5). `srw apply` takes the flag too. A server older than
+  key is refused (code 5). With `--at` or `--in` the same holds for the planned
+  job; when that one was cancelled or could not start, srw says so and exits with
+  code 1. `srw apply` takes the flag too. A server older than
   this does not know keys for `run`; srw then exits with code 6, and you look
   at `srw get jobs` before starting the job again.
 - Give the pipeline its own token with only the scopes it needs.

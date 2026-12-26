@@ -34,6 +34,7 @@ from orchestrator.services import (
     notification_service,
     runtime_actor,
     scheduled_jobs,
+    session_wake,
     upload_retention,
 )
 from shared.runtime_actor import RUNTIME_ACTOR_HEADER
@@ -226,14 +227,21 @@ class World:
                 UUID(self.project),
             )
 
-    async def says(self, thread, role="human"):
-        await self.db.execute(
+    async def says(self, thread, role="human", content="x"):
+        return await self.db.fetchval(
             "INSERT INTO thread_messages(thread_id, role, content, seq, created_at) "
-            "VALUES ($1, $2, 'x', (SELECT COALESCE(max(seq), 0) + 1 "
-            "FROM thread_messages WHERE thread_id = $1), clock_timestamp())",
+            "VALUES ($1, $2, $3, (SELECT COALESCE(max(seq), 0) + 1 "
+            "FROM thread_messages WHERE thread_id = $1), clock_timestamp()) "
+            "RETURNING id",
             UUID(thread),
             role,
+            content,
         )
+
+    async def reports(self, thread, job):
+        """The message a session gets when one of its jobs has ended."""
+        text = await session_wake._format_wake_message(self.db, dict(job), thread)
+        return await self.says(thread, "event", text)
 
 
 @pytest_asyncio.fixture
@@ -382,6 +390,18 @@ class TestPlanning:
         body = {"request": {"description": TASK}, "startAt": "2099-01-15T15:00"}
         assert (await world.call("POST", json=body)).status_code == 422
 
+    async def test_a_repeat_says_what_became_of_the_first(self, world):
+        planned = await world.planned(key="nightly")
+        _, job = await world.run(planned)
+        again = await world.planned(key="nightly")
+        assert again["id"] == planned["id"] and again["state"] == "started"
+        assert again["message"] == f"It already started, as job {job['id']}."
+        other = await world.planned(key="weekly")
+        await world.call("DELETE", f"/{other['id']}")
+        again = await world.planned(key="weekly")
+        assert again["state"] == "cancelled"
+        assert again["message"] == "It was cancelled and will not run."
+
     async def test_a_repeat_plans_once(self, world):
         key = uuid4().hex
         answers = await asyncio.gather(*(world.plan(key=key) for _ in range(4)))
@@ -428,6 +448,43 @@ class TestStarting:
         )
         assert await world.count("jobs") == jobs + 1
         assert (await world.look(planned["id"]))[0]["state"] == "started"
+
+    @pytest.mark.parametrize("how", ["cancelled", "moved", "taken over"])
+    async def test_a_try_that_outlasts_its_claim_starts_nothing(self, world, how):
+        jobs = await world.count("jobs")
+        planned = await world.planned()
+        path = f"/{planned['id']}"
+        await world.make_due(planned["id"])
+        [old] = await rows.claim_due(world.db, 5)
+        await world.db.execute(
+            "UPDATE scheduled_jobs SET claimed_until = now() - interval '1 second'"
+        )
+        if how == "cancelled":
+            assert (await world.call("DELETE", path)).status_code == 200
+        elif how == "moved":
+            moved = await world.call("PATCH", path, json={"start_in": "20h"})
+            assert moved.status_code == 200, moved.text
+        else:
+            await rows.claim_due(world.db, 5)
+        before, _ = await world.look(planned["id"])
+        await scheduled_jobs.start_claimed(old, world.dependencies)
+        assert await world.count("jobs") == jobs
+        assert (await world.look(planned["id"]))[0] == before
+        world.notices.record_scheduled_job_failed.assert_not_awaited()
+
+    async def test_a_cancel_waits_for_a_start_that_is_being_written(self, world):
+        planned = await world.planned()
+        await world.make_due(planned["id"])
+        [row] = await rows.claim_due(world.db, 5)
+        await world.db.execute(
+            "UPDATE scheduled_jobs SET claimed_until = now() - interval '1 second'"
+        )
+        async with world.db.acquire() as conn, conn.transaction():
+            assert await rows.confirm_claim(conn, row)
+            cancel = asyncio.create_task(rows.cancel(world.db, planned["id"]))
+            await asyncio.sleep(0.2)
+            assert not cancel.done()
+        assert await cancel is None
 
     async def test_a_crash_after_the_insert(self, world):
         """The job is there, but nobody wrote it down."""
@@ -507,6 +564,19 @@ class TestStarting:
         world.notices.resolve_source.assert_awaited_with(
             "scheduled_job", planned["id"], resolved_by="scheduled_jobs"
         )
+
+    async def test_an_outage_while_the_session_is_read(self, world, monkeypatch):
+        """The scope check calls every error a denial. This one passes."""
+        planned = (await world.as_session(await world.session())).json()
+        await world.make_due(planned["id"])
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                type(world.db), "get_thread", AsyncMock(side_effect=OSError("away"))
+            )
+            await world.tick()
+        row, _ = await world.look(planned["id"])
+        assert row["state"] == "planned" and row["next_try_at"] > row["start_at"]
+        assert (await world.run(planned))[0]["state"] == "started"
 
     async def test_gives_up_after_a_day(self, world):
         planned = await world.planned()
@@ -662,6 +732,36 @@ class TestChanging:
         gone = await world.call("DELETE", f"/{second['id']}")
         assert gone.json()["state"] == "cancelled"
         assert world.notices.resolve_source.await_count == 2
+
+    async def test_two_changes_at_once_keep_both(self, world):
+        planned = await world.planned()
+        stale, _ = await world.look(planned["id"])
+        path = f"/{planned['id']}"
+        await world.call("PATCH", path, json={"description": "The new task"})
+        await scheduled_jobs.change(
+            stale,
+            start=scheduled_jobs.StartRequest(start_in="20h"),
+            description=None,
+            dependencies=world.dependencies,
+        )
+        row, _ = await world.look(planned["id"])
+        assert row["request"]["description"] == "The new task"
+        assert row["start_at"] > stale["start_at"]
+        assert {**row["request"], "description": TASK} == stale["request"]
+
+    async def test_a_clock_time_for_one_whose_zone_nobody_said(self, world):
+        await world.db.execute("UPDATE users SET settings = settings - 'timezone'")
+        planned = await world.planned(start_in="3h")
+        assert planned["timezone"] == "UTC"
+        path, when = f"/{planned['id']}", {"start_at": "2099-01-15T15:00"}
+        refused = await world.call("PATCH", path, json=when)
+        assert refused.status_code == 422 and "which time zone" in _text(refused)
+        berlin = {**when, "timezone": "Europe/Berlin"}
+        assert (await world.call("PATCH", path, json=berlin)).status_code == 200
+        # From now on the job has a zone.
+        later = {"start_at": "2099-01-15T16:00"}
+        moved = (await world.call("PATCH", path, json=later)).json()
+        assert moved["timezone"] == "Europe/Berlin", moved
 
     async def test_a_new_time_does_not_help_while_the_reason_is_there(self, world):
         planned = await world.planned()
@@ -852,17 +952,46 @@ class TestChains:
         # Several on a person's word are no chain.
         first, second = [(await world.as_session(thread)) for _ in range(2)]
         assert first.status_code == second.status_code == 200, second.text
-        await world.run(first.json())
-        await world.says(thread, "event")
+        asked_for = await world.running_job(created_by_thread_id=thread)
+        _, job = await world.run(first.json())
+        await world.reports(thread, job)
         refused = await world.as_session(thread)
         assert refused.status_code == 403
         assert _text(refused) == scheduled_jobs.CHAIN_REFUSED
         # A job the session starts then is no way around it.
         between = await world.running_job(created_by_thread_id=thread)
         assert (await world.as_job(between)).status_code == 403
-        # A person says something: their word counts again.
+        # One that a person asked for before the report is not part of it.
+        assert (await world.as_job(asked_for)).status_code == 200
+        # A person says something: their word counts again, for the session.
         await world.says(thread)
         assert (await world.as_session(thread)).status_code == 200
+        assert (await world.as_job(between)).status_code == 403
+
+    @pytest.mark.parametrize(
+        "then", ["nothing", "other report", "waiting report", "steered"]
+    )
+    async def test_a_session_still_at_work_on_a_persons_word(self, world, then):
+        thread = await world.session()
+        await world.says(thread)
+        _, job = await world.run((await world.as_session(thread)).json())
+        if then == "other report":
+            other = await world.running_job(created_by_thread_id=thread)
+            await world.reports(thread, await world.db.get_job(other))
+        elif then == "waiting report":
+            # It came while the person's turn runs, so nobody has read it yet.
+            await world.db.execute(
+                "INSERT INTO thread_input_deliveries"
+                "(delivery_id, thread_id, message_id, source) "
+                "VALUES (gen_random_uuid(), $1, $2, 'officer_wake')",
+                UUID(thread),
+                await world.reports(thread, job),
+            )
+        elif then == "steered":
+            await world.reports(thread, job)
+            await world.says(thread, "correction")
+        answer = await world.as_session(thread)
+        assert answer.status_code == 200, answer.text
 
 
 @pytest.mark.asyncio

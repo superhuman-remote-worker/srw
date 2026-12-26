@@ -124,7 +124,7 @@ async def list_jobs(
     requested = limit
     limit = min(max(limit, 1), 500)
     if status == "planned":
-        return await _planned_jobs(client, project_id) or "No planned jobs."
+        return await _planned_jobs(client, project_id, limit) or "No planned jobs."
     page, source = await observe(
         "control_db",
         client.list_jobs(
@@ -154,20 +154,29 @@ async def list_jobs(
         rendered += f"\n(limit {requested} exceeds the server cap; showing at most 500)"
     if status or search or origin or offset:
         return rendered
-    planned = await _planned_jobs(client, project_id)
+    planned = await _planned_jobs(client, project_id, limit)
     return f"{planned}\n\n{rendered}" if planned else rendered
 
 
-async def _planned_jobs(client: AsyncCockpitClient, project_id: str | None) -> str:
+async def _planned_jobs(
+    client: AsyncCockpitClient, project_id: str | None, limit: int
+) -> str:
     """The planned jobs as text; a job without a project is never planned for one."""
     if project_id == "none":
         return ""
-    rows, source = await observe(
-        "control_db", client.list_scheduled_jobs(project_id=project_id)
+    page, source = await observe(
+        "control_db", client.list_scheduled_jobs(project_id=project_id, limit=limit)
     )
     if source.status == "unavailable":
         return f"Planned jobs could not be read: {source.reason}"
-    return fmt.format_scheduled_jobs(rows or [])
+    page = page or {}
+    text = fmt.format_scheduled_jobs(page.get("scheduled_jobs") or [])
+    if page.get("has_more"):
+        text += (
+            f"\n(only the next {limit}; more are planned. List them with "
+            "status=planned and a higher limit, up to 500)"
+        )
+    return text
 
 
 @descriptor(

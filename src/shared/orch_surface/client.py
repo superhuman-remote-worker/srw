@@ -1489,16 +1489,17 @@ class AsyncCockpitClient:
 
     async def list_scheduled_jobs(
         self, *, project_id: str | None = None, limit: int = 100
-    ) -> list[dict[str, Any]]:
-        """Jobs that wait for their time, and those that could not start."""
+    ) -> dict[str, Any]:
+        """Jobs that wait for their time, and those that could not start:
+        ``scheduled_jobs``, and ``has_more`` when there are more than ``limit``."""
         params: dict[str, Any] = {"limit": limit}
         if project_id:
             params["project_id"] = project_id
         resp = await self._client.get("/api/scheduled-jobs", params=params)
         if resp.status_code == 404:
-            return []  # an orchestrator from before planned jobs
+            return {"scheduled_jobs": []}  # an orchestrator from before planned jobs
         resp.raise_for_status()
-        return resp.json()["scheduled_jobs"]
+        return resp.json()
 
     async def cancel_scheduled_job(self, scheduled_id: str) -> dict[str, Any]:
         """Cancel a planned job, or clear away one that could not start."""

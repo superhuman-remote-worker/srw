@@ -343,7 +343,19 @@ def _planned_start(row: Mapping[str, Any]) -> PlannedStart:
 def _with_message(row: dict[str, Any], now: datetime) -> dict[str, Any]:
     if row["state"] == rows.PLANNED:
         row["message"] = say_planned(_planned_start(row), now)
+    elif row["state"] == rows.STARTED:
+        row["message"] = _already_started(row["job_id"])
+    elif row["state"] == rows.CANCELLED:
+        row["message"] = "It was cancelled and will not run."
+    else:
+        row["message"] = f"It could not start: {row['status_text']}"
     return row
+
+
+def _already_started(job_id: Any) -> str:
+    if job_id is None:
+        return "It already started. Its job has been deleted since."
+    return f"It already started, as job {job_id}."
 
 
 # -- Changing ----------------------------------------------------------------
@@ -359,9 +371,7 @@ async def _why_not(
         return HTTPException(404, f"Planned job '{scheduled_id}' not found")
     job_id = row["job_id"] or await rows.started_job(store, row)
     if row["state"] == rows.STARTED or job_id is not None:
-        code, message = "already_started", f"It already started, as job {job_id}."
-        if job_id is None:
-            message = "It already started. Its job has been deleted since."
+        code, message = "already_started", _already_started(job_id)
     elif row["state"] == rows.CANCELLED:
         code, message = "cancelled", "It was cancelled."
     elif row["state"] == rows.FAILED:
@@ -389,14 +399,16 @@ async def change(
     now = _now()
     planned = None
     if start.given:
-        planned = start.read(default_timezone=row["timezone"], now=now)
-    request = dict(row["request"])
-    if description is not None:
-        request["description"] = description
+        zone = row["timezone"]
+        if zone == "UTC" and row["start_local"] is None:
+            # Planned with a delay, and nobody ever said a zone.
+            zone = await person_timezone(dependencies.store, row["user_id"])
+        planned = start.read(default_timezone=zone, now=now)
     if planned is not None and row["state"] == rows.FAILED:
-        await _check_again({**row, "request": request}, dependencies)
+        said = {} if description is None else {"description": description}
+        await _check_again({**row, "request": {**row["request"], **said}}, dependencies)
     changed = await rows.change(
-        dependencies.store, row["id"], request=request, start=planned
+        dependencies.store, row["id"], description=description, start=planned
     )
     if changed is None:
         raise await _why_not(row["id"], dependencies)
@@ -521,7 +533,14 @@ def _settled_then(row: Mapping[str, Any]) -> PlannedWork:
     if row["network_ceiling"]:
         kind = "session" if row["origin"] == "session" else "job"
         creator = Creator(kind, row["network_ceiling"])
-    return PlannedWork(origin=row["origin"], creator=creator)
+
+    async def confirm(conn: Any) -> None:
+        if not await rows.confirm_claim(conn, row):
+            raise HTTPException(
+                409, "It was changed or cancelled while its start was on the way."
+            )
+
+    return PlannedWork(origin=row["origin"], creator=creator, confirm=confirm)
 
 
 async def _start(
@@ -565,12 +584,19 @@ def refusal(exc: Exception) -> str | None:
         return f"The stored request no longer fits: {first['msg']}"
     if not isinstance(exc, HTTPException) or exc.status_code >= 500:
         return None
+    cause = exc.__cause__
     if exc.status_code in (408, 425, 429) or isinstance(
-        exc.__cause__, DatasourcePolicyConflictError
+        cause, DatasourcePolicyConflictError
     ):
         return None
     text = _detail_text(exc.detail)
-    return SCOPE_GONE if text == _INTERNAL_JOB_SCOPE_DENIED else text
+    if text != _INTERNAL_JOB_SCOPE_DENIED:
+        return text
+    # The scope check answers every error with the same denial, also when it
+    # could not read the session or its projects.
+    if isinstance(cause, Exception) and refusal(cause) is None:
+        return None
+    return SCOPE_GONE
 
 
 def wait_after(tried_for: timedelta) -> timedelta:

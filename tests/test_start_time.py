@@ -2,8 +2,12 @@
 
 from datetime import datetime, timedelta, timezone
 
+import zoneinfo
+from pathlib import Path
+
 import pytest
 
+from shared import start_time
 from shared.start_time import (
     PlannedStart,
     StartTimeError,
@@ -257,3 +261,46 @@ class TestWhatTheJobIsTold:
 )
 def test_durations(span, text):
     assert say_duration(span) == text
+
+
+@pytest.mark.parametrize("offset", ["+24:00", "-99:00"])
+def test_an_impossible_offset_is_refused(offset):
+    with pytest.raises(StartTimeError, match="no offset. Send 2027-01-15T15:00 for"):
+        plan(f"2027-01-15T15:00{offset}")
+
+
+class TestTheNamesBrowsersReport:
+    """Chrome still says Asia/Calcutta, and the base image of the server has only
+    the present names. The ``tzdata`` package has both."""
+
+    @pytest.fixture(autouse=True)
+    def _only_the_package(self):
+        def forget():
+            zoneinfo.ZoneInfo.clear_cache()
+            start_time._zones_by_lower_name.cache_clear()
+
+        zoneinfo.reset_tzpath(to=[])
+        forget()
+        yield
+        zoneinfo.reset_tzpath()
+        forget()
+
+    @pytest.mark.parametrize(
+        "name, offset",
+        [
+            ("Asia/Calcutta", "UTC+5:30"),
+            ("Asia/Kolkata", "UTC+5:30"),
+            ("Asia/Katmandu", "UTC+5:45"),
+            ("Asia/Saigon", "UTC+7"),
+            ("Europe/Kiev", "UTC+2"),
+            ("America/Buenos_Aires", "UTC-3"),
+        ],
+    )
+    def test_they_are_time_zones(self, name, offset):
+        assert check_timezone(name) == name
+        planned = plan("2027-01-15T15:00", default=name)
+        assert f"at 15:00 ({name}, {offset})" in say_planned(planned, NOW)
+
+    def test_the_server_image_installs_the_package(self):
+        locks = Path(__file__).parents[1] / "requirements" / "locks"
+        assert "\ntzdata==" in (locks / "orchestrator-py311.txt").read_text()
