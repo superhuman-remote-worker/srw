@@ -25,8 +25,8 @@ from pgvector.asyncpg import register_vector  # noqa: E402
 
 from orchestrator.database.migrate import run_migrations  # noqa: E402
 from orchestrator.routers import knowledge_bases as routes  # noqa: E402
+from orchestrator.services import kb_changes, knowledge_index  # noqa: E402
 from orchestrator.services import knowledge_bases as service  # noqa: E402
-from orchestrator.services import knowledge_index  # noqa: E402
 from orchestrator.services.kb_embedder import embed_due_notes  # noqa: E402
 from orchestrator.services.kb_reindex import KbRepoRef, reindex_kb  # noqa: E402
 from orchestrator.services.kb_task_registry import (  # noqa: E402
@@ -183,6 +183,9 @@ class People:
     async def list_datasources(self, **_):
         return list(self.connectors.values())
 
+    async def mark_knowledge_projections_synced(self, project_id):
+        return 0
+
     async def list_datasource_projects(self, datasource_id):
         return []
 
@@ -222,6 +225,7 @@ class Api:
         dependencies = routes.KnowledgeBasesDependencies(
             store=self.people,
             service=self.service(),
+            feeds=kb_changes.FeedMemory(),
         )
         app.state.knowledge_bases_dependencies_factory = lambda: dependencies
         self.http = httpx.AsyncClient(

@@ -381,6 +381,7 @@ GET    /api/jobs/{job_id}/workspace-status                                      
 POST   /api/jobs/{target_job_id}/verification/rounds                                    pat=refused         internal:require_internal
 GET    /api/knowledge/bases                                                             pat=knowledge:read  gated:require_knowledge_reader
 GET    /api/knowledge/bases/{kb_id}                                                     pat=knowledge:read  gated:require_knowledge_base
+GET    /api/knowledge/bases/{kb_id}/changes                                             pat=knowledge:read  gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/files                                               pat=knowledge:read  gated:require_knowledge_base
 DELETE /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:write gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:read  gated:require_knowledge_base

@@ -340,3 +340,39 @@ async def test_a_change_in_git_moves_the_date_of_that_note_only(api):
     # The commit's time, not what the header still says.
     assert after.pop("shopping") > before.pop("shopping")
     assert after == before
+
+
+@pytest.mark.asyncio
+async def test_ids_that_change_hands_in_a_push(api):
+    def push(**ids: str) -> None:
+        api.forge.push(
+            REPO,
+            {
+                f"knowledge/{name}.md": f"---\nid: {note_id}\n---\n# {name}\n"
+                for name, note_id in ids.items()
+            },
+        )
+
+    async def there() -> dict[str, str]:
+        assert (await api.sweep())["status"] == "completed"
+        listed = await api.get(f"{BASE}/notes", path_prefix="knowledge/x-")
+        # Every text is the file's own, not what an id stood for before.
+        assert all(f"# {n['path'][10:-3]}\n" == n["preview"] for n in listed["notes"])
+        return {n["path"][12:-3]: n["id"] for n in listed["notes"]}
+
+    push(**{"x-a": "one", "x-b": "two", "x-c": "three"})
+    assert await there() == {"a": "one", "b": "two", "c": "three"}
+    # One sweep is enough when they exchange their ids, or hand them on.
+    push(**{"x-a": "two", "x-b": "one"})
+    assert await there() == {"a": "two", "b": "one", "c": "three"}
+    push(**{"x-a": "one", "x-b": "three", "x-c": "four"})
+    assert await there() == {"a": "one", "b": "three", "c": "four"}
+    # A note that takes an id somebody keeps is left out, not shown as it was,
+    # and its own id is free for the next.
+    push(**{"x-b": "one", "x-c": "three"})
+    assert await there() == {"a": "one", "c": "three"}
+    skipped = (await api.get(BASE))["index"]["skipped"]
+    assert {
+        "path": "knowledge/x-b.md",
+        "reason": "its id 'one' belongs to knowledge/x-a.md",
+    } in skipped

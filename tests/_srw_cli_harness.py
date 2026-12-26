@@ -207,6 +207,7 @@ def _application(db, vector, forge):
     from shared.commit_turns import CommitTurns
     from unittest.mock import AsyncMock
     from orchestrator.services import knowledge_bases, knowledge_index
+    from orchestrator.services.kb_changes import FeedMemory
     from orchestrator.services import legion as legion_service
     from orchestrator.services import run_record
     from orchestrator.services.config_overrides import looks_like_uuid
@@ -259,6 +260,7 @@ def _application(db, vector, forge):
             ),
             turns=CommitTurns(),
         ),
+        feeds=FeedMemory(),
     )
     officers = project_officers.ProjectOfficersDependencies(
         store=db,

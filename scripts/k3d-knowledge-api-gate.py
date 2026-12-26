@@ -22,6 +22,8 @@ Phases:
   write     create, small changes, a stale version, a repeated key, a delete
   crowd     20 ticks at the same moment in one note, and 6 new notes at once
   read      lists by a header field, search by words and line by line, files
+  changes   the feed while two applications write and somebody pushes with git;
+            a copy kept from it ends as the list of files
   cleanup   delete the project; revoke the tokens
 
   .venv/bin/python scripts/k3d-knowledge-api-gate.py             # the plan
@@ -94,6 +96,45 @@ def revoke_sql(gate_id: str) -> str:
         "UPDATE auth_tokens SET revoked_at = now() "
         f"WHERE name LIKE '{gate_id}-%' AND revoked_at IS NULL;\n"
     )
+
+
+#: A push from a checkout of the repository. It runs in the orchestrator's pod,
+#: which has git and the forge's address; the credentials stay there.
+PUSH = """
+set -e
+export GIT_TERMINAL_PROMPT=0
+checkout=$(mktemp -d)
+trap 'rm -rf "$checkout"' EXIT
+cd "$checkout"
+helper='!f() { echo "username=$GITEA_ADMIN_USER"; echo "password=$GITEA_ADMIN_PASSWORD"; }; f'
+git -c credential.helper="$helper" clone -q --depth 1 \\
+    "$GITEA_INTERNAL_URL/$GITEA_ADMIN_USER/%(repo)s.git" .
+%(work)s
+git add -A
+git -c user.name=Gate -c user.email=gate@example.invalid commit -q -m "A push"
+for attempt in 1 2 3 4 5; do
+    git -c credential.helper="$helper" push -q && exit 0
+    git -c credential.helper="$helper" -c user.name=Gate \\
+        -c user.email=gate@example.invalid pull -q --rebase
+done
+exit 1
+"""
+
+
+def push(repo: str, work: str) -> None:
+    command = f"kubectl --context={CONTEXT} -n {NAMESPACE} exec -i"
+    done = subprocess.run(
+        [
+            *command.split(),
+            *"deploy/srw-orchestrator -c orchestrator -- sh -s".split(),
+        ],
+        input=PUSH % {"repo": repo, "work": work},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if done.returncode != 0:
+        raise RuntimeError("push failed: " + done.stderr.strip())
 
 
 def psql(sql: str) -> str:
@@ -391,6 +432,166 @@ class Gate:
             files,
         )
 
+    async def changes(self) -> None:
+        feed = f"{self.base}/changes"
+        copy: dict[str, str] = {}
+
+        async def files() -> dict[str, str]:
+            answer = await self.http.get(f"{self.base}/files", headers=self.app)
+            return {f["path"]: f["version"] for f in answer.json()["files"]}
+
+        async def ask(**params: Any) -> dict[str, Any]:
+            response = await self.http.get(feed, headers=self.app, params=params)
+            if response.status_code != 200:
+                raise RuntimeError(f"the feed answered {response.text[:300]}")
+            return response.json()
+
+        def take(answer: dict[str, Any]) -> None:
+            for entry in answer["changes"]:
+                copy.pop(entry["path"], None)
+                copy.pop(entry["moved_from"], None)
+                if entry["change"] != "deleted":
+                    copy[entry["path"]] = entry["version"]
+
+        began = time.monotonic()
+        answer = await ask()
+        seconds = time.monotonic() - began
+        take(answer)
+        self.check(
+            f"without a cursor: every file, in {seconds:.2f} s",
+            copy == await files() and not answer["more"],
+            answer,
+        )
+        now = await ask(since="now")
+        self.check(
+            "now: the same place, no list",
+            now == {"changes": [], "cursor": answer["cursor"], "more": False},
+            now,
+        )
+        await self.ask("GET", feed, 422, "a cursor from nowhere", params={"since": "x"})
+
+        waiting = asyncio.create_task(ask(since=answer["cursor"], wait=30))
+        await asyncio.sleep(1)
+        shopping = await self.ask(
+            "PATCH",
+            f"{self.base}/notes/shopping",
+            200,
+            "a write while somebody waits",
+            json={"append": "- [ ] Salt"},
+        )
+        written = time.monotonic()
+        answer = await waiting
+        take(answer)
+        seconds = time.monotonic() - written
+        self.check(
+            f"who waited hears of it {seconds:.1f} s after the writer's answer",
+            seconds < 3
+            and [(e["id"], e["version"]) for e in answer["changes"]]
+            == [("shopping", shopping["version"])],
+            answer,
+        )
+
+        repo = psql(
+            "SELECT name FROM project_repositories "
+            f"WHERE project_id = '{self.project}' AND role = 'knowledge';\n"
+        )
+        waiting = asyncio.create_task(ask(since=answer["cursor"], wait=30))
+        await asyncio.to_thread(
+            push,
+            repo,
+            "mkdir -p knowledge/house\n"
+            "git mv knowledge/roof.md knowledge/house/roof.md\n"
+            "echo '- Gutter' >> knowledge/house/roof.md\n"
+            "printf -- '---\\ntags: [unclosed\\n---\\n' > knowledge/broken.md\n"
+            "printf 'GIF89a' > knowledge/dot.gif",
+        )
+        pushed = time.monotonic()
+        answer = await waiting
+        take(answer)
+        seconds = time.monotonic() - pushed
+        told = [
+            (e["change"], e["kind"], e["path"], e["id"], e["moved_from"], e["pending"])
+            for e in answer["changes"]
+        ]
+        self.check(
+            f"a push with a move, a broken header and a picture, {seconds:.1f} s later",
+            seconds < 15
+            and told
+            == [
+                ("unreadable", "note", "knowledge/broken.md", None, None, False),
+                ("changed", "file", "knowledge/dot.gif", None, None, False),
+                (
+                    "changed",
+                    "note",
+                    "knowledge/house/roof.md",
+                    "roof",
+                    "knowledge/roof.md",
+                    False,
+                ),
+            ],
+            answer,
+        )
+        roof = await self.ask("GET", f"{self.base}/notes/roof", 200, "the moved note")
+        self.check("has the pushed text already", "Gutter" in roof["body"], roof)
+
+        # A copy follows, in small pages, while others write.
+        cursor, rounds, busy = answer["cursor"], 0, True
+
+        async def follow() -> None:
+            nonlocal cursor, rounds
+            while busy:
+                answer = await ask(since=cursor, wait=2, limit=3)
+                cursor, rounds = answer["cursor"], rounds + 1
+                take(answer)
+
+        async def application(name: str) -> list[int]:
+            headers, seen = self.mint(name, f"knowledge:write:{self.project}"), []
+            for n in range(6):
+                for method, path, body in (
+                    ("POST", "/notes", {"title": f"{name} {n}"}),
+                    ("PATCH", "/notes/shopping", {"append": f"- {name} {n}"}),
+                    ("DELETE", f"/notes/{name}-{n}", None),
+                )[: 2 + n % 2]:
+                    response = await self.http.request(
+                        method, self.base + path, headers=headers, json=body
+                    )
+                    seen.append(response.status_code)
+            return seen
+
+        async def pushes() -> None:
+            for n in range(3):
+                work = (
+                    f"echo {n} > knowledge/pushed-{n}.md\n"
+                    f"echo {n} >> knowledge/house/roof.md\n"
+                    "rm -f knowledge/note-%d.md" % n
+                )
+                await asyncio.to_thread(push, repo, work)
+
+        following = asyncio.create_task(follow())
+        left, right, _ = await asyncio.gather(
+            application("left"), application("right"), pushes()
+        )
+        busy = False
+        await following
+        self.check(
+            "two applications write while somebody pushes",
+            set(left + right) <= {200, 201},
+            left + right,
+        )
+        while True:
+            answer = await ask(since=cursor)
+            cursor = answer["cursor"]
+            take(answer)
+            if not answer["more"]:
+                break
+        there = await files()
+        self.check(
+            f"a copy that followed in {rounds} answers is what Git has "
+            f"({len(there)} files)",
+            copy == there,
+            {p: (copy.get(p), there.get(p)) for p in copy.keys() ^ there.keys()},
+        )
+
     async def cleanup(self) -> None:
         if self.project:
             response = await self.http.delete(
@@ -405,7 +606,7 @@ async def run(args: argparse.Namespace) -> int:
     gate = Gate(args)
     print(f"gate {gate.gate_id} against {args.server}")
     try:
-        for phase in (gate.access, gate.write, gate.crowd, gate.read):
+        for phase in (gate.access, gate.write, gate.crowd, gate.read, gate.changes):
             print(f"-- {phase.__name__}")
             await phase()
     finally:

@@ -269,6 +269,7 @@ source_modules = [
     "orchestrator.services.connector_drivers",
     "orchestrator.services.datasource_config",
     "orchestrator.services.datasources",
+    "orchestrator.services.kb_changes",
     "orchestrator.services.kb_task_registry",
     "orchestrator.services.knowledge_index",
     "orchestrator.services.knowledge_projection",

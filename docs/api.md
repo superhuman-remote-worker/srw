@@ -68,7 +68,7 @@ installation's `release_version`, `source_revision`, the
 `cockpit_url`. `job_idempotency_key: true` there says that creating a job
 takes an [`idempotency_key`](#repeat-a-creation-safely), and `knowledge_api`
 lists what the [knowledge base routes](#knowledge-bases) can do (`read`,
-`write`); an installation without them has no such field. `GET /api/users/me/capabilities`
+`write`, `changes`); an installation without them has no such field. `GET /api/users/me/capabilities`
 returns what its owner may use (the resolved grants). These routes work with
 any token.
 
@@ -1024,6 +1024,7 @@ project's ID, a connected one the connector's.
 | `GET /api/knowledge/bases/{id}/files` | Every file in the repository's knowledge folder. |
 | `GET`, `PUT`, `DELETE /api/knowledge/bases/{id}/files/{path}` | [A note's Markdown file](#notes-as-files) as it is. |
 | `POST /api/knowledge/search` | Search one, several or all of your knowledge bases. |
+| `GET /api/knowledge/bases/{id}/changes` | [What changed](#follow-changes) since you last asked. |
 | `POST /api/knowledge/bases/{id}/reindex` | Look at the repository now. Needs `knowledge:write`. |
 
 Reading needs `knowledge:read`, everything that changes something
@@ -1222,6 +1223,76 @@ Markdown file could not be read as a note, `error` says why; `pending` is true
 while the index has not seen this version. A connected knowledge base answers
 `501`.
 
+### Follow changes
+
+An application that shows notes, or keeps a copy of them, asks what changed
+since it last asked:
+
+```bash
+curl -G "$SRW/api/knowledge/bases/$KB/changes" -H "Authorization: Bearer $TOKEN" \
+     -d since="$CURSOR" -d wait=30
+```
+
+| Parameter | Meaning |
+|---|---|
+| `since` | The `cursor` of an earlier answer. Leave it out for everything there is, or send `now` for a cursor without a list. |
+| `wait` | Seconds to hold back an answer without changes, at most 30. It comes as soon as something changes. |
+| `limit` | 500 entries by default, at most 1,000. |
+
+```json
+{
+  "changes": [
+    {
+      "change": "changed",
+      "kind": "note",
+      "id": "summer-party",
+      "path": "knowledge/family/summer-party.md",
+      "title": "Summer party",
+      "version": "aba1b18f84b1…",
+      "moved_from": "knowledge/summer-party.md",
+      "error": null,
+      "pending": false
+    }
+  ],
+  "cursor": "WyJkOTQx…",
+  "more": false
+}
+```
+
+Each note and each other file that changed is there once, as it is now, however
+often it changed. The changes come from Git, so it does not matter who made
+them: people, agents, applications, or a push to the repository. What SRW writes
+is told within about a second to an application that waits, a push within about
+ten.
+
+| `change` | Meaning |
+|---|---|
+| `changed` | The file is new, or has another `version`. `moved_from` names the path it had before; nothing is there any more. |
+| `deleted` | The file is gone. |
+| `unreadable` | The file is there but cannot be read as a note; `error` says why. Do not delete your copy. |
+
+To keep a copy:
+
+1. Ask without `since` and take everything over.
+2. Store the `cursor` together with your copy, and send it as `since` the next
+   time, also after a restart. While `more` is true, ask again at once.
+3. A file holds one note. When an entry names another `id` for a path than your
+   copy has there, the old one is gone.
+4. On `410 cursor_unknown` the state the cursor names no longer exists, for
+   example because the repository was replaced. Begin again without `since`, and
+   drop what is not in that answer.
+
+An entry can name a `version` you have already. Then there is nothing to do.
+
+To show a filtered list instead, first ask for a cursor with `since=now`, then
+load the list, and load it again when something changes. In this order nothing
+is missed in between.
+
+`pending` is true while the index does not have this state yet: reading the note
+by its `id` may still bring the old text, and its file has the new one. The state
+of the embedding and the number of links are not part of the feed. A connected
+knowledge base answers `501`.
+
 ### A token for one knowledge base
 
 Give an application its own token, and let it open only what it needs: tick
@@ -1244,6 +1315,7 @@ a token into a web page.
 | `403` | `read_only`, `owner_only` |
 | `404` | `not_found` |
 | `409` | `id_exists`, `path_exists`, `archived` (the project), `no_repository`, `idempotency_key_reused` |
+| `410` | `cursor_unknown` |
 | `412`, `428` | `version_changed`, `version_required` |
 | `413` | `note_too_large` |
 | `422` | `invalid_parameter`, `invalid_cursor`, `invalid_pattern`, `search_too_slow`, `edit_no_match`, `edit_not_unique`, `section_not_found`, `section_not_unique`, `invalid_header`, `invalid_text`, `invalid_path`, `invalid_id`, `id_fixed`, `reserved_field` |

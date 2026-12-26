@@ -648,6 +648,10 @@ def _violated_constraint(exc: BaseException) -> str:
     return str(name) if name else str(exc)
 
 
+def _is_duplicate_note_id(exc: BaseException) -> bool:
+    return _NOTE_ID_CONSTRAINT in _violated_constraint(exc)
+
+
 async def _log_duplicate_note_id(
     store: Any,
     kb_id: uuid.UUID,
@@ -672,7 +676,7 @@ async def _log_duplicate_note_id(
     caller's generic error line in place. Never raises: this runs inside an
     ``except`` block and a failure to explain an error must not replace it.
     """
-    if _NOTE_ID_CONSTRAINT not in _violated_constraint(exc):
+    if not _is_duplicate_note_id(exc):
         return False
 
     incumbent: Optional[Dict[str, Any]] = None
@@ -719,6 +723,11 @@ async def _duplicate_holder_path(
     except Exception:  # noqa: BLE001 — diagnostic only
         return None
     return (row or {}).get("path")
+
+
+def duplicate_id_reason(note_id: Optional[str]) -> str:
+    """How the reason of a file begins that is left out because of its id."""
+    return f"its id '{note_id}' belongs to "
 
 
 def _duplicate_advisory(
@@ -1471,98 +1480,133 @@ async def _reindex_snapshot(
     }
     unread_files = False
     indexed_now: Set[str] = set()
-    for path in upsert_paths:
-        try:
-            text = await snapshot.get_file(path)
-            if text is None:
-                unread_files = True
-                logger.warning("kb_reindex[%s]: fetch failed for %s", kb_id, path)
-                errors += 1
-                note_errors.append(f"{path}: fetch failed")
-                continue
-            outcome = await index_single_note(
-                store=store,
-                kb_id=kb_id,
-                path=path,
-                text=text,
-                blob_sha=current_map[path],
-                embedding_stamp=embedding_stamp,
-                expected=indexed_map.get(path),
-                movable_paths=delete_paths,
-                keep_vectors=keep_vectors,
-            )
-        except NoteIndexError as err:
-            if err.note_id:
-                file_ids.add(err.note_id)
-            else:
-                unread_files = True
-            if await _log_duplicate_note_id(store, kb_id, path, err.note_id, err.cause):
-                # H2: a second file claiming a live id is a lint condition, not a
-                # sweep failure. Skip it, say so once, and let the KB reach ready.
-                holder = await _duplicate_holder_path(store, kb_id, err.note_id)
-                skipped_duplicates.append((err.note_id or "?", path, holder))
-                not_notes.append(
-                    (
-                        path,
-                        current_map[path],
-                        f"its id '{err.note_id}' belongs to {holder or 'another file'}",
-                    )
-                )
-                continue
-            logger.warning("kb_reindex[%s]: error on %s: %s", kb_id, path, err.cause)
-            errors += 1
-            note_errors.append(f"{path}: {err.cause}")
-            continue
-        except Exception as exc:
-            unread_files = True
-            logger.warning("kb_reindex[%s]: error on %s: %s", kb_id, path, exc)
-            errors += 1
-            note_errors.append(f"{path}: {exc}")
-            continue
-
-        if outcome.status == "malformed":
-            # Malformed frontmatter — lint's problem, not the reindexer's.
-            # Remove any prior indexed version of this path: serving stale
-            # content after the canonical file became invalid would be less
-            # honest than omitting it until a later commit repairs the note.
-            logger.warning(
-                "kb_reindex[%s]: skipping %s: %s", kb_id, path, outcome.detail
-            )
-            invalid_paths.append(path)
-            not_notes.append(
-                (path, current_map[path], f"invalid header: {outcome.detail}")
-            )
-            raw_id = _RAW_ID_RE.search(text)
-            if raw_id:
-                file_ids.add(raw_id.group(1).strip().strip("\"'")[:_NOTE_ID_MAX])
-            skipped += 1
-            continue
-
-        if outcome.status == "moved":
-            # A write stored a newer text since this run began.
-            moved += 1
-            continue
-
-        upserted += 1
-        indexed_now.add(path)
-        # Throttled determinate-progress bump (best-effort).
-        if upserted % _PROGRESS_BUMP_EVERY == 0:
-            try:
-                await store.update_index_progress(kb_id, upserted)
-            except Exception as exc:
-                logger.debug("kb_reindex[%s]: progress bump skipped: %s", kb_id, exc)
-
     deleted = 0
-    for path in sorted(set(delete_paths + invalid_paths)):
+
+    async def drop(path: str) -> None:
+        """Take out the row of a file that is gone, or that is no note as it is
+        now: serving its old text would be less honest than leaving it out."""
+        nonlocal deleted, errors
+        if path not in indexed_map:
+            return
         try:
-            if await store.delete_kb_note(
-                kb_id, path, expected=indexed_map.get(path, ANY_VERSION)
-            ):
+            if await store.delete_kb_note(kb_id, path, expected=indexed_map[path]):
                 deleted += 1
         except Exception as exc:
             logger.warning("kb_reindex[%s]: delete error on %s: %s", kb_id, path, exc)
             errors += 1
             note_errors.append(f"{path}: delete failed: {exc}")
+
+    # A push can give a note the id another changed file still has in the index.
+    # The one waits then until the other is settled. When they only wait for
+    # each other, their old rows go first.
+    todo, waiting = list(upsert_paths), {}
+    unsettled = set(upsert_paths)
+    while todo:
+        for path in todo:
+            try:
+                text = await snapshot.get_file(path)
+                if text is None:
+                    unread_files = True
+                    unsettled.discard(path)
+                    logger.warning("kb_reindex[%s]: fetch failed for %s", kb_id, path)
+                    errors += 1
+                    note_errors.append(f"{path}: fetch failed")
+                    continue
+                outcome = await index_single_note(
+                    store=store,
+                    kb_id=kb_id,
+                    path=path,
+                    text=text,
+                    blob_sha=current_map[path],
+                    embedding_stamp=embedding_stamp,
+                    expected=indexed_map.get(path),
+                    movable_paths=delete_paths,
+                    keep_vectors=keep_vectors,
+                )
+            except NoteIndexError as err:
+                if err.note_id:
+                    file_ids.add(err.note_id)
+                else:
+                    unread_files = True
+                holder = None
+                if _is_duplicate_note_id(err.cause):
+                    holder = await _duplicate_holder_path(store, kb_id, err.note_id)
+                    if holder in unsettled:
+                        waiting[path] = holder
+                        continue
+                unsettled.discard(path)
+                if await _log_duplicate_note_id(
+                    store, kb_id, path, err.note_id, err.cause
+                ):
+                    # H2: a second file claiming a live id is a lint condition, not a
+                    # sweep failure. Skip it, say so once, and let the KB reach ready.
+                    await drop(path)
+                    skipped_duplicates.append((err.note_id or "?", path, holder))
+                    not_notes.append(
+                        (
+                            path,
+                            current_map[path],
+                            duplicate_id_reason(err.note_id)
+                            + (holder or "another file"),
+                        )
+                    )
+                    continue
+                logger.warning(
+                    "kb_reindex[%s]: error on %s: %s", kb_id, path, err.cause
+                )
+                errors += 1
+                note_errors.append(f"{path}: {err.cause}")
+                continue
+            except Exception as exc:
+                unread_files = True
+                unsettled.discard(path)
+                logger.warning("kb_reindex[%s]: error on %s: %s", kb_id, path, exc)
+                errors += 1
+                note_errors.append(f"{path}: {exc}")
+                continue
+
+            if outcome.status == "malformed":
+                # Malformed frontmatter — lint's problem, not the reindexer's.
+                logger.warning(
+                    "kb_reindex[%s]: skipping %s: %s", kb_id, path, outcome.detail
+                )
+                unsettled.discard(path)
+                await drop(path)
+                invalid_paths.append(path)
+                not_notes.append(
+                    (path, current_map[path], f"invalid header: {outcome.detail}")
+                )
+                raw_id = _RAW_ID_RE.search(text)
+                if raw_id:
+                    file_ids.add(raw_id.group(1).strip().strip("\"'")[:_NOTE_ID_MAX])
+                skipped += 1
+                continue
+
+            unsettled.discard(path)
+            if outcome.status == "moved":
+                # A write stored a newer text since this run began.
+                moved += 1
+                continue
+
+            upserted += 1
+            indexed_now.add(path)
+            # Throttled determinate-progress bump (best-effort).
+            if upserted % _PROGRESS_BUMP_EVERY == 0:
+                try:
+                    await store.update_index_progress(kb_id, upserted)
+                except Exception as exc:
+                    logger.debug(
+                        "kb_reindex[%s]: progress bump skipped: %s", kb_id, exc
+                    )
+
+        if len(waiting) == len(todo):
+            for holder in set(waiting.values()):
+                unsettled.discard(holder)
+                await drop(holder)
+        todo, waiting = list(waiting), {}
+
+    for path in delete_paths:
+        await drop(path)
 
     # Reconcile orphaned provisional rows (R-1): pathless active rows without a
     # file (failed/squashed commit, slug mismatch, create-then-delete).
