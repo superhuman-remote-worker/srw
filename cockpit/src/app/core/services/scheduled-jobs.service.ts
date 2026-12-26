@@ -7,7 +7,7 @@ import {environment} from '../environment';
 import {JobCreateRequest} from '../models/api.model';
 import {ScheduledJob, StartTime} from '../models/scheduled-job.model';
 import {newRequestId} from '../util/request-id';
-import {wallClockInWords} from '../util/zoned-time';
+import {startClock, wallClockInWords} from '../util/zoned-time';
 
 /** Jobs that start once at a set time. Errors reach the caller, which shows them. */
 @Injectable({providedIn: 'root'})
@@ -23,7 +23,7 @@ export class ScheduledJobsService {
       .post<ScheduledJob>(this.url, {request, ...start, idempotency_key: newRequestId()})
       .pipe(
         tap((planned) => {
-          const time = wallClockInWords(planned.start_local, this.transloco.getActiveLang());
+          const time = wallClockInWords(startClock(planned), this.transloco.getActiveLang());
           this.toast.success(this.transloco.translate('jobs.startLater.planned', {time}));
         }),
       );

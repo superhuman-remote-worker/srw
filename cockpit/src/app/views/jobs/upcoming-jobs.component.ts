@@ -10,7 +10,7 @@ import {ScheduledJobsService} from '../../core/services/scheduled-jobs.service';
 import {SettingsService} from '../../core/services/settings.service';
 import {UserService} from '../../core/services/user.service';
 import {mayChangeJob} from '../../core/util/job-control';
-import {awayInWords, nextFullHour, wallClockInWords} from '../../core/util/zoned-time';
+import {awayInWords, nextFullHour, startClock, wallClockInWords} from '../../core/util/zoned-time';
 import {AppButtonComponent} from '../../ui/button';
 import {AppDialogComponent} from '../../ui/dialog';
 import {AppFormFieldComponent} from '../../ui/form-field';
@@ -246,7 +246,7 @@ export class UpcomingJobsComponent implements OnInit, OnDestroy {
   }
 
   when(row: ScheduledJob): string {
-    return wallClockInWords(row.start_local, this.i18n.activeLang());
+    return wallClockInWords(startClock(row), this.i18n.activeLang());
   }
 
   away(row: ScheduledJob): string {
@@ -265,7 +265,7 @@ export class UpcomingJobsComponent implements OnInit, OnDestroy {
     this.problem.set(null);
     this.task.set(row.description ?? '');
     this.start.set({
-      start_at: row.state === 'failed' ? nextFullHour(row.timezone) : row.start_local.slice(0, 16),
+      start_at: row.state === 'failed' ? nextFullHour(row.timezone) : startClock(row),
       timezone: row.timezone,
     });
     this.editing.set(row);
@@ -276,7 +276,7 @@ export class UpcomingJobsComponent implements OnInit, OnDestroy {
     const row = this.editing();
     if (!row || this.saving()) return;
     const start = this.start();
-    const moved = row.state === 'failed' || start.start_at !== row.start_local.slice(0, 16) || start.timezone !== row.timezone;
+    const moved = row.state === 'failed' || start.start_at !== startClock(row) || start.timezone !== row.timezone;
     const task = this.task().trim();
     const reworded = task !== (row.description ?? '').trim();
     if (!moved && !reworded) {

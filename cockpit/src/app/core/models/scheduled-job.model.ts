@@ -11,8 +11,8 @@ export interface ScheduledJob {
   job_id: string | null;
   state: 'planned' | 'started' | 'failed' | 'cancelled';
   start_at: string;
-  /** What the clock in `timezone` shows then, without an offset. */
-  start_local: string;
+  /** The clock time that was asked for, without an offset. Null for a delay ("in 3 hours"). */
+  start_local: string | null;
   timezone: string;
   next_try_at: string;
   /** Why it could not start, or why it waits. */

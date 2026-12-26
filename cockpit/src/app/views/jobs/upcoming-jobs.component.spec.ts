@@ -72,6 +72,19 @@ describe('Upcoming', () => {
     vi.useRealTimers();
   });
 
+  // "In three hours", from an agent or `srw run --in`: the server keeps no clock time.
+  it('shows and edits one that was planned with a delay', () => {
+    const {component, page, service} = mount([row('a', {start_local: null}), row('b')]);
+    const [delay, clock] = [...page.querySelectorAll('.when strong')].map((when) => when.textContent);
+    expect(delay).toBe('Friday, January 15, 2027 at 3:00 PM');
+    expect(delay).toBe(clock);
+    component.edit(component.rows()[0]);
+    expect(component.start()).toEqual({start_at: '2027-01-15T15:00', timezone: 'Europe/Berlin'});
+    component.task.set('Another task');
+    component.save();
+    expect(service.change).toHaveBeenCalledWith('a', {description: 'Another task'});
+  });
+
   it('is not there when nothing is planned', () => {
     expect(mount([]).page.querySelector('section')).toBeNull();
   });

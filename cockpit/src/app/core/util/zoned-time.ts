@@ -41,6 +41,11 @@ export function wallClock(at: Date, zone: string): string {
   return `${part('year')}-${part('month')}-${part('day')}T${part('hour')}:${part('minute')}`;
 }
 
+/** What the clock in the job's own zone shows when it starts, whether it was planned by clock time or by delay. */
+export function startClock(job: {start_at: string; start_local: string | null; timezone: string}): string {
+  return job.start_local?.slice(0, 16) ?? wallClock(new Date(job.start_at), job.timezone);
+}
+
 /** A full hour one to two hours ahead in `zone`, to start a choice from. */
 export function nextFullHour(zone: string, now = new Date()): string {
   return `${wallClock(new Date(now.getTime() + 2 * 3_600_000), zone).slice(0, 13)}:00`;
