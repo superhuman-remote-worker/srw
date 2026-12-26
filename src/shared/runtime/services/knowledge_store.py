@@ -2640,11 +2640,12 @@ class KnowledgeStore:
     ) -> Tuple[List[Dict[str, Any]], int]:
         """``(notes, how many there are)`` for a session's index of a KB.
 
-        Notes in force only, the ones changed last first. ``description`` is
-        the note's own sentence, else the start of its text.
+        Notes in force only, the ones changed last first, and those that only
+        describe a document after the others. ``description`` is the note's
+        own sentence, else the start of its text.
         """
         rows = await self.db.fetch(
-            r"""
+            rf"""
             SELECT note_id, title, count(*) OVER () AS total,
                    COALESCE(
                        NULLIF(btrim(description), ''),
@@ -2653,7 +2654,8 @@ class KnowledgeStore:
             FROM knowledge_index
             WHERE kb_id = $1 AND path IS NOT NULL
               AND status NOT IN ('archived', 'superseded')
-            ORDER BY COALESCE(changed_at, modified_at) DESC NULLS LAST, note_id
+            ORDER BY COALESCE({SHOWN_NOTE_TYPE_SQL}, '') = 'source',
+                     COALESCE(changed_at, modified_at) DESC NULLS LAST, note_id
             LIMIT $2
             """,
             kb_id,

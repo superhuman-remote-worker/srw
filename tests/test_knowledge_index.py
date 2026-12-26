@@ -65,7 +65,11 @@ class Store:
 class TestRender:
     def test_a_line_names_the_note_the_way_kb_read_takes_it(self):
         text = render_knowledge_index([base([note(1)])])
-        assert "## Project (1 notes)\n- project:note-1: Note 1 — what it says" in text
+        assert "## Project (1 notes)\n- note-1: what it says" in text
+
+    def test_a_title_that_says_more_than_the_id_is_shown(self):
+        text = render_knowledge_index([base([note(1, title="Why we use DuckDB")])])
+        assert "- note-1: Why we use DuckDB — what it says" in text
 
     def test_no_notes_no_index(self):
         assert render_knowledge_index([base([]), base([], "other")]) == ""
@@ -78,7 +82,7 @@ class TestRender:
 
     def test_a_description_that_repeats_the_title_is_not_said_twice(self):
         text = render_knowledge_index([base([note(1, "Note 1 is about ports")])])
-        assert "- project:note-1: Note 1 is about ports" in text
+        assert "- note-1: Note 1 is about ports" in text
 
     def test_what_does_not_fit_is_counted(self):
         text = render_knowledge_index(
@@ -86,8 +90,8 @@ class TestRender:
         )
         shown = sum(x.startswith("- ") for x in text.splitlines())
         assert 0 < shown < 100
-        assert f"and {500 - shown} older notes" in text
-        assert "- project:note-0:" in text
+        assert f"and {500 - shown} more notes" in text
+        assert "- note-0:" in text
 
     def test_a_small_knowledge_base_leaves_its_room_to_a_big_one(self):
         small, big = base([note(1)], "small"), base([note(i) for i in range(99)], "big")

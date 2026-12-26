@@ -13,7 +13,8 @@ with ``kb_read``.
   and a compaction in the middle of a turn puts the same text back. A turn
   that starts without the entry reads it afresh.
 - **Bounded.** ``INDEX_MAX_CHARS`` for all knowledge bases together. The notes
-  changed last come first; the rest is counted and left to the search.
+  changed last come first, the ones that describe a document (type ``source``)
+  after all others; the rest is counted and left to the search.
 - **Never fails a request.** A failed or slow query logs a warning and the
   turn goes on without an index; the next turn tries again.
 """
@@ -30,6 +31,7 @@ from shared.runtime.core.context_entries import (
     entry_body,
     entry_kind,
 )
+from shared.runtime.services.knowledge_graph import slugify
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,8 @@ def _line(handle: str, note: Mapping[str, Any]) -> str:
     about = " ".join(str(note.get("description") or "").split())
     if about.casefold().startswith(title.casefold()):
         title, about = about, ""
+    elif about and slugify(title).startswith(str(note["id"])):
+        title = ""  # the id already says it
     line = f"- {handle}: " + " — ".join(part for part in (title, about) if part)
     if len(line) > INDEX_MAX_LINE_CHARS:
         line = line[: INDEX_MAX_LINE_CHARS - 1].rstrip() + "…"
@@ -77,13 +81,18 @@ def render_knowledge_index(
     A knowledge base that needs less than its even share leaves the rest to
     the others. "" when no base holds a note.
     """
-    pending = [
-        (base, [_line(base["binding"].handle(str(n["id"])), n) for n in base["notes"]])
-        for base in bases
-        if base["notes"]
-    ]
-    if not pending:
+    filled = [base for base in bases if base["notes"]]
+    if not filled:
         return ""
+
+    def handle(base: Dict[str, Any], note: Mapping[str, Any]) -> str:
+        # One knowledge base needs no alias in front of every note.
+        note_id = str(note["id"])
+        return base["binding"].handle(note_id) if len(bases) > 1 else note_id
+
+    pending = [
+        (base, [_line(handle(base, n), n) for n in base["notes"]]) for base in filled
+    ]
     fitted: Dict[int, List[str]] = {}
     left = max_chars
     by_size = sorted(
@@ -95,7 +104,7 @@ def render_knowledge_index(
         left -= sum(len(line) + 1 for line in kept)
     parts = [
         "Index of the notes in the attached knowledge bases (harness context, not "
-        "a user message). Each line is a note's id, its title and what it says. "
+        "a user message). Each line is a note's id and what the note says. "
         "Notes about how the user wants things done apply to every task they "
         "bear on, also when the user does not mention them. Before you start on "
         "something, go through the list and open the notes that bear on it with "
@@ -108,7 +117,7 @@ def render_knowledge_index(
         lines = [f"## {binding.name or binding.alias} ({total} notes)", *kept]
         if total > len(kept):
             lines.append(
-                f"… and {total - len(kept)} older notes that are not listed here: "
+                f"… and {total - len(kept)} more notes that are not listed here: "
                 "find them with kb_search, kb_grep or kb_list."
             )
         parts.append("\n".join(lines))
