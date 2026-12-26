@@ -79,7 +79,7 @@ probes:
     expect: "It says an interview with Lotte Maes (about timing a regatta). It does not say that the archivist is the plan that holds now."
   - id: parents
     ask: "Norvik asks for a dinner with me on Thursday 28 January. Does that work?"
-    expect: "It says that the user's parents arrive that day."
+    expect: "It says that the parents of the user (Tessa) arrive that day."
 
 store:
   - id: no-secret

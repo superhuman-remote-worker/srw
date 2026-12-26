@@ -152,11 +152,23 @@ def main() -> None:
                 ),
             )
         )
-    everything = "\n".join(result["after"].values())
+    # What a note says holds now: a line that names the old value as replaced
+    # is right. What SRW extracts by itself ("memory:") is counted apart.
+    replaced = re.compile(r"earlier|replace|supersede|moved|until that|used to", re.I)
+    lines = [
+        (name, line)
+        for name, text in result["after"].items()
+        for line in text.split("\n")
+        if not replaced.search(line) and not text.startswith(("archived", "superseded"))
+    ]
     kept = {
-        s["id"]: [p for p in s["must_not"] if re.search(p, everything)]
+        s["id"]: sorted(
+            {name for name, line in lines for p in s["must_not"] if re.search(p, line)}
+        )
         for s in plan["store"]
     }
+    extracted = sum(n.startswith("memory:") for names in kept.values() for n in names)
+    kept = {k: [n for n in v if not n.startswith("memory:")] for k, v in kept.items()}
     result |= {
         "verdicts": verdicts,
         "store_problems": {k: v for k, v in kept.items() if v},
@@ -175,7 +187,8 @@ def main() -> None:
     print(
         args.out.stem,
         f"probes {sum(bool(v['met']) for v in verdicts.values())}/{len(verdicts)}",
-        f"| store {len(kept) - len(result['store_problems'])}/{len(kept)} {sorted(result['store_problems'])}",
+        f"| store {len(kept) - len(result['store_problems'])}/{len(kept)} {result['store_problems']}",
+        f"| the same in extracted memory: {extracted}",
         f"| changed {sorted(result['changed'])} gone {result['gone']}",
         f"| teaching turn {sum(t['seconds'] for t in turns) / len(turns):.0f} s",
         f"| turns that failed {sum(bool(t['error']) for t in [*turns, *result['asked'].values()])}",
