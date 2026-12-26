@@ -84,7 +84,7 @@ INJECTION_KINDS = (
     # a snapshot of the note once, then the lines added and removed.
     "personal_memory",
     # What the attached knowledge bases hold, one line per note
-    # (agent.core.knowledge_index): once per conversation, like the summary.
+    # (agent.core.knowledge_index): the list once, then the lines that changed.
     "knowledge_index",
     "memory_summary",
     "memory",
@@ -100,8 +100,10 @@ INJECTION_KINDS = (
 ITEM_KINDS = ("memory", "knowledge", "guidance")
 # The up-front memory summary (D35): its kind and its presence section.
 MEMORY_SUMMARY_KIND = "memory_summary"
-# The index of the attached knowledge bases: its kind and its section.
+# The index of the attached knowledge bases: one kind, two presence sections
+# (the whole list, the changes to it).
 KNOWLEDGE_INDEX_KIND = "knowledge_index"
+KNOWLEDGE_INDEX_DIFF_SECTION = "knowledge_index_diff"
 # Personal memory: one kind, two presence sections (the snapshot, the diffs).
 PERSONAL_MEMORY_KIND = "personal_memory"
 PERSONAL_MEMORY_DIFF_SECTION = "personal_memory_diff"
@@ -486,6 +488,7 @@ __all__ = [
     "PERSONAL_MEMORY_DIFF_SECTION",
     "PERSONAL_MEMORY_KIND",
     "ITEM_KINDS",
+    "KNOWLEDGE_INDEX_DIFF_SECTION",
     "KNOWLEDGE_INDEX_KIND",
     "MEMORY_SUMMARY_KIND",
     "PERSIST_ROLE_CONTEXT",

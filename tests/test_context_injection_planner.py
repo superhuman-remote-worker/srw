@@ -37,6 +37,7 @@ from agent.core.context_injection import (
     plan_context_entries,
     scan_presence,
 )
+from agent.core.knowledge_index import KnowledgeIndex
 from agent.core.citation_feedback_injection import (
     format_citation_feedback_resolved,
     format_failed_citations,
@@ -757,7 +758,7 @@ def _all_sources(turn: int = 4) -> ContextSources:
     return ContextSources(
         charter=CHARTER,
         personal_memory="## About the user\n- Name: Alex (2026-11-01)\n",
-        knowledge_index="- project:n1: Note one",
+        knowledge_index=KnowledgeIndex("- n1: Note one", frozenset({"n1"})),
         memory_summary=SUMMARY,
         memory_records=[mem(1), mem(2)],
         knowledge_records=[note("n1", "kb body")],
