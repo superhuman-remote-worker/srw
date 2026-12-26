@@ -326,7 +326,9 @@ class TestListJobs:
 
         async def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/api/scheduled-jobs":
-                return httpx.Response(200, json={"scheduled_jobs": []})
+                return httpx.Response(
+                    200, json={"scheduled_jobs": [], "has_more": False}
+                )
             observed.append(dict(request.url.params))
             offset = int(request.url.params.get("offset", 0))
             return httpx.Response(

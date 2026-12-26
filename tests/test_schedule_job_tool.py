@@ -135,7 +135,11 @@ class TestTheList:
     async def test_planned_ones_come_first(self, client, server):
         server.on("GET", "/api/jobs", body={"jobs": [], "total": 0})
         failed = {**ROW, "state": "failed", "status_text": "The project is archived."}
-        server.on("GET", "/api/scheduled-jobs", body={"scheduled_jobs": [ROW, failed]})
+        server.on(
+            "GET",
+            "/api/scheduled-jobs",
+            body={"scheduled_jobs": [ROW, failed], "has_more": False},
+        )
         text = await list_jobs(client, SESSION)
         lines = text.splitlines()
         assert lines[1].startswith(
@@ -147,7 +151,9 @@ class TestTheList:
         assert "No jobs" in text
 
     async def test_only_planned_ones(self, client, server):
-        server.on("GET", "/api/scheduled-jobs", body={"scheduled_jobs": []})
+        server.on(
+            "GET", "/api/scheduled-jobs", body={"scheduled_jobs": [], "has_more": False}
+        )
         assert await list_jobs(client, SESSION, status="planned") == "No planned jobs."
         assert [path for _, path, _ in server.sent] == ["/api/scheduled-jobs"]
 

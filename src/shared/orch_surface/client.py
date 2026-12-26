@@ -1497,9 +1497,10 @@ class AsyncCockpitClient:
             params["project_id"] = project_id
         resp = await self._client.get("/api/scheduled-jobs", params=params)
         if resp.status_code == 404:
-            return {"scheduled_jobs": []}  # an orchestrator from before planned jobs
+            return {"scheduled_jobs": [], "has_more": False}  # it is older than this
         resp.raise_for_status()
-        return resp.json()
+        page = resp.json()
+        return {"scheduled_jobs": page["scheduled_jobs"], "has_more": page["has_more"]}
 
     async def cancel_scheduled_job(self, scheduled_id: str) -> dict[str, Any]:
         """Cancel a planned job, or clear away one that could not start."""
