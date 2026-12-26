@@ -27,22 +27,35 @@ def summary(rows: list[dict]) -> str:
     total = [ok for group in kinds.values() for ok in group]
     parts = [f"{kind} {sum(v)}/{len(v)}" for kind, v in kinds.items()]
     count = len(rows) or 1
-    return (f"{sum(total)}/{len(total)} | " + ", ".join(parts)
-            + f" | input {sum(r['input_tokens'] for r in rows) // count} tok, "
-            + f"calls {sum(len(r['calls']) for r in rows) / count:.1f}, {sum(r['seconds'] for r in rows) / count:.0f} s")
+    return (
+        f"{sum(total)}/{len(total)} | "
+        + ", ".join(parts)
+        + f" | input {sum(r['input_tokens'] for r in rows) // count} tok, "
+        + f"calls {sum(len(r['calls']) for r in rows) / count:.1f}, {sum(r['seconds'] for r in rows) / count:.0f} s"
+    )
 
 
 def run(questions: list[dict], ask, workers: int, out: Path) -> list[dict]:
     """Ask what ``out`` does not hold yet; every answer is written at once."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    rows = {r["id"]: r for r in map(json.loads, out.read_text().splitlines())} if out.exists() else {}
+    rows = (
+        {r["id"]: r for r in map(json.loads, out.read_text().splitlines())}
+        if out.exists()
+        else {}
+    )
     lock = threading.Lock()
 
     def one(question: dict) -> None:
         try:
             result = ask(question["ask"])
         except Exception as exc:  # a broken run is a row, not a lost suite
-            result = {"answer": "", "calls": [], "seconds": 0, "input_tokens": 0, "error": f"{type(exc).__name__}: {exc}"[:300]}
+            result = {
+                "answer": "",
+                "calls": [],
+                "seconds": 0,
+                "input_tokens": 0,
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+            }
         row = {"id": question["id"], **result}
         with lock:
             rows[row["id"]] = row
@@ -59,7 +72,10 @@ def regrade(questions: list[dict], rows: dict) -> list[dict]:
     asked = [q for q in questions if q["id"] in rows]
     with ThreadPoolExecutor(5) as pool:
         problems = list(pool.map(lambda q: grade(q, rows[q["id"]]["answer"]), asked))
-    return [{**rows[q["id"]], "kind": q["kind"], "problems": p} for q, p in zip(asked, problems)]
+    return [
+        {**rows[q["id"]], "kind": q["kind"], "problems": p}
+        for q, p in zip(asked, problems)
+    ]
 
 
 def claude_code_arm(notes: list[dict]):
@@ -86,29 +102,58 @@ def srw_arm(notes: list[dict], config: dict):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm", choices=["claude-code", "srw"], required=True)
-    parser.add_argument("--out", type=Path, required=True, help="a .jsonl file; answers it already holds are kept")
-    parser.add_argument("--config", default="{}", help="SRW: the config of the session expert, as JSON")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="a .jsonl file; answers it already holds are kept",
+    )
+    parser.add_argument(
+        "--config", default="{}", help="SRW: the config of the session expert, as JSON"
+    )
     parser.add_argument("--corpus", type=Path, default=HERE / "corpus.json")
     parser.add_argument("--questions", type=Path, default=HERE / "questions.yaml")
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--only", default="")
     parser.add_argument("--grade-only", action="store_true")
     args = parser.parse_args()
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that a stopped run still cleans up
-    questions = [q for q in yaml.safe_load(args.questions.read_text()) if args.only in q["id"]]
+    signal.signal(
+        signal.SIGTERM, lambda *_: sys.exit(143)
+    )  # so that a stopped run still cleans up
+    questions = [
+        q for q in yaml.safe_load(args.questions.read_text()) if args.only in q["id"]
+    ]
     if args.grade_only:
-        rows = regrade(questions, {r["id"]: r for r in map(json.loads, args.out.read_text().splitlines())})
+        rows = regrade(
+            questions,
+            {r["id"]: r for r in map(json.loads, args.out.read_text().splitlines())},
+        )
     else:
         notes = json.loads(args.corpus.read_text())["notes"]
-        ask, close = claude_code_arm(notes) if args.arm == "claude-code" else srw_arm(notes, json.loads(args.config))
+        ask, close = (
+            claude_code_arm(notes)
+            if args.arm == "claude-code"
+            else srw_arm(notes, json.loads(args.config))
+        )
         rows: list[dict] = []
         try:
-            rows = run(sorted(questions, key=lambda q: -len(q["notes"])), ask, args.workers, args.out)
+            rows = run(
+                sorted(questions, key=lambda q: -len(q["notes"])),
+                ask,
+                args.workers,
+                args.out,
+            )
         finally:
             close(rows)
     for row in rows:
         if row["problems"]:
-            print("FAIL", row["id"], row["problems"], "|", (row["error"] or row["answer"])[:140].replace("\n", " / "))
+            print(
+                "FAIL",
+                row["id"],
+                row["problems"],
+                "|",
+                (row["error"] or row["answer"])[:140].replace("\n", " / "),
+            )
     print(args.out.stem, summary(rows))
 
 

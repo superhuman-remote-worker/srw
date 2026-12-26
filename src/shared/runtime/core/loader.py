@@ -6848,7 +6848,7 @@ Most messages need no change to a note. When the user tells you something below,
 What to write down, when the user:
 {preferences}
 - tells you who somebody is, what they decide, or how to reach them;
-- decides something: the decision, the reason, and from when it holds;
+- decides something: the decision and from when it holds;
 - gives or changes a date, an amount, the state of something, or where it is found.
 
 How:
@@ -6856,6 +6856,7 @@ How:
 - When something changes, correct every note that says the old thing. Replace the old statement instead of adding the new one below it.
 - The description is the line later sessions see in the list. It says what the note says, so give a new one whenever that changes.
 - Write dates in full (12 January 2027, not "next Tuesday").
+- Write what the user said or what you have checked. Add the reason when the user gave one; never make one up.
 - When a note no longer holds, or the user wants it forgotten, archive it: kb_delete, or kb_update with status="archived".
 
 Do not write down:
@@ -6867,11 +6868,11 @@ Never say that you wrote something down unless the tool confirmed it."""
 
 _NOTES_PREFERENCES = (
     '- corrects how you did something, or confirms it ("exactly like that"): the '
-    "rule, the reason, and when it applies;"
+    "rule and when it applies;"
 )
 _NOTES_PREFERENCES_ELSEWHERE = (
-    "- sets a rule for this project's work: the rule, the reason, and when it "
-    "applies. What holds for the user everywhere goes into your notes about them "
+    "- sets a rule for this project's work: the rule and when it applies. What "
+    "holds for the user everywhere goes into your notes about them "
     "(memory_add) instead;"
 )
 

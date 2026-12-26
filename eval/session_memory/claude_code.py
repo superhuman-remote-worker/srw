@@ -34,11 +34,18 @@ class ClaudeCode:
                 f"metadata:\n  type: {note['type']}\n---\n\n{note['body']}"
             )
         (self.memory / "MEMORY.md").write_text(
-            "".join(f"- [{n['title']}]({n['name']}.md) — {n['description']}\n" for n in notes)
+            "".join(
+                f"- [{n['title']}]({n['name']}.md) — {n['description']}\n"
+                for n in notes
+            )
         )
 
     def ask(self, text: str, session: str | None = None, timeout: int = 300) -> dict:
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("CLAUDE", "ANTHROPIC"))
+        }
         env |= {
             "CLAUDE_CONFIG_DIR": str(self.home),
             "ANTHROPIC_BASE_URL": os.environ["SESSION_MEMORY_EVAL_ANTHROPIC_URL"],
@@ -48,17 +55,41 @@ class ClaudeCode:
             "DISABLE_AUTOUPDATER": "1",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         }
-        command = ["claude", "-p", text, "--output-format", "stream-json", "--verbose",
-                   "--strict-mcp-config", "--tools", TOOLS, "--allowedTools", TOOLS]
+        command = [
+            "claude",
+            "-p",
+            text,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--strict-mcp-config",
+            "--tools",
+            TOOLS,
+            "--allowedTools",
+            TOOLS,
+        ]
         if session:
             command += ["--resume", session]
         started = time.time()
         try:
-            done = subprocess.run(command, cwd=self.work, env=env, capture_output=True, text=True,
-                                  stdin=subprocess.DEVNULL, timeout=timeout)
+            done = subprocess.run(
+                command,
+                cwd=self.work,
+                env=env,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+            )
         except subprocess.TimeoutExpired:
-            return {"answer": "", "calls": [], "session": session, "seconds": timeout,
-                    "input_tokens": 0, "error": "no answer in time"}
+            return {
+                "answer": "",
+                "calls": [],
+                "session": session,
+                "seconds": timeout,
+                "input_tokens": 0,
+                "error": "no answer in time",
+            }
         said, calls, usage, session_id = [], [], {}, session
         for line in done.stdout.splitlines():
             try:
@@ -71,14 +102,25 @@ class ClaudeCode:
                     if block["type"] == "text":
                         said.append(block["text"])
                     if block["type"] == "tool_use":
-                        calls.append(f"{block['name']}({json.dumps(block['input'], ensure_ascii=False)[:160]})")
+                        calls.append(
+                            f"{block['name']}({json.dumps(block['input'], ensure_ascii=False)[:160]})"
+                        )
             if event.get("type") == "result":
                 usage = event.get("usage") or {}
         answer = "\n\n".join(said).strip()
         return {
-            "answer": answer, "calls": calls, "session": session_id,
+            "answer": answer,
+            "calls": calls,
+            "session": session_id,
             "seconds": round(time.time() - started, 1),
-            "input_tokens": sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")),
+            "input_tokens": sum(
+                usage.get(k) or 0
+                for k in (
+                    "input_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                )
+            ),
             "error": None if answer else (done.stderr or done.stdout)[-300:],
         }
 
