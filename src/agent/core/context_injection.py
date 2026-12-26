@@ -28,12 +28,13 @@ what the sources hold now. Four modes:
   compaction removed it, never because its body changed: the summary is
   static for the conversation.
 - **once per turn** (turn_boundary): one entry per session turn (D22).
-- **snapshot and diffs** (personal_memory): the session's notes about its
-  user. A snapshot of the whole note while none is in the history; then,
-  when the note changed, the lines added and removed since. A memory tool's
-  own result lists the lines it saved the same way, so a save is not
-  restated. Once the diffs since the snapshot outgrow the note, a fresh
-  snapshot replaces them (features/personal_memory.md §4.4).
+- **snapshot and diffs** (personal_memory, knowledge_index): the session's
+  notes about its user, and the list of the attached knowledge bases' notes.
+  A snapshot of the whole while none is in the history; then, when it
+  changed, the lines that did. Once the diffs since the snapshot outgrow it,
+  a fresh snapshot replaces them (features/personal_memory.md §4.4). A memory
+  tool's own result lists the lines it saved the same way, so a save is not
+  restated.
 
 Presence is read from the history *after* compaction, so whatever
 compaction evicted is absent and becomes eligible again (D4, D21).
@@ -66,8 +67,10 @@ from collections import Counter
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
 import shared.personal_memory as personal_memory
+from agent.core import knowledge_index
 from shared.runtime.core.context_entries import (
     INJECTION_KINDS,
+    KNOWLEDGE_INDEX_DIFF_SECTION,
     KNOWLEDGE_INDEX_KIND,
     MEMORY_SUMMARY_KIND,
     PERSONAL_MEMORY_DIFF_SECTION,
@@ -127,6 +130,19 @@ class Presence:
     # snapshot is in the history), and the characters of those diffs.
     personal_memory_lines: Optional[List[str]] = None
     personal_memory_diff_chars: int = 0
+    # The same for the index of the knowledge bases: its lines by note.
+    knowledge_index_lines: Optional[Dict[str, str]] = None
+    knowledge_index_diff_chars: int = 0
+
+    def apply_knowledge_index(self, meta: Mapping[str, Any], body: str) -> None:
+        if meta.get("section") != KNOWLEDGE_INDEX_DIFF_SECTION:
+            self.knowledge_index_lines = knowledge_index.index_lines(body)
+            self.knowledge_index_diff_chars = 0
+        elif self.knowledge_index_lines is not None:
+            self.knowledge_index_lines = knowledge_index.apply_changes(
+                self.knowledge_index_lines, body
+            )
+            self.knowledge_index_diff_chars += len(body)
 
     def apply_personal_memory_changes(self, text: str) -> None:
         if self.personal_memory_lines is None:
@@ -212,6 +228,8 @@ def scan_presence(messages: Iterable[BaseMessage]) -> Presence:
             else:
                 presence.personal_memory_lines = personal_memory.note_lines_of(body)
                 presence.personal_memory_diff_chars = 0
+        elif kind == KNOWLEDGE_INDEX_KIND:
+            presence.apply_knowledge_index(meta, entry_body(msg))
         for item in meta.get("items") or ():
             if not isinstance(item, Mapping):
                 continue
@@ -297,9 +315,9 @@ class ContextSources:
     - ``personal_memory``: the session's notes about its user as stored, read
       at turn start; None when the session may not see them now (no grant,
       a switch off, the read failed), which adds nothing.
-    - ``knowledge_index``: one line per note of the attached knowledge bases
-      (``agent.core.knowledge_index``); "" when there is none or the history
-      already holds it.
+    - ``knowledge_index``: one line per note of the attached knowledge bases as
+      they are now (``agent.core.knowledge_index``), read at turn start; None
+      when the session has no such list or the read failed, which adds nothing.
     - ``memory_summary``: the up-front memory summary (D35), loaded once per
       conversation (``agent.core.memory_summary``); "" when there is none
       or the history already holds it.
@@ -323,7 +341,7 @@ class ContextSources:
 
     charter: str = ""
     personal_memory: Optional[str] = None
-    knowledge_index: str = ""
+    knowledge_index: Optional[knowledge_index.KnowledgeIndex] = None
     memory_summary: str = ""
     memory_records: Sequence[Any] = ()
     knowledge_records: Sequence[Any] = ()
@@ -574,21 +592,58 @@ def _plan_personal_memory(
             removed.append(line)
     if not added and not removed:
         return None
-    body = personal_memory.diff_body(added, removed)
-    snapshot = personal_memory.snapshot_body(note, refresh=True)
-    if presence.personal_memory_diff_chars + len(body) > len(snapshot):
-        return make_context_entry(
-            PERSONAL_MEMORY_KIND,
-            snapshot,
-            section=PERSONAL_MEMORY_KIND,
-            state_hash=digest(snapshot),
-            turn=sources.turn,
-        )
-    return make_context_entry(
+    return _diff_or_snapshot(
         PERSONAL_MEMORY_KIND,
+        PERSONAL_MEMORY_DIFF_SECTION,
+        diff=personal_memory.diff_body(added, removed),
+        snapshot=personal_memory.snapshot_body(note, refresh=True),
+        diff_chars=presence.personal_memory_diff_chars,
+        turn=sources.turn,
+    )
+
+
+def _diff_or_snapshot(
+    kind: str,
+    diff_section: str,
+    *,
+    diff: str,
+    snapshot: str,
+    diff_chars: int,
+    turn: Optional[int],
+) -> HumanMessage:
+    """What changed, or the whole again once the changes outgrow it."""
+    whole = diff_chars + len(diff) > len(snapshot)
+    body = snapshot if whole else diff
+    return make_context_entry(
+        kind,
         body,
-        section=PERSONAL_MEMORY_DIFF_SECTION,
+        section=kind if whole else diff_section,
         state_hash=digest(body),
+        turn=turn,
+    )
+
+
+def _plan_knowledge_index(
+    sources: ContextSources, presence: Presence
+) -> Optional[HumanMessage]:
+    """The whole list while none is in the history; then the lines that are
+    new, changed or gone."""
+    index = sources.knowledge_index
+    if index is None:
+        return None
+    if presence.knowledge_index_lines is None:
+        return _plan_once(KNOWLEDGE_INDEX_KIND, index.text, sources, presence)
+    changed, gone = index.changes_from(presence.knowledge_index_lines)
+    if not changed and not gone:
+        return None
+    diff = knowledge_index.changes_text(changed, gone)
+    return _diff_or_snapshot(
+        KNOWLEDGE_INDEX_KIND,
+        KNOWLEDGE_INDEX_DIFF_SECTION,
+        diff=diff,
+        # Without a note left there is no list, only what went away.
+        snapshot=index.snapshot(refresh=True) if index.text else diff,
+        diff_chars=presence.knowledge_index_diff_chars if index.text else 0,
         turn=sources.turn,
     )
 
@@ -742,9 +797,7 @@ def plan_context_entries(
     planners: Dict[str, Callable[[], Optional[HumanMessage]]] = {
         "charter": lambda: _plan_charter(sources, presence),
         "personal_memory": lambda: _plan_personal_memory(sources, presence),
-        KNOWLEDGE_INDEX_KIND: lambda: _plan_once(
-            KNOWLEDGE_INDEX_KIND, sources.knowledge_index, sources, presence
-        ),
+        KNOWLEDGE_INDEX_KIND: lambda: _plan_knowledge_index(sources, presence),
         MEMORY_SUMMARY_KIND: lambda: _plan_once(
             MEMORY_SUMMARY_KIND, sources.memory_summary, sources, presence
         ),

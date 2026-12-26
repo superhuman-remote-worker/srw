@@ -2957,7 +2957,6 @@ async def _execute_turn(
     knowledge_index = await conversation_knowledge_index(
         knowledge_store,
         tool_context,
-        messages,
         config=config,
         tool_names=tool_map,
     )

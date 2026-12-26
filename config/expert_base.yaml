@@ -358,8 +358,8 @@ memory:
 # Sessions inherit this true.
 knowledge_injection:
   enabled: true
-  # One list of all notes in the attached knowledge bases, a line each, once
-  # per conversation (agent/core/knowledge_index.py). The feed brings notes
+  # One list of all notes in the attached knowledge bases, a line each, and
+  # later what changed in it (agent/core/knowledge_index.py). The feed brings notes
   # that sound like the message; the list also shows the ones that do not, such
   # as a rule about how the user wants something done. Only Sessions read it.
   index: true

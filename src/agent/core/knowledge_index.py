@@ -1,4 +1,4 @@
-"""The index of the attached knowledge bases, given once per conversation.
+"""The index of the attached knowledge bases, given once and then kept current.
 
 One line per note: its id, its title and its one-sentence description. The
 search feed (``agent.core.knowledge_injection``) brings the notes whose words
@@ -9,9 +9,11 @@ with ``kb_read``.
 
 - **Only with the tool.** Without ``kb_read`` there is nothing to open, so
   there is no index.
-- **Read when it is missing.** A history that holds the entry costs no query,
-  and a compaction in the middle of a turn puts the same text back. A turn
-  that starts without the entry reads it afresh.
+- **Read at every turn start.** The history holds the list once; after that
+  only the lines that are new, changed or gone are added, like the notes about
+  the user. So a session that is taken up again after days, or that runs next
+  to another one, does not work from an old list. A compaction that removed
+  the list puts the whole list back.
 - **Bounded.** ``INDEX_MAX_CHARS`` for all knowledge bases together. The notes
   changed last come first, the ones that describe a document (type ``source``)
   after all others; the rest is counted and left to the search.
@@ -23,14 +25,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Collection, Dict, Iterable, List, Mapping, Sequence, Union
+from dataclasses import dataclass
+from typing import (
+    Any,
+    Collection,
+    Dict,
+    FrozenSet,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from agent.core.knowledge_injection import selected_knowledge_bindings
-from shared.runtime.core.context_entries import (
-    KNOWLEDGE_INDEX_KIND,
-    entry_body,
-    entry_kind,
-)
 from shared.runtime.services.knowledge_graph import slugify
 
 logger = logging.getLogger(__name__)
@@ -40,6 +49,73 @@ KNOWLEDGE_INDEX_TIMEOUT_S = 5.0
 #: own index (200 lines or 25 KB) in the same place.
 INDEX_MAX_CHARS = 20_000
 INDEX_MAX_LINE_CHARS = 240
+
+_REFRESHED = "This list replaces the earlier one in this conversation."
+_CHANGED = "New or changed (a line here replaces the earlier line of that note):"
+_GONE = "No longer in force (archived, deleted or detached):"
+_CHANGES_INTRO = (
+    "Changes to the index of notes since this conversation last listed them, made "
+    "by you or by another session (harness context, not a user message). If "
+    "another session changed a note after you opened it, open it again with "
+    "kb_read before you rely on it."
+)
+
+
+@dataclass(frozen=True)
+class KnowledgeIndex:
+    """What the attached knowledge bases hold now.
+
+    ``text`` is the whole list as the model gets it ("" without notes).
+    ``handles`` names the notes in force, also those the list had no room for;
+    ``complete`` says whether it names all of them, which decides whether a
+    note that is missing in it is really gone.
+    """
+
+    text: str = ""
+    handles: FrozenSet[str] = frozenset()
+    complete: bool = True
+
+    def snapshot(self, *, refresh: bool = False) -> str:
+        return f"{_REFRESHED}\n\n{self.text}" if refresh else self.text
+
+    def changes_from(self, seen: Mapping[str, str]) -> Tuple[List[str], List[str]]:
+        """``(lines, handles)``: new or changed, and gone, against ``seen``."""
+        changed = [
+            line
+            for handle, line in index_lines(self.text).items()
+            if seen.get(handle) != line
+        ]
+        if not self.complete:
+            return changed, []
+        return changed, [handle for handle in seen if handle not in self.handles]
+
+
+def index_lines(text: str) -> Dict[str, str]:
+    """The lines of a list by the note they name."""
+    lines: Dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith("- "):
+            lines[line[2:].split(": ", 1)[0].strip()] = line.strip()
+    return lines
+
+
+def changes_text(changed: Sequence[str], gone: Sequence[str]) -> str:
+    """The entry body for lines that changed since the list was given."""
+    parts = [_CHANGES_INTRO]
+    if changed:
+        parts.append("\n".join([_CHANGED, *changed]))
+    if gone:
+        parts.append("\n".join([_GONE, *(f"- {handle}" for handle in gone)]))
+    return "\n\n".join(parts)
+
+
+def apply_changes(seen: Mapping[str, str], text: str) -> Dict[str, str]:
+    """The lines the model knows after an entry made by :func:`changes_text`."""
+    changed, _, gone = text.partition(f"{_GONE}\n")
+    known = {**seen, **index_lines(changed)}
+    for handle in index_lines(gone):
+        known.pop(handle, None)
+    return known
 
 
 def knowledge_index_enabled(
@@ -61,6 +137,14 @@ def _line(handle: str, note: Mapping[str, Any]) -> str:
     if len(line) > INDEX_MAX_LINE_CHARS:
         line = line[: INDEX_MAX_LINE_CHARS - 1].rstrip() + "…"
     return line
+
+
+def _handle(
+    bases: Sequence[Dict[str, Any]], base: Dict[str, Any], note: Mapping[str, Any]
+) -> str:
+    # One knowledge base needs no alias in front of every note.
+    note_id = str(note["id"])
+    return base["binding"].handle(note_id) if len(bases) > 1 else note_id
 
 
 def _fit(lines: Sequence[str], budget: int) -> List[str]:
@@ -85,13 +169,9 @@ def render_knowledge_index(
     if not filled:
         return ""
 
-    def handle(base: Dict[str, Any], note: Mapping[str, Any]) -> str:
-        # One knowledge base needs no alias in front of every note.
-        note_id = str(note["id"])
-        return base["binding"].handle(note_id) if len(bases) > 1 else note_id
-
     pending = [
-        (base, [_line(handle(base, n), n) for n in base["notes"]]) for base in filled
+        (base, [_line(_handle(bases, base, n), n) for n in base["notes"]])
+        for base in filled
     ]
     fitted: Dict[int, List[str]] = {}
     left = max_chars
@@ -127,22 +207,17 @@ def render_knowledge_index(
 async def conversation_knowledge_index(
     knowledge_store: Any,
     tool_context: Any,
-    messages: Iterable[Any],
     *,
     config: Any,
     tool_names: Union[Collection[str], Mapping[str, Any], None],
-) -> str:
-    """The index for the planner ("" = there is none)."""
+) -> Optional[KnowledgeIndex]:
+    """The index as it is now, for the planner. None = leave it as it is: the
+    session has no index, or the read failed."""
     if knowledge_store is None or not knowledge_index_enabled(config, tool_names):
-        return ""
-    for message in messages:
-        if entry_kind(message) == KNOWLEDGE_INDEX_KIND:
-            # For a compaction later in this turn; the planner adds nothing
-            # while the history holds the entry.
-            return entry_body(message)
+        return None
     bindings = selected_knowledge_bindings(tool_context)
     if not bindings:
-        return ""
+        return KnowledgeIndex()
     try:
         found = await asyncio.wait_for(
             asyncio.gather(
@@ -150,11 +225,16 @@ async def conversation_knowledge_index(
             ),
             timeout=KNOWLEDGE_INDEX_TIMEOUT_S,
         )
-        return render_knowledge_index(
-            [
-                {"binding": binding, "notes": notes, "total": total}
-                for binding, (notes, total) in zip(bindings, found)
-            ]
+        bases = [
+            {"binding": binding, "notes": notes, "total": total}
+            for binding, (notes, total) in zip(bindings, found)
+        ]
+        return KnowledgeIndex(
+            text=render_knowledge_index(bases),
+            handles=frozenset(
+                _handle(bases, base, note) for base in bases for note in base["notes"]
+            ),
+            complete=all(int(b["total"]) <= len(b["notes"]) for b in bases),
         )
     except Exception as exc:
         logger.warning(
@@ -163,12 +243,16 @@ async def conversation_knowledge_index(
             type(exc).__name__,
             exc,
         )
-        return ""
+        return None
 
 
 __all__ = [
     "INDEX_MAX_CHARS",
+    "KnowledgeIndex",
+    "apply_changes",
+    "changes_text",
     "conversation_knowledge_index",
+    "index_lines",
     "knowledge_index_enabled",
     "render_knowledge_index",
 ]

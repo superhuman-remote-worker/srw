@@ -3157,8 +3157,8 @@ class KnowledgeInjectionConfig:
     search with the ``kb_*`` tools). The default stays True so a config frozen
     before the key existed keeps the feed it ran with.
 
-    ``index`` adds one list of all notes, a line each, once per conversation
-    (``agent.core.knowledge_index``). Only Sessions read it.
+    ``index`` adds one list of all notes, a line each, and later what changed in
+    it (``agent.core.knowledge_index``). Only Sessions read it.
     """
 
     enabled: bool = True
