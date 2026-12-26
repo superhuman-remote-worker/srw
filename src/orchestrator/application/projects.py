@@ -262,6 +262,7 @@ def knowledge_bases_dependencies(
             knowledge_index=knowledge_index_dependencies(resources),
             turns=resources.kb_write_turns,
         ),
+        feeds=resources.kb_feeds,
     )
 
 

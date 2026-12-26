@@ -663,17 +663,30 @@ async def refresh(
         )
         return {"status": "scheduled"}
     await repository(kb, dependencies)
+    look_at_git(kb, full=full, dependencies=dependencies)
+    return {"status": "scheduled"}
 
-    async def run() -> None:
+
+def look_at_git(
+    kb: KnowledgeBase, *, full: bool = False, dependencies: KnowledgeBaseDependencies
+) -> asyncio.Task[dict[str, Any]]:
+    """Have the index of a project's own knowledge base take in what is new.
+
+    The task goes on when its caller leaves. It never raises: a run that
+    failed has the status ``failed``.
+    """
+    index = dependencies.knowledge_index
+
+    async def run() -> dict[str, Any]:
         try:
-            await kb_index.reindex_project_kb(
+            return await kb_index.reindex_project_kb(
                 str(kb.id), force_full=full, dependencies=index
             )
         except Exception:
             dependencies.logger.exception("knowledge API: reindex of %s failed", kb.id)
+            return {"status": "failed"}
 
-    index.tasks.schedule(str(kb.id), run(), name=f"kb-reindex-{str(kb.id)[:8]}")
-    return {"status": "scheduled"}
+    return index.tasks.schedule(str(kb.id), run(), name=f"kb-reindex-{str(kb.id)[:8]}")
 
 
 # =============================================================================
@@ -798,6 +811,7 @@ __all__ = [
     "list_bases",
     "list_files",
     "list_notes",
+    "look_at_git",
     "note_filter",
     "note_json",
     "read_file",

@@ -512,6 +512,24 @@ class GitHubClient:
             logger.warning("GitHub KB branch response was malformed")
             return None
 
+    async def commit_exists(self, repo_name: str, sha: str) -> bool | None:
+        """Whether a commit is in the repository; None without an answer."""
+        if not self._matches_repo(repo_name):
+            return None
+        safe_ref = self._ref_segment(sha)
+        if safe_ref is None:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
+                response = await client.get(
+                    f"{self._repo_api()}/git/commits/{safe_ref}",
+                    headers=self._headers(),
+                )
+        except httpx.HTTPError as exc:
+            logger.warning("GitHub KB commit request failed: %s", exc)
+            return None
+        return {200: True, 404: False, 422: False}.get(response.status_code)
+
     async def download_repo_archive(
         self, repo_name: str, ref: str, dest_path: str
     ) -> bool:

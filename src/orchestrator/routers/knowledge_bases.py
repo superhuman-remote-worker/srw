@@ -29,7 +29,7 @@ from orchestrator.security.knowledge_access import (
     require_knowledge_reader,
 )
 from orchestrator.services import kb_note_commands as commands
-from orchestrator.services import kb_note_requests, knowledge_bases
+from orchestrator.services import kb_changes, kb_note_requests, knowledge_bases
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge bases"])
 
@@ -40,6 +40,8 @@ class KnowledgeBasesDependencies:
 
     store: Any
     service: knowledge_bases.KnowledgeBaseDependencies
+    #: What this application's change feeds keep between two requests.
+    feeds: kb_changes.FeedMemory
 
 
 def get_knowledge_bases_dependencies(request: Request) -> KnowledgeBasesDependencies:
@@ -226,6 +228,48 @@ async def delete_note(
         kb,
         actor=commands.Actor.of(user),
         dependencies=dependencies.service,
+    )
+
+
+@router.get("/bases/{kb_id}/changes")
+async def list_changes(
+    request: Request,
+    kb_id: str,
+    since: str | None = Query(
+        None,
+        max_length=4000,
+        description="The cursor of an earlier answer, or `now` for a cursor only",
+    ),
+    wait: int = Query(
+        0,
+        ge=0,
+        le=kb_changes.MAX_WAIT_SECONDS,
+        description="Seconds to hold back an answer without changes",
+    ),
+    limit: int = Query(kb_changes.PAGE_DEFAULT, ge=1, le=kb_changes.PAGE_MAX),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """What changed after ``since``: each note and file once, as it is now.
+
+    Without ``since`` it is everything there is. Keep the answer's ``cursor``
+    and send it as ``since`` the next time; while ``more`` is true, ask again
+    at once. With ``wait`` the answer comes as soon as something changes.
+
+    The changes come from Git, so it does not matter who made them. If the
+    state a cursor names no longer exists, the answer is 410
+    ``cursor_unknown``: begin again without ``since``.
+    """
+    _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
+    return await kb_changes.list_changes(
+        kb,
+        since=since,
+        wait=wait,
+        limit=limit,
+        dependencies=dependencies.service,
+        memory=dependencies.feeds,
+        hung_up=request.is_disconnected,
     )
 
 

@@ -662,3 +662,18 @@ async def test_github_client_failures_do_not_expose_token(monkeypatch, caplog):
 
     assert await _github_client("never-log-this").list_tree("vault", "main") is None
     assert "never-log-this" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "there"), [(200, True), (404, False), (422, False), (500, None)]
+)
+async def test_github_says_whether_it_has_a_commit(monkeypatch, status, there):
+    transport, seen = _capture_get(status=status)
+    monkeypatch.setattr("shared.runtime.services.forge._transport", transport)
+    client = GitHubClient(
+        ForgeRepo("github", "https://api.github.com", "acme", "vault", "tok")
+    )
+    assert await client.commit_exists("vault", "a" * 40) is there
+    assert seen["url"].endswith(f"/repos/acme/vault/git/commits/{'a' * 40}")
+    assert await client.commit_exists("another", "a" * 40) is None
