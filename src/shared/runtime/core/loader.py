@@ -17,6 +17,7 @@ from dataclasses import replace as dataclass_replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
 
 import yaml
@@ -7100,19 +7101,40 @@ def canvas_visuals_system_floor(
 _CURRENT_DATE_PREFIX = "Current date:"
 
 
-def current_date_line() -> str:
-    """The one-line UTC date stamp appended to every system prompt.
+#: The person's time zone (an IANA name) in a delivered config, written by the
+#: orchestrator next to ``network``. Absent for a person who has none stored.
+TIMEZONE_CONFIG_KEY = "timezone"
+
+
+def config_timezone(config: Any) -> Optional[str]:
+    """The time zone of the person this run belongs to, if it was delivered."""
+    extra = getattr(config, "extra", None)
+    zone = extra.get(TIMEZONE_CONFIG_KEY) if isinstance(extra, dict) else None
+    return zone if isinstance(zone, str) and zone else None
+
+
+def current_date_line(zone: Optional[str] = None) -> str:
+    """The one-line date stamp appended to every system prompt.
+
+    In the person's time zone when it is known, else in UTC: after midnight in
+    Berlin the UTC date is still yesterday's, and "tomorrow at nine" would be
+    planned for today.
 
     The weekday is the load-bearing part, not decoration: opening hours,
     schedules and "is it a business day" questions are unanswerable without it.
     An agent that cannot resolve "today" reaches for a shell to run ``date`` —
     and on the lite workspace tiers there is no shell to reach for.
     """
-    now = datetime.now(timezone.utc)
-    return f"{_CURRENT_DATE_PREFIX} {now:%Y-%m-%d} ({now:%A}, UTC)"
+    now, name = datetime.now(timezone.utc), "UTC"
+    if zone:
+        try:
+            now, name = now.astimezone(ZoneInfo(zone)), zone
+        except Exception:  # an unknown name: the date is a nicety, never a failure
+            logger.warning("Unknown time zone %r in the config; the date is UTC", zone)
+    return f"{_CURRENT_DATE_PREFIX} {now:%Y-%m-%d} ({now:%A}, {name})"
 
 
-def with_current_date(prompt: str) -> str:
+def with_current_date(prompt: str, zone: Optional[str] = None) -> str:
     """Refresh the prompt's current-date line, appending one if absent.
 
     An existing line is rewritten *in place* rather than moved to the tail: the
@@ -7129,7 +7151,7 @@ def with_current_date(prompt: str) -> str:
     invalidate that cache on every single turn; a date changes at most once per
     session-day. Agents needing wall-clock precision still have their tools.
     """
-    fresh = current_date_line()
+    fresh = current_date_line(zone)
     lines = prompt.split("\n")
     for i, line in enumerate(lines):
         if line.startswith(_CURRENT_DATE_PREFIX):
@@ -7335,7 +7357,7 @@ def get_phase_system_prompt(
 
         # Stamped before the product-guide floor so the floor stays the tail.
         # persistent_graph rewrites this line in place on later turns.
-        rendered = with_current_date(rendered)
+        rendered = with_current_date(rendered, config_timezone(config))
 
         # Keep the freshness rule at the end of the trusted system message.
         # Long resumed histories and tail-injected memory otherwise put many
@@ -7489,7 +7511,7 @@ def _render_worker_prompt(
     if delegation_floor:
         rendered = f"{rendered}\n\n{delegation_floor}"
 
-    return with_current_date(rendered)
+    return with_current_date(rendered, config_timezone(config))
 
 
 def get_system_prompt(
@@ -7594,7 +7616,7 @@ def get_subagent_system_prompt(
     if method == "prompt":
         level = config.llm.reasoning_level or "high"
         rendered = f"Reasoning: {level}\n\n{rendered}"
-    return with_current_date(rendered)
+    return with_current_date(rendered, config_timezone(config))
 
 
 # A condition of the bundled instruction files. All their template blocks test

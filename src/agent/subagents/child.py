@@ -747,6 +747,15 @@ def _apply_child_skills(
     cfg.extra["_resolved_skills"] = scope_skills_for_tools(payload, list(names))
 
 
+def _apply_parent_timezone(cfg: Any, parent_context: Any) -> None:
+    """The date line of a child is in the zone of its parent's person."""
+    from shared.runtime.core.loader import TIMEZONE_CONFIG_KEY
+
+    parent_config = getattr(parent_context, "config", None)
+    if isinstance(parent_config, Mapping) and parent_config.get(TIMEZONE_CONFIG_KEY):
+        cfg.extra[TIMEZONE_CONFIG_KEY] = parent_config[TIMEZONE_CONFIG_KEY]
+
+
 def write_child_skill_files(
     own_skills: Mapping[str, Any], workspace_manager: Any, *, handle: str
 ) -> None:
@@ -1158,6 +1167,7 @@ async def build_child(
         entry_tool_names(entry), parent_names, write_policy=write_policy
     )
     _apply_child_skills(cfg, own_skills, parent_context, names)
+    _apply_parent_timezone(cfg, parent_context)
     if dropped:
         logger.info(
             "subagent %s (%s): %d tool(s) not bound — %s",

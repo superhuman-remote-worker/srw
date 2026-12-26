@@ -79,6 +79,10 @@ from orchestrator.services.model_availability import (
     unavailable_slots,
 )
 from orchestrator.services import run_record_capture
+from orchestrator.services.person_timezone import (
+    delivered_timezone,
+    with_delivered_timezone,
+)
 from orchestrator.services.stored_config_check import (
     REFUSAL_REASON as STORED_CONFIG_REFUSAL,
     StoredConfigUnusable,
@@ -733,6 +737,7 @@ async def build_job_start_request(
         # before jobs had one has none in its snapshot, and the flat fallback
         # below has no snapshot at all. No row, no bundle.
         network = await delivered_network(postgres_db, job_id, "job")
+        timezone_name = await delivered_timezone(postgres_db, job.get("user_id"))
 
         # Current work delivers its frozen snapshot with current authorization
         # and transient credentials. Only historical jobs without a snapshot
@@ -1017,6 +1022,9 @@ async def build_job_start_request(
         )
         resolved_config, config_override = with_delivered_network(
             resolved_config, config_override, network
+        )
+        resolved_config, config_override = with_delivered_timezone(
+            resolved_config, config_override, timezone_name
         )
         run_record_capture.note_delivery(
             run_record,

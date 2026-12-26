@@ -53,6 +53,10 @@ from orchestrator.services.managed_repository_authority import (
     ManagedRepositoryAuthorityError,
 )
 from orchestrator.services.manifest_runtime_ownership import uses_srw_runtime
+from orchestrator.services.person_timezone import (
+    delivered_timezone,
+    with_delivered_timezone,
+)
 from orchestrator.services.stored_config_check import (
     REFUSAL_REASON as STORED_CONFIG_REFUSAL,
     StoredConfigUnusable,
@@ -1078,6 +1082,7 @@ async def resume_job_on_agent(
 
         # As at first dispatch: the job's network, read from its row now.
         network = await delivered_network(dependencies.store, job_id, "job")
+        timezone_name = await delivered_timezone(dependencies.store, job.get("user_id"))
 
         # Resolve the same complete, layered config used for a fresh dispatch,
         # after datasource/workspace overlays have been attached. The runtime
@@ -1329,6 +1334,9 @@ async def resume_job_on_agent(
         )
         resolved_config, config_override = with_delivered_network(
             resolved_config, config_override, network
+        )
+        resolved_config, config_override = with_delivered_timezone(
+            resolved_config, config_override, timezone_name
         )
         run_record_capture.note_delivery(
             record_facts,

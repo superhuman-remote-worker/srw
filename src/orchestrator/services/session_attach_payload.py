@@ -54,6 +54,10 @@ from shared.runtime.core.model_access import refused_models
 from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
+from orchestrator.services.person_timezone import (
+    delivered_timezone,
+    with_delivered_timezone,
+)
 from orchestrator.services.session_runtime_admission import (
     protected_cloud_marker_state,
     thread_runtime_authority,
@@ -497,6 +501,9 @@ async def assemble_session_attach_payload(
             thread_id,
         )
         return _refusal(exc)
+    timezone_name = await delivered_timezone(
+        postgres_db, (_thread or {}).get("user_id")
+    )
 
     # Config/datasource/repository assembly crosses several awaits. End may
     # commit during any of them, so the response-side credential boundary owns
@@ -622,6 +629,7 @@ async def assemble_session_attach_payload(
         return None
 
     resolved_config, _ = with_delivered_network(resolved_config, None, network)
+    resolved_config, _ = with_delivered_timezone(resolved_config, None, timezone_name)
     if run_record is not None:
         # The generation delivered: the snapshot row the resolution (or this
         # attach's first capture) read, else the reference the blob names.
