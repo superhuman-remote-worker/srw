@@ -777,13 +777,18 @@ async def admit_planned_job(
     command: JobCreate,
     user_id: str,
     planned: PlannedWork,
-) -> dict[str, Any]:
-    """Start a job that was planned (``services.scheduled_jobs``), as its owner."""
+    check_only: bool = False,
+) -> Any:
+    """Start a job that was planned (``services.scheduled_jobs``), as its owner.
+
+    ``check_only`` refuses what the start would refuse now, and creates nothing.
+    """
     scope_factory = functools.partial(_stored_creator_scope, resources, user_id)
     # A job of a session takes its owner from the session, unchecked.
     await scope_factory().authenticate_forwarded_user()
     job_create_ingress.strip_raw_officer_claim_context(command)
-    return await job_admission.admit_job(
+    admit = job_admission.check_job if check_only else job_admission.admit_job
+    return await admit(
         command=command,
         actor=JobAdmissionActor(forwarded_user_id=user_id, project_settled=True),
         origin="internal_rest",

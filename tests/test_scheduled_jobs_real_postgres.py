@@ -663,6 +663,25 @@ class TestChanging:
         assert gone.json()["state"] == "cancelled"
         assert world.notices.resolve_source.await_count == 2
 
+    async def test_a_new_time_does_not_help_while_the_reason_is_there(self, world):
+        planned = await world.planned()
+        archive = "UPDATE projects SET status = $2 WHERE id = $1"
+        await world.db.execute(archive, UUID(world.project), "archived")
+        assert (await world.run(planned))[0]["state"] == "failed"
+        jobs = await world.count("jobs")
+        path = f"/{planned['id']}"
+        refused = await world.call("PATCH", path, json={"start_in": "1h"})
+        assert refused.status_code in (400, 409, 422), refused.text
+        assert refused.json()["detail"].startswith("Not planned: ")
+        assert "archived" in refused.json()["detail"]
+        assert (await world.look(planned["id"]))[0]["state"] == "failed"
+        await world.db.execute(archive, UUID(world.project), "active")
+        again = await world.call("PATCH", path, json={"start_in": "1h"})
+        assert again.status_code == 200, again.text
+        assert await world.count("jobs") == jobs  # checked, not created
+        assert (await world.run(planned))[0]["state"] == "started"
+        assert await world.count("jobs") == jobs + 1
+
 
 @pytest.mark.asyncio
 class TestWhoMaySee:

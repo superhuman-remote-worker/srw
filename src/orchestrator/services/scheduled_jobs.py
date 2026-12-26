@@ -106,11 +106,11 @@ class ScheduledJobsDependencies:
 
     ``check`` is ``job_admission.check_job`` for the request at hand, ``admit``
     the same admission for a stored one, as a user and with what was settled
-    when it was planned.
+    when it was planned; with ``check_only`` it creates nothing.
     """
 
     store: Any
-    admit: Callable[..., Awaitable[dict[str, Any]]]
+    admit: Callable[..., Awaitable[Any]]
     notices: Any
     #: Needs a request, so the loop has none.
     check: Callable[..., Awaitable[JobAdmissionCheck]] | None = None
@@ -393,6 +393,8 @@ async def change(
     request = dict(row["request"])
     if description is not None:
         request["description"] = description
+    if planned is not None and row["state"] == rows.FAILED:
+        await _check_again({**row, "request": request}, dependencies)
     changed = await rows.change(
         dependencies.store, row["id"], request=request, start=planned
     )
@@ -402,6 +404,20 @@ async def change(
         await _settle_notices(row, dependencies)
         return {**changed, "message": say_planned(planned, now)}
     return _with_message(changed, now)
+
+
+async def _check_again(
+    row: Mapping[str, Any], dependencies: ScheduledJobsDependencies
+) -> None:
+    """Refuse to plan a refused one again while its start would still be refused."""
+    try:
+        await _start(row, dependencies, check_only=True)
+    except (HTTPException, ValidationError) as exc:
+        why = refusal(exc)
+        if why is None:
+            raise
+        status = exc.status_code if isinstance(exc, HTTPException) else 422
+        raise HTTPException(status, f"{REFUSAL_PREFIX}{why}") from exc
 
 
 async def cancel(
@@ -509,7 +525,10 @@ def _settled_then(row: Mapping[str, Any]) -> PlannedWork:
 
 
 async def _start(
-    row: Mapping[str, Any], dependencies: ScheduledJobsDependencies
+    row: Mapping[str, Any],
+    dependencies: ScheduledJobsDependencies,
+    *,
+    check_only: bool = False,
 ) -> Any:
     if row["chained"]:
         store = dependencies.store
@@ -517,11 +536,14 @@ async def _start(
         project = str(row["project_id"]) if row["project_id"] else None
         if not await store.user_can_run_unattended_operations(owner, project):
             raise HTTPException(403, CHAIN_REFUSED_AT_START)
-    job = await dependencies.admit(
-        command=_stored_command(row, _now()),
-        user_id=str(row["user_id"]),
-        planned=_settled_then(row),
-    )
+    command = _stored_command(row, _now())
+    who = {"user_id": str(row["user_id"]), "planned": _settled_then(row)}
+    if check_only:
+        # Nothing is created, so there is nothing to look up by its key.
+        command.idempotency_key = None
+        await dependencies.admit(command=command, check_only=True, **who)
+        return None
+    job = await dependencies.admit(command=command, **who)
     return job["id"]
 
 
