@@ -90,7 +90,8 @@ async def test_anonymous_internal_caller_keeps_internal_key_contract(
     finally:
         await client.close()
 
-    assert recorder.headers == [
+    # Two reads: the jobs, and the planned ones.
+    assert recorder.headers == 2 * [
         {
             "X-Internal-Key": "internal-test-key",
             "X-MCP-User-Id": None,

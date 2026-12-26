@@ -50,6 +50,7 @@
       "reject_job_diff",
       "reply_to_job_message",
       "resume_job_with_feedback",
+      "schedule_job",
       "send_message_to_job",
       "steer_job"
     ],

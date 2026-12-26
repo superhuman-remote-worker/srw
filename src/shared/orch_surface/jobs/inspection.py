@@ -67,6 +67,7 @@ async def list_jobs(
     client: AsyncCockpitClient,
     caller: CallerCtx,
     status: Literal[
+        "planned",
         "created",
         "waiting_for_reply",
         "processing",
@@ -103,10 +104,12 @@ async def list_jobs(
 
     Returns per-job status, description, config, project/parent lineage,
     assigned agent, freeze summaries, and errors. Use this to find jobs to
-    investigate.
+    investigate. Jobs planned for a later time come first, in the list without
+    a status, search or origin filter.
 
     Args:
-        status: Filter by lifecycle status or blocked_undelivered outcome
+        status: Filter by lifecycle status or blocked_undelivered outcome;
+            planned lists only the jobs that wait for their time
         limit: Maximum jobs to return (1-500, default 20)
         offset: Jobs to skip, to read the next page (default 0)
         search: Text in the title or description, or the start of a job ID
@@ -120,6 +123,8 @@ async def list_jobs(
     # 100; a request beyond the cap gets an explicit notice appended.
     requested = limit
     limit = min(max(limit, 1), 500)
+    if status == "planned":
+        return await _planned_jobs(client, project_id) or "No planned jobs."
     page, source = await observe(
         "control_db",
         client.list_jobs(
@@ -147,7 +152,22 @@ async def list_jobs(
     )
     if requested > 500:
         rendered += f"\n(limit {requested} exceeds the server cap; showing at most 500)"
-    return rendered
+    if status or search or origin or offset:
+        return rendered
+    planned = await _planned_jobs(client, project_id)
+    return f"{planned}\n\n{rendered}" if planned else rendered
+
+
+async def _planned_jobs(client: AsyncCockpitClient, project_id: str | None) -> str:
+    """The planned jobs as text; a job without a project is never planned for one."""
+    if project_id == "none":
+        return ""
+    rows, source = await observe(
+        "control_db", client.list_scheduled_jobs(project_id=project_id)
+    )
+    if source.status == "unavailable":
+        return f"Planned jobs could not be read: {source.reason}"
+    return fmt.format_scheduled_jobs(rows or [])
 
 
 @descriptor(

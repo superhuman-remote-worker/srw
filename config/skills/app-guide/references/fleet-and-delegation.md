@@ -97,6 +97,15 @@ session never gets a wider network than the session's or the project's, also
 for an administrator; a wider request is refused with the networks it may
 have.
 
+`schedule_job` plans a job that starts once at a later time: `start_at` is the
+date and clock time as the person said it (`2027-01-15T15:00`, no `Z`), or
+`start_in` a delay (`45m`, `3h`, `2d`). The time zone is the person's own unless
+`timezone` names another. The answer says the time in words; repeat it to the
+person. When the job ends, this session gets a message, also if it slept;
+`report_back=False` leaves that out. `list_jobs` shows planned jobs first, and
+`cancel_job` takes their ID. Without this tool, point to **Start later** in New
+Job.
+
 Some workspace tiers also expose a project-repository checkout or a workspace
 upgrade request. Treat those as current-session capabilities, not universal
 Fleet features.

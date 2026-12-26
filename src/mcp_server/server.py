@@ -276,7 +276,9 @@ def _format_action_error(
 # "23": get_job_completion_report leads with the server's verdict and says what
 # became of each deliverable; the evidence tools name the kinds document,
 # recording and file.
-MCP_TOOL_SCHEMA_REVISION = "23"
+# "24": schedule_job plans a job for a later time; list_jobs shows planned jobs
+# first (status "planned": only them) and cancel_job takes their ID.
+MCP_TOOL_SCHEMA_REVISION = "24"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 

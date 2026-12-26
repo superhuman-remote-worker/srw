@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from typing import Any
 
 from shared.permission_modes import normalize_permission_mode
+from shared.start_time import say_time
 from shared.task_status import TASK_STATUS_KEY, could_not_do
 
 
@@ -194,6 +196,25 @@ def _applied_filter_phrases(
     if filters.get("include_archived_projects") is False:
         phrases.append("archived-project jobs excluded")
     return status_phrase, phrases
+
+
+def format_scheduled_jobs(rows: list[dict[str, Any]]) -> str:
+    """Planned jobs, one line each, the next one first. Empty for none."""
+    if not rows:
+        return ""
+    lines = ["Planned jobs (each starts once, by itself; cancel_job takes the ID):"]
+    for row in rows:
+        when = say_time(datetime.fromisoformat(row["start_at"]), row["timezone"])
+        task = " ".join((row.get("description") or "").split())
+        if len(task) > 120:
+            task = f"{task[:119].rstrip()}…"
+        line = f"- {row['id']} | {when} | {task}"
+        if row["state"] == "failed":
+            line += f" | DID NOT START: {row.get('status_text') or 'refused'}"
+        elif row.get("delayed"):
+            line += f" | delayed: {row.get('status_text') or 'it is tried again'}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def format_jobs(
@@ -1292,6 +1313,12 @@ def format_action_error(
     action: str, job_id: str, error: Exception, *, target_kind: str = "job"
 ) -> str:
     """Format an action error. ``target_kind`` names what ``job_id`` is."""
+    reason = error_reason(error)
+    return f"Action '{action}' failed for {target_kind} {job_id}:\n{reason}"
+
+
+def error_reason(error: Exception) -> Any:
+    """What the server said, else the error's own text."""
     error_msg = str(error)
 
     # Extract detail from httpx HTTPStatusError
@@ -1309,8 +1336,7 @@ def format_action_error(
             if isinstance(code, str) and code
             else error_msg["message"]
         )
-
-    return f"Action '{action}' failed for {target_kind} {job_id}:\n{error_msg}"
+    return error_msg
 
 
 # =============================================================================

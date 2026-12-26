@@ -62,7 +62,7 @@ async def test_bound_invocations_isolate_project_scope_and_reset_context(
     )
 
     try:
-        await asyncio.gather(mcp_call(), session_call())
+        await asyncio.gather(mcp_call(status="created"), session_call(status="created"))
         # The descriptor wrapper has reset its ContextVar token. A direct read
         # therefore carries only the client's internal credential.
         direct = await client.list_jobs()

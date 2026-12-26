@@ -112,6 +112,30 @@ for example "No internet (project default)". In the API and in a session's `crea
 field is `network_tier` (`no-internet`, `internet-only` or `home-allowed`); `srw run` takes
 `--network`.
 
+### Start a job later
+
+A job can start once at a set time, for example "tomorrow at 15:00". In New Job,
+open **Start later** next to **Create Job** and pick the date, the time and the
+time zone. The zone is the person's own unless they pick another; it is set in
+**Settings**.
+
+- Planned jobs stand above the job list under **Upcoming**, with their time, the
+  task and who planned them. There the time and the task can be changed, or the
+  planned job cancelled. A planned job is no job yet and doesn't show in the list
+  below.
+- The settings are checked when the job is planned and again when it starts. The
+  job starts as the person it belongs to, with the access they have then.
+- When SRW was down at that time, the job starts once as soon as SRW is back, and
+  its task says that it is late.
+- When it can't start, for example because its project was archived, it stays
+  under **Upcoming** with the reason, and a message goes to the **Inbox**.
+- Work that repeats needs an **automation** instead. A live job can't be planned.
+
+A session or a job can plan one only when `schedule_job` is in its tool list. That
+tool is off by default; an expert gets it by name in `tools.job_control`. A
+planned job that plans the next one needs the unattended work grant. `srw run`
+takes `--at` and `--in`; the API is `/api/scheduled-jobs`.
+
 ## Choose the review cadence
 
 Autonomy controls normal phase-boundary check-ins. It does not bypass tool
@@ -208,5 +232,5 @@ should be described as running for every job. When Critic is enabled, the job
 can enter **Reviewing** and cycle through feedback rounds before reaching you.
 When Scholar is enabled, the parent can wait while the research pre-pass runs.
 
-Scheduled jobs have additional trigger, catch-up, retry, connector, and safety
-rules. Route those questions to the focused **Automations** guide.
+Jobs on a repeating schedule have additional trigger, catch-up, retry, connector,
+and safety rules. Route those questions to the focused **Automations** guide.

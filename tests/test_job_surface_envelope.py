@@ -213,7 +213,8 @@ class TestListJobs:
         observed: list[int] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            observed.append(int(request.url.params["limit"]))
+            if request.url.path == "/api/jobs":
+                observed.append(int(request.url.params["limit"]))
             return httpx.Response(200, json=[])
 
         client = _client(handler)
@@ -324,6 +325,8 @@ class TestListJobs:
         observed: list[dict[str, str]] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/scheduled-jobs":
+                return httpx.Response(200, json={"scheduled_jobs": []})
             observed.append(dict(request.url.params))
             offset = int(request.url.params.get("offset", 0))
             return httpx.Response(
@@ -376,7 +379,8 @@ class TestListJobs:
             assert none is type(None)
             return set(get_args(literal))
 
-        assert choices("status") == set(JOB_STATUS_FILTER_VALUES)
+        # planned is not a job's status: it lists the jobs still to start.
+        assert choices("status") == {"planned", *JOB_STATUS_FILTER_VALUES}
         assert choices("origin") == set(KNOWN_JOB_ORIGINS)
 
     @pytest.mark.asyncio

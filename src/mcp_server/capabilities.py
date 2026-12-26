@@ -325,6 +325,12 @@ _MUTATION_CAPABILITIES = (
         retry_policy=_JOB_CREATION_RETRY,
     ),
     _mutation(
+        "schedule_job",
+        "POST /api/scheduled-jobs",
+        "stores a job that starts once by itself at a set time",
+        retry_policy=_JOB_CREATION_RETRY,
+    ),
+    _mutation(
         "delete_job",
         "DELETE /api/jobs/{job_id}",
         "permanently removes the job and associated records",
