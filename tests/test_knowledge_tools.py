@@ -4716,6 +4716,40 @@ class TestKbUpdateRoundTripsWithoutNeo4j:
         _, calls = self._update(existing, {"content": "Entirely new body. More."})
         assert _canonical_note_fields(calls)["description"] == "Why JWT beat OAuth."
 
+    def test_a_given_description_replaces_the_old_one(self):
+        existing = _stored_row(
+            {
+                "id": "n1",
+                "type": "decision",
+                "title": "Phone",
+                "description": "Cancel by 28 February.",
+                "content": "The contract ends in March.",
+            }
+        )
+        result, calls = self._update(
+            existing,
+            {"content": "It ends in April.", "description": " Cancel by\n31 March. "},
+        )
+        assert _canonical_note_fields(calls)["description"] == "Cancel by 31 March."
+        assert "description replaced" in result
+        assert "Lists of notes still describe it" not in result
+
+    def test_a_new_text_without_one_shows_what_the_lists_still_say(self):
+        existing = _stored_row(
+            {
+                "id": "n1",
+                "type": "decision",
+                "title": "Phone",
+                "description": "Cancel by 28 February.",
+                "content": "The contract ends in March.",
+            }
+        )
+        for change in ({"content": "It ends in April."}, {"append": "Now April."}):
+            result, _ = self._update(existing, change)
+            assert 'still describe it as: "Cancel by 28 February."' in result
+        result, _ = self._update(existing, {"status": "archived"})
+        assert "still describe it" not in result
+
     def test_a_derived_description_follows_the_new_content(self):
         # Never given one: it was the old first sentence, and keeping it would
         # freeze that sentence after the body moved on.

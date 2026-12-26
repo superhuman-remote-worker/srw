@@ -57,6 +57,7 @@ from agent.core.context_injection import (
     plan_context_entries,
 )
 from agent.core.image_budget import ImageRetry, request_within_budget
+from agent.core.knowledge_index import conversation_knowledge_index
 from agent.core.memory_summary import (
     conversation_memory_summary,
     memory_summary_enabled,
@@ -2951,6 +2952,16 @@ async def _execute_turn(
             model=getattr(config.llm, "model", None),
         )
 
+    if _provider_admission_closed():
+        return _closed_result()
+    knowledge_index = await conversation_knowledge_index(
+        knowledge_store,
+        tool_context,
+        messages,
+        config=config,
+        tool_names=tool_map,
+    )
+
     # The session's notes about its user (personal memory §4.4): read from
     # the orchestrator's mirror at turn start, only with the memory tools
     # bound. None (not granted now, a switch off, the read failed) adds
@@ -2978,6 +2989,7 @@ async def _execute_turn(
     context_sources = ContextSources(
         charter=charter_block,
         personal_memory=personal_memory_note,
+        knowledge_index=knowledge_index,
         memory_summary=memory_summary,
         memory_records=memory_records,
         knowledge_records=knowledge_records,

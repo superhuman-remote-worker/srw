@@ -134,3 +134,44 @@ async def test_the_note_that_replaced_it_is_read_back(store):
 
     note = await store.get_note_by_slug(kb_id, "chose-jwt")
     assert note["superseded_by"] == "chose-paseto"
+
+
+@pytest.mark.asyncio
+async def test_the_index_of_a_session_lists_what_holds_last_changed_first(store):
+    kb_id = uuid.uuid4()
+
+    async def add(note_id, *, description=None, status="active", day=1):
+        await store.upsert_kb_note(
+            kb_id=kb_id,
+            note_id=note_id,
+            path=f"knowledge/{note_id}.md",
+            title=note_id.title(),
+            note_type="learning",
+            content=f"# {note_id.title()}\n\nThe text of {note_id}.\n",
+            blob_sha=None,
+            embedding_version=None,
+            description=description,
+            status=status,
+        )
+        await store.db.execute(
+            "UPDATE knowledge_index SET changed_at = make_timestamptz(2026, 1, $3, 0, 0, 0) "
+            "WHERE kb_id = $1 AND note_id = $2",
+            kb_id,
+            note_id,
+            day,
+        )
+
+    await add("older", description="Said in one sentence.", day=1)
+    await add("newer", day=2)
+    await add("retired", status="archived", day=3)
+    await add("replaced", status="superseded", day=4)
+
+    notes, total = await store.list_note_index(kb_id)
+    assert total == 2
+    assert [n["id"] for n in notes] == ["newer", "older"]
+    assert notes[0]["description"].strip() == "The text of newer."
+    assert notes[1]["description"] == "Said in one sentence."
+
+    first, total = await store.list_note_index(kb_id, limit=1)
+    assert [n["id"] for n in first] == ["newer"] and total == 2
+    assert await store.list_note_index(uuid.uuid4()) == ([], 0)
