@@ -199,7 +199,7 @@ class MailGate:
             data={
                 "config": self.config,
                 "credentials": self.credentials,
-                "token": self.database("token"),
+                "actor": self.database("actor"),
                 "pause": pause,
                 "subject": subject,
             },
