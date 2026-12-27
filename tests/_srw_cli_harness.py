@@ -252,7 +252,7 @@ def _application(db, vector, forge):
     from orchestrator.routers import scheduled_jobs as scheduled_job_routes
     from orchestrator.routers import version as version_routes
     from orchestrator.security import auth, access
-    from orchestrator.routers import project_officers
+    from orchestrator.routers import project_memories, project_officers
     from orchestrator.services.personal_memory import PersonalMemoryDependencies
     from shared.commit_turns import CommitTurns
     from unittest.mock import AsyncMock
@@ -319,6 +319,9 @@ def _application(db, vector, forge):
         require_project_owner=access.require_project_owner,
         memory=PersonalMemoryDependencies(store=db, forge=forge, enabled=lambda: False),
     )
+    named_memories = project_memories.ProjectMemoriesDependencies(
+        store=db, memory=officers.memory
+    )
     # The stored experts alone: the bundled ones are files, read at a start.
     experts = expert_catalog_routes.ExpertCatalogRouteDependencies(
         catalog=ExpertCatalogService(
@@ -345,6 +348,7 @@ def _application(db, vector, forge):
     return mount_router(
         expert_catalog_routes.router,
         project_officers.router,
+        project_memories.router,
         manifest_routes.router,
         identity_routes.router,
         version_routes.router,
@@ -357,6 +361,7 @@ def _application(db, vector, forge):
             "expert_catalog_dependencies_factory": lambda: experts,
             "manifest_dependencies_factory": lambda: manifests,
             "project_officers_dependencies_factory": lambda: officers,
+            "project_memories_dependencies_factory": lambda: named_memories,
             "run_record_dependencies_factory": lambda: run_records,
             "me_legion_dependencies_factory": lambda: legion,
             "scheduled_job_route_dependencies_factory": lambda: _scheduled_jobs(db),

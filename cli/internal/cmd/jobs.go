@@ -96,6 +96,7 @@ type runFlags struct {
 	autonomy     string
 	phases       bool
 	network      string
+	memory       string
 	lane         string
 	priority     int
 	connectors   []string
@@ -125,6 +126,8 @@ func (a *App) runCommand() *cobra.Command {
 			"home-allowed (and private and LAN addresses). Without the flag the job gets\n" +
 			"the project's default, then the installation's. Anyone may choose a narrower\n" +
 			"network than the default; only an administrator may choose a wider one.\n\n" +
+			"--memory starts the job as somebody: it reads what that memory of the project\n" +
+			"holds and writes down there what it did. srw memory names PROJECT lists them.\n\n" +
 			"--at and --in plan the job instead of starting it: it starts once, at that\n" +
 			"time, and is an ordinary job from then on. --at takes a date and a clock time\n" +
 			"in --timezone, or in the time zone of your account; --in takes a delay such\n" +
@@ -158,6 +161,7 @@ func (a *App) runCommand() *cobra.Command {
 	f.StringVar(&flags.model, "model", "", "Model for this job")
 	f.StringVar(&flags.autonomy, "autonomy", "", "When the job stops for a person: "+strings.Join(autonomyLevels, ", "))
 	f.BoolVar(&flags.phases, "phases", false, "Plan the job in phases (for long work); --phases=false works on the task directly")
+	f.StringVar(&flags.memory, "memory", "", "The project's memory the job starts with, by name or id: it goes on as that one")
 	f.StringVar(&flags.network, "network", "", "Network of the job's workspace: no-internet, internet-only or home-allowed")
 	f.StringVar(&flags.lane, "lane", "", "Execution lane: pinned or stateless")
 	f.IntVar(&flags.priority, "priority", 5, "Priority, 0 to 10")
@@ -252,6 +256,9 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 	// when it refuses one, so srw keeps no list of its own.
 	if changed("network") {
 		body["network_tier"] = flags.network
+	}
+	if changed("memory") {
+		body["memory"] = flags.memory
 	}
 	switch {
 	case flags.noConnectors:
@@ -1260,6 +1267,13 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	// Left out when the server does not say (an older job, another harness).
 	if phases, known := job["phases"].(bool); known {
 		fmt.Fprintf(table, "Plans in phases:\t%s\n", map[bool]string{true: "yes", false: "no"}[phases])
+	}
+	if memory, ok := job["memory"].(map[string]any); ok {
+		name := text(memory, "name")
+		if deleted, _ := memory["deleted"].(bool); deleted {
+			name += " (deleted)"
+		}
+		fmt.Fprintf(table, "Memory:\t%s\n", name)
 	}
 	// Left out for a job from before jobs had a network of their own.
 	if tier := text(job, "network_tier"); tier != "" {
