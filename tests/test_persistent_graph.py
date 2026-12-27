@@ -3459,14 +3459,22 @@ class TestLLMTimeout:
 
 class TestToolExecutionLoop:
     @pytest.mark.asyncio
-    async def test_officer_talk_keeps_the_turn_start_file_before_its_edit(
+    async def test_a_session_as_somebody_shows_both_memories_and_only_grows(
         self, monkeypatch
     ):
-        source = "memory/officers/worker/MEMORY.md"
+        """The picked memory is tool data, the user's own notes are the
+        user's. A save, an answer and a new turn change nothing before them."""
+        source = "memory/anna/MEMORY.md"
+        rows = [
+            dict(kind="agent", name="Anna", source=source, content="- Open item"),
+            dict(kind="person", name="Personal", content="- Name: Alex (2026-11-01)"),
+        ]
         read = AsyncMock(
-            return_value=dict(granted=True, source=source, content="Original")
+            side_effect=lambda *a, **k: {
+                "memories": [dict(row, available=True) for row in rows]
+            }
         )
-        monkeypatch.setattr("agent.tools.officer_memory.read_memory_body", read)
+        monkeypatch.setattr("agent.tools.run_memory.read_memory_body", read)
         requests = []
 
         async def stream(messages, **kwargs):
@@ -3481,63 +3489,23 @@ class TestToolExecutionLoop:
             else:
                 yield AIMessage(content="Done.")
 
-        llm = MagicMock(reasoning=None, astream=stream)
-        ctx = MagicMock(officer_memory="write")
+        ctx = MagicMock(picked_memory="write", own_memory=True)
         ctx.consume_freeze_request.return_value = None
         history = [SystemMessage(content="sys"), HumanMessage(content="Save a note.")]
-        await _execute_turn(
-            llm_with_tools=llm,
-            tool_map={"memory_add": _make_tool("memory_add", "Saved.")},
-            context_manager=MagicMock(
-                ensure_within_limits=AsyncMock(side_effect=lambda m, *a, **kw: m)
-            ),
-            messages=history,
-            callbacks=_make_callbacks(),
-            llm_timeout=30,
-            auxiliary_llm=None,
-            config=_make_config(),
-            tool_context=ctx,
-        )
+        receipt = "Saved. Your notes have 2 of 200 lines.\nAdded:\n- New (2026-12-28)"
 
-        read.assert_awaited_once()
-        assert len(requests) == 2
-        assert source in requests[0][-1].content
-        assert requests[1][-3] == requests[0][-1]
-        assert requests[1][-1].tool_call_id == "save"
-        assert requests[1][-1].content == "Saved."
-        assert source not in str(history)
+        tool = _make_tool("memory_add", receipt)
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("mode", ["write", None])
-    async def test_an_officers_save_is_not_told_as_a_change_of_the_users_note(
-        self, monkeypatch, mode
-    ):
-        """The turn after a save in a talk: the user's own note is unchanged.
-        In the user's own session the same result is a save to that note, and
-        the note without the line means that somebody removed it."""
-        note = "## About the user\n- Name: Alex (2026-11-01)\n"
-        monkeypatch.setattr(
-            "agent.tools.officer_memory.read_memory_body",
-            AsyncMock(return_value=dict(granted=True, source="s", content="Inbox")),
-        )
-        monkeypatch.setattr(
-            "agent.tools.personal_memory.read_personal_memory",
-            AsyncMock(return_value=note),
-        )
-        requests = []
+        async def save(_args):
+            rows[0]["content"] += "\n- New (2026-12-28)"
+            return receipt
 
-        async def stream(messages, **kwargs):
-            requests.append(list(messages))
-            yield AIMessage(content="Done.")
-
-        ctx = MagicMock(officer_memory=mode, personal_memory_in_talk=mode is not None)
-        ctx.consume_freeze_request.return_value = None
-        history = [SystemMessage(content="sys"), HumanMessage(content="Hello.")]
+        tool.ainvoke = AsyncMock(side_effect=save)
 
         async def turn():
             await _execute_turn(
                 llm_with_tools=MagicMock(reasoning=None, astream=stream),
-                tool_map={"memory_add": _make_tool("memory_add", "Saved.")},
+                tool_map={"memory_add": tool},
                 context_manager=MagicMock(
                     ensure_within_limits=AsyncMock(side_effect=lambda m, *a, **kw: m)
                 ),
@@ -3550,21 +3518,24 @@ class TestToolExecutionLoop:
             )
 
         await turn()
-        assert "Name: Alex" in str(requests[0])
-        history += [
-            AIMessage(
-                content="",
-                tool_calls=[dict(name="memory_add", args={"text": "x"}, id="save")],
-            ),
-            ToolMessage(
-                content="Saved. Your notes have 2 of 200 lines.\nAdded:\n- Inbox done (2026-12-27)",
-                tool_call_id="save",
-            ),
-            HumanMessage(content="And now?"),
-        ]
+        assert read.await_count == 2, "once per turn, and again after a save"
+        history.append(HumanMessage(content="And now?"))
         await turn()
-        told = "Your notes about this user changed" in str(requests[-1])
-        assert told is (mode is None)
+
+        assert len(requests) == 3
+        for earlier, later in zip(requests, requests[1:]):
+            assert [(type(m), m.content) for m in later[: len(earlier)]] == [
+                (type(m), m.content) for m in earlier
+            ]
+        last = requests[-1]
+        shown = [m for m in last if source in str(m.content)]
+        assert len(shown) == 1 and isinstance(shown[0], ToolMessage)
+        assert "Open item" in shown[0].content
+        own = [m for m in last if "Name: Alex" in str(m.content)]
+        assert len(own) == 1 and isinstance(own[0], HumanMessage)
+        # What was saved to Anna is no change of the user's notes, or of hers.
+        assert "Your notes about this user changed" not in str(last)
+        assert "changed since you last saw it" not in str(last)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("answers", [True, False])
@@ -3575,8 +3546,14 @@ class TestToolExecutionLoop:
         then. When it cannot be read again, nothing is said about it."""
         note = "## About the user\n- Name: Alex (2026-11-01)\n"
         saved = "- Wants metric units (2026-12-28)"
-        read = AsyncMock(side_effect=[note, f"{note}{saved}\n" if answers else None])
-        monkeypatch.setattr("agent.tools.personal_memory.read_personal_memory", read)
+
+        def answer(content):
+            row = dict(kind="person", available=True, content=content)
+            return {"memories": [row]}
+
+        later = answer(f"{note}{saved}\n") if answers else None
+        read = AsyncMock(side_effect=[answer(note), later])
+        monkeypatch.setattr("agent.tools.run_memory.read_memory_body", read)
         requests = []
 
         async def stream(messages, **kwargs):
@@ -3589,7 +3566,7 @@ class TestToolExecutionLoop:
             else:
                 yield AIMessage(content="Done.")
 
-        ctx = MagicMock(officer_memory=None, personal_memory_in_talk=False)
+        ctx = MagicMock(picked_memory=None)
         ctx.consume_freeze_request.return_value = None
         receipt = f"Saved. Your notes have 2 of 200 lines.\nAdded:\n{saved}"
         await _execute_turn(

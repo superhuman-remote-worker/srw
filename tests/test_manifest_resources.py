@@ -133,7 +133,8 @@ async def database(pg_url, monkeypatch):
             context jsonb);
         CREATE TABLE threads(id uuid PRIMARY KEY, status text DEFAULT 'created');
         CREATE TABLE datasources(id uuid PRIMARY KEY, type text,
-            config jsonb DEFAULT '{}', managed_key text, policy_revision integer DEFAULT 1);
+            config jsonb DEFAULT '{}', managed_key text, policy_revision integer DEFAULT 1,
+            auto_attach boolean NOT NULL DEFAULT true);
         CREATE TABLE project_datasources(project_id uuid, datasource_id uuid,
             read_only boolean, description text, PRIMARY KEY(project_id, datasource_id));
     """)

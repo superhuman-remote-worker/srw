@@ -2603,6 +2603,92 @@
         "job"
       ],
       "user_creatable": false
+    },
+    {
+      "name": "srw.memory/v1",
+      "title": "Memory",
+      "legacy_type": "project_memory",
+      "serves_stored_type": true,
+      "protocol_version": "1.0",
+      "plane": "harness",
+      "form_planes": {},
+      "delivery_forms": [
+        "memory"
+      ],
+      "supported_backends": [
+        "none",
+        "sandbox",
+        "virtual",
+        "vm"
+      ],
+      "workspace_requirements": "None: SRW reads and writes the memory itself.",
+      "tool_category": null,
+      "operations": [],
+      "access_levels": [
+        {
+          "id": "ReadOnly",
+          "rank": 0,
+          "tools": [],
+          "enforced_by": "SRW decides at every save: a viewer's session and an officer's wake check are refused.",
+          "advisory": false
+        },
+        {
+          "id": "ReadWrite",
+          "rank": 1,
+          "tools": [],
+          "enforced_by": "SRW writes the picked memory for a session or job of an owner or editor of the project, one commit per save.",
+          "advisory": false
+        }
+      ],
+      "default_access": "ReadWrite",
+      "forced_read_only": false,
+      "holds_upstream_credentials": false,
+      "credential_slots": [],
+      "config_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "project_id"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "readOnly": true
+          }
+        }
+      },
+      "legacy_connection_url": "forbidden",
+      "live": false,
+      "egress": {
+        "declared": {
+          "rules": [],
+          "needs_dns": null
+        },
+        "enforced": {
+          "status": "not_applicable",
+          "reason": "runs_in_srw_process"
+        },
+        "installation": {
+          "status": "not_applicable",
+          "reason": "runs_in_srw_process"
+        }
+      },
+      "publishable": false,
+      "live_attach": false,
+      "live_detach": "next_attach",
+      "delete_while_attached": true,
+      "max_per_execution": null,
+      "needs_knowledge_profile": false,
+      "deployment_gate": null,
+      "service": null,
+      "trust": {
+        "tier": "builtin",
+        "trusted": true,
+        "image": null,
+        "claims_declared_by_author": false
+      },
+      "user_creatable": false
     }
   ]
 }

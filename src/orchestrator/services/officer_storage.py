@@ -1,4 +1,4 @@
-"""Managed officer vaults and removal of retired workers' files.
+"""Managed officer vaults, and removal of the files of deleted memories.
 
 The project transaction only records work. Git runs after commit, with a
 leader retrying missed or unconfirmed work. Never use an officer name or a
@@ -14,12 +14,8 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from orchestrator.database.repositories import officer_memory as tasks
-from orchestrator.services import default_project_knowledge, kb_reindex
-from orchestrator.services.personal_memory import (
-    CALL_TIMEOUT,
-    OfficerSubject,
-    commit_message,
-)
+from orchestrator.services import default_project_knowledge, kb_reindex, memories
+from orchestrator.services.memories import CALL_TIMEOUT, commit_message
 from orchestrator.services.project_provisioning import ProjectProvisioningDependencies
 
 logger = logging.getLogger(__name__)
@@ -113,7 +109,8 @@ async def _remove(deps, task):
         return False
     if not deps.forge.is_initialized and not await deps.forge.ensure_initialized():
         return False
-    path = OfficerSubject(str(task["id"]), project_id, "", False).path
+    # Only officers removed before memories had rows of their own come here.
+    path = f"memory/officers/{task['id']}/MEMORY.md"
     name = ref.name or ref.repo
     state = await deps.forge.read_text_file(
         name, path, ref=task["branch"], timeout=CALL_TIMEOUT
@@ -166,6 +163,11 @@ async def officer_storage_loop(
 ):
     while not stop.is_set():
         await drain(dependencies)
+        await memories.clear_deleted_files(
+            memories.MemoryDependencies(
+                store=dependencies.store, forge=dependencies.forge
+            )
+        )
         try:
             await asyncio.wait_for(stop.wait(), timeout=30)
         except TimeoutError:

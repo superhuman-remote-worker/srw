@@ -1143,8 +1143,10 @@ defaults and the check inherits the worker's selection.
 
 An officer edit in the [API](../../docs/api.md#project-officers) publishes
 a new Project revision. Export the current Project before editing it.
-Removing a name from the applied mapping removes both automations and
-queues removal of the shared memory file. The job and Git histories stay.
+Removing a name from the applied mapping removes both automations. The
+officer's memory, the jobs and the Git history stay. `memory` on an officer
+names one of the project's memories; left out, a new officer gets one with its
+own name. A Job takes a memory as `spec.execution.memory`.
 A new project receives a managed knowledge repository for the file.
 The example selects no connectors, so the worker can use officer memory
 but cannot read a charter through the knowledge tools.

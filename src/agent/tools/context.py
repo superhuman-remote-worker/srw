@@ -334,8 +334,12 @@ class ToolContext:
     knowledge_bindings: List["KnowledgeBinding"] = field(
         default_factory=list
     )  # Native + selected external OKF KB scopes
-    officer_memory: Optional[str] = None  # server-selected read or write access
-    personal_memory_in_talk: bool = False
+    # The memory this session or job was started with: "write", "read" or
+    # "unavailable"; None without one. The server decides, on every call.
+    picked_memory: Optional[str] = None
+    # The session also sees its user's own notes.
+    own_memory: bool = False
+    memory_was_read: bool = False
     runtime_actor: Optional[Any] = (
         None  # Hidden server-derived RuntimeActorContext; never a tool argument
     )

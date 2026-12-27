@@ -14855,6 +14855,7 @@ CREATE TABLE public.threads (
     pinned_idle_terminal_intent_at timestamp with time zone,
     runtime_retirement_actuator_request jsonb,
     network_tier text,
+    memory_id uuid,
     CONSTRAINT threads_conversation_revision_nonnegative CHECK ((conversation_revision >= 0)),
     CONSTRAINT threads_kind_check CHECK ((kind = ANY (ARRAY['session'::text, 'subagent'::text]))),
     CONSTRAINT threads_parent_shape_check CHECK ((((kind = 'session'::text) AND (parent_job_id IS NULL) AND (parent_thread_id IS NULL)) OR ((kind = 'subagent'::text) AND (num_nonnulls(parent_job_id, parent_thread_id) = 1)))),
@@ -15076,6 +15077,13 @@ COMMENT ON COLUMN public.threads.runtime_retirement_actuator_request IS 'Exact a
 --
 
 COMMENT ON COLUMN public.threads.network_tier IS 'Network of the session''s workspace (no-internet, internet-only or home-allowed): the value admission resolved for the session, written once in the INSERT that creates it. NULL only for sessions admitted before this column existed; those follow the project''s network and then the installation''s default.';
+
+
+--
+-- Name: COLUMN threads.memory_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.threads.memory_id IS 'The memory (agent_memories.id) this session was started with. NULL: none picked.';
 
 
 --
@@ -28265,6 +28273,94 @@ $$;
 
 
 --
+-- Name: agent_memories; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.agent_memories (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    project_id uuid NOT NULL,
+    user_id uuid,
+    name text NOT NULL,
+    path text NOT NULL,
+    content text DEFAULT ''::text NOT NULL,
+    blob_sha text,
+    commit_sha text,
+    repository_id uuid,
+    branch text,
+    last_writer text,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    deleted_at timestamp with time zone,
+    clear_file_at timestamp with time zone,
+    CONSTRAINT agent_memories_name_check CHECK (((name <> ''::text) AND (length(name) <= 100)))
+);
+
+
+--
+-- Name: TABLE agent_memories; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.agent_memories IS 'Named memories: the identity of an agent, and the mirror of its file in the project''s knowledge repository (git is the source of truth). See features/memory_connector.md §4.1.';
+
+
+--
+-- Name: COLUMN agent_memories.user_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.agent_memories.user_id IS 'Set: this is that person''s own memory. It goes along into their own sessions in every project, and nobody else may read it.';
+
+
+--
+-- Name: COLUMN agent_memories.path; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.agent_memories.path IS 'The file in the repository. Files never move: the forge lists a file''s history by its path.';
+
+
+--
+-- Name: COLUMN agent_memories.blob_sha; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.agent_memories.blob_sha IS 'Git blob id of the file this content came from; every mirror write is conditional on it.';
+
+
+--
+-- Name: COLUMN agent_memories.commit_sha; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.agent_memories.commit_sha IS 'Commit that last changed the file, as of this content. Recovery asks the forge whether it still exists.';
+
+
+--
+-- Name: COLUMN agent_memories.repository_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.agent_memories.repository_id IS 'project_repositories.id the content was written to or read from.';
+
+
+--
+-- Name: COLUMN agent_memories.last_writer; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.agent_memories.last_writer IS 'agent, review, user or system: who caused the last change.';
+
+
+--
+-- Name: COLUMN agent_memories.deleted_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.agent_memories.deleted_at IS 'The memory is gone; the row keeps its name for the work that had it.';
+
+
+--
+-- Name: COLUMN agent_memories.clear_file_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.agent_memories.clear_file_at IS 'When to try next to remove the file of a deleted memory; NULL once it is gone.';
+
+
+--
 -- Name: agent_metering_binding_events; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -28500,6 +28596,7 @@ CREATE TABLE public.automations (
     officer_role text,
     officer_settings jsonb DEFAULT '{}'::jsonb NOT NULL,
     officer_state jsonb DEFAULT '{}'::jsonb NOT NULL,
+    memory_id uuid,
     CONSTRAINT automations_expert_source_check CHECK (((expert_id IS NULL) OR (expert = 'worker_base'::text))),
     CONSTRAINT automations_job_shape_object CHECK ((jsonb_typeof(job_shape) = 'object'::text)),
     CONSTRAINT automations_officer_has_project CHECK (((officer IS NULL) OR (project_id IS NOT NULL))),
@@ -28599,6 +28696,13 @@ COMMENT ON COLUMN public.automations.officer_settings IS 'The officer''s own set
 --
 
 COMMENT ON COLUMN public.automations.officer_state IS 'What the officer loop keeps: on the wake row the last wake job it read, on the worker row a trigger from outside that waits for the running job to end.';
+
+
+--
+-- Name: COLUMN automations.memory_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.automations.memory_id IS 'The memory (agent_memories.id) the jobs of this automation have. Both halves of an officer name the same one.';
 
 
 --
@@ -30606,6 +30710,7 @@ CREATE TABLE public.jobs (
     automation_id uuid,
     officer_role text,
     creator_job_id uuid,
+    memory_id uuid,
     CONSTRAINT jobs_diff_status_check CHECK (((diff_status IS NULL) OR (diff_status = ANY (ARRAY['pending'::text, 'accepted'::text, 'rejected'::text])))),
     CONSTRAINT jobs_runner_kind_check CHECK ((runner_kind = ANY (ARRAY['user'::text, 'lifecycle'::text, 'service'::text]))),
     CONSTRAINT jobs_wake_delivery_claim_attempt_check CHECK (((wake_delivery_claim_attempt IS NULL) OR (wake_delivery_claim_attempt >= 0))),
@@ -30752,6 +30857,13 @@ COMMENT ON COLUMN public.jobs.officer_role IS 'Set when the firing automation is
 --
 
 COMMENT ON COLUMN public.jobs.creator_job_id IS 'Independent root work started by this job. Never a subjob or cancellation edge.';
+
+
+--
+-- Name: COLUMN jobs.memory_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.jobs.memory_id IS 'The memory (agent_memories.id) this job was started with. NULL: a nameless worker.';
 
 
 --
@@ -36344,7 +36456,8 @@ CREATE TABLE public.users (
     approved_at timestamp with time zone,
     approved_by uuid,
     preferred_username text,
-    cloud_identity jsonb DEFAULT '{}'::jsonb NOT NULL
+    cloud_identity jsonb DEFAULT '{}'::jsonb NOT NULL,
+    personal_memory_paused boolean DEFAULT false NOT NULL
 );
 
 
@@ -36367,6 +36480,13 @@ COMMENT ON COLUMN public.users.approved_by IS 'Admin who approved this user. NUL
 --
 
 COMMENT ON COLUMN public.users.cloud_identity IS 'Per-backend cloud identity cache: {"<backend_id>": {"user_id", "home_browser_url", "resolved_at"}}. Positive results only; maintained by services/cloud/identity.py.';
+
+
+--
+-- Name: COLUMN users.personal_memory_paused; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.users.personal_memory_paused IS 'The person''s own switch: none of their sessions sees their memory or searches their earlier sessions.';
 
 
 --
@@ -37320,6 +37440,30 @@ ALTER TABLE ONLY public.thread_messages ALTER COLUMN seq SET DEFAULT nextval('pu
 --
 
 ALTER TABLE ONLY public.workspace_intervals ALTER COLUMN id SET DEFAULT nextval('public.workspace_intervals_id_seq'::regclass);
+
+
+--
+-- Name: agent_memories agent_memories_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memories
+    ADD CONSTRAINT agent_memories_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: agent_memories agent_memories_project_id_path_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memories
+    ADD CONSTRAINT agent_memories_project_id_path_key UNIQUE (project_id, path);
+
+
+--
+-- Name: agent_memories agent_memories_user_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memories
+    ADD CONSTRAINT agent_memories_user_id_key UNIQUE (user_id);
 
 
 --
@@ -40896,6 +41040,13 @@ CREATE INDEX compute_shadow_observations_retention_idx ON public.compute_shadow_
 
 
 --
+-- Name: idx_agent_memories_clear_file; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_agent_memories_clear_file ON public.agent_memories USING btree (clear_file_at) WHERE (clear_file_at IS NOT NULL);
+
+
+--
 -- Name: idx_agents_current_job; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -42894,6 +43045,13 @@ CREATE UNIQUE INDEX thread_submissions_one_handoff ON public.thread_submissions 
 --
 
 CREATE INDEX thread_submissions_waiting ON public.thread_submissions USING btree (thread_id, ordinal) WHERE (state = ANY (ARRAY['waiting'::text, 'held'::text, 'preparing'::text, 'dispatching'::text, 'starting'::text]));
+
+
+--
+-- Name: uq_agent_memories_name; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_agent_memories_name ON public.agent_memories USING btree (project_id, lower(name)) WHERE ((deleted_at IS NULL) AND (user_id IS NULL));
 
 
 --
@@ -45869,6 +46027,30 @@ CREATE TRIGGER zzz_thread_agent_warm_binding_create_exclusion BEFORE INSERT ON p
 --
 
 CREATE TRIGGER zzz_threads_pinned_warm_binding_authority BEFORE UPDATE ON public.threads FOR EACH ROW EXECUTE FUNCTION public.enforce_pinned_warm_binding_publication();
+
+
+--
+-- Name: agent_memories agent_memories_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memories
+    ADD CONSTRAINT agent_memories_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: agent_memories agent_memories_project_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memories
+    ADD CONSTRAINT agent_memories_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
+-- Name: agent_memories agent_memories_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memories
+    ADD CONSTRAINT agent_memories_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --

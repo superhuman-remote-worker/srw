@@ -46,6 +46,7 @@ from shared.session_subagent_authority import (
 from shared.session_subagent_batch import session_subagent_batch_delivery_id
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
 from shared.task_status import could_not_do_reason
+from shared.personal_memory import ENTRIES_CAPABILITY
 from shared.workspace_upgrade import WORKSPACE_UPGRADE_SEED_CAPABILITY
 from shared import run_record_executor_identity
 from shared.worker_errors import WORKSPACE_UNAVAILABLE
@@ -2286,7 +2287,8 @@ class OrchestratorClient:
             # This executor can make a stateless workspace upgrade's copy;
             # without it, a Session that owes one answers 425.
             "capabilities": WORKSPACE_UPGRADE_SEED_CAPABILITY
-            + ",mcp_tool_selection_v1",
+            + ",mcp_tool_selection_v1,"
+            + ENTRIES_CAPABILITY,
         }
         # Which build this executor is, for the run record. An orchestrator
         # that predates the parameter ignores it.

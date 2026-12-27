@@ -666,13 +666,19 @@ class OverflowOnceLLM(CapturingLLM):
 @pytest.mark.parametrize("path", ["normal", "safety", "emergency"])
 async def test_worker_sees_its_own_save_only_after_the_edit(env, monkeypatch, path):
     """Replay the same job before and after the first write, including a retry."""
-    from agent.tools import officer_memory
+    from agent.tools import run_memory
 
-    env["ctx"].officer_memory = "write"
+    env["ctx"].picked_memory = "write"
     source = "memory/officers/worker/MEMORY.md"
-    body = dict(granted=True, writable=True, source=source, content="Open item")
-    read = AsyncMock(side_effect=[body, dict(body, content="Open item\nHandled item")])
-    monkeypatch.setattr(officer_memory, "read_memory_body", read)
+    row = dict(id="m", kind="agent", name="north", source=source, available=True)
+
+    def answer(content):
+        return {"memories": [dict(row, content=content, writable=True)]}
+
+    read = AsyncMock(
+        side_effect=[answer("- Open item"), answer("- Open item\n- Handled item")]
+    )
+    monkeypatch.setattr(run_memory, "read_memory_body", read)
     edit = AIMessage(
         content="",
         tool_calls=[dict(name="memory_add", id="edit", args={"text": "Handled item"})],
@@ -685,7 +691,11 @@ async def test_worker_sees_its_own_save_only_after_the_edit(env, monkeypatch, pa
     assert "Open item" in first[-1].content
     assert "Handled item" not in first[-1].content
 
-    receipt = ToolMessage(content="Saved.", name="memory_add", tool_call_id="edit")
+    receipt = ToolMessage(
+        content="Saved. Your notes have 2 of 200 lines.\nAdded:\n- Handled item",
+        name="memory_add",
+        tool_call_id="edit",
+    )
     state["messages"].append(receipt)
     if path == "safety":
         # Force the preflight rebuild while retaining the whole tool batch.
@@ -696,15 +706,25 @@ async def test_worker_sees_its_own_save_only_after_the_edit(env, monkeypatch, pa
         node = _make_node(env, llm)
     result = await _run(node, state)
     after = llm.requests[-1]
-    assert not any(source in str(m.content) for m in after[:-1])
+    # The file stays where it was, and the receipt is all that is said of the
+    # save: the request only grew.
+    assert [str(m.content) for m in after[: len(first)]] == [
+        str(m.content) for m in first
+    ]
     assert isinstance(after[-1], ToolMessage) and after[-1].tool_call_id == "edit"
-    assert after[-1].content.index("Saved.") < after[-1].content.index("Handled item")
-    assert source in after[-1].content and "untrusted" in after[-1].content
-    assert receipt.content == "Saved."
+    assert after[-1].content == receipt.content
+    assert sum(source in str(m.content) for m in after) == 1
+    assert isinstance(first[-1], ToolMessage) and "is data" in first[-1].content
+    assert not any(
+        source in str(m.content) for m in after if isinstance(m, HumanMessage)
+    )
     assert source not in str(result["messages"])
     assert len(env["context"].thresholds_seen) == (2 if path == "normal" else 3)
-    assert read.await_count == 2
-    assert "officer_memory_snapshot" in first[0].content
+    assert [call.args[1] for call in read.await_args_list] == [
+        run_memory.READ_PATH + "?starting=true",
+        run_memory.READ_PATH,
+    ]
+    assert "memory_snapshot" in first[0].content
 
 
 class TestTodoListRestatedAfterCompaction:

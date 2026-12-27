@@ -26,6 +26,7 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 
+from orchestrator.database.repositories.agent_memories import insert_memory
 from orchestrator.database.migrate import run_migrations
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.database.repositories import officers as store
@@ -155,6 +156,21 @@ async def _officer(
                 automation_id,
                 name,
                 role,
+            )
+        # As a set-up does: a memory of its own, with its name.
+        memory = await insert_memory(
+            conn,
+            str(uuid4()),
+            project_id=home.project,
+            name=name,
+            path=f"memory/{uuid4()}/MEMORY.md",
+            created_by=home.owner,
+        )
+        if memory is not None:
+            await conn.execute(
+                "UPDATE automations SET memory_id = $1 WHERE id = ANY($2::uuid[])",
+                UUID(memory["id"]),
+                [UUID(str(automation_id)) for automation_id, _role in rows],
             )
     return SimpleNamespace(
         wake=str(wake["id"]), worker=str(worker["id"]) if worker else None
@@ -1433,8 +1449,15 @@ class TestAnAutomationsOwnConnectors:
         assert await officer_loop.officer_pass(db) == 1
 
         (work,) = await _jobs(db, officer.worker)
-        assert await self._attached(db, {"id": UUID(check)}) == {mailbox}
-        assert await self._attached(db, work) == {mailbox}
+        # The officer has a memory, which brings the project's connector for it.
+        memory = await db.get_datasource_by_managed_key(
+            f"project-memory:{home.project}"
+        )
+        assert await self._attached(db, {"id": UUID(check)}) == {
+            mailbox,
+            str(memory["id"]),
+        }
+        assert await self._attached(db, work) == {mailbox, str(memory["id"])}
 
 
 async def _jobs_of_project(db, project_id: str) -> int:

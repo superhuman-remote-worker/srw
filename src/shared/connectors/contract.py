@@ -50,6 +50,9 @@ DeliveryForm = Literal[
     # features/cloud_folders_on_virtual_sessions.md): the workspace
     # configuration is the delivery, never a connector entry.
     "cloud_remote",
+    # The memory a session or job was started with: SRW reads and writes it
+    # for the agent (services.run_memories), never a connector entry.
+    "memory",
 ]
 CredentialKind = Literal[
     "secret_string", "file", "ssh_private_key", "oauth2", "kubeconfig"

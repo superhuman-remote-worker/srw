@@ -410,6 +410,8 @@ async def test_migration_backfills_live_identity_without_inventing_old_settlemen
             ):
                 (previous / path.name).write_bytes(path.read_bytes())
         await run_migrations(pool, previous)
+        # Today's create_thread names it; 0641 adds it only when it is missing.
+        await pool.execute("ALTER TABLE threads ADD COLUMN memory_id uuid")
         store = PostgresDB(connection_string=dsn, min_connections=1, max_connections=4)
         await store.connect()
         current, original, retirement = await _ready_to_delete(

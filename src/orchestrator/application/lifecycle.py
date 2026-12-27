@@ -51,6 +51,7 @@ from orchestrator.services import (
     officer_paging as officer_paging_service,
     orchestrator_identity,
     persistent_provisioner as persistent_provisioner_module,
+    memory_connectors,
     project_cloud_connectors,
     readiness as readiness_service,
     session_wake,
@@ -421,6 +422,15 @@ async def establish_main_cloud_authority(
             "at the next start",
             exc_info=True,
         )
+    # Every project has its memory connector. Idempotent on every replica;
+    # one that is missing is made when a memory is picked.
+    try:
+        await memory_connectors.backfill_memory_connectors(resources.postgres_db)
+    except Exception:
+        logger.error(
+            "Memory connectors backfill failed; it retries at the next start",
+            exc_info=True,
+        )
     # Every approved user has their own session outbox (main cloud slice
     # 6.1), idempotently on every replica (the key is unique).
     try:
@@ -514,6 +524,14 @@ async def bind_services(resources: ApplicationResources) -> None:
         logger.error(
             "Protected session folders backfill failed; it retries at the next start",
             exc_info=True,
+        )
+    # What an orchestrator of the version before still saved to the two old
+    # memory tables while this one was starting. Goes with those tables.
+    try:
+        await resources.postgres_db.copy_older_memory_rows()
+    except Exception:
+        logger.error(
+            "Older memory rows not copied; tried again at the next start", exc_info=True
         )
     try:
         _legacy_overlay = await resources.postgres_db.get_system_setting("main_cloud")

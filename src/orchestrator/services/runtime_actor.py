@@ -463,9 +463,10 @@ async def mint_runtime_actor(
                 refresh_expires_at,
             )
             if job_id and actor.caller_kind == "worker":
-                # One current grant per worker delivery. Only the server-written
-                # automation role can additionally grant officer memory.
-                role = await conn.fetchval(
+                # One current grant per worker delivery. Whether the job has a
+                # memory, and may write it, stands in its row; the agent only
+                # learns which tools to load.
+                actor.officer_memory = await conn.fetchval(
                     """WITH bound AS (
                         INSERT INTO officer_job_grants(job_id, grant_id, lease_token)
                         SELECT id, $2, $5::bigint FROM jobs
@@ -479,16 +480,15 @@ async def mint_runtime_actor(
                         WHERE officer_job_grants.lease_token IS NULL
                            OR EXCLUDED.lease_token >= officer_job_grants.lease_token
                         RETURNING job_id
-                    ) SELECT officer_role FROM jobs JOIN bound ON jobs.id = bound.job_id
-                      WHERE automation_id IS NOT NULL AND officer_role IN ('wake','worker')""",
+                    ) SELECT CASE WHEN officer_role = 'wake' THEN 'read' ELSE 'write' END
+                        FROM jobs JOIN bound ON jobs.id = bound.job_id
+                       WHERE memory_id IS NOT NULL""",
                     job_id,
                     row["id"],
                     actor.project_id,
                     actor.user_id,
                     job_lease_token,
                 )
-                if role:
-                    actor.officer_memory = "write" if role == "worker" else "read"
             access_token, access_expires_at = await _insert_access_token(
                 conn, row["id"], now=now
             )
@@ -994,20 +994,21 @@ async def job_creator_grant(db: Any, request: Any) -> str:
         raise _http_denial(error, action="create_job") from error
 
 
-async def authorize_officer_memory(
+async def authorize_run_memory(
     db: Any, request: Any, *, action: str
 ) -> RuntimeActorContext:
-    """Authenticate before looking up the job or trusted talk seed in the store."""
+    """The session or job behind a call about its memories. Authenticates
+    only; ``services.run_memories`` says what the run may use."""
     try:
         token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
         actor = await _actor_for_access(db, token)
         if (
             actor.caller_kind not in {"human", "worker"}
-            or not actor.project_id
             or not actor.user_id
+            or not (actor.project_id or actor.thread_id)
         ):
             raise RuntimeActorCredentialError(
-                "project_role_denied", "Officer memory is unavailable.", actor=actor
+                "project_role_denied", "Memory is unavailable.", actor=actor
             )
         await _current_actor(db, actor)
         return actor

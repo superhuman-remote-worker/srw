@@ -31,10 +31,12 @@ any layer can import it without a cycle.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
 import re
+import sys
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from langchain_core.messages import (
@@ -61,6 +63,8 @@ from shared.runtime.core.message_markers import (
     is_compaction_summary,
 )
 
+from shared.personal_memory import SNAPSHOT_TOOL
+
 logger = logging.getLogger(__name__)
 
 # --- Schema v1 (spec §A.3) ---------------------------------------------------
@@ -83,6 +87,9 @@ INJECTION_KINDS = (
     # The session's notes about its user (features/personal_memory.md §4.4):
     # a snapshot of the note once, then the lines added and removed.
     "personal_memory",
+    # The memory this session or job was started with
+    # (features/memory_connector.md §4.5): the same, as tool data.
+    "agent_memory",
     # What the attached knowledge bases hold, one line per note
     # (agent.core.knowledge_index): the list once, then the lines that changed.
     "knowledge_index",
@@ -107,6 +114,14 @@ KNOWLEDGE_INDEX_DIFF_SECTION = "knowledge_index_diff"
 # Personal memory: one kind, two presence sections (the snapshot, the diffs).
 PERSONAL_MEMORY_KIND = "personal_memory"
 PERSONAL_MEMORY_DIFF_SECTION = "personal_memory_diff"
+# An agent's memory: the same two, and that it cannot be read or is gone.
+AGENT_MEMORY_KIND = "agent_memory"
+AGENT_MEMORY_DIFF_SECTION = "agent_memory_diff"
+AGENT_MEMORY_STATE_SECTION = "agent_memory_state"
+# Kinds that hold text the user did not write and would not vouch for. They
+# never go into the user's message: each entry is sent as the result of a tool
+# call SRW makes up, at its own place in the history.
+TOOL_DATA_KINDS = {AGENT_MEMORY_KIND: SNAPSHOT_TOOL}
 
 # --- Text helpers (spec §A.3-§A.5) --------------------------------------------
 
@@ -412,6 +427,43 @@ def _fold_into(carrier: BaseMessage, entries: List[BaseMessage]) -> BaseMessage:
     return carrier.model_copy(update={"content": folded, "additional_kwargs": kwargs})
 
 
+def _made_up_call_kwargs(call_id: str) -> Dict[str, Any]:
+    """Gemini wants a signature on the calls of the current turn. Its client
+    puts a placeholder on a call that has none and leaves it out one turn
+    later, so the request would change behind the user's next message. The
+    same placeholder, put on by us, stays. Other clients ignore the key."""
+    client = sys.modules.get("langchain_google_genai.chat_models")
+    signature = getattr(client, "DUMMY_THOUGHT_SIGNATURE", None)
+    if not isinstance(signature, bytes):
+        return {}
+    text = base64.b64encode(signature).decode("ascii")
+    return {"__gemini_function_call_thought_signatures__": {call_id: text}}
+
+
+def _tool_data(entry: BaseMessage, made: Dict[str, int]) -> List[BaseMessage]:
+    """The entry as a call and its result. The call's id depends on the entry
+    and the entries before it alone, so a later request repeats it."""
+    kind = str(entry_kind(entry))
+    name = TOOL_DATA_KINDS[kind]
+    body = entry_body(entry)
+    key = digest(body)
+    made[key] = made.get(key, 0) + 1
+    call_id = f"call_{digest(f'{kind}:{key}:{made[key]}')}"
+    return [
+        AIMessage(
+            content="",
+            tool_calls=[{"id": call_id, "name": name, "args": {}}],
+            additional_kwargs=_made_up_call_kwargs(call_id),
+        ),
+        ToolMessage(
+            content=body,
+            name=name,
+            tool_call_id=call_id,
+            additional_kwargs={FOLDED_KEY: [kind]},
+        ),
+    ]
+
+
 def fold_context_entries(messages: Sequence[BaseMessage]) -> List[BaseMessage]:
     """The request view of ``messages``: every entry folded into its carrier.
 
@@ -425,7 +477,10 @@ def fold_context_entries(messages: Sequence[BaseMessage]) -> List[BaseMessage]:
     - after an AIMessage with tool calls the entry is dropped with a
       warning: nothing may sit between a call and its results;
     - with no carrier, after a SystemMessage or after a text-only AIMessage
-      the entry becomes a standalone HumanMessage at its own position.
+      the entry becomes a standalone HumanMessage at its own position;
+    - an entry of a :data:`TOOL_DATA_KINDS` kind is never folded: it becomes
+      a call and its result right after its carrier (after the whole batch,
+      for a tool result).
 
     A carrier with entries is emitted as a copy with the entry texts
     appended (``ENTRY_SEPARATOR`` for string content, one text part each
@@ -436,39 +491,53 @@ def fold_context_entries(messages: Sequence[BaseMessage]) -> List[BaseMessage]:
 
     tails = _tool_batch_tails(messages)
     attached: Dict[int, List[BaseMessage]] = {}
-    standalone: Dict[int, BaseMessage] = {}
+    following: Dict[int, List[BaseMessage]] = {}
+    standalone: Dict[int, List[BaseMessage]] = {}
     carrier: Optional[int] = None
+    made: Dict[str, int] = {}
     for index, msg in enumerate(messages):
         if not is_context_entry(msg):
             carrier = index
             continue
         target = messages[carrier] if carrier is not None else None
-        if isinstance(target, HumanMessage):
+        open_call = isinstance(target, AIMessage) and getattr(
+            target, "tool_calls", None
+        )
+        if entry_kind(msg) in TOOL_DATA_KINDS and not open_call:
+            pair = _tool_data(msg, made)
+            if isinstance(target, ToolMessage):
+                following.setdefault(tails.get(carrier, carrier), []).extend(pair)
+            else:
+                standalone[index] = pair
+        elif isinstance(target, HumanMessage):
             attached.setdefault(carrier, []).append(msg)
         elif isinstance(target, ToolMessage):
             attached.setdefault(tails.get(carrier, carrier), []).append(msg)
-        elif isinstance(target, AIMessage) and getattr(target, "tool_calls", None):
+        elif open_call:
             logger.warning(
                 "Dropping a %s context entry: it follows an assistant tool "
                 "call, and nothing may sit between a call and its results",
                 entry_kind(msg),
             )
         else:
-            standalone[index] = HumanMessage(
-                content=msg.content,
-                additional_kwargs={FOLDED_KEY: [entry_kind(msg)]},
-            )
+            standalone[index] = [
+                HumanMessage(
+                    content=msg.content,
+                    additional_kwargs={FOLDED_KEY: [entry_kind(msg)]},
+                )
+            ]
 
     out: List[BaseMessage] = []
     for index, msg in enumerate(messages):
         if index in standalone:
-            out.append(standalone[index])
+            out.extend(standalone[index])
         elif is_context_entry(msg):
             continue
         elif index in attached:
             out.append(_fold_into(msg, attached[index]))
         else:
             out.append(msg)
+        out.extend(following.get(index, ()))
     return out
 
 
@@ -482,6 +551,9 @@ def has_folded_carrier(messages: Sequence[Any]) -> bool:
 
 
 __all__ = [
+    "AGENT_MEMORY_DIFF_SECTION",
+    "AGENT_MEMORY_KIND",
+    "AGENT_MEMORY_STATE_SECTION",
     "ENTRY_SEPARATOR",
     "FOLDED_KEY",
     "INJECTION_KINDS",
@@ -494,6 +566,7 @@ __all__ = [
     "PERSIST_ROLE_CONTEXT",
     "SCHEMA_VERSION",
     "SRW_INJECTION_KEY",
+    "TOOL_DATA_KINDS",
     "UPDATED_ITEM_MARKER",
     "context_entry_from_row",
     "digest",

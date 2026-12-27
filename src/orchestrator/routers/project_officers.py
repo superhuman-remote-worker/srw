@@ -19,13 +19,21 @@ officer session) are a different surface and are removed with it.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from pydantic import BaseModel
 
-from orchestrator.services import officer_setup, officer_memory, personal_memory
+import shared.personal_memory as lines
+from orchestrator.services import (
+    memories,
+    officer_memory,
+    officer_setup,
+    personal_memory,
+    project_memories,
+    run_memories,
+)
 from orchestrator.services.officer_setup import OfficerSpec
 from orchestrator.services.project_provisioning import ProjectProvisioningDependencies
 
@@ -165,15 +173,23 @@ async def delete_project_officer(
     name: str,
     request: Request,
     *,
+    memory: Literal["keep", "delete"] = "keep",
     dependencies: ProjectOfficersDependencies = Depends(
         get_project_officers_dependencies
     ),
 ) -> Response:
     """Remove the officer: both automations. Their jobs stay, as for any
-    automation that is deleted."""
+    automation that is deleted, and so does its memory, for another officer or
+    a session to go on with. ``memory=delete`` deletes it too, unless
+    something else has it."""
     await dependencies.require_project_owner(request, dependencies.store, project_id)
     if not await officer_setup.delete_officer(
-        dependencies.store, project_id, name, provisioning=dependencies.provisioning
+        dependencies.store,
+        project_id,
+        name,
+        delete_memory=memory == "delete",
+        provisioning=dependencies.provisioning,
+        memory_dependencies=dependencies.memory,
     ):
         raise HTTPException(status_code=404, detail=NO_SUCH_OFFICER)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -232,6 +248,29 @@ class OfficerMemoryEdits(BaseModel):
     base_blob: str | None = None
 
 
+async def _officer_memory(
+    project_id: str,
+    name: str,
+    request: Request,
+    dependencies: ProjectOfficersDependencies,
+    *,
+    writing: bool = False,
+) -> memories.Access:
+    user, _ = await dependencies.require_project_member(
+        request, dependencies.store, project_id, allow_archived=not writing
+    )
+    if user.get("auth_method") == "mcp":
+        raise HTTPException(403, "Use an officer's own runtime to access its memory.")
+    role = await run_memories.role_in_project(
+        dependencies.store, str(user["id"]), project_id
+    )
+    if role is None or (writing and role not in run_memories.WRITING_ROLES):
+        raise HTTPException(403, "You can only read this officer's memory.")
+    return await officer_memory.access_by_officer(
+        dependencies.memory, project_id, name, writable=writing
+    )
+
+
 @router.get("/{project_id}/officers/{name}/memory")
 async def read_officer_note(
     project_id: str,
@@ -242,15 +281,11 @@ async def read_officer_note(
         get_project_officers_dependencies
     ),
 ) -> dict[str, Any]:
-    """Members may read the officer's shared file."""
-    user, _ = await dependencies.require_project_member(
-        request, dependencies.store, project_id
-    )
-    subject = await officer_memory.for_member(
-        dependencies.store, user, project_id, name
-    )
+    """The memory this officer has. Members may read it
+    (``GET …/memories/{memory}`` is the same memory by its own name)."""
+    access = await _officer_memory(project_id, name, request, dependencies)
     return officer_memory.view(
-        subject, await personal_memory.open_page(subject, dependencies.memory)
+        name, access, await memories.open_page(access, dependencies.memory)
     )
 
 
@@ -265,11 +300,28 @@ async def edit_officer_note(
         get_project_officers_dependencies
     ),
 ) -> dict[str, Any]:
-    """A project owner or administrator may save line edits in one commit."""
-    user, _ = await dependencies.require_project_owner(
-        request, dependencies.store, project_id, allow_archived=False
+    """Owners and editors of the project may save line edits in one commit."""
+    access = await _officer_memory(
+        project_id, name, request, dependencies, writing=True
     )
-    subject = await officer_memory.for_member(
-        dependencies.store, user, project_id, name, writing=True
-    )
-    return await officer_memory.edit(subject, body, dependencies.memory)
+    try:
+        saved = await project_memories.answered(
+            lambda: memories.edit(
+                access,
+                lines.operations_from(body.operations),
+                writer="user",
+                deps=dependencies.memory,
+                base_blob=body.base_blob,
+                check_base="base_blob" in body.model_fields_set,
+            )
+        )
+    except memories.StaleBase as stale:
+        raise HTTPException(
+            409,
+            {
+                "code": "stale",
+                "message": "The officer's memory changed. Refresh before editing.",
+                "note": officer_memory.view(name, access, stale.note),
+            },
+        ) from stale
+    return {**officer_memory.view(name, access, saved.note), "result": saved.text}

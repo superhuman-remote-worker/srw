@@ -217,74 +217,26 @@ class TestEligibilityFromTheDatabase:
         )
 
 
-class TestTheMirror:
-    @pytest.mark.asyncio
-    async def test_writes_are_conditional_on_the_blob_they_replace(self, store):
-        ann = await _person(store, "ann")
-        repo = (await store.get_project_repositories(ann["project"], role="knowledge"))[
-            0
-        ]
-        fields = dict(
-            commit_sha="c1",
-            repository_id=str(repo["id"]),
-            branch="main",
-            last_writer="agent",
-        )
-        assert await store.write_user_memory(
-            ann["user"], expected_blob=None, content="one\n", blob_sha="b1", **fields
-        )
-        assert not await store.write_user_memory(
-            ann["user"], expected_blob=None, content="lost\n", blob_sha="bx", **fields
-        ), "a second first write loses"
-        assert not await store.write_user_memory(
-            ann["user"], expected_blob="b0", content="stale\n", blob_sha="by", **fields
-        )
-        assert await store.write_user_memory(
-            ann["user"], expected_blob="b1", content="two\n", blob_sha="b2", **fields
-        )
-        row = await store.get_user_memory(ann["user"])
-        assert row["content"] == "two\n" and row["blob_sha"] == "b2"
-        assert row["repository_id"] == str(repo["id"]) and row["paused"] is False
+class TestTheRow:
+    """The rows themselves: tests/test_agent_memories_real_postgres.py."""
 
     @pytest.mark.asyncio
-    async def test_pause_keeps_the_note_and_a_pause_only_row_takes_a_first_write(
-        self, store
-    ):
+    async def test_a_pause_needs_no_note_and_keeps_one(self, store):
         ann = await _person(store, "ann")
-        assert await store.set_user_memory_paused(ann["user"], True) is True
-        assert await store.write_user_memory(
-            ann["user"],
-            expected_blob=None,
-            content="one\n",
-            blob_sha="b1",
-            commit_sha="c1",
-            repository_id=None,
-            branch="main",
-            last_writer="user",
+        assert await store.get_memory_paused(ann["user"]) is False
+        assert await store.set_memory_paused(ann["user"], True) is True
+        assert await store.get_own_memory(ann["user"]) is None
+        made = await store.ensure_own_memory(
+            ann["user"], ann["project"], "memory/MEMORY.md"
         )
-        row = await store.get_user_memory(ann["user"])
-        assert row["paused"] is True and row["content"] == "one\n"
-        assert await store.set_user_memory_paused(ann["user"], False) is False
-        assert (await store.get_user_memory(ann["user"]))["content"] == "one\n"
-
-    @pytest.mark.asyncio
-    async def test_the_mirror_goes_with_the_user(self, store):
-        ann = await _person(store, "ann")
-        await store.set_user_memory_paused(ann["user"], True)
-        async with store.acquire() as conn:
-            await conn.execute(
-                "UPDATE users SET default_project_id = NULL WHERE id = $1::uuid",
-                ann["user"],
-            )
-            await conn.execute(
-                "DELETE FROM project_members WHERE user_id = $1::uuid", ann["user"]
-            )
-            await conn.execute("DELETE FROM users WHERE id = $1::uuid", ann["user"])
-        assert await store.get_user_memory(ann["user"]) is None
+        assert await store.get_memory_paused(ann["user"]) is True
+        assert await store.set_memory_paused(ann["user"], False) is False
+        assert (await store.get_own_memory(ann["user"]))["id"] == made["id"]
 
     @pytest.mark.asyncio
     async def test_a_malformed_user_id_reads_nothing(self, store):
-        assert await store.get_user_memory("not-a-uuid") is None
+        assert await store.get_own_memory("not-a-uuid") is None
+        assert await store.get_memory_paused("not-a-uuid") is False
         assert await store.personal_memory_eligibility(str(uuid.uuid4())) is None
 
 

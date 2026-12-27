@@ -176,6 +176,8 @@ class JobAdmissionCreationInputs:
     creator_grant_id: str | None = None
     # The caller's idempotency key, claimed in the INSERT's transaction.
     create_key: JobCreateKey | None = None
+    # The memory the job is started with, resolved to its ID.
+    memory_id: str | None = None
 
 
 async def create_admitted_job(
@@ -265,6 +267,8 @@ async def create_admitted_job(
     if inputs.requested_network_tier is not None:
         create_kwargs["requested_network_tier"] = inputs.requested_network_tier
         create_kwargs["caller_is_admin"] = inputs.caller_is_admin
+    if inputs.memory_id is not None:
+        create_kwargs["memory_id"] = inputs.memory_id
     if inputs.expert_row is not None:
         create_kwargs["expert_row"] = inputs.expert_row
     if inputs.live_voice:

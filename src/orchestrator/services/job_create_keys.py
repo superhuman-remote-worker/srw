@@ -54,6 +54,7 @@ _ANSWER_FIELDS = (
     "execution_lane",
     "network_tier",
     "creator_job_id",
+    "memory_id",
     "execution_harness_adapter",
     "workspace_contract",
     "workspace_recovery",

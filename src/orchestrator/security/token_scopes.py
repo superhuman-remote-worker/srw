@@ -271,6 +271,8 @@ _RULES: tuple[_Rule, ...] = (
     _prefix("/api/me/memory", _MEMORY),
     _exact(f"{_PROJECT}/personal-memory", _MEMORY),
     _prefix(f"{_PROJECT}/officers/{{name}}/memory", _MEMORY),
+    # A project's memories (features/memory_connector.md §4.7).
+    _prefix(f"{_PROJECT}/memories", _MEMORY),
     # -- Knowledge ----------------------------------------------------------
     _exact(KNOWLEDGE_SEARCH, _KNOWLEDGE_READ),
     _prefix(KNOWLEDGE_BASES, _KNOWLEDGE),

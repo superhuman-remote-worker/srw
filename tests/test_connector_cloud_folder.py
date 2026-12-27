@@ -176,6 +176,7 @@ class TestSpec:
             ("cloud_folder", "cloud_mount"),
             ("cloud_outbox", "cloud_mount"),
             ("cloud_folder_checkout", "cloud_checkout"),
+            ("project_memory", "agent_memory"),
         ]
         assert all(spec.user_creatable for spec in DATASOURCE_SPECS)
         assert not any(spec.user_creatable for spec in PLATFORM_SPECS)
@@ -220,10 +221,15 @@ class TestSpec:
         checkout = rows["srw.cloud-folder-checkout/v1"]
         assert checkout["executions"] == ["job"]
         assert checkout["user_creatable"] is False
+        # A project's memories go to both.
+        memory = rows["srw.memory/v1"]
+        assert "executions" not in memory
+        assert memory["user_creatable"] is False
         platform = {
             "srw.cloud-folder/v1",
             "srw.cloud-outbox/v1",
             "srw.cloud-folder-checkout/v1",
+            "srw.memory/v1",
         }
         for name, row in rows.items():
             if name not in platform:

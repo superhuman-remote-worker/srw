@@ -1852,6 +1852,47 @@ CLOUD_FOLDER_CHECKOUT_SPEC = DriverSpec(
     user_creatable=False,
 )
 
+#: A project's memories. Attaching it says which one: the request's
+#: ``memory``, stored on the session, job or automation
+#: (features/memory_connector.md §4.2, §4.3).
+MEMORY_SPEC = DriverSpec(
+    name="srw.memory/v1",
+    legacy_type="project_memory",
+    title="Memory",
+    guide_topic="memory-and-knowledge",
+    plane="harness",
+    delivery_forms=("memory",),
+    config_schema={
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["project_id"],
+        "properties": {
+            "project_id": {"type": "string", "format": "uuid", "readOnly": True},
+        },
+    },
+    access_levels=(
+        AccessLevel(
+            "ReadOnly",
+            0,
+            "SRW decides at every save: a viewer's session and an officer's "
+            "wake check are refused.",
+        ),
+        AccessLevel(
+            "ReadWrite",
+            1,
+            "SRW writes the picked memory for a session or job of an owner or "
+            "editor of the project, one commit per save.",
+        ),
+    ),
+    default_access="ReadWrite",
+    supported_backends=ALL_BACKENDS,
+    workspace_requirements="None: SRW reads and writes the memory itself.",
+    publishable=False,
+    live_attach=False,
+    live_detach="next_attach",
+    user_creatable=False,
+)
+
 # ---------------------------------------------------------------------------
 # Registered image drivers (connector drivers D6)
 #
@@ -1909,6 +1950,7 @@ PLATFORM_SPECS: tuple[DriverSpec, ...] = (
     CLOUD_FOLDER_SPEC,
     CLOUD_OUTBOX_SPEC,
     CLOUD_FOLDER_CHECKOUT_SPEC,
+    MEMORY_SPEC,
 )
 BUILTIN_SPECS: tuple[DriverSpec, ...] = (
     MANIFEST_SPECS

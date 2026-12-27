@@ -2987,28 +2987,23 @@ async def _execute_turn(
         tool_names=tool_map,
     )
 
-    # The session's notes about its user (personal memory §4.4): read from
-    # the orchestrator's mirror at turn start, only with the memory tools
-    # bound. None (not granted now, a switch off, the read failed) adds
-    # nothing to the context this turn.
-    personal_memory_note = None
-    note_is_stale = False
-    from agent.tools.personal_memory import read_personal_memory
-    from agent.tools.officer_memory import (
-        MODES as OFFICER_MEMORY_MODES,
-        officer_memory_exchange,
-        with_officer_memory,
-    )
+    # The memory this session was started with and the notes about its user
+    # (memory_connector.md §4.4): read from the orchestrator's mirror at turn
+    # start. Notes that cannot be read now add nothing to the context.
+    from agent.tools.run_memory import has_picked_memory, read_run_memories
 
-    officer_notes = await officer_memory_exchange(tool_context)
-    if (not officer_notes and "memory_add" in tool_map) or getattr(
-        tool_context, "personal_memory_in_talk", False
-    ) is True:
+    memory_is_stale = False
+    own_notes = (
+        getattr(tool_context, "own_memory", False) is True
+        if has_picked_memory(tool_context)
+        else "memory_add" in tool_map
+    )
+    if own_notes or has_picked_memory(tool_context):
         if _provider_admission_closed():
             return _closed_result()
-        personal_memory_note = await read_personal_memory(
-            tool_context, timeout=_RETRIEVAL_TIMEOUT
-        )
+    agent_memory, personal_memory_note = await read_run_memories(
+        tool_context, own=own_notes, timeout=_RETRIEVAL_TIMEOUT
+    )
 
     # WP2 spec §C: the turn-start payload as the planner's input. Every
     # provider call of the turn plans against it after compaction, so what a
@@ -3018,8 +3013,7 @@ async def _execute_turn(
     context_sources = ContextSources(
         charter=charter_block,
         personal_memory=personal_memory_note,
-        memory_tools_write_note=getattr(tool_context, "officer_memory", None)
-        not in OFFICER_MEMORY_MODES,
+        agent_memory=agent_memory,
         knowledge_index=knowledge_index,
         memory_summary=memory_summary,
         memory_records=memory_records,
@@ -3259,15 +3253,17 @@ async def _execute_turn(
             )
             if not turn_retrieval_started:
                 turn_retrieval_started = memory_service.start_retrieval(turn_retrieval)
-        if note_is_stale and context_sources.personal_memory is not None:
-            # The model just changed its notes: compared with the ones read
+        if memory_is_stale:
+            # The model just changed its memory: compared with the one read
             # before, its own new line would look removed.
-            note_is_stale = False
+            memory_is_stale = False
+            agent_memory, personal_memory_note = await read_run_memories(
+                tool_context, own=own_notes, timeout=_RETRIEVAL_TIMEOUT
+            )
             context_sources = replace(
                 context_sources,
-                personal_memory=await read_personal_memory(
-                    tool_context, timeout=_RETRIEVAL_TIMEOUT
-                ),
+                agent_memory=agent_memory,
+                personal_memory=personal_memory_note,
             )
         planned = plan_context_entries(
             prepared,
@@ -3336,9 +3332,7 @@ async def _execute_turn(
             provider_messages = list(prepared)
             provider_attempt_history = provider_messages
             # Typed context entries ride their carriers (D27).
-            provider_messages = with_officer_memory(
-                fold_context_entries(provider_messages), officer_notes, turn_start=True
-            )
+            provider_messages = fold_context_entries(provider_messages)
             provider_messages = request_within_budget(
                 context_manager, provider_messages
             )
@@ -4286,7 +4280,7 @@ async def _execute_turn(
         _batch_tool_names = [
             str(tool_call.get("name") or "unknown") for tool_call in response.tool_calls
         ]
-        note_is_stale = not _MEMORY_TOOL_NAMES.isdisjoint(_batch_tool_names)
+        memory_is_stale = not _MEMORY_TOOL_NAMES.isdisjoint(_batch_tool_names)
         _has_delegate_agent = "delegate_agent" in _batch_tool_names
         _delegation_only_batch = _has_delegate_agent and all(
             name == "delegate_agent" for name in _batch_tool_names

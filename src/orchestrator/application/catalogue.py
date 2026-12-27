@@ -168,7 +168,7 @@ def manifest_dependencies(
         return await auth.require_approved_user(request, resources.postgres_db)
 
     async def admit_manifest(prepared, resource, user, *, request=None):
-        from orchestrator.services.manifest_execution import job_network
+        from orchestrator.services.manifest_execution import job_memory, job_network
 
         return await manifest_execution_service(resources).admit(
             prepared,
@@ -176,6 +176,7 @@ def manifest_dependencies(
             user,
             request=request,
             network_tier=job_network(prepared),
+            memory=job_memory(prepared),
         )
 
     async def activate_project(prepared, user, *, request=None, validate_only):

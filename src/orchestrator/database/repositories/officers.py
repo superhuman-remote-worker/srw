@@ -543,9 +543,10 @@ OFFICER_ROW_COLUMNS: tuple[str, ...] = (
     "next_run_at",
     "job_shape",
     "officer_settings",
+    "memory_id",
 )
 _JSON_ROW_COLUMNS = frozenset({"config_override", "job_shape", "officer_settings"})
-_UUID_ROW_COLUMNS = frozenset({"expert_id"})
+_UUID_ROW_COLUMNS = frozenset({"expert_id", "memory_id"})
 
 
 def _row_value(column: str, value: Any) -> Any:
@@ -568,9 +569,10 @@ async def officer_rows(
     rows = await conn.fetch(
         """
         SELECT a.*, j.status AS last_job_status, j.created_at AS last_job_created_at,
-               j.freeze_data->>'outcome' AS last_outcome
+               j.freeze_data->>'outcome' AS last_outcome, m.name AS memory_name
           FROM automations a
           LEFT JOIN jobs j ON j.id = a.last_job_id AND j.automation_id = a.id
+          LEFT JOIN agent_memories m ON m.id = a.memory_id AND m.deleted_at IS NULL
          WHERE a.project_id = $1 AND a.officer IS NOT NULL
            AND ($2::text IS NULL OR a.officer = $2)
          ORDER BY a.officer, a.officer_role
@@ -645,19 +647,27 @@ async def update_officer_row(
     return decode_automation_row(row)
 
 
-async def delete_officer_rows(conn: Any, project_id: Any, name: str) -> int:
+async def delete_officer_rows(
+    conn: Any, project_id: Any, name: str, *, delete_memory: bool = False
+) -> int:
     """Remove both rows of an officer. Their jobs stay, as for any deleted
-    automation. Returns the number of rows removed."""
-    from orchestrator.database.repositories import officer_memory
+    automation, and so does its memory unless ``delete_memory`` says
+    otherwise and nothing else has it. Returns the number of rows removed."""
+    from orchestrator.database.repositories import agent_memories
 
-    rows = await lock_officer_rows(conn, project_id, name)
-    if ROLE_WORKER in rows:
-        await officer_memory.enqueue_removal(conn, project_id, rows[ROLE_WORKER]["id"])
+    await lock_officer_rows(conn, project_id, name)
     deleted = await conn.fetch(
-        "DELETE FROM automations WHERE project_id = $1 AND officer = $2 RETURNING id",
+        "DELETE FROM automations WHERE project_id = $1 AND officer = $2 "
+        "RETURNING memory_id",
         UUID(str(project_id)),
         name,
     )
+    if delete_memory:
+        for memory_id in {row["memory_id"] for row in deleted if row["memory_id"]}:
+            if not await conn.fetchval(
+                "SELECT true FROM automations WHERE memory_id = $1 LIMIT 1", memory_id
+            ):
+                await agent_memories.delete_memory(conn, memory_id)
     return len(deleted)
 
 

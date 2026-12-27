@@ -64,6 +64,8 @@ from orchestrator.services.config_overrides import (
 )
 from orchestrator.schemas.inline_expert import InlineExpertSelection
 from orchestrator.services.default_experts import ExpertSelectionError
+from orchestrator.services.memory_connectors import pick_memory
+from orchestrator.services.run_memories import shown
 from orchestrator.services.live.direct import MAX_OFFER_CHARS
 from orchestrator.services.live.instructions import MAX_BRIEFING_CHARS
 from orchestrator.services.live.saved_voice import (
@@ -248,6 +250,15 @@ class AutomationCreate(BaseModel):
             "automation's owner."
         ),
     )
+    memory: str | None = Field(
+        None,
+        min_length=1,
+        max_length=200,
+        description=(
+            "The memory every job of this automation has, by name or ID: they "
+            "go on as whoever it belongs to. Omit for nobody in particular."
+        ),
+    )
 
 
 class AutomationRunNow(BaseModel):
@@ -353,6 +364,8 @@ class AutomationUpdate(BaseModel):
     job_shape: AutomationJobShape | None = None
     #: An explicit null clears the choice: the jobs get the project's default.
     network_tier: NetworkTier | None = None
+    #: The memory of its jobs, by name or ID; an explicit null takes it away.
+    memory: str | None = Field(None, min_length=1, max_length=200)
 
 
 # ---------------------------------------------------------------------------
@@ -591,6 +604,9 @@ async def _read(
     speaks when it names none and what is wrong with its texts (``read_voice``:
     its job is rendered for it)."""
     view = public_automation(row)
+    if row:
+        view = {**view, "memory": await shown(dependencies.store, row.get("memory_id"))}
+        view.pop("memory_id", None)
     if not row or row.get("trigger_type") != "live" or dependencies.live is None:
         return view
     return {
@@ -732,6 +748,12 @@ async def create_automation(
             caller_is_admin=bool(caller.get("is_admin")),
         )
         shape[NETWORK_TIER_KEY] = body.network_tier
+    memory_id = await pick_memory(
+        dependencies.store,
+        body.memory,
+        user_id=str(caller["id"]),
+        project_id=body.project_id,
+    )
 
     next_run = (
         compute_initial_next_run(body.cron_expr, body.timezone)
@@ -760,13 +782,14 @@ async def create_automation(
         max_chain_depth=body.max_chain_depth,
         max_fires_per_day=body.max_fires_per_day,
         next_run_at=next_run,
+        memory_id=memory_id,
     )
     if live:
         return await _read(
             dependencies,
             await _write_live(dependencies.store, lambda: create, trigger_connector_id),
         )
-    return public_automation(await create)
+    return await _read(dependencies, await create)
 
 
 @router.get("")
@@ -839,6 +862,19 @@ async def update_automation(
     fields = body.model_dump(exclude_unset=True)
     if not fields:
         return await _read(dependencies, row)
+    if "memory" in fields:
+        if row.get("officer"):
+            raise HTTPException(
+                422,
+                "An officer has one memory for both of its halves. Set it on the "
+                "officer.",
+            )
+        fields["memory_id"] = await pick_memory(
+            dependencies.store,
+            fields.pop("memory"),
+            user_id=str(row["owner_id"]),
+            project_id=str(row["project_id"]) if row.get("project_id") else None,
+        )
     live = row.get("trigger_type") == "live"
     if live and {"cron_expr", "timezone", "catchup_window_seconds"} & set(fields):
         raise HTTPException(
@@ -1036,7 +1072,7 @@ async def update_automation(
     updated = await manifest_officers.edit_automation(
         dependencies.store, row, automation_id, **fields
     )
-    return public_automation(updated or row)
+    return await _read(dependencies, updated or row)
 
 
 @router.delete(
@@ -1451,14 +1487,15 @@ async def resume_automation(
         if row.get("trigger_type") == "cron"
         else None
     )
-    return public_automation(
+    return await _read(
+        dependencies,
         await manifest_officers.edit_automation(
             dependencies.store,
             row,
             automation_id,
             enabled=True,
             next_run_at=next_run,
-        )
+        ),
     )
 
 

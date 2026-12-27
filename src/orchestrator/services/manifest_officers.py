@@ -61,8 +61,13 @@ def _export_half(row, held):
 def _export_pair(rows):
     held = not any(row["enabled"] for row in rows)
     settings = rows[-1]["officer_settings"] or {}
+    # An officer's own memory has its name: that is what leaving it out means,
+    # here and in another project the document is applied to.
+    name = next((row["memory_name"] for row in rows if row.get("memory_name")), None)
+    named = name is not None and name.lower() == rows[0]["officer"].lower()
     return {
         "state": "Held" if held else "Active",
+        **({} if named else {"memory": name}),
         "notices": {
             "woken": settings.get("woken", True),
             "stillRunningHours": settings.get("still_running_hours", 24),
@@ -81,6 +86,10 @@ def _publish_pair(previous, before, rows):
     for field in ("state", "notices"):
         if updated[field] != original[field]:
             result[field] = updated[field]
+    if updated.get("memory", "") != original.get("memory", ""):
+        result.pop("memory", None)
+        if "memory" in updated:
+            result["memory"] = updated["memory"]
     for role in ("wake", "worker"):
         old, new = original.get(role, {}), updated.get(role, {})
         if old == new:
@@ -284,6 +293,7 @@ async def reconcile_officers(db, project, previous, user, request):
                     "woken": notices.get("woken", True),
                     "still_running_hours": notices.get("stillRunningHours", 24),
                 },
+                **({"memory": officer["memory"]} if "memory" in officer else {}),
                 **{
                     role: await _half(
                         db, project_id, user, spec["resources"], officer.get(role, {})

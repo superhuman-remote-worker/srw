@@ -24,7 +24,7 @@ from orchestrator.schemas.thread_session import (
     ToolGroupPreviewRequest,
 )
 from orchestrator.security.access import log_security_event, require_project_member
-from orchestrator.services import session_tool_view
+from orchestrator.services import run_memories, session_tool_view
 from orchestrator.services.deployment_gates import require_pinned_status_identity
 from orchestrator.services.grant_enforcement import GrantDenied
 from orchestrator.services.model_availability import ModelUnavailable
@@ -121,6 +121,9 @@ async def get_thread(
     # created before sessions had a network of their own.
     result["network_tier"] = thread.get("network_tier")
     result["network_tier_source"] = network_source(thread.get("metadata"))
+    # Who the session was started as; null for nobody in particular.
+    result.pop("memory_id", None)
+    result["memory"] = await run_memories.shown(store, thread.get("memory_id"))
     creations = {}
     if getattr(store, "supports_vm_creation_retry", False):
         from orchestrator.services.vm_creation_owner_view import thread_creation_views

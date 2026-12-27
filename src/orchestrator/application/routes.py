@@ -93,6 +93,7 @@ from orchestrator.routers import (
     product_capabilities_router,
     project_jobs as project_jobs_routes,
     project_loops_router,
+    project_memories as project_memories_routes,
     project_officers as project_officers_routes,
     projects as projects_routes,
     provider_catalog as provider_catalog_routes,
@@ -428,6 +429,12 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
             memory=personal_memory_composition.personal_memory_dependencies(resources),
         )
     )
+    app.state.project_memories_dependencies_factory = lambda: (
+        project_memories_routes.ProjectMemoriesDependencies(
+            store=resources.postgres_db,
+            memory=personal_memory_composition.personal_memory_dependencies(resources),
+        )
+    )
     app.state.memory_review_dependencies_factory = lambda: (
         memory_review_routes.MemoryReviewRouteDependencies(
             store=resources.postgres_db,
@@ -556,6 +563,7 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(cloud_user_root_routes.router)
     app.include_router(me_legion_routes.router)
     app.include_router(me_memory_routes.router)
+    app.include_router(project_memories_routes.router)
     app.include_router(memory_review_routes.router)
     app.include_router(mail_runtime_routes.router)
     app.include_router(session_runtime_memory_routes.router)
