@@ -1192,8 +1192,11 @@ async def _assemble_claim_bundle(
                     # just re-checked receives a lease token.
                     if mcp_policy.needs_selection(job_start.datasources):
                         if mcp_policy.CAPABILITY not in claimant_capabilities:
+                            # An executor of the version before, during a
+                            # roll-out. 425 is "not yet": it never spends the
+                            # park budget, and a newer executor takes over.
                             raise HTTPException(
-                                409, "Agent requires MCP tool selection support"
+                                425, "Claimant cannot follow an MCP tool selection"
                             )
                         mcp_policy.bind_selection(
                             job_start.datasources,
@@ -1513,8 +1516,11 @@ async def _assemble_claim_bundle(
                     # and claim stamp: the same token on every turn.
                     if mcp_policy.needs_selection(attach.get("datasources")):
                         if mcp_policy.CAPABILITY not in claimant_capabilities:
+                            # An executor of the version before, during a
+                            # roll-out. 425 is "not yet": it never spends the
+                            # park budget, and a newer executor takes over.
                             raise HTTPException(
-                                409, "Agent requires MCP tool selection support"
+                                425, "Claimant cannot follow an MCP tool selection"
                             )
                         mcp_policy.bind_selection(
                             attach.get("datasources"),

@@ -37,13 +37,23 @@ def checked_selection(value: Any, *, creating: bool = False) -> dict[str, Any]:
     return {**value, "names": sorted(names)}
 
 
+_INVALID_PARAMS = -32602
+
+
 class IncompleteCatalog(ValueError):
     """The listing did not describe a complete, unambiguous set of tools."""
 
 
 async def list_catalog(client, *, refresh=False, max_pages=50):
-    """A bounded cursor walk. Never return an unmarked prefix."""
+    """A bounded cursor walk. Never return an unmarked prefix.
+
+    An empty cursor is a valid one, so it is followed. Some servers mean "the
+    end" by it: they refuse it, or answer with the first page again. Then the
+    list was complete before.
+    """
     import asyncio
+
+    from mcp.shared.exceptions import MCPError
 
     from shared.mcp_sdk import CatalogChanges
 
@@ -55,11 +65,22 @@ async def list_catalog(client, *, refresh=False, max_pages=50):
     size = 0
     async with asyncio.timeout(15):
         for _ in range(max_pages):
-            page = await client.list_tools(
-                cursor=cursor, cache_mode="refresh" if refresh else "use"
-            )
+            try:
+                page = await client.list_tools(
+                    cursor=cursor, cache_mode="refresh" if refresh else "use"
+                )
+            except MCPError as exc:
+                if cursor == "" and exc.code == _INVALID_PARAMS:
+                    return tools
+                raise
             if generation is not None and handler.generation != generation:
                 raise IncompleteCatalog("Tool list changed during discovery")
+            if (
+                cursor == ""
+                and page.next_cursor == ""
+                and {tool.name for tool in page.tools} == names
+            ):
+                return tools
             for tool in page.tools:
                 if not tool.name or tool.name in names:
                     raise IncompleteCatalog("Duplicate or empty tool name")

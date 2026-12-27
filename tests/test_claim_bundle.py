@@ -2651,6 +2651,46 @@ async def test_a_claim_waits_for_the_upgrades_container_and_is_served_at_ready(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capable", [False, True])
+async def test_an_older_executor_leaves_an_mcp_session_in_the_queue(
+    monkeypatch, capable
+):
+    """During a roll-out an executor of the version before still claims. 425
+    is "not yet" and never spends the park budget, a 409 would."""
+    from orchestrator import main as orch_main
+
+    entry = {
+        "datasource_id": UNIT_ID,
+        "type": "mcp",
+        "tool_selection": {"mode": "all", "names": [], "revision": 1},
+    }
+    db = FakeDB(run_queue_row=dict(LEASED_ROW), thread=_thread())
+    _patch(
+        monkeypatch,
+        orch_main,
+        db,
+        attach={"thread_id": UNIT_ID, "datasources": [entry]},
+    )
+    claim = unit_claim_bundle.claim_bundle_for_unit(
+        UNIT_ID,
+        lease_token=7,
+        pod_name=POD_NAME,
+        pod_uid=POD_UID,
+        claimant_capabilities=frozenset({"mcp_tool_selection_v1"} if capable else ()),
+        dependencies=sessions_composition.unit_claim_bundle_dependencies(
+            orch_main.app.state.resources
+        ),
+    )
+    if not capable:
+        with pytest.raises(HTTPException) as refused:
+            await claim
+        assert refused.value.status_code == 425
+        return
+    await claim
+    assert entry["selection_handle"]
+
+
+@pytest.mark.asyncio
 async def test_a_container_slower_than_the_wait_answers_425_with_retry_after(
     monkeypatch,
 ):

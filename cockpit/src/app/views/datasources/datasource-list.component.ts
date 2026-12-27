@@ -1581,7 +1581,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
 
             @if (supportsToolSelection()) {
               <app-mcp-tool-picker [picker]="picker" [busy]="isTesting()" [disabled]="isSaving()"
-                [canLoad]="canLoadMcpTools()" (load)="loadMcpTools()" />
+                [canLoad]="canLoadMcpTools()" (loadTools)="loadMcpTools()" />
             }
 
             <!-- MCP connectors (remote and managed): what a question the
@@ -4948,7 +4948,7 @@ export class DatasourceListComponent implements OnInit {
       this.mcpTransportDirty =
         this.mcpTransportDirty || this.formData.mcpTransport !== value;
       this.formData.mcpTransport = value;
-    this.invalidateCatalog();
+      this.invalidateCatalog();
       this.formTestResult.set(null);
     }
   }

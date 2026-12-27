@@ -19,6 +19,10 @@ from orchestrator.schemas.datasources import (
     DatasourceUpdate,
     McpCatalogRequest,
 )
+from orchestrator.services.connector_drivers.mcp_client import (
+    check_catalog_text,
+    mcp_headers,
+)
 from orchestrator.services.mcp_catalog import discover
 from orchestrator.services.mcp_policy import bind_selection, current_selection
 from shared.mcp_selection import checked_selection, list_catalog, IncompleteCatalog
@@ -159,6 +163,142 @@ async def test_empty_cursor_repetition_duplicates_and_cap():
     for end in (page("", "B"), page(None, "A"), page("next", "B")):
         with pytest.raises(IncompleteCatalog):
             await walk(page("", "A"), end)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["first page again", "invalid cursor"])
+async def test_an_empty_cursor_that_means_the_end_ends_the_list(answer):
+    """Some servers send ``nextCursor: ""`` with their last page."""
+    from mcp.shared.exceptions import MCPError
+
+    first = SimpleNamespace(next_cursor="", tools=[SimpleNamespace(name="A")])
+    second = (
+        first
+        if answer == "first page again"
+        else MCPError(code=-32602, message="Invalid cursor")
+    )
+    client = SimpleNamespace(list_tools=AsyncMock(side_effect=[first, second]))
+    assert [t.name for t in await list_catalog(client)] == ["A"]
+
+
+@pytest.mark.parametrize(
+    "url,credentials,text",
+    [
+        # A toolset header, as GitHub's server takes it.
+        (
+            "https://example.invalid/mcp",
+            {"auth": {"type": "headers", "headers": {"X-MCP-Toolsets": "issues"}}},
+            "list_issues",
+        ),
+        (
+            "https://example.invalid/mcp?read_only=true",
+            {},
+            "Returns true when the row exists",
+        ),
+    ],
+)
+def test_a_setting_in_a_header_or_the_url_is_no_secret(url, credentials, text):
+    check_catalog_text([text], url, credentials, mcp_headers(credentials))
+
+
+@pytest.mark.parametrize(
+    "url,auth",
+    [
+        ("https://example.invalid/mcp", {"type": "bearer", "token": "abc123"}),
+        (
+            "https://example.invalid/mcp",
+            {"type": "headers", "headers": {"authorization": "Basic abc123"}},
+        ),
+        (
+            "https://example.invalid/mcp",
+            {"type": "headers", "headers": {"X-API-Key": "abc123" * 5}},
+        ),
+        ("https://example.invalid/mcp?key=" + "abc123" * 5, {}),
+    ],
+)
+def test_a_credential_in_the_list_is_refused(url, auth):
+    credentials = {"auth": auth}
+    with pytest.raises(ValueError):
+        check_catalog_text(
+            ["your key is " + "abc123" * 5], url, credentials, mcp_headers(credentials)
+        )
+
+
+async def _listed_manager(tmp_path, monkeypatch, port):
+    """A connected manager whose last listing is old enough for a new one."""
+
+    policy_row = {"mode": "all", "names": [], "revision": 1}
+
+    async def read(handle):
+        return {
+            "tool_selection": dict(policy_row),
+            "selection_expires_at": time.time() + 30,
+        }
+
+    monkeypatch.setattr(policy, "read_selection", read)
+    manager = MCPManager(
+        [dict(_http_ds(port), **await read("proof"), selection_handle="proof")]
+    )
+    await manager.connect_all()
+    handle = manager._handles[0]
+    assert len(handle.tools) == 2
+    handle.listed_at -= 60
+    return manager, handle, policy_row
+
+
+def _server_tools(manager):
+    return [t for t in manager.get_langchain_tools() if t.name.startswith("mcp__")]
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_died_between_two_calls_is_opened_again(
+    tmp_path, monkeypatch
+):
+    """The tools of a dead session leave the binding, so no call would find the
+    session dead. The listing itself has to reconnect it."""
+    async with _echo_server(tmp_path) as (_, port):
+        manager, handle, _ = await _listed_manager(tmp_path, monkeypatch, port)
+        try:
+            dead = handle.session
+            monkeypatch.setattr(
+                dead, "list_tools", AsyncMock(side_effect=ConnectionError("gone"))
+            )
+            await manager.refresh_tools()
+            assert handle.session is not dead and handle.status == "connected"
+            assert len(_server_tools(manager)) == 2
+        finally:
+            await manager.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["server error", "changed while listing"])
+async def test_a_live_server_that_fails_one_listing_keeps_its_tools(
+    tmp_path, monkeypatch, failure
+):
+    from mcp.shared.exceptions import MCPError
+
+    error = (
+        MCPError(code=-32603, message="busy")
+        if failure == "server error"
+        else IncompleteCatalog("Tool list changed during discovery")
+    )
+    async with _echo_server(tmp_path) as (_, port):
+        manager, handle, row = await _listed_manager(tmp_path, monkeypatch, port)
+        try:
+            session = handle.session
+            with monkeypatch.context() as patch:
+                patch.setattr(session, "list_tools", AsyncMock(side_effect=error))
+                await manager.refresh_tools()
+                assert handle.session is session
+                assert len(_server_tools(manager)) == 2
+                # A new selection needs a new list: nothing is kept for it.
+                row["revision"] = 2
+                await manager.refresh_tools()
+                assert _server_tools(manager) == []
+            await manager.refresh_tools()
+            assert len(_server_tools(manager)) == 2
+        finally:
+            await manager.aclose()
 
 
 @pytest.mark.asyncio

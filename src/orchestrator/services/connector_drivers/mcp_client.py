@@ -290,21 +290,35 @@ def mcp_headers(credentials: Mapping[str, Any]) -> dict[str, str]:
     return headers
 
 
+#: A header or URL value shorter than this is read as a setting, not as a
+#: credential.  Servers take settings there (``X-MCP-Toolsets: issues``,
+#: ``?read_only=true``), and such a word also stands in ordinary tool names
+#: and descriptions.
+_MIN_SECRET_LENGTH = 20
+
+
 def check_catalog_text(values, url, credentials, headers):
-    """Refuse reflected authentication values in untrusted catalog metadata."""
+    """Refuse reflected authentication values in untrusted catalog metadata.
+
+    The token fields and the ``Authorization`` header are credentials at any
+    length; another header or a URL parameter only when it is long enough to
+    be one.
+    """
     from urllib.parse import parse_qsl, urlsplit
 
     parts = urlsplit(url)
+    settings = [value for _, value in parse_qsl(parts.query)]
     secrets = {
-        *headers.values(),
-        *(value for _, value in parse_qsl(parts.query)),
         parts.password,
         credentials.get("token"),
         (credentials.get("auth") or {}).get("token"),
     }
-    for value in headers.values():
-        if value.lower().startswith("bearer "):
-            secrets.add(value[7:])
+    for name, value in headers.items():
+        if name.lower() == "authorization":
+            secrets.update((value, value.partition(" ")[2]))
+        else:
+            settings.append(value)
+    secrets.update(value for value in settings if len(value) >= _MIN_SECRET_LENGTH)
     if any(secret and secret in value for value in values for secret in secrets):
         raise ValueError("Unsafe catalog")
 

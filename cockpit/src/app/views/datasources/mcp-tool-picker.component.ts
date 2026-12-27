@@ -68,7 +68,7 @@ export class McpPicker {
       } @else {
         <div class="actions">
           <app-button size="sm" variant="secondary" [loading]="busy()" [disabled]="disabled() || !canLoad()"
-            (clicked)="load.emit()">{{ (p.stale() ? 'datasources.form.tools.retry' : 'datasources.form.tools.load') | transloco }}</app-button>
+            (clicked)="loadTools.emit()">{{ (p.stale() ? 'datasources.form.tools.retry' : 'datasources.form.tools.load') | transloco }}</app-button>
           <strong aria-live="polite">{{ 'datasources.form.tools.count' | transloco: {count: p.names().size} }}</strong>
           @if (p.complete() && p.unavailable().length) {
             <span class="warning">{{ 'datasources.form.tools.unavailable' | transloco: {count: p.unavailable().length} }}</span>
@@ -121,7 +121,7 @@ export class McpPicker {
     input {flex-shrink:0; margin:0; accent-color:var(--accent-color)}
     p, small, .description {color:var(--text-secondary); font-size:12px; line-height:1.5}
     p {margin:6px 0 0}
-    .list {max-height:250px; overflow:auto; border:1px solid var(--border-hairline); border-radius:8px}
+    .list {max-height:250px; overflow:auto; border:1px solid var(--border-hairline); border-radius:var(--radius-control)}
     .list label, .list p {padding:10px 12px}
     .list label + label {border-top:1px solid var(--border-hairline)}
     .list label:hover {background:var(--surface-1)}
@@ -136,7 +136,7 @@ export class McpToolPickerComponent {
   readonly busy = input.required<boolean>();
   readonly disabled = input.required<boolean>();
   readonly canLoad = input.required<boolean>();
-  readonly load = output<void>();
+  readonly loadTools = output<void>();
   readonly modes = ['all', 'selected'] as const;
   readonly empty = new Set<string>();
 }

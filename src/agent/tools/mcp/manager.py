@@ -69,7 +69,7 @@ from urllib.parse import urlsplit
 from agent.tools.mcp.policy import Selection
 from agent.tools.mcp.naming import mcp_server_slug, namespace_mcp_tool
 from agent.tools.mcp.schema import model_safe_schema
-from shared.mcp_selection import mcp_tool_effect
+from shared.mcp_selection import IncompleteCatalog, mcp_tool_effect
 from shared.mcp_questions import (
     ACCEPT,
     FACTORY_DEFAULT,
@@ -750,11 +750,11 @@ class MCPManager:
             ):
                 return
             revision = h.selection.revision
+            client = h.session
             try:
                 if not self._is_live(h):
                     await self._restart_server(h)
                     return
-                client = h.session
                 listed = await _list_all_tools(client, refresh=True)
                 if (
                     not self._closing
@@ -764,10 +764,26 @@ class MCPManager:
                     h.tools = self._wrap_tools(h, listed)
                     h.listed_revision = revision
                     h.listed_at = time.monotonic()
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "MCP tool list unavailable for %s: %s", h.slug, type(exc).__name__
+                )
+                ended = h.managed and _lease_ended(exc)
+                alive = not ended and (
+                    _tool_level(exc) or isinstance(exc, IncompleteCatalog)
+                )
+                if alive and h.listed_revision == h.selection.revision:
+                    # The server answers, only not with a whole list. The
+                    # tools listed before stay: the selection is current and
+                    # is asked again before every call.
+                    return
                 h.tools = []
                 h.listed_revision = -1
-                logger.warning("MCP tool list unavailable for %s", h.slug)
+                if not alive:
+                    # The session is dead. Without tools no call would find
+                    # that out, so nothing else would reconnect it.
+                    _mark_failed(h, exc)
+                    await self._restart_server(h, dead=client)
 
         async with self._refresh_lock:
             if self._closing:
