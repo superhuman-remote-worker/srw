@@ -8027,6 +8027,7 @@ class TestCreatePersistentApp:
             "session_identity_fingerprint": None,
             "capabilities": {
                 "durable_input_delivery": True,
+                "mcp_tool_selection_v1": True,
                 "pinned_session_identity_contract": 1,
                 "protected_cloud_contract": None,
                 "protected_cloud_ready": False,
