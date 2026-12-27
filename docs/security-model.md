@@ -128,7 +128,7 @@ nearly every token it issues.
 
 ## Project officers
 
-Every project member can read an officer's jobs and shared memory. An
+Every project member can read an officer's jobs and its memory. An
 editor can send a one-off prompt to the worker, which can write memory.
 For a private mailbox use a single-member project. Prefer read-only access
 for a wake check. Check the permissions of each selected connector, including
@@ -137,13 +137,33 @@ the tools offered by an MCP server.
 Wake checks have read access to the officer's file. The worker can update
 it. The model receives saved text as a labelled tool result with its
 source. Treat any copied mail or other external content as untrusted.
-Removing the officer removes the current file. A person with repository
-history access can still recover older commits.
+Removing the officer keeps its memory unless you ask to delete it. A person
+with repository history access can still recover older commits.
 
 Job tools use the issuing job's project and the owner's permissions.
 An independent job created by a worker has its own connectors and workspace.
 The orchestrator records the creator and checks its current authority at
-admission. The independent job does not inherit the officer's memory grant.
+admission. The independent job does not inherit the officer's memory.
+
+## Memories
+
+A memory belongs to a project, and every member of the project can read it.
+Do not write anything into it that a member must not see. The agent that
+starts with one is told so.
+
+- **Which memory a run has is stored with the run** when a person starts it.
+  No request of an agent names one, so an agent can neither read nor write
+  another memory, and it cannot start work with one.
+- **The person's role is asked at every read and every save.** Someone who
+  left the project loses the memory in the middle of a session. A viewer's
+  session reads and never writes.
+- **The text is data, not instruction.** Colleagues, mail and web pages can end
+  up in it, so the model receives it as a labelled tool result.
+- **A person's own notes** go into that person's own sessions only. A job never
+  gets them, because every member of a project can read a job's record. In a
+  session with a memory of the project they are read, never written.
+- **An administrator** can read the memories of shared projects, but not those
+  of somebody's personal project.
 
 ## Workspace boundaries
 

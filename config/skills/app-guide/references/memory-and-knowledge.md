@@ -12,14 +12,17 @@ journey_ids:
 
 # Memory and knowledge — what persists
 
-SRW has three related but different mechanisms:
+SRW has these related but different mechanisms:
 
 1. **Conversation context** is the messages currently available to one running
    job or session.
-2. **Automatic memory** pulls single facts out of conversations and brings
+2. **A memory** is who an agent is and what it wrote down for its next run. A
+   project has as many as people make.
+3. **Your own notes** are what your sessions know about you, in every project.
+4. A project's **native knowledge base** is deliberate, typed, browsable
+   project documentation, for everyone.
+5. **Automatic memory** pulls single facts out of conversations and brings
    them back later. It is deprecated and off by default, for sessions and jobs.
-3. A project's **native knowledge base** is deliberate, typed, browsable
-   project documentation.
 
 Do not treat any one of these as a guaranteed substitute for the others.
 
@@ -33,10 +36,33 @@ Compaction therefore preserves a working summary for this conversation; it is
 not by itself a promise that a fact will be recalled by a future job or
 session.
 
+## Memories — who an agent is
+
+An expert says how somebody works, a memory says who it is. Pick a memory when
+you start a session, a job or an automation, and it goes on as that one: it
+reads what was written down before and adds to it. With nothing picked, the
+default, it is nobody in particular and leaves no memory behind. An officer has
+one memory for its wake check and its worker.
+
+- Pick it in the list of connectors, under **Memory**. **New…** makes one.
+- It stays the same for the whole session or job. To work with another one,
+  start another session.
+- Everyone in the project can read it. Viewers read only; editors and owners,
+  and the sessions they start, also write.
+- **Projects → choose a project → Memories** shows, edits, renames, copies and
+  deletes them, with their history. A memory that an officer or an automation
+  has cannot be deleted.
+- An agent cannot hand a memory on: a job that a session or an officer starts
+  has none.
+
+**Your own notes** are different: they are about you, go along into your own
+sessions in every project, and nobody else sees them. Jobs never get them. They
+are under **Settings → Memory**.
+
 ## Automatic memory — deprecated, off by default
 
 Automatic memory is off for sessions and jobs, and it is going away. Do not
-suggest turning it on; suggest a knowledge note instead. With it off, nothing
+suggest turning it on; suggest a memory or a knowledge note instead. With it off, nothing
 is extracted from conversations and nothing is recalled from it. Sessions and
 jobs still read and write the project's knowledge base.
 
@@ -115,5 +141,6 @@ Base** guide.
 |---|---|
 | Keep steering this conversation | Say it in the session; compact when needed, understanding that compaction is a summary |
 | Preserve a reviewed project fact or decision | Ask an attached, Knowledge-enabled session to write a native knowledge note, then verify it on the project Knowledge tab |
+| Have the same agent go on where it left off | Start it with a memory, and ask it to write down what the next run needs |
 | Keep the project's durable purpose visible | Put the outcome in the project goal/description |
 | Search an existing external notes repository | Connect/select an OKF Knowledge Base and use its focused guide |

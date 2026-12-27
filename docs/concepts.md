@@ -307,6 +307,25 @@ that on. With a main cloud installed, a project also gets a cloud folder.
 A project can run [project loops](project-loops.md), bounded sequences of
 autonomous jobs against one goal.
 
+### Memories
+
+An expert is a role: how somebody works. A memory is an identity: who it is
+and what it learned. Start a session, a job or an automation with the memory
+"Anna" and it goes on as Anna. She reads what she wrote down before, whoever
+started her then, and writes down what the next run should know. Several
+members of a project can work with the same Anna, and one expert can be Anna
+in one place and Ben in another. Start without a memory, which is the default,
+and it is nobody in particular: it works and nothing about it remains.
+
+A project's memories are kept beside its knowledge base, in the same
+repository. The knowledge base is what the project knows, for everyone. A
+memory is what one of its agents knows. **Memories** in the project lists,
+shows and edits them, and everyone in the project can read them.
+
+Your own notes are the one exception. They go along into your own sessions
+in every project, and nobody else sees them. See
+[Memories](api.md#memories) for the details.
+
 ### Officers
 
 An [officer](api.md#project-officers) looks after recurring work. New officers
@@ -353,8 +372,9 @@ undone.
 Open **Officers** in the project to see both automations, hold or release
 them, run the worker as it is set up (**Run now**) or open **Talk**. A one-off
 prompt for a single run goes through the API: a project editor sends it with
-[`POST /api/automations/{id}/run-now`](api.md#automations). Everyone in the
-project can read the jobs and the shared memory file. For a private mailbox,
+[`POST /api/automations/{id}/run-now`](api.md#automations). An officer has one
+of the project's memories, and everyone in the project can read it and the
+jobs. For a private mailbox,
 use a project with only that person as a member. Review the connectors before
 enabling either automation.
 

@@ -45,9 +45,11 @@ The project page has tabs:
   worker. Checks wait while a worker has unfinished work. Holding both
   automations stops new runs. **Talk** opens a separate session with the
   worker's settings. It leaves the schedule running. Editors can give the
-  worker a one-off prompt. Project members can read the jobs and shared
-  officer memory. Use a single-member project for a private mailbox.
-  Removing the officer removes its current file and keeps Git history.
+  worker a one-off prompt. Project members can read the jobs and the
+  officer's memory. Use a single-member project for a private mailbox.
+  Removing the officer keeps its memory unless you choose to delete it.
+- **Memories** — who works in this project and what they wrote down. See the
+  **Memory and knowledge** guide.
 - **Settings** — rename, default agent config, memory sharing across jobs, a
   link to the project's cloud folder under **Cloud Storage**, archive/delete.
   **Network** sets the default network for the project's new jobs and
