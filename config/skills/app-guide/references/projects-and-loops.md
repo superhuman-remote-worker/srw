@@ -69,8 +69,7 @@ no files.
 ## Practical guidance
 
 - Put ongoing work in a project even if you're solo—the knowledge base
-  provides durable context, and optional shared memory can add automatic
-  recall.
+  provides durable context.
 - Write the goal as an outcome ("users can X"), not a task list; agents plan
   the tasks themselves.
 - Attach connectors at the project level when several jobs need them.

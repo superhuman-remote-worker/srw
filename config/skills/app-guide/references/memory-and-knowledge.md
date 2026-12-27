@@ -16,8 +16,8 @@ SRW has three related but different mechanisms:
 
 1. **Conversation context** is the messages currently available to one running
    job or session.
-2. **Memory** is automatic, fact-sized extraction and retrieval when the
-   memory pipeline is enabled and healthy.
+2. **Automatic memory** pulls single facts out of conversations and brings
+   them back later. It is deprecated and off by default, for sessions and jobs.
 3. A project's **native knowledge base** is deliberate, typed, browsable
    project documentation.
 
@@ -27,30 +27,24 @@ Do not treat any one of these as a guaranteed substitute for the others.
 
 As a conversation grows, SRW can compact older messages into a summary so the
 agent stays within its model context window. In a session, `/compact` requests
-that condensation. The configured memory pipeline may extract facts before
-compaction and may store a compaction summary, but those writes depend on the
-memory and embedding services succeeding.
+that condensation. What has to last belongs in a knowledge note.
 
 Compaction therefore preserves a working summary for this conversation; it is
 not by itself a promise that a fact will be recalled by a future job or
 session.
 
-## Memory — automatic, scoped recall
+## Automatic memory — deprecated, off by default
 
-When memory is enabled and its database, embedding, reranking, and extraction
-dependencies are available, SRW can extract reusable facts from work and
-retrieve relevant records into later model context. Extraction is selective,
-retrieval is relevance-based, and failures can degrade the feature. A run
+Automatic memory is off for sessions and jobs, and it is going away. Do not
+suggest turning it on; suggest a knowledge note instead. With it off, nothing
+is extracted from conversations and nothing is recalled from it. Sessions and
+jobs still read and write the project's knowledge base.
+
+An expert's or a job's **Agent Settings** can still turn it on. SRW then
+extracts facts from work and retrieves relevant ones later, when its database,
+embedding, reranking, and extraction dependencies are available. A run
 configured to require memory may pause or fail loudly instead of continuing
-without it. This static guide cannot tell which state the current deployment
-is in.
-
-Jobs have memory off by default; sessions have it on. A job's **Agent
-Settings** can turn memory on for that job. With memory off, a job neither
-stores nor recalls memories, but it still reads and writes the project's
-knowledge base.
-
-Memory scope follows the effective configuration:
+without it. Its scope follows the effective configuration:
 
 - With **Share memories across jobs** / `project_scoped` enabled and a project
   attached, retrieval uses that project. A session has one project or none.
@@ -122,5 +116,4 @@ Base** guide.
 | Keep steering this conversation | Say it in the session; compact when needed, understanding that compaction is a summary |
 | Preserve a reviewed project fact or decision | Ask an attached, Knowledge-enabled session to write a native knowledge note, then verify it on the project Knowledge tab |
 | Keep the project's durable purpose visible | Put the outcome in the project goal/description |
-| Let automatic recall help when available | Enable project memory and state the fact clearly, but do not use memory as the only record of something critical |
 | Search an existing external notes repository | Connect/select an OKF Knowledge Base and use its focused guide |

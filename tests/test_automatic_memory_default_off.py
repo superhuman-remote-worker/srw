@@ -1,17 +1,13 @@
-"""Jobs run without project memory by default; Sessions keep it.
+"""Automatic memory is deprecated and off, for jobs and for sessions.
 
-The worker overlay sets ``memory.enabled: false`` (2026-11-29), as a
-precaution until project memory is reworked: the cross-job test found that it
-did not pay for itself across jobs, and its retrieval sits in front of a job's
-model calls. Any expert used as a job gets the worker default; the same expert
-in a Session keeps memory. A job turns memory back on with
-``memory.enabled: true`` in its config override.
+``expert_base.yaml`` sets ``memory.enabled: false`` (2026-12-27; jobs had it off
+since 2026-11-29): no test ever showed that it helps. A config can still turn
+it on with ``memory.enabled: true`` until the code goes.
 
-With memory off a job binds no ``memory_search``, and the texts that describe
-the memory system follow the bound tools: the worker scaffolds'
-``Memory system`` line (pinned for both cases by
-``tests/test_phased_prompts_unchanged.py``) and the phased initial to-do's
-sentence about recall (here).
+With memory off no ``memory_search`` is bound, and the texts that describe the
+memory system follow the bound tools: the worker scaffolds' ``Memory system``
+line (pinned for both cases by ``tests/test_phased_prompts_unchanged.py``), the
+phased initial to-do's sentence about recall and the session scaffolds (here).
 """
 
 from __future__ import annotations
@@ -41,25 +37,40 @@ def _expert(name: str, role: str):
 
 
 @pytest.mark.parametrize("expert", EXPERTS)
-def test_every_bundled_expert_has_memory_off_as_a_job(expert):
-    config = _expert(expert, "worker")
+@pytest.mark.parametrize("role", ["worker", "session"])
+def test_every_bundled_expert_has_memory_off(expert, role):
+    config = _expert(expert, role)
     assert config.memory.enabled is False, expert
     assert memory_tool_names_bindable(config) == frozenset(), expert
     assert "memory_search" not in get_all_tool_names(config), expert
 
 
-@pytest.mark.parametrize("expert", ["assistant", "general-worker"])
-def test_the_same_expert_keeps_memory_in_a_session(expert):
-    config = _expert(expert, "session")
-    assert config.memory.enabled is True
-    assert "memory_search" in memory_tool_names_bindable(config)
-    assert "memory_search" in get_all_tool_names(config)
+SESSION_PROMPTS = sorted(
+    [
+        *(REPO / "config" / "prompts").glob("systemprompt_interactive*.txt"),
+        *(REPO / "config" / "experts").glob("*/systemprompt_interactive*.txt"),
+    ]
+)
 
 
-def test_the_knowledge_retriever_stays_in_the_job_pipeline():
+@pytest.mark.parametrize("path", SESSION_PROMPTS, ids=lambda p: p.stem)
+@pytest.mark.parametrize("with_memory", [True, False])
+def test_a_session_prompt_names_the_memory_system_only_with_it(path, with_memory):
+    tools = ["kb_write", "kb_read", "read_file", "write_file"]
+    if with_memory:
+        tools.append("memory_search")
+    rendered = render_instruction_content(
+        path.read_text(encoding="utf-8"), tools, origin=path.name
+    )
+    assert ("Memory system" in rendered) is with_memory
+    assert ("memory system" in rendered.lower()) is with_memory
+
+
+@pytest.mark.parametrize("role", ["worker", "session"])
+def test_the_knowledge_retriever_stays_in_the_pipeline(role):
     # Memory off removes the memory store, not the pipeline: the kb_notes
     # retriever still serves a project's knowledge notes.
-    config = _expert("general-worker", "worker")
+    config = _expert("general-worker", role)
     assert config.memory.manager_enabled is True
     assert "kb_notes" in config.memory.pipeline.retrievers
 

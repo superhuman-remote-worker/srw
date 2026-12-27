@@ -297,8 +297,8 @@ def test_memory_guide_separates_compaction_recall_native_kb_and_external_okf():
 
     assert "context compaction is not long-term memory" in body
     assert "it is not by itself a promise" in body
-    assert "when memory is enabled" in body
-    assert "failures can degrade the feature" in body
+    assert "automatic memory is off for sessions and jobs" in body
+    assert "suggest a knowledge note instead" in body
     assert "a run configured to require memory may pause or fail loudly" in body
     assert "**share memories across jobs** / `project_scoped` enabled" in body
     assert (
@@ -312,7 +312,6 @@ def test_memory_guide_separates_compaction_recall_native_kb_and_external_okf():
     assert "verify that the session actually has knowledge tools" in body
     assert "additional, reusable, read-only library" in body
     assert "does not merge it into the writable native project knowledge base" in body
-    assert "do not use memory as the only record of something critical" in body
 
 
 def test_email_guide_requires_both_scope_and_explicit_attachment():

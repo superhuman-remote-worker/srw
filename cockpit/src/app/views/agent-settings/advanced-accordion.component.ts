@@ -982,7 +982,7 @@ export class AdvancedAccordionComponent {
   readonly resolvedProgressStallThreshold = computed(() => (this.r('limits.progress_stall_threshold') ?? 30) as number);
   readonly resolvedMaxToolCallsPerPhase = computed(() => (this.r('limits.max_tool_calls_per_phase') ?? 200) as number);
 
-  readonly resolvedMemoryEnabled = computed(() => (this.r('memory.enabled') ?? true) as boolean);
+  readonly resolvedMemoryEnabled = computed(() => (this.r('memory.enabled') ?? false) as boolean);
   readonly resolvedMemoryBudget = computed(() => (this.r('memory.budget_tokens') ?? 10000) as number);
 
   readonly resolvedCompactOnArchive = computed(() => (this.r('context_management.compact_on_archive') ?? true) as boolean);

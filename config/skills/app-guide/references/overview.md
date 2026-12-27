@@ -16,8 +16,7 @@ research, writing, analysis, design, and software development. Agents work in
 isolated environments ranging from instant file-only workspaces to full
 git-versioned containers and VMs. They can be given scoped access to your data,
 check in with you as much or as little as you choose, and get smarter over time
-through explicit project knowledge and, when enabled and healthy, shared
-project memory.
+through explicit project knowledge.
 
 ## The mental model
 
@@ -30,7 +29,7 @@ Three things, one triangle:
   on its own, and the result comes back for your review. Best for
   well-defined work you don't want to babysit.
 - **Projects** — the container. A project ties sessions and jobs together
-  with a shared goal, team members, knowledge base, optional shared memory,
+  with a shared goal, team members, knowledge base,
   connectors, and git repos — so work has durable context instead of relying
   only on one conversation.
 
@@ -76,8 +75,7 @@ providers and models, users, configuration, capability grants, usage and cost).
    autonomy **Review**. Watch it move Created → Processing, then handle the
    review from the Inbox — approve it or send it back with feedback.
 4. **Make a project** for anything ongoing, and create the next jobs inside
-   it. Record durable facts in its knowledge base; project memory can also
-   supply automatic recall when it is enabled and available.
+   it. Record durable facts in its knowledge base.
 
 A useful shortcut: when the session's **Fleet Management** tools are enabled,
 the agent can create and steer worker jobs for you. Ask it to “run this as a

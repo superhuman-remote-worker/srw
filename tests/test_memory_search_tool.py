@@ -459,17 +459,23 @@ def _worker_config_with_memory():
     return cfg
 
 
+def _session_config_with_memory():
+    cfg = _session_config()
+    cfg.memory.enabled = True
+    return cfg
+
+
 class TestBinding:
     def test_bound_for_sessions_and_jobs_that_turn_memory_on(self):
-        for cfg in (_worker_config_with_memory(), _session_config()):
+        for cfg in (_worker_config_with_memory(), _session_config_with_memory()):
             assert MEMORY_SEARCH_TOOL_NAME in get_all_tool_names(cfg)
 
-    def test_not_bound_for_a_job_by_default(self):
-        # Memory is off for jobs (worker overlay, 2026-11-29).
-        cfg = _worker_config()
-        assert cfg.memory.enabled is False
-        assert memory_tool_names_bindable(cfg) == frozenset()
-        assert MEMORY_SEARCH_TOOL_NAME not in get_all_tool_names(cfg)
+    def test_not_bound_by_default(self):
+        # Automatic memory is deprecated and off for every role (2026-12-27).
+        for cfg in (_worker_config(), _session_config()):
+            assert cfg.memory.enabled is False
+            assert memory_tool_names_bindable(cfg) == frozenset()
+            assert MEMORY_SEARCH_TOOL_NAME not in get_all_tool_names(cfg)
 
     def test_not_bound_for_subagents(self):
         cfg = _subagent_config()

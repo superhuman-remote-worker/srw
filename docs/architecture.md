@@ -171,8 +171,8 @@ SRW keeps several kinds of durable state outside the model context window:
   history when the selected tier supports them.
 - **Project knowledge** stores reviewed decisions, facts, and learnings for
   retrieval by later work.
-- **RecallStore memory** optionally extracts and retrieves project-scoped
-  memories through hybrid dense and sparse search.
+- **RecallStore memory** is deprecated and off by default. It extracts and
+  retrieves project-scoped memories through hybrid dense and sparse search.
 - **Audit records** make model requests, tool activity, and lifecycle events
   inspectable when the audit path is enabled.
 
